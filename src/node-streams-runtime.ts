@@ -323,8 +323,7 @@ class __TsrNodeZlib {
   }
 
   destroy(error?: Error): __TsrNodeZlib {
-    // (An if, not `error === undefined ? null : error`: the compiler makes that conditional an
-    // Error whose thrown value is null.)
+    // No error destroys with null, as Node.js's `destroy()` does.
     if (error === undefined) __tsrNodeWritableDestroy(this, null);
     else __tsrNodeWritableDestroy(this, error);
     return this;

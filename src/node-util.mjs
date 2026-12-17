@@ -76,6 +76,72 @@ const CONCRETE = new Set([...Object.values(TYPE_CHECKS).flatMap(([names]) => nam
 export const hasNodeUtil = text => /\bfrom\s*['"](?:node:)?util['"]|require\s*\(\s*['"](?:node:)?util['"]/u.test(text);
 
 const TYPE_FLAGS = ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType;
+// A type as text the module's top level can read: a type alias or interface declared in a
+// function (`type R = { a: number }` in a body), which generated module-level functions cannot
+// name, is written out (`{ a: number }`). Undefined when that is not possible (a class, a
+// generic or a function type declared in the function).
+export function moduleTypeText(checker, type, node, flags = TYPE_FLAGS) {
+  const localDeclaration = symbol => Boolean(symbol?.declarations?.some(declaration => (ts.isTypeAliasDeclaration(declaration)
+    || ts.isInterfaceDeclaration(declaration) || ts.isClassLike(declaration) || ts.isTypeParameterDeclaration(declaration))
+    && !ts.isSourceFile(declaration.parent) && !ts.isModuleBlock(declaration.parent)));
+  const seen = new Set();
+  const mentionsLocal = item => {
+    if (seen.has(item)) return false;
+    seen.add(item);
+    try {
+      if (localDeclaration(item.aliasSymbol) || localDeclaration(item.symbol)) return true;
+      if (item.isUnionOrIntersection()) return item.types.some(mentionsLocal);
+      if (item.aliasTypeArguments?.some(mentionsLocal)) return true;
+      if (item.objectFlags & ts.ObjectFlags.Reference && checker.getTypeArguments(item).some(mentionsLocal)) return true;
+      if (item.flags & ts.TypeFlags.Object && !(item.objectFlags & ts.ObjectFlags.Reference) && item.symbol?.flags & ts.SymbolFlags.TypeLiteral) {
+        return item.getProperties().some(property => mentionsLocal(checker.getTypeOfSymbolAtLocation(property, node)));
+      }
+      return false;
+    } finally {
+      seen.delete(item);
+    }
+  };
+  const paren = text => /[|&]/u.test(text) && !/^[[{(]/u.test(text) ? `(${text})` : text;
+  const write = item => {
+    if (!mentionsLocal(item)) return checker.typeToString(item, node, flags);
+    if (item.isUnion()) return item.types.map(part => paren(write(part))).join(' | ');
+    if (item.isIntersection()) return item.types.map(part => paren(write(part))).join(' & ');
+    if (localDeclaration(item.symbol) && !(item.symbol.flags & (ts.SymbolFlags.Interface | ts.SymbolFlags.TypeLiteral))) return undefined;
+    if (checker.isArrayType(item)) {
+      const element = write(checker.getTypeArguments(item)[0]);
+      return element === undefined ? undefined : `${item.symbol?.name === 'ReadonlyArray' ? 'readonly ' : ''}(${element})[]`;
+    }
+    if (checker.isTupleType(item)) {
+      const flagsOf = item.target.elementFlags;
+      const parts = checker.getTypeArguments(item).map((part, index) => {
+        const text = write(part);
+        if (text === undefined) return undefined;
+        return flagsOf[index] & ts.ElementFlags.Rest ? `...(${text})[]` : flagsOf[index] & ts.ElementFlags.Optional ? `(${text})?` : text;
+      });
+      return parts.includes(undefined) ? undefined : `${item.target.readonly ? 'readonly ' : ''}[${parts.join(', ')}]`;
+    }
+    if (item.objectFlags & ts.ObjectFlags.Reference && !localDeclaration(item.symbol)) {
+      const args = checker.getTypeArguments(item).map(write);
+      return args.includes(undefined) || !item.symbol ? undefined : `${item.symbol.name}<${args.join(', ')}>`;
+    }
+    if (!(item.flags & ts.TypeFlags.Object) || item.getCallSignatures().length || item.getConstructSignatures().length
+        || checker.getIndexInfosOfType(item).length) return undefined;
+    const fields = [];
+    for (const property of item.getProperties()) {
+      if (!/^[A-Za-z_$][\w$]*$/u.test(property.name)) return undefined;
+      const declaration = property.valueDeclaration;
+      const readonly = declaration && ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Readonly ? 'readonly ' : '';
+      const optional = property.flags & ts.SymbolFlags.Optional;
+      // The helpers only read the values: a wider type (`a?: T | undefined`) takes them too.
+      const text = write(checker.getTypeOfSymbolAtLocation(property, node));
+      if (text === undefined) return undefined;
+      fields.push(`${readonly}${property.name}${optional ? '?' : ''}: ${text};`);
+    }
+    return `{ ${fields.join(' ')} }`;
+  };
+  return write(type);
+}
+
 const OBJECT_MEMBERS = 'the members of a set or the keys of a map are objects, which Node.js matches deeply rather than by identity';
 
 export function lowerNodeUtil({ program, checker, files, fail, edits }) {
@@ -101,7 +167,7 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
   function deepTools(call) {
     const unsupported = (why = 'its values are of types compiled code cannot compare as Node.js does') =>
       fail(call, `util.isDeepStrictEqual of these values is unsupported: ${why}`);
-    const text = type => checker.typeToString(type, call, TYPE_FLAGS);
+    const text = type => moduleTypeText(checker, type, call) ?? unsupported('its values are of a type declared in the function that generated code cannot name');
     const library = type => {
       const declarations = (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
       return declarations.length > 0 && declarations.every(decl => decl.getSourceFile().isDeclarationFile);
@@ -660,7 +726,7 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
     function callbackifiedCall(target, parameters, result, use) {
       const library = type => (type.symbol?.declarations ?? []).length > 0
         && type.symbol.declarations.every(decl => decl.getSourceFile().isDeclarationFile);
-      const typeText = type => checker.typeToString(type, use, TYPE_FLAGS);
+      const typeText = type => moduleTypeText(checker, type, use) ?? fail(use, 'a callbackified function of a type declared in the function is unsupported (generated code cannot name it)');
       if (use.arguments.length !== parameters.length + 1) {
         fail(use, `a callbackified function takes the function's ${parameters.length} argument(s), then the callback`);
       }
@@ -744,7 +810,7 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
       if (fn.typeParameters?.length) fail(target, 'util.deprecate of a generic function is unsupported');
       const signatures = checker.getTypeAtLocation(target).getCallSignatures();
       if (signatures.length !== 1) fail(target, 'util.deprecate takes a function with one signature');
-      const typeText = type => checker.typeToString(type, call, TYPE_FLAGS);
+      const typeText = type => moduleTypeText(checker, type, call) ?? fail(call, 'util.deprecate of a function of a type declared in the function is unsupported (generated code cannot name it)');
       const params = [];
       const args = [];
       for (const [index, parameter] of fn.parameters.entries()) {
@@ -825,8 +891,9 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
                 `  const x = a[i] as ${text(element(tx))};`, `  const y = b[i] as ${text(element(ty))};`,
                 `  if (!(${compare(element(tx), element(ty), 'x', 'y')})) return false;`, '}', 'return true;'];
             }
+            // The same Date is equal to itself even when invalid (Node.js checks identity first).
             case 'date':
-              return ['return a.getTime() === b.getTime();'];
+              return ['return a === b || a.getTime() === b.getTime();'];
             case 'typed': {
               if (nameOf(tx) !== nameOf(ty)) unsupported('they are typed arrays of different types');
               // Node.js compares the bytes: like Object.is for floats, but for the bits of a NaN.
@@ -994,7 +1061,7 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
           return name;
         }
         if (kind === 'date') {
-          emit(name, ['return a.getTime() === b.getTime();']);
+          emit(name, ['return a === b || a.getTime() === b.getTime();']);
           return name;
         }
         if (kind === 'typed') {

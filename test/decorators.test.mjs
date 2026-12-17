@@ -1766,6 +1766,27 @@ export function run(): string {
   });
 });
 
+test('a class a decorator replaced is the other class as a value, also compared and passed in another module', t => {
+  matchesNode(t, {
+    'a.ts': `export class Fallback { static k = 2; name(): string { return 'fallback'; } }
+function swap(_t: typeof Real, _c: ClassDecoratorContext) { return Fallback; }
+@swap export class Real { name(): string { return 'real'; } }
+`,
+    'b.ts': `class Hidden { name(): string { return 'hidden'; } }
+function swap(_t: typeof Other, _c: ClassDecoratorContext) { return Hidden; }
+@swap export class Other { name(): string { return 'other'; } }
+`,
+    'entry.ts': `import { Real, Fallback } from './a';
+import { Other } from './b';
+function make(c: typeof Real): string { return new c().name(); }
+export function run(): string {
+  const r = new Real(); const list = [Real];
+  return [r.name(), Real.name, make(Real), list.length, list[0] === Real, Real === Fallback, r instanceof Fallback, Other.name, new Other().name()].join();
+}
+`,
+  });
+});
+
 test('class decorators replacing the class with another module-level class match JavaScript', t => {
   matchesNode(t, {
     'shapes.ts': `export class Fallback { static k = 2; name(): string { return 'fallback'; } }

@@ -5,6 +5,15 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Fixes for reported conversion bugs. `isDeepStrictEqual(d, d)` of an invalid Date is `true`, as in
+  Node.js. Named functions passed to `then`, `catch` and `finally`, function expressions called
+  where they are written (`(async () => { ... })()`), types declared in functions, `h.err.message`
+  of an Error field TypeScript proved set, optional chains through a BYOB request's view, `find`
+  with a `never` predicate, and classes in functions using the function's arrays, records, Maps
+  and Sets now compile. A class a decorator replaced compares equal to its replacement. A field
+  initializer of a class extending Promise that a constructor declaration would hide, a promise
+  used as a promise of a wider type, and a module constant holding a thenable a call made fail
+  at conversion with a message saying why.
 - More decorators compile. A class decorator may return another module-level class
   (`return Fallback;`): the decorated class's name then names that class everywhere, as in
   JavaScript. A class decorator may apply a mixin to its target (`return wrap(target);`).

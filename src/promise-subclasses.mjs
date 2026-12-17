@@ -242,6 +242,42 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
         fail(declaring.ctor.ctor, `${name}: declarations in the constructor of ${declaring.node.name.text}, which ${name} is or extends, are unsupported (the constructors of a class extending a class that extends Promise run in one body)`);
       }
     }
+    // The field initializers run inside the constructor body, after super(executor): a name the
+    // constructor declares (or its executor) would hide the one an initializer reads.
+    const ctorNames = new Set();
+    for (const level of chainOf(info)) {
+      if (!level.ctor) continue;
+      ctorNames.add(level.ctor.executor);
+      for (const statement of level.ctor.ctor.body.statements) {
+        if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name) ctorNames.add(statement.name.text);
+        if (ts.isVariableStatement(statement)) {
+          for (const declaration of statement.declarationList.declarations) (function names(binding) {
+            if (ts.isIdentifier(binding)) ctorNames.add(binding.text);
+            else for (const element of binding.elements) if (!ts.isOmittedExpression(element)) names(element.name);
+          })(declaration.name);
+        }
+      }
+    }
+    for (const level of chainOf(info)) {
+      for (const member of level.node.members) {
+        if (!ts.isPropertyDeclaration(member) || !member.initializer || member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)) continue;
+        const initializer = member.initializer;
+        (function visit(child) {
+          if (ts.isIdentifier(child) && ctorNames.has(child.text)
+              && !(ts.isPropertyAccessExpression(child.parent) && child.parent.name === child)
+              && !((ts.isPropertyAssignment(child.parent) || ts.isMethodDeclaration(child.parent) || ts.isPropertyDeclaration(child.parent)) && child.parent.name === child)) {
+            const symbol = ts.isShorthandPropertyAssignment(child.parent) ? checker.getShorthandAssignmentValueSymbol(child.parent)
+              : checker.getSymbolAtLocation(child);
+            const inside = symbol?.declarations?.length && symbol.declarations.every(decl => decl.pos >= initializer.pos && decl.end <= initializer.end
+              && decl.getSourceFile() === initializer.getSourceFile());
+            if (!inside) {
+              fail(child, `${name}: the field initializer reads ${child.text}, a name the constructor of ${level === info ? name : level.node.name.text} also declares (the initializers run in the constructor body, where that declaration would hide it); rename one of them`);
+            }
+          }
+          ts.forEachChild(child, visit);
+        })(initializer);
+      }
+    }
   }
 
   // ---- Uses of the classes and their objects.

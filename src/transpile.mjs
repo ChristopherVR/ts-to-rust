@@ -691,7 +691,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     expression: (node, locals) => expression(node, locals), builtin: identifier => builtin(identifier),
     ownedTyped: (node, locals) => newTyped(node, locals), coerce: (value, target, node) => coerce(value, target, node),
     condition: (node, locals) => condition(node, locals), insideCaughtBlock: node => insideCaughtBlock(node),
-    bigintOperation: (op, left, right) => bigintOperation(op, left, right),
+    plainLink: node => plainLinks.has(node), bigintOperation: (op, left, right) => bigintOperation(op, left, right),
     sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) });
   // Dynamically typed values (src/dynamic.mjs).
   const dynamic = createDynamic({ checker, fail, expression: (node, locals) => expression(node, locals),
@@ -2810,6 +2810,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (widened) return widened;
     // A value set into an optional `T | null | undefined` (`x?: T | null`): it is set.
     if (nullishOf(definedOf(target) ?? '')) return { kind: 'some', value: toNullish(value, definedOf(target), node) };
+    if (promisedOf(value.type) && promisedOf(target) && node) {
+      // A compiled promise holds values of one type: seeing it as a promise of another would make
+      // a new promise, which settles a job later and is not the same object.
+      fail(node, `a ${checker.typeToString(checker.getTypeAtLocation(node))} used where a promise of a wider type is expected`
+        + ` (${target} rather than ${value.type}) is unsupported: converting it would make another promise, one job later;`
+        + ' make the promise hold the wider type (an async function, or Promise.resolve<T>(...) with the wider T)');
+    }
     fail(node, `expected ${target}, got ${value.type === 'undefined' ? 'undefined' : value.type}`
       + uncheckedHint(node, definedOf(value.type) === target));
   }
@@ -5073,6 +5080,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         } else if (typeof value === 'bigint') {
           literal = { type: 'bigint', value: String(value) };
         } else {
+          const initializer = stripParens(owner.initializer);
+          const then = ts.isCallExpression(initializer) && checker.getTypeAtLocation(initializer).getProperty('then');
+          if (then && checker.getTypeOfSymbolAtLocation(then, initializer).getCallSignatures().length) {
+            fail(owner.initializer, `a module constant holding the thenable object a call made (${initializer.getText()}) is unsupported:`
+              + ' the compiler keeps module constants as data, which cannot hold this object\'s methods;'
+              + ' write the object literal at module level, or make it in the function that awaits it');
+          }
           throw error;
         }
       }
@@ -11432,6 +11446,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if ((op === 'find' || op === 'findlast') && nullishOf(callType) && definedOf(element)) ir.op = op === 'find' ? 'findnullable' : 'findlastnullable';
     if (reduce) ir.initial = coerce(owned(expression(node.arguments[1], locals), node.arguments[1]), result, node.arguments[1]);
+    // A predicate proving `never` (`(x): x is never => ...`): the search runs for its callback's
+    // effects, and its result is undefined.
+    if ((op === 'find' || op === 'findlast') && callType === 'unit') return { type: 'unit', ir: constantAfter(UNIT, ir) };
     if (guarded && (op === 'find' || op === 'findlast')) {
       return dynamic.unbox({ type: DYN, ir: dynamic.fromOptional(ir) }, guarded, node);
     }
@@ -20408,6 +20425,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // A catch binding, promise rejection or abort reason, before narrowing.
+  // Field reads rejectionReason is lowering (it reads them as values first).
+  const reasonFields = new Set();
   function rejectionReason(node, locals) {
     const caught = caughtBase(node, locals);
     if (caught) return { kind: 'caughterror', name: caught.name };
@@ -20420,6 +20439,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: 'unwrap', value: { kind: 'variable', name: optional.name } };
     }
     if (host.isSignalReason(node)) return host.signalReason(node, locals);
+    // A field holding an Error (`h.err`, also an `Error | null` field TypeScript proved set).
+    if (ts.isPropertyAccessExpression(node) && !q(node) && !reasonFields.has(node) && !mayBeEmpty(checker.getTypeAtLocation(node))
+        && valueType(checker.getTypeAtLocation(node)) === 'error' && !builtinErrorMember(node)) {
+      reasonFields.add(node);
+      try {
+        const value = expression(node, locals);
+        if (value.type === 'error') return value.ir;
+        if (definedOf(value.type) === 'error') return { kind: 'unwrap', value: value.ir };
+      } finally {
+        reasonFields.delete(node);
+      }
+    }
     if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'cause' && builtinErrorMember(node)) {
       const base = rejectionReason(node.expression, locals);
       if (base) return { kind: 'errorpart', value: base, part: 'cause' };
@@ -22321,6 +22352,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return [{ kind: ts.isBreakStatement(node) ? 'break' : 'continue' }];
     }
     if (ts.isClassDeclaration(node)) fail(node, LOCAL_CLASS.replace('class expressions are', 'class declarations in functions are'));
+    // A type declared in a function: nothing runs.
+    if (ts.isTypeAliasDeclaration(node) || ts.isInterfaceDeclaration(node)) return [];
     fail(node, 'unsupported statement: ' + K[node.kind]);
   }
 

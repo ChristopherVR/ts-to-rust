@@ -489,8 +489,10 @@ export function createBufferViews(ctx) {
       }
       return undefined;
     }
-    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
-      const kind = kindAt(node.expression);
+    // A link of an optional chain whose base the chain has proved defined (`v?.byteLength`).
+    const chained = ts.isPropertyAccessExpression(node) && node.questionDotToken && ctx.plainLink?.(node);
+    if (ts.isPropertyAccessExpression(node) && (!node.questionDotToken || chained)) {
+      const kind = chained ? kindOfType(checker.getNonNullableType(checker.getTypeAtLocation(node.expression))) : kindAt(node.expression);
       if (!kind) return undefined;
       const member = node.name.text;
       if (kind === 'buffer') {
