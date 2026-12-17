@@ -551,10 +551,12 @@ declare namespace TsrNodeUtil {
   function deprecate<T extends Function>(fn: T, msg: string, code?: string): T;
   function inherits(constructor: unknown, superConstructor: unknown): void;
   function callbackify(fn: () => Promise<void>): (callback: (err: Error | null) => void) => void;
-  const TextEncoder: typeof globalThis.TextEncoder;
-  type TextEncoder = globalThis.TextEncoder;
-  const TextDecoder: typeof globalThis.TextDecoder;
-  type TextDecoder = globalThis.TextDecoder;
+  // The globals, when the program's libraries declare them (programs without the DOM library
+  // may not).
+  const TextEncoder: typeof globalThis extends { TextEncoder: infer C } ? C : never;
+  type TextEncoder = typeof globalThis extends { TextEncoder: { prototype: infer I } } ? I : never;
+  const TextDecoder: typeof globalThis extends { TextDecoder: infer C } ? C : never;
+  type TextDecoder = typeof globalThis extends { TextDecoder: { prototype: infer I } } ? I : never;
   namespace types {
     function isDate(object: unknown): object is Date;
     function isRegExp(object: unknown): object is RegExp;
@@ -585,7 +587,7 @@ declare namespace TsrNodeUtil {
     function isGeneratorObject(object: unknown): object is Generator;
     function isMapIterator(object: unknown): boolean;
     function isSetIterator(object: unknown): boolean;
-    function isCryptoKey(object: unknown): object is CryptoKey;
+    function isCryptoKey(object: unknown): object is (typeof globalThis extends { CryptoKey: { prototype: infer K } } ? K : never);
     function isAsyncFunction(object: unknown): boolean;
     function isGeneratorFunction(object: unknown): object is GeneratorFunction;
   }
