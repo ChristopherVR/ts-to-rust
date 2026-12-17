@@ -22,7 +22,7 @@ export const inlineStreamsRuntime = {
   name: 'inline-streams-runtime',
   setup(builder) {
     for (const [module, file] of RUNTIMES) {
-      builder.onLoad({ filter: new RegExp(`[\\\\/]src[\\\\/]${module}\\.mjs$`, 'u') }, ({ path }) => {
+      builder.onLoad({ filter: new RegExp(`[\\\\/]src[\\\\/]${module}\\.mjs$`) }, ({ path }) => {
         const source = readFileSync(path, 'utf8');
         const load = `readFileSync(new URL('./${file}', import.meta.url), 'utf8')`;
         if (!source.includes(load)) throw new Error(`src/${module}.mjs no longer loads its runtime as expected`);
