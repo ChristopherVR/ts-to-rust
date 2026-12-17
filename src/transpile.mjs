@@ -20201,7 +20201,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const projected = promises.getterReturn(node, locals, result);
       if (projected) return projected;
       const awaited = generators.asyncReturn(node, locals, result);
-      if (awaited) return [{ kind: 'return', value: awaited }];
+      if (awaited) return Array.isArray(awaited) ? awaited : [{ kind: 'return', value: awaited }];
       // TypeScript reports any for a computed import, even when every
       // selected export is a scalar. Lower the linked member to check its
       // actual type before applying the normal async return conversion.

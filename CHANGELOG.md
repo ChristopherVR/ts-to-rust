@@ -47,6 +47,14 @@ release workflow uses it as the GitHub release notes.
   (`'HMAC'`, ...) reject with Node.js's `NotSupportedError`. SHA3 hashes elsewhere and
   `string`-typed algorithm names of other operations fail at conversion with the reason.
 
+- Byte streams (`new ReadableStream({ type: 'bytes', ... })`) read by default readers,
+  `for await`, `pipeTo` and `pipeThrough` compile, in Node.js's job order and with its errors.
+  `enqueue` takes a new `Uint8Array` nothing else can see, since Node.js detaches the chunk.
+  BYOB readers, `byobRequest` and `autoAllocateChunkSize` still fail at conversion.
+- `ReadableStream.from` takes arrays, strings, Sets, Maps and sync generators, wrapped as
+  Node.js wraps them (an async generator returning `yield* iterable`), so values arrive in
+  Node.js's job order. Async generators returning nothing may `return undefined;` and
+  `return yield* inner;`, which await the value as in Node.js.
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
   `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
   for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal

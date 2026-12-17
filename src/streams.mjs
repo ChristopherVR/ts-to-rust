@@ -13,11 +13,15 @@
 // function's result) goes through a generated function giving the same shape by its type, whose
 // callbacks call its methods (so `this` is the object, as in Node.js).
 //
-// Fails at conversion: byte streams and BYOB readers, sources of the standard library's types
-// (`UnderlyingDefaultSource`, which do not say which callbacks return promises), callbacks of
-// object literals that use `this`, ReadableStream.from of anything but an async generator,
-// transferring streams, `CompressionStream`, and a program that also reads fetch bodies as
-// streams (`response.body` is the host's own stream).
+// A byte stream (`type: 'bytes'`) read by default readers runs the default controller's steps,
+// which is what Node.js's byte controller does without BYOB readers or autoAllocateChunkSize.
+//
+// Fails at conversion: BYOB readers and requests, autoAllocateChunkSize, byte stream chunks
+// other than new Uint8Arrays, sources of the standard library's types (`UnderlyingDefaultSource`,
+// which do not say which callbacks return promises), callbacks of object literals that use
+// `this`, ReadableStream.from of iterables other than async generators, arrays, strings, Sets,
+// Maps and sync generators, transferring streams, `CompressionStream`, and a program that also
+// reads fetch bodies as streams (`response.body` is the host's own stream).
 import { readFileSync } from 'node:fs';
 import { dirname, relative } from 'node:path';
 import ts from 'typescript';
@@ -32,6 +36,7 @@ const NAMES = new Map([
   ['ReadableStream', '__TsrReadableStream'],
   ['ReadableStreamDefaultReader', '__TsrReadableStreamDefaultReader'],
   ['ReadableStreamDefaultController', '__TsrReadableStreamDefaultController'],
+  ['ReadableByteStreamController', '__TsrReadableByteStreamController'],
   ['ReadableStreamReadResult', '__TsrReadResult'],
   ['WritableStream', '__TsrWritableStream'],
   ['WritableStreamDefaultWriter', '__TsrWritableStreamDefaultWriter'],
@@ -45,12 +50,11 @@ const NAMES = new Map([
 ]);
 // Stream types the runtime does not have.
 const UNSUPPORTED = new Map([
-  ['ReadableStreamBYOBReader', 'BYOB readers are unsupported'],
-  ['ReadableStreamBYOBRequest', 'byte streams are unsupported'],
-  ['ReadableByteStreamController', 'byte streams are unsupported'],
+  ['ReadableStreamBYOBReader', 'BYOB readers and requests are unsupported: they read into the reader\'s own buffer, whose views would need shared ArrayBuffers (see docs/language/host-apis.md#streams)'],
+  ['ReadableStreamBYOBRequest', 'BYOB readers and requests are unsupported: they read into the reader\'s own buffer, whose views would need shared ArrayBuffers (see docs/language/host-apis.md#streams)'],
   ['UnderlyingSource', 'the standard library\'s UnderlyingSource type does not say which callbacks return promises; give the source its own type (a class or an object type) or write it in the ReadableStream constructor call'],
   ['UnderlyingDefaultSource', 'the standard library\'s UnderlyingDefaultSource type does not say which callbacks return promises; give the source its own type (a class or an object type) or write it in the ReadableStream constructor call'],
-  ['UnderlyingByteSource', 'byte streams are unsupported'],
+  ['UnderlyingByteSource', 'the standard library\'s UnderlyingByteSource type does not say which callbacks return promises; write the byte source in the ReadableStream constructor call'],
   ['UnderlyingSink', 'the standard library\'s UnderlyingSink type does not say which callbacks return promises; give the sink its own type (a class or an object type) or write it in the WritableStream constructor call'],
   ['Transformer', 'the standard library\'s Transformer type does not say which callbacks return promises; give the transformer its own type (a class or an object type) or write it in the TransformStream constructor call'],
   ['CompressionStream', 'CompressionStream is unsupported: Node.js compresses with its own zlib build, whose output no Rust crate reproduces (see the Compression section of docs/language/host-apis.md)'],
@@ -60,6 +64,7 @@ const MEMBERS = {
   ReadableStream: ['locked', 'cancel', 'getReader', 'pipeThrough', 'pipeTo', 'tee', 'values'],
   ReadableStreamDefaultReader: ['read', 'releaseLock', 'closed', 'cancel'],
   ReadableStreamDefaultController: ['desiredSize', 'close', 'enqueue', 'error'],
+  ReadableByteStreamController: ['desiredSize', 'close', 'enqueue', 'error'],
   WritableStream: ['locked', 'abort', 'close', 'getWriter'],
   WritableStreamDefaultWriter: ['closed', 'desiredSize', 'ready', 'abort', 'close', 'releaseLock', 'write'],
   WritableStreamDefaultController: ['error', 'signal'],
@@ -124,12 +129,19 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     return symbol && /^(Underlying\w*(Source|Sink)|Transformer|QueuingStrategy)$/u.test(symbol.name) && libraryOnly(program, symbol)
       ? symbol.name : undefined;
   };
-  // Whether ReadableStream.from takes an iterable: an async generator. (Node.js wraps a sync
-  // iterable in an async generator that returns `yield* iterable`, which compiled async
-  // generators cannot write.)
+  // Whether ReadableStream.from takes an iterable: an async generator, or an array, a string, a
+  // Set, a Map or a sync generator, which Node.js wraps in an async generator returning
+  // `yield* iterable` (createAsyncFromSyncIterator in lib/internal/webstreams/util.js). Their
+  // iterators are made without running program code, so making the wrapper's iterator on its
+  // first pull rather than at once (as Node.js does) cannot be seen.
   const iterableKind = type => {
+    if (type.flags & ts.TypeFlags.StringLike) return 'sync';
+    if (type.isUnion()) return undefined;
+    if (checker.isArrayType(type) || checker.isTupleType(type)) return 'sync';
     const symbol = type.aliasSymbol ?? type.symbol;
-    return symbol?.name === 'AsyncGenerator' && libraryOnly(program, symbol) ? 'async' : undefined;
+    if (!symbol || !libraryOnly(program, symbol)) return undefined;
+    if (symbol.name === 'AsyncGenerator') return 'async';
+    return ['Generator', 'Set', 'ReadonlySet', 'Map', 'ReadonlyMap'].includes(symbol.name) ? 'sync' : undefined;
   };
   // Synchronous or returning a promise, by a callback's return type.
   const modeOf = (type, node, name) => {
@@ -168,6 +180,10 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     })(file);
   }
   if (!constructs) return false;
+  // The chunk type of byte streams, as the library gives it (`Uint8Array<ArrayBuffer>` in
+  // TypeScript 5.7's), for the runtime's ReadableByteStreamController.
+  let byteChunk = 'Uint8Array';
+  const byteStreams = [...files].some(file => /\btype\s*:\s*['"]bytes['"]/u.test(file.text));
   // A module that only reads members of streams made elsewhere (`stream.pipeThrough(...)`) is
   // rewritten too.
   for (const file of files) {
@@ -215,7 +231,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
   const runtimeNames = new Set([...RUNTIME.matchAll(/^(?:class|interface|type|function) (__[Tt]sr\w+)/gmu)].map(match => match[1]));
   const exported = new Set();
   for (const file of users) lowerFile(file);
-  let runtime = RUNTIME;
+  let runtime = RUNTIME.replace('__TsrReadableStreamDefaultController<Uint8Array>;', `__TsrReadableStreamDefaultController<${byteChunk}>;`);
   for (const name of exported) runtime = runtime.replace(new RegExp(`^((?:class|interface|type|function) ${name}\\b)`, 'mu'), 'export $1');
   const homeList = edits.get(home);
   homeList.push({ start: afterImports(home), end: afterImports(home), text: runtime + '\n', order: -1 });
@@ -240,7 +256,17 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     const seen = new Set();
     for (const prop of literal.properties) {
       const name = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) ? prop.name.text : undefined;
-      if (name === 'type' && kind === 'ReadableStream') fail(prop, 'byte streams (type: \'bytes\') are unsupported');
+      if (name === 'type' && kind === 'ReadableStream') {
+        // A byte stream: the runtime's flag.
+        if (!ts.isPropertyAssignment(prop) || !ts.isStringLiteralLike(prop.initializer) || prop.initializer.text !== 'bytes') {
+          fail(prop, 'the type of an underlying source must be the literal \'bytes\'');
+        }
+        replace(prop, 'bytes: true');
+        continue;
+      }
+      if (name === 'autoAllocateChunkSize' && kind === 'ReadableStream') {
+        fail(prop, 'autoAllocateChunkSize is unsupported: each read would fill a buffer the source writes through controller.byobRequest, whose views would need shared ArrayBuffers');
+      }
       if (!name || !names.includes(name) || ts.isSpreadAssignment(prop) || ts.isGetAccessor(prop) || ts.isSetAccessor(prop)) {
         fail(prop, `${kind} ${KINDS[kind]} members other than ${names.join(', ')} are unsupported`);
       }
@@ -325,7 +351,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     if (sourceType) {
       fail(node, `the ${KINDS[kind]} of a ${kind} has the standard library's type ${sourceType}, whose callbacks may or may not return promises; give it its own type (a class or an object type) or write it in the call`);
     }
-    if (kind === 'ReadableStream' && checker.getPropertyOfType(type, 'type')) fail(node, 'byte streams (type: \'bytes\') are unsupported');
+    if (kind === 'ReadableStream' && checker.getPropertyOfType(type, 'type')) fail(node, 'the source of a byte stream (type: \'bytes\') must be an object literal written in the ReadableStream constructor call');
     const members = [];
     const reads = [];
     for (const name of CALLBACKS[kind]) {
@@ -405,6 +431,60 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     }
   };
 
+  // A byte stream's source: an object literal with `type: 'bytes'`.
+  const isByteSource = node => ts.isObjectLiteralExpression(node) && node.properties.some(prop => prop.name
+    && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) && prop.name.text === 'type');
+
+  // A chunk a byte stream's enqueue takes. Node.js transfers its buffer, so the chunk the
+  // program passed is detached (empty) afterwards and the reader gets a view of the whole buffer:
+  // copying it is exact only for a new Uint8Array of a buffer of its own that nothing else can
+  // see. That is a new array (`new Uint8Array(length | values)`, `Uint8Array.of`/`from`, a
+  // Uint8Array's `slice`, `TextEncoder`'s `encode`, `fill` of one of these), or a `const` local
+  // holding one that is
+  // named nowhere else.
+  const isUint8Array = type => {
+    const symbol = type?.symbol;
+    return symbol?.name === 'Uint8Array' && libraryOnly(program, symbol);
+  };
+  const freshBytes = node => {
+    node = ts.skipOuterExpressions(node);
+    if (!isUint8Array(checker.getTypeAtLocation(node))) return false;
+    if (ts.isNewExpression(node)) {
+      const [first] = node.arguments ?? [];
+      const argType = first && checker.getTypeAtLocation(first);
+      return ts.isIdentifier(node.expression) && node.expression.text === 'Uint8Array'
+        && (!first || Boolean(argType.flags & ts.TypeFlags.NumberLike) || checker.isArrayType(argType) || checker.isTupleType(argType)
+          || /^(Big)?(Uint|Int|Float)(8|16|32|64)(Clamped)?Array$/u.test(argType.symbol?.name ?? ''));
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const { expression: receiver, name } = node.expression;
+      if (ts.isIdentifier(receiver) && receiver.text === 'Uint8Array' && ['of', 'from'].includes(name.text)) return true;
+      const receiverType = checker.getTypeAtLocation(receiver);
+      if (name.text === 'slice' && isUint8Array(receiverType)) return true;
+      // `fill` gives back its receiver.
+      if (name.text === 'fill' && freshBytes(receiver)) return true;
+      const symbol = receiverType.symbol;
+      if (name.text === 'encode' && symbol?.name === 'TextEncoder' && libraryOnly(program, symbol)) return true;
+    }
+    return false;
+  };
+  const enqueuedChunk = node => {
+    if (freshBytes(node)) return;
+    const message = 'a byte stream\'s enqueue transfers the chunk\'s buffer (Node.js detaches it, and the reader sees the whole buffer); enqueue a new Uint8Array (new Uint8Array(...), slice(), Uint8Array.from(...), TextEncoder\'s encode(...)) or a const local holding one that is used nowhere else';
+    const target = ts.skipOuterExpressions(node);
+    if (!ts.isIdentifier(target)) fail(node, message);
+    const symbol = checker.getSymbolAtLocation(target);
+    const declaration = symbol?.valueDeclaration;
+    if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
+        || !(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) || !freshBytes(declaration.initializer)) fail(node, message);
+    let uses = 0;
+    (function count(child) {
+      if (ts.isIdentifier(child) && child !== declaration.name && checker.getSymbolAtLocation(child) === symbol) uses++;
+      ts.forEachChild(child, count);
+    })(declaration.getSourceFile());
+    if (uses !== 1) fail(node, message);
+  };
+
   // The type arguments of a constructed stream, as written or inferred.
   // An `any` chunk type is taken from how the callbacks written in the call use it: the type of
   // what they enqueue (a readable stream's or a transform's output), or of the chunk parameter
@@ -447,6 +527,18 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
   };
 
   (function visit(node) {
+    // A byte stream's controller is used through its members, or kept where its own type is
+    // declared, so each enqueue is checked as a byte stream's (a default controller's type also
+    // fits it).
+    if ((ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
+        && !(ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node)
+        && !(node.parent && 'name' in node.parent && node.parent.name === node && !ts.isPropertyAccessExpression(node.parent))
+        && ts.isExpression(node) && interfaceOf(checker.getTypeAtLocation(node)) === 'ReadableByteStreamController') {
+      const context = checker.getContextualType(node);
+      if (context && interfaceOf(context) !== 'ReadableByteStreamController') {
+        fail(node, 'a byte stream\'s controller can only be kept where its type is ReadableByteStreamController');
+      }
+    }
     if (ts.isIdentifier(node)) {
       const name = libraryName(node);
       // `class Source implements UnderlyingDefaultSource<T>`: the class's own type is what counts.
@@ -495,6 +587,36 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       // The class with its type arguments, as the checker resolved them.
       const constructor = types => list.push({ start: node.expression.getStart(file),
         end: node.typeArguments ? node.typeArguments.end + 1 : node.expression.end, text: `${NAMES.get(name)}<${types.join(', ')}>` });
+      if (name === 'ReadableStream' && args[0] && isByteSource(args[0])) {
+        // A byte stream: its queue is measured in bytes, as Node.js's byte controller measures it.
+        const types = typeArguments(node, 1);
+        byteChunk = types[0];
+        constructor(types);
+        // The controller parameters of start and pull have the byte controller's type, so each
+        // enqueue is checked as a byte stream's.
+        for (const prop of args[0].properties) {
+          const fn = ts.isMethodDeclaration(prop) ? prop : ts.isPropertyAssignment(prop) && ts.isFunctionLike(prop.initializer) ? prop.initializer : undefined;
+          const [parameter] = fn?.parameters ?? [];
+          if (parameter && ['start', 'pull'].includes(prop.name?.getText(file))
+              && interfaceOf(checker.getTypeAtLocation(parameter)) !== 'ReadableByteStreamController') {
+            fail(parameter, 'the controller of a byte stream must have the type ReadableByteStreamController');
+          }
+        }
+        callbacks(name, args[0], false, types);
+        const size = `size: (chunk: ${types[0]}) => chunk.byteLength`;
+        const [, given] = args;
+        if (!given) insert(args[0].end, `, { ${size} }`);
+        else {
+          if (!ts.isObjectLiteralExpression(given) || given.properties.some(prop => !ts.isPropertyAssignment(prop)
+              || prop.name.getText(file) !== 'highWaterMark')) {
+            fail(given, 'the strategy of a byte stream must be an object literal with highWaterMark only, written in the call');
+          }
+          insert(given.getStart(file) + 1, `${size}${given.properties.length ? ',' : ''} `);
+        }
+        if (args.length > 2) fail(args[2], 'ReadableStream takes a source and a strategy');
+        for (const arg of args) ts.forEachChild(arg, visit);
+        return;
+      }
       if (name === 'ReadableStream' || name === 'WritableStream') {
         const types = typeArguments(node, 1);
         constructor(types);
@@ -545,11 +667,30 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       if (!chunk || anyIn(chunk)) fail(node, 'give ReadableStream.from its chunk type (ReadableStream.from<T>(...)); a stream of any is unsupported');
       const kind = iterableKind(checker.getTypeAtLocation(arg));
       if (!kind) {
-        fail(arg, 'ReadableStream.from takes an async generator (Node.js wraps other iterables in an async generator returning yield* iterable, which compiled async generators cannot write)');
+        fail(arg, 'ReadableStream.from takes an async generator, an array, a string, a Set, a Map or a sync generator (other iterables may run program code when Node.js gets their iterator)');
       }
       const text = typeText(chunk, node);
       list.push({ start: node.expression.getStart(file), end: node.typeArguments ? node.typeArguments.end + 1 : node.expression.end,
         text: `__tsrReadableStreamFrom<${text}>` });
+      if (kind === 'sync') {
+        // Node.js's wrapper: `(async function* () { return yield* syncIterable; }())`.
+        const helper = `__tsr_stream_from${adapters++}`;
+        const argType = checker.getTypeAtLocation(arg);
+        // What `yield*` gives back (a generator's return value) is awaited by the wrapper's
+        // `return`, which takes as many jobs for any value but a thenable as for `undefined`.
+        const returnType = (argType.aliasSymbol ?? argType.symbol)?.name === 'Generator'
+          ? checker.getTypeArguments(argType)[1] : undefined;
+        const parts = returnType ? returnType.isUnion() ? returnType.types : [returnType] : [];
+        if (parts.some(part => part.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || checker.getPropertyOfType(part, 'then'))) {
+          fail(arg, 'ReadableStream.from of a generator that may return a promise or another thenable is unsupported (the stream would wait for it)');
+        }
+        helpers.push(`async function* ${helper}(iterable: ${runtimeText(typeText(argType, node))}): AsyncGenerator<${text}, void, undefined> {
+  yield* iterable;
+  return undefined;
+}`);
+        insert(arg.getStart(file), `${helper}(`);
+        insert(arg.end, ')', 1);
+      }
       visit(arg);
       return;
     }
@@ -557,11 +698,19 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       const owner = interfaceOf(checker.getTypeAtLocation(node.expression));
       if (owner) {
         const member = node.name.text;
+        if (owner === 'ReadableByteStreamController' && member === 'byobRequest') fail(node.name, UNSUPPORTED.get('ReadableStreamBYOBRequest'));
         if (!MEMBERS[owner].includes(member)) fail(node.name, `${owner}.${member} is unsupported`);
         const call = node.parent;
         if (ts.isCallExpression(call) && call.expression === node) {
           if (owner === 'ReadableStream' && member === 'getReader' && call.arguments.length) {
-            fail(call, 'BYOB readers (getReader({ mode: \'byob\' })) are unsupported');
+            fail(call, `getReader({ mode: 'byob' }): ${UNSUPPORTED.get('ReadableStreamBYOBReader')}`);
+          }
+          if (owner === 'ReadableByteStreamController' && member === 'enqueue' && call.arguments[0]) enqueuedChunk(call.arguments[0]);
+          if (owner === 'ReadableStream' && member === 'tee' && byteStreams) {
+            const [chunk] = checker.getTypeArguments(checker.getTypeAtLocation(node.expression).getNonNullableType());
+            if (chunk && isUint8Array(chunk)) {
+              fail(call, 'tee of a stream of Uint8Array in a program with byte streams is unsupported (Node.js tees a byte stream with its own algorithm, which clones chunks and reads with BYOB readers)');
+            }
           }
           if (owner === 'ReadableStream' && (member === 'pipeTo' || member === 'pipeThrough')) pipeOptions(call.arguments[1]);
           // A transform stream (not a `{ readable, writable }` literal): its two sides.
