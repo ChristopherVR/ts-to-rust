@@ -5,6 +5,13 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Local arrays can have holes: array literals with elisions, `new Array(n)` without a fill, writes
+  past the end, `length` assignments and `delete a[i]`. Holes read as `undefined`, are not own
+  elements for `in` and `Object.hasOwn`, are skipped by `forEach`, `map` (which keeps them),
+  `filter`, `some`, `every`, `reduce`, `indexOf` and the like, sort last, and print as `null` in
+  JSON. `map` and the find family over a shared array their callback changes follow the
+  specification (holes in `map`'s result, `undefined` for removed elements), and a callback that
+  changes the array can take it as its third argument.
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend

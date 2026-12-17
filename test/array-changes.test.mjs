@@ -1,7 +1,7 @@
 // Array.prototype.splice, `new Array(n)` filled in order by a loop, `||` over values that may
 // be undefined, and Object.entries of dictionaries, compared with Node.
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 test('local array insertions and splice read all arguments before changing their receiver', async t => {
   await compareStrings(t, `
@@ -163,11 +163,4 @@ export function dictionaries(): string {
 
 test('splice, filled arrays, || and Object.entries match JavaScript', async t => {
   await compareStrings(t, SOURCE, ['splicing', 'filling', 'choosing', 'dictionaries']);
-});
-
-test('array changes outside the exact forms fail at conversion', async t => {
-  await rejects(t, [
-    ['holes read', "export function f(): number { const items: number[] = new Array(3); return items.length; }\n", /unsupported/u],
-    ['fill loop that skips', "export function f(): number { const items: number[] = new Array(3); for (let i = 0; i < 3; i++) { if (i === 1) continue; items[i] = i; } return items.length; }\n", /unsupported/u],
-  ]);
 });
