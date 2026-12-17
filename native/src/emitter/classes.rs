@@ -624,6 +624,11 @@ impl<'m> Emitter<'m> {
     /// into hierarchies on a cycle through suspended computations, or None when it holds none
     /// (or no hierarchy is on such a cycle): such values go in the frame of a promise
     /// callback, an async function or a generator (see `__tsr_object::Frame`).
+    /// Whether the program has objects on cycles through suspended computations.
+    pub(super) fn traces_suspended(&self) -> bool {
+        self.environments.suspended.borrow().is_some()
+    }
+
     pub(super) fn frame_trace(&self, ty: Scalar, value: &str) -> Option<Vec<String>> {
         let group = self.environments.suspended.borrow();
         self.trace_value(ty, value, group.as_ref()?, &mut Vec::new(), 0)

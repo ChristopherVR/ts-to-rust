@@ -8,6 +8,7 @@
 //! private copy read through a borrow, so it can never be returned or stored (JavaScript
 //! would share it). The frontend rejects captures of locals that change.
 
+use super::spills::EMPTY_FRAME;
 use super::{Emitter, Local, Loop, Rendered, Result, Scopes, invalid, returns_in_tail, visibility};
 use crate::ir::{Combinator, Expr, Item, Module, Scalar, Stmt};
 use std::cell::Cell;
@@ -160,10 +161,17 @@ impl Emitter<'_> {
                 owns,
             } => {
                 let promised = self.promise_of(*result)?;
-                let (prelude, mut inner, opening, framed) =
+                let (mut prelude, mut inner, opening, mut framed) =
                     self.framed_captures(body, scope, *owns, false, true)?;
                 let returns = if *adopt { promised } else { *result };
-                let text = self.body_text(body, &mut inner, returns, true, &opening)?;
+                let suspending = self.enter_suspending(body, &inner);
+                let text = self.body_text(body, &mut inner, returns, true, &opening);
+                if self.leave_suspending(suspending) && !framed {
+                    // A frame for the locals the body moves into it while it waits.
+                    prelude.push(EMPTY_FRAME.to_owned());
+                    framed = true;
+                }
+                let text = text?;
                 let spawn = if *adopt { "spawn_promise" } else { "spawn" };
                 // A framed async function's task traces its frame while it waits.
                 let (spawn, frame) = if framed {
@@ -188,29 +196,44 @@ impl Emitter<'_> {
                 } else {
                     self.expression_type(value, scope)?
                 };
+                let at = expr as *const Expr as usize;
+                // The body's locals move into its frame while it waits (see `spills`).
+                let spilled = |value: &str, wait: &str| {
+                    let suspend = format!("{ASYNC}::{wait}(__tsr_p).await");
+                    self.spilling(at, scope, Some(value), &suspend, "__tsr_r")
+                };
                 let (result, call) = match ty.promised() {
-                    Some(inner) => (
-                        inner,
-                        format!(
-                            "{ASYNC}::wait({}).await",
-                            self.expression(value, scope)?.rust
-                        ),
-                    ),
+                    Some(inner) => {
+                        let promise = self.expression(value, scope)?.rust;
+                        (
+                            inner,
+                            spilled(&promise, "wait")
+                                .unwrap_or_else(|| format!("{ASYNC}::wait({promise}).await")),
+                        )
+                    }
                     None if ty == Scalar::Void => {
                         let effect = if matches!(**value, Expr::Void) {
                             String::new()
                         } else {
                             format!("{}; ", self.expression(value, scope)?.rust)
                         };
-                        (ty, format!("{{ {effect}{ASYNC}::wait_value(()).await }}"))
+                        let suspend = format!("{ASYNC}::wait_value(()).await");
+                        let call = self
+                            .spilling(at, scope, None, &suspend, "__tsr_r")
+                            .map_or_else(
+                                || format!("{{ {effect}{suspend} }}"),
+                                |spilled| format!("{{ {effect}{spilled} }}"),
+                            );
+                        (ty, call)
                     }
-                    None => (
-                        ty,
-                        format!(
-                            "{ASYNC}::wait_value({}).await",
-                            self.owned_result(value, scope, ty)?
-                        ),
-                    ),
+                    None => {
+                        let owned = self.owned_result(value, scope, ty)?;
+                        (
+                            ty,
+                            spilled(&owned, "wait_value")
+                                .unwrap_or_else(|| format!("{ASYNC}::wait_value({owned}).await")),
+                        )
+                    }
                 };
                 let rust = if propagate {
                     self.must_propagate(&call)?

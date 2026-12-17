@@ -5,9 +5,10 @@
     // follows its fulfilled value. A pending promise also passes what its reactions hold that
     // the collector can see: the frames of `then` and `finally` callbacks (the values they
     // captured), the promise a `then` settles, and the async function an `await` resumes,
-    // itself a node that passes its captured values and the promise it settles. Everything else
-    // (other reactions, observers, a rejection, an async function's locals) stays untraced, so
-    // the objects it reaches count as held from outside.
+    // itself a node that passes its captured values (with the locals it moved into its frame
+    // while it waits) and the promise it settles, and a combinator's reaction passes the promise
+    // the combinator settles. Everything else (other reactions, observers, a rejection, what a
+    // combinator gathered) stays untraced, so the objects it reaches count as held from outside.
 
     /// What one reaction of a pending promise holds that the collector traces.
     enum Held {
@@ -69,6 +70,13 @@
         frames.extend(more);
     }
 
+    /// What a combinator's reaction (`Promise.all`, `race`, `any`, `allSettled`) holds that the
+    /// collector traces: the promise it settles, which it holds once. What the combinator
+    /// gathered so far stays untraced.
+    fn settles<U: Clone + Send + 'static>(promise: &Promise<U>) -> Frames {
+        ::std::vec![held_promise(promise)]
+    }
+
     fn trace_held(held: &[Held], tracer: &mut super::__tsr_object::Tracer) {
         for held in held {
             match held {
@@ -84,6 +92,9 @@
     }
 
     fn held_promise<U: Clone + Send + 'static>(promise: &Promise<U>) -> Held {
+        // A collection may find it alive through another handle: dropping that one makes it a
+        // candidate again, as for a promise a traced value holds.
+        let _ = promise.0.rebuffer.set(rebuffer::<U>);
         let node: ::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync> =
             Arc::downgrade(&promise.0) as ::std::sync::Weak<Shared<U>>;
         Held::Node(node)
@@ -172,6 +183,7 @@
     }
 
     fn task_target<T: Clone + Send + 'static>(promise: &Promise<T>) -> Settles {
+        let _ = promise.0.rebuffer.set(rebuffer::<T>);
         Arc::downgrade(&promise.0) as ::std::sync::Weak<Shared<T>>
     }
 
@@ -320,7 +332,18 @@
 
     fn rebuffer<T: Clone + Send + 'static>(node: &Arc<Shared<T>>) {
         use super::__tsr_object::Erased as _;
-        if Arc::strong_count(node) > 1 && node.buffer_once() {
+        // A settled promise whose value the collector does not trace leads nowhere: as a
+        // candidate it would only be found alive, and lose its turn before what holds it
+        // (traced later in the same collection) could give it a hook.
+        let leads = match node.inner.try_lock() {
+            Ok(inner) => match inner.state {
+                State::Pending(_) => true,
+                State::Fulfilled(_) => inner.hook.is_some(),
+                State::Rejected(_) => false,
+            },
+            Err(_) => true,
+        };
+        if leads && Arc::strong_count(node) > 1 && node.buffer_once() {
             let node: Arc<dyn super::__tsr_object::Erased> = node.clone();
             super::__tsr_object::candidate(Arc::downgrade(&node));
         }
