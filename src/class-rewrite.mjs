@@ -741,7 +741,7 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   // Classes used as constructor values become objects of generated classes (src/constructor-values.mjs).
   // The rewrite is plain TypeScript with the same behavior, which the modules loading at compile
   // time run too.
-  if (classValues && lowerConstructorValues({ program, checker, files, fail, edits, fresh })) {
+  if (classValues && lowerConstructorValues({ program, checker, files, entry, fail, edits, fresh })) {
     const sources = new Map(originals ?? [...files].map(file => [file.fileName, file.text]));
     for (const [file, list] of edits) {
       if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
