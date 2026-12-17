@@ -222,3 +222,21 @@ export function h(): string {
 }`, /comparing function values is unsupported, other than two names/u],
   ]);
 });
+
+test('instanceof Error of an optional Error is false when it is missing', async t => {
+  await compareStrings(t, `
+function pick(n: number): Error | undefined {
+  return n === 0 ? undefined : n === 1 ? new TypeError('t') : new Error('m');
+}
+function nul(n: number): Error | null { return n === 0 ? null : new RangeError('x'); }
+export function optionalInstanceof(): string {
+  const out: string[] = [];
+  for (let n = 0; n < 3; n++) {
+    const e = pick(n);
+    const f = nul(n);
+    out.push(String(e instanceof Error) + String(e instanceof TypeError) + String(f instanceof Error) + String(f instanceof RangeError));
+  }
+  return out.join(' ');
+}
+`, ['optionalInstanceof']);
+});

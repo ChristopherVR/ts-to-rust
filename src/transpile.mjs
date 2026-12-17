@@ -24664,6 +24664,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return afterImport(right, locals, test);
       }) };
     }
+    // An optional error (`Error | undefined`, `Error | null`): `undefined instanceof C` is false,
+    // and a present error is tested as a caught one is.
+    const leftType = safeValueType(typeAt(node.left));
+    if ((nullishOf(leftType) ?? definedOf(leftType)) === 'error') {
+      const errors = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError',
+        'SuppressedError', 'DOMException'];
+      const builtinName = ts.isIdentifier(right) && errors.includes(right.text) && builtin(right) && right.text;
+      const info = !builtinName && (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
+      if (!builtinName && !info) fail(node.right, 'instanceof on an error requires an error class');
+      const value = expression(node.left, locals);
+      const test = ir => builtinName === 'Error' ? { kind: 'errorpart', value: ir, part: 'iserror' }
+        : withReason(ir, name => builtinName ? { kind: 'caughtis', name, builtin: builtinName }
+          : info.generic ? [...info.instances.values()].map(instance => ({ kind: 'caughtis', name, class: instance.name }))
+            .reduce((left, right) => ({ kind: 'binary', op: '||', left, right }), FALSE)
+          : afterImport(right, locals, { kind: 'caughtis', name, class: info.name }));
+      return presentTest(value, value.type, test);
+    }
     if (host.isBlobConstructor(right)) return builtinInstanceTest(node.left, 'Blob', locals);
     if (ts.isIdentifier(right) && (['Date', 'RegExp', 'Map', 'Set', 'Array', 'ArrayBuffer', 'DataView', 'Promise'].includes(right.text)
         || TYPED_ARRAYS.has(right.text)) && builtin(right)) return builtinInstanceTest(node.left, right.text, locals);
