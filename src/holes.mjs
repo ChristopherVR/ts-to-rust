@@ -592,8 +592,9 @@ export function createHoles(ctx) {
     }
     if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'length') {
       const access = outermost(parent);
-      return ts.isBinaryExpression(access.parent) && access.parent.left === access && ts.isAssignmentOperator(access.parent.operatorToken.kind)
-        || isIncrement(access.parent);
+      // (A change that only shortens it, src/array-bounds.mjs, leaves none.)
+      return (ts.isBinaryExpression(access.parent) && access.parent.left === access && ts.isAssignmentOperator(access.parent.operatorToken.kind)
+        || isIncrement(access.parent)) && (fromPackage(use) || !bounds.shortens(access.parent));
     }
     return false;
   }
