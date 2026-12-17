@@ -3310,6 +3310,7 @@ declare function __tsrResponseHasBody(response: Response): boolean;
 declare function __tsrResponseBodyBytes(response: Response): Uint8Array;
 declare function __tsrResponseMimeType(response: Response): string;
 declare function __tsrBodyBlobOf(bytes: Uint8Array, type: string): Blob;
+declare function __tsrBodyArrayBufferOf(bytes: Uint8Array): ArrayBuffer; // @no-byob
 
 const __tsrMadeRequests: Map<number, __TsrMadeBody> = new Map<number, __TsrMadeBody>();
 const __tsrMadeResponses: Map<number, __TsrMadeBody> = new Map<number, __TsrMadeBody>();
@@ -3477,11 +3478,13 @@ function __tsrBodyJson(body: __TsrMadeBody): Promise<unknown> {
 }
 
 function __tsrBodyArrayBuffer(body: __TsrMadeBody): Promise<ArrayBuffer> {
-  return __tsrBodyConsume<ArrayBuffer>(body, (bytes: Uint8Array<ArrayBuffer>): ArrayBuffer => bytes.buffer);
+  // (Without views an ArrayBuffer is its bytes.)
+  return __tsrBodyConsume<ArrayBuffer>(body, (bytes: Uint8Array<ArrayBuffer>): ArrayBuffer => __tsrBodyArrayBufferOf(bytes)); // @no-byob
+  return __tsrBodyConsume<ArrayBuffer>(body, (bytes: Uint8Array<ArrayBuffer>): ArrayBuffer => bytes.buffer); // @byob
 }
 
 function __tsrBodyBytes(body: __TsrMadeBody): Promise<Uint8Array<ArrayBuffer>> {
-  return __tsrBodyConsume<Uint8Array<ArrayBuffer>>(body, (bytes: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> => bytes);
+  return __tsrBodyConsume<Uint8Array<ArrayBuffer>>(body, (bytes: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> => new Uint8Array(bytes));
 }
 
 function __tsrBodyBlob(body: __TsrMadeBody, type: string): Promise<Blob> {
@@ -3592,4 +3595,25 @@ async function __tsrResponseHostBytes(response: Response): Promise<Uint8Array<Ar
 function __tsrResponseBlob(response: Response): Promise<Blob> {
   const body = __tsrMadeResponses.get(__tsrResponseId(response));
   return body !== undefined ? __tsrBodyBlob(body, __tsrResponseMimeType(response)) : __tsrResponseConsume(response).blob();
+}
+
+// `fetch(request, init)`: undici's Request constructor, run by fetch, rejects a body the init
+// does not replace once it is unusable, and otherwise pipes it through an identity TransformStream, which locks and
+// disturbs it at once. The host sends the bytes it keeps.
+function __tsrFetchRequest(request: Request, initBody: boolean, send: (request: Request) => Promise<Response>): Promise<Response> {
+  const body = __tsrRequestRecord(request);
+  const stream = body._stream;
+  if (!initBody && stream !== null) {
+    if (__tsrBodyUnusable(body)) {
+      const error = new TypeError('Cannot construct a Request with a Request object that has already been used.');
+      // (undici's rejected promise passes through Node.js's async `fetch`; test/request-bodies
+      // compares the job its rejection settles in.)
+      return Promise.reject<Response>(error).then((response: Response): Response => response);
+    }
+    const identity = new __TsrTransformStream<__TsrBodyChunk, __TsrBodyChunk>({
+      transformSync: (chunk: __TsrBodyChunk, controller: __TsrTransformStreamDefaultController<__TsrBodyChunk>): void => controller.enqueue(chunk),
+    });
+    stream._pipeThroughStream<__TsrBodyChunk>(identity);
+  }
+  return send(request);
 }

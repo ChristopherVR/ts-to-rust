@@ -251,18 +251,40 @@ export async function byob(): Promise<string> {
   const request = new Request('http://example.com/', { method: 'POST', body: 'abcdef' });
   ticker(10);
   const reader = request.body!.getReader({ mode: 'byob' });
-  reader.read(new Uint8Array(4)).then((r) => { log.push('a ' + String(r.done) + ' ' + String(r.value?.length)); });
-  reader.read(new Uint8Array(4)).then((r) => { log.push('b ' + String(r.done) + ' ' + String(r.value?.length)); });
-  reader.read(new Uint8Array(4)).then((r) => { log.push('c ' + String(r.done) + ' ' + String(r.value?.length)); });
+  reader.read(new Uint8Array(4)).then((r) => { log.push('a ' + String(r.done) + ' ' + String(r.value === undefined ? -1 : r.value.length)); });
+  reader.read(new Uint8Array(4)).then((r) => { log.push('b ' + String(r.done) + ' ' + String(r.value === undefined ? -1 : r.value.length)); });
+  reader.read(new Uint8Array(4)).then((r) => { log.push('c ' + String(r.done) + ' ' + String(r.value === undefined ? -1 : r.value.length)); });
   const late = new Response('xy');
   await Promise.resolve();
   const lateReader = late.body!.getReader({ mode: 'byob' });
-  lateReader.read(new Uint8Array(8)).then((r) => { log.push('late ' + String(r.done) + ' ' + String(r.value?.length)); });
-  lateReader.read(new Uint8Array(8)).then((r) => { log.push('late2 ' + String(r.done) + ' ' + String(r.value?.length)); });
+  lateReader.read(new Uint8Array(8)).then((r) => { log.push('late ' + String(r.done) + ' ' + String(r.value === undefined ? -1 : r.value.length)); });
+  lateReader.read(new Uint8Array(8)).then((r) => { log.push('late2 ' + String(r.done) + ' ' + String(r.value === undefined ? -1 : r.value.length)); });
   const empty = new Response('');
   const emptyReader = empty.body!.getReader({ mode: 'byob' });
-  emptyReader.read(new Uint8Array(8)).then((r) => { log.push('empty ' + String(r.done) + ' ' + String(r.value?.length)); });
+  emptyReader.read(new Uint8Array(8)).then((r) => { log.push('empty ' + String(r.done) + ' ' + String(r.value === undefined ? -1 : r.value.length)); });
   await settle();
+  return log.join(',');
+}
+`);
+});
+
+// fetch(request) runs undici's Request constructor: an unusable body rejects (two jobs later),
+// a usable one is piped through an identity TransformStream, locked and disturbed at once.
+test('fetch of a request the program made checks and pipes its body as undici does', async t => {
+  await matchesNode(t, `const log: string[] = [];
+function ticker(n: number): void { let p: Promise<void> = Promise.resolve(); for (let i = 0; i < n; i++) { const k = i; p = p.then(() => { log.push('t' + String(k)); }); } }
+export async function fetched(): Promise<string> {
+  const used = new Request('http://127.0.0.1:1/', { method: 'POST', body: 'x' });
+  await used.text();
+  ticker(6);
+  fetch(used).then(() => { log.push('sent'); }, (error: unknown) => { log.push('rejected ' + String(error)); });
+  const fresh = new Request('http://127.0.0.1:1/', { method: 'POST', body: 'y' });
+  fetch(fresh).then(() => {}, () => {});
+  log.push(String(fresh.bodyUsed), String(fresh.body!.locked));
+  const replaced = new Request('http://127.0.0.1:1/', { method: 'POST', body: 'z' });
+  fetch(replaced, { method: 'PUT', body: 'w' }).then(() => {}, () => {});
+  log.push(String(replaced.bodyUsed), String(replaced.body!.locked));
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
   return log.join(',');
 }
 `);
@@ -283,8 +305,8 @@ test('bodies the runtime cannot build as undici does fail at conversion', async 
       /the init of a Response with a stream body must not run code/u],
     ['a duplex other than the literal', `export function f(s: ReadableStream<Uint8Array<ArrayBuffer>>, d: 'half'): boolean { return new Request(${url}, { method: 'POST', body: s, duplex: d } as RequestInit).body === null; }`,
       /RequestInit\.duplex must be the literal 'half'/u],
-    ['fetch of a request', `export async function f(): Promise<boolean> { const r = new Request(${url}, { method: 'POST', body: 'x' }); await fetch(r); return r.body === null; }`,
-      /fetch\(request\) is unsupported in a program that reads bodies as streams/u],
+    ['fetch of a request beside a request with a stream body', `export async function f(s: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<boolean> { const r = new Request(${url}, { method: 'POST', body: 'x' }); const q = new Request(${url}, { method: 'POST', body: s, duplex: 'half' } as RequestInit); await fetch(r); return q.body === null; }`,
+      /fetch\(request\) is unsupported in a program that makes a request with a stream body/u],
     ['a request made from a request', `export function f(): boolean { const r = new Request(${url}, { method: 'POST', body: 'x' }); return new Request(r).body === null; }`,
       /new Request\(request\) is unsupported in a program that reads bodies as streams/u],
     ['a Blob body in an init made apart', `const init: RequestInit = { method: 'POST', body: new Blob(['x']) };\nexport function f(): boolean { return new Request(${url}, init).body === null; }`,

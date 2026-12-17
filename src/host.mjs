@@ -1428,6 +1428,7 @@ export function createHost(ctx) {
     ['__tsrResponseMimeType', ['response.mimeType', ['host<response>'], 'text']],
     ['__tsrRequestId', ['request.id', ['host<request>'], 'f64']],
     ['__tsrEmptyBody', ['fetch.empty', [], 'typed<u8>']],
+    ['__tsrBodyArrayBufferOf', ['fetch.bytesBuffer', ['bytes'], 'typed<u8>']],
     ['__tsrBodyBlobOf', ['fetch.blobOf', ['bytes', 'text'], 'host<blob>']],
     ['__tsrRequestHasBody', ['request.hasBody', ['host<request>'], 'bool']],
     ['__tsrRequestBodyBytes', ['request.bodyBytes', ['host<request>'], 'typed<u8>']],

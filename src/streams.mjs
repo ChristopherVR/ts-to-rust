@@ -26,12 +26,15 @@
 // (without the BYOB part), sources of the standard library's types (`UnderlyingDefaultSource`,
 // which do not say which callbacks return promises), callbacks of object literals that use
 // `this`, ReadableStream.from of iterables other than async generators, arrays, strings, Sets,
-// Maps, sync generators, streams and objects of a class with an iterator method, transferring
-// streams, and `request.body`.
+// Maps, sync generators, streams and objects of a class with an iterator method, and
+// transferring streams.
 //
 // `response.body` in such a program is a byte stream of the runtime (its fetch part, made as
 // undici makes the body), and the response's other body members (`bodyUsed`, `clone`, `text`,
-// ...) go through the runtime first, so they see that stream's state.
+// ...) go through the runtime first, so they see that stream's state. A program reading
+// `request.body`, or reading `response.body` and making requests or responses, gets the runtime
+// too; the requests and responses such a program makes get bodies of the runtime, made as
+// undici's extractBody makes them (Blob and FormData bodies fail at conversion).
 import { readFileSync } from 'node:fs';
 import { dirname, relative } from 'node:path';
 import ts from 'typescript';
@@ -247,6 +250,20 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
     return libraryOnly(program, symbol);
   };
+  // A response `fetch` gave: a const initialized by `await fetch(...)` (whose clone needs no tee).
+  const fetched = node => {
+    node = ts.skipOuterExpressions(node);
+    if (!ts.isIdentifier(node)) return false;
+    const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
+        || !(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const)) return false;
+    let init = ts.skipOuterExpressions(declaration.initializer);
+    if (ts.isAwaitExpression(init)) init = ts.skipOuterExpressions(init.expression);
+    return ts.isCallExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === 'fetch';
+  };
+  // `fetch(request, init?)`.
+  const sentRequest = node => ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'fetch'
+    && node.arguments[0] && !ts.isSpreadElement(node.arguments[0]) && fetchOwner(node.arguments[0]) === 'Request';
   const construction = node => {
     if (ts.isNewExpression(node) && (libraryClass(node.expression, 'Request') || libraryClass(node.expression, 'Response'))) {
       return node.expression.text;
@@ -285,8 +302,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       }
       if (!file.isDeclarationFile && construction(node)) made.push(node);
       // `fetch(request)` sends the request's body (undici pipes it through a TransformStream).
-      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'fetch'
-          && node.arguments[0] && fetchOwner(node.arguments[0]) === 'Request') sent ??= node.arguments[0];
+      if (sentRequest(node)) sent ??= node.arguments[0];
       // A RequestInit made apart from the request it is given to: its body is not seen there.
       let user = node.parent;
       while (user && (ts.isParenthesizedExpression(user) || ts.isAsExpression(user) || ts.isSatisfiesExpression(user))) user = user.parent;
@@ -307,8 +323,17 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
   // makes are the runtime's (its fetch part).
   if (!constructs && !requestBody && !(bodies && made.length)) return false;
   const fetchPart = Boolean(bodies || requestBody || made.length);
-  if (made.length && sent) {
-    fail(sent, 'fetch(request) is unsupported in a program that reads bodies as streams: undici pipes the request\'s body through a TransformStream; pass the URL and an init');
+  // `fetch(request)`: the runtime checks and pipes the body as undici does, and the host sends
+  // the bytes it keeps, which a stream body does not have.
+  const streamRequest = made.find(node => {
+    if (construction(node) !== 'Request') return false;
+    const literal = node.arguments?.[1] && ts.skipOuterExpressions(node.arguments[1]);
+    const body = literal && ts.isObjectLiteralExpression(literal) ? literal.properties.find(prop => prop.name?.getText() === 'body') : undefined;
+    const value = body && (ts.isPropertyAssignment(body) ? body.initializer : ts.isShorthandPropertyAssignment(body) ? body.name : undefined);
+    return Boolean(value && interfaceOf(checker.getTypeAtLocation(value).getNonNullableType()) === 'ReadableStream');
+  });
+  if (made.length && sent && streamRequest) {
+    fail(sent, 'fetch(request) is unsupported in a program that makes a request with a stream body and reads bodies as streams: the host sends the bytes it keeps, which a stream body does not have; pass the URL and an init');
   }
   if (made.length && apartInit) {
     fail(apartInit, 'a Blob or FormData body in a RequestInit made apart from its request is unsupported in a program that reads bodies as streams');
@@ -331,7 +356,8 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
         if (owner === 'ReadableByteStreamController' && member === 'byobRequest') byob = true;
         if (owner === 'ReadableStream' && member === 'getReader' && ts.isCallExpression(node.parent) && node.parent.arguments.length) byob = true;
         // A clone of a body the program made tees its stream, as a byte stream.
-        if (member === 'clone' && made.length && fetchOwner(node.expression) && ts.isCallExpression(node.parent)) byob = true;
+        if (member === 'clone' && made.length && fetchOwner(node.expression) && ts.isCallExpression(node.parent)
+            && !fetched(node.expression)) byob = true;
         if (owner === 'ReadableStream' && member === 'tee' && byteStreams) {
           const [chunk] = checker.getTypeArguments(checker.getTypeAtLocation(node.expression).getNonNullableType());
           if (chunk?.symbol?.name === 'Uint8Array' && libraryOnly(program, chunk.symbol)) byob = true;
@@ -370,7 +396,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       if (file.isDeclarationFile || users.has(file)) continue;
       (function visit(node) {
         if (users.has(file)) return;
-        if (responseMember(node) || construction(node)) users.add(file);
+        if (responseMember(node) || construction(node) || sentRequest(node)) users.add(file);
         ts.forEachChild(node, visit);
       })(file);
     }
@@ -946,24 +972,26 @@ async function* ${helper}_wrap(iterator: ${runtimeText(typeText(iterator, node))
     }
     if (!first || bodyKind(first) !== 'stream') return wrap('__tsrResponseMade');
     // undici checks a stream body before the init: an init that cannot run code keeps the order.
-    if (literal) (function pure(part) {
-      if (ts.isObjectLiteralExpression(part) || ts.isArrayLiteralExpression(part) || ts.isParenthesizedExpression(part)
-          || ts.isAsExpression(part) || ts.isPropertyAssignment(part) || ts.isLiteralExpression(part)
-          || ts.isIdentifier(part) || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(part.kind)
-          || ts.isPrefixUnaryExpression(part) && ts.isNumericLiteral(part.operand)) {
-        part.forEachChild(child => {
-          if (!ts.isTypeNode(child)) pure(child);
-        });
-        return;
-      }
-      if (ts.isShorthandPropertyAssignment(part)) return;
-      fail(part, `the init of a Response with a stream body must not run code (literals and names only) ${where}: undici checks the stream before reading the init`);
-    })(literal);
+    if (literal) pureInit(literal, `the init of a Response with a stream body must not run code (literals and names only) ${where}: undici checks the stream before reading the init`);
     insert(node.getStart(file), '__tsrResponseStream((__tsr_hold) => ');
     insert(first.getStart(file), '(__tsr_hold(');
     insert(first.end, '), __tsrEmptyBody())', 1);
     insert(node.end, ')', 2);
   };
+  // An init that cannot run code (literals and names only), so reading it later is not seen.
+  const pureInit = (literal, message) => (function pure(part) {
+    if (ts.isObjectLiteralExpression(part) || ts.isArrayLiteralExpression(part) || ts.isParenthesizedExpression(part)
+        || ts.isAsExpression(part) || ts.isPropertyAssignment(part) || ts.isLiteralExpression(part)
+        || ts.isIdentifier(part) || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(part.kind)
+        || ts.isPrefixUnaryExpression(part) && ts.isNumericLiteral(part.operand)) {
+      part.forEachChild(child => {
+        if (!ts.isTypeNode(child)) pure(child);
+      });
+      return;
+    }
+    if (ts.isShorthandPropertyAssignment(part)) return;
+    fail(part, message);
+  })(literal);
   // What a body is to the runtime: a stream, or bytes the host encodes (a string,
   // URLSearchParams, a BufferSource, or none).
   const bodyKind = value => {
@@ -1185,6 +1213,28 @@ async function* ${helper}_wrap(iterator: ${runtimeText(typeText(iterator, node))
       const end = name === 'body' || name === 'bodyUsed' ? node.end : node.parent.end;
       list.push({ start: node.expression.end, end, text: json ? ') as Promise<any>)' : ')' });
       visit(node.expression);
+      return;
+    }
+    if (fetchPart && made.length && sentRequest(node)) {
+      // `__tsrFetchRequest(request, initBody, (__tsr_request) => fetch(__tsr_request, init))`:
+      // undici's Request constructor, inside fetch, checks and pipes a body the init does not
+      // replace; the init is read after that check, so it must not run code.
+      const [request, init] = node.arguments;
+      const literal = init && ts.skipOuterExpressions(init);
+      let initBody = false;
+      if (literal && !(ts.isIdentifier(literal) && literal.text === 'undefined')) {
+        if (!ts.isObjectLiteralExpression(literal)) fail(init, 'fetch(request, init) takes an init written as an object literal in a program that reads bodies as streams');
+        const body = literal.properties.find(prop => prop.name?.getText(file) === 'body');
+        const value = body && (ts.isPropertyAssignment(body) ? ts.skipOuterExpressions(body.initializer) : body);
+        initBody = Boolean(value && !(value.kind === K.NullKeyword || ts.isIdentifier(value) && value.text === 'undefined'));
+        // (An init with a body replaces the request's, which undici then leaves alone.)
+        if (!initBody) pureInit(literal, 'the init of fetch(request, init) must not run code (literals and names only) in a program that reads bodies as streams: undici checks the request\'s body before reading the init');
+      }
+      list.push({ start: node.getStart(file), end: request.getStart(file), text: '__tsrFetchRequest(' });
+      const rest = init ? init.getStart(file) : node.end - 1;
+      list.push({ start: request.end, end: rest, text: `, ${initBody}, (__tsr_request) => fetch(__tsr_request${init ? ', ' : ''}` });
+      insert(node.end, ')', 2);
+      ts.forEachChild(node, visit);
       return;
     }
     const madeKind = fetchPart ? construction(node) : undefined;

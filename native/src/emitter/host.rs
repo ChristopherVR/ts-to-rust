@@ -1302,6 +1302,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "fetch.bytesBuffer",
+        FETCH,
+        "bytes_buffer",
+        None,
+        [Bytes],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
         "fetch.blobOf",
         FETCH,
         "blob_of",

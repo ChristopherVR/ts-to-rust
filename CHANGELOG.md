@@ -5,6 +5,14 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- `request.body` compiles. In a program that reads it (or reads `response.body`, or constructs
+  streams, and makes requests or responses), the bodies of the requests and responses it makes are
+  byte streams of the streams runtime, made as undici's `extractBody` makes them: a string,
+  `URLSearchParams` or `Uint8Array` body is one chunk closed by a microtask, and a
+  `ReadableStream` body is that stream (`duplex: 'half'` required for a request). `bodyUsed`,
+  `text()`, `json()`, `arrayBuffer()`, `bytes()`, `blob()`, `clone()` and `tee()` follow undici,
+  job for job, with its errors, and `fetch(request)` checks and pipes the body as undici does.
+  `Blob` and `FormData` bodies and `new Request(request)` fail at conversion in such a program.
 - More decorators compile. A class decorator may return another module-level class
   (`return Fallback;`): the decorated class's name then names that class everywhere, as in
   JavaScript. A class decorator may apply a mixin to its target (`return wrap(target);`).

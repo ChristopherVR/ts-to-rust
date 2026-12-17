@@ -777,6 +777,12 @@ pub mod __tsr_host_fetch {
         units(&media_type)
     }
 
+    /// `arrayBuffer()` of a body the streams runtime read, in a program without views (whose
+    /// ArrayBuffer is its bytes).
+    pub fn bytes_buffer(bytes: &[u8]) -> Vec<u8> {
+        bytes.to_vec()
+    }
+
     /// `blob()` of a body the streams runtime read: its bytes, typed with the MIME type.
     pub fn blob_of(bytes: &[u8], media_type: &[u16]) -> super::__tsr_host_blob::Blob {
         super::__tsr_host_blob::build(
