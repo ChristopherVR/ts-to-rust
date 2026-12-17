@@ -157,7 +157,6 @@ test('inline and cached fatal/replacement decoders preserve JS results and error
 test('unsupported decoder behavior fails without replacing valid native source', async t => {
   for (const [label, setup, expression, expected] of [
     ['decode options object', 'const options = { stream: true };', "new TextDecoder('utf-8').decode(bytes, options)", /options must be an object literal/u],
-    ['ICU label', '', "new TextDecoder('iso-2022-jp').decode(bytes)", /iso-2022-jp encoding is not supported by the host layer/u],
     ['unknown label', '', "new TextDecoder('utf-7').decode(bytes)", /"utf-7" encoding is not supported/u],
     ['options object', 'const options = { fatal: true };', "new TextDecoder('utf-8', options).decode(bytes)", /options must be an object literal/u],
     ['shadow constructor', 'declare class TextDecoder { decode(bytes: Uint8Array): string; }', 'new TextDecoder().decode(bytes)', /unsupported class modifier: declare/u],

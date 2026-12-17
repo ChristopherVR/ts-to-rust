@@ -3069,6 +3069,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "util.deepCycles",
+        ASYNC,
+        "deep_cycles",
+        None,
+        [Bool],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
         "util.unsupported",
         ASYNC,
         "unsupported",

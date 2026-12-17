@@ -75,6 +75,7 @@ const CONCRETE = new Set([...Object.values(TYPE_CHECKS).flatMap(([names]) => nam
 export const hasNodeUtil = text => /\bfrom\s*['"](?:node:)?util['"]|require\s*\(\s*['"](?:node:)?util['"]/u.test(text);
 
 const TYPE_FLAGS = ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType;
+const OBJECT_MEMBERS = 'the members of a set or the keys of a map are objects, which Node.js matches deeply rather than by identity';
 
 export function lowerNodeUtil({ program, checker, files, fail, edits }) {
   let changed = false;
@@ -83,11 +84,225 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
   // The functions callbackified calls make, numbered across the program (a file whose only
   // import was node:util is a script once it is gone, so the names must not clash).
   let callbackifies = 0;
+  // The files whose deep comparisons share a memo type (`memoDeepEqual`), numbered across the
+  // program.
+  let memoFiles = 0;
+  // Whether a comparison can meet a cycle (`deepCycles`), once known.
+  let cycles;
   for (const file of files) {
     if (!hasNodeUtil(file.text) || program.isSourceFileDefaultLibrary(file) || file.isDeclarationFile) continue;
     if (lowerFile(file)) changed = true;
   }
   return changed;
+
+  // The parts of a comparison `isDeepStrictEqual` makes that its argument types decide (see
+  // `deepEqual` below), for the call `call`.
+  function deepTools(call) {
+    const unsupported = (why = 'its values are of types compiled code cannot compare as Node.js does') =>
+      fail(call, `util.isDeepStrictEqual of these values is unsupported: ${why}`);
+    const text = type => checker.typeToString(type, call, TYPE_FLAGS);
+    const library = type => {
+      const declarations = (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
+      return declarations.length > 0 && declarations.every(decl => decl.getSourceFile().isDeclarationFile);
+    };
+    const nameOf = type => (type.symbol ?? type.aliasSymbol)?.name;
+    const typeArguments = type => type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [];
+    // The kind of value a type holds, or undefined for one this does not compare.
+    const kindOf = type => {
+      if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return undefined;
+      const parts = type.isUnion() ? type.types : [type];
+      const nullish = parts.filter(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void));
+      if (nullish.length && nullish.length < parts.length) return 'nullable';
+      for (const [kind, flags] of [['number', ts.TypeFlags.NumberLike], ['string', ts.TypeFlags.StringLike],
+        ['boolean', ts.TypeFlags.BooleanLike], ['bigint', ts.TypeFlags.BigIntLike], ['symbol', ts.TypeFlags.ESSymbolLike]]) {
+        if (parts.every(part => part.flags & flags)) return kind;
+      }
+      if (type.isUnion() || !(type.flags & ts.TypeFlags.Object)) return undefined;
+      if (checker.isArrayType(type) || checker.isTupleType(type)) return 'array';
+      if (checker.getIndexInfoOfType(type, ts.IndexKind.String) && !type.getProperties().length
+          && !type.getCallSignatures().length) return 'dict';
+      if (library(type)) {
+        const name = nameOf(type);
+        if (name === 'Date') return 'date';
+        if (name === 'Map' || name === 'ReadonlyMap') return 'map';
+        if (name === 'Set' || name === 'ReadonlySet') return 'set';
+        if (TYPED_ARRAYS.includes(name)) return 'typed';
+        return undefined;
+      }
+      if (type.symbol && type.symbol.flags & ts.SymbolFlags.Class) return 'class';
+      if (type.getCallSignatures().length || type.getConstructSignatures().length) return undefined;
+      if (checker.getIndexInfoOfType(type, ts.IndexKind.String)) return type.getProperties().length ? undefined : 'dict';
+      if (checker.getIndexInfoOfType(type, ts.IndexKind.Number)) return undefined;
+      return 'record';
+    };
+    // The own fields of a class instance type JavaScript enumerates: its property
+    // declarations and parameter properties (not methods, accessors or #private fields).
+    const ownFields = type => type.getProperties().filter(property => {
+      const declaration = property.valueDeclaration;
+      if (!declaration || ts.isPrivateIdentifier(declaration.name ?? declaration)) return false;
+      if (declaration.modifiers?.some(modifier => modifier.kind === K.StaticKeyword || modifier.kind === K.DeclareKeyword)) return false;
+      return ts.isPropertyDeclaration(declaration) || ts.isParameter(declaration);
+    });
+    // The classes of the program that extend `symbol`'s class, deepest first.
+    const subclasses = symbol => {
+      const found = [];
+      for (const file of program.getSourceFiles()) {
+        if (file.isDeclarationFile || program.isSourceFileDefaultLibrary(file)) continue;
+        (function visit(node) {
+          if (ts.isClassLike(node)) {
+            const own = node.name ? checker.getSymbolAtLocation(node.name) : checker.getTypeAtLocation(node).symbol;
+            let depth = 0;
+            for (let base = checker.getDeclaredTypeOfSymbol(own); base;) {
+              const [next] = checker.getBaseTypes(base);
+              if (!next) break;
+              depth++;
+              const target = next.objectFlags & ts.ObjectFlags.Reference ? next.target : next;
+              if (target.symbol === symbol) { found.push({ symbol: own, depth }); break; }
+              base = target;
+            }
+          }
+          ts.forEachChild(node, visit);
+        })(file);
+      }
+      return found.sort((x, y) => y.depth - x.depth).map(entry => entry.symbol);
+    };
+    const access = (object, property) => /^[A-Za-z_$][\w$]*$/u.test(property.name)
+      ? `${object}.${property.name}` : unsupported(`the key ${property.name} is not a plain name`);
+    // Whether the class type `type` is `base` or extends it.
+    const derives = (type, base) => {
+      for (let current = type; current;) {
+        if ((current.target ?? current).symbol === (base.target ?? base).symbol) return true;
+        [current] = checker.getBaseTypes(current.target ?? current);
+      }
+      return false;
+    };
+    // Whether the members of a set (or keys of a map) of this type are primitives, which
+    // Node.js finds with `has` (it compares objects deeply, which the helpers do not).
+    const primitiveMembers = type => {
+      const primitive = ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike
+        | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.EnumLike;
+      return Boolean(type) && (type.isUnion() ? type.types : [type]).every(part => part.flags & primitive);
+    };
+    // The kind of a comparison of values of types `tx` and `ty`, and the types it compares
+    // (instances of a class and of a subclass compare as the base class's).
+    const resolvePair = (tx, ty) => {
+      const kind = [kindOf(tx), kindOf(ty)].includes('nullable') ? 'nullable' : kindOf(tx);
+      if (!kind || kind !== 'nullable' && kind !== kindOf(ty)) unsupported();
+      if (kind === 'class' && (tx.target ?? tx).symbol !== (ty.target ?? ty).symbol) {
+        if (derives(ty, tx)) ty = tx;
+        else if (derives(tx, ty)) tx = ty;
+        else unsupported('they are instances of different classes');
+      }
+      return { kind, tx, ty };
+    };
+    // The own fields of instances of the class type `type` in the order Node.js lists their keys
+    // (with class fields defined: from the base class on, each class's parameter properties,
+    // then its property declarations).
+    const classFields = type => {
+      const chain = [];
+      for (let current = checker.getDeclaredTypeOfSymbol((type.target ?? type).symbol); current;) {
+        chain.unshift(current);
+        const [next] = checker.getBaseTypes(current);
+        current = next && (next.objectFlags & ts.ObjectFlags.Reference ? next.target : next);
+      }
+      const names = [];
+      for (const declared of chain) {
+        const declaration = declared.symbol.valueDeclaration;
+        if (!declaration || !ts.isClassLike(declaration)) unsupported(`the class ${declared.symbol.name} has no declaration`);
+        const constructor = declaration.members.find(member => ts.isConstructorDeclaration(member) && member.body);
+        for (const parameter of constructor?.parameters ?? []) {
+          if (ts.isParameterPropertyDeclaration(parameter, constructor) && ts.isIdentifier(parameter.name)) names.push(parameter.name.text);
+        }
+        for (const member of declaration.members) {
+          if (!ts.isPropertyDeclaration(member) || ts.isPrivateIdentifier(member.name)) continue;
+          if (member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword || modifier.kind === K.DeclareKeyword)) continue;
+          if (!ts.isIdentifier(member.name)) unsupported(`the field ${member.name.getText()} is not a plain name`);
+          names.push(member.name.text);
+        }
+      }
+      const fields = ownFields(type);
+      return [...new Set(names)].map(name => fields.find(property => property.name === name)).filter(Boolean);
+    };
+    // The pairs of types a comparison of `pair` compares next.
+    const children = ({ kind, tx, ty }) => {
+      const fieldType = property => checker.getTypeOfSymbolAtLocation(property, call);
+      switch (kind) {
+        case 'nullable': return [[checker.getNonNullableType(tx), checker.getNonNullableType(ty)]];
+        case 'array': {
+          const element = type => checker.getIndexTypeOfType(type, ts.IndexKind.Number) ?? unsupported();
+          return [[element(tx), element(ty)]];
+        }
+        case 'class': {
+          const symbol = (tx.target ?? tx).symbol;
+          const types = [tx, ...subclasses(symbol).map(sub => checker.getDeclaredTypeOfSymbol(sub))];
+          return types.flatMap(type => ownFields(type).map(property => [fieldType(property), fieldType(property)]));
+        }
+        case 'record':
+          return tx.getProperties().map(property => {
+            const other = ty.getProperty(property.name);
+            return other ? [fieldType(property), fieldType(other)] : unsupported('they are objects of different types');
+          });
+        case 'dict':
+          return [[checker.getIndexTypeOfType(tx, ts.IndexKind.String), checker.getIndexTypeOfType(ty, ts.IndexKind.String)]];
+        case 'map': {
+          const [, vx] = typeArguments(tx);
+          const [, vy] = typeArguments(ty);
+          return vx && vy ? [[vx, vy]] : unsupported();
+        }
+        default:
+          return [];
+      }
+    };
+    return { unsupported, text, library, nameOf, typeArguments, kindOf, ownFields, subclasses, access, derives, primitiveMembers,
+      resolvePair, classFields, children };
+  }
+
+  // Whether some `isDeepStrictEqual` call of the program compares values whose types can refer to
+  // themselves. Node.js compares without looking for cycles until a comparison overflows the
+  // stack on one; from then on every comparison of the process uses its memo algorithm, whose
+  // answers differ when objects recur. Such a program compares with `memoDeepEqual`.
+  function deepCycles() {
+    if (cycles !== undefined) return cycles;
+    cycles = false;
+    const deepEqualCallee = callee => {
+      const name = ts.isIdentifier(callee) ? callee : ts.isPropertyAccessExpression(callee) ? callee.name : undefined;
+      if (!name || name.text !== 'isDeepStrictEqual') return false;
+      let symbol = checker.getSymbolAtLocation(name);
+      if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+      return Boolean(symbol?.declarations?.length) && symbol.declarations.every(decl => decl.getSourceFile().isDeclarationFile);
+    };
+    const recursive = call => {
+      const tools = deepTools(call);
+      const done = new Set();
+      const walk = (tx, ty, stack) => {
+        const pair = tools.resolvePair(tx, ty);
+        if (['number', 'string', 'boolean', 'bigint', 'symbol'].includes(pair.kind)) return false;
+        const key = `${pair.tx.id}|${pair.ty.id}`;
+        if (stack.has(key)) return true;
+        if (done.has(key)) return false;
+        stack.add(key);
+        const found = tools.children(pair).some(([cx, cy]) => walk(cx, cy, stack));
+        stack.delete(key);
+        done.add(key);
+        return found;
+      };
+      try {
+        return walk(checker.getTypeAtLocation(call.arguments[0]), checker.getTypeAtLocation(call.arguments[1]), new Set());
+      } catch {
+        // The comparison fails at conversion, with its own message.
+        return false;
+      }
+    };
+    for (const file of files) {
+      if (cycles || !hasNodeUtil(file.text) || program.isSourceFileDefaultLibrary(file) || file.isDeclarationFile) continue;
+      (function visit(node) {
+        if (cycles) return;
+        if (ts.isCallExpression(node) && node.arguments.length === 2 && deepEqualCallee(node.expression) && recursive(node)) cycles = true;
+        ts.forEachChild(node, visit);
+      })(file);
+    }
+    return cycles;
+  }
 
   function lowerFile(file) {
     // The util bindings: a named import is its function's path, a default or namespace import the
@@ -128,6 +343,10 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
     let helperCount = 0;
     // isDeepStrictEqual's generated functions comparing values of two types, by the pair of types.
     const generated = new Map();
+    // The memo comparisons of this file (`memoDeepEqual`): the kinds of objects whose identity
+    // the memo tracks (by a key, with their index and type), and the comparisons with an object
+    // pair stack (their index and types).
+    const memo = { suffix: undefined, kinds: new Map(), stacks: [], generated: new Map(), tops: 0 };
 
     // The util path a reference names (`['types', 'isDate']`), if it is one.
     const utilPath = node => {
@@ -171,10 +390,14 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
     if (ambient.has('format')) head.push('declare function __tsrUtilFormat(...args: any[]): string;');
     if (ambient.has('inspect')) head.push('declare function __tsrUtilInspect(value: any, options?: any): string;');
     if (ambient.has('unsupported')) head.push('declare function __tsrUnsupported(message: string): void;');
+    if (ambient.has('deepCycles')) {
+      head.push('declare function __tsrDeepCycles(on: boolean): boolean;', 'declare function __tsrSameObject(a: object, b: object): boolean;');
+    }
     if (ambient.has('deprecate')) {
       head.push('declare function __tsrDeprecationWarning(id: number, hasCode: boolean, message: string, code: string): void;');
     }
     if (head.length) list.push({ start: at, end: at, text: head.join('\n') + '\n', order: -1 });
+    if (memo.suffix !== undefined) finishMemo();
     if (helpers.length) list.push({ start: file.end, end: file.end, text: '\n' + helpers.join('\n') + '\n' });
     return true;
 
@@ -554,43 +777,8 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
     function deepEqual(call) {
       if (call.arguments.length !== 2) fail(call, 'util.isDeepStrictEqual takes two values');
       const [a, b] = call.arguments;
-      const unsupported = (why = 'its values are of types compiled code cannot compare as Node.js does') =>
-        fail(call, `util.isDeepStrictEqual of these values is unsupported: ${why}`);
-      const text = type => checker.typeToString(type, call, TYPE_FLAGS);
-      const library = type => {
-        const declarations = (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
-        return declarations.length > 0 && declarations.every(decl => decl.getSourceFile().isDeclarationFile);
-      };
-      const nameOf = type => (type.symbol ?? type.aliasSymbol)?.name;
-      const typeArguments = type => type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [];
-      // The kind of value a type holds, or undefined for one this does not compare.
-      const kindOf = type => {
-        if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return undefined;
-        const parts = type.isUnion() ? type.types : [type];
-        const nullish = parts.filter(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void));
-        if (nullish.length && nullish.length < parts.length) return 'nullable';
-        for (const [kind, flags] of [['number', ts.TypeFlags.NumberLike], ['string', ts.TypeFlags.StringLike],
-          ['boolean', ts.TypeFlags.BooleanLike], ['bigint', ts.TypeFlags.BigIntLike], ['symbol', ts.TypeFlags.ESSymbolLike]]) {
-          if (parts.every(part => part.flags & flags)) return kind;
-        }
-        if (type.isUnion() || !(type.flags & ts.TypeFlags.Object)) return undefined;
-        if (checker.isArrayType(type) || checker.isTupleType(type)) return 'array';
-        if (checker.getIndexInfoOfType(type, ts.IndexKind.String) && !type.getProperties().length
-            && !type.getCallSignatures().length) return 'dict';
-        if (library(type)) {
-          const name = nameOf(type);
-          if (name === 'Date') return 'date';
-          if (name === 'Map' || name === 'ReadonlyMap') return 'map';
-          if (name === 'Set' || name === 'ReadonlySet') return 'set';
-          if (TYPED_ARRAYS.includes(name)) return 'typed';
-          return undefined;
-        }
-        if (type.symbol && type.symbol.flags & ts.SymbolFlags.Class) return 'class';
-        if (type.getCallSignatures().length || type.getConstructSignatures().length) return undefined;
-        if (checker.getIndexInfoOfType(type, ts.IndexKind.String)) return type.getProperties().length ? undefined : 'dict';
-        if (checker.getIndexInfoOfType(type, ts.IndexKind.Number)) return undefined;
-        return 'record';
-      };
+      const { unsupported, text, library, nameOf, typeArguments, kindOf, ownFields, subclasses, access, derives, primitiveMembers } = deepTools(call);
+      if (deepCycles()) return memoDeepEqual(call);
       const inProgress = new Set();
       const helper = (tx, ty, kind, body) => {
         const key = `${tx.id}|${ty.id}`;
@@ -600,48 +788,6 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
         const lines = body(name);
         helpers.push(`function ${name}(a: ${text(tx)}, b: ${text(ty)}): boolean {\n${lines.map(line => '  ' + line).join('\n')}\n}`);
         return name;
-      };
-      // The own fields of a class instance type JavaScript enumerates: its property
-      // declarations and parameter properties (not methods, accessors or #private fields).
-      const ownFields = type => type.getProperties().filter(property => {
-        const declaration = property.valueDeclaration;
-        if (!declaration || ts.isPrivateIdentifier(declaration.name ?? declaration)) return false;
-        if (declaration.modifiers?.some(modifier => modifier.kind === K.StaticKeyword || modifier.kind === K.DeclareKeyword)) return false;
-        return ts.isPropertyDeclaration(declaration) || ts.isParameter(declaration);
-      });
-      // The classes of the program that extend `symbol`'s class, deepest first.
-      const subclasses = symbol => {
-        const found = [];
-        for (const file of program.getSourceFiles()) {
-          if (file.isDeclarationFile || program.isSourceFileDefaultLibrary(file)) continue;
-          (function visit(node) {
-            if (ts.isClassLike(node)) {
-              const own = node.name ? checker.getSymbolAtLocation(node.name) : checker.getTypeAtLocation(node).symbol;
-              let depth = 0;
-              for (let base = checker.getDeclaredTypeOfSymbol(own); base;) {
-                const [next] = checker.getBaseTypes(base);
-                if (!next) break;
-                depth++;
-                const target = next.objectFlags & ts.ObjectFlags.Reference ? next.target : next;
-                if (target.symbol === symbol) { found.push({ symbol: own, depth }); break; }
-                base = target;
-              }
-            }
-            ts.forEachChild(node, visit);
-          })(file);
-        }
-        return found.sort((x, y) => y.depth - x.depth).map(entry => entry.symbol);
-      };
-      const access = (object, property) => /^[A-Za-z_$][\w$]*$/u.test(property.name)
-        ? `${object}.${property.name}` : unsupported(`the key ${property.name} is not a plain name`);
-      // A comparison of `x` and `y` (each used once), of types `tx` and `ty`.
-      // Whether the class type `type` is `base` or extends it.
-      const derives = (type, base) => {
-        for (let current = type; current;) {
-          if ((current.target ?? current).symbol === (base.target ?? base).symbol) return true;
-          [current] = checker.getBaseTypes(current.target ?? current);
-        }
-        return false;
       };
       const compare = (tx, ty, x, y) => {
         const kind = [kindOf(tx), kindOf(ty)].includes('nullable') ? 'nullable' : kindOf(tx);
@@ -690,11 +836,13 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
                 `  if (!(${test})) return false;`, '}', 'return true;'];
             }
             case 'set':
+              if (!primitiveMembers(typeArguments(tx)[0]) || !primitiveMembers(typeArguments(ty)[0])) unsupported(OBJECT_MEMBERS);
               return ['if (a.size !== b.size) return false;', 'for (const value of b) {', '  if (!a.has(value)) return false;', '}', 'return true;'];
             case 'map': {
-              const [, vx] = typeArguments(tx);
-              const [, vy] = typeArguments(ty);
+              const [kx, vx] = typeArguments(tx);
+              const [ky, vy] = typeArguments(ty);
               if (!vx || !vy) unsupported();
+              if (!primitiveMembers(kx) || !primitiveMembers(ky)) unsupported(OBJECT_MEMBERS);
               return ['if (a.size !== b.size) return false;', 'for (const [key, value] of b) {', '  if (!a.has(key)) return false;',
                 `  const item = a.get(key) as ${text(vx)};`, `  if (!(${compare(vx, vy, 'item', 'value')})) return false;`, '}', 'return true;'];
             }
@@ -773,6 +921,336 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
       // The helpers depend on the types only; the arguments go in where the text is made.
       const [before, middle, after] = compare(ta, tb, '\u0000', '\u0000').split('\u0000');
       overrides.set(call, () => `${before}(${textOf(a)})${middle}(${textOf(b)})${after}`);
+    }
+
+    // `isDeepStrictEqual(a, b)` in a program that compares objects that can refer to themselves
+    // (see `deepCycles`): Node.js's comparison with cycle detection
+    // (lib/internal/util/comparisons.js). While the process has met no cycle, a comparison runs
+    // without memos (`memos === null`), and one that recurs into a pair of objects it is
+    // already comparing overflows the stack in Node.js: compiled code finds that pair on its
+    // stack instead, switches the process to memo comparisons (`__tsrDeepCycles`) and compares
+    // again with memos. With memos, `handleCycles` keeps the first pair (a, b), the next pair
+    // (c, d), and then a set of the objects being compared (and of some it never removes), and
+    // answers from them when an object recurs. Each object comparison helper does what
+    // `objectComparisonStart` and `keyCheck` do before `handleCycles` (classes, lengths, sizes,
+    // key counts), then `handleCycles`, then `objEquiv` in Node.js's key order.
+    function memoDeepEqual(call) {
+      const { unsupported, text, typeArguments, kindOf, subclasses, access, library, primitiveMembers, resolvePair,
+        classFields } = deepTools(call);
+      if (memo.suffix === undefined) {
+        memo.suffix = memoFiles++;
+        ambient.add('deepCycles');
+      }
+      const options = program.getCompilerOptions();
+      if (!(options.useDefineForClassFields ?? (options.target ?? ts.ScriptTarget.ES5) >= ts.ScriptTarget.ES2022)) {
+        unsupported('the program compares objects that can refer to themselves, and its class fields are not defined in declaration order (useDefineForClassFields)');
+      }
+      const suffix = memo.suffix;
+      const PRIMITIVES = ['number', 'string', 'boolean', 'bigint', 'symbol'];
+      // The memo's index of the kind of object a value of `type` is (a class hierarchy, or a type).
+      const identity = (kind, type) => {
+        let key;
+        let typeText;
+        if (kind === 'class') {
+          let root = checker.getDeclaredTypeOfSymbol((type.target ?? type).symbol);
+          for (let [next] = checker.getBaseTypes(root); next; [next] = checker.getBaseTypes(root)) {
+            root = next.objectFlags & ts.ObjectFlags.Reference ? next.target : next;
+          }
+          if (root.typeParameters?.length) unsupported(`the class ${root.symbol.name} is generic`);
+          key = `class ${root.id}`;
+          typeText = text(root);
+        } else {
+          typeText = text(type);
+          key = typeText;
+        }
+        if (!memo.kinds.has(key)) memo.kinds.set(key, { index: memo.kinds.size, typeText });
+        return memo.kinds.get(key).index;
+      };
+      const compare = (tx, ty, x, y) => {
+        const pair = resolvePair(tx, ty);
+        if (PRIMITIVES.includes(pair.kind)) return `Object.is(${x}, ${y})`;
+        return `${helper(pair)}(${x}, ${y}, m)`;
+      };
+      const helper = pair => {
+        const { kind, tx, ty } = pair;
+        const key = `${tx.id}|${ty.id}`;
+        if (memo.generated.has(key)) return memo.generated.get(key);
+        const name = `__tsr_deep_memo_equal_${suffix}_${memo.generated.size}`;
+        memo.generated.set(key, name);
+        const signature = `(a: ${text(tx)}, b: ${text(ty)}, m: __TsrDeepMemo${suffix}): boolean`;
+        const emit = (fn, lines) => helpers.push(`function ${fn}${signature} {\n${lines.map(line => '  ' + line).join('\n')}\n}`);
+        if (kind === 'nullable') {
+          const nonNull = type => checker.getNonNullableType(type);
+          const parts = type => type.isUnion() ? type.types : [type];
+          const has = (type, flag) => parts(type).some(part => part.flags & flag);
+          const lines = [];
+          if (has(tx, ts.TypeFlags.Undefined | ts.TypeFlags.Void) || has(ty, ts.TypeFlags.Undefined | ts.TypeFlags.Void)) {
+            lines.push('if (a === undefined || b === undefined) return a === undefined && b === undefined;');
+          }
+          if (has(tx, ts.TypeFlags.Null) || has(ty, ts.TypeFlags.Null)) lines.push('if (a === null || b === null) return a === null && b === null;');
+          lines.push(`return ${compare(nonNull(tx), nonNull(ty), 'a', 'b')};`);
+          emit(name, lines);
+          return name;
+        }
+        if (kind === 'date') {
+          emit(name, ['return a.getTime() === b.getTime();']);
+          return name;
+        }
+        if (kind === 'typed') {
+          const typeName = (tx.symbol ?? tx.aliasSymbol)?.name;
+          if (typeName !== (ty.symbol ?? ty.aliasSymbol)?.name) unsupported('they are typed arrays of different types');
+          const element = /^Big/u.test(typeName) ? 'bigint' : 'number';
+          const test = /^Float/u.test(typeName) ? 'Object.is(x, y)' : 'x === y';
+          emit(name, ['if (a.length !== b.length) return false;', 'for (let i = 0; i < a.length; i++) {',
+            `  const x = a[i] as ${element};`, `  const y = b[i] as ${element};`, `  if (!(${test})) return false;`, '}', 'return true;']);
+          return name;
+        }
+        // Objects the memo tracks: the checks before `handleCycles`, and `objEquiv` (the body).
+        const before = [];
+        const body = [];
+        switch (kind) {
+          case 'array': {
+            const element = type => checker.getIndexTypeOfType(type, ts.IndexKind.Number) ?? unsupported();
+            before.push('if (a.length !== b.length) return false;', 'if (a.length === 0) return true;');
+            body.push('for (let i = 0; i < a.length; i++) {', `  const x = a[i] as ${text(element(tx))};`,
+              `  const y = b[i] as ${text(element(ty))};`, `  if (!(${compare(element(tx), element(ty), 'x', 'y')})) return false;`, '}');
+            break;
+          }
+          case 'set':
+            if (!primitiveMembers(typeArguments(tx)[0]) || !primitiveMembers(typeArguments(ty)[0])) unsupported(OBJECT_MEMBERS);
+            before.push('if (a.size !== b.size) return false;', 'if (b.size === 0) return true;');
+            body.push('for (const value of b) {', '  if (!a.has(value)) return false;', '}');
+            break;
+          case 'map': {
+            const [kx, vx] = typeArguments(tx);
+            const [ky, vy] = typeArguments(ty);
+            if (!vx || !vy) unsupported();
+            if (!primitiveMembers(kx) || !primitiveMembers(ky)) unsupported(OBJECT_MEMBERS);
+            before.push('if (a.size !== b.size) return false;', 'if (b.size === 0) return true;');
+            body.push('for (const [key, value] of b) {', '  if (!a.has(key)) return false;', `  const item = a.get(key) as ${text(vx)};`,
+              `  if (!(${compare(vx, vy, 'item', 'value')})) return false;`, '}');
+            break;
+          }
+          case 'dict': {
+            const vx = checker.getIndexTypeOfType(tx, ts.IndexKind.String);
+            const vy = checker.getIndexTypeOfType(ty, ts.IndexKind.String);
+            before.push('const keys = Object.keys(b);', 'if (Object.keys(a).length !== keys.length) return false;', 'if (keys.length === 0) return true;');
+            body.push('for (const key of Object.keys(b)) {', '  if (!(key in a)) return false;', `  const x = a[key] as ${text(vx)};`,
+              `  const y = b[key] as ${text(vy)};`, `  if (!(${compare(vx, vy, 'x', 'y')})) return false;`, '}');
+            break;
+          }
+          case 'record': {
+            const px = tx.getProperties();
+            const py = ty.getProperties();
+            if (px.length !== py.length || px.some(property => !py.some(other => other.name === property.name))) {
+              unsupported('they are objects of different types');
+            }
+            before.push('const keys = Object.keys(b);', 'if (Object.keys(a).length !== keys.length) return false;', 'if (keys.length === 0) return true;');
+            body.push('for (const key of Object.keys(b)) {', '  switch (key) {');
+            for (const property of px) {
+              if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)) unsupported(`the member ${property.name} is not a field`);
+              const other = py.find(entry => entry.name === property.name);
+              const fx = checker.getTypeOfSymbolAtLocation(property, call);
+              const fy = checker.getTypeOfSymbolAtLocation(other, call);
+              const name = JSON.stringify(property.name);
+              body.push(`    case ${name}: {`);
+              if ((property.flags | other.flags) & ts.SymbolFlags.Optional) {
+                // A key of b that a lacks; then the values, which may be undefined.
+                body.push(`      if (!(${name} in a)) return false;`, `      const x = ${access('a', property)};`, `      const y = ${access('b', other)};`,
+                  '      if (x === undefined || y === undefined) {', '        if (x !== y) return false;',
+                  `      } else if (!(${compare(fx, fy, 'x', 'y')})) return false;`);
+              } else {
+                body.push(`      if (!(${compare(fx, fy, access('a', property), access('b', other))})) return false;`);
+              }
+              body.push('      break;', '    }');
+            }
+            body.push('    default:', '      return false;', '  }', '}');
+            break;
+          }
+          case 'class': {
+            const symbol = (tx.target ?? tx).symbol;
+            if ((ty.target ?? ty).symbol !== symbol) unsupported('they are instances of different classes');
+            for (let base = checker.getDeclaredTypeOfSymbol(symbol); base;) {
+              if (library(base)) unsupported(`the class ${symbol.name} extends a built-in class`);
+              const [next] = checker.getBaseTypes(base);
+              base = next && (next.objectFlags & ts.ObjectFlags.Reference ? next.target : next);
+            }
+            const fieldTests = (type, indent) => classFields(type).map(property => {
+              const field = checker.getTypeOfSymbolAtLocation(property, call);
+              return `${indent}if (!(${compare(field, field, access('a', property), access('b', property))})) return false;`;
+            });
+            const branches = [];
+            for (const sub of subclasses(symbol)) {
+              if (tx !== ty || typeArguments(tx).length) unsupported('a generic class with subclasses');
+              const declaration = sub.valueDeclaration;
+              if (!declaration || !ts.isClassDeclaration(declaration) || !declaration.name
+                  || declaration.parent !== call.getSourceFile() || checker.getDeclaredTypeOfSymbol(sub).typeParameters?.length) {
+                unsupported(`the class ${symbol.name} has a subclass that is not a top-level class declaration of this file`);
+              }
+              before.push(`if ((a instanceof ${sub.name}) !== (b instanceof ${sub.name})) return false;`);
+              branches.push({ test: `a instanceof ${sub.name} && b instanceof ${sub.name}`, type: checker.getDeclaredTypeOfSymbol(sub) });
+            }
+            branches.push({ type: tx });
+            // A class without fields has no keys: equal before `handleCycles`.
+            if (branches.length === 1 && !classFields(tx).length) {
+              emit(name, ['return true;']);
+              return name;
+            }
+            if (branches.some(branch => !classFields(branch.type).length)) {
+              branches.forEach((branch, index) => {
+                const head = branch.test ? `${index ? '} else ' : ''}if (${branch.test}) {` : '} else {';
+                before.push(head);
+                if (!classFields(branch.type).length) before.push('  return true;');
+              });
+              before.push('}');
+            }
+            for (const branch of branches) {
+              if (branch.test) body.push(`if (${branch.test}) {`, ...fieldTests(branch.type, '  '), '  return true;', '}');
+              else body.push(...fieldTests(branch.type, ''));
+            }
+            break;
+          }
+          default:
+            unsupported();
+        }
+        body.push('return true;');
+        const inner = `${name}_body`;
+        emit(inner, body);
+        // Class instances and records have identity. Arrays, dictionaries, Maps and Sets are
+        // values in compiled code (a field read copies one, aliasing one is rejected), so one is
+        // never reached twice and the memo does not record them: no `===`, no pair stack, no
+        // set membership, but the steps through `handleCycles` (a, b, then c and d) are the same.
+        if (kind !== 'class' && kind !== 'record') {
+          emit(name, [...before,
+            'if (m.mode === 0) return !m.cycle && ' + `${inner}(a, b, m);`,
+            'if (!m.started) {', '  m.started = true;', '  m.aKind = -1;', '  m.bKind = -1;', `  return ${inner}(a, b, m);`, '}',
+            'if (!m.inSet) {', '  if (!m.deep) {', '    m.cKind = -1;', '    m.dKind = -1;', '    m.deep = true;',
+            `    const result = ${inner}(a, b, m);`, '    m.deep = false;', '    return result;', '  }', '  m.inSet = true;',
+            `  __tsr_deep_seed${suffix}(m);`, '}',
+            `return ${inner}(a, b, m);`]);
+          return name;
+        }
+        const kx = identity(kind, tx);
+        const ky = identity(kind, ty);
+        const stack = memo.stacks.length;
+        memo.stacks.push({ tx: text(tx), ty: text(ty) });
+        emit(name, ['if (__tsrSameObject(a, b)) return true;', ...before,
+          'if (m.mode === 0) {',
+          '  if (m.cycle) return false;',
+          `  for (let i = 0; i < m.pn${stack}; i++) {`,
+          `    const x = m.px${stack}.get(i);`,
+          `    const y = m.py${stack}.get(i);`,
+          '    if (x !== undefined && y !== undefined && __tsrSameObject(x, a) && __tsrSameObject(y, b)) {',
+          '      m.cycle = true;',
+          '      return false;',
+          '    }',
+          '  }',
+          `  m.px${stack}.set(m.pn${stack}, a);`,
+          `  m.py${stack}.set(m.pn${stack}, b);`,
+          `  m.pn${stack}++;`,
+          `  const result = ${inner}(a, b, m);`,
+          `  m.pn${stack}--;`,
+          `  m.px${stack}.delete(m.pn${stack});`,
+          `  m.py${stack}.delete(m.pn${stack});`,
+          '  return result;',
+          '}',
+          'if (!m.started) {',
+          '  m.started = true;',
+          `  m.aKind = ${kx};`, `  m.a${kx} = a;`, `  m.bKind = ${ky};`, `  m.b${ky} = b;`,
+          `  return ${inner}(a, b, m);`,
+          '}',
+          'if (!m.inSet) {',
+          '  if (!m.deep) {',
+          `    const slotA = m.a${kx};`,
+          `    const slotB = m.b${ky};`,
+          `    const sameB = m.bKind === ${ky} && slotB !== undefined && __tsrSameObject(slotB, b);`,
+          `    if (m.aKind === ${kx} && slotA !== undefined && __tsrSameObject(slotA, a)) return sameB;`,
+          '    if (sameB) return false;',
+          `    m.cKind = ${kx};`, `    m.c${kx} = a;`, `    m.dKind = ${ky};`, `    m.d${ky} = b;`,
+          '    m.deep = true;',
+          `    const result = ${inner}(a, b, m);`,
+          '    m.deep = false;',
+          '    return result;',
+          '  }',
+          '  m.inSet = true;',
+          `  __tsr_deep_seed${suffix}(m);`,
+          '}',
+          `const hasA = __tsr_deep_has${suffix}_${kx}(m, a);`,
+          `const hasB = __tsr_deep_has${suffix}_${ky}(m, b);`,
+          `if (!hasA) __tsr_deep_add${suffix}_${kx}(m, a);`,
+          `if (!hasB) __tsr_deep_add${suffix}_${ky}(m, b);`,
+          'if (hasA || hasB) return hasA && hasB;',
+          `const result = ${inner}(a, b, m);`,
+          `__tsr_deep_drop${suffix}_${kx}(m, a);`,
+          `__tsr_deep_drop${suffix}_${ky}(m, b);`,
+          'return result;']);
+        return name;
+      };
+      if (call.arguments.length !== 2) fail(call, 'util.isDeepStrictEqual takes two values');
+      const [a, b] = call.arguments;
+      const ta = checker.getTypeAtLocation(a);
+      const tb = checker.getTypeAtLocation(b);
+      const root = resolvePair(ta, tb);
+      if (PRIMITIVES.includes(root.kind)) {
+        overrides.set(call, () => `Object.is(${textOf(a)}, ${textOf(b)})`);
+        return;
+      }
+      const top = `__tsr_deep_memo_top_${suffix}_${memo.tops++}`;
+      const inner = helper(root);
+      helpers.push([`function ${top}(a: ${text(ta)}, b: ${text(tb)}): boolean {`,
+        '  if (!__tsrDeepCycles(false)) {',
+        `    const m = __tsr_deep_memo${suffix}(0);`,
+        `    const result = ${inner}(a, b, m);`,
+        '    if (!m.cycle) return result;',
+        '    __tsrDeepCycles(true);',
+        '  }',
+        `  const m = __tsr_deep_memo${suffix}(1);`,
+        `  return ${inner}(a, b, m);`,
+        '}'].join('\n'));
+      overrides.set(call, () => `${top}(${textOf(a)}, ${textOf(b)})`);
+    }
+
+    // The memo type of this file's memo comparisons, and its functions.
+    function finishMemo() {
+      const suffix = memo.suffix;
+      const kinds = [...memo.kinds.values()];
+      const fields = ['mode: number;', 'cycle: boolean;', 'started: boolean;', 'inSet: boolean;', 'deep: boolean;',
+        'aKind: number;', 'bKind: number;', 'cKind: number;', 'dKind: number;'];
+      const values = ['mode: mode,', 'cycle: false,', 'started: false,', 'inSet: false,', 'deep: false,',
+        'aKind: -1,', 'bKind: -1,', 'cKind: -1,', 'dKind: -1,'];
+      for (const { index, typeText } of kinds) {
+        for (const slot of ['a', 'b', 'c', 'd']) {
+          fields.push(`${slot}${index}: ${typeText} | undefined;`);
+          values.push(`${slot}${index}: undefined,`);
+        }
+        fields.push(`s${index}: Map<number, ${typeText}>;`, `n${index}: number;`);
+        values.push(`s${index}: new Map<number, ${typeText}>(),`, `n${index}: 0,`);
+      }
+      memo.stacks.forEach(({ tx, ty }, index) => {
+        fields.push(`px${index}: Map<number, ${tx}>;`, `py${index}: Map<number, ${ty}>;`, `pn${index}: number;`);
+        values.push(`px${index}: new Map<number, ${tx}>(),`, `py${index}: new Map<number, ${ty}>(),`, `pn${index}: 0,`);
+      });
+      const out = [`type __TsrDeepMemo${suffix} = {`, ...fields.map(line => '  ' + line), '};',
+        `function __tsr_deep_memo${suffix}(mode: number): __TsrDeepMemo${suffix} {`, '  return {', ...values.map(line => '    ' + line), '  };', '}'];
+      for (const { index, typeText } of kinds) {
+        out.push(`function __tsr_deep_has${suffix}_${index}(m: __TsrDeepMemo${suffix}, value: ${typeText}): boolean {`,
+          `  for (const item of m.s${index}.values()) {`, '    if (__tsrSameObject(item, value)) return true;', '  }', '  return false;', '}',
+          `function __tsr_deep_add${suffix}_${index}(m: __TsrDeepMemo${suffix}, value: ${typeText}): void {`,
+          `  m.s${index}.set(m.n${index}, value);`, `  m.n${index}++;`, '}',
+          `function __tsr_deep_drop${suffix}_${index}(m: __TsrDeepMemo${suffix}, value: ${typeText}): void {`,
+          `  for (const [key, item] of m.s${index}) {`, '    if (__tsrSameObject(item, value)) {', `      m.s${index}.delete(key);`,
+          '      return;', '    }', '  }', '}');
+      }
+      // `handleCycles` starts its set with a, b, c and d.
+      out.push(`function __tsr_deep_seed${suffix}(m: __TsrDeepMemo${suffix}): void {`);
+      for (const slot of ['a', 'b', 'c', 'd']) {
+        for (const { index } of kinds) {
+          out.push(`  if (m.${slot}Kind === ${index}) {`, `    const value = m.${slot}${index};`,
+            `    if (value !== undefined && !__tsr_deep_has${suffix}_${index}(m, value)) __tsr_deep_add${suffix}_${index}(m, value);`, '  }');
+        }
+      }
+      out.push('}');
+      helpers.push(out.join('\n'));
     }
 
     // `types.isDate(value)` and the other checks.

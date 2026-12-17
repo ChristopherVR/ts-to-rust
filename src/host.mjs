@@ -1070,7 +1070,7 @@ export function createHost(ctx) {
     const literal = given && ts.isStringLiteralLike(given) && literalEncoding(given, given.text);
     const legacy = literal ? literal.legacy : given && legacyLabelType(given);
     if (!literal && given && tableLabelType(given)) {
-      fail(given, 'TextDecoder: a Shift_JIS, EUC-JP, Big5 or EUC-KR decoder needs a literal label');
+      fail(given, 'TextDecoder: a Shift_JIS, EUC-JP, Big5, EUC-KR or ISO-2022-JP decoder needs a literal label');
     }
     const label = given ? lower(given, locals, 'text', 'the TextDecoder label') : { kind: 'textliteral', units: Array.from('utf-8', char => char.charCodeAt(0)) };
     const flags = { fatal: { kind: 'literal', type: 'bool', value: 'false' }, ignoreBOM: { kind: 'literal', type: 'bool', value: 'false' } };
@@ -4222,10 +4222,22 @@ export function createHost(ctx) {
   // Also `__tsrUnsupported(message)`, which node-util writes where Node.js would do what
   // compiled code cannot reproduce: a panic with the message.
   function deprecationCall(node, locals) {
-    if (!ts.isIdentifier(node.expression) || !['__tsrDeprecationWarning', '__tsrUnsupported'].includes(node.expression.text)) return undefined;
+    if (!ts.isIdentifier(node.expression) || !['__tsrDeprecationWarning', '__tsrUnsupported', '__tsrDeepCycles', '__tsrSameObject'].includes(node.expression.text)) return undefined;
     const declaration = checker.getResolvedSignature(node)?.declaration;
     if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body
         || !declaration.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword)) return undefined;
+    // `__tsrSameObject(a, b)` (src/node-util.mjs): `a === b` of two objects. Class instances
+    // (and records compiled code shares) have identity; other objects are values in compiled
+    // code, never the same object as one reached another way.
+    if (node.expression.text === '__tsrSameObject') {
+      const [left, right] = node.arguments.map(arg => ctx.expression(arg, locals));
+      const shared = type => /^class</u.test(type) || ctx.sharedRecord(type);
+      if (shared(left.type) && shared(right.type)) return { type: 'bool', ir: { kind: 'binary', op: '===', left: left.ir, right: right.ir } };
+      return { type: 'bool', ir: { kind: 'literal', type: 'bool', value: 'false' } };
+    }
+    if (node.expression.text === '__tsrDeepCycles') {
+      return host('util.deepCycles', [lower(node.arguments[0], locals, 'bool', 'the flag')], 'bool');
+    }
     if (node.expression.text === '__tsrUnsupported') {
       return host('util.unsupported', [lower(node.arguments[0], locals, 'text', 'the message')], 'void');
     }

@@ -19,7 +19,7 @@ const BUFFER = 'host<arraybuffer>';
 const BIG = new Set(['i64', 'u64']);
 // The kinds `Atomics` works on.
 const INTEGER = new Set(['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'i64', 'u64']);
-const ATOMICS = new Set(['load', 'store', 'add', 'sub', 'and', 'or', 'xor', 'exchange', 'compareExchange', 'notify', 'isLockFree']);
+const ATOMICS = new Set(['load', 'store', 'add', 'sub', 'and', 'or', 'xor', 'exchange', 'compareExchange', 'notify', 'wait', 'isLockFree']);
 // Methods that change a typed array, DataView or ArrayBuffer in place.
 const WRITES = new Set(['set', 'fill', 'copyWithin', 'reverse', 'sort', 'transfer', 'transferToFixedLength', 'resize', 'grow',
   'setInt8', 'setUint8', 'setInt16', 'setUint16', 'setInt32', 'setUint32', 'setFloat16', 'setFloat32', 'setFloat64',
@@ -200,7 +200,7 @@ export function createBufferViews(ctx) {
     if (ts.isPropertyAccessExpression(callee) && WRITES.has(callee.name.text) && kindAt(callee.expression)) return true;
     if (ts.isPropertyAccessExpression(callee) && ['getRandomValues', 'encodeInto'].includes(callee.name.text)) return true;
     if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === 'Atomics'
-        && !['load', 'isLockFree', 'notify'].includes(callee.name.text)) return true;
+        && !['load', 'isLockFree', 'notify', 'wait'].includes(callee.name.text)) return true;
     const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(callee) ? callee.name : callee);
     const declarations = symbol?.declarations ?? [];
     // Host functions that the compiler's runtimes declare (`__tsrInflaterWrite`) run no program code.
@@ -433,15 +433,26 @@ export function createBufferViews(ctx) {
     const args = node.arguments;
     if (args.some(arg => ts.isSpreadElement(arg))) fail(node, 'spread arguments are unsupported');
     if (name === 'isLockFree') return host('views.lock_free', [number(args[0], locals, 'the size')], 'bool');
-    if (!ATOMICS.has(name)) fail(node, `Atomics.${name} is unsupported (with no other thread, a wait could only time out or never end)`);
+    if (name === 'waitAsync') {
+      fail(node, 'Atomics.waitAsync is unsupported: Node.js settles its promise from a task of its platform, whose order among timers compiled code does not reproduce');
+    }
+    if (!ATOMICS.has(name)) fail(node, `Atomics.${name} is unsupported`);
     const kind = kindAt(args[0]);
     if (!INTEGER.has(kind)) fail(args[0], `Atomics.${name} works on an integer typed array`);
     if (!isView(kind)) request(node, [kind], `Atomics.${name} needs its typed array to be a view`);
     const view = handle(args[0], locals, viewType(kind), 'the typed array');
     const index = number(args[1], locals, 'the index');
+    // `Atomics.wait(view, index, value, timeout?)`: with no other thread, "not-equal", or
+    // "timed-out" after the timeout (none, or NaN, waits for ever).
+    if (name === 'wait') {
+      if (kind !== 'i32' && kind !== 'i64') fail(args[0], 'Atomics.wait works on an Int32Array or BigInt64Array');
+      const timeout = args[3] && !(ts.isIdentifier(strip(args[3])) && strip(args[3]).text === 'undefined')
+        ? number(args[3], locals, 'the timeout') : { kind: 'nonfinite', value: 'infinity' };
+      return host('views.wait', [view, index, elementValue(kind, args[2], locals, 'the value'), timeout], 'text');
+    }
     if (name === 'notify') {
       if (kind !== 'i32' && kind !== 'i64') fail(args[0], 'Atomics.notify works on an Int32Array or BigInt64Array');
-      return host('views.notify', [view, index, args[2] ? number(args[2], locals, 'the count') : literal(Infinity)], 'f64');
+      return host('views.notify', [view, index, args[2] ? number(args[2], locals, 'the count') : { kind: 'nonfinite', value: 'infinity' }], 'f64');
     }
     const zero = BIG.has(kind) ? { kind: 'literal', type: 'bigint', value: '0' } : literal(0);
     const value = name === 'load' ? zero : elementValue(kind, args[2], locals, 'the value');

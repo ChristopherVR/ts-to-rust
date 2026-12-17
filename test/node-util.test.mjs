@@ -414,11 +414,119 @@ test('node:util forms compiled code cannot reproduce fail at conversion', async 
       /util\.promisify takes/u],
     ['the module as a value', "import * as util from 'node:util';\nexport const u = util;", /not a value/u],
     ['an unsupported member', "import { parseArgs } from 'node:util';\nexport const p = parseArgs;", /./u],
-    ['deep equality of self-referring classes', "import { isDeepStrictEqual } from 'node:util';\nclass Cell { next: Cell | null = null; }\nexport function f(): boolean { return isDeepStrictEqual(new Cell(), new Cell()); }",
-      /can refer to objects of their own class/u],
+    ['deep equality of sets of objects', "import { isDeepStrictEqual } from 'node:util';\nclass P { x = 1; }\nexport function f(): boolean { return isDeepStrictEqual(new Set([new P()]), new Set([new P()])); }",
+      /members of a set or the keys of a map are objects/u],
+    ['deep equality of maps with object keys', "import { isDeepStrictEqual } from 'node:util';\nclass P { x = 1; }\nexport function f(): boolean { return isDeepStrictEqual(new Map([[new P(), 1]]), new Map([[new P(), 1]])); }",
+      /members of a set or the keys of a map are objects/u],
     ['deep equality of unrelated classes', "import { isDeepStrictEqual } from 'node:util';\nclass A { x = 1; }\nclass B { x = 1; }\nexport function f(): boolean { return isDeepStrictEqual(new A(), new B()); }",
       /instances of different classes/u],
   ]);
+});
+
+// Objects that refer to themselves: Node.js compares without memos until a comparison meets a
+// cycle (a stack overflow), then with its memo algorithm for the rest of the process, which also
+// changes answers for objects reached twice. Random graphs of class instances and records, with
+// and without cycles, in the same order as Node.js runs them.
+test('isDeepStrictEqual of objects that refer to themselves follows Node.js\'s memo algorithm', async t => {
+  await matchesNode(t, `import { isDeepStrictEqual } from 'node:util';
+class Node { next: Node | null = null; kids: Node[] = []; constructor(public v: number) {} }
+class Leaf extends Node { w = 1; }
+type Rec = { tag: string; link: Rec | null; items: number[] };
+
+class Random {
+  seed = 7;
+  next(): number {
+    this.seed = (Math.imul(this.seed, 1103515245) + 12345) >>> 0;
+    return this.seed / 4294967296;
+  }
+  int(n: number): number { return Math.floor(this.next() * n); }
+}
+
+function build(random: Random, count: number, cyclic: boolean): Node[] {
+  const nodes: Node[] = [];
+  for (let i = 0; i < count; i++) nodes.push(random.next() < 0.2 ? new Leaf(random.int(2)) : new Node(random.int(2)));
+  for (let i = 0; i < count; i++) {
+    const node = nodes[i] as Node;
+    const limit = cyclic ? count : i;
+    if (limit > 0 && random.next() < 0.6) node.next = nodes[random.int(limit)] as Node;
+    const kids = random.int(3);
+    for (let k = 0; k < kids && limit > 0; k++) node.kids.push(nodes[random.int(limit)] as Node);
+  }
+  return nodes;
+}
+
+// Before the first cycle: shared objects compare without memos.
+export function acyclicFirst(): string {
+  const random = new Random();
+  let trues = 0;
+  for (let n = 0; n < 300; n++) {
+    const a = build(random, 1 + random.int(5), false);
+    const b = build(random, 1 + random.int(5), false);
+    if (isDeepStrictEqual(a[a.length - 1] as Node, b[b.length - 1] as Node)) trues++;
+    if (isDeepStrictEqual(a, b)) trues++;
+  }
+  return String(trues);
+}
+
+export function cyclic(): string {
+  const random = new Random();
+  const out: string[] = [];
+  const first = new Node(1);
+  const second = new Node(1);
+  first.next = first;
+  second.next = second;
+  out.push(isDeepStrictEqual(first, second) ? '1' : '0');
+  for (let n = 0; n < 2000; n++) {
+    const a = build(random, 1 + random.int(4), random.next() < 0.7);
+    const same = random.next() < 0.5;
+    const b = build(random, 1 + random.int(4), random.next() < 0.7);
+    const x = a[random.int(a.length)] as Node;
+    const y = same ? a[random.int(a.length)] as Node : b[random.int(b.length)] as Node;
+    out.push(isDeepStrictEqual(x, y) ? '1' : '0');
+    if (n % 7 === 0) out.push(isDeepStrictEqual(a, b) ? '1' : '0');
+  }
+  return out.join('');
+}
+
+export function records(): string {
+  const r1: Rec = { tag: 'a', link: null, items: [1] };
+  const r2: Rec = { tag: 'a', link: null, items: [1] };
+  const out = [isDeepStrictEqual(r1, r2)];
+  r1.link = r1;
+  r2.link = r2;
+  out.push(isDeepStrictEqual(r1, r2));
+  const r3: Rec = { tag: 'a', link: r2, items: [1] };
+  out.push(isDeepStrictEqual(r1, r3), isDeepStrictEqual(r3, r1));
+  // After the first cycle, an object reached twice on one side is equal only to the object
+  // first compared with it.
+  const shared: Rec = { tag: 's', link: null, items: [2] };
+  const twice: Rec = { tag: 'x', link: { tag: 'y', link: shared, items: [] }, items: [] };
+  const s1: Rec = { tag: 'x', link: twice, items: [] };
+  const s2: Rec = { tag: 'x', link: { tag: 'x', link: { tag: 'y', link: { tag: 's', link: null, items: [2] }, items: [] }, items: [] }, items: [] };
+  out.push(isDeepStrictEqual(s1, s2));
+  const m1 = new Map<string, Rec>([['k', r1]]);
+  const m2 = new Map<string, Rec>([['k', r2]]);
+  out.push(isDeepStrictEqual(m1, m2));
+  return out.join(',');
+}
+
+// Records compare in the order their keys were made (b's), optional keys included.
+type L = { v: number; next: L | null; w?: string };
+export function keyOrder(): string {
+  const a: L = { next: null, v: 1 };
+  const b: L = { v: 1, next: null };
+  const c: L = { v: 1, next: null, w: 'x' };
+  const out = [isDeepStrictEqual(a, b), isDeepStrictEqual(a, c), isDeepStrictEqual(c, a)];
+  a.next = a;
+  b.next = b;
+  out.push(isDeepStrictEqual(a, b));
+  const s: L = { v: 2, next: null };
+  const t: L = { next: s, v: 1 };
+  const u: L = { v: 1, next: { next: s, v: 2 } };
+  out.push(isDeepStrictEqual({ v: 0, next: t }, { v: 0, next: u }), isDeepStrictEqual({ v: 0, next: u }, { v: 0, next: t }));
+  return out.join(',');
+}
+`);
 });
 
 test('util.callbackify calls back from process.nextTick as Node.js does', async t => {

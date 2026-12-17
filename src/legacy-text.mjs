@@ -13,7 +13,7 @@
 // second, row) for each; then the rows, 257 units each: what each next byte gives (a unit, or
 // AGAIN_ONE, AGAIN_TWO or READ_MORE), then what the unfinished sequence gives at the end.
 
-export const TABLE_ENCODINGS = new Set(['shift_jis', 'euc-jp', 'big5', 'euc-kr']);
+export const TABLE_ENCODINGS = new Set(['shift_jis', 'euc-jp', 'big5', 'euc-kr', 'iso-2022-jp']);
 
 // Markers: U+FFFD, then decode the last byte (or last two bytes) again; and a longer sequence.
 const AGAIN_ONE = 0xffff;
@@ -28,6 +28,11 @@ const cache = new Map();
 
 export function decodingTable(encoding) {
   if (cache.has(encoding)) return cache.get(encoding);
+  if (encoding === 'iso-2022-jp') {
+    const table = jisTable();
+    cache.set(encoding, table);
+    return table;
+  }
   const decoder = new TextDecoder(encoding);
   const decode = bytes => decoder.decode(new Uint8Array(bytes));
   const unit = text => {
@@ -84,6 +89,24 @@ export function decodingTable(encoding) {
   }
   const table = ['L'.charCodeAt(0), ...singles, ...rowOf, prefixes.length / 3, ...prefixes, ...rows.flat()];
   cache.set(encoding, table);
+  return table;
+}
+
+// ISO-2022-JP: the run-time decoder is ICU's state machine (native/src/host/encoding.rs,
+// `iso2022jp_chunk`), which looks JIS X 0208 up in ICU's Shift_JIS table. The table holds what
+// each of its 94 x 94 two-byte codes decodes to (U+FFFD when unassigned), after 'J'.
+function jisTable() {
+  const decoder = new TextDecoder('iso-2022-jp');
+  const table = ['J'.charCodeAt(0)];
+  for (let lead = 0x21; lead <= 0x7e; lead++) {
+    for (let trail = 0x21; trail <= 0x7e; trail++) {
+      const text = decoder.decode(Uint8Array.of(0x1b, 0x24, 0x42, lead, trail));
+      if (text.length !== 1 || text.charCodeAt(0) >= 0xd800 && text.charCodeAt(0) < 0xe000) {
+        throw new Error(`TextDecoder: iso-2022-jp decodes to ${JSON.stringify(text)}, which the table cannot hold`);
+      }
+      table.push(text.charCodeAt(0));
+    }
+  }
   return table;
 }
 

@@ -1286,6 +1286,52 @@ pub mod __tsr_host_views {
         Ok(0.0)
     }
 
+    /// `Atomics.wait(view, index, value, timeout)` of an Int32Array: on a SharedArrayBuffer
+    /// (else V8's TypeError), "not-equal" when the element differs, else "timed-out" once the
+    /// timeout (in milliseconds, NaN for ever) has passed, since no other thread can notify.
+    pub fn wait(view: &View, index: f64, value: f64, timeout: f64) -> Result<Vec<u16>, Error> {
+        let kind = view.0.kind;
+        wait_bits(view, index, number_bits(kind, value), timeout)
+    }
+
+    /// `Atomics.wait` of a BigInt64Array (or an Int32Array, with the value's bits).
+    pub fn wait_bits(view: &View, index: f64, value: u64, timeout: f64) -> Result<Vec<u16>, Error> {
+        if !view.0.buffer.read().shared {
+            let name = if view.0.kind.size() == 8 {
+                "BigInt64Array"
+            } else {
+                "Int32Array"
+            };
+            return Err(error(
+                "TypeError",
+                &::std::format!("[object {name}] is not a shared typed array."),
+            ));
+        }
+        let range = atomic_place(view, index, "wait")?;
+        let current = raw_bits(&view.0.buffer.read().bytes[range.clone()]);
+        let mask = if range.len() == 8 {
+            u64::MAX
+        } else {
+            (1u64 << (range.len() * 8)) - 1
+        };
+        if current != value & mask {
+            return Ok("not-equal".encode_utf16().collect());
+        }
+        if timeout.is_nan() || timeout == f64::INFINITY {
+            // No thread can notify: Node.js blocks for ever.
+            loop {
+                ::std::thread::park();
+            }
+        }
+        let millis = timeout.max(0.0);
+        let start = ::std::time::Instant::now();
+        let total = ::std::time::Duration::from_secs_f64(millis / 1000.0);
+        while start.elapsed() < total {
+            ::std::thread::sleep(total - start.elapsed());
+        }
+        Ok("timed-out".encode_utf16().collect())
+    }
+
     /// `Atomics.isLockFree(size)`.
     pub fn is_lock_free(size: f64) -> bool {
         size == 1.0 || size == 2.0 || size == 4.0 || size == 8.0

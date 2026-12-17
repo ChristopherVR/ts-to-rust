@@ -646,6 +646,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const host = createHost({ checker, fail, isDefaultLibrary, unionOf, definedOf, expression: (node, locals) => expression(node, locals),
     // Whether an array expression names a local array that may have holes (src/holes.mjs).
     holeyArray: (node, locals) => holes.holeyInput(node, locals),
+    // Whether values of a record type are shared (have identity), by its compiler type.
+    sharedRecord: type => sharedRecords.has(recordOf(type)),
     jsonPayload,
     inspectShape: (type, irType, node) => inspectShape(type, irType, node),
     inspectHazards: shape => inspectHazards(shape),
