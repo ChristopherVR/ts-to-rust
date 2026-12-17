@@ -3,6 +3,19 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.102
+
+- Regenerate the front-end bundle (572ea74)
+- Support the whole buffer of a returned Uint8Array window (09f6704)
+- Name the compiled xmldom classes for lib.dom node types (9f6d246)
+- Expect the Intl formatter message for a returned NumberFormat (9e452fc)
+- Leave out uncalled package methods only a program name keeps (7aeb136)
+- Infer element reads of maybe-undefined arrays at maybe-undefined indexes (35deae1)
+- Name Intl formatters in collection, field and result type errors (4c537d5)
+- Type parameters retyped by an argument-shuffling prologue separately (05f56a5)
+
+Built from main commit 572ea74d3ac0e3377587ddc0b527f1dffbd1f504.
+
 ## Unreleased
 
 - JavaScript packages: a function or constructor that shuffles its arguments in an opening `if`
