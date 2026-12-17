@@ -3622,7 +3622,7 @@ export function createHost(ctx) {
   }
 
   // Keep the primitive argument types until util.format interprets the first
-  // argument. An array in this IR represents a spread, never an inspected array.
+  // argument. An array in this IR represents a spread; an inspected object is an `inspect` node.
   const CONSOLE = {
     log: 'log', info: 'log', debug: 'log', dirxml: 'log', error: 'error', warn: 'error', assert: 'assert',
     dir: 'dir', group: 'group', groupCollapsed: 'group', groupEnd: 'group_end',
@@ -3650,8 +3650,11 @@ export function createHost(ctx) {
     if (!function_) fail(target, `console.${target.name.text} is unsupported; use console.log or console.error`);
     const args = [];
     const inputs = [...node.arguments];
-    if (function_ === 'dir' && (inputs.length > 1 || inputs.some(ts.isSpreadElement))) {
-      fail(node, 'console.dir supports a single primitive without inspection options');
+    if (function_ === 'dir') {
+      if (inputs.length > 2 || inputs.some(ts.isSpreadElement)) fail(node, 'console.dir takes a value and options');
+      const value = consoleArguments(inputs.slice(0, 1), locals, 'console.dir');
+      const options = inputs[1] && !ctx.isUndefined(strip(inputs[1])) && inspectOptions(inputs[1], locals);
+      return [{ kind: 'expr', value: { kind: 'host', op: options ? 'console.dir_with' : 'console.dir', args: [...value, ...options || []] } }];
     }
     if (function_ === 'group_end' && inputs.length) fail(node, 'console.groupEnd takes no arguments');
     const leadingSpread = function_ === 'assert' && inputs.length && ts.isSpreadElement(inputs[0]);
@@ -3659,23 +3662,33 @@ export function createHost(ctx) {
       const test = inputs.shift();
       args.push(test ? ctx.condition(test, locals).ir : { kind: 'literal', type: 'bool', value: 'false' });
     }
-    // A typed array is shown by util.inspect; it must not be the operand of a format
-    // specifier, which would convert it otherwise.
-    const formatFree = !inputs.length || ts.isSpreadElement(inputs[0])
-      || !(checker.getTypeAtLocation(inputs[0]).flags & ts.TypeFlags.StringLike)
-      || ts.isStringLiteralLike(strip(inputs[0])) && !strip(inputs[0]).text.includes('%');
-    args.push(...consoleArguments(inputs, locals, 'console', { formatFree: formatFree && !leadingSpread }));
+    args.push(...consoleArguments(inputs, locals, 'console', leadingSpread ? 'all' : undefined));
     return [{ kind: 'expr', value: { kind: 'host', op: leadingSpread ? 'console.assert_spread' : 'console.' + function_, args } }];
   }
 
-  // The console's arguments: primitives, possibly optional, and spreads of their arrays. With
-  // `typed`, typed arrays too (console output shows them as util.inspect does), when
-  // `typed.formatFree` says no format string precedes them.
-  function consoleArguments(inputs, locals, what = 'console', typed = undefined) {
+  // The format specifiers the first of `inputs` may hold: none when it is not a string, the
+  // letters after its `%` signs when it is a literal, and all of them ('all') otherwise.
+  function formatSpecifiers(inputs) {
+    const first = inputs[0];
+    if (!first || ts.isSpreadElement(first)) return inputs.length ? 'all' : new Set();
+    const type = checker.getTypeAtLocation(first);
+    const parts = type.isUnion() ? type.types : [type];
+    if (!parts.some(part => part.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Any | ts.TypeFlags.Unknown))) return new Set();
+    const bare = strip(first);
+    if (!ts.isStringLiteralLike(bare)) return 'all';
+    return new Set([...bare.text.matchAll(/%(.)/gsu)].map(match => match[1]));
+  }
+
+  // The console's arguments: primitives, possibly optional, spreads of their arrays, and other
+  // values, shown as util.inspect shows them (`inspect` nodes; see `inspectShape`). Values a
+  // format specifier the first argument may hold (`specifiers`, else found from `inputs`) would
+  // convert as compiled code cannot fail here.
+  function consoleArguments(inputs, locals, what = 'console', specifiers = formatSpecifiers(inputs)) {
     const typedArray = (arg, value) => (value.type === 'bytes' || ctx.numericTyped(value.type) || ctx.bigTyped(value.type))
       && [...TYPED.keys(), ...FLOAT_TYPED.keys()].includes(checker.getTypeAtLocation(arg).symbol?.name);
+    const may = letters => specifiers === 'all' || [...letters].some(letter => specifiers.has(letter));
     const args = [];
-    for (const arg of inputs) {
+    for (const [index, arg] of inputs.entries()) {
       if (ts.isSpreadElement(arg)) {
         const source = copyBuffer(ctx.readShared(ctx.expression(arg.expression, locals), arg.expression));
         const value = ctx.numericUnionElements(source) ?? source;
@@ -3691,27 +3704,92 @@ export function createHost(ctx) {
         args.push(ctx.coerce(value, `nullish<${optional}>`, arg));
       } else if (consolePrimitive(ctx.nullishOf(value.type) ?? value.type)) {
         args.push(value.ir);
-      } else if (typed && typedArray(arg, value)) {
-        if (!typed.formatFree) fail(arg, 'console output of a typed array after a computed or % format string is unsupported');
-        args.push(value.ir);
       } else {
-        fail(arg, `${what} output supports strings, numbers, booleans, symbols, null and undefined`);
+        const shape = typedArray(arg, value) ? undefined : ctx.inspectShape(checker.getTypeAtLocation(arg), value.type, arg);
+        const hazards = shape ? ctx.inspectHazards(shape)
+          : { json: ctx.bigTyped(value.type) ? 'a BigInt64Array or BigUint64Array' : undefined };
+        if (index > 0 || specifiers === 'all') {
+          for (const [letters, hazard] of [['j', hazards.json], ['s', hazards.string], ['dif', hazards.number]]) {
+            if (hazard && may(letters)) {
+              fail(arg, `${what} output of ${hazard} after a format string that may convert it with %${[...letters].join(', %')} is unsupported`);
+            }
+          }
+        }
+        args.push(shape ? { kind: 'inspect', value: value.ir, shape } : value.ir);
       }
     }
     return args;
   }
 
-  // `util.format(...)` and `util.inspect(value)`, which src/node-util.mjs rewrites to calls of
-  // the ambient `__tsrUtilFormat` and `__tsrUtilInspect`: the console's formatting, as text.
+  // `util.inspect`'s and `console.dir`'s options object: the IR values of the console runtime's
+  // `Options` (depth, compact, compact: true, breakLength, sorted, showHidden, maxArrayLength,
+  // maxStringLength), Node.js's defaults where a property is missing.
+  function inspectOptions(node, locals) {
+    const object = strip(node);
+    if (!ts.isObjectLiteralExpression(object)) fail(node, 'inspection options must be an object literal');
+    const number = text => ({ kind: 'literal', type: 'f64', value: text });
+    const bool = value => ({ kind: 'literal', type: 'bool', value: String(value) });
+    const options = { depth: number('2'), compact: number('3'), compactAll: bool(false), breakLength: number('80'),
+      sorted: bool(false), showHidden: bool(false), maxArrayLength: number('100'), maxStringLength: number('10000') };
+    const infinite = { kind: 'nonfinite', value: 'infinity' };
+    for (const property of object.properties) {
+      if (!ts.isPropertyAssignment(property) || !ts.isIdentifier(property.name) && !ts.isStringLiteral(property.name)) {
+        fail(property, 'inspection options are properties with plain names');
+      }
+      const key = property.name.text;
+      const value = strip(property.initializer);
+      if (!ctx.isPure(value)) fail(value, 'an inspection option must be a literal or a local (its evaluation order is not kept)');
+      if (ctx.isUndefined(value)) continue;
+      const isNull = value.kind === ts.SyntaxKind.NullKeyword;
+      const literal = value.kind === ts.SyntaxKind.TrueKeyword ? true : value.kind === ts.SyntaxKind.FalseKeyword ? false : undefined;
+      const lowerAs = expected => lower(value, locals, expected, `the ${key} option`);
+      switch (key) {
+        case 'depth': case 'maxArrayLength': case 'maxStringLength':
+          options[key] = isNull ? infinite : lowerAs('f64');
+          break;
+        case 'breakLength':
+          options[key] = lowerAs('f64');
+          break;
+        case 'compact':
+          if (literal === true) options.compactAll = bool(true);
+          else if (literal === false) options.compact = number('0');
+          else if (checker.getTypeAtLocation(value).flags & ts.TypeFlags.NumberLike) options.compact = lowerAs('f64');
+          else fail(value, 'the compact option must be true, false or a number');
+          break;
+        case 'sorted': case 'showHidden':
+          if (!(checker.getTypeAtLocation(value).flags & ts.TypeFlags.BooleanLike)) fail(value, `the ${key} option must be a boolean (a sort function is unsupported)`);
+          options[key] = lowerAs('bool');
+          break;
+        case 'colors': case 'getters': case 'numericSeparator':
+          if (literal !== false) fail(value, `the ${key} option is unsupported unless false`);
+          break;
+        case 'customInspect': case 'showProxy':
+          // Compiled objects have no custom inspection or proxies: no effect.
+          if (literal === undefined) fail(value, `the ${key} option must be true or false`);
+          break;
+        default:
+          fail(property, `the inspection option ${key} is unsupported`);
+      }
+    }
+    return [options.depth, options.compact, options.compactAll, options.breakLength, options.sorted, options.showHidden,
+      options.maxArrayLength, options.maxStringLength];
+  }
+
+  // `util.format(...)` and `util.inspect(value, options?)`, which src/node-util.mjs rewrites to
+  // calls of the ambient `__tsrUtilFormat` and `__tsrUtilInspect`: the console's formatting, as
+  // text.
   function utilFormatCall(node, locals) {
     if (!ts.isIdentifier(node.expression) || !['__tsrUtilFormat', '__tsrUtilInspect'].includes(node.expression.text)) return undefined;
     const declaration = checker.getResolvedSignature(node)?.declaration;
     if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body
         || !declaration.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword)) return undefined;
-    const inspect = node.expression.text === '__tsrUtilInspect';
-    if (inspect && node.arguments.some(ts.isSpreadElement)) fail(node, 'util.inspect takes a single primitive value');
-    const args = consoleArguments([...node.arguments], locals, inspect ? 'util.inspect' : 'util.format');
-    return host(inspect ? 'console.inspect' : 'console.format', args, 'text');
+    if (node.expression.text === '__tsrUtilFormat') {
+      return host('console.format', consoleArguments([...node.arguments], locals, 'util.format'), 'text');
+    }
+    const [valueNode, optionsNode] = node.arguments;
+    const value = consoleArguments([valueNode], locals, 'util.inspect');
+    const options = optionsNode && !ctx.isUndefined(strip(optionsNode)) && inspectOptions(optionsNode, locals);
+    return host(options ? 'console.inspect_with' : 'console.inspect', [...value, ...options || []], 'text');
   }
 
   // `new DOMException(message?, name?)`: the error's name and message, or undefined for another

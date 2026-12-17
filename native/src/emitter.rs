@@ -6,6 +6,7 @@ mod dynamic;
 mod errors;
 mod generators;
 pub(crate) mod host;
+mod inspect;
 mod integers;
 pub(crate) mod interop;
 mod json;
@@ -157,6 +158,10 @@ pub(crate) struct Emitter<'m> {
     json_functions: RefCell<std::collections::BTreeMap<usize, String>>,
     /// The functions making dynamic objects of records, by their json table entry.
     box_functions: RefCell<std::collections::BTreeMap<usize, String>>,
+    /// The records and class hierarchies `util.inspect` shows, and the functions generated
+    /// for them.
+    inspect_shapes: &'m [crate::ir::InspectShape],
+    inspect_functions: RefCell<std::collections::BTreeMap<usize, String>>,
     /// Record name -> fields with their emitted Rust names.
     records: HashMap<&'m str, Vec<(&'m Field, String)>>,
     globals: HashMap<&'m str, Global<'m>>,
@@ -454,6 +459,8 @@ impl<'m> Emitter<'m> {
             json_shapes: &module.json,
             json_functions: RefCell::default(),
             box_functions: RefCell::default(),
+            inspect_shapes: &module.inspect,
+            inspect_functions: RefCell::default(),
             globals,
             emitted_globals,
             fallible,
@@ -522,6 +529,9 @@ impl<'m> Emitter<'m> {
             emitter.output.borrow_mut().push_str(function);
         }
         for function in emitter.box_functions.borrow().values() {
+            emitter.output.borrow_mut().push_str(function);
+        }
+        for function in emitter.inspect_functions.borrow().values() {
             emitter.output.borrow_mut().push_str(function);
         }
         if !module.environment.is_empty() {
@@ -7666,6 +7676,9 @@ impl<'m> Emitter<'m> {
                          else {{ self::{text}::radix_text({number}, {base}) }} }}"
                     ),
                 )
+            }
+            Expr::Inspect { .. } => {
+                return invalid("an inspected value is only a console argument");
             }
             Expr::JsonStringify {
                 value,

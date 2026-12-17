@@ -1258,6 +1258,7 @@ impl<'a> Effects<'a> {
                 }
                 self.expressions(args);
             }
+            Expr::Inspect { value, .. } => self.expression(value),
             Expr::JsonStringify {
                 value,
                 space,

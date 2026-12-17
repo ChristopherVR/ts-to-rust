@@ -5673,8 +5673,14 @@ impl Emitter<'_> {
             "dir" | "inspect" if args.len() > 1 => {
                 return invalid(format!("console.{function} takes at most one argument"));
             }
+            "dir_with" | "inspect_with" if args.len() != 9 => {
+                return invalid(format!(
+                    "console.{function} takes a value and eight options"
+                ));
+            }
             "log" | "error" | "assert" | "assert_spread" | "dir" | "group" | "group_end"
-            | "count" | "count_reset" | "time" | "time_end" | "format" | "inspect" => {}
+            | "count" | "count_reset" | "time" | "time_end" | "format" | "inspect" | "dir_with"
+            | "inspect_with" => {}
             _ => return invalid(format!("unknown console function {function}")),
         }
         let (condition, args) = if function == "assert" {
@@ -5718,9 +5724,47 @@ impl Emitter<'_> {
                 format!("self::{CONSOLE}::{function}(&({label}))"),
             ));
         }
+        // `util.inspect(value, options)` and `console.dir(value, options)`: the options in
+        // `Options`'s order (depth, compact, compact: true, breakLength, sorted, showHidden,
+        // maxArrayLength, maxStringLength).
+        let (args, options) = if matches!(function, "dir_with" | "inspect_with") {
+            let (value, rest) = args.split_at(1);
+            let mut fields = Vec::new();
+            for ((name, ty), option) in [
+                ("depth", Scalar::F64),
+                ("compact", Scalar::F64),
+                ("compact_all", Scalar::Bool),
+                ("break_length", Scalar::F64),
+                ("sorted", Scalar::Bool),
+                ("show_hidden", Scalar::Bool),
+                ("max_array_length", Scalar::F64),
+                ("max_string_length", Scalar::F64),
+            ]
+            .into_iter()
+            .zip(rest)
+            {
+                let value = self
+                    .expression(option, scope)?
+                    .expect(ty, "inspect option")?;
+                fields.push(format!("{name}: {value}"));
+            }
+            (
+                value,
+                Some(format!(
+                    "self::{CONSOLE}::Options {{ {} }}",
+                    fields.join(", ")
+                )),
+            )
+        } else {
+            (args, None)
+        };
         let mut values = Vec::new();
         let mut spread = false;
         for arg in args {
+            if let Expr::Inspect { value, shape } = arg {
+                values.push((false, self.inspect_argument(value, shape, scope)?));
+                continue;
+            }
             let ty = self.expression_type(arg, scope)?;
             if let Some(item) = self.console_typed(ty, arg, scope)? {
                 values.push((false, item));
@@ -5753,6 +5797,22 @@ impl Emitter<'_> {
                 }
             };
             values.push((element.is_some(), item));
+        }
+        if let Some(options) = options {
+            let Some((_, value)) = values.pop() else {
+                return invalid(format!("console.{function} takes a value"));
+            };
+            let (result, function) = if function == "inspect_with" {
+                (Scalar::Text, "inspected_with")
+            } else {
+                (Scalar::Void, function)
+            };
+            return Ok((
+                result,
+                format!(
+                    "{{ let __tsr_inspected = {value}; self::{CONSOLE}::{function}(&__tsr_inspected, {options}) }}"
+                ),
+            ));
         }
         let arguments = if spread {
             let list = self.fresh_local_name("__tsr_console", scope);

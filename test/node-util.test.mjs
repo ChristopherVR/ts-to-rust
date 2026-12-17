@@ -1,6 +1,7 @@
 // node:util (src/node-util.mjs): promisify of node:zlib and node:fs callback functions, timers
-// and the program's own callback functions, format and inspect of primitives, the util.types
-// checks, isDeepStrictEqual of primitives and arrays, and the TextEncoder and TextDecoder
+// and the program's own callback functions, format and inspect of primitives and objects (with
+// inspect's options), the util.types checks, isDeepStrictEqual of primitives, arrays, records,
+// class instances, maps, sets, dates and typed arrays, and the TextEncoder and TextDecoder
 // re-exports, each compared with Node.js.
 import { test } from 'node:test';
 import { matchesNode } from './support/host.mjs';
@@ -129,21 +130,187 @@ export function encoders(): string {
 `);
 });
 
+test('console.log, util.inspect and util.format show objects as Node.js does', async t => {
+  await matchesNode(t, `import util from 'node:util';
+class Point { x = 1; y = 2; constructor(public label: string) {} }
+class P3 extends Point { z = 3; get g(): number { return 1; } }
+class Node2 { next: Node2 | null = null; constructor(public v: number) {} }
+type R = { a: number; b: string[]; c?: boolean };
+export function basics(): string {
+  const r: R = { a: 1, b: ['x', 'y'] };
+  const p = new P3('l');
+  console.log(r, p, [1, 2, 3], new Map([['a', 1]]), new Set([1, 2]));
+  console.log({ deep: { er: { est: { x: [[1], [2, 3]] } } } });
+  const n = new Node2(1); n.next = new Node2(2); n.next.next = n;
+  console.log(n);
+  console.log('%o and %O and %j', p, r, r);
+  console.log(util.inspect(r, { compact: false }), util.inspect([1, 2, 3], { depth: 0 }));
+  const long: number[] = [];
+  for (let i = 0; i < 120; i++) long.push(i * 7);
+  console.log(long);
+  console.log(new Uint8Array([1, 2, 3]), new Date(0), [new Date(0)], util.format('%s', p), util.format('%d', [5]));
+  const strs: string[] = [];
+  for (let i = 0; i < 30; i++) strs.push('s' + String(i * 13));
+  console.log(strs, { words: strs });
+  console.log(util.inspect(new Map([[1, { a: [1, 2] }]]), { sorted: true, breakLength: 20 }));
+  console.dir({ a: 'x\\ny'.repeat(50) });
+  return 'ok';
+}
+`);
+});
+
+test('util.inspect options and console.dir options show objects as Node.js does', async t => {
+  await matchesNode(t, `import util, { inspect, format } from 'node:util';
+class Empty {}
+class Account { private balance = 0; readonly id: number; tags: string[] = []; constructor(id: number, public owner?: string) { this.id = id; } get total(): number { return this.balance; } set total(v: number) { this.balance = v; } }
+class Tree { children: Tree[] = []; parent: Tree | undefined = undefined; constructor(public name: string) {} }
+type Opt = { a?: number; b: number | undefined; c: string | null; _ok: number };
+type Big = { n: bigint; s: symbol; d: Date; m: Map<string, number[]>; st: Set<string>; dict: Record<string, number> };
+export function options(): string {
+  const o: Opt = { b: undefined, c: null, _ok: 5 };
+  const o2: Opt = { a: 1, b: 2, c: 'x', _ok: 6 };
+  console.log(o, o2);
+  console.log(new Empty(), [new Empty()], new Account(7), new Account(8, 'bob'));
+  const root = new Tree('root'); const kid = new Tree('kid'); kid.parent = root; root.children.push(kid, new Tree('k2'));
+  console.log(root);
+  console.log(inspect(root, { depth: null }), inspect(root, { depth: 0 }), inspect(root, { compact: true }), inspect(root, { compact: 1, breakLength: 40 }));
+  const big: Big = { n: 12345678901234567890n, s: Symbol('sym'), d: new Date(1e12), m: new Map([['k', [1, 2]], ['j', []]]), st: new Set(['a', 'b']), dict: { z: 1, '10': 2, '2': 3, y: 4 } };
+  console.log(big);
+  console.log(inspect(big, { sorted: true }), inspect(big, { showHidden: true }));
+  const nested: number[][][] = [[[1, 2], [3]], [[4]], []];
+  console.log(nested, [[], [[]]] as number[][][], inspect(nested, { depth: 1 }));
+  const mixed: (string | number)[] = [1, 'two', 3, 'four', 5, 'six', 7, 'eight', 9];
+  console.log(mixed);
+  const floats: number[] = []; for (let i = 0; i < 40; i++) floats.push(i / 7);
+  console.log(floats, inspect(floats, { maxArrayLength: 5 }), inspect(floats, { maxArrayLength: 0 }), inspect(floats, { breakLength: Infinity }));
+  console.log(format('%o', [[1], [2]]), format('%o', new Uint8Array(3)), format('%O', root), format('%j', root), format('%j', big.m), format('%s %s', o, [1, 'a']), format('%d %i %f', [7], [8.5], ['9.5']));
+  console.log(format('%j', [undefined, NaN]), format('%j', [new Date(0)]), format('%s', new Date(0)), format('%d', new Date(5)), format('%i', new Date(5)));
+  console.log('%c%s', 'css', o2, 'rest', o, 12);
+  console.error({ err: true }, [1]);
+  console.log(inspect('a\\nb'.repeat(40), { breakLength: 50 }), inspect({ s: 'x'.repeat(200) }, { maxStringLength: 20 }));
+  console.log(new Map([[1, new Map([[2, new Set([3])]])]]), new Map<string, number>(), new Set<number>());
+  const accounts: Account[] = [];
+  for (let i = 0; i < 4; i++) accounts.push(new Account(i, 'owner number ' + String(i)));
+  console.log(accounts);
+  console.log({ a: [{ b: [{ c: [{ d: 1 }] }] }] });
+  const tuple: [number, string, boolean] = [1, 'a', true];
+  console.log(tuple, { tuple });
+  console.log([new BigInt64Array([1n, -2n])], util.inspect(new Float64Array([1.5, -0, NaN])), { t: new Int16Array(10) });
+  return 'ok';
+}
+`);
+});
+
+test('util.inspect quotes keys, groups arrays and marks cycles as Node.js does', async t => {
+  await matchesNode(t, `import util, { inspect, format } from 'node:util';
+class Cell { peers: Cell[] = []; constructor(public v: number) {} }
+class Shape { kind = 'shape'; get area(): number { return 0; } }
+class Square extends Shape { constructor(public side: number) { super(); } override get area(): number { return this.side ** 2; } get diag(): number { return 1; } }
+export function details(): string {
+  const d: Record<string, string> = { 'a b': "it's", 'c"d': 'q"uote', "e'f": 'both \\'"', '': 'empty', 'π': 'pi', __proto__x: 'n', '0x': 'z' };
+  console.log(d);
+  console.log(inspect(d, { compact: true }), inspect({ list: [1, 2, 3], nested: { a: { b: 1 } } }, { compact: true, breakLength: 30 }));
+  const a = new Cell(1); const b = new Cell(2); a.peers.push(b, a); b.peers.push(a);
+  console.log(a, [a, b]);
+  console.log(format('%j', a), format('%o', b));
+  console.log(new Square(3), [new Shape()], format('%o', new Square(2)));
+  console.log(inspect(new Square(2), { showHidden: true, depth: 0 }), inspect([[new Square(2)]], { showHidden: true, depth: 0 }));
+  console.group('G');
+  console.log({ x: [1, 2], y: 'z'.repeat(70) });
+  console.group();
+  console.error(new Map([['k', { deep: [1] }]]));
+  console.groupEnd(); console.groupEnd();
+  console.assert(false, { why: 'no' }, [1]);
+  console.assert(true, { why: 'yes' });
+  console.dir({ a: { b: { c: { d: 1 } } } }, { depth: 0 });
+  console.dir([1, 2], { showHidden: true });
+  console.dir('str');
+  console.log(inspect([-0, 0, 1e21, 1e-7, NaN, -Infinity]), inspect(new Set(['x', 'y', 'z', 'w', 'v', 'u', 't']), { maxArrayLength: 2 }));
+  console.log(inspect(new Map([[1, 1], [2, 2], [3, 3]]), { maxArrayLength: 1 }), inspect(new Uint16Array(9), { showHidden: true }));
+  console.log(inspect(['日本語の文字列', '日本', '中文字符', 'αβγ', 'x', 'yy', 'zzz', 'é', 'ü']));
+  const deep4: number[][][][] = [[[[1]]]]; console.log(inspect({ arr: [[[[[1]]]]] }, { depth: Infinity }), inspect(deep4, { depth: 1 }));
+  const many: { id: number; name: string }[] = [];
+  for (let i = 0; i < 8; i++) many.push({ id: i, name: 'n' + String(i) });
+  console.log(many, inspect(many, { breakLength: 200 }));
+  const wide: string[] = []; for (let i = 0; i < 26; i++) wide.push(String.fromCharCode(97 + i).repeat(i % 5 + 1));
+  console.log(wide, inspect(wide, { compact: 1 }), inspect(wide, { compact: false }));
+  console.log(inspect({ s: 'it\\'s "quoted" \`tick\`', t: 'it\\'s \${x}', u: '\\u0001\\u007f\\ud800', v: '\\\\' }));
+  console.log(util.format('%s|%s|%s', new Map([[1, 2]]), new Set([1]), new Float32Array([0.5])), util.format('%d|%i|%f', new Set([1]), new Map<string, number>(), [1.5, 2]));
+  console.log(util.format('%O|%o', 'str', 'str'), util.format('%j %j', { a: [new Map<string, number>()] }, new Uint8Array([1, 2])));
+  return 'ok';
+}
+`);
+});
+
+test('isDeepStrictEqual compares records, class instances, maps, sets, dates and typed arrays as Node.js does', async t => {
+  await matchesNode(t, `import { isDeepStrictEqual } from 'node:util';
+class P { tags: string[] = []; constructor(public x: number, tags?: string[]) { if (tags) this.tags = tags; } }
+class Q extends P { extra = 'e'; }
+class Wrap { inner: P | null = null; when = new Date(0); m = new Map<string, number[]>(); }
+type R = { a: number; b?: string | undefined; c: number[]; d: { e: boolean } };
+export function values(): string {
+  const r1: R = { a: 1, c: [1], d: { e: true } };
+  const r2: R = { a: 1, c: [1], d: { e: true } };
+  const r3: R = { a: 1, b: undefined, c: [1], d: { e: true } };
+  const r4: R = { a: 1, c: [1, 2], d: { e: true } };
+  console.log(isDeepStrictEqual(r1, r2), isDeepStrictEqual(r1, r3), isDeepStrictEqual(r1, r4));
+  const p: P = new P(1); const q: P = new Q(1);
+  console.log(isDeepStrictEqual(p, new P(1)), isDeepStrictEqual(p, q), isDeepStrictEqual(q, new Q(1)), isDeepStrictEqual(p, new P(2)), isDeepStrictEqual(new P(1, ['a']), new P(1, ['a'])));
+  const w1 = new Wrap(); const w2 = new Wrap();
+  console.log(isDeepStrictEqual(w1, w2));
+  w1.inner = p; console.log(isDeepStrictEqual(w1, w2)); w2.inner = new P(1); console.log(isDeepStrictEqual(w1, w2));
+  w1.m.set('k', [1]); w2.m.set('k', [1]); console.log(isDeepStrictEqual(w1, w2)); w2.m.set('k', [2]); console.log(isDeepStrictEqual(w1, w2));
+  w2.when = new Date(1); console.log(isDeepStrictEqual(w1.when, w2.when), isDeepStrictEqual(new Date(NaN), new Date(NaN)));
+  console.log(isDeepStrictEqual(new Set([1, 2]), new Set([2, 1])), isDeepStrictEqual(new Set([1]), new Set([1, 2])), isDeepStrictEqual(new Set([NaN]), new Set([NaN])));
+  console.log(isDeepStrictEqual(new Uint8Array([1, 2]), new Uint8Array([1, 2])), isDeepStrictEqual(new Float64Array([0]), new Float64Array([-0])), isDeepStrictEqual(new Float64Array([NaN]), new Float64Array([NaN])));
+  const d1: Record<string, number> = { a: 1, b: 2 }; const d2: Record<string, number> = { b: 2, a: 1 }; const d3: Record<string, number> = { a: 1 };
+  console.log(isDeepStrictEqual(d1, d2), isDeepStrictEqual(d1, d3), isDeepStrictEqual([0], [-0]), isDeepStrictEqual([NaN], [NaN]));
+  const o1: number[] = []; const o2: (number | null)[] = [null, 1];
+  console.log(isDeepStrictEqual(o1.length ? [1] as (number | undefined)[] : [undefined], [undefined] as (number | undefined)[]), isDeepStrictEqual(o2, [null, 1] as (number | null)[]));
+  return 'ok';
+}
+`);
+});
+
+test('isDeepStrictEqual compares instances of a class hierarchy by their classes and fields', async t => {
+  await matchesNode(t, `import { isDeepStrictEqual } from 'node:util';
+class A { constructor(public v: number) {} }
+class B extends A { w = 2; }
+class C extends B { }
+export function classes(): string {
+  const list: A[] = [new A(1), new B(1), new C(1)];
+  const m = new Map<number, A>([[1, new B(3)]]);
+  const n = new Map<number, A>([[1, new C(3)]]);
+  for (const x of list) for (const y of list) console.log(isDeepStrictEqual(x, y), isDeepStrictEqual([x], [new A(1)]));
+  console.log(isDeepStrictEqual(m, n), isDeepStrictEqual(new B(1), new C(1)), isDeepStrictEqual(new B(3), list[1]));
+  return 'ok';
+}
+`);
+});
+
 test('node:util forms compiled code cannot reproduce fail at conversion', async t => {
   await rejects(t, [
     ['deprecate', "import { deprecate } from 'node:util';\nexport const f = deprecate(() => 1, 'old');", /util\.deprecate is unsupported/u],
     ['inherits', "import util from 'node:util';\nfunction A() {}\nfunction B() {}\nutil.inherits(A, B);", /util\.inherits is unsupported/u],
-    ['inspect options', "import { inspect } from 'node:util';\nexport function f(): string { return inspect('x', { depth: 0 } as never); }",
-      /inspect takes a single primitive/u],
-    ['inspecting an object', "import { inspect } from 'node:util';\nexport function f(): string { return inspect({ a: 1 }); }",
-      /util\.inspect output supports strings/u],
+    ['inspect colors', "import { inspect } from 'node:util';\nexport function f(): string { return inspect({ a: 1 }, { colors: true }); }",
+      /the colors option is unsupported unless false/u],
+    ['inspect legacy arguments', "import { inspect } from 'node:util';\nexport function f(): string { return inspect({ a: 1 }, false); }",
+      /legacy showHidden argument|TS2345/u],
+    ['inspect a sort function', "import { inspect } from 'node:util';\nexport function f(): string { const by = (a: string, b: string): number => a < b ? 1 : -1; return inspect({ a: 1 }, { sorted: by }); }",
+      /sort function is unsupported/u],
+    ['inspect a union of objects', "import { inspect } from 'node:util';\nexport function f(v: string | number[]): string { return inspect(v); }",
+      /union of objects are unsupported/u],
+    ['a class getter in %j', "import { format } from 'node:util';\nclass A { toJSON(): string { return 'x'; } }\nexport function f(s: string): string { return format(s, new A()); }",
+      /may convert it/u],
     ['promisify as a value', "import { promisify } from 'node:util';\nimport { inflate } from 'node:zlib';\nexport const f = promisify(inflate);",
       /called at once .* or bound alone to a const/u],
     ['promisify of a method', "import { promisify } from 'node:util';\nconst o = { m(cb: (e: Error | null) => void): void { cb(null); } };\nexport async function f(): Promise<void> { await promisify(o.m)(); }",
       /util\.promisify takes/u],
     ['the module as a value', "import * as util from 'node:util';\nexport const u = util;", /not a value/u],
     ['an unsupported member', "import { parseArgs } from 'node:util';\nexport const p = parseArgs;", /./u],
-    ['deep equality of records', "import { isDeepStrictEqual } from 'node:util';\nexport function f(): boolean { return isDeepStrictEqual({ a: 1 }, { a: 1 }); }",
-      /isDeepStrictEqual compares/u],
+    ['deep equality of self-referring classes', "import { isDeepStrictEqual } from 'node:util';\nclass Cell { next: Cell | null = null; }\nexport function f(): boolean { return isDeepStrictEqual(new Cell(), new Cell()); }",
+      /can refer to objects of their own class/u],
+    ['deep equality of unrelated classes', "import { isDeepStrictEqual } from 'node:util';\nclass A { x = 1; }\nclass B { x = 1; }\nexport function f(): boolean { return isDeepStrictEqual(new A(), new B()); }",
+      /instances of different classes/u],
   ]);
 });
