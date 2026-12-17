@@ -1528,11 +1528,6 @@ export function createHost(ctx) {
     if (/^zstdCompress(Sync)?$|^createZstdCompress$/u.test(name)) {
       fail(node, `${name} of node:zlib is not supported: Node.js compresses with its bundled zstd 1.5.7, which no Rust port reproduces`);
     }
-    if (/^create(Deflate|DeflateRaw|Gzip|BrotliCompress)$/u.test(name)) {
-      const sync = name === 'createBrotliCompress' ? 'brotliCompress' : name.slice(6, 7).toLowerCase() + name.slice(7);
-      const stream = name === 'createBrotliCompress' ? "CompressionStream('brotli')" : 'CompressionStream';
-      fail(node, `${name} of node:zlib is not supported: Node.js streams are not compiled; use ${sync}Sync, its callback form or ${stream}`);
-    }
     fail(node, `${name} of node:zlib is not supported by the host layer`);
   }
 
