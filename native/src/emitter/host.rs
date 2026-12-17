@@ -3098,6 +3098,51 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "zlib.brotliDecoderOpen",
+        ZLIB,
+        "brotli_decoder_open",
+        Some("host_brotli_decoder"),
+        [Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.brotliDecoderWrite",
+        ZLIB,
+        "brotli_decoder_write",
+        Some("host_brotli_decoder"),
+        [Number, Bytes],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "zlib.brotliDecoderFinish",
+        ZLIB,
+        "brotli_decoder_finish",
+        Some("host_brotli_decoder"),
+        [Number],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "zlib.brotliDecoderChunk",
+        ZLIB,
+        "brotli_decoder_chunk",
+        Some("host_brotli_decoder"),
+        [Number],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "zlib.brotliDecoderClose",
+        ZLIB,
+        "brotli_decoder_close",
+        Some("host_brotli_decoder"),
+        [Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
         "zlib.brotliEncoderOpen",
         ZLIB,
         "brotli_encoder_open",
@@ -5941,6 +5986,7 @@ impl Emitter<'_> {
                     self.require_helpers(&["host_brotli_encode", "host_zlib_callback"])
                 }
                 "host_brotli_encoder" => self.require_helpers(&["host_brotli_encode"]),
+                "host_brotli_decoder" => self.require_helpers(&["host_brotli"]),
                 // Entries sort with the runtime of `Array.prototype.sort`.
                 "host_performance_entries" => {
                     self.require_helpers(&["array_timsort"]);

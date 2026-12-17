@@ -71,6 +71,33 @@ export async function timers(): Promise<string> {
 `);
 });
 
+test('util.promisify of the node:zlib compressions settles as Node.js does', async t => {
+  await matchesNode(t, `import { promisify } from 'node:util';
+import { deflate, deflateRaw, gzip, brotliCompress, inflate, inflateRaw, gunzip, brotliDecompress, constants } from 'node:zlib';
+const gzipAsync = promisify(gzip);
+export async function roundTrips(): Promise<string> {
+  const log: string[] = [];
+  const text = 'hello hello hello compressed world';
+  const a = await promisify(deflate)(text);
+  const b = await promisify(deflateRaw)(text, { level: 1 });
+  const c = await gzipAsync(text);
+  const d = await promisify(brotliCompress)(text, { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } });
+  log.push(a.toString('hex'), b.toString('hex'), c.toString('hex'), d.toString('hex'));
+  log.push((await promisify(inflate)(a)).toString(), (await promisify(inflateRaw)(b)).toString(),
+    (await promisify(gunzip)(c)).toString(), (await promisify(brotliDecompress)(d)).toString());
+  const order: string[] = [];
+  const p1 = promisify(deflate)(text).then(() => { order.push('deflate'); });
+  const p2 = promisify(brotliCompress)(text).then(() => { order.push('brotli'); });
+  setImmediate(() => order.push('immediate'));
+  Promise.resolve().then(() => order.push('micro'));
+  await p1;
+  await p2;
+  log.push(order.join(','));
+  return log.join('|');
+}
+`);
+});
+
 test('util.promisify of node:fs callback functions resolves as node:fs/promises does', async t => {
   await matchesNode(t, `import { promisify } from 'node:util';
 import { readFile, writeFile, stat, readdir, mkdtemp, rm, access } from 'node:fs';

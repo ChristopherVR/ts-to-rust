@@ -1409,6 +1409,11 @@ export function createHost(ctx) {
     ['__tsrDeflaterClose', ['zlib.deflaterClose', ['f64'], 'void']],
     // The fetch part's key for a response (its `response.body` stream).
     ['__tsrResponseId', ['response.id', ['host<response>'], 'f64']],
+    ['__tsrBrotliDecoderOpen', ['zlib.brotliDecoderOpen', ['f64'], 'f64']],
+    ['__tsrBrotliDecoderWrite', ['zlib.brotliDecoderWrite', ['f64', 'bytes'], 'f64']],
+    ['__tsrBrotliDecoderFinish', ['zlib.brotliDecoderFinish', ['f64'], 'f64']],
+    ['__tsrBrotliDecoderChunk', ['zlib.brotliDecoderChunk', ['f64'], 'typed<u8>']],
+    ['__tsrBrotliDecoderClose', ['zlib.brotliDecoderClose', ['f64'], 'void']],
     ['__tsrBrotliEncoderOpen', ['zlib.brotliEncoderOpen', ['f64'], 'f64']],
     ['__tsrBrotliEncoderWrite', ['zlib.brotliEncoderWrite', ['f64', 'bytes'], 'f64']],
     ['__tsrBrotliEncoderFinish', ['zlib.brotliEncoderFinish', ['f64'], 'f64']],
@@ -1587,10 +1592,11 @@ export function createHost(ctx) {
     if (given(4) && raw.get(4) > 1) {
       fail(arg, `the Brotli parameter BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING must be 0 or 1 (Node.js throws ERR_ZLIB_INITIALIZATION_FAILED)`);
     }
-    if (given(6) && raw.get(6) !== 0) fail(arg, `the Brotli parameter BROTLI_PARAM_LARGE_WINDOW is unsupported (large windows are not ported)`);
+    // A large window (any value but 0) lets the window grow to 30 bits.
+    const large = value(6, 0) !== 0 ? 1 : 0;
     // The encoder reads the quality, window and block size as ints.
     const quality = clamp(value(1, 11) | 0, 0, 11);
-    const lgwin = clamp(value(2, 22) | 0, 10, 24);
+    const lgwin = clamp(value(2, 22) | 0, 10, large ? 30 : 24);
     const lgblockValue = value(3, 0) | 0;
     const lgblock = lgblockValue === 0 ? 0 : clamp(lgblockValue, 16, 24);
     // Only the font mode is told apart from the others.
@@ -1603,7 +1609,7 @@ export function createHost(ctx) {
       npostfix = 0;
       ndirect = 0;
     }
-    const options = quality | lgwin << 4 | lgblock << 9 | mode << 14 | value(4, 0) << 16 | npostfix << 17 | ndirect << 19;
+    const options = quality | lgwin << 4 | lgblock << 9 | mode << 14 | value(4, 0) << 16 | npostfix << 17 | ndirect << 19 | large << 26;
     return [options, value(5, 0)];
   }
   // The text of a Brotli parameter's key, as Node.js's `Object.keys` gives it.

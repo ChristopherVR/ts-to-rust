@@ -11,7 +11,11 @@
 //   also what brotliCompress and CompressionStream('brotli') do), and brotliCompress's bytes.
 //
 //   node scripts/brotli-compare.mjs [--count 400] [--streams 100] [--seed 1] [--max-size 300000]
-//     [--qualities 0,1,...,11] [--extra]
+//     [--qualities 0,1,...,11] [--extra] [--large]
+//
+// --large sets BROTLI_PARAM_LARGE_WINDOW with windows of 10 to 30 bits (most over 24, where the
+// encoder switches to its large window hashers H35, H55 and H65) and often a size hint of 1 MiB
+// or more (which picks H55 and H65).
 //
 // It prints the matches and the time each side took, and exits with 1 on a mismatch.
 import { execFileSync } from 'node:child_process';
@@ -24,7 +28,7 @@ import zlib from 'node:zlib';
 const { values } = parseArgs({ options: {
   count: { type: 'string', default: '400' }, streams: { type: 'string', default: '100' }, seed: { type: 'string', default: '1' },
   'max-size': { type: 'string', default: '300000' }, qualities: { type: 'string', default: '0,1,2,3,4,5,6,7,8,9,10,11' },
-  extra: { type: 'boolean', default: false },
+  extra: { type: 'boolean', default: false }, large: { type: 'boolean', default: false },
 } });
 const root = fileURLToPath(new URL('../', import.meta.url));
 const crate = join(root, 'target', 'brotli-compare');
@@ -114,7 +118,7 @@ function size() {
 }
 function bytes(n) {
   const b = Buffer.alloc(n);
-  const kind = below(6);
+  const kind = below(values.large ? 7 : 6);
   if (kind === 0) for (let i = 0; i < n; i++) b[i] = below(256);
   else if (kind === 1) { const s = below(Math.max(1, corpus.length - n)); corpus.copy(b, 0, s, s + n); }
   else if (kind === 2) { const k = 1 + below(4); for (let i = 0; i < n; i++) b[i] = 97 + below(k); }
@@ -124,6 +128,13 @@ function bytes(n) {
   } else if (kind === 4) {
     const s = below(Math.max(1, corpus.length - n)); corpus.copy(b, 0, s, s + n);
     for (let i = 0; i < n / 50; i++) b[below(n)] = below(256);
+  } else if (kind === 6) {
+    // (--large) Random bytes repeated once with a few changes: matches half the input back,
+    // past 16 MiB in inputs over 32 MiB.
+    const half = n >> 1;
+    for (let i = 0; i < half; i++) b[i] = below(256);
+    b.copy(b, half, 0, half);
+    for (let i = 0; i < n / 100000; i++) b[half + below(n - half)] = below(256);
   } else {
     // A repeated random unit with a few changes: matches at long distances.
     const unit = Buffer.alloc(1 + below(20000)); for (let i = 0; i < unit.length; i++) unit[i] = below(256);
@@ -135,11 +146,14 @@ function bytes(n) {
 const C = zlib.constants;
 function params(index) {
   const list = [[C.BROTLI_PARAM_QUALITY, qualities[index % qualities.length]]];
-  if (random() < 0.3) list.push([C.BROTLI_PARAM_LGWIN, 10 + below(15)]);
+  if (values.large) {
+    list.push([C.BROTLI_PARAM_LARGE_WINDOW, 1], [C.BROTLI_PARAM_LGWIN, random() < 0.8 ? 25 + below(6) : 10 + below(15)]);
+    if (random() < 0.5) list.push([C.BROTLI_PARAM_SIZE_HINT, (1 << 20) + below(4000000)]);
+  } else if (random() < 0.3) list.push([C.BROTLI_PARAM_LGWIN, 10 + below(15)]);
   if (values.extra) {
     if (random() < 0.2) list.push([C.BROTLI_PARAM_MODE, below(3)]);
     if (random() < 0.15) list.push([C.BROTLI_PARAM_LGBLOCK, 16 + below(9)]);
-    if (random() < 0.15) list.push([C.BROTLI_PARAM_SIZE_HINT, below(4000000)]);
+    if (!values.large && random() < 0.15) list.push([C.BROTLI_PARAM_SIZE_HINT, below(4000000)]);
     if (random() < 0.1) list.push([C.BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING, 1]);
     if (random() < 0.1) list.push([C.BROTLI_PARAM_NPOSTFIX, below(4)], [C.BROTLI_PARAM_NDIRECT, below(16) << below(4)]);
   }

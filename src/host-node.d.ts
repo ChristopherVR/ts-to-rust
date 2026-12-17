@@ -533,10 +533,13 @@ declare module 'node:zlib' {
   export function gzipSync(buffer: InputType, options?: ZlibOptions): Buffer;
   export function deflate(buffer: InputType, callback: CompressCallback): void;
   export function deflate(buffer: InputType, options: ZlibOptions, callback: CompressCallback): void;
+  export namespace deflate { function __promisify__(buffer: InputType, options?: ZlibOptions): Promise<Buffer>; }
   export function deflateRaw(buffer: InputType, callback: CompressCallback): void;
   export function deflateRaw(buffer: InputType, options: ZlibOptions, callback: CompressCallback): void;
+  export namespace deflateRaw { function __promisify__(buffer: InputType, options?: ZlibOptions): Promise<Buffer>; }
   export function gzip(buffer: InputType, callback: CompressCallback): void;
   export function gzip(buffer: InputType, options: ZlibOptions, callback: CompressCallback): void;
+  export namespace gzip { function __promisify__(buffer: InputType, options?: ZlibOptions): Promise<Buffer>; }
   /** The options of a Brotli compression: its parameters, keyed by `constants.BROTLI_PARAM_*`. */
   interface BrotliOptions {
     params?: { [key: number]: boolean | number };
@@ -544,6 +547,7 @@ declare module 'node:zlib' {
   export function brotliCompressSync(buffer: InputType, options?: BrotliOptions): Buffer;
   export function brotliCompress(buffer: InputType, callback: CompressCallback): void;
   export function brotliCompress(buffer: InputType, options: BrotliOptions, callback: CompressCallback): void;
+  export namespace brotliCompress { function __promisify__(buffer: InputType, options?: BrotliOptions): Promise<Buffer>; }
   export namespace constants {
     const Z_NO_COMPRESSION: number;
     const Z_BEST_SPEED: number;

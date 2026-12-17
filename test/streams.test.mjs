@@ -356,6 +356,73 @@ export async function piped(): Promise<string> {
 `);
 });
 
+test("DecompressionStream('brotli') gives Node.js chunks and errors", async t => {
+  const text = Array.from({ length: 3000 }, (_, i) => `line ${i} ${'x'.repeat(i % 17)}\n`).join('');
+  const big = Buffer.alloc(100000);
+  for (let i = 0; i < big.length; i++) big[i] = (i * 7 + (i >> 5)) & 255;
+  const lit = b => `new Uint8Array([${[...b].join(',')}])`;
+  const br = zlib.brotliCompressSync(text), wide = zlib.brotliCompressSync(big);
+  const corrupt = Buffer.from(wide);
+  corrupt[20] ^= 0xff;
+  const junk = Buffer.concat([wide, Buffer.from([1, 2, 3])]);
+  await matchesNode(t, `class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+async function drain(stream: ReadableStream<Uint8Array>, log: Log): Promise<void> {
+  const reader = stream.getReader();
+  const sizes: number[] = [];
+  try {
+    for (;;) {
+      const r = await reader.read();
+      if (r.done) break;
+      sizes.push(r.value.byteLength);
+    }
+    log.put('sizes ' + sizes.join('/'));
+  } catch (e) {
+    const code = (e as { code?: unknown }).code;
+    const cause = e instanceof Error ? e.cause : undefined;
+    const causeText = cause instanceof Error ? cause.message + ' ' + String((cause as { code?: unknown }).code) : String(cause);
+    log.put('error ' + String(e) + ' code ' + String(code) + ' cause ' + causeText + ' after ' + sizes.join('/'));
+  }
+}
+async function run(format: 'brotli' | 'gzip', data: Uint8Array<ArrayBuffer>, split: number, log: Log): Promise<void> {
+  // @ts-ignore The DOM library's CompressionFormat leaves out 'brotli', which Node.js accepts.
+  const ds = new DecompressionStream(format);
+  const writer = ds.writable.getWriter();
+  const done = drain(ds.readable, log);
+  for (let i = 0; i < data.length; i += split) {
+    writer.write(data.slice(i, Math.min(data.length, i + split))).then(() => log.put('w'), (e) => log.put('w ' + String(e)));
+  }
+  writer.close().then(() => log.put('closed'), (e) => log.put('close ' + String(e)));
+  await done;
+  await new Promise<void>((resolve) => { setTimeout(() => resolve(), 5); });
+}
+export async function whole(): Promise<string> { const log = new Log(); await run('brotli', ${lit(br)}, 1 << 30, log); return log.text(); }
+export async function split(): Promise<string> { const log = new Log(); await run('brotli', ${lit(wide)}, 180, log); return log.text(); }
+export async function truncated(): Promise<string> { const log = new Log(); await run('brotli', ${lit(wide.subarray(0, wide.length - 10))}, 1 << 30, log); return log.text(); }
+export async function trailing(): Promise<string> { const log = new Log(); await run('brotli', ${lit(junk)}, 1 << 30, log); return log.text(); }
+export async function bad(): Promise<string> { const log = new Log(); await run('brotli', new Uint8Array([1, 2, 3, 4, 5, 6]), 1 << 30, log); return log.text(); }
+export async function damaged(): Promise<string> { const log = new Log(); await run('brotli', ${lit(corrupt)}, 1 << 30, log); return log.text(); }
+export async function gzipCode(): Promise<string> { const log = new Log(); await run('gzip', new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), 1 << 30, log); return log.text(); }
+export async function piped(): Promise<string> {
+  const log = new Log();
+  const data = ${lit(br)};
+  const source = new ReadableStream<Uint8Array<ArrayBuffer>>({ start(c) { c.enqueue(data.slice(0, 500)); c.enqueue(data.slice(500)); c.close(); } });
+  // @ts-ignore The DOM library's CompressionFormat leaves out 'brotli', which Node.js accepts.
+  await drain(source.pipeThrough(new DecompressionStream('brotli')), log);
+  return log.text();
+}
+export async function roundTrip(): Promise<string> {
+  const log = new Log();
+  const formats: ('brotli' | 'deflate')[] = ['brotli', 'deflate'];
+  for (const format of formats) {
+    const source = new ReadableStream<Uint8Array<ArrayBuffer>>({ start(c) { c.enqueue(new TextEncoder().encode('round trip '.repeat(5000))); c.close(); } });
+    // @ts-ignore The DOM library's CompressionFormat leaves out 'brotli', which Node.js accepts.
+    await drain(source.pipeThrough(new CompressionStream(format)).pipeThrough(new DecompressionStream(format)), log);
+  }
+  return log.text();
+}
+`);
+});
+
 test('stream forms that are not supported fail at conversion', async t => {
   await rejects(t, [
     ['a BYOB reader', "export function f(): void { const s = new ReadableStream<number>(); s.getReader({ mode: 'byob' }); }",

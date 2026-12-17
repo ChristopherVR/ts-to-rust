@@ -1776,76 +1776,95 @@ function __tsrTransformStreamDefaultSourceCancelAlgorithm<I, O>(stream: __TsrTra
 // `DecompressionStream`: Node.js's zlib stream behind a readable and a writable side. The
 // inflater (native/src/host/zlib.rs) decodes each write in Node.js's passes, so the chunks are
 // Node.js's; a write is decoded in a later turn of the event loop, as Node.js's thread pool does.
+// For `'brotli'` (format 3) the Brotli decoder does; src/streams.mjs drops its calls from a
+// program that makes no Brotli `DecompressionStream`.
 declare function __tsrInflaterOpen(format: number): number;
 declare function __tsrInflaterWrite(inflater: number, chunk: Uint8Array): number;
 declare function __tsrInflaterFinish(inflater: number): number;
 declare function __tsrInflaterChunk(inflater: number): Uint8Array;
 declare function __tsrInflaterClose(inflater: number): void;
+declare function __tsrBrotliDecoderOpen(format: number): number;
+declare function __tsrBrotliDecoderWrite(decoder: number, chunk: Uint8Array): number;
+declare function __tsrBrotliDecoderFinish(decoder: number): number;
+declare function __tsrBrotliDecoderChunk(decoder: number): Uint8Array;
+declare function __tsrBrotliDecoderClose(decoder: number): void;
 
 function __tsrInflaterTurn(): Promise<void> {
   return new Promise<void>((resolve) => { setImmediate(() => resolve()); });
 }
 
-async function __tsrInflaterWriteChunk(inflater: number, chunk: Uint8Array,
+async function __tsrInflaterWriteChunk(inflater: number, unbrotli: boolean, chunk: Uint8Array,
     controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {
   await __tsrInflaterTurn();
   // Node.js's zlib stream reports an error from the data by erroring both sides; the write
   // itself succeeds.
   let count = 0;
   try {
-    count = __tsrInflaterWrite(inflater, chunk);
+    count = unbrotli ? __tsrBrotliDecoderWrite(inflater, chunk) : __tsrInflaterWrite(inflater, chunk);
   } catch (error) {
     // The passes before the error still pushed their chunks.
     for (;;) {
-      const chunk = __tsrInflaterChunk(inflater);
+      const chunk = unbrotli ? __tsrBrotliDecoderChunk(inflater) : __tsrInflaterChunk(inflater);
       if (!chunk.length) break;
       controller.enqueue(chunk);
     }
-    __tsrInflaterClose(inflater);
-    controller.error(error);
+    __tsrInflaterEnd(inflater, unbrotli);
+    // Node.js's adapter resolves a write once the zlib stream takes it, before the thread pool
+    // decodes it: the error comes after the write's promise settles.
+    setImmediate(() => controller.error(error));
     return;
   }
-  for (let i = 0; i < count; i++) controller.enqueue(__tsrInflaterChunk(inflater));
+  for (let i = 0; i < count; i++) controller.enqueue(unbrotli ? __tsrBrotliDecoderChunk(inflater) : __tsrInflaterChunk(inflater));
 }
 
-async function __tsrInflaterFlush(inflater: number,
+async function __tsrInflaterFlush(inflater: number, unbrotli: boolean,
     controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {
   await __tsrInflaterTurn();
   let count = 0;
   try {
-    count = __tsrInflaterFinish(inflater);
+    count = unbrotli ? __tsrBrotliDecoderFinish(inflater) : __tsrInflaterFinish(inflater);
   } finally {
     // (An error ends the stream: its inflater is no longer needed.)
-    for (let i = 0; i < count; i++) controller.enqueue(__tsrInflaterChunk(inflater));
-    __tsrInflaterClose(inflater);
+    for (let i = 0; i < count; i++) controller.enqueue(unbrotli ? __tsrBrotliDecoderChunk(inflater) : __tsrInflaterChunk(inflater));
+    __tsrInflaterEnd(inflater, unbrotli);
   }
 }
 
-// A format computed at run time (of a union of the formats): the inflater's mode. A value
-// outside the union (through a cast) fails as in Node.js; 'brotli', which Node.js accepts, is
-// unsupported.
+function __tsrInflaterEnd(inflater: number, unbrotli: boolean): void {
+  if (unbrotli) __tsrBrotliDecoderClose(inflater);
+  else __tsrInflaterClose(inflater);
+}
+
+// A format computed at run time (of a union of the formats): the inflater's or deflater's mode.
+// A value outside the union (through a cast) fails as in Node.js.
 function __tsrDecompressionFormat(format: string, name: string): number {
   if (format === 'deflate') return 0;
   if (format === 'deflate-raw') return 1;
   if (format === 'gzip') return 2;
-  if (format === 'brotli') {
-    throw new Error(`ts-to-rust: ${name}('brotli') is unsupported (Node.js supports it; the compiled stream supports 'gzip', 'deflate' and 'deflate-raw')`);
-  }
+  if (format === 'brotli') return __tsrBrotliFormat(name);
   throw __tsrPlainError_ERR_INVALID_ARG_VALUE(`Failed to construct '${name}': 1st argument value '${format}' is not a valid enum value of type CompressionFormat.`);
+}
+
+// 'brotli' (format 3). src/streams.mjs adds a failure for a stream whose Brotli coder the program
+// leaves out (its formats' types do not include 'brotli', so it can only arrive through a cast).
+function __tsrBrotliFormat(name: string): number {
+  // @brotli-format
+  return 3;
 }
 
 class __TsrDecompressionStream {
   _transform: __TsrTransformStream<Uint8Array, Uint8Array>;
   constructor(format: number) {
-    const inflater = __tsrInflaterOpen(format);
+    const unbrotli = format === 3;
+    const inflater = unbrotli ? __tsrBrotliDecoderOpen(format) : __tsrInflaterOpen(format);
     // Node.js's adapters: the writable side counts chunks up to the zlib stream's 16 KiB
     // high water mark, the readable side counts bytes up to it.
     this._transform = new __TsrTransformStream<Uint8Array, Uint8Array>({
       transformAsync: (chunk: Uint8Array, controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>
-        __tsrInflaterWriteChunk(inflater, chunk.slice(), controller),
+        __tsrInflaterWriteChunk(inflater, unbrotli, chunk.slice(), controller),
       flushAsync: (controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>
-        __tsrInflaterFlush(inflater, controller),
-      cancelSync: (reason: unknown): void => { __tsrInflaterClose(inflater); },
+        __tsrInflaterFlush(inflater, unbrotli, controller),
+      cancelSync: (reason: unknown): void => { __tsrInflaterEnd(inflater, unbrotli); },
     }, { highWaterMark: 16384 }, { highWaterMark: 16384, size: (chunk: Uint8Array): number => chunk.byteLength });
   }
 

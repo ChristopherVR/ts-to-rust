@@ -20,8 +20,7 @@
 // other than new Uint8Arrays, sources of the standard library's types (`UnderlyingDefaultSource`,
 // which do not say which callbacks return promises), callbacks of object literals that use
 // `this`, ReadableStream.from of iterables other than async generators, arrays, strings, Sets,
-// Maps and sync generators, transferring streams, `DecompressionStream('brotli')`, a Brotli `CompressionStream`
-// whose format is not the literal, and `request.body`.
+// Maps and sync generators, transferring streams, and `request.body`.
 //
 // `response.body` in such a program is a byte stream of the runtime (its fetch part, made as
 // undici makes the body), and the response's other body members (`bodyUsed`, `clone`, `text`,
@@ -293,6 +292,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
   const runtimeNames = new Set([...fullRuntime.matchAll(/^(?:class|interface|type|function) (__[Tt]sr\w+)/gmu)].map(match => match[1]));
   const exported = new Set();
   let brotliStreams = false;
+  let brotliDecoderStreams = false;
   for (const file of users) lowerFile(file);
   let runtime = fullRuntime.replace('__TsrReadableStreamDefaultController<Uint8Array>;', `__TsrReadableStreamDefaultController<${byteChunk}>;`);
   if (bodies) runtime = runtime.replace('type __TsrBodyChunk = Uint8Array<ArrayBuffer>;', `type __TsrBodyChunk = ${bodyChunk};`);
@@ -300,6 +300,16 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
   if (!brotliStreams) {
     runtime = runtime.replace(/brotli \? __tsrBrotliEncoder\w+\([^()]*\) : /gu, '')
       .replace(/if \(brotli\) __tsrBrotliEncoderClose\(deflater\);\n\s*else /u, '');
+  }
+  for (const [kept, name] of [[brotliStreams, 'CompressionStream'], [brotliDecoderStreams, 'DecompressionStream']]) {
+    if (kept) continue;
+    const failure = `  if (name === '${name}') throw new Error("ts-to-rust: ${name}('brotli') reached through a cast is unsupported: the program's formats leave 'brotli' out, so its Brotli coder is not compiled");\n`;
+    runtime = runtime.replace('  // @brotli-format\n', `  // @brotli-format\n${failure}`);
+  }
+  // Without a Brotli DecompressionStream, its decoder is left out.
+  if (!brotliDecoderStreams) {
+    runtime = runtime.replace(/unbrotli \? __tsrBrotliDecoder\w+\([^()]*\) : /gu, '')
+      .replace(/if \(unbrotli\) __tsrBrotliDecoderClose\(inflater\);\n\s*else /u, '');
   }
   for (const name of exported) runtime = runtime.replace(new RegExp(`^((?:class|interface|type|function) ${name}\\b)`, 'mu'), 'export $1');
   const homeList = edits.get(home);
@@ -708,15 +718,18 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       }
       if (name === 'DecompressionStream' || name === 'CompressionStream') {
         const [format] = args;
-        const message = name === 'CompressionStream'
-          ? "CompressionStream takes a format that is 'gzip', 'deflate', 'deflate-raw' (a literal, or a string of a union of them) or the literal 'brotli'"
-          : `${name} takes a format that is 'gzip', 'deflate' or 'deflate-raw' (a literal, or a string of a union of them); 'brotli' is unsupported`;
+        const message = `${name} takes a format that is 'gzip', 'deflate', 'deflate-raw' or 'brotli' (a literal, or a string of a union of them)`;
         if (!format || ts.isSpreadElement(format) || args.length > 1) fail(format ?? node, message);
         replace(node.expression, NAMES.get(name));
+        // The Brotli encoder and decoder (format 3), which the runtime keeps only for programs
+        // that use them.
+        const brotli = () => {
+          if (name === 'CompressionStream') brotliStreams = true;
+          else brotliDecoderStreams = true;
+        };
         if (ts.isStringLiteralLike(format)) {
-          if (name === 'CompressionStream' && format.text === 'brotli') {
-            // The Brotli encoder (format 3), which the runtime keeps only for programs that use it.
-            brotliStreams = true;
+          if (format.text === 'brotli') {
+            brotli();
             replace(format, '3');
             return;
           }
@@ -727,7 +740,8 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
         // A format computed at run time, of a finite union of the formats.
         const type = checker.getTypeAtLocation(format);
         const parts = type.isUnion() ? type.types : [type];
-        if (!parts.every(part => part.isStringLiteral() && DECOMPRESSION_FORMATS.has(part.value))) fail(format, message);
+        if (!parts.every(part => part.isStringLiteral() && (DECOMPRESSION_FORMATS.has(part.value) || part.value === 'brotli'))) fail(format, message);
+        if (parts.some(part => part.value === 'brotli')) brotli();
         insert(format.getStart(file), '__tsrDecompressionFormat(');
         insert(format.end, `, '${name}')`, 1);
         ts.forEachChild(format, visit);

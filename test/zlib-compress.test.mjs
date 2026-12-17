@@ -242,6 +242,13 @@ const BROTLI_PARAMS = [
   '{ params: { 1: 1, 2: 12 } }',
   '{ params: { 1: 99, 7: 3, 8: 4 } }',
   '{ params: { 1: 4.7, 4: false, 6: 0 } }',
+  // Large windows: the window bits in the header, and the hashers H35, H55 and H65 past 24 bits.
+  '{ params: { [constants.BROTLI_PARAM_LARGE_WINDOW]: true, [constants.BROTLI_PARAM_QUALITY]: 3, [constants.BROTLI_PARAM_LGWIN]: 30 } }',
+  '{ params: { [constants.BROTLI_PARAM_LARGE_WINDOW]: 1, [constants.BROTLI_PARAM_QUALITY]: 4, [constants.BROTLI_PARAM_LGWIN]: 26, [constants.BROTLI_PARAM_SIZE_HINT]: 2000000 } }',
+  '{ params: { [constants.BROTLI_PARAM_LARGE_WINDOW]: true, [constants.BROTLI_PARAM_QUALITY]: 7, [constants.BROTLI_PARAM_LGWIN]: 28, [constants.BROTLI_PARAM_SIZE_HINT]: 1048576 } }',
+  '{ params: { [constants.BROTLI_PARAM_LARGE_WINDOW]: true, [constants.BROTLI_PARAM_QUALITY]: 6, [constants.BROTLI_PARAM_LGWIN]: 25 } }',
+  '{ params: { 6: 1, 1: 11, 2: 20 } }',
+  '{ params: { 6: 1, 1: 2, 2: 30 } }',
 ];
 
 test('node:zlib synchronous Brotli compression matches Node.js byte for byte', async t => {
@@ -406,8 +413,6 @@ test('compression forms that are not supported fail at conversion', async t => {
       /9 is not a valid Brotli parameter/u],
     ['a Brotli parameter given twice', "import { brotliCompressSync, constants } from 'node:zlib'; export function f(): number { return brotliCompressSync('x', { params: { [constants.BROTLI_PARAM_QUALITY]: 1, 1: 2 } }).length; }",
       /given twice/u],
-    ['a large Brotli window', "import { brotliCompressSync, constants } from 'node:zlib'; export function f(): number { return brotliCompressSync('x', { params: { [constants.BROTLI_PARAM_LARGE_WINDOW]: true } }).length; }",
-      /BROTLI_PARAM_LARGE_WINDOW is unsupported/u],
     ['literal context modeling out of range', "import { brotliCompressSync } from 'node:zlib'; export function f(): number { return brotliCompressSync('x', { params: { 4: 2 } }).length; }",
       /must be 0 or 1/u],
     ['a Brotli option other than params', "import { brotliCompressSync } from 'node:zlib'; export function f(): number { return brotliCompressSync('x', { chunkSize: 1024 } as {}).length; }",
@@ -422,9 +427,7 @@ test('compression forms that are not supported fail at conversion', async t => {
       /object literal|supports the options/u],
     ['a zlib stream', "import { createDeflate } from 'node:zlib'; export function f(): void { createDeflate(); }",
       /createDeflate/u],
-    ['Brotli DecompressionStream', "export function f(): void {\n  // @ts-ignore Node.js's format\n  new DecompressionStream('brotli');\n}",
-      /DecompressionStream takes a format/u],
-    ['a Brotli CompressionStream format known at run time', "export function f(format: 'gzip' | 'brotli'): void {\n  // @ts-ignore Node.js's format\n  new CompressionStream(format);\n}",
+    ['a CompressionStream format outside the formats', "export function f(format: 'gzip' | 'zip'): void {\n  // @ts-ignore Node.js's format\n  new CompressionStream(format);\n}",
       /CompressionStream takes a format/u],
   ]);
 });

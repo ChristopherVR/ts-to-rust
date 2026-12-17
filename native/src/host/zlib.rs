@@ -48,6 +48,36 @@ pub mod __tsr_host_zlib {
         produced / 16_384 + 1 + usize::from(finishing)
     }
 
+    /// Node.js's webstreams adapter turns a zlib error (one whose code is a zlib error code:
+    /// `Z_DATA_ERROR`, `Z_BUF_ERROR`, `Z_NEED_DICT`, ...) into a `TypeError` without a message,
+    /// caused by it and with its code (not shown in its string); other errors (the Brotli
+    /// decoder's `ERR__ERROR_...`, trailing junk) pass unchanged.
+    fn adapted(error: Error) -> Error {
+        use super::__tsr_error::Property;
+        let code: Vec<u16> = "code".encode_utf16().collect();
+        let zlib = match error.own_property(&code) {
+            Some(Property::Text(text)) => {
+                let text = ::std::string::String::from_utf16_lossy(text);
+                matches!(
+                    text.as_str(),
+                    "Z_ERRNO"
+                        | "Z_STREAM_ERROR"
+                        | "Z_DATA_ERROR"
+                        | "Z_MEM_ERROR"
+                        | "Z_BUF_ERROR"
+                        | "Z_VERSION_ERROR"
+                        | "Z_NEED_DICT"
+                )
+                .then_some(text)
+            }
+            _ => None,
+        };
+        match zlib {
+            Some(text) => Error::coded_plain("TypeError", &text, Vec::new()).with_cause(error),
+            None => error,
+        }
+    }
+
     // @helper host_zlib_inflate
     /// Modes, as the front end numbers them.
     const INFLATE: u32 = 0;
@@ -308,15 +338,6 @@ pub mod __tsr_host_zlib {
         }
     }
 
-    /// Node.js's adapter turns a zlib error into a `TypeError` without a message, caused by it.
-    fn adapted(error: Error) -> Error {
-        if error.name == "Error".encode_utf16().collect::<Vec<u16>>() {
-            Error::new("TypeError", Vec::new()).with_cause(error)
-        } else {
-            error
-        }
-    }
-
     fn step(id: f64, input: &[u8], finish: bool) -> Result<f64, Error> {
         let mut all = inflaters();
         let Some(inflater) = all.get_mut(&(id as u64)) else {
@@ -432,6 +453,145 @@ pub mod __tsr_host_zlib {
 
     pub fn brotli_callback_optional(input: &[u8], callback: OptionalCallback) {
         call_back_optional(brotli(input), callback);
+    }
+    // @end-helper
+
+    // @helper host_brotli_decoder
+    /// The Brotli decoders of `DecompressionStream('brotli')` (src/streams-runtime.ts), by
+    /// number: Node.js's `BrotliDecompress` stream, which decodes a write in passes into its
+    /// 16 KiB output buffer, every pass pushing the bytes it produced as one chunk, as the
+    /// inflaters do. A decoding error is `Decompression failed` with the decoder's code; a stream
+    /// still waiting for input when the writable side closes `unexpected end of file`
+    /// (`Z_BUF_ERROR`). Neither pass pushes the bytes it produced (Node.js checks the error first).
+    /// Bytes after the end of the stream are ignored.
+    struct BrotliDecoder {
+        state: ::brotli_decompressor::BrotliState<
+            ::brotli_decompressor::StandardAlloc,
+            ::brotli_decompressor::StandardAlloc,
+            ::brotli_decompressor::StandardAlloc,
+        >,
+        offset: usize,
+        chunks: ::std::collections::VecDeque<Vec<u8>>,
+    }
+
+    static BROTLI_DECODERS: ::std::sync::Mutex<
+        ::std::collections::BTreeMap<u64, ::std::boxed::Box<BrotliDecoder>>,
+    > = ::std::sync::Mutex::new(::std::collections::BTreeMap::new());
+    static NEXT_BROTLI_DECODER: ::std::sync::atomic::AtomicU64 =
+        ::std::sync::atomic::AtomicU64::new(1);
+
+    fn brotli_decoders() -> ::std::sync::MutexGuard<
+        'static,
+        ::std::collections::BTreeMap<u64, ::std::boxed::Box<BrotliDecoder>>,
+    > {
+        BROTLI_DECODERS
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+    }
+
+    /// A new decoder for `'brotli'` (format 3, the only one).
+    pub fn brotli_decoder_open(_format: f64) -> f64 {
+        use ::brotli_decompressor::{BrotliState, StandardAlloc};
+        let id = NEXT_BROTLI_DECODER.fetch_add(1, ::std::sync::atomic::Ordering::Relaxed);
+        let decoder = BrotliDecoder {
+            state: BrotliState::new_strict(
+                StandardAlloc::default(),
+                StandardAlloc::default(),
+                StandardAlloc::default(),
+            ),
+            offset: 0,
+            chunks: ::std::collections::VecDeque::new(),
+        };
+        brotli_decoders().insert(id, ::std::boxed::Box::new(decoder));
+        id as f64
+    }
+
+    /// Decodes `input` as one write of Node.js's stream (`finish`: its finishing write),
+    /// queueing a chunk per pass.
+    fn brotli_run(decoder: &mut BrotliDecoder, input: &[u8], finish: bool) -> Result<(), Error> {
+        use ::brotli_decompressor::{BrotliDecompressStream, BrotliResult};
+        const CHUNK: usize = 16_384;
+        let mut available_in = input.len();
+        let mut input_offset = 0;
+        let mut total_out = 0;
+        loop {
+            let room = CHUNK - decoder.offset;
+            let mut out = ::std::vec![0u8; room];
+            let mut available_out = room;
+            let mut output_offset = 0;
+            let result = BrotliDecompressStream(
+                &mut available_in,
+                &mut input_offset,
+                input,
+                &mut available_out,
+                &mut output_offset,
+                &mut out,
+                &mut total_out,
+                &mut decoder.state,
+            );
+            if let BrotliResult::ResultFailure = result {
+                let error = decoder.state.error_code;
+                let name = ::std::format!("{error:?}");
+                let code = ::std::format!(
+                    "ERR_{}",
+                    name.strip_prefix("BROTLI_DECODER").unwrap_or(&name)
+                );
+                return Err(coded_failure(
+                    "Decompression failed",
+                    f64::from(error as i32),
+                    &code,
+                ));
+            }
+            if finish && matches!(result, BrotliResult::NeedsMoreInput) {
+                return Err(failure("unexpected end of file"));
+            }
+            out.truncate(output_offset);
+            if output_offset > 0 {
+                decoder.chunks.push_back(out);
+            }
+            decoder.offset += output_offset;
+            let full = available_out == 0;
+            if full || decoder.offset >= CHUNK {
+                decoder.offset = 0;
+            }
+            if !full {
+                return Ok(());
+            }
+        }
+    }
+
+    fn brotli_decoder_step(id: f64, input: &[u8], finish: bool) -> Result<f64, Error> {
+        let mut all = brotli_decoders();
+        let Some(decoder) = all.get_mut(&(id as u64)) else {
+            return Ok(0.0);
+        };
+        match brotli_run(decoder, input, finish) {
+            Ok(()) => Ok(decoder.chunks.len() as f64),
+            // The chunks of the passes before the error are still pushed.
+            Err(error) => Err(adapted(error)),
+        }
+    }
+
+    /// One write: the number of chunks now queued.
+    pub fn brotli_decoder_write(id: f64, input: &[u8]) -> Result<f64, Error> {
+        brotli_decoder_step(id, input, false)
+    }
+
+    /// The end of the input (Node.js's finishing pass): the number of chunks now queued.
+    pub fn brotli_decoder_finish(id: f64) -> Result<f64, Error> {
+        brotli_decoder_step(id, &[], true)
+    }
+
+    /// The next queued chunk (empty when none is left).
+    pub fn brotli_decoder_chunk(id: f64) -> Vec<u8> {
+        brotli_decoders()
+            .get_mut(&(id as u64))
+            .and_then(|decoder| decoder.chunks.pop_front())
+            .unwrap_or_default()
+    }
+
+    pub fn brotli_decoder_close(id: f64) {
+        brotli_decoders().remove(&(id as u64));
     }
     // @end-helper
 
@@ -5154,6 +5314,262 @@ pub mod __tsr_host_zlib {
             }
         }
 
+        /// `HashRolling` (hash_rolling_inc.h): `HROLLING_FAST` (`JUMP` 4) and `HROLLING`
+        /// (`JUMP` 1), the long distance hashers of the large window composites. One position per
+        /// bucket, keyed by a rolling hash of the 32 bytes that start there.
+        pub struct HashRolling<const JUMP: usize> {
+            state: u32,
+            table: Vec<u32>,
+            next_ix: usize,
+            factor: u32,
+            factor_remove: u32,
+        }
+
+        const ROLLING_CHUNKLEN: usize = 32;
+        const ROLLING_NUMBUCKETS: usize = 16777216;
+        const ROLLING_MASK: u32 = ((ROLLING_NUMBUCKETS * 64) - 1) as u32;
+        const ROLLING_HASH_MUL32: u32 = 69069;
+        const ROLLING_INVALID_POS: u32 = 0xffffffff;
+
+        impl<const JUMP: usize> HashRolling<JUMP> {
+            /// `Initialize`.
+            fn new() -> Self {
+                let factor = ROLLING_HASH_MUL32;
+                // factor**steps modulo 2^32 (the multiplications rely on 32-bit overflow).
+                let mut factor_remove: u32 = 1;
+                let mut i = 0;
+                while i < ROLLING_CHUNKLEN {
+                    factor_remove = factor_remove.wrapping_mul(factor);
+                    i += JUMP;
+                }
+                HashRolling {
+                    state: 0,
+                    table: vec![ROLLING_INVALID_POS; ROLLING_NUMBUCKETS],
+                    next_ix: 0,
+                    factor,
+                    factor_remove,
+                }
+            }
+
+            #[inline(always)]
+            fn hash_byte(byte: u8) -> u32 {
+                byte as u32 + 1
+            }
+
+            #[inline(always)]
+            fn hash_rolling_function_initial(state: u32, add: u8, factor: u32) -> u32 {
+                factor.wrapping_mul(state).wrapping_add(Self::hash_byte(add))
+            }
+
+            #[inline(always)]
+            fn hash_rolling_function(
+                state: u32,
+                add: u8,
+                rem: u8,
+                factor: u32,
+                factor_remove: u32,
+            ) -> u32 {
+                factor
+                    .wrapping_mul(state)
+                    .wrapping_add(Self::hash_byte(add))
+                    .wrapping_sub(factor_remove.wrapping_mul(Self::hash_byte(rem)))
+            }
+
+            /// `Prepare` with its data at `data[start..]`.
+            fn prepare_at(&mut self, input_size: usize, data: &[u8], start: usize) {
+                // Too small size, cannot use this hasher.
+                if input_size < ROLLING_CHUNKLEN {
+                    return;
+                }
+                self.state = 0;
+                let mut i = 0;
+                while i < ROLLING_CHUNKLEN {
+                    self.state =
+                        Self::hash_rolling_function_initial(self.state, data[start + i], self.factor);
+                    i += JUMP;
+                }
+            }
+        }
+
+        impl<const JUMP: usize> Hasher for HashRolling<JUMP> {
+            fn hash_type_length(&self) -> usize {
+                4
+            }
+            fn store_lookahead(&self) -> usize {
+                4
+            }
+            fn prepare(&mut self, _one_shot: bool, input_size: usize, data: &[u8]) {
+                self.prepare_at(input_size, data, 0);
+            }
+            fn store(&mut self, _data: &[u8], _mask: usize, _ix: usize) {}
+            fn store_range(&mut self, _data: &[u8], _mask: usize, _ix_start: usize, _ix_end: usize) {}
+            fn stitch_to_previous_block(
+                &mut self,
+                num_bytes: usize,
+                mut position: usize,
+                ringbuffer: &[u8],
+                ring_buffer_mask: usize,
+            ) {
+                // In this case we must re-initialize the hasher from scratch from the current
+                // position.
+                let mut available = num_bytes;
+                if (position & (JUMP - 1)) != 0 {
+                    let diff = JUMP - (position & (JUMP - 1));
+                    available = if diff > available { 0 } else { available - diff };
+                    position += diff;
+                }
+                let position_masked = position & ring_buffer_mask;
+                // Wrapping around the ring buffer is not handled.
+                if available > ring_buffer_mask - position_masked {
+                    available = ring_buffer_mask - position_masked;
+                }
+                self.prepare_at(available, ringbuffer, position & ring_buffer_mask);
+                self.next_ix = position;
+            }
+            fn prepare_distance_cache(&self, _distance_cache: &mut [i32; 16]) {}
+            fn find_longest_match(
+                &mut self,
+                data: &[u8],
+                ring_buffer_mask: usize,
+                _distance_cache: &[i32; 16],
+                cur_ix: usize,
+                max_length: usize,
+                max_backward: usize,
+                _dictionary_distance: usize,
+                _max_distance: usize,
+                out: &mut SearchResult,
+            ) {
+                let cur_ix_masked = cur_ix & ring_buffer_mask;
+                if (cur_ix & (JUMP - 1)) != 0 {
+                    return;
+                }
+                // Not enough lookahead.
+                if max_length < ROLLING_CHUNKLEN {
+                    return;
+                }
+                let mut pos = self.next_ix;
+                while pos <= cur_ix {
+                    let code = self.state & ROLLING_MASK;
+                    let rem = data[pos & ring_buffer_mask];
+                    let add = data[(pos + ROLLING_CHUNKLEN) & ring_buffer_mask];
+                    self.state = Self::hash_rolling_function(
+                        self.state,
+                        add,
+                        rem,
+                        self.factor,
+                        self.factor_remove,
+                    );
+                    if (code as usize) < ROLLING_NUMBUCKETS {
+                        let found_ix = self.table[code as usize];
+                        self.table[code as usize] = pos as u32;
+                        if pos == cur_ix && found_ix != ROLLING_INVALID_POS {
+                            // The cast to 32 bits makes backward distances up to 4 GB work even
+                            // if cur_ix is above 4 GB.
+                            let backward = cur_ix.wrapping_sub(found_ix as usize) as u32 as usize;
+                            if backward <= max_backward {
+                                let found_ix_masked = found_ix as usize & ring_buffer_mask;
+                                let len = find_match_length_with_limit(
+                                    data,
+                                    found_ix_masked,
+                                    data,
+                                    cur_ix_masked,
+                                    max_length,
+                                );
+                                if len >= 4 && len > out.len {
+                                    let score = backward_reference_score(len, backward);
+                                    if score > out.score {
+                                        out.len = len;
+                                        out.distance = backward;
+                                        out.score = score;
+                                        out.len_code_delta = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pos += JUMP;
+                }
+                self.next_ix = cur_ix + JUMP;
+            }
+        }
+
+        /// `HashComposite` (hash_composite_inc.h): H35 (H3 and `HROLLING_FAST`), H55 (H54 and
+        /// `HROLLING_FAST`) and H65 (H6 and `HROLLING`), the hashers of windows over 24 bits.
+        pub struct HashComposite<A: Hasher, B: Hasher> {
+            ha: A,
+            hb: B,
+        }
+
+        impl<A: Hasher, B: Hasher> Hasher for HashComposite<A, B> {
+            fn hash_type_length(&self) -> usize {
+                self.ha.hash_type_length().max(self.hb.hash_type_length())
+            }
+            fn store_lookahead(&self) -> usize {
+                self.ha.store_lookahead().max(self.hb.store_lookahead())
+            }
+            fn prepare(&mut self, one_shot: bool, input_size: usize, data: &[u8]) {
+                self.ha.prepare(one_shot, input_size, data);
+                self.hb.prepare(one_shot, input_size, data);
+            }
+            fn store(&mut self, data: &[u8], mask: usize, ix: usize) {
+                self.ha.store(data, mask, ix);
+                self.hb.store(data, mask, ix);
+            }
+            fn store_range(&mut self, data: &[u8], mask: usize, ix_start: usize, ix_end: usize) {
+                self.ha.store_range(data, mask, ix_start, ix_end);
+                self.hb.store_range(data, mask, ix_start, ix_end);
+            }
+            fn stitch_to_previous_block(
+                &mut self,
+                num_bytes: usize,
+                position: usize,
+                ringbuffer: &[u8],
+                ring_buffer_mask: usize,
+            ) {
+                self.ha.stitch_to_previous_block(num_bytes, position, ringbuffer, ring_buffer_mask);
+                self.hb.stitch_to_previous_block(num_bytes, position, ringbuffer, ring_buffer_mask);
+            }
+            fn prepare_distance_cache(&self, distance_cache: &mut [i32; 16]) {
+                self.ha.prepare_distance_cache(distance_cache);
+                self.hb.prepare_distance_cache(distance_cache);
+            }
+            fn find_longest_match(
+                &mut self,
+                data: &[u8],
+                ring_buffer_mask: usize,
+                distance_cache: &[i32; 16],
+                cur_ix: usize,
+                max_length: usize,
+                max_backward: usize,
+                dictionary_distance: usize,
+                max_distance: usize,
+                out: &mut SearchResult,
+            ) {
+                self.ha.find_longest_match(
+                    data,
+                    ring_buffer_mask,
+                    distance_cache,
+                    cur_ix,
+                    max_length,
+                    max_backward,
+                    dictionary_distance,
+                    max_distance,
+                    out,
+                );
+                self.hb.find_longest_match(
+                    data,
+                    ring_buffer_mask,
+                    distance_cache,
+                    cur_ix,
+                    max_length,
+                    max_backward,
+                    dictionary_distance,
+                    max_distance,
+                    out,
+                );
+            }
+        }
+
         pub enum AnyHasher {
             H2(Box<HashQuickly<16, 0, 5, true>>),
             H3(Box<HashQuickly<16, 1, 5, false>>),
@@ -5167,6 +5583,9 @@ pub mod __tsr_host_zlib {
             H41(Box<HashForgetfulChain<1, 16, 10>>),
             H42(Box<HashForgetfulChain<512, 9, 16>>),
             H10(Box<H10>),
+            H35(Box<HashComposite<HashQuickly<16, 1, 5, false>, HashRolling<4>>>),
+            H55(Box<HashComposite<HashQuickly<20, 2, 7, false>, HashRolling<4>>>),
+            H65(Box<HashComposite<HashLongestMatch<true>, HashRolling<1>>>),
         }
 
         macro_rules! with_hasher {
@@ -5184,6 +5603,9 @@ pub mod __tsr_host_zlib {
                     AnyHasher::H41($v) => $body,
                     AnyHasher::H42($v) => $body,
                     AnyHasher::H10($v) => $body,
+                    AnyHasher::H35($v) => $body,
+                    AnyHasher::H55($v) => $body,
+                    AnyHasher::H65($v) => $body,
                 }
             };
         }
@@ -5235,6 +5657,19 @@ pub mod __tsr_host_zlib {
                     16
                 };
             }
+            if params.lgwin > 24 {
+                // Different hashers for large window brotli: H3 becomes H35, H54 H55 and H6 or
+                // H68 H65 (not qualities up to 2 or from 10).
+                if hparams.type_ == 3 {
+                    hparams.type_ = 35;
+                }
+                if hparams.type_ == 54 {
+                    hparams.type_ = 55;
+                }
+                if hparams.type_ == 6 || hparams.type_ == 68 {
+                    hparams.type_ = 65;
+                }
+            }
         }
 
         fn new_hasher(params: &Params) -> AnyHasher {
@@ -5252,6 +5687,18 @@ pub mod __tsr_host_zlib {
                 41 => AnyHasher::H41(Box::new(HashForgetfulChain::new(params.quality))),
                 42 => AnyHasher::H42(Box::new(HashForgetfulChain::new(params.quality))),
                 10 => AnyHasher::H10(Box::new(H10::new(params))),
+                35 => AnyHasher::H35(Box::new(HashComposite {
+                    ha: HashQuickly::new(),
+                    hb: HashRolling::new(),
+                })),
+                55 => AnyHasher::H55(Box::new(HashComposite {
+                    ha: HashQuickly::new(),
+                    hb: HashRolling::new(),
+                })),
+                65 => AnyHasher::H65(Box::new(HashComposite {
+                    ha: HashLongestMatch::new(hp),
+                    hb: HashRolling::new(),
+                })),
                 _ => unreachable!(),
             }
         }
@@ -7866,7 +8313,6 @@ pub mod __tsr_host_zlib {
                     if storage.len() < needed {
                         storage.resize(needed, 0);
                     }
-                    *storage_ix = *storage_ix & 7;
                     storage[0] = first[0];
                     storage[1] = first[1];
                     let data = &self.ringbuffer.data[2..];
@@ -11422,6 +11868,7 @@ pub mod __tsr_host_zlib {
             (brotli_encoder::PARAM_DISABLE_LITERAL_CONTEXT_MODELING, (options >> 16) & 1),
             (brotli_encoder::PARAM_NPOSTFIX, (options >> 17) & 3),
             (brotli_encoder::PARAM_NDIRECT, (options >> 19) & 127),
+            (brotli_encoder::PARAM_LARGE_WINDOW, (options >> 26) & 1),
             (brotli_encoder::PARAM_SIZE_HINT, size_hint),
         ];
         for (key, value) in params {
