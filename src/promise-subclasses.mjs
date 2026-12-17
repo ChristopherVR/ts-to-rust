@@ -29,7 +29,7 @@
 // static members of Promise, classes extending the class, and a constructor or field
 // initializer that could see the object before it is a promise.
 import ts from 'typescript';
-import { emitNode } from './source-edits.mjs';
+import { emitNode, emitParts } from './source-edits.mjs';
 
 const K = ts.SyntaxKind;
 const INNER = '#tsr_p';
@@ -261,7 +261,6 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
 
   // ---- Rewrite.
   const rewritten = new Map(callRewrites.map(item => [item.node, item]));
-  const emitWith = node => emitNode(node, child => child === node ? undefined : rewrite(child));
   function rewrite(node) {
     const item = rewritten.get(node);
     if (!item) return undefined;
@@ -330,7 +329,9 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
     if (info.written) continue;
     changed = true;
     const { node, file } = info;
-    edits.get(file).push({ start: node.getStart(file), end: node.end, text: classText(info) + staticsText(info) });
+    // Each member written from the class's own keeps its position, for diagnostics.
+    const parts = [...classText(info), { text: staticsText(info) }];
+    edits.get(file).push({ start: node.getStart(file), end: node.end, text: parts.map(part => part.text).join(''), parts });
   }
   return changed;
 
@@ -364,11 +365,11 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
           : checker.typeToString(checker.getTypeAtLocation(member.name), member, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
         const prefix = (member.modifiers ?? []).map(modifier => modifier.getText(file)).join(' ');
         const optional = member.questionToken ? '?' : member.exclamationToken ? '!' : '';
-        members.push(`${prefix ? prefix + ' ' : ''}${member.name.text}${optional}: ${type};`);
+        members.push([{ text: `${prefix ? prefix + ' ' : ''}${member.name.text}${optional}: ${type};`, origin: member.getStart(file) }]);
         fieldInits.push(`this.${member.name.text} = ${emitNode(member.initializer, rewrite)};`);
         continue;
       }
-      members.push(emitWith(member));
+      members.push(emitParts(member, child => child === member ? undefined : rewrite(child)));
     }
     const executorName = info.ctor?.executor ?? '__tsr_executor';
     const make = `this.${INNER} = new Promise<${T}>((resolve, reject) => { ${executorName}(value => resolve(value), reason => reject(reason)); });`;
@@ -404,6 +405,7 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
         // object's then sees, is never read).
         `__tsr_resolved<__TSR_X>(): ${name}<boolean> {\n    const made = new ${name}<boolean>(${NOOP});\n    made.${INNER} = Promise.resolve(true);\n    return made;\n  }`);
     }
-    return `${modifiers ? modifiers + ' ' : ''}class ${name}<${node.typeParameters[0].getText(file)}>${implemented ? ' ' + implemented : ''} {\n  ${[...generated, ...members].join('\n  ')}\n}`;
+    const head = `${modifiers ? modifiers + ' ' : ''}class ${name}<${node.typeParameters[0].getText(file)}>${implemented ? ' ' + implemented : ''} {\n  ${generated.join('\n  ')}`;
+    return [{ text: head }, ...members.flatMap(member => [{ text: '\n  ' }, ...member]), { text: '\n}' }];
   }
 }

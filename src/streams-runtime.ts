@@ -1867,7 +1867,7 @@ declare function __tsrDeflaterWrite(deflater: number, chunk: Uint8Array): number
 declare function __tsrDeflaterFinish(deflater: number): number;
 declare function __tsrDeflaterChunk(deflater: number): Uint8Array;
 declare function __tsrDeflaterClose(deflater: number): void;
-declare function __tsrBrotliEncoderOpen(format: number): number;
+declare function __tsrBrotliEncoderOpen(): number;
 declare function __tsrBrotliEncoderWrite(encoder: number, chunk: Uint8Array): number;
 declare function __tsrBrotliEncoderFinish(encoder: number): number;
 declare function __tsrBrotliEncoderChunk(encoder: number): Uint8Array;
@@ -1897,7 +1897,7 @@ class __TsrCompressionStream {
   _transform: __TsrTransformStream<Uint8Array, Uint8Array>;
   constructor(format: number) {
     const brotli = format === 3;
-    const deflater = brotli ? __tsrBrotliEncoderOpen(format) : __tsrDeflaterOpen(format);
+    const deflater = brotli ? __tsrBrotliEncoderOpen() : __tsrDeflaterOpen(format);
     this._transform = new __TsrTransformStream<Uint8Array, Uint8Array>({
       transformAsync: (chunk: Uint8Array, controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>
         __tsrDeflaterWriteChunk(deflater, brotli, chunk.slice(), controller),

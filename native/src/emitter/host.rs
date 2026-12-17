@@ -75,7 +75,7 @@ enum Returns {
 pub(crate) struct Op {
     name: &'static str,
     module: &'static str,
-    /// The Rust function, or for an operation without arguments the value itself.
+    /// The Rust function the operation calls, or a unit value named in upper case (`Crypto`).
     function: &'static str,
     fragment: Option<&'static str>,
     params: &'static [Param],
@@ -825,7 +825,7 @@ const OPS: &[Op] = &[
     op!(
         "response.error",
         FETCH,
-        "response_error()",
+        "response_error",
         None,
         [],
         Returns::Type(response),
@@ -985,7 +985,7 @@ const OPS: &[Op] = &[
     op!(
         "fetch.empty",
         FETCH,
-        "empty_body()",
+        "empty_body",
         None,
         [],
         Returns::Type(bytes),
@@ -1021,7 +1021,7 @@ const OPS: &[Op] = &[
     op!(
         "headers.new",
         FETCH,
-        "headers_new()",
+        "headers_new",
         None,
         [],
         Returns::Type(headers),
@@ -1426,7 +1426,7 @@ const OPS: &[Op] = &[
     op!(
         "process.argv",
         PROCESS,
-        "argv()",
+        "argv",
         None,
         [],
         Returns::Type(texts),
@@ -1444,7 +1444,7 @@ const OPS: &[Op] = &[
     op!(
         "process.cwd",
         PROCESS,
-        "cwd()",
+        "cwd",
         None,
         [],
         Returns::Type(text),
@@ -1453,7 +1453,7 @@ const OPS: &[Op] = &[
     op!(
         "process.platform",
         PROCESS,
-        "platform()",
+        "platform",
         None,
         [],
         Returns::Type(text),
@@ -1462,7 +1462,7 @@ const OPS: &[Op] = &[
     op!(
         "process.arch",
         PROCESS,
-        "arch()",
+        "arch",
         None,
         [],
         Returns::Type(text),
@@ -1471,7 +1471,7 @@ const OPS: &[Op] = &[
     op!(
         "process.pid",
         PROCESS,
-        "pid()",
+        "pid",
         None,
         [],
         Returns::Type(number),
@@ -1480,7 +1480,7 @@ const OPS: &[Op] = &[
     op!(
         "process.uptime",
         PROCESS,
-        "uptime()",
+        "uptime",
         None,
         [],
         Returns::Type(number),
@@ -1498,7 +1498,7 @@ const OPS: &[Op] = &[
     op!(
         "process.hrtimeBigint",
         PROCESS,
-        "hrtime_bigint()",
+        "hrtime_bigint",
         Some("host_process_hrtime"),
         [],
         Returns::Type(Scalar::bigint),
@@ -1507,26 +1507,18 @@ const OPS: &[Op] = &[
     op!(
         "os.platform",
         OS,
-        "platform()",
+        "platform",
         None,
         [],
         Returns::Type(text),
         false
     ),
-    op!(
-        "os.arch",
-        OS,
-        "arch()",
-        None,
-        [],
-        Returns::Type(text),
-        false
-    ),
-    op!("os.eol", OS, "eol()", None, [], Returns::Type(text), false),
+    op!("os.arch", OS, "arch", None, [], Returns::Type(text), false),
+    op!("os.eol", OS, "eol", None, [], Returns::Type(text), false),
     op!(
         "locale.default",
         LOCALE,
-        "default_tag()",
+        "default_tag",
         None,
         [],
         Returns::Type(text),
@@ -1913,7 +1905,7 @@ const OPS: &[Op] = &[
     op!(
         "os.endianness",
         OS,
-        "endianness()",
+        "endianness",
         None,
         [],
         Returns::Type(text),
@@ -1922,7 +1914,7 @@ const OPS: &[Op] = &[
     op!(
         "os.type",
         OS,
-        "os_type()",
+        "os_type",
         None,
         [],
         Returns::Type(text),
@@ -1931,7 +1923,7 @@ const OPS: &[Op] = &[
     op!(
         "os.tmpdir",
         OS,
-        "tmpdir()",
+        "tmpdir",
         None,
         [],
         Returns::Type(text),
@@ -1940,7 +1932,7 @@ const OPS: &[Op] = &[
     op!(
         "os.homedir",
         OS,
-        "homedir()",
+        "homedir",
         None,
         [],
         Returns::Type(text),
@@ -1949,7 +1941,7 @@ const OPS: &[Op] = &[
     op!(
         "os.availableParallelism",
         OS,
-        "available_parallelism()",
+        "available_parallelism",
         None,
         [],
         Returns::Type(number),
@@ -1958,7 +1950,7 @@ const OPS: &[Op] = &[
     op!(
         "process.exitCode",
         PROCESS,
-        "exit_code()",
+        "exit_code",
         None,
         [],
         Returns::Type(optional_number),
@@ -2163,7 +2155,7 @@ const OPS: &[Op] = &[
     op!(
         "abortController",
         ABORT,
-        "controller()",
+        "controller",
         None,
         [],
         Returns::Type(controller),
@@ -2208,7 +2200,7 @@ const OPS: &[Op] = &[
     op!(
         "abortedSignal",
         ABORT,
-        "aborted_signal()",
+        "aborted_signal",
         None,
         [],
         Returns::Type(abort_signal),
@@ -2694,7 +2686,7 @@ const OPS: &[Op] = &[
     op!(
         "performanceNow",
         TIME,
-        "performance_now()",
+        "performance_now",
         None,
         [],
         Returns::Type(number),
@@ -2703,7 +2695,7 @@ const OPS: &[Op] = &[
     op!(
         "performanceTimeOrigin",
         TIME,
-        "performance_time_origin()",
+        "performance_time_origin",
         None,
         [],
         Returns::Type(number),
@@ -2740,7 +2732,7 @@ const OPS: &[Op] = &[
     op!(
         "performance.getEntries",
         TIME,
-        "performance_get_entries()",
+        "performance_get_entries",
         Some("host_performance_entries"),
         [],
         Returns::Type(performance_entries),
@@ -2830,7 +2822,7 @@ const OPS: &[Op] = &[
     op!(
         "formdata.new",
         FORMDATA,
-        "formdata_new()",
+        "formdata_new",
         None,
         [],
         Returns::Type(formdata),
@@ -3102,7 +3094,7 @@ const OPS: &[Op] = &[
         ZLIB,
         "brotli_encoder_open",
         Some("host_brotli_encoder"),
-        [Number],
+        [],
         Returns::Type(number),
         false
     ),
@@ -3388,7 +3380,7 @@ const OPS: &[Op] = &[
     op!(
         "nodeCrypto.randomUUID",
         NODE_CRYPTO,
-        "random_uuid()",
+        "random_uuid",
         Some("host_node_random"),
         [],
         Returns::Type(text),
@@ -5571,7 +5563,7 @@ const OPS: &[Op] = &[
     op!(
         "path.new",
         CANVAS,
-        "path_new()",
+        "path_new",
         None,
         [],
         Returns::Type(path2d),
@@ -5804,9 +5796,14 @@ impl Emitter<'_> {
                 self.owned_value(arg, scope)?.expect(ty(), "host argument")
             }
             Param::Text => self.text_view(arg, scope),
-            Param::Bytes => self
-                .expression(arg, scope)?
-                .expect(Scalar::Bytes, "host byte argument"),
+            Param::Bytes => {
+                let value = self.expression(arg, scope)?;
+                // A DataView is the bytes it views (`&[u8]` as well): node:zlib reads them.
+                if value.ty == Scalar::DataView {
+                    return Ok(value.rust);
+                }
+                value.expect(Scalar::Bytes, "host byte argument")
+            }
             Param::MutableBytes => {
                 if let Expr::ByteSubarray { input, args } = arg {
                     // The frontend holds both bounds before the call, so
@@ -6005,7 +6002,10 @@ impl Emitter<'_> {
             rendered.push(self.host_argument(param, arg, scope)?);
         }
         let path = format!("self::{}::{function}", op.module);
-        let call = if op.params.is_empty() {
+        // A unit value (`Crypto`) is the value itself; anything else is called, with or without
+        // arguments.
+        let call = if function.starts_with(|c: char| c.is_ascii_uppercase()) && op.params.is_empty()
+        {
             path
         } else {
             format!("{path}({})", rendered.join(", "))

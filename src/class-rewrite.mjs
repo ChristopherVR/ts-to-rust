@@ -735,7 +735,12 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   };
   // node:util's functions become plain TypeScript (src/node-util.mjs).
   if (util && lowerNodeUtil({ program, checker, files, fail, edits })) {
-    const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
+    // The modules loading at compile time run the rewrite too: the compile-time evaluator cannot
+    // load node:util, and later rewrites (constructor values) add module-level declarations to it.
+    const sources = new Map(originals ?? [...files].map(file => [file.fileName, file.text]));
+    for (const [file, list] of edits) {
+      if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
+    }
     const first = rebuild(program, host, edits, evaluationExtras, sources);
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
   }
@@ -752,7 +757,14 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   if (classValues && lowerConstructorValues({ program, checker, files, entry, fail, edits, fresh })) {
     const sources = new Map(originals ?? [...files].map(file => [file.fileName, file.text]));
     for (const [file, list] of edits) {
-      if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
+      if (!list.length) continue;
+      if (sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
+      else {
+        // An earlier rewrite changed the module (node:util calls), so its original text runs at
+        // compile time: the module-level declarations this rewrite adds run after it.
+        const added = list.filter(edit => edit.declarations).map(edit => edit.text);
+        if (added.length) sources.set(file.fileName, `${sources.get(file.fileName)}\n${added.join('\n')}`);
+      }
     }
     const first = rebuild(program, host, edits, evaluationExtras, sources);
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;

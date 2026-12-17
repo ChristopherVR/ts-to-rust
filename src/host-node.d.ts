@@ -520,7 +520,7 @@ declare module 'node:zlib' {
   export function gunzip(buffer: InputType, callback: CompressCallback): void;
   export function unzip(buffer: InputType, callback: CompressCallback): void;
   export function brotliDecompress(buffer: InputType, callback: CompressCallback): void;
-  export function crc32(data: string | Uint8Array, value?: number): number;
+  export function crc32(data: InputType, value?: number): number;
   /** The options of a compression (literals or `constants`, see docs/language/host-apis.md). */
   interface ZlibOptions {
     level?: number;

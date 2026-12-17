@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { frontEnd } from './support/front-end.mjs';
+import { compareAwaited } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
@@ -4341,4 +4342,26 @@ export async function miscPromises(): Promise<string> {
   await clock;
   return log.text;
 }`, ['miscPromises']);
+});
+
+// `catch` (or `then(undefined, h)`) whose handler returns another type makes a promise of the union:
+// the fulfillment passes on, in the same reaction, as the wider value.
+test('catch and then with a handler of another result type pass the value on', async t => {
+  await compareAwaited(t, `
+async function load(n: number): Promise<string> { if (n === 0) throw new Error('boom'); return 'ok' + n; }
+const log: string[] = [];
+export async function caught(): Promise<string> {
+  const a = await load(0).catch((err: Error) => err.message.length);
+  const b = await load(0).then(undefined, (err: Error) => err.message.length);
+  const c = await load(1).then(s => s.length);
+  const d = await load(2).catch((err: Error) => err.message.length);
+  const e = await load(3).then(undefined, (err: Error) => err.message.length);
+  const f = await load(0).then(s => s.length, (err: Error) => err.message);
+  queueMicrotask(() => log.push('m1'));
+  const p = load(5).catch(() => 0).then(v => { log.push('then ' + typeof v); return v; });
+  queueMicrotask(() => log.push('m2'));
+  await p;
+  return [a, b, c, d, e, f].map(x => typeof x + ':' + String(x)).join(',') + ' ' + log.join(',');
+}
+`, ['caught']);
 });

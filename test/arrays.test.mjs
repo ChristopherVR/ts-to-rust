@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { frontEnd } from './support/front-end.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
@@ -213,4 +214,87 @@ test('arrays fail closed where JavaScript reference identity would be observable
     assert.notEqual(result.status, 0, source);
     assert.match(result.stderr, message, source);
   }
+});
+
+// With noUncheckedIndexedAccess off, TypeScript narrows `u` to `number` after `u = v[5]`, but the
+// read is `undefined` past the end: the compiled reads of `u` keep it (a guard still narrows).
+test('an unchecked element read stored in an optional stays undefined past the end', async t => {
+  await compareStrings(t, `
+const v: number[] = [1, 2, 3];
+const names: string[] = ['a'];
+const table: Record<string, number> = { a: 1 };
+function pick(i: number): number | undefined { return v[i]; }
+function show(n: number | undefined): string { return String(n); }
+function first(xs: string[]): string | undefined { const s: string | undefined = xs[3]; return s; }
+class Box {
+  f: number | undefined = 0;
+  load(i: number): string { this.f = v[i]; return String(this.f); }
+}
+export function past(): string {
+  let u: number | undefined = 0;
+  u = v[5];
+  const i = 7;
+  const x: number | undefined = v[i];
+  let t: number | undefined = table['zz'];
+  const out = [String(u), String(x), String(t), show(v[9]), String(pick(9)), String(pick(1)), String(first(names)), new Box().load(4), new Box().load(1)];
+  u = v[1];
+  out.push(String(u));
+  if (x === undefined) out.push('x is undefined');
+  out.push(\`\${u} \${x}\`, typeof x, String(x ?? -1));
+  return out.join(',');
+}
+export function guarded(): string {
+  const out: string[] = [];
+  for (const i of [0, 2, 5]) {
+    const x: number | undefined = v[i];
+    if (x === undefined) { out.push('none'); continue; }
+    out.push(String(x + 1));
+    let y: number | undefined = v[i + 1];
+    out.push(y !== undefined ? String(y * 2) : 'no y');
+    y = v[i + 2] ?? 0;
+    out.push(String(y));
+  }
+  return out.join(',');
+}
+`, ['past', 'guarded'], {}, false, { noUncheckedIndexedAccess: false });
+});
+
+// A type predicate, written or inferred (`x => typeof x !== 'number'`), narrows what find and
+// filter return of a union array: the elements found are read as the member it proved.
+test('find and filter with type predicates over a union array match Node', async t => {
+  await compareStrings(t, `
+function isText(x: string | number): x is string { return typeof x === 'string'; }
+export function finds(): string {
+  const arr: (string | number)[] = [1, 'a', 2, 'b'];
+  const s = arr.find(x => typeof x !== 'number');
+  const n = arr.find(x => typeof x === "number");
+  const none = arr.find(x => typeof x === 'string' && x.length > 5);
+  const f = arr.filter(x => typeof x === 'string');
+  const g = arr.filter(x => typeof x === 'number');
+  const h = arr.filter(isText);
+  const k = arr.find(isText);
+  const lengths = f.map(t => t.length);
+  return [String(s), String(n), String(none), f.join('|'), String(g.reduce((a, b) => a + b, 0)), h.join('/'), String(k), lengths.join(':'),
+    s === undefined ? 'none' : s.toUpperCase()].join(' ');
+}
+`, ['finds']);
+});
+
+// `x => x instanceof Box` over a `(string | Box)[]`: find gives `Box | undefined`, stored back into the union.
+test('find and filter with an inferred instanceof predicate over a class union array match Node', async t => {
+  await compareStrings(t, `
+class Box { constructor(readonly n: number) {} }
+type Held = string | Box;
+function describe(h: Held | undefined): string { return h === undefined ? 'none' : typeof h === 'string' ? h : 'box' + h.n; }
+export function boxes(): string {
+  const items: Held[] = ['a', new Box(2), 'b', new Box(3)];
+  const m: Held | undefined = items.find(x => x instanceof Box);
+  const b = items.find(x => x instanceof Box);
+  const none = items.find(x => x instanceof Box && x.n > 5);
+  const all = items.filter(x => x instanceof Box);
+  const texts = items.filter(x => typeof x === 'string');
+  const held: Held[] = items.filter(x => x instanceof Box);
+  return [describe(m), String(b ? b.n : -1), describe(none), all.map(x => x.n).join("+"), texts.join(""), String(held.length), describe(held[0])].join(" ");
+}
+`, ['boxes']);
 });

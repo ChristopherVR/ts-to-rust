@@ -148,3 +148,43 @@ test('Promise subclasses fail at conversion where they would differ', async t =>
       /made while the modules load is unsupported/u],
   ]);
 });
+
+// `X<undefined>` and `X<void>` hold no value, as `Promise<undefined>` and `Promise<void>` do; a
+// `void` resolve can be called without an argument.
+test('a Promise subclass instantiated with undefined or void matches Node.js', async t => {
+  await compareAwaited(t, `
+const log: string[] = [];
+class X<T> extends Promise<T> {
+  constructor(executor: (resolve: (value: T | PromiseLike<T>) => void, reject: (reason?: unknown) => void) => void) {
+    super(executor);
+    log.push('construct');
+  }
+}
+export async function voids(): Promise<string> {
+  const a = new X<undefined>(r => r(undefined));
+  const b = new X<void>(r => r());
+  const va = await a;
+  await b;
+  const c = a.then(() => 5);
+  log.push(String(va) + ' ' + String(await c));
+  return log.join(',');
+}
+`, ['voids']);
+});
+
+// The class is rewritten (src/promise-subclasses.mjs), but a conversion error in one of its own
+// members points at the member's code, not at the class.
+test('errors in a Promise subclass member point at the member', async t => {
+  await rejects(t, [
+    ['a member using eval', `// comment line
+
+class Y<T> extends Promise<T> {
+  label = 'y';
+  extra(): string {
+    return this.label + (eval('1') as string);
+  }
+}
+export async function a(): Promise<string> { const y = new Y<number>(r => r(1)); return y.extra() + String(await y); }
+`, /entry\.ts:6:26: unsupported call/u],
+  ]);
+});
