@@ -340,7 +340,8 @@ class __TsrNodeZlib {
     return __tsrNodeUnpipe(this, null);
   }
 
-  close(callback?: (error: Error | null) => void): void {
+  // ZlibBase's `close(callback)`: `finished(this, callback)`, then `destroy()`.
+  close(callback?: (error: Error | undefined) => void): void {
     if (callback !== undefined) {
       const eos = new __TsrNodeEos(this, true, true, __TSR_EOS_USER);
       eos.user = callback;
@@ -1596,7 +1597,8 @@ class __TsrNodeEos {
   readable: boolean;
   writable: boolean;
   kind: number;
-  user: ((error: Error | null) => void) | null = null;
+  // (Called as Node.js calls it: with no argument when the stream finished.)
+  user: ((error: Error | undefined) => void) | null = null;
   destroyer: __TsrNodeDestroyer | null = null;
   pipeline: __TsrNodePipeline | null = null;
   willEmitClose: boolean = false;
@@ -1681,7 +1683,10 @@ function __tsrNodeEosCall(eos: __TsrNodeEos, error: Error | null): void {
   eos.called = true;
   if (eos.kind === __TSR_EOS_USER) {
     const callback = eos.user;
-    if (callback !== null) callback(error);
+    if (callback !== null) {
+      if (error === null) callback(undefined);
+      else callback(error);
+    }
   } else if (eos.kind === __TSR_EOS_DESTROYER) {
     const destroyer = eos.destroyer;
     if (destroyer !== null) destroyer.finished = error === null;
@@ -1750,7 +1755,7 @@ function __tsrNodeDestroyerDestroy(destroyer: __TsrNodeDestroyer, err: Error | n
 }
 
 class __TsrNodePipeline {
-  callback: (error: Error | null) => void;
+  callback: (error: Error | undefined) => void;
   callbackCalled: boolean = false;
   error: Error | null = null;
   destroys: __TsrNodeDestroyer[] = [];
@@ -1760,7 +1765,7 @@ class __TsrNodePipeline {
   errorStreams: __TsrNodeZlib[] = [];
   errorIds: number[] = [];
   finishCount: number = 0;
-  constructor(callback: (error: Error | null) => void) {
+  constructor(callback: (error: Error | undefined) => void) {
     this.callback = callback;
   }
 
@@ -1798,11 +1803,14 @@ function __tsrNodePipelineCallBack(pipeline: __TsrNodePipeline): void {
   if (pipeline.callbackCalled) return;
   pipeline.callbackCalled = true;
   const callback = pipeline.callback;
-  callback(pipeline.error);
+  // `process.nextTick(callback, error)`: `error` is undefined unless the pipeline failed.
+  const error = pipeline.error;
+  if (error === null) callback(undefined);
+  else callback(error);
 }
 
 // `pipeline(...streams, callback)` of zlib streams.
-function __tsrNodePipeline(streams: __TsrNodeZlib[], callback: (error: Error | null) => void): __TsrNodeZlib {
+function __tsrNodePipeline(streams: __TsrNodeZlib[], callback: (error: Error | undefined) => void): __TsrNodeZlib {
   const pipeline = new __TsrNodePipeline(callback);
   let ret: __TsrNodeZlib = streams[0]!;
   for (let i = 0; i < streams.length; i++) {
@@ -1886,4 +1894,13 @@ function __tsrNodePipelineSourceDone(pipeline: __TsrNodePipeline, src: __TsrNode
   } else {
     __tsrNodePipelineFinish(pipeline, err);
   }
+}
+
+// `finished(stream, callback)` of node:stream (end-of-stream's `eos` with no options): the
+// cleanup function it returns removes its listeners, after which the callback is not called.
+function __tsrNodeFinished(stream: __TsrNodeZlib, callback: (error: Error | undefined) => void): () => void {
+  const eos = new __TsrNodeEos(stream, true, true, __TSR_EOS_USER);
+  eos.user = callback;
+  __tsrNodeEos(eos);
+  return (): void => eos.run();
 }

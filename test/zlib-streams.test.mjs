@@ -367,6 +367,66 @@ export async function damaged(): Promise<string> {
 `);
 });
 
+test('finished of zlib streams, and the callbacks without an error, as in Node.js', async t => {
+  await matchesNode(t, `import { createGzip, createGunzip, createDeflate, createInflate } from 'node:zlib';
+import { pipeline, finished } from 'node:stream';
+import * as stream from 'node:stream';
+import { finished as finishedPromise } from 'node:stream/promises';
+class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+function show(err: Error | undefined): string { return err === undefined ? 'undefined' : err.message; }
+function settle(): Promise<void> { return new Promise<void>((resolve) => { setTimeout(() => resolve(), 30); }); }
+export async function callbacks(): Promise<string> {
+  await settle();
+  const log = new Log();
+  const a = createGzip();
+  const b = createGunzip();
+  b.on('data', (chunk: Buffer) => log.put('data ' + chunk.toString()));
+  pipeline(a, b, (err) => log.put('pipeline ' + show(err) + ' ' + String(err === undefined)));
+  finished(b, (err) => log.put('finished b ' + show(err)));
+  stream.finished(a, (err: Error | undefined) => log.put('finished a ' + show(err)));
+  a.end('hello');
+  await settle();
+  const c = createDeflate();
+  c.resume();
+  c.close((err) => log.put('close ' + show(err)));
+  await settle();
+  const d = createInflate();
+  d.on('error', (err: Error) => log.put('error ' + err.message));
+  const stop = finished(d, (err) => log.put('finished d ' + show(err)));
+  const e = createInflate();
+  e.on('error', (err: Error) => log.put('error e ' + err.message));
+  finished(e, (err) => log.put('finished e ' + show(err)));
+  stop();
+  d.end('not deflate');
+  e.end('not deflate either');
+  await settle();
+  const f = createGzip();
+  f.on('error', () => log.put('f error'));
+  setImmediate(() => log.put('immediate'));
+  const done = finishedPromise(f);
+  f.resume();
+  f.end('x');
+  await done;
+  log.put('awaited');
+  const g = createGzip();
+  const failed = finishedPromise(g);
+  g.destroy(new Error('boom'));
+  try {
+    await failed;
+  } catch (err) {
+    log.put('rejected ' + (err as Error).message);
+  }
+  const h = createGzip();
+  h.resume();
+  h.end();
+  await settle();
+  finished(h, (err) => log.put('late ' + show(err)));
+  await settle();
+  return log.text();
+}
+`);
+});
+
 test('zlib stream forms that are not supported fail at conversion', async t => {
   await rejects(t, [
     ['another event', "import { createGzip } from 'node:zlib'; export function f(): void { createGzip().on('readable', () => {}); }",
@@ -381,6 +441,10 @@ test('zlib stream forms that are not supported fail at conversion', async t => {
       /has no exported member 'Transform'/u],
     ['options of a decompressor', "import { createGunzip } from 'node:zlib'; export function f(): void { createGunzip({ chunkSize: 1024 }); }",
       /Expected 0 arguments/u],
+    ['a pipeline callback that cannot take undefined', "import { createGzip, createGunzip } from 'node:zlib'; import { pipeline } from 'node:stream'; export function f(): void { pipeline(createGzip(), createGunzip(), (err: Error | null) => {}); }",
+      /not assignable|calls pipeline's callback with undefined/u],
+    ['finished of two streams', "import { createGzip } from 'node:zlib'; import { finished } from 'node:stream/promises'; export async function f(): Promise<void> { await finished(createGzip(), { error: false }); }",
+      /Expected 1 arguments|finished takes a stream/u],
     ['pipeline options', "import { createGzip, createGunzip } from 'node:zlib'; import { pipeline } from 'node:stream/promises'; export async function f(): Promise<void> { await pipeline(createGzip(), createGunzip(), { end: false }); }",
       /not assignable/u],
   ]);

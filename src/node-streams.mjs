@@ -17,7 +17,8 @@
 //   `pause` or `resume`;
 // - `stream.end(callback)` to `stream.end(null, callback)`;
 // - `pipeline(a, b, ..., callback)` of node:stream, and of node:stream/promises without the
-//   callback, to the runtime's pipeline;
+//   callback, to the runtime's pipeline, and `finished(stream, callback)` (or
+//   node:stream/promises's `finished(stream)`) to its end-of-stream;
 // - the types `Gzip`, `Gunzip`, ... to the runtime's class.
 //
 // `write`, `end`, `pipe` (to another such stream), `unpipe`, `pause`, `resume`, `isPaused`,
@@ -126,10 +127,12 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
             else if (STREAM_TYPES.has(name)) bindings.set(symbol, { type: name, element });
           } else if (name === 'pipeline') {
             bindings.set(symbol, { pipeline: promises ? 'promise' : 'callback' });
+          } else if (name === 'finished') {
+            bindings.set(symbol, { finished: promises ? 'promise' : 'callback' });
           } else if (name === 'promises' && !promises) {
             bindings.set(symbol, { namespace: 'promises' });
           } else {
-            fail(element, `${specifier}'s ${name} is not supported: ${NOT_COMPILED}; pipeline of node:zlib streams is`);
+            fail(element, `${specifier}'s ${name} is not supported: ${NOT_COMPILED}; pipeline and finished of node:zlib streams are`);
           }
         }
       }
@@ -160,8 +163,9 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
           return undefined;
         }
         if (name === 'pipeline') return { pipeline: base.namespace === 'promises' ? 'promise' : 'callback' };
+        if (name === 'finished') return { finished: base.namespace === 'promises' ? 'promise' : 'callback' };
         if (name === 'promises' && base.namespace === 'stream') return { namespace: 'promises' };
-        fail(node, `node:stream's ${name} is not supported: ${NOT_COMPILED}; pipeline of node:zlib streams is`);
+        fail(node, `node:stream's ${name} is not supported: ${NOT_COMPILED}; pipeline and finished of node:zlib streams are`);
       }
       return undefined;
     };
@@ -194,14 +198,15 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       }
       if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
         const target = meaning(node);
-        if (target?.create || target?.pipeline) {
+        if (target?.create || target?.pipeline || target?.finished) {
           const call = node.parent;
           if (!ts.isCallExpression(call) || call.expression !== node || call.questionDotToken) {
-            fail(node, `${target.create ?? 'pipeline'} must be called directly`);
+            fail(node, `${target.create ?? (target.pipeline ? 'pipeline' : 'finished')} must be called directly`);
           }
           if (call.arguments.some(ts.isSpreadElement)) fail(call, 'spread arguments are unsupported');
           if (target.create) created(call, target.create);
-          else pipelined(call, target.pipeline);
+          else if (target.pipeline) pipelined(call, target.pipeline);
+          else finishedCall(call, target.finished);
           for (const arg of call.arguments) visit(arg);
           return;
         }
@@ -287,11 +292,47 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       if (callback && checker.getTypeAtLocation(callback).getCallSignatures().length === 0) {
         fail(callback, 'the last argument of pipeline must be its callback (options are unsupported)');
       }
+      if (callback) undefinedError(callback, 'pipeline');
       const streams = () => `[${args.map(textOf).join(', ')}]`;
       if (callback) {
         overrides.set(call, () => `__tsrNodePipeline(${streams()}, ${textOf(callback)})`);
       } else {
-        overrides.set(call, () => `new Promise<void>((resolve, reject) => { __tsrNodePipeline(${streams()}, (error: Error | null): void => { if (error !== null) reject(error); else resolve(); }); })`);
+        overrides.set(call, () => `new Promise<void>((resolve, reject) => { __tsrNodePipeline(${streams()}, (error: Error | undefined): void => { if (error !== undefined) reject(error); else resolve(); }); })`);
+      }
+    }
+
+    // `finished(stream, callback)`, or node:stream/promises's `finished(stream)`.
+    function finishedCall(call, flavor) {
+      const args = call.arguments;
+      const callback = flavor === 'callback' ? args[1] : undefined;
+      if (args.length !== (callback ? 2 : 1)) {
+        fail(call, `finished takes a stream${flavor === 'callback' ? ' and a callback' : ''} (options are unsupported)`);
+      }
+      if (!isStream(checker.getTypeAtLocation(args[0]))) {
+        fail(args[0], `finished of ${checker.typeToString(checker.getTypeAtLocation(args[0]))} is unsupported: ${NOT_COMPILED}`);
+      }
+      if (callback && checker.getTypeAtLocation(callback).getCallSignatures().length === 0) {
+        fail(callback, 'the second argument of finished must be its callback (options are unsupported)');
+      }
+      if (callback) {
+        undefinedError(callback, 'finished');
+        overrides.set(call, () => `__tsrNodeFinished(${textOf(args[0])}, ${textOf(callback)})`);
+      } else {
+        overrides.set(call, () => `new Promise<void>((resolve, reject) => { __tsrNodeFinished(${textOf(args[0])}, (error: Error | undefined): void => { if (error !== undefined) reject(error); else resolve(); }); })`);
+      }
+    }
+
+    // Node.js calls back without an error (undefined) once the streams finish: a callback whose
+    // parameter cannot be undefined (`(error: Error | null) => ...`, as `@types/node` declares
+    // it) would see a value Node.js never gives it.
+    function undefinedError(callback, name) {
+      const [signature] = checker.getTypeAtLocation(callback).getCallSignatures();
+      const [param] = signature.getParameters();
+      if (!param) return;
+      const type = checker.getTypeOfSymbolAtLocation(param, callback);
+      const parts = type.isUnion() ? type.types : [type];
+      if (!parts.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Void))) {
+        fail(callback, `Node.js calls ${name}'s callback with undefined when the streams finish; declare its parameter so it can be undefined (error: Error | undefined)`);
       }
     }
 
@@ -360,6 +401,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       }
       if (name === 'unpipe' && args.length) fail(call, 'unpipe of a node:zlib stream takes no destination');
       if (name === 'destroy' && args.length > 1) fail(call, 'destroy of a node:zlib stream takes an optional error');
+      if (name === 'close' && args.length) undefinedError(args[0], 'close');
     }
   }
 }

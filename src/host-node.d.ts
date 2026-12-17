@@ -581,7 +581,7 @@ declare module 'node:zlib' {
     resume(): this;
     isPaused(): boolean;
     destroy(error?: Error): this;
-    close(callback?: (error: Error | null) => void): void;
+    close(callback?: (error: Error | undefined) => void): void;
     readonly destroyed: boolean;
     readonly closed: boolean;
     readonly readable: boolean;
@@ -704,8 +704,12 @@ declare module 'zlib' {
 
 declare module 'node:stream' {
   import type { ZlibStream } from 'node:zlib';
-  /** `pipeline` of node:zlib streams (see docs/language/host-apis.md#nodezlib). */
-  export function pipeline(...streams: [ZlibStream, ZlibStream, ...ZlibStream[], (error: Error | null) => void]): ZlibStream;
+  /**
+   * `pipeline` and `finished` of node:zlib streams (see docs/language/host-apis.md#nodezlib). Node.js
+   * calls back with no error (undefined) once the streams finish.
+   */
+  export function pipeline(...streams: [ZlibStream, ZlibStream, ...ZlibStream[], (error: Error | undefined) => void]): ZlibStream;
+  export function finished(stream: ZlibStream, callback: (error: Error | undefined) => void): () => void;
 }
 
 declare module 'stream' {
@@ -715,6 +719,7 @@ declare module 'stream' {
 declare module 'node:stream/promises' {
   import type { ZlibStream } from 'node:zlib';
   export function pipeline(...streams: [ZlibStream, ZlibStream, ...ZlibStream[]]): Promise<void>;
+  export function finished(stream: ZlibStream): Promise<void>;
 }
 
 declare module 'stream/promises' {
