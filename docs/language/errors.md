@@ -38,7 +38,11 @@ The catch binding (`unknown` or `any`) supports:
 - `e instanceof Error` (false for a primitive), `Error.isError(e)`, `e instanceof TypeError` and the other built-in error constructors;
 - `e instanceof C` for classes extending `Error`, narrowing `e` to the thrown object, so its fields and methods can be used;
 - `e instanceof C` for other classes, narrowing `e` to the thrown object in the same way, and `e === object` for a class instance;
-- `throw e`, which rethrows the same error.
+- `throw e`, which rethrows the same error;
+- after `e instanceof Error` (or `Error.isError(e)`), `e` as a value of type `Error`: passed to a function, stored in an `Error` local, array or field, returned. It keeps its class (`errs[0] instanceof AppError`). Not in a program that declares a type guard for an `Error` type (`x is Error`), which could narrow thrown data or a primitive;
+- `const err = e as Error` read only for `err.message` and `err.name`, which follow the rules for `(e as Error).message` below (so does `const err = e as NodeJS.ErrnoException`);
+- `catch ({ message, name: kind }: any)` and `const { message } = e as Error`: a flat pattern without defaults or rest, read one property at a time as `e.message` would be. The first fails at conversion where a primitive may reach the catch clause (destructuring `null` or `undefined` throws a `TypeError` of its own); the second follows the rules for `(e as Error).message`;
+- passing `e` to an `unknown` parameter of a function of the program (`report(e)` for `function report(err: unknown)`): the function is compiled for a caught value, and `err` supports what `e` does in its catch clause (`instanceof`, `typeof`, `String(err)`, `JSON.stringify(err)`, `throw err`, `(err as Error).message`, passing it on to another such parameter). Its `(err as Error).message` counts as able to see a primitive.
 
 Check `e instanceof Error` before reading its fields if the code can throw a primitive. Name and message are read from the thrown object, so changes after the throw are seen.
 
@@ -145,4 +149,4 @@ A failed non-null assertion is a panic in the compiled code, where JavaScript wo
 
 ## Not supported
 
-Objects with callable fields are outside the supported data shapes. A statically typed record copied across a function boundary can lose its identity. The uses of a caught value listed under [Class instances and functions](#class-instances-and-functions) fail at conversion. For the data shapes that preserve identity when thrown across the JavaScript boundary, see [interop](../modules/interop.md). Other uses of the catch binding (such as passing or storing it as an arbitrary value), destructuring it, Error options other than `{ cause }`, `String(e)` when an error class overrides `toString`, and non-null assertions inside a `try` block with a `catch` fail at conversion.
+Objects with callable fields are outside the supported data shapes. A statically typed record copied across a function boundary can lose its identity. The uses of a caught value listed under [Class instances and functions](#class-instances-and-functions) fail at conversion. For the data shapes that preserve identity when thrown across the JavaScript boundary, see [interop](../modules/interop.md). Other uses of the catch binding (such as storing it as an arbitrary value or passing it where a type other than `unknown` is expected before narrowing it), destructuring it other than as above, Error options other than `{ cause }`, `String(e)` when an error class overrides `toString`, and non-null assertions inside a `try` block with a `catch` fail at conversion.

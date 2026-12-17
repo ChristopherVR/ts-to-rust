@@ -41,6 +41,12 @@ release workflow uses it as the GitHub release notes.
   (over 400,000 random texts). It adds about 4.1 MB to the generated source. `containing` fails at
   conversion in a program that segments by word, where ICU's own `containing` can differ from
   iteration.
+- Small conversion failures cleared: `this` and `new this()` in static methods of a class nothing
+  extends, overloads returning the implementation's type, fields redeclared with an initializer,
+  `declare` fields restating an inherited type, `return;` in constructors, a caught value narrowed
+  to `Error` used as a value, `const err = e as Error`, destructured catch bindings, a caught value
+  passed to an `unknown` parameter, `thisArg` of built-in callback methods, and mixins applied in a
+  function to locals and parameters.
 - `zstdCompressSync`, `zstdCompress`, `zstdDecompressSync` and `zstdDecompress` of `node:zlib`
   compile and give Node.js's bytes, errors and callback timing. They use Node.js's zstd 1.5.7, the C
   library, through the `zstd-safe` and `zstd-sys` crates, so a program that uses them needs a C

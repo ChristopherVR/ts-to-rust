@@ -149,7 +149,7 @@ export function rewriteBindings(program, entry, host, errorsOf, fail) {
     const checker = current.getTypeChecker();
     const files = [...projectModules(current, checker, current.getSourceFile(entry.fileName))];
     for (;;) {
-      const plan = collect(files, checker, fail, round === 0 ? { unassigned, hoisted } : undefined);
+      const plan = collect(files, checker, fail, round === 0 ? { unassigned, hoisted } : undefined, current);
       if (!plan.edits.size) return changed ? current : undefined;
       for (const file of plan.edits.keys()) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
       const next = rebuild(current, host, plan.edits, evaluated);
@@ -214,7 +214,7 @@ export function rebuild(program, host, edits, evaluated) {
 
 // The edits of one round: each file's list, and `varAt(diagnostic)`, the hoisted `var` symbol a
 // diagnostic of the rebuilt program names (first round only).
-function collect(files, checker, fail, vars) {
+function collect(files, checker, fail, vars, program) {
   const edits = new Map();
   const places = [];
   for (const file of files) {
@@ -225,7 +225,8 @@ function collect(files, checker, fail, vars) {
       do name = `${base}${count++}`; while (file.identifiers?.has(name));
       return name;
     };
-    const context = { file, checker, fail, fresh, list, text: node => node.getText(file), claimed: [] };
+    const context = { file, checker, fail, fresh, list, text: node => node.getText(file), claimed: [],
+      isLibrary: source => program.isSourceFileDefaultLibrary(source) };
     if (vars) {
       hoistVars(context, vars, places);
       moduleVars(context);
@@ -263,7 +264,169 @@ function rewriteNode(context, node) {
     return false;
   }
   if (symbolUpdate(context, node)) return true;
+  if (caughtPattern(context, node)) return true;
+  if (constructorReturn(context, node)) return true;
+  if (thisArgCallback(context, node)) return true;
   return false;
+}
+
+// ---- Returns in constructors ---------------------------------------------------------------------
+
+// `return;` in a constructor leaves it with the object as it is: the statements after the
+// `super(...)` call (all of them in a base class) become a labeled block that a `break` leaves.
+function constructorReturn(context, node) {
+  const { file, fresh, list } = context;
+  if (!ts.isConstructorDeclaration(node) || !node.body) return false;
+  const returns = [];
+  let other = false;
+  (function scan(child) {
+    if (ts.isReturnStatement(child)) (child.expression ? other = true : returns.push(child));
+    if (isFunctionLike(child) || ts.isClassLike(child)) return;
+    ts.forEachChild(child, scan);
+  })(node.body);
+  if (!returns.length || other) return false;
+  const statements = node.body.statements;
+  const superAt = statements.findIndex(statement => ts.isExpressionStatement(statement)
+    && ts.isCallExpression(strip(statement.expression)) && strip(statement.expression).expression.kind === K.SuperKeyword);
+  const rest = statements.slice(superAt + 1);
+  // A return before the super call, or with the call nested, stays unsupported.
+  if (!rest.length || returns.some(ret => ret.pos < rest[0].pos)) return false;
+  const label = fresh('__tsr_constructor');
+  list.push({ start: rest[0].getStart(file), end: rest[0].getStart(file), text: `${label}: { ` });
+  list.push({ start: rest.at(-1).end, end: rest.at(-1).end, text: ' }' });
+  for (const ret of returns) list.push({ start: ret.getStart(file), end: ret.end, text: `break ${label};` });
+  return true;
+}
+
+// ---- Destructured catch bindings ----------------------------------------------------------------
+
+// The `{ key: target, ... }` entries of a flat object pattern without defaults, rest or computed
+// keys (undefined for any other pattern).
+function flatEntries(pattern) {
+  if (!ts.isObjectBindingPattern(pattern)) return undefined;
+  const entries = [];
+  for (const element of pattern.elements) {
+    if (element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name)) return undefined;
+    const key = element.propertyName ?? element.name;
+    if (!ts.isIdentifier(key) && !(ts.isStringLiteral(key) && /^[A-Za-z_$][\w$]*$/u.test(key.text))) return undefined;
+    entries.push({ key: key.text, name: element.name.text });
+  }
+  return entries.length ? entries : undefined;
+}
+
+// `catch ({ message, name: kind })`: a catch binding (`__tsr_caught_pattern0`) whose properties
+// the block reads first, one at a time and in order, into `let`s (the lowering fails where a
+// primitive may reach it: destructuring `null` or `undefined` throws its own TypeError). And
+// `const { message } = e as Error` of a catch binding `e`: a `const` holding the assertion, read
+// one property at a time (the lowering's rules for `(e as Error).message` then apply).
+function caughtPattern(context, node) {
+  const { file, fresh, list, text } = context;
+  if (ts.isCatchClause(node) && node.variableDeclaration && !ts.isIdentifier(node.variableDeclaration.name)) {
+    const entries = flatEntries(node.variableDeclaration.name);
+    if (!entries) return false;
+    const name = fresh('__tsr_caught_pattern');
+    const declaration = node.variableDeclaration;
+    list.push({ start: declaration.getStart(file), end: declaration.end, text: `${name}: any` });
+    list.push({ start: node.block.getStart(file) + 1, end: node.block.getStart(file) + 1,
+      text: ` let ${entries.map(entry => `${entry.name} = ${name}.${entry.key}`).join(', ')};` });
+    return true;
+  }
+  if (!ts.isVariableDeclaration(node) || !node.initializer || node.type || !ts.isVariableDeclarationList(node.parent)
+      || !(node.parent.flags & ts.NodeFlags.Const) || node.parent.declarations.length !== 1) return false;
+  const entries = flatEntries(node.name);
+  const value = strip(node.initializer);
+  if (!entries || !ts.isAsExpression(value)) return false;
+  const caught = strip(value.expression);
+  const symbol = ts.isIdentifier(caught) && context.checker.getSymbolAtLocation(caught);
+  const asserted = context.checker.getTypeAtLocation(value).symbol?.name;
+  if (!symbol?.valueDeclaration || !ts.isCatchClause(symbol.valueDeclaration.parent) || !['Error', 'ErrnoException'].includes(asserted)) {
+    return false;
+  }
+  const name = fresh('__tsr_caught_pattern');
+  list.push({ start: node.getStart(file), end: node.end,
+    text: `${name} = ${text(value)}, ${entries.map(entry => `${entry.name} = ${name}.${entry.key}`).join(', ')}` });
+  return true;
+}
+
+// ---- Callbacks given a `this` --------------------------------------------------------------------
+
+// `xs.map(callback, thisArg)` (and the other built-in methods with a `thisArg` parameter):
+// - an arrow function, or a function expression or declaration that does not use `this`, ignores
+//   the thisArg, which is dropped when reading it has no effects;
+// - a function expression given the `this` it is written in is that function as an arrow;
+// - `obj.method` given `obj` (`this` or a const) is an arrow calling the method on it with the
+//   arguments the method declares.
+function thisArgCallback(context, node) {
+  const { checker, file, list, text } = context;
+  if (!ts.isCallExpression(node) || node.arguments.length < 2) return false;
+  const signature = checker.getResolvedSignature(node);
+  const declaration = signature?.declaration;
+  const index = node.arguments.length - 1;
+  const parameter = declaration?.parameters?.[index];
+  if (!parameter || !context.isLibrary(declaration.getSourceFile()) || !ts.isIdentifier(parameter.name)
+      || parameter.name.text !== 'thisArg' || parameter.dotDotDotToken) return false;
+  const thisArg = strip(node.arguments[index]);
+  const callback = strip(node.arguments[index - 1]);
+  const pure = thisArg.kind === K.ThisKeyword || thisArg.kind === K.NullKeyword || ts.isLiteralExpression(thisArg)
+    || ts.isIdentifier(thisArg) && stableName(checker, thisArg);
+  if (!pure) return false;
+  const drop = () => {
+    list.push({ start: node.arguments[index - 1].end, end: node.arguments[index].end, text: '' });
+    return true;
+  };
+  if (ts.isArrowFunction(callback)) return drop();
+  if (ts.isFunctionExpression(callback) || ts.isIdentifier(callback)) {
+    let fn = callback;
+    if (ts.isIdentifier(callback)) {
+      const symbol = checker.getSymbolAtLocation(callback);
+      fn = symbol?.valueDeclaration;
+      if (!fn || !ts.isFunctionDeclaration(fn) || !fn.body || fn.getSourceFile().isDeclarationFile) return false;
+    }
+    const uses = functionUses(fn);
+    if (!uses.this) return drop();
+    if (fn !== callback || uses.arguments || callback.name || callback.asteriskToken || thisArg.kind !== K.ThisKeyword) return false;
+    // The function, written as an arrow: `this` in it is the `this` it is given.
+    const keyword = callback.getChildren(file).find(child => child.kind === K.FunctionKeyword);
+    list.push({ start: keyword.getStart(file), end: keyword.end, text: '' });
+    // (Without its `this` parameter: `function (this: Scaler, x: number)`.)
+    const [first, second] = callback.parameters;
+    if (first && ts.isIdentifier(first.name) && first.name.text === 'this') {
+      list.push({ start: first.getStart(file), end: second ? second.getStart(file) : first.end, text: '' });
+    }
+    list.push({ start: callback.body.getStart(file), end: callback.body.getStart(file), text: '=> ' });
+    return drop();
+  }
+  if (ts.isPropertyAccessExpression(callback) && !callback.questionDotToken && ts.isIdentifier(callback.name)) {
+    const object = strip(callback.expression);
+    const same = object.kind === K.ThisKeyword && thisArg.kind === K.ThisKeyword
+      || ts.isIdentifier(object) && ts.isIdentifier(thisArg) && object.text === thisArg.text && stableName(checker, object)
+        && checker.getSymbolAtLocation(object) === checker.getSymbolAtLocation(thisArg);
+    const method = checker.getSymbolAtLocation(callback.name)?.valueDeclaration;
+    if (!same || !method || !ts.isMethodDeclaration(method) || method.getSourceFile().isDeclarationFile
+        || method.parameters.some(param => param.dotDotDotToken)) return false;
+    // As many as the method declares, up to what the caller passes.
+    const expected = checker.getTypeOfSymbolAtLocation(signature.parameters[index - 1], node).getCallSignatures();
+    if (expected.length !== 1) return false;
+    const count = Math.min(method.parameters.length, expected[0].parameters.length);
+    const params = Array.from({ length: count }, (_, at) => `__tsr_argument${at}`).join(', ');
+    list.push({ start: node.arguments[index - 1].getStart(file), end: node.arguments[index].end,
+      text: `(${params}) => ${text(callback)}(${params})` });
+    return true;
+  }
+  return false;
+}
+
+// Whether a function's body uses `this` or `arguments` (not counting nested functions other than arrows).
+function functionUses(fn) {
+  const uses = { this: false, arguments: false };
+  (function scan(node) {
+    if (node.kind === K.ThisKeyword || node.kind === K.SuperKeyword) uses.this = true;
+    if (ts.isIdentifier(node) && node.text === 'arguments') uses.arguments = true;
+    if (ts.isMetaProperty(node)) uses.arguments = true;
+    if (node !== fn && isFunctionLike(node) && !ts.isArrowFunction(node) || ts.isClassLike(node)) return;
+    ts.forEachChild(node, scan);
+  })(fn);
+  return uses;
 }
 
 // ---- Literal keys of class instances -----------------------------------------------------------

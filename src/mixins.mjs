@@ -64,26 +64,52 @@ function factoryMixin(fn) {
 
 // An expression evaluating to the same value whenever it runs, with no effects: literals, consts
 // and object, array and template literals and arithmetic of them.
-function pureArgument(node, checker) {
+// Whether code in `scope` assigns the binding `symbol`.
+function assigned(scope, symbol, checker) {
+  let found = false;
+  (function visit(node) {
+    if (found) return;
+    if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol) {
+      const parent = node.parent;
+      if (ts.isBinaryExpression(parent) && parent.left === node && ts.isAssignmentOperator(parent.operatorToken.kind)
+          || (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+            && [K.PlusPlusToken, K.MinusMinusToken].includes(parent.operator)
+          || ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent) || ts.isShorthandPropertyAssignment(parent)
+            && ts.isObjectLiteralExpression(parent.parent)) found = true;
+    }
+    ts.forEachChild(node, visit);
+  })(scope);
+  return found;
+}
+
+// `local`: the code an argument of an application in a function is evaluated before (its
+// statement, or for a call inside a larger expression the whole function). The argument may also
+// read the function's `const`s, and its other locals and parameters that code does not assign.
+function pureArgument(node, checker, local = undefined) {
   node = stripParens(node);
   if (literalArgument(node) !== undefined || ts.isNoSubstitutionTemplateLiteral(node)) return true;
   if (ts.isIdentifier(node)) {
     const symbol = checker.getSymbolAtLocation(node);
     const declaration = symbol?.valueDeclaration;
+    if (local && declaration && (ts.isParameter(declaration) || ts.isVariableDeclaration(declaration)) && ts.isIdentifier(declaration.name)
+        && !(ts.isVariableDeclaration(declaration) && ts.isVariableStatement(declaration.parent.parent)
+          && ts.isSourceFile(declaration.parent.parent.parent))) {
+      return !assigned(local, symbol, checker);
+    }
     return Boolean(declaration && ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const
-      && ts.isVariableStatement(declaration.parent.parent) && ts.isSourceFile(declaration.parent.parent.parent));
+      && (local || ts.isVariableStatement(declaration.parent.parent) && ts.isSourceFile(declaration.parent.parent.parent)));
   }
   if (ts.isObjectLiteralExpression(node)) {
     return node.properties.every(property => ts.isPropertyAssignment(property) && !ts.isComputedPropertyName(property.name)
-      && pureArgument(property.initializer, checker) || ts.isShorthandPropertyAssignment(property) && pureArgument(property.name, checker));
+      && pureArgument(property.initializer, checker, local) || ts.isShorthandPropertyAssignment(property) && pureArgument(property.name, checker, local));
   }
-  if (ts.isArrayLiteralExpression(node)) return node.elements.every(element => pureArgument(element, checker));
-  if (ts.isTemplateExpression(node)) return node.templateSpans.every(span => pureArgument(span.expression, checker));
+  if (ts.isArrayLiteralExpression(node)) return node.elements.every(element => pureArgument(element, checker, local));
+  if (ts.isTemplateExpression(node)) return node.templateSpans.every(span => pureArgument(span.expression, checker, local));
   if (ts.isBinaryExpression(node)) {
     return [K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken].includes(node.operatorToken.kind)
-      && pureArgument(node.left, checker) && pureArgument(node.right, checker);
+      && pureArgument(node.left, checker, local) && pureArgument(node.right, checker, local);
   }
-  if (ts.isPrefixUnaryExpression(node)) return [K.MinusToken, K.PlusToken, K.ExclamationToken].includes(node.operator) && pureArgument(node.operand, checker);
+  if (ts.isPrefixUnaryExpression(node)) return [K.MinusToken, K.PlusToken, K.ExclamationToken].includes(node.operator) && pureArgument(node.operand, checker, local);
   return false;
 }
 
@@ -247,7 +273,14 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
     const parent = site.parent;
     const owner = ts.findAncestor(site, node => ts.isFunctionLike(node) || ts.isClassLike(node));
     if (!owner || !ts.isFunctionLike(owner) || ts.findAncestor(owner, ts.isClassLike)) return undefined;
-    if (ts.isNewExpression(parent) && parent.expression === site) return { kind: 'construct', site };
+    // Arguments other than literals are evaluated where the call is: the class is made there.
+    const { mixin } = applied.get(call);
+    const literal = call.arguments.every((argument, index) => index === mixin.baseIndex || literalArgument(argument) !== undefined);
+    const statement = ts.findAncestor(site, node => ts.isStatement(node) && ts.isBlock(node.parent));
+    if (ts.isNewExpression(parent) && parent.expression === site) {
+      if (literal) return { kind: 'construct', site };
+      return statement && ts.findAncestor(statement, ts.isFunctionLike) === owner ? { kind: 'local', statement, site } : undefined;
+    }
     // `return M(User)`: a class made each time the function runs, returned.
     if (ts.isReturnStatement(parent) && parent.expression === site && ts.isBlock(parent.parent)) return { kind: 'local', statement: parent, site };
     if (!ts.isVariableDeclaration(parent) || parent.initializer !== site || !ts.isIdentifier(parent.name)
@@ -268,7 +301,7 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
     })(owner);
     // Used as a value (passed, returned, tested with instanceof): a class declared where the call
     // is, which src/local-classes.mjs makes anew each time the function runs, as the call does.
-    if (value) return { kind: 'local', statement: parent.parent.parent, name: parent.name.text };
+    if (value || !literal) return { kind: 'local', statement: parent.parent.parent, name: parent.name.text };
     return { kind: 'construct', statement: parent.parent.parent, uses };
   }
 
@@ -394,7 +427,15 @@ export function lowerMixins({ program, checker, files, fail, edits, fresh, erase
         if (!ts.isIdentifier(parameter.name)) fail(parameter, 'parameters of a mixin must be plain names');
         const argument = application.arguments[index];
         let text = argument ? literalArgument(argument) : parameter.initializer ? literalArgument(parameter.initializer) : 'undefined';
-        if (text === undefined && argument) {
+        if (text === undefined && argument && place.kind === 'local') {
+          // Evaluated once, where the call is, into a local const the class (made there) reads.
+          const scope = place.site ? ts.findAncestor(place.site, ts.isFunctionLike) : place.statement;
+          if (!pureArgument(argument, checker, scope)) {
+            fail(argument, 'arguments of a mixin applied in a function, other than its base, must be literals, consts, or locals and parameters that its statement (inside a larger expression, its function) does not assign, or object and array literals and arithmetic of them');
+          }
+          text = fresh(`__tsr_${mixin.name}_${parameter.name.text}`);
+          classes.push(`const ${text} = ${argument.getText(file)};`);
+        } else if (text === undefined && argument) {
           if (local) fail(argument, 'a function-local mixin needs literal arguments besides the base class');
           if (!pureArgument(argument, checker)) {
             fail(argument, 'arguments of a mixin other than its base must be literals, consts, or object and array literals and arithmetic of them');
