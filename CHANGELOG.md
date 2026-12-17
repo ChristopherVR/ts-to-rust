@@ -70,6 +70,12 @@ release workflow uses it as the GitHub release notes.
   entry updates give values in the same places (`String(row[k]!++)`). Module-level `var`, `let`
   patterns and top-level destructuring statements become module state, and a function's `var`
   that closures read only after an assignment no longer needs an initializer.
+- `console.log`, `console.dir`, `util.inspect` and `util.format` show objects as Node.js does:
+  arrays, records, class instances, maps, sets, dates and typed arrays, nested, with Node.js's
+  line breaking, grouping and `[Circular *1]` markers, and `util.inspect`'s `depth`, `compact`,
+  `breakLength`, `sorted`, `showHidden`, `maxArrayLength` and `maxStringLength` options. `%o`,
+  `%O` and `%j` format objects. `util.isDeepStrictEqual` compares records, class instances,
+  maps, sets, dates and typed arrays. These failed at conversion before.
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
   `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
   for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal

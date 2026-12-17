@@ -1,10 +1,14 @@
-/// Console output of primitive values, embedded in generated code that
+/// Console output and `node:util`'s `format` and `inspect`, embedded in generated code that
 /// uses them (see docs/language/host-apis.md).
 ///
 /// The line is Node.js's `util.format` of the arguments: with more than one argument, the
 /// `%s`, `%d`, `%i`, `%f`, `%j`, `%o`, `%O`, `%c` and `%%` specifiers of a first string take
-/// the next arguments, and the rest follow, separated by spaces (`undefined` shown by
-/// `util.inspect`). Std only; the number and JSON conversions are the compiled program's own.
+/// the next arguments, and the rest follow, separated by spaces (other values shown by
+/// `util.inspect`). Values are `Value` trees the generated code builds from compiled values;
+/// `inspect` is a port of Node.js's `lib/internal/util/inspect.js` (MIT) for them: line
+/// breaking, `compact` grouping (entries measured in columns as ICU measures them), depth,
+/// circular references, holes, `sorted` and `showHidden`. Std only; the number and JSON
+/// conversions (and NFC, when text is measured) are the compiled program's own.
 pub mod __tsr_host_console {
     #![allow(dead_code)]
 
@@ -22,51 +26,6 @@ pub mod __tsr_host_console {
             push(out, "-0");
         } else {
             out.extend(super::__tsr_int_ops::number_text(value));
-        }
-    }
-
-    /// `util.inspect`'s default break length.
-    const BREAK: usize = 80;
-
-    /// `util.inspect` of a string at the top level: quoted, escaped, and split after line
-    /// breaks into `'...' +` lines when longer than the break length.
-    fn inspect_text(out: &mut Vec<u16>, text: &[u16]) {
-        inspect_string(out, text, 0);
-    }
-
-    /// `formatPrimitive` of a string at an indentation (2 for an array element).
-    fn inspect_string(out: &mut Vec<u16>, text: &[u16], indentation: usize) {
-        const MAX: usize = 10_000;
-        let (text, more) = if text.len() > MAX {
-            (&text[..MAX], text.len() - MAX)
-        } else {
-            (text, 0)
-        };
-        if text.len() > 16 && text.len() + indentation + 4 > BREAK {
-            let mut start = 0;
-            let mut first = true;
-            for (index, &unit) in text.iter().enumerate() {
-                if unit == 10 || index + 1 == text.len() {
-                    if !first {
-                        push(out, " +\n");
-                        out.resize(out.len() + indentation + 2, 32);
-                    }
-                    first = false;
-                    escape(out, &text[start..=index]);
-                    start = index + 1;
-                }
-            }
-        } else {
-            escape(out, text);
-        }
-        if more > 0 {
-            push(
-                out,
-                &format!(
-                    "... {more} more character{}",
-                    if more > 1 { "s" } else { "" }
-                ),
-            );
         }
     }
 
@@ -120,114 +79,150 @@ pub mod __tsr_host_console {
         out.push(quote);
     }
 
-    pub enum Arg {
-        Text(Vec<u16>),
-        Symbol(Vec<u16>),
-        Number(f64),
-        Bool(bool),
-        Null,
+    /// A value `util.inspect` shows, built by generated code from a compiled value (see
+    /// `Emitter::inspect_value`). Console arguments are values too: only a string in the first
+    /// position is a format string.
+    pub enum Value {
         Undefined,
-        /// An object already shown by `util.inspect` (a typed array).
-        Object(Vec<u16>),
+        Null,
+        Bool(bool),
+        Number(f64),
+        Text(Vec<u16>),
+        /// A bigint: its decimal digits, with its sign.
+        BigInt(Vec<u16>),
+        /// A symbol, as `Symbol.prototype.toString` writes it (`Symbol(description)`).
+        Symbol(Vec<u16>),
+        /// A `Date`: its time value and ISO string (`None` for an invalid date).
+        Date(f64, Option<Vec<u16>>),
+        /// An array: its elements, where `Hole` is a missing one (an array with holes).
+        Array(Vec<Value>),
+        /// A hole of an array (only an element of `Array`), shown in `<n empty items>`.
+        Hole,
+        /// A typed array: its constructor's name, element size in bytes and elements (numbers
+        /// or bigints).
+        Typed(&'static str, usize, Vec<Value>),
+        Object(Object),
+        Map(Vec<(Value, Value)>),
+        Set(Vec<Value>),
+        /// An object already open on the path from the inspected value to here (its `id`).
+        Circular(usize),
     }
 
-    /// `util.inspect` of a typed array named `name` (`Uint8Array`, `BigInt64Array`, ...) whose
-    /// elements show as `items` (numbers or bigints, all right-aligned when grouped), as
-    /// `console.log` shows it: `formatList` and `reduceToSingleString` with the default
-    /// options (break length 80, `compact: 3`, at most 100 elements).
-    pub fn typed(name: &str, mut items: Vec<Vec<u16>>) -> Arg {
-        const MAX_ITEMS: usize = 100;
-        let length = items.len();
-        let more = length.saturating_sub(MAX_ITEMS);
-        items.truncate(MAX_ITEMS);
-        if more > 0 {
-            let mut text = Vec::new();
-            push(&mut text, &format!("... {more} more item{}", if more > 1 { "s" } else { "" }));
-            items.push(text);
-        }
-        let mut open = Vec::new();
-        push(&mut open, &format!("{name}({length}) ["));
-        Arg::Object(reduce(open, items, more > 0, true, &|entry: &[u16]| entry.len()))
+    /// Console arguments: the values `util.format` takes.
+    pub type Arg = Value;
+
+    /// A plain object or a class instance.
+    pub struct Object {
+        /// The address of a class instance (an object with identity), else 0.
+        pub id: usize,
+        /// The class, or `None` for a plain object.
+        pub class: Option<&'static str>,
+        /// Own enumerable properties in JavaScript's order: key and value.
+        pub fields: Vec<(::std::borrow::Cow<'static, [u16]>, Value)>,
+        /// The accessors of the class's prototypes (`showHidden` shows them): name and kind
+        /// (1 a getter, 2 a setter, 3 both), nearest prototype first.
+        pub accessors: &'static [(&'static str, u8)],
     }
 
-    // @helper host_console_array
-    /// NFC normalization, when strings are measured: `__tsr_normalize::checked`.
-    pub type Normalize = Option<fn(&[u16], bool, bool) -> Result<Vec<u16>, ()>>;
+    /// The options of `util.inspect` compiled code supports.
+    #[derive(Clone, Copy)]
+    pub struct Options {
+        /// `Infinity` for `null`.
+        pub depth: f64,
+        /// `compact` as a number (`false` is 0); see `compact_all`.
+        pub compact: f64,
+        /// `compact: true`.
+        pub compact_all: bool,
+        pub break_length: f64,
+        pub sorted: bool,
+        pub show_hidden: bool,
+        /// `Infinity` for `null`.
+        pub max_array_length: f64,
+        /// `Infinity` for `null`.
+        pub max_string_length: f64,
+    }
 
-    /// `util.inspect` of an array, as `console.log` shows it: `element(item)` is `None` for a hole, else the element's value (a primitive). Holes
-    /// show as `<n empty items>`, strings quoted and escaped, at most 100 entries, laid out
-    /// as `formatArray`, `formatSpecialArray`, `groupArrayElements` and
-    /// `reduceToSingleString` do. `normalize` (NFC) measures strings that are not ASCII
-    /// when entries are grouped into columns.
-    pub fn array<T>(items: &[T], element: impl Fn(&T) -> Option<Arg>, normalize: Normalize) -> Arg {
-        const MAX_ITEMS: usize = 100;
-        let length = items.len();
-        let element = |index: usize| element(&items[index]);
-        let open = ::std::vec![91];
-        if length == 0 {
-            return Arg::Object(::std::vec![91, 93]);
-        }
-        let max = length.min(MAX_ITEMS);
-        let mut output: Vec<Vec<u16>> = Vec::new();
-        let empty = |count: usize| {
-            let mut text = Vec::new();
-            push(&mut text, &format!("<{count} empty item{}>", if count > 1 { "s" } else { "" }));
-            text
+    /// `inspectDefaultOptions`.
+    pub const DEFAULTS: Options = Options {
+        depth: 2.0,
+        compact: 3.0,
+        compact_all: false,
+        break_length: 80.0,
+        sorted: false,
+        show_hidden: false,
+        max_array_length: 100.0,
+        max_string_length: 10_000.0,
+    };
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Extras {
+        Object,
+        Array,
+    }
+
+    /// `inspect`'s context: the options, the current indentation, the objects open on the
+    /// path (`seen`) and those a circular reference named (`circular`, numbered from 1).
+    struct Ctx {
+        o: Options,
+        indentation: usize,
+        seen: Vec<usize>,
+        circular: Vec<usize>,
+        current_depth: usize,
+    }
+
+    /// `util.inspect(value, options)`.
+    pub fn inspect(value: &Value, options: Options) -> Vec<u16> {
+        let mut ctx = Ctx {
+            o: options,
+            indentation: 0,
+            seen: Vec::new(),
+            circular: Vec::new(),
+            current_depth: 0,
         };
-        // The index after the last own element or hole shown.
-        let mut index = 0;
-        for position in 0..length {
-            if output.len() >= max {
-                break;
-            }
-            let Some(value) = element(position) else {
-                continue;
-            };
-            if position != index {
-                output.push(empty(position - index));
-                index = position;
-                if output.len() == max {
-                    break;
-                }
-            }
-            let mut text = Vec::new();
-            match &value {
-                Arg::Text(text_value) => inspect_string(&mut text, text_value, 2),
-                _ => shown(&mut text, &value, true),
-            }
-            output.push(text);
-            index += 1;
-        }
-        let remaining = length - index;
-        let mut extra = false;
-        if output.len() != max {
-            if remaining > 0 {
-                output.push(empty(remaining));
-            }
-        } else if remaining > 0 {
-            let mut text = Vec::new();
-            push(&mut text, &format!("... {remaining} more item{}", if remaining > 1 { "s" } else { "" }));
-            output.push(text);
-            extra = true;
-        }
-        // Grouped entries are right-aligned when the elements at the first indices (as many as
-        // there are entries) are all numbers.
-        let numbers = (0..output.len().min(length)).all(|position| matches!(element(position), Some(Arg::Number(_))));
-        let measure = |entry: &[u16]| width(entry, normalize);
-        Arg::Object(reduce(open, output, extra, numbers, &measure))
+        ctx.format_value(value, 0, false)
     }
 
-    /// `getStringWidth`: ASCII control characters take no column; from the first other
-    /// character on, ICU's column widths of the NFC form (`WIDTHS`).
-    fn width(entry: &[u16], normalize: Normalize) -> usize {
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn spaces(count: usize) -> Vec<u16> {
+        ::std::vec![32; count]
+    }
+
+    fn join(output: &[Vec<u16>], separator: &[u16]) -> Vec<u16> {
+        let mut out = Vec::new();
+        for (index, entry) in output.iter().enumerate() {
+            if index > 0 {
+                out.extend_from_slice(separator);
+            }
+            out.extend_from_slice(entry);
+        }
+        out
+    }
+
+    fn remaining_text(remaining: usize) -> Vec<u16> {
+        units(&format!(
+            "... {remaining} more item{}",
+            if remaining > 1 { "s" } else { "" }
+        ))
+    }
+
+    /// `keyStrRegExp`: `/^[a-zA-Z_][a-zA-Z_0-9]*$/`.
+    fn plain_key(key: &[u16]) -> bool {
+        let letter = |unit: u16| unit == 95 || (65..=90).contains(&unit) || (97..=122).contains(&unit);
+        key.first().is_some_and(|&first| letter(first))
+            && key.iter().all(|&unit| letter(unit) || (48..=57).contains(&unit))
+    }
+
+    /// The columns a string takes (`getStringWidth` without removing control characters):
+    /// ASCII control characters take none; from the first other character on, ICU's column
+    /// widths of the NFC form (`WIDTHS`).
+    fn width(text: &[u16]) -> usize {
         let mut columns = 0;
-        for (index, &unit) in entry.iter().enumerate() {
+        for (index, &unit) in text.iter().enumerate() {
             if unit >= 127 {
-                let Some(normalize) = normalize else {
-                    return columns + entry.len() - index;
-                };
-                let rest = normalize(&entry[index..], true, false).unwrap_or_else(|()| entry[index..].to_vec());
-                return columns + wide_columns(&rest);
+                return columns + wide_columns(&nfc(&text[index..]));
             }
             if unit >= 32 {
                 columns += 1;
@@ -236,7 +231,20 @@ pub mod __tsr_host_console {
         columns
     }
 
-    /// The columns of text that is not ASCII (`getStringWidth` through ICU): a sum over its code points.
+    /// The NFC form of `text`. The program carries normalization (and the `WIDTHS` table)
+    /// only when an inspected array may hold text that is not ASCII; otherwise no text
+    /// measured here has a character that normalization or the table would change.
+    fn nfc(text: &[u16]) -> ::std::borrow::Cow<'_, [u16]> {
+        // @helper host_console_widths
+        if let Ok(text) = super::__tsr_normalize::checked(text, true, false) {
+            return ::std::borrow::Cow::Owned(text);
+        }
+        // @end-helper
+        ::std::borrow::Cow::Borrowed(text)
+    }
+
+    /// The columns of text that is not ASCII (`getStringWidth` through ICU): a sum over its
+    /// code points.
     fn wide_columns(text: &[u16]) -> usize {
         ::core::char::decode_utf16(text.iter().copied())
             .map(|point| {
@@ -261,6 +269,7 @@ pub mod __tsr_host_console {
     /// Generated by scripts/string-widths.mjs with Node v24.14.1; do not edit.
     /// `(first, last, columns)` of the code points that do not take one column, in order.
     const WIDTHS: &[(u32, u32, u8)] = &[
+        // @helper host_console_widths
         (0x0, 0x1f, 0), (0x7f, 0x9f, 0), (0x300, 0x36f, 0), (0x483, 0x489, 0), (0x591, 0x5bd, 0), (0x5bf, 0x5bf, 0),
         (0x5c1, 0x5c2, 0), (0x5c4, 0x5c5, 0), (0x5c7, 0x5c7, 0), (0x600, 0x605, 0), (0x610, 0x61a, 0), (0x61c, 0x61c, 0),
         (0x64b, 0x65f, 0), (0x670, 0x670, 0), (0x6d6, 0x6dd, 0), (0x6df, 0x6e4, 0), (0x6e7, 0x6e8, 0), (0x6ea, 0x6ed, 0),
@@ -344,145 +353,662 @@ pub mod __tsr_host_console {
         (0x1f7e0, 0x1f7eb, 2), (0x1f7f0, 0x1f7f0, 2), (0x1f90c, 0x1f93a, 2), (0x1f93c, 0x1f945, 2), (0x1f947, 0x1f9ff, 2), (0x1fa70, 0x1fa7c, 2),
         (0x1fa80, 0x1fa8a, 2), (0x1fa8e, 0x1fac6, 2), (0x1fac8, 0x1fac8, 2), (0x1facd, 0x1fadc, 2), (0x1fadf, 0x1faea, 2), (0x1faef, 0x1faf8, 2),
         (0x20000, 0x2fffd, 2), (0x30000, 0x3fffd, 2), (0xe0001, 0xe0001, 0), (0xe0020, 0xe007f, 0), (0xe0100, 0xe01ef, 0),
+        // @end-helper
     ];
     // @end-widths
 
-    // @end-helper
-    /// `reduceToSingleString` of a list's entries after `open` (`[` or `Uint8Array(n) [`) at
-    /// the top level: grouped into columns when there are more than six entries (the last
-    /// one, `... n more items`, when `extra`), else on one line when they fit.
-    fn reduce(
-        mut out: Vec<u16>,
-        mut output: Vec<Vec<u16>>,
-        extra: bool,
-        numbers: bool,
-        width: &dyn Fn(&[u16]) -> usize,
-    ) -> Vec<u16> {
-        if output.is_empty() {
-            out.push(93);
-            return out;
+    impl Ctx {
+        fn compact_lines(&self) -> bool {
+            !self.o.compact_all
         }
-        let brace = out.len();
-        let entries = output.len();
-        if entries > 6 {
-            output = group_columns(output, extra, numbers, width);
+
+        fn array_limit(&self, length: usize) -> usize {
+            let limit = self.o.max_array_length.max(0.0);
+            if limit >= length as f64 { length } else { limit as usize }
         }
-        if entries == output.len() {
-            // `isBelowBreakLength`: every entry, the separators and the braces on one line.
-            let start = output.len() + brace + 10;
-            let mut total = output.len() + start;
-            let fits = total + output.len() <= BREAK
-                && output.iter().all(|entry| {
-                    total += entry.len();
-                    total <= BREAK
-                });
-            if fits && !output.iter().any(|entry| entry.contains(&10)) {
-                out.push(32);
-                for (index, entry) in output.iter().enumerate() {
-                    if index > 0 {
-                        push(&mut out, ", ");
-                    }
-                    out.extend_from_slice(entry);
+
+        /// `formatValue`.
+        fn format_value(&mut self, value: &Value, recurse: usize, typed_array: bool) -> Vec<u16> {
+            let mut out = Vec::new();
+            match value {
+                Value::Undefined | Value::Hole => push(&mut out, "undefined"),
+                Value::Null => push(&mut out, "null"),
+                Value::Bool(value) => push(&mut out, if *value { "true" } else { "false" }),
+                Value::Number(value) => number(&mut out, *value),
+                Value::BigInt(digits) => {
+                    out.extend_from_slice(digits);
+                    out.push(110);
                 }
-                push(&mut out, " ]");
+                Value::Symbol(text) => out.extend_from_slice(text),
+                Value::Text(text) => out = self.format_string(text),
+                Value::Circular(id) => {
+                    let index = match self.circular.iter().position(|known| known == id) {
+                        Some(position) => position + 1,
+                        None => {
+                            self.circular.push(*id);
+                            self.circular.len()
+                        }
+                    };
+                    push(&mut out, &format!("[Circular *{index}]"));
+                }
+                _ => out = self.format_raw(value, recurse, typed_array),
+            }
+            out
+        }
+
+        /// `formatPrimitive` of a string: quoted, cut after `maxStringLength` characters, and
+        /// split after its line breaks when longer than the room left on the line.
+        fn format_string(&self, text: &[u16]) -> Vec<u16> {
+            let limit = self.o.max_string_length.max(0.0);
+            let (text, more) = if text.len() as f64 > limit {
+                let keep = limit as usize;
+                (&text[..keep], text.len() - keep)
+            } else {
+                (text, 0)
+            };
+            let mut out = Vec::new();
+            if self.compact_lines()
+                && text.len() > 16
+                && text.len() as f64 > self.o.break_length - self.indentation as f64 - 4.0
+            {
+                let mut joint = units(" +\n");
+                joint.extend(spaces(self.indentation + 2));
+                let mut start = 0;
+                for (index, &unit) in text.iter().enumerate() {
+                    if unit == 10 || index + 1 == text.len() {
+                        if start > 0 {
+                            out.extend_from_slice(&joint);
+                        }
+                        escape(&mut out, &text[start..=index]);
+                        start = index + 1;
+                    }
+                }
+            } else {
+                escape(&mut out, text);
+            }
+            if more > 0 {
+                push(
+                    &mut out,
+                    &format!(
+                        "... {more} more character{}",
+                        if more > 1 { "s" } else { "" }
+                    ),
+                );
+            }
+            out
+        }
+
+        /// `formatProperty` of an object's own property (`hidden` for one that is not
+        /// enumerable, shown in brackets).
+        fn format_property(&mut self, key: &[u16], value: &Value, recurse: usize, hidden: bool) -> Vec<u16> {
+            let diff = if self.o.compact_all { 3 } else { 2 };
+            self.indentation += diff;
+            let text = self.format_value(value, recurse, false);
+            let mut extra = units(" ");
+            if diff == 3 && self.o.break_length < width(&text) as f64 {
+                extra = units("\n");
+                extra.extend(spaces(self.indentation));
+            }
+            self.indentation -= diff;
+            self.named(key, hidden, &extra, text)
+        }
+
+        /// `name:extra value`, the name as `formatProperty` writes it.
+        fn named(&self, key: &[u16], hidden: bool, extra: &[u16], text: Vec<u16>) -> Vec<u16> {
+            let mut name = Vec::new();
+            if plain_key(key) {
+                if key == units("__proto__").as_slice() {
+                    push(&mut name, "['__proto__']");
+                } else {
+                    name.extend_from_slice(key);
+                }
+            } else {
+                escape(&mut name, key);
+            }
+            let mut out = Vec::new();
+            if hidden {
+                out.push(91);
+                out.extend(name);
+                out.push(93);
+            } else {
+                out.extend(name);
+            }
+            out.push(58);
+            out.extend_from_slice(extra);
+            out.extend(text);
+            out
+        }
+
+        /// `formatRaw`: an object, array, map, set, typed array or date.
+        fn format_raw(&mut self, value: &Value, mut recurse: usize, typed_array: bool) -> Vec<u16> {
+            let o = self.o;
+            let within = recurse as f64 <= o.depth;
+            let mut base = Vec::new();
+            let (name, mut open, close, extras): (Vec<u16>, Vec<u16>, &str, Extras) = match value {
+                Value::Array(items) => {
+                    if items.is_empty() && !o.show_hidden {
+                        return units("[]");
+                    }
+                    (units("Array"), units("["), "]", Extras::Array)
+                }
+                Value::Typed(name, _, items) => {
+                    let mut open = units(&format!("{name}({}) [", items.len()));
+                    if items.is_empty() && !o.show_hidden {
+                        open.push(93);
+                        return open;
+                    }
+                    (units(name), open, "]", Extras::Array)
+                }
+                Value::Set(items) => {
+                    let mut open = units(&format!("Set({}) {{", items.len()));
+                    if items.is_empty() {
+                        open.push(125);
+                        return open;
+                    }
+                    (units("Set"), open, "}", Extras::Object)
+                }
+                Value::Map(entries) => {
+                    let mut open = units(&format!("Map({}) {{", entries.len()));
+                    if entries.is_empty() {
+                        open.push(125);
+                        return open;
+                    }
+                    (units("Map"), open, "}", Extras::Object)
+                }
+                Value::Object(object) => {
+                    let name = units(object.class.unwrap_or("Object"));
+                    let shown = o.show_hidden && within && !object.accessors.is_empty();
+                    let open = match object.class {
+                        Some(class) => units(&format!("{class} {{")),
+                        None => units("{"),
+                    };
+                    if object.fields.is_empty() && !shown {
+                        let mut out = open;
+                        out.push(125);
+                        return out;
+                    }
+                    (name, open, "}", Extras::Object)
+                }
+                Value::Date(_, iso) => {
+                    return iso.clone().unwrap_or_else(|| units("Invalid Date"));
+                }
+                _ => return self.format_value(value, recurse, typed_array),
+            };
+            if !within {
+                let mut out = Vec::from([91]);
+                out.extend(name);
+                out.push(93);
                 return out;
             }
-        }
-        for (index, entry) in output.iter().enumerate() {
-            push(&mut out, if index == 0 { "\n  " } else { ",\n  " });
-            out.extend_from_slice(entry);
-        }
-        push(&mut out, "\n]");
-        out
-    }
-
-    /// Numbers as `util.inspect` shows them (`-0` keeps its sign).
-    pub fn numbers(values: impl Iterator<Item = f64>) -> Vec<Vec<u16>> {
-        values
-            .map(|value| {
-                let mut text = Vec::new();
-                number(&mut text, value);
-                text
-            })
-            .collect()
-    }
-
-    /// Bigints as `util.inspect` shows them: their decimal digits and `n`.
-    pub fn bigints(values: impl Iterator<Item = Vec<u16>>) -> Vec<Vec<u16>> {
-        values
-            .map(|mut text| {
-                text.push(110);
-                text
-            })
-            .collect()
-    }
-
-    /// `groupArrayElements`: entries laid out in aligned columns when at least three fit
-    /// side by side; the "more items" entry (when `extra`) stays on its own line. Entries are
-    /// right-aligned when `numbers`, else left-aligned; `width` is an entry's columns.
-    fn group_columns(output: Vec<Vec<u16>>, extra: bool, numbers: bool, width: &dyn Fn(&[u16]) -> usize) -> Vec<Vec<u16>> {
-        let count = if extra { output.len() - 1 } else { output.len() };
-        let lengths: Vec<usize> = output[..count].iter().map(|entry| width(entry)).collect();
-        let total: usize = lengths.iter().map(|len| len + 2).sum();
-        let max = lengths.iter().copied().max().unwrap_or(0);
-        let actual = max + 2;
-        if !(actual * 3 < BREAK && (total as f64 / actual as f64 > 5.0 || max <= 6)) {
-            return output;
-        }
-        let bias = (actual as f64 - total as f64 / output.len() as f64).sqrt();
-        let biased = (actual as f64 - 3.0 - bias).max(1.0);
-        let columns = ((2.5 * biased * count as f64).sqrt() / biased)
-            .round()
-            .min((BREAK / actual) as f64)
-            .min(12.0)
-            .min(15.0) as usize;
-        if columns <= 1 {
-            return output;
-        }
-        let widths: Vec<usize> = (0..columns)
-            .map(|column| {
-                lengths
-                    .iter()
-                    .skip(column)
-                    .step_by(columns)
-                    .copied()
-                    .max()
-                    .unwrap_or(0)
-                    + 2
-            })
-            .collect();
-        let mut grouped = Vec::new();
-        let mut row = 0;
-        while row < count {
-            let end = (row + columns).min(count);
-            let mut line = Vec::new();
-            for index in row..end {
-                let mut cell = output[index].clone();
-                let last = index + 1 == end;
-                if !last {
-                    cell.extend([44, 32]);
-                } else if !numbers {
-                    line.extend(cell);
-                    break;
+            recurse += 1;
+            let id = match value {
+                Value::Object(object) => object.id,
+                _ => 0,
+            };
+            self.seen.push(id);
+            self.current_depth = recurse;
+            let mut output = Vec::new();
+            let mut keys = 0;
+            match value {
+                Value::Array(items) => {
+                    // `formatArray` and `formatSpecialArray`: a run of holes is one entry, and
+                    // holes count toward `maxArrayLength` as entries.
+                    let max = self.array_limit(items.len());
+                    let empty = |count: usize| {
+                        units(&format!(
+                            "<{count} empty item{}>",
+                            if count > 1 { "s" } else { "" }
+                        ))
+                    };
+                    // The index after the last element or hole shown.
+                    let mut index = 0;
+                    for (position, item) in items.iter().enumerate() {
+                        if output.len() >= max {
+                            break;
+                        }
+                        if matches!(item, Value::Hole) {
+                            continue;
+                        }
+                        if position != index {
+                            output.push(empty(position - index));
+                            index = position;
+                            if output.len() == max {
+                                break;
+                            }
+                        }
+                        self.indentation += 2;
+                        let text = self.format_value(item, recurse, false);
+                        self.indentation -= 2;
+                        output.push(text);
+                        index += 1;
+                    }
+                    let remaining = items.len() - index;
+                    if output.len() != max {
+                        if remaining > 0 {
+                            output.push(empty(remaining));
+                        }
+                    } else if remaining > 0 {
+                        output.push(remaining_text(remaining));
+                    }
+                    if o.show_hidden {
+                        keys = 1;
+                        let length = Value::Number(items.len() as f64);
+                        let text = self.format_property(&units("length"), &length, recurse, true);
+                        output.push(text);
+                    }
                 }
-                // `padStart`/`padEnd` to the column's width, counted in UTF-16 units.
-                let target = (widths[index - row] + output[index].len()).saturating_sub(lengths[index] + if last { 2 } else { 0 });
-                let padding = target.saturating_sub(cell.len());
-                if numbers {
-                    line.resize(line.len() + padding, 32);
-                    line.extend(cell);
+                Value::Typed(_, size, items) => {
+                    let shown = self.array_limit(items.len());
+                    for item in &items[..shown] {
+                        output.push(self.format_value(item, recurse, false));
+                    }
+                    if items.len() > shown {
+                        output.push(remaining_text(items.len() - shown));
+                    }
+                    if o.show_hidden {
+                        let length = items.len() as f64;
+                        let bytes = length * *size as f64;
+                        for (key, number) in [
+                            ("BYTES_PER_ELEMENT", *size as f64),
+                            ("length", length),
+                            ("byteLength", bytes),
+                            ("byteOffset", 0.0),
+                        ] {
+                            self.indentation += 2;
+                            let text = self.format_value(&Value::Number(number), recurse, true);
+                            self.indentation -= 2;
+                            output.push(self.named(&units(key), true, &units(" "), text));
+                        }
+                        let mut buffer = units("ArrayBuffer { [byteLength]: ");
+                        number(&mut buffer, bytes);
+                        push(&mut buffer, " }");
+                        output.push(self.named(&units("buffer"), true, &units(" "), buffer));
+                    }
+                }
+                Value::Set(items) => {
+                    let shown = self.array_limit(items.len());
+                    self.indentation += 2;
+                    for item in &items[..shown] {
+                        let text = self.format_value(item, recurse, false);
+                        output.push(text);
+                    }
+                    if items.len() > shown {
+                        output.push(remaining_text(items.len() - shown));
+                    }
+                    self.indentation -= 2;
+                }
+                Value::Map(entries) => {
+                    let shown = self.array_limit(entries.len());
+                    self.indentation += 2;
+                    for (key, item) in &entries[..shown] {
+                        let mut text = self.format_value(key, recurse, false);
+                        push(&mut text, " => ");
+                        text.extend(self.format_value(item, recurse, false));
+                        output.push(text);
+                    }
+                    if entries.len() > shown {
+                        output.push(remaining_text(entries.len() - shown));
+                    }
+                    self.indentation -= 2;
+                }
+                Value::Object(object) => {
+                    keys = object.fields.len();
+                    for (key, item) in &object.fields {
+                        let text = self.format_property(key, item, recurse, false);
+                        output.push(text);
+                    }
+                    if o.show_hidden && !object.accessors.is_empty() {
+                        for (key, kind) in object.accessors {
+                            let label = match kind {
+                                1 => "[Getter]",
+                                2 => "[Setter]",
+                                _ => "[Getter/Setter]",
+                            };
+                            output.push(self.named(&units(key), true, &units(" "), units(label)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if id != 0
+                && let Some(position) = self.circular.iter().position(|known| *known == id)
+            {
+                let reference = units(&format!("<ref *{}>", position + 1));
+                if o.compact_all {
+                    let mut braced = reference;
+                    braced.push(32);
+                    braced.extend(open);
+                    open = braced;
+                } else if base.is_empty() {
+                    base = reference;
                 } else {
-                    line.extend(cell);
-                    line.resize(line.len() + padding, 32);
+                    let mut joined = reference;
+                    joined.push(32);
+                    joined.extend(base);
+                    base = joined;
                 }
             }
-            grouped.push(line);
-            row += columns;
+            self.seen.pop();
+            if o.sorted {
+                if extras == Extras::Object {
+                    output.sort();
+                } else if keys > 1 {
+                    let start = output.len() - keys;
+                    output[start..].sort();
+                }
+            }
+            let numeric = |index: usize| match value {
+                Value::Array(items) => {
+                    matches!(items.get(index), Some(Value::Number(_) | Value::BigInt(_)))
+                }
+                Value::Typed(_, _, items) => index < items.len(),
+                _ => false,
+            };
+            self.reduce_to_single_string(output, &base, (&open, &units(close)), extras, recurse, &numeric)
         }
-        if extra {
-            grouped.push(output[count].clone());
+
+        /// `isBelowBreakLength`.
+        fn below_break_length(&self, output: &[Vec<u16>], start: usize, base: &[u16]) -> bool {
+            let mut total = output.len() + start;
+            if (total + output.len()) as f64 > self.o.break_length {
+                return false;
+            }
+            for entry in output {
+                total += entry.len();
+                if total as f64 > self.o.break_length {
+                    return false;
+                }
+            }
+            base.is_empty() || !base.contains(&10)
         }
-        grouped
+
+        /// `reduceToSingleString`.
+        fn reduce_to_single_string(
+            &self,
+            mut output: Vec<Vec<u16>>,
+            base: &[u16],
+            braces: (&[u16], &[u16]),
+            extras: Extras,
+            recurse: usize,
+            numeric: &dyn Fn(usize) -> bool,
+        ) -> Vec<u16> {
+            let (open, close) = braces;
+            let mut out = Vec::new();
+            if !self.o.compact_all {
+                if self.o.compact >= 1.0 {
+                    let entries = output.len();
+                    if extras == Extras::Array && entries > 6 {
+                        output = self.group_array_elements(output, numeric);
+                    }
+                    if (self.current_depth.saturating_sub(recurse) as f64) < self.o.compact && entries == output.len() {
+                        let start = output.len() + self.indentation + open.len() + base.len() + 10;
+                        if self.below_break_length(&output, start, base) {
+                            let joined = join(&output, &units(", "));
+                            if !joined.contains(&10) {
+                                if !base.is_empty() {
+                                    out.extend_from_slice(base);
+                                    out.push(32);
+                                }
+                                out.extend_from_slice(open);
+                                out.push(32);
+                                out.extend(joined);
+                                out.push(32);
+                                out.extend_from_slice(close);
+                                return out;
+                            }
+                        }
+                    }
+                }
+                let mut indentation = units("\n");
+                indentation.extend(spaces(self.indentation));
+                if !base.is_empty() {
+                    out.extend_from_slice(base);
+                    out.push(32);
+                }
+                out.extend_from_slice(open);
+                out.extend_from_slice(&indentation);
+                push(&mut out, "  ");
+                let mut separator = units(",");
+                separator.extend_from_slice(&indentation);
+                push(&mut separator, "  ");
+                out.extend(join(&output, &separator));
+                out.extend_from_slice(&indentation);
+                out.extend_from_slice(close);
+                return out;
+            }
+            if self.below_break_length(&output, 0, base) {
+                out.extend_from_slice(open);
+                if !base.is_empty() {
+                    out.push(32);
+                    out.extend_from_slice(base);
+                }
+                out.push(32);
+                out.extend(join(&output, &units(", ")));
+                out.push(32);
+                out.extend_from_slice(close);
+                return out;
+            }
+            let indentation = spaces(self.indentation);
+            out.extend_from_slice(open);
+            if base.is_empty() && open.len() == 1 {
+                out.push(32);
+            } else {
+                if !base.is_empty() {
+                    out.push(32);
+                    out.extend_from_slice(base);
+                }
+                out.push(10);
+                out.extend_from_slice(&indentation);
+                push(&mut out, "  ");
+            }
+            let mut separator = units(",\n");
+            separator.extend_from_slice(&indentation);
+            push(&mut separator, "  ");
+            out.extend(join(&output, &separator));
+            out.push(32);
+            out.extend_from_slice(close);
+            out
+        }
+
+        /// `groupArrayElements`: entries in aligned columns when at least three fit side by
+        /// side; numbers and bigints are right-aligned, others left-aligned.
+        fn group_array_elements(&self, output: Vec<Vec<u16>>, numeric: &dyn Fn(usize) -> bool) -> Vec<Vec<u16>> {
+            let mut total = 0;
+            let mut max = 0;
+            let mut length = output.len();
+            if self.o.max_array_length < output.len() as f64 {
+                // The "... more items" entry is not grouped.
+                length -= 1;
+            }
+            let separator = 2;
+            let lengths: Vec<usize> = output[..length].iter().map(|entry| width(entry)).collect();
+            for &len in &lengths {
+                total += len + separator;
+                max = max.max(len);
+            }
+            let actual = max + separator;
+            let breaks = self.o.break_length;
+            let fits = ((actual * 3 + self.indentation) as f64) < breaks;
+            if !fits || !(total as f64 / actual as f64 > 5.0 || max <= 6) {
+                return output;
+            }
+            let bias = (actual as f64 - total as f64 / output.len() as f64).sqrt();
+            let biased = (actual as f64 - 3.0 - bias).max(1.0);
+            let columns = ((2.5 * biased * length as f64).sqrt() / biased)
+                .round()
+                .min(((breaks - self.indentation as f64) / actual as f64).floor())
+                .min(self.o.compact * 4.0)
+                .min(15.0);
+            if columns <= 1.0 {
+                return output;
+            }
+            let columns = columns as usize;
+            let widths: Vec<usize> = (0..columns)
+                .map(|column| {
+                    lengths.iter().skip(column).step_by(columns).copied().max().unwrap_or(0) + separator
+                })
+                .collect();
+            let start = (0..output.len()).all(numeric);
+            let pad = |text: &[u16], width: usize, start: bool| -> Vec<u16> {
+                let mut out = Vec::new();
+                let fill = width.saturating_sub(text.len());
+                if start {
+                    out.extend(spaces(fill));
+                    out.extend_from_slice(text);
+                } else {
+                    out.extend_from_slice(text);
+                    out.extend(spaces(fill));
+                }
+                out
+            };
+            let mut grouped = Vec::new();
+            let mut row = 0;
+            while row < length {
+                let end = (row + columns).min(length);
+                let mut line = Vec::new();
+                for index in row..end - 1 {
+                    let mut cell = output[index].clone();
+                    push(&mut cell, ", ");
+                    let padding = widths[index - row] + output[index].len() - lengths[index];
+                    line.extend(pad(&cell, padding, start));
+                }
+                let last = end - 1;
+                if start {
+                    let padding = (widths[last - row] + output[last].len()).saturating_sub(lengths[last] + separator);
+                    line.extend(pad(&output[last], padding, true));
+                } else {
+                    line.extend_from_slice(&output[last]);
+                }
+                grouped.push(line);
+                row += columns;
+            }
+            if length < output.len() {
+                grouped.push(output[length].clone());
+            }
+            grouped
+        }
+    }
+
+    /// `JSON.stringify(value)` (`%j`): `None` for a circular structure (`[Circular]`), else
+    /// the text, or `undefined` when nothing is written.
+    fn json(value: &Value) -> Option<Vec<u16>> {
+        let mut out = Vec::new();
+        match json_write(value, &mut out) {
+            Err(()) => None,
+            Ok(true) => Some(out),
+            Ok(false) => Some(units("undefined")),
+        }
+    }
+
+    /// Writes `value` as JSON: whether it wrote anything (`undefined` and symbols write
+    /// nothing), or `Err` for a circular structure.
+    fn json_write(value: &Value, out: &mut Vec<u16>) -> Result<bool, ()> {
+        match value {
+            Value::Undefined | Value::Hole | Value::Symbol(_) => return Ok(false),
+            Value::Null => push(out, "null"),
+            Value::Bool(value) => push(out, if *value { "true" } else { "false" }),
+            Value::Number(n) if n.is_finite() => out.extend(super::__tsr_int_ops::number_text(*n)),
+            Value::Number(_) => push(out, "null"),
+            Value::Text(text) => super::__tsr_text_ops::json_quote(out, text),
+            // The front end rejects bigints where `%j` may write them (JSON.stringify throws).
+            Value::BigInt(digits) => out.extend_from_slice(digits),
+            Value::Date(_, Some(iso)) => super::__tsr_text_ops::json_quote(out, iso),
+            Value::Date(_, None) => push(out, "null"),
+            Value::Array(items) => {
+                out.push(91);
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(44);
+                    }
+                    if !json_write(item, out)? {
+                        push(out, "null");
+                    }
+                }
+                out.push(93);
+            }
+            Value::Typed(_, _, items) => {
+                out.push(123);
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(44);
+                    }
+                    super::__tsr_text_ops::json_quote(out, &units(&index.to_string()));
+                    out.push(58);
+                    json_write(item, out)?;
+                }
+                out.push(125);
+            }
+            Value::Object(object) => {
+                out.push(123);
+                let mut first = true;
+                for (key, item) in &object.fields {
+                    let mark = out.len();
+                    if !first {
+                        out.push(44);
+                    }
+                    super::__tsr_text_ops::json_quote(out, key);
+                    out.push(58);
+                    if json_write(item, out)? {
+                        first = false;
+                    } else {
+                        out.truncate(mark);
+                    }
+                }
+                out.push(125);
+            }
+            Value::Map(_) | Value::Set(_) => push(out, "{}"),
+            Value::Circular(_) => return Err(()),
+        }
+        Ok(true)
+    }
+
+    /// `String(value)` of an object `%d`, `%i` and `%f` convert (an array's elements joined
+    /// by commas); `None` for a date, whose string depends on the time zone.
+    fn string_of(value: &Value) -> Option<Vec<u16>> {
+        Some(match value {
+            Value::Undefined | Value::Hole => units("undefined"),
+            Value::Null => units("null"),
+            Value::Bool(value) => units(if *value { "true" } else { "false" }),
+            Value::Number(n) => super::__tsr_int_ops::number_text(*n),
+            Value::Text(text) | Value::BigInt(text) | Value::Symbol(text) => text.clone(),
+            Value::Date(..) => return None,
+            Value::Array(items) | Value::Typed(_, _, items) => {
+                let mut out = Vec::new();
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(44);
+                    }
+                    if !matches!(item, Value::Undefined | Value::Null | Value::Hole) {
+                        out.extend(string_of(item)?);
+                    }
+                }
+                out
+            }
+            Value::Object(_) | Value::Circular(_) => units("[object Object]"),
+            Value::Map(_) => units("[object Map]"),
+            Value::Set(_) => units("[object Set]"),
+        })
+    }
+
+    /// A typed array console argument: its constructor's name and elements.
+    pub fn typed(name: &'static str, items: Vec<Value>) -> Value {
+        let size = match name {
+            "Int8Array" | "Uint8Array" | "Uint8ClampedArray" => 1,
+            "Int16Array" | "Uint16Array" | "Float16Array" => 2,
+            "Int32Array" | "Uint32Array" | "Float32Array" => 4,
+            _ => 8,
+        };
+        Value::Typed(name, size, items)
+    }
+
+    /// Numbers as elements of an inspected value.
+    pub fn numbers(values: impl Iterator<Item = f64>) -> Vec<Value> {
+        values.map(Value::Number).collect()
+    }
+
+    /// Bigints (their decimal digits) as elements of an inspected value.
+    pub fn bigints(values: impl Iterator<Item = Vec<u16>>) -> Vec<Value> {
+        values.map(Value::BigInt).collect()
     }
 
     pub fn argument<T>(value: T, wrap: fn(T) -> Arg) -> Arg {
@@ -497,43 +1023,43 @@ pub mod __tsr_host_console {
         }
     }
 
-    /// An argument shown by `util.inspect` (a string not quoted where `util.format` joins it).
-    fn shown(out: &mut Vec<u16>, value: &Arg, quoted: bool) {
+    /// An argument `util.format` joins: a string as it is, other values as `util.inspect`
+    /// shows them with `options`.
+    fn shown(out: &mut Vec<u16>, value: &Arg, options: Options) {
         match value {
-            Arg::Text(text) if quoted => inspect_text(out, text),
-            Arg::Text(text) | Arg::Symbol(text) | Arg::Object(text) => out.extend_from_slice(text),
-            Arg::Number(n) => number(out, *n),
-            Arg::Bool(b) => push(out, if *b { "true" } else { "false" }),
-            Arg::Null => push(out, "null"),
-            Arg::Undefined => push(out, "undefined"),
+            Arg::Text(text) => out.extend_from_slice(text),
+            _ => out.extend(inspect(value, options)),
         }
     }
 
+    /// `%d`, `%i` (`parseInt`) and `%f` (`parseFloat`) of an argument.
     fn numeric(value: &Arg, specifier: u16) -> f64 {
+        match value {
+            Arg::Symbol(_) => return f64::NAN,
+            Arg::Date(time, _) => return if specifier == 100 { *time } else { f64::NAN },
+            // `%f`: parseFloat of the digits (`%d` and `%i` show the bigint).
+            Arg::BigInt(digits) => return super::__tsr_text_ops::parse_float(digits),
+            _ => {}
+        }
         if specifier == 100 {
             return match value {
                 Arg::Text(text) => super::__tsr_text_ops::to_number(text),
                 Arg::Number(n) => *n,
                 Arg::Bool(b) => f64::from(*b),
                 Arg::Null => 0.0,
-                Arg::Undefined | Arg::Symbol(_) | Arg::Object(_) => f64::NAN,
+                Arg::Undefined => f64::NAN,
+                _ => string_of(value).map_or(f64::NAN, |text| super::__tsr_text_ops::to_number(&text)),
             };
         }
         // parseInt and parseFloat convert numbers to strings first. This
         // removes the sign of -0 and may produce exponential notation.
-        let digits;
-        let text = match value {
-            Arg::Text(text) => text,
-            Arg::Number(n) => {
-                digits = super::__tsr_int_ops::number_text(*n);
-                &digits
-            }
-            _ => return f64::NAN,
+        let Some(text) = string_of(value) else {
+            return f64::NAN;
         };
         if specifier == 105 {
-            super::__tsr_text_ops::parse_int(text, 0.0)
+            super::__tsr_text_ops::parse_int(&text, 0.0)
         } else {
-            super::__tsr_text_ops::parse_float(text)
+            super::__tsr_text_ops::parse_float(&text)
         }
     }
 
@@ -545,7 +1071,7 @@ pub mod __tsr_host_console {
                 if index > 0 {
                     out.push(32);
                 }
-                shown(&mut out, value, false);
+                shown(&mut out, value, DEFAULTS);
             }
             return out;
         };
@@ -563,20 +1089,52 @@ pub mod __tsr_host_console {
                     let mut text = Vec::new();
                     let value = &rest[used];
                     match next {
-                        // 's'
-                        115 => shown(&mut text, value, false),
+                        // 's': numbers and bigints as `formatNumber` writes them, objects
+                        // inspected to depth 0, other values as `String` converts them.
+                        115 => match value {
+                            Arg::Text(text_value) => text.extend_from_slice(text_value),
+                            // A typed array's `toString` is not a global's (`hasBuiltInToString`).
+                            Arg::Typed(..) => text.extend(string_of(value).unwrap_or_default()),
+                            Arg::Array(_)
+                            | Arg::Object(_)
+                            | Arg::Map(_)
+                            | Arg::Set(_)
+                            | Arg::Date(..)
+                            | Arg::Circular(_) => text.extend(inspect(
+                                value,
+                                Options {
+                                    depth: 0.0,
+                                    compact: 3.0,
+                                    compact_all: false,
+                                    ..DEFAULTS
+                                },
+                            )),
+                            _ => text.extend(inspect(value, DEFAULTS)),
+                        },
                         // 'j': JSON.stringify (`undefined` gives undefined, shown as such)
-                        106 => match value {
-                            Arg::Symbol(_) => push(&mut text, "undefined"),
-                            Arg::Text(value) => super::__tsr_text_ops::json_quote(&mut text, value),
-                            Arg::Number(n) if !n.is_finite() => push(&mut text, "null"),
-                            Arg::Number(n) => text.extend(super::__tsr_int_ops::number_text(*n)),
-                            _ => shown(&mut text, value, false),
+                        106 => match json(value) {
+                            Some(json) => text.extend(json),
+                            None => push(&mut text, "[Circular]"),
                         },
                         // 'd', 'i', 'f'
-                        100 | 105 | 102 => number(&mut text, numeric(value, next)),
-                        // 'O', 'o'
-                        79 | 111 => shown(&mut text, value, true),
+                        100 | 105 | 102 => match value {
+                            Arg::BigInt(digits) if next != 102 => {
+                                text.extend_from_slice(digits);
+                                text.push(110);
+                            }
+                            _ => number(&mut text, numeric(value, next)),
+                        },
+                        // 'O'
+                        79 => text.extend(inspect(value, DEFAULTS)),
+                        // 'o'
+                        111 => text.extend(inspect(
+                            value,
+                            Options {
+                                show_hidden: true,
+                                depth: 4.0,
+                                ..DEFAULTS
+                            },
+                        )),
                         // 'c': CSS, not shown
                         99 => {}
                         // '%'
@@ -613,7 +1171,7 @@ pub mod __tsr_host_console {
         }
         for value in &rest[used..] {
             out.push(32);
-            shown(&mut out, value, false);
+            shown(&mut out, value, DEFAULTS);
         }
         out
     }
@@ -657,17 +1215,23 @@ pub mod __tsr_host_console {
         format(args)
     }
 
-    /// `util.inspect(value)` of a primitive: the text `console.dir` writes.
+    /// `util.inspect(value)`: the text `console.dir` writes.
     pub fn inspected(args: &[Arg]) -> Vec<u16> {
-        let mut text = Vec::new();
-        shown(&mut text, args.first().unwrap_or(&Arg::Undefined), true);
-        text
+        inspect(args.first().unwrap_or(&Arg::Undefined), DEFAULTS)
+    }
+
+    /// `util.inspect(value, options)`.
+    pub fn inspected_with(value: &Arg, options: Options) -> Vec<u16> {
+        inspect(value, options)
     }
 
     pub fn dir(args: &[Arg]) {
-        let mut text = Vec::new();
-        shown(&mut text, args.first().unwrap_or(&Arg::Undefined), true);
-        write_output(text);
+        write_output(inspect(args.first().unwrap_or(&Arg::Undefined), DEFAULTS));
+    }
+
+    /// `console.dir(value, options)`.
+    pub fn dir_with(value: &Arg, options: Options) {
+        write_output(inspect(value, options));
     }
 
     /// `console.log(...)`: a line on standard output.
@@ -700,6 +1264,16 @@ pub mod __tsr_host_console {
             Some(Arg::Number(value)) => *value != 0.0 && !value.is_nan(),
             Some(Arg::Text(value)) => !value.is_empty(),
             Some(Arg::Symbol(_)) => true,
+            Some(Arg::BigInt(digits)) => digits.as_slice() != [48],
+            Some(
+                Arg::Array(_)
+                | Arg::Typed(..)
+                | Arg::Object(_)
+                | Arg::Map(_)
+                | Arg::Set(_)
+                | Arg::Date(..)
+                | Arg::Circular(_),
+            ) => true,
             _ => false,
         };
         assert(condition, args.get(1..).unwrap_or_default());

@@ -201,7 +201,7 @@ impl<'m> Emitter<'m> {
     }
 
     /// The concrete classes of a hierarchy, in declaration order.
-    fn variants(&self, root: &str) -> Vec<&'m str> {
+    pub(super) fn variants(&self, root: &str) -> Vec<&'m str> {
         self.class_order
             .iter()
             .copied()

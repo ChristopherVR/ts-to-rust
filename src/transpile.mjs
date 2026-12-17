@@ -600,6 +600,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // Whether an array expression names a local array that may have holes (src/holes.mjs).
     holeyArray: (node, locals) => holes.holeyInput(node, locals),
     jsonPayload,
+    inspectShape: (type, irType, node) => inspectShape(type, irType, node),
+    inspectHazards: shape => inspectHazards(shape),
     // `--target browser`: `document`, `window` and the canvas classes exist.
     browser,
     // Whether the program's own sources call `fetch` (Node.js then records resource timing entries).
@@ -1028,6 +1030,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // copies first) and `unknown` (a creation whose order is not fixed).
   const jsonTable = [];
   const jsonRecords = new Map();
+  // util.inspect shapes: records and class hierarchies (by id), the entries of the records
+  // (ordered with the JSON records) and the conversions of each class (for `%s`, `%d`, `%j`).
+  const inspectTable = [];
+  const inspectRecords = new Map();
+  const inspectClasses = new Map();
   const enumerations = [];
   const recordOrders = new Map();
   const orderFacts = name => {
@@ -8488,7 +8495,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const interopRecords = new Set();
     const interopIr = interop.ir();
     if (interopIr) for (const type of interopIr.types) if (type.t === 'record') interopRecords.add(type.name);
-    for (const entry of [...jsonRecords.values(), ...enumerations]) {
+    for (const entry of [...jsonRecords.values(), ...inspectRecords.values(), ...enumerations]) {
       const operation = entry.operation ?? 'JSON.stringify';
       const shape = entry.shape;
       const edges = new Map();
@@ -8966,6 +8973,180 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (classOf(irType) || sharedRecordOf(irType)) unsupported('an object whose fields change (a class instance)');
     unsupported(irType);
+  }
+
+  // How util.inspect (and console output) shows a value of the TypeScript type `type`
+  // (compiled as `irType`); see native/src/emitter/inspect.rs. Records and class hierarchies are
+  // entries of `inspectTable` (named by `ref`), so recursive types terminate.
+  function inspectShape(type, irType, node) {
+    const unsupported = what => fail(node, `console output and util.inspect of ${what} are unsupported`);
+    if (irType === 'f64') return { t: 'number' };
+    if (irType === 'bool') return { t: 'bool' };
+    if (irType === 'text') return { t: 'text' };
+    if (irType === 'bigint') return { t: 'bigint' };
+    if (irType === 'symbol') return { t: 'symbol' };
+    if (irType === 'date') return { t: 'date' };
+    const members = unionOf(irType);
+    if (members) {
+      if (members.every(member => ['f64', 'bool', 'text', 'bigint', 'symbol'].includes(member))) return { t: 'union' };
+      unsupported('a union of objects');
+    }
+    const parts = type.isUnion() ? type.types : [type];
+    const defined = checker.getNonNullableType(type);
+    const nullish = nullishOf(irType);
+    if (nullish) return { t: 'opt', null: false, v: { t: 'opt', null: true, v: inspectShape(defined, nullish, node) } };
+    if (definedOf(irType)) {
+      const undefinedPart = parts.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void));
+      const nullPart = parts.some(part => part.flags & ts.TypeFlags.Null);
+      return { t: 'opt', null: nullPart && !undefinedPart, v: inspectShape(defined, definedOf(irType), node) };
+    }
+    if (tupleOf(irType)) {
+      const items = checker.isTupleType(defined) ? checker.getTypeArguments(defined) : [];
+      const fields = tupleOf(irType);
+      if (items.length !== fields.length) unsupported('this tuple');
+      return { t: 'tuple', items: fields.map((field, index) => ({ field: field.name, v: inspectShape(items[index], field.type, node) })) };
+    }
+    if (elementOf(irType)) {
+      const element = checker.getIndexTypeOfType(defined, ts.IndexKind.Number);
+      if (!element) unsupported('this array');
+      return { t: 'array', v: inspectShape(element, elementOf(irType), node) };
+    }
+    if (dictOf(irType)) {
+      const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String);
+      if (!element) unsupported('this dictionary');
+      return { t: 'dict', v: inspectShape(element, dictOf(irType), node) };
+    }
+    const map = mapOf(irType);
+    const set = setOf(irType);
+    if (map || set) {
+      const args = defined.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(defined) : [];
+      if ((map ? 2 : 1) !== args.length || (map ?? [set])[0] === 'module') unsupported('this collection');
+      return map ? { t: 'map', k: inspectShape(args[0], map[0], node), v: inspectShape(args[1], map[1], node) }
+        : { t: 'set', v: inspectShape(args[0], set, node) };
+    }
+    if (numericTyped(irType) || bigTyped(irType) || irType === 'bytes') {
+      const name = defined.symbol?.name;
+      if (!TYPED_ARRAYS.has(name)) unsupported('this typed array (a Buffer shows as <Buffer ...>)');
+      return { t: 'typed', name };
+    }
+    const record = recordOf(irType);
+    if (record && !sharedRecordOf(irType)) {
+      const key = 'inspect|' + record + '|' + checker.typeToString(defined);
+      if (inspectRecords.has(key)) return { t: 'ref', id: inspectRecords.get(key).id };
+      const entry = { id: inspectTable.length, shape: { t: 'record', name: record, fields: [] }, node, operation: 'util.inspect' };
+      inspectTable.push(entry.shape);
+      inspectRecords.set(key, entry);
+      for (const field of recordFields(irType)) {
+        if (symbolNames.has(field.name)) unsupported('a record with symbol keys');
+        const property = checker.getPropertyOfType(defined, field.name);
+        if (!property) {
+          if (/^tsrOwn/u.test(field.name)) continue;
+          unsupported('this record');
+        }
+        if (hasFn(field.type)) unsupported(`a record with the function field ${field.name}`);
+        const shape = inspectShape(checker.getTypeOfSymbolAtLocation(property, node), field.type, node);
+        entry.shape.fields.push({ field: field.name, v: shape, ...property.flags & ts.SymbolFlags.Optional ? { optional: true } : {} });
+      }
+      return { t: 'ref', id: entry.id };
+    }
+    const root = classOf(irType);
+    if (root && !sharedCollectionOf(irType)) {
+      if (inspectClasses.has(root)) return { t: 'ref', id: inspectClasses.get(root).id };
+      const hierarchy = classList.filter(info => info.root.name === root && !info.template);
+      if (!hierarchy.length || hierarchy.some(info => info.root === errorRoot || info.synthetic)) unsupported('this object');
+      const entry = { id: inspectTable.length, shape: { t: 'class', root, classes: [] }, conversions: new Set() };
+      inspectTable.push(entry.shape);
+      inspectClasses.set(root, entry);
+      for (const info of hierarchy) {
+        for (let current = info; current; current = current.base) {
+          if (current.index) unsupported('an object of a class with an index signature');
+          for (const [key, member] of current.members) {
+            if (key === '@@toStringTag') unsupported('an object of a class with Symbol.toStringTag');
+            if (['toString', 'valueOf', 'toJSON', '@@toPrimitive'].includes(key) && member.kind !== 'field') entry.conversions.add(key);
+          }
+        }
+        if (info.abstract) continue;
+        const label = info.node?.name?.text ?? info.tsName;
+        if (!label) unsupported('an object of an anonymous class');
+        const fields = ownFields(info).map(field => {
+          if (hasFn(field.type) || /^func</u.test(field.type)) unsupported(`an object with the function field ${field.key}`);
+          const symbol = field.decl && (ts.isParameter(field.decl)
+            ? checker.getSymbolsOfParameterPropertyDeclaration(field.decl, field.key).find(item => item.flags & ts.SymbolFlags.Property)
+            : field.decl.symbol);
+          const declared = symbol ? checker.getTypeOfSymbol(symbol) : undefined;
+          if (!declared) unsupported(`an object with the field ${field.key}`);
+          return { field: field.ir, ...field.key !== field.ir ? { key: field.key } : {}, v: inspectShape(declared, field.type, node) };
+        });
+        // The accessors util.inspect's showHidden lists: those of up to three prototypes, each
+        // key once, nearest first.
+        const accessors = [];
+        const keys = new Set(fields.map(field => field.key ?? field.field));
+        let layer = 0;
+        for (let current = info; current && layer < 3; current = current.base, layer++) {
+          for (const member of current.members.values()) {
+            if (member.kind === 'accessor' && !member.abstract && !member.key.startsWith('#') && !keys.has(member.key)) {
+              if (member.key.startsWith('@@')) unsupported('an object of a class with a symbol-keyed accessor');
+              keys.add(member.key);
+              accessors.push([member.key, (member.get ? 1 : 0) + (member.set ? 2 : 0)]);
+            }
+          }
+          for (const member of current.members.values()) if (member.kind !== 'accessor') keys.add(member.key);
+        }
+        entry.shape.classes.push({ class: info.name, label, fields, ...accessors.length ? { accessors } : {} });
+      }
+      return { t: 'ref', id: entry.id };
+    }
+    if (irType === DYN) unsupported('a dynamically typed value');
+    unsupported(sharedRecordOf(irType) ? 'a record whose fields change' : 'this value');
+  }
+
+  // What a format string's specifiers can do to a value of an inspect shape that compiled code
+  // cannot: `%j` of a bigint (JSON.stringify throws) or of an object with `toJSON`; `%s`, `%d`,
+  // `%i` and `%f` of an object with its own string conversion, and `%d`, `%i` and `%f` of an
+  // array holding a date or a symbol (`String` of it).
+  function inspectHazards(shape) {
+    const found = { json: undefined, string: undefined, number: undefined };
+    const seen = new Set();
+    const convert = (current, top, inArray) => {
+      if (current.t === 'bigint') found.json ??= 'a bigint';
+      if (current.t === 'typed' && /^Big/u.test(current.name)) found.json ??= 'a BigInt64Array or BigUint64Array';
+      if (inArray && (current.t === 'date' || current.t === 'symbol')) found.number ??= `an array holding a ${current.t}`;
+      if (current.t === 'union' && inArray) found.number ??= 'an array holding a union';
+      if (current.v && current.t !== 'map' && current.t !== 'set' && current.t !== 'dict') convert(current.v, top && current.t === 'opt', inArray && ['opt', 'hole'].includes(current.t) || current.t === 'array');
+      if (current.t === 'map') { convert(current.k, false, false); convert(current.v, false, false); }
+      if (current.t === 'set' || current.t === 'dict') convert(current.v, false, false);
+      for (const item of current.items ?? []) convert(item.v, false, true);
+      if (current.t !== 'ref') return;
+      const table = inspectTable[current.id];
+      if (table.t === 'class') {
+        const { conversions } = [...inspectClasses.values()].find(entry => entry.id === current.id);
+        if (conversions.has('toJSON')) found.json ??= 'an object with toJSON';
+        if ((top || inArray) && (conversions.has('toString') || conversions.has('valueOf') || conversions.has('@@toPrimitive'))) {
+          if (top) found.string ??= 'an object with its own string conversion';
+          found.number ??= 'an object with its own conversion';
+        }
+      }
+      if (seen.has(current.id)) return;
+      seen.add(current.id);
+      for (const item of table.fields ?? []) convert(item.v, false, false);
+      for (const entry of table.classes ?? []) for (const item of entry.fields) convert(item.v, false, false);
+    };
+    convert(shape, true, false);
+    return found;
+  }
+
+  // Each optional field of an inspected record: as for boxed records (`decideBoxedFields`), an
+  // unset one is a missing property, a property holding `undefined`, or decided by a flag.
+  function decideInspectFields() {
+    for (const entry of inspectRecords.values()) {
+      for (const field of entry.shape.fields) {
+        if (!field.optional || field.v.t !== 'opt' || field.v.null) continue;
+        const facts = presence.get(entry.shape.name + '.' + field.field)?.facts ?? new Set();
+        if (!facts.has('undefined')) continue;
+        if (facts.has('missing')) field.presence = presenceBit(entry.shape.name, field.field);
+        field.present = true;
+      }
+    }
   }
 
   function recordKeyIr(field, locals) {
@@ -25409,6 +25590,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   decideSpreads();
   decideRecordOrders();
   decideBoxedFields();
+  decideInspectFields();
   finalizePresence();
   for (const record of boundaryRecords) {
     for (const field of record.fields) {
@@ -25471,6 +25653,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const ir = { version: 1, records, regexes: regexPrograms, classes: [...classIr, ...sharedClassIr(), ...disposableStackClassIr()], items: emitted,
     ...(dataReasons ? { datareasons: true } : {}),
     ...(jsonTable.length ? { json: jsonTable } : {}),
+    ...(inspectTable.length ? { inspect: inspectTable } : {}),
     ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size ? { typeonly: true } : {}),
     ...(isCommonJsEntry(source, program.getCompilerOptions()) ? { commonjs: true } : {}),
     ...(environment.length ? { environment } : {}) };

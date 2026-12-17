@@ -30,6 +30,9 @@ pub(crate) struct Module {
     /// The record shapes `JSON.stringify` writes, named by `JsonShape::Ref`.
     #[serde(default)]
     pub json: Vec<JsonShape>,
+    /// The records and class hierarchies `util.inspect` shows, named by `InspectShape::Ref`.
+    #[serde(default)]
+    pub inspect: Vec<InspectShape>,
     /// Timers run on a virtual clock instead of the wall clock (`--virtual-clock`).
     #[serde(default)]
     pub virtualclock: bool,
@@ -90,6 +93,101 @@ pub(crate) enum JsonShape {
     },
     /// A dynamically typed value (`dyn`), written by its runtime tag.
     Dyn,
+}
+
+/// How `util.inspect` (and console output) shows a value, from its checked type: the
+/// generated code builds the console runtime's `Value` tree from it.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum InspectShape {
+    Number,
+    Bool,
+    Text,
+    Bigint,
+    Symbol,
+    Date,
+    /// A union of primitives.
+    Union,
+    /// A typed array, by its constructor's name.
+    Typed {
+        name: String,
+    },
+    /// An `Option`: `None` is `null` or `undefined`.
+    Opt {
+        null: bool,
+        v: Box<InspectShape>,
+    },
+    /// An element of an array with holes (an `Option`): `None` is a hole.
+    Hole {
+        v: Box<InspectShape>,
+    },
+    Array {
+        v: Box<InspectShape>,
+    },
+    /// A tuple record: its fields in order, as an array.
+    Tuple {
+        items: Vec<InspectEntry>,
+    },
+    /// A dictionary: a plain object of its keys.
+    Dict {
+        v: Box<InspectShape>,
+    },
+    Map {
+        k: Box<InspectShape>,
+        v: Box<InspectShape>,
+    },
+    Set {
+        v: Box<InspectShape>,
+    },
+    /// A record: its own properties in JavaScript's order (in the `inspect` table only).
+    Record {
+        name: String,
+        fields: Vec<InspectEntry>,
+    },
+    /// A class hierarchy: each concrete class (in the `inspect` table only).
+    Class {
+        root: String,
+        classes: Vec<InspectObjectClass>,
+    },
+    /// The record or class hierarchy at this index of the module's `inspect` table.
+    Ref {
+        id: usize,
+    },
+}
+
+/// An own property `util.inspect` shows: the IR field holding it, its key when that differs,
+/// and how a missing value shows.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InspectEntry {
+    pub field: String,
+    #[serde(default)]
+    pub key: Option<String>,
+    pub v: InspectShape,
+    /// An optional record field: unset, the property is missing (unless `present`).
+    #[serde(default)]
+    pub optional: bool,
+    /// An unset optional field that is a property holding `undefined`.
+    #[serde(default)]
+    pub present: bool,
+    /// Optional insertion position for records created in several key orders.
+    #[serde(default)]
+    pub rank: Option<String>,
+    /// Boolean or nonnegative insertion position tracking presence.
+    #[serde(default)]
+    pub presence: Option<String>,
+}
+
+/// A concrete class `util.inspect` shows: its name, own fields in order and the accessors
+/// of its prototypes (name and kind: 1 getter, 2 setter, 3 both), nearest first.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InspectObjectClass {
+    pub class: String,
+    pub label: String,
+    pub fields: Vec<InspectEntry>,
+    #[serde(default)]
+    pub accessors: Vec<(String, u8)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1306,6 +1404,12 @@ pub(crate) enum Expr {
         #[serde(default)]
         digits: Option<Box<Expr>>,
     },
+    /// A console or `util.inspect` argument that is an object: the value shown as `shape`
+    /// says (only as an argument of the console host operations).
+    Inspect {
+        value: Box<Expr>,
+        shape: InspectShape,
+    },
     /// `JSON.stringify(value, undefined, space?)` of a value written as `shape` says.
     JsonStringify {
         value: Box<Expr>,
@@ -1523,17 +1627,6 @@ pub(crate) enum Expr {
     /// `[...bytes]` or `Array.from(bytes)` of a typed array: a fresh number array.
     TypedToArray {
         input: Box<Expr>,
-    },
-    /// An array of primitives shown by the console as `util.inspect` shows it (only as a
-    /// console argument; an array there is otherwise a spread). With `holes`, the array's
-    /// optional elements are holes when missing.
-    ConsoleArray {
-        input: Box<Expr>,
-        #[serde(default)]
-        holes: bool,
-        /// A missing optional element is a stored `null` (a `(T | null)[]`), not `undefined`.
-        #[serde(default)]
-        null: bool,
     },
     /// A change to the local (or changing parameter) `name`.
     MapChange {
