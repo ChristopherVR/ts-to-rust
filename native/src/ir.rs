@@ -2007,6 +2007,14 @@ pub(crate) enum Expr {
         #[serde(default)]
         value: Option<Box<Expr>>,
     },
+    /// `import(specifier)` of a relative path that names no file: a promise of `type` that
+    /// rejects with Node's `ERR_MODULE_NOT_FOUND` error (`message`, `url`) with its timing.
+    ImportMissing {
+        #[serde(rename = "type")]
+        ty: Scalar,
+        message: String,
+        url: String,
+    },
     /// The shared resolving functions of a Promise.withResolvers capability.
     ResolverOf {
         value: Box<Expr>,

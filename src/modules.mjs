@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { importMetaField, moduleLocationValue, namedImportsOnly } from './host.mjs';
 import { isCompiledPackageFile, setRewrittenOrigin } from './js-lane.mjs';
@@ -90,10 +90,76 @@ function metaBinding(statement, checker, isResolver) {
   return { aliases, text: fields.join(' ') || ';' };
 }
 
+// Node's ERR_MODULE_NOT_FOUND for an alternative of a finite import path: a plain relative
+// path that names no file or directory (nor a module TypeScript resolves) when the program is
+// compiled. Its message names the absolute path and the importing file, as Node's loader does
+// (the program's modules are linked when it is compiled, so the files are those of that time).
+function missingModule(path, importer, options) {
+  if (!/^\.\.?\/[^?#%\\]*[^/?#%\\.]$/u.test(path)) return undefined;
+  if (ts.resolveModuleName(path, importer, options, ts.sys).resolvedModule) return undefined;
+  const url = new URL(path, pathToFileURL(resolve(importer)));
+  const file = fileURLToPath(url);
+  if (existsSync(file)) return undefined;
+  return { path, message: `Cannot find module '${file}' imported from ${resolve(importer)}`, url: url.href };
+}
+
+// The strings a path expression can be: those of a finite union of string literal types, or
+// of a template (or `+`) whose parts are, each part's value converted as ToString does
+// (`\`./${name}.js\`` with `name: 'a' | 'b'`, which TypeScript types as `string`). A constant
+// alias is followed to its initializer, which ran once with those values.
+const MAXIMUM_CHOICES = 256;
 function importChoices(checker, argument) {
-  const type = checker.getTypeAtLocation(argument);
-  const choices = type.isUnion() ? type.types : [type];
-  if (choices.every(item => item.isStringLiteral())) return choices.map(item => item.value);
+  const found = finiteStrings(checker, argument, new Set());
+  return found && [...new Set(found)];
+}
+function finiteStrings(checker, node, seen) {
+  node = ts.skipParentheses(node);
+  const literals = literalStrings(checker.getTypeAtLocation(node));
+  if (literals) return literals;
+  if (ts.isNoSubstitutionTemplateLiteral(node)) return [node.text];
+  if (ts.isTemplateExpression(node)) {
+    let texts = [node.head.text];
+    for (const span of node.templateSpans) {
+      const parts = finiteStrings(checker, span.expression, seen);
+      if (!parts || texts.length * parts.length > MAXIMUM_CHOICES) return undefined;
+      texts = texts.flatMap(text => parts.map(part => text + part + span.literal.text));
+    }
+    return texts;
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.PlusToken) {
+    // String concatenation only: a number on both sides would add.
+    const stringy = part => checker.getTypeAtLocation(part).flags & ts.TypeFlags.StringLike;
+    if (!stringy(node.left) && !stringy(node.right)) return undefined;
+    const left = finiteStrings(checker, node.left, seen);
+    const right = left && finiteStrings(checker, node.right, seen);
+    if (!right || left.length * right.length > MAXIMUM_CHOICES) return undefined;
+    return left.flatMap(a => right.map(b => a + b));
+  }
+  if (ts.isIdentifier(node)) {
+    const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (!declaration || seen.has(declaration) || !ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name)
+        || !declaration.initializer || !(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) || declaration.type
+        || declaration.getSourceFile() !== node.getSourceFile() || declaration.end >= node.pos) return undefined;
+    seen.add(declaration);
+    return finiteStrings(checker, declaration.initializer, seen);
+  }
+  return undefined;
+}
+// The values of a finite union of string, number, bigint, boolean, null and undefined literal
+// types, as strings.
+function literalStrings(type) {
+  const parts = type.isUnion() ? type.types : [type];
+  if (parts.length > MAXIMUM_CHOICES) return undefined;
+  const texts = [];
+  for (const part of parts) {
+    if (part.isStringLiteral()) texts.push(part.value);
+    else if (part.isNumberLiteral()) texts.push(String(part.value));
+    else if (part.flags & ts.TypeFlags.BigIntLiteral) texts.push((part.value.negative ? '-' : '') + part.value.base10Value);
+    else if (part.flags & ts.TypeFlags.BooleanLiteral) texts.push(part.intrinsicName);
+    else if (part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) texts.push(part.flags & ts.TypeFlags.Null ? 'null' : 'undefined');
+    else return undefined;
+  }
+  return texts;
 }
 
 // TypeScript only links import() with a literal operand. Fold side-effect-free
@@ -202,7 +268,11 @@ export function linkConstantImports(program, host, fail) {
           if (!ts.isStringLiteral(arg)) {
             const text = literal(arg);
             if (text !== undefined) edits.push({ start: arg.getStart(file), end: arg.end, text: JSON.stringify(text) });
-            else for (const path of importChoices(checker, arg) ?? []) paths.add(path);
+            else {
+              for (const path of importChoices(checker, arg) ?? []) {
+                if (!missingModule(path, file.fileName, program.getCompilerOptions())) paths.add(path);
+              }
+            }
           }
         }
         ts.forEachChild(node, scan);
@@ -738,7 +808,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       if (!paths) fail(call, 'dynamic import() needs one string literal specifier or a finite union of string literals');
       const types = call.getSourceFile().statements.findLast(node => ts.isTypeAliasDeclaration(node)
         && node.name.text.startsWith('__tsr_import_paths') && ts.isTupleTypeNode(node.type))?.type.elements;
-      const choices = paths.map(path => {
+      // Alternatives that name no file reject with Node's error.
+      const missing = paths.map(path => missingModule(path, call.getSourceFile().fileName, program.getCompilerOptions())).filter(Boolean);
+      const choices = paths.filter(path => !missing.some(item => item.path === path)).map(path => {
         const literal = types?.find(type => ts.isImportTypeNode(type) && type.argument.literal?.text === path)?.argument.literal;
         if (!literal) fail(argument, 'could not link dynamic import alternative ' + path);
         if (interop?.interopName(literal.text)) fail(argument, 'import() of a package kept as JavaScript takes its name alone');
@@ -747,7 +819,8 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         checkThen(call, checker.getExportsOfModule(choice.symbol));
         return choice;
       });
-      const imported = { choices };
+      if (!choices.length) fail(argument, 'every alternative of this import() names a missing module: import one that exists');
+      const imported = missing.length ? { choices, missing } : { choices };
       dynamicImports.set(call, imported);
       dynamicUse(call);
       recordCalledDynamicExports(call.getSourceFile(), imported);

@@ -5068,7 +5068,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!entry.choices) return { type: 'promise<void>', ir: load(entry) };
     const key = expression(call.arguments[0], locals);
     if (key.type !== 'text') fail(call, 'a dynamic import path must be a string');
-    return { type: valueImports.has(call) ? 'promise<module>' : 'promise<f64>', ir: selectImport(entry.choices, key.ir,
+    const type = valueImports.has(call) ? 'promise<module>' : 'promise<f64>';
+    if (entry.missing) {
+      // A path that names no file rejects with Node's ERR_MODULE_NOT_FOUND; the others load.
+      const name = '__tsr_path' + chainCount++;
+      const path = { kind: 'variable', name };
+      const loaded = selectImport(entry.choices, path, item => expression(item.specifier, locals).ir,
+        item => ({ ...load(item), value: moduleId(item.target) }));
+      const ir = entry.missing.reduceRight((no, item) => ({ kind: 'conditional',
+        test: { kind: 'binary', op: '===', left: path, right: textUnits(item.path) },
+        yes: { kind: 'importmissing', type, message: item.message, url: item.url }, no }), loaded);
+      return { type, ir: { kind: 'bind', name, value: key.ir, effects: [], then: ir } };
+    }
+    return { type, ir: selectImport(entry.choices, key.ir,
       item => expression(item.specifier, locals).ir, item => ({ ...load(item), value: moduleId(item.target) })) };
   }
 
@@ -7743,9 +7755,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!isPure(uNode) || !isPure(nNode)) fail(node, 'loose equality of a union needs operands without side effects');
         const members = unionOf(definedOf(u.type) ?? u.type);
         if (members.includes('bigint')) fail(node, 'narrow a bigint union before loose equality with a number');
-        if (members.includes('module')) {
-          fail(node, 'loose equality of a module namespace object with a number throws a TypeError (it has no valueOf or toString); narrow the union or use ===');
-        }
         const held = definedOf(u.type) ? { kind: 'unwrap', value: u.ir } : u.ir;
         const number = member => {
           const get = { kind: 'union', op: 'get', value: held, type: member };
@@ -7754,7 +7763,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (member === 'bool') return { kind: 'conditional', test: get, yes: numberIr('f64', '1'), no: numberIr('f64', '0') };
           return undefined;
         };
-        const equal = member => number(member)
+        // A namespace has no valueOf or toString: comparing it with a number throws a TypeError.
+        const equal = member => member === 'module' ? namespacePrimitiveError('bool') : number(member)
           ? { kind: 'binary', op: '===', left: number(member), right: n.ir } : FALSE;
         let ir = members.slice(0, -1).reduceRight((rest, member) => ({ kind: 'conditional',
           test: { kind: 'union', op: 'is', value: held, type: member }, yes: equal(member), no: rest }), equal(members.at(-1)));
@@ -7764,8 +7774,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (operator === K.PlusToken && (left.type === 'text' || right.type === 'text')) {
         // JavaScript evaluates both operands before converting either; the left one converts first.
-        if ((classOf(left.type) || recordOf(left.type) || (nullishOf(left.type) ?? definedOf(left.type) ?? left.type) === 'date')
-            && right.ir.kind !== 'textliteral') {
+        if ((classOf(left.type) || recordOf(left.type) || (nullishOf(left.type) ?? definedOf(left.type) ?? left.type) === 'date'
+            || holdsNamespace(left.type)) && right.ir.kind !== 'textliteral') {
           return { type: 'text', ir: dateOperands(left, right, (a, b) =>
             ({ kind: 'textconcat', left: toText(a, node.left), right: toText(b, node.right) })) };
         }
@@ -16252,6 +16262,50 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return undefined;
   }
 
+  // Whether a value may be a module namespace object (alone, in a union, optional or nullable).
+  function holdsNamespace(type) {
+    return [type, definedOf(type), nullishOf(type)].includes('module')
+      || Boolean(unionOf(definedOf(type) ?? nullishOf(type) ?? type)?.includes('module'));
+  }
+
+  // ToPrimitive of a module namespace object throws a TypeError: it has a null prototype and no
+  // toString, valueOf or Symbol.toPrimitive. A value of `type` that is never produced.
+  function namespacePrimitiveError(type) {
+    return { kind: 'expect', value: { kind: 'undefined', type: optionalOf(type), annotated: true }, error: { kind: 'newerror', name: 'TypeError',
+      message: { kind: 'textliteral', units: Array.from('Cannot convert object to primitive value', c => c.charCodeAt(0)) } } };
+  }
+
+  // A conversion of a namespace, or of a union holding one, to a value of `type`: the value is
+  // evaluated, then a namespace throws and any other member converts with `convert`.
+  function namespaceConversion(value, type, convert, node) {
+    if (unionOf(value.type)?.some(member => !['module', 'f64', 'bool', 'text'].includes(member))) {
+      fail(node, 'converting a union of a module namespace and a class instance or array to a primitive is unsupported; narrow it first');
+    }
+    const name = '__tsr_converted' + chainCount++;
+    const held = { kind: 'variable', name };
+    const members = unionOf(value.type);
+    let then = namespacePrimitiveError(type);
+    if (members) {
+      const others = members.filter(member => member !== 'module');
+      const arm = member => convert({ type: member, ir: { kind: 'union', op: 'get', value: held, type: member } });
+      const rest = others.slice(0, -1).reduceRight((no, member) => ({ kind: 'conditional',
+        test: { kind: 'union', op: 'is', value: held, type: member }, yes: arm(member), no }), arm(others.at(-1)));
+      then = { kind: 'conditional', test: { kind: 'union', op: 'is', value: held, type: 'module' }, yes: then, no: rest };
+    }
+    return { kind: 'bind', name, value: value.ir, effects: [], then };
+  }
+
+  // The same for an optional value (`typeof ns | number | undefined`): `missing` when it is
+  // undefined (or null). The throw cannot sit inside an optional chain's closure.
+  function optionalNamespaceConversion(value, convert, missing) {
+    const name = '__tsr_converted' + chainCount++;
+    const held = { kind: 'variable', name };
+    const defined = { type: definedOf(value.type), ir: { kind: 'unwrap', value: held } };
+    return { kind: 'bind', name, value: value.ir, effects: [], then: { kind: 'conditional',
+      test: { kind: 'isundefined', value: held, negate: false }, yes: missing,
+      no: convert(defined) } };
+  }
+
   // ECMAScript ToString for the values string concatenation and templates accept.
   function toText(value, node, empty = undefined) {
     // A union local TypeScript narrowed here (`if (typeof v !== 'function') s += v`): only
@@ -16278,9 +16332,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (value.type === DYN) return dynamic.text(value);
     // A module namespace object has a null prototype and no toString or valueOf, so converting
     // one to a string throws a TypeError in Node.js (Object.prototype.toString.call gives its tag).
-    if ([value.type, definedOf(value.type), nullishOf(value.type)].includes('module')
-        || unionOf(definedOf(value.type) ?? nullishOf(value.type) ?? value.type)?.includes('module')) {
-      fail(node, 'converting a module namespace object to a string throws a TypeError (it has no toString); use Object.prototype.toString.call(ns) for its tag');
+    if (holdsNamespace(value.type)) {
+      if (nullishOf(value.type)) fail(node, 'converting a module namespace that may be null or undefined to a string is unsupported');
+      if (definedOf(value.type)) {
+        // "undefined" (or "null") or the defined value's text, which may throw.
+        const declared = checker.getTypeAtLocation(node);
+        empty ??= (declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null)
+          ? 'null' : 'undefined';
+        return optionalNamespaceConversion(value, member => toText(member, node),
+          { kind: 'textliteral', units: Array.from(empty, char => char.charCodeAt(0)) });
+      }
+      return namespaceConversion(value, 'text', member => toText(member, node), node);
     }
     // A URL is its `href`, search parameters their serialization (their `toString`).
     if (value.type === 'host<url>') return { kind: 'host', op: 'url.get', args: [{ kind: 'literal', type: 'f64', value: '0' }, value.ir] };
@@ -16685,6 +16747,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const inner = nullishOf(type);
     const defined = inner ? optionalOf(inner) : definedOf(type);
+    if (defined && holdsNamespace(type)) {
+      // An optional namespace (or union holding one): NaN (or 0 for null), else the defined
+      // value's number, which throws for a namespace.
+      if (inner) fail(node, 'converting a module namespace that may be null or undefined to a number is unsupported');
+      const declared = typeAt(node);
+      const nullable = empty === 'null' || declared.isUnion() && declared.types.some(t => t.flags & ts.TypeFlags.Null);
+      return { type: 'f64', ir: optionalNamespaceConversion(value, member => toNumber(member, node).ir, numberIr('f64', nullable ? '0' : 'NaN')) };
+    }
     if (defined) {
       // T | null | undefined has two layers. The outer empty value is undefined,
       // the inner one null. A single layer uses the declared type to tell them apart.
@@ -16713,7 +16783,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (unionOf(primitive.type)?.every(t => ['f64', 'text', 'bool', 'date'].includes(t))) {
       return { type: 'f64', ir: { kind: 'union', op: 'number', value: primitive.ir, type: 'f64' } };
     }
-    if ([primitive.type, definedOf(primitive.type)].includes('module') || unionOf(definedOf(primitive.type) ?? primitive.type)?.includes('module')) {
+    if (holdsNamespace(primitive.type) && !definedOf(primitive.type) && !nullishOf(primitive.type)) {
+      return { type: 'f64', ir: namespaceConversion(primitive, 'f64', member => toNumber(member, node).ir, node) };
+    }
+    if (holdsNamespace(primitive.type)) {
       fail(node, 'converting a module namespace object to a number throws a TypeError (it has no valueOf or toString)');
     }
     fail(node, 'unsupported numeric conversion of ' + primitive.type);

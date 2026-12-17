@@ -1402,6 +1402,7 @@ impl<'a> Effects<'a> {
             | Expr::ResolverOf { .. }
             | Expr::PromiseOf { .. }
             | Expr::DynamicImport { .. }
+            | Expr::ImportMissing { .. }
             | Expr::PromiseReject { .. }
             | Expr::NewError { .. }
             | Expr::CaughtError { .. }
@@ -1742,6 +1743,7 @@ pub(crate) fn is_promise_expression(expr: &Expr) -> bool {
             | Expr::ResolverOf { .. }
             | Expr::PromiseOf { .. }
             | Expr::DynamicImport { .. }
+            | Expr::ImportMissing { .. }
             | Expr::PromiseReject { .. }
             | Expr::NewError { .. }
             | Expr::CaughtError { .. }

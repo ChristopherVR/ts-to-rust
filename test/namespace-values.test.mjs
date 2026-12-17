@@ -583,6 +583,35 @@ export function main(): string { return order.join(); }
 `,
 }, ['main']));
 
+// A namespace has a null prototype and no toString, valueOf or Symbol.toPrimitive: converting
+// one to a string or a number, or comparing it loosely with a number, throws a TypeError, after
+// both operands of `+` are evaluated.
+test('converting a namespace to a primitive throws a TypeError', t => compareModules(t, {
+  'lib.ts': "export const label: string = 'lib';\n",
+  'entry.ts': `import * as lib from './lib.js';
+type NS = typeof lib;
+function pick(n: number): NS | number | string | undefined { return n === 0 ? lib : n === 1 ? 2 : n === 2 ? 's' : undefined; }
+function attempt(f: () => string): string {
+  try { return f(); } catch (e) { return e instanceof TypeError ? '[' + e.name + ': ' + e.message + ']' : '[other]'; }
+}
+let calls = 0;
+function side(): string { calls++; return 'x'; }
+export function main(): string {
+  const all: NS[] = [lib];
+  let out = attempt(() => 'is ' + all[0]!) + attempt(() => \`t\${all[0]!}\`) + attempt(() => String(all[0]!)) + attempt(() => String(lib));
+  for (let i = 0; i < 4; i++) {
+    const u = pick(i);
+    out += attempt(() => 'u' + u) + attempt(() => String(Number(u))) + attempt(() => \`\${u}\`);
+  }
+  const v: NS | number = [lib, 1][0]!;
+  const w: NS | number = [lib, 1][1]!;
+  out += attempt(() => String(v == 1)) + attempt(() => String(w == 1)) + attempt(() => String(+v)) + attempt(() => String(w != 2));
+  out += attempt(() => all[0]! + side()) + calls;
+  return out;
+}
+`,
+}, ['main']));
+
 test('namespace values and cycles that cannot be compiled exactly fail at conversion', t => {
   const lib = { 'lib.ts': LIB };
   const cycle = line => ({
@@ -603,8 +632,6 @@ export function main(): string { const g = [f][0]!; return f(lib) + g(lib); }` }
     ['a reassigned structural namespace parameter', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 function f(m: { label: string }): string { m = lib; return m.label; }
 export function main(): string { return f(lib); }` }, /cannot be reassigned/u],
-    ['a namespace converted to a string', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-export function main(): string { const all = [lib]; return 'is ' + all[0]!; }` }, /converting a module namespace object to a string throws a TypeError/u],
     ['an entry function returning a namespace', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string { return lib.label; }
 export function get(): typeof lib { return lib; }` }, /an entry-point function cannot take or return a module namespace/u],
@@ -616,18 +643,13 @@ export function main(): string { return count([lib, new Date(0)]) + ''; }` },
 function count(all: Array<typeof lib | { n: number }>): number { return all.length; }
 export function main(): string { return count([lib, { n: 1 }]) + ''; }` },
     /a module namespace and other values in one union/u],
-    ['a namespace or a number converted to a string', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-export function main(): string { const u: typeof lib | number = [lib, 1][0]!; return 'is ' + u; }` },
-    /converting a module namespace object to a string throws a TypeError/u],
-    ['a namespace or a number converted to a number', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-export function main(): string { const u: typeof lib | number = [lib, 1][0]!; return String(+u); }` },
-    /converting a module namespace object to a number throws a TypeError/u],
-    ['a namespace or a number loosely equal to a number', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-export function main(): string { const u: typeof lib | number = [lib, 1][0]!; return String(u == 1); }` },
-    /loose equality of a module namespace object with a number throws a TypeError/u],
     ['JSON.stringify of a namespace or a number', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string { const u: typeof lib | number = [lib, 1][0]!; return JSON.stringify([u]); }` },
     /JSON\.stringify of a module namespace in a union with other values is unsupported/u],
+    ['a namespace or a class instance converted to a string', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+class Box { toString(): string { return 'box'; } }
+export function main(): string { const all: Array<typeof lib | Box> = [lib, new Box()]; return 'is ' + all[1]!; }` },
+    /converting a union of a module namespace and a class instance or array to a primitive is unsupported/u],
     ['a plain object where a namespace is expected', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string {
   const all = [lib];

@@ -7340,6 +7340,7 @@ impl<'m> Emitter<'m> {
             | Expr::ResolverOf { .. }
             | Expr::PromiseOf { .. }
             | Expr::DynamicImport { .. }
+            | Expr::ImportMissing { .. }
             | Expr::PromiseReject { .. }
             | Expr::NewError { .. }
             | Expr::CaughtError { .. }
