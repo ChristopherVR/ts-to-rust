@@ -11,6 +11,7 @@ import { setEvaluatedTexts } from './const-eval.mjs';
 import { lowerDecorators, lowerLocalDecorators } from './decorators.mjs';
 import { lowerMixins } from './mixins.mjs';
 import { hasBuiltinSubclasses, lowerBuiltinSubclasses } from './builtin-subclasses.mjs';
+import { hasPromiseSubclasses, lowerPromiseSubclasses } from './promise-subclasses.mjs';
 import { hasStreams, lowerStreams } from './streams.mjs';
 import { hasNodeUtil, lowerNodeUtil } from './node-util.mjs';
 import { lowerConstructorValues } from './constructor-values.mjs';
@@ -734,6 +735,13 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   };
   // node:util's functions become plain TypeScript (src/node-util.mjs).
   if (util && lowerNodeUtil({ program, checker, files, fail, edits })) {
+    const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
+    const first = rebuild(program, host, edits, evaluationExtras, sources);
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
+  }
+  // Classes extending Promise become classes around a compiled promise
+  // (src/promise-subclasses.mjs), whose objects the rest of the rewrite sees as class thenables.
+  if ([...files].some(file => hasPromiseSubclasses(file.text)) && lowerPromiseSubclasses({ program, checker, files, fail, edits })) {
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
     const first = rebuild(program, host, edits, evaluationExtras, sources);
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;

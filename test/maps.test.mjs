@@ -308,7 +308,7 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
     [`export function f(): number { ${map} m.forEach((v, k, all) => { all.delete(k); }); return m.size; }`, /cannot change|borrowed/u],
     ['export function f(): number { const s = new Set<string>(["a"]); s.forEach((v, again, all) => { all.add(again); }); return s.size; }',
       /cannot change|borrowed/u],
-    ['export class M extends Promise<number> {}\nexport function f(): number { return 1; }', /subclassing Promise is unsupported: Node.js constructs the subclass/u],
+    ['export class M extends Promise<number> {}\nexport function f(): number { return 1; }', /M must be generic in its value, as class M<T> extends Promise<T>/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

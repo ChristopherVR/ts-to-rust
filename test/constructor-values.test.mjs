@@ -399,8 +399,6 @@ test('constructor values fail closed where they would differ', async t => {
       /A holds the class a mixin call made, and passing or storing it as a class value is unsupported/u],
     ['static read through a union', 'class A { static k = 1; a = 1; }\nclass B { static k = 2; b = 1; }\nexport function f(): number { let t = 0; for (const c of [A, B]) t += c.k; return t; }',
       /has no member k/u],
-    ['Promise subclass', 'class P<T> extends Promise<T> {}\nexport async function f(): Promise<number> { return await new P<number>(r => r(1)); }',
-      /subclassing Promise is unsupported: Node.js constructs the subclass for each then/u],
     ['inherited static written', 'class A { static n = 1; }\nclass B extends A {}\nfunction bump(c: typeof A): number { c.n = 5; return c.n; }\nexport function f(): number { return bump(A) + bump(B); }',
       /assigning the static n through a class value that may be B, which inherits it, is unsupported/u],
     ['instanceof of a call', 'class A {}\nfunction pick(): new () => A { return A; }\nexport function f(): boolean { return new A() instanceof pick(); }',
