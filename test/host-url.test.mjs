@@ -641,7 +641,7 @@ test('URL forms the layer cannot make exact fail at conversion', async t => {
   const cases = [
     ['const u = new URL("http://h/"); export const x = u.origin;\nexport function f(): void { u.origin = "x"; }', /origin/u],
     ['export function f(key: "pathname"): string { const u = new URL("http://h/"); u[key] += "x"; return u.href; }', /URL assignment needs a literal component/u],
-    ['export function f(): number { const p = new URLSearchParams("a=1"); let n = 0; p.forEach(() => { n++; }, p); return n; }', /forEach takes one callback/u],
+    ['export function f(): number { const p = new URLSearchParams("a=1"); let n = 0; p.forEach(() => { n++; }, { p }); return n; }', /forEach takes one callback/u],
     ['export function f(key: string): string { return new URLSearchParams({ [key]: "v" }).toString(); }', /literal property names/u],
     ['export function f(): string { return __dirname; }', /not defined in an ES module/u],
   ];

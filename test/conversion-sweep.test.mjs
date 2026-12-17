@@ -128,6 +128,22 @@ test('typeof narrowing of a caught value given to an unknown parameter', async t
   await compareStrings(t, 'function f(n: number): number { if (n > 1) throw new TypeError(\'big\'); if (n < 0) throw \'neg\'; if (n === 0) throw { code: 7, message: \'data\' }; return n; }\nfunction text(err: unknown): string { return typeof err === \'string\' ? err.toUpperCase() : \'n\'; }\nexport function main(): string { const out: string[] = []; for (const n of [2, -1, 0]) { try { f(n); } catch (e) { out.push(text(e)); } } return out.join(\',\'); }\n', ['main']);
 });
 
+test('an arrow given a null thisArg', async t => {
+  await compareStrings(t, 'function f(xs: number[]): number { return xs.map(x => x, null).length; }\nexport function main(): string { return String(f([1, 2])); }\n', ['main']);
+});
+
+test('URLSearchParams forEach given a thisArg', async t => {
+  await compareStrings(t, 'function f(): number { const p = new URLSearchParams("a=1&b=2"); let n = 0; p.forEach(() => { n++; }, p); return n; }\nexport function main(): string { return String(f()); }\n', ['main']);
+});
+
+test('Array.from given a thisArg', async t => {
+  await compareStrings(t, 'function f(xs: number[]): number { return Array.from(xs, x => x, undefined).length; }\nexport function main(): string { return String(f([1, 2, 3])); }\n', ['main']);
+});
+
+test('a typed array\'s from given a thisArg', async t => {
+  await compareStrings(t, 'function f(): number { return Uint8Array.from([1], (v) => v, undefined).length; }\nexport function main(): string { return String(f()); }\n', ['main']);
+});
+
 test('neighbouring cases still fail at conversion', async t => {
   await rejects(t, [
     ['this in a static method of a class that is extended', 'class A { static x = 1; static make(): number { return this.x; } }\nclass B extends A {}\nexport function f(): number { return B.make(); }\n', /`this` in static methods is unsupported/u],
@@ -142,6 +158,7 @@ test('neighbouring cases still fail at conversion', async t => {
     ['a constructor returning a value', 'class A { x = 1; constructor(n: number) { if (n) return { x: 2 } as A; } }\nexport function f(): number { return new A(1).x; }', /return in a constructor is unsupported/u],
     ['a declare field of its own', 'class A { declare x: number; constructor() { this.x = 2; } }\nexport function main(): string { return String(new A().x); }\n', /`declare` fields are unsupported/u],
     ['message of an unknown parameter holding a caught value, stored as a string', 'function f(n: number): number { if (n > 1) throw new TypeError(\'big\'); if (n < 0) throw \'neg\'; return n; }\nfunction text(err: unknown): string { const m: string = (err as Error).message; return m; }\nexport function main(): string { try { f(2); return \'\'; } catch (e) { return text(e); } }\n', /message of a caught value or rejection reason typed Error is undefined/u],
+    ['a function expression given a thisArg other than its this', 'function viaFunction(xs: number[]): number[] { return xs.map(function (this: { k: number }, x: number) { return x + this.k; }, { k: 1 }); }\nexport function main(): string { return viaFunction([1]).join(); }\n', /no thisArg/u],
     ['a thisArg with effects', 'let n = 0;\nfunction next(): number { return n++; }\nexport function f(): number { return [1].map(x => x, next()).length; }', /no thisArg/u],
   ]);
 });

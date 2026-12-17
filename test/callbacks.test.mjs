@@ -197,7 +197,7 @@ test('callbacks fail closed where JavaScript semantics would differ', t => {
     ['function change(v: number, k: string, all: Map<string, number>): void { all.delete(k); }\nexport function f(): number { const m = new Map<string, number>(); m.forEach(change); return m.size; }', /cannot change a borrowed collection argument/u],
     ['export function f(xs: number[]): number { xs.forEach((x, i, all) => { all.push(x); }); return xs.length; }', /cannot change|borrowed|cannot be changed/u],
     ['export function f(): number { const xs = [1]; xs.forEach(x => { xs.push(x); }); return xs.length; }', /cannot change the array/u],
-    ['export function f(xs: number[]): number { return xs.map(x => x, null).length; }', /thisArg/u],
+    ['let n = 0;\nfunction next(): number { return n++; }\nexport function f(xs: number[]): number { return xs.map(x => x, next()).length; }', /thisArg/u],
   ]) {
     write('entry.ts', source);
     const result = compile();
