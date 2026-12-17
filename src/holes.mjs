@@ -127,7 +127,7 @@ export function createHoles(ctx) {
     // other arrays keep their representation (and their writes past the end panic).
     const isNew = ts.isArrayLiteralExpression(init) || isArrayConstructor(init)
       || ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression) && init.expression.name.text === 'map'
-      || ts.isCallExpression(init) && Boolean(holeyCall(init));
+      || ts.isCallExpression(init) && Boolean(holeyCall(init)) || Boolean(sortedSource(init));
     if (!isNew) return undefined;
     const declaredType = checker.getTypeAtLocation(decl.name);
     if (!checker.isArrayType(declaredType)) return undefined;
@@ -142,6 +142,7 @@ export function createHoles(ctx) {
       else if (ctx.mapReadsLive(init)) reason = LIVE_MAP;
     }
     if (!reason && ts.isCallExpression(init) && holeyCall(init)) reason = 'the result of a function that returns an array with holes';
+    if (!reason && sortedSource(init)) reason = `the ${init.expression.name.text === 'sort' ? 'sorted' : 'reversed'} array with holes of a local used no more`;
     const literalLength = ts.isArrayLiteralExpression(init) && !init.elements.some(ts.isSpreadElement) ? init.elements.length : undefined;
     const uses = [];
     (function scan(node) {
@@ -221,8 +222,38 @@ export function createHoles(ctx) {
       const mapped = checker.isArrayType(result) && checker.getTypeArguments(result)[0];
       return Boolean(mapped && (mapped.flags & ts.TypeFlags.Undefined || mapped.isUnion() && mapped.types.some(part => part.flags & ts.TypeFlags.Undefined)));
     }
+    if (sortedSource(init)) return Boolean(sortedSource(init).undefinedToo);
     if (ts.isCallExpression(init)) return Boolean(holeyCall(init)?.undefinedToo);
     return false;
+  }
+
+  // `a.sort(compare?)` or `a.reverse()` of a local with holes: what the local holds.
+  function sortedSource(init) {
+    if (!ts.isCallExpression(init) || !ts.isPropertyAccessExpression(init.expression) || !['sort', 'reverse'].includes(init.expression.name.text)) return undefined;
+    const receiver = stripParens(init.expression.expression);
+    const source = ts.isIdentifier(receiver) && canonicalDeclaration(receiver);
+    return source ? declared(source) : undefined;
+  }
+
+  // Whether a use is inside a function nested in `owner`.
+  const nested = (use, owner) => {
+    for (let at = use.parent; at && at !== owner; at = at.parent) if (ts.isFunctionLike(at)) return true;
+    return false;
+  };
+  // Whether `a.sort()` (or `reverse`) used as a value is kept where nothing can tell it from a
+  // copy: it initializes a local and `a` is used no more (the local takes the sorted array), or
+  // `for...of` iterates it and nothing in the loop (or a function nested anywhere) uses `a`.
+  function keptSorted(call, symbol, owner) {
+    const site = outermost(call);
+    const parent = site.parent;
+    const uses = usesOf(symbol, owner.body);
+    if (uses.some(use => nested(use, owner))) return false;
+    if (ts.isForOfStatement(parent) && parent.expression === site && !parent.awaitModifier) {
+      return !uses.some(use => use.pos >= parent.statement.pos && use.end <= parent.statement.end);
+    }
+    if (!ts.isVariableDeclaration(parent) || parent.initializer !== site || !ts.isIdentifier(parent.name)) return false;
+    for (let at = call.parent; at && at !== owner; at = at.parent) if (ts.isIterationStatement(at, false)) return false;
+    return uses.every(use => use.end <= call.end);
   }
 
   // Checks the uses of a local or parameter that may hold holes; whether any changes it. A
@@ -278,9 +309,11 @@ export function createHoles(ctx) {
           if (CHANGES.has(name)) change();
           if (name === 'push' && access.parent.arguments.some(storesUndefined)) unsupported('cannot store undefined (a hole and undefined would be told apart)');
           if (name === 'push' && access.parent.arguments.some(ts.isSpreadElement)) unsupported('cannot push spread values');
-          if ((name === 'sort' || name === 'reverse') && !ts.isExpressionStatement(access.parent.parent) && !sortedRead(access.parent)) {
+          if ((name === 'sort' || name === 'reverse') && !ts.isExpressionStatement(access.parent.parent) && !sortedRead(access.parent)
+              && (param || !keptSorted(access.parent, symbolOf(use), owner))) {
             unsupported(`can be ${name === 'sort' ? 'sorted' : 'reversed'} as a value only to read the result at once`
-              + ` (${[...SORTED_READS].join(', ')} or JSON.stringify); otherwise ${name} it as a statement first`);
+              + ` (${[...SORTED_READS].join(', ')}, JSON.stringify, a spread or Array.from), to iterate it with for...of when the loop does not use the array,`
+              + ` or to initialize a local when the array is used no more (the result is the array itself, which would be shared); otherwise ${name} it as a statement first`);
           }
           continue;
         }
@@ -325,7 +358,9 @@ export function createHoles(ctx) {
     if (ts.isPropertyAccessExpression(parent) && parent.expression === site && SORTED_READS.has(parent.name.text)) {
       return parent.name.text === 'length' || ts.isCallExpression(outermost(parent).parent) && outermost(parent).parent.expression === outermost(parent);
     }
-    return ts.isCallExpression(parent) && builtinCall(parent, 'JSON', 'stringify') && parent.arguments.length === 1 && parent.arguments[0] === site;
+    if (ts.isSpreadElement(parent) && ts.isArrayLiteralExpression(parent.parent)) return true;
+    return ts.isCallExpression(parent) && (builtinCall(parent, 'JSON', 'stringify') || builtinCall(parent, 'Array', 'from'))
+      && parent.arguments.length === 1 && parent.arguments[0] === site;
   }
 
   // The function a call names, when it is a function declaration of the program that can take

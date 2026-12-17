@@ -416,6 +416,34 @@ test('arrays that store undefined alongside holes pass to and return from functi
   await compareStrings(t, BOTH_ACROSS, ['passed']);
 });
 
+// `sort` and `reverse` of an array with holes as values kept by a local (the array used no
+// more), iterated by a loop that leaves the array alone, spread or given to `Array.from`.
+const SORTED = `
+export function kept(): string {
+  const a = [5, , 1, , 3];
+  const b = a.sort();
+  b.push(9);
+  const c: (string | undefined)[] = ['b', , undefined, 'a'];
+  const d = c.reverse();
+  return [b.join(), String(b.length), String(4 in b), String(3 in b), JSON.stringify(d), String(1 in d), String(2 in d), String(d.indexOf(undefined))].join(' ');
+}
+export function iterated(): string {
+  const a = [5, , 1, , 3];
+  let s = '';
+  for (const x of a.reverse()) s += String(x) + ',';
+  for (const x of a.sort((p, q) => q! - p!)) s += String(x) + ';';
+  const c: (number | undefined)[] = [2, undefined, , 1];
+  for (const x of c.sort()) s += String(x) + '/';
+  const spread = [...c.reverse()];
+  const from = Array.from(a.sort());
+  return [s, a.join(), String(1 in a), c.join(), String(spread.length), String(spread[0]), from.join()].join(' ');
+}
+`;
+
+test('sort and reverse of an array with holes kept or iterated as values', async t => {
+  await compareStrings(t, SORTED, ['kept', 'iterated']);
+});
+
 test('arrays with holes outside the exact forms fail at conversion', async t => {
   const holey = 'const a: number[] = []; a[a.length + 1] = 2;';
   await rejects(t, [
@@ -443,8 +471,9 @@ test('arrays with holes outside the exact forms fail at conversion', async t => 
       /find of an array that stores both holes and undefined cannot take the array as an argument/u],
     ['find over defined elements', `export function g(): string { ${holey} return String(a.find((x) => x > 1)); }`,
       /find visits the holes of an array as undefined/u],
-    ['sorted as a value kept', 'export function g(): string { const a = [3, , 1]; const b = a.sort(); return b.join(); }', /can be sorted as a value only to read the result at once/u],
-    ['reversed as a value iterated', 'export function g(): string { const a = [3, , 1]; let s = \'\'; for (const x of a.reverse()) s += x; return s; }', /can be reversed as a value only to read the result at once/u],
+    ['sorted as a value kept while the array is still used', 'export function g(): string { const a = [3, , 1]; const b = a.sort(); return b.join() + a.length; }', /can be sorted as a value only to read the result at once/u],
+    ['sorted as a value kept in a loop', 'export function g(): string { const a = [3, , 1]; let s = \'\'; for (let i = 0; i < 2; i++) { const b = a.sort(); s += b.join(); } return s; }', /can be sorted as a value only/u],
+    ['reversed as a value iterated by a loop that uses it', 'export function g(): string { const a = [3, , 1]; let s = \'\'; for (const x of a.reverse()) s += String(x) + a.length; return s; }', /can be reversed as a value only to read the result at once/u],
     ['assigned again', 'export function g(): string { let a = [3, , 1]; a = [1]; return a.join(); }', /cannot be assigned again/u],
     ['spread into a dense array', `export function g(): string { ${holey} const b: number[] = [...a]; return b.join(); }`, /unsupported/u],
   ]);
