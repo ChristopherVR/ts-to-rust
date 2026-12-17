@@ -37808,17 +37808,88 @@ pub mod __tsr_host_fs {
         }
     }
 
-    fn failure(code: (&str, &str), syscall: &str, path: Option<&str>) -> Error {
-        let (code, description) = code;
-        let message = match path {
-            Some(path) => ::std::format!("{code}: {description}, {syscall} '{}'", shown(path)),
-            None => ::std::format!("{code}: {description}, {syscall}"),
+    /// libuv's (negative) error number of a code, as Node.js's `error.errno` gives it.
+    fn errno(code: &str) -> f64 {
+        // Windows, macOS and other systems (Linux's numbers).
+        let (windows, mac, other) = match code {
+            "ENOENT" => (-4058, -2, -2),
+            "EEXIST" => (-4075, -17, -17),
+            "ENOTDIR" => (-4052, -20, -20),
+            "EISDIR" => (-4068, -21, -21),
+            "ENOTEMPTY" => (-4051, -66, -39),
+            "EBUSY" => (-4082, -16, -16),
+            "ENAMETOOLONG" => (-4064, -63, -36),
+            "EPERM" => (-4048, -1, -1),
+            "EACCES" => (-4092, -13, -13),
+            _ => ::std::unreachable!("an error code without a libuv number: {code}"),
         };
-        Error::new("Error", message.encode_utf16().collect())
+        f64::from(if cfg!(windows) {
+            windows
+        } else if cfg!(target_vendor = "apple") {
+            mac
+        } else {
+            other
+        })
     }
 
-    fn io_failure(error: &::std::io::Error, syscall: &str, path: &str) -> Error {
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    /// Node.js's error for a failed system call on `path` (and `dest`): `errno`, `code`,
+    /// `syscall`, `path` and `dest` are its own properties.
+    fn system_failure(code: (&str, &str), syscall: &'static str, path: Option<&str>, dest: Option<&str>) -> Error {
+        use super::__tsr_error::Property;
+        let (code, description) = code;
+        let path = path.map(shown);
+        let dest = dest.map(shown);
+        let message = match (&path, &dest) {
+            (Some(path), Some(dest)) => ::std::format!("{code}: {description}, {syscall} '{path}' -> '{dest}'"),
+            (Some(path), None) => ::std::format!("{code}: {description}, {syscall} '{path}'"),
+            _ => ::std::format!("{code}: {description}, {syscall}"),
+        };
+        let mut properties = ::std::vec![
+            ("errno", Property::Number(errno(code))),
+            ("code", Property::Text(units(code))),
+            ("syscall", Property::Text(units(syscall))),
+        ];
+        if let Some(path) = path {
+            properties.push(("path", Property::Text(units(&path))));
+        }
+        if let Some(dest) = dest {
+            properties.push(("dest", Property::Text(units(&dest))));
+        }
+        Error::system("Error", units(&message), code, false, properties)
+    }
+
+    fn failure(code: (&str, &str), syscall: &'static str, path: Option<&str>) -> Error {
+        system_failure(code, syscall, path, None)
+    }
+
+    fn io_failure(error: &::std::io::Error, syscall: &'static str, path: &str) -> Error {
         failure(code(error), syscall, Some(path))
+    }
+
+    /// Node.js's `SystemError` of `rm` on a directory without `recursive`.
+    fn rm_directory(path: &str) -> Error {
+        use super::__tsr_error::Property;
+        // POSIX's EISDIR on every system, and the path as given.
+        let message = ::std::format!("Path is a directory: rm returned EISDIR (is a directory) {path}");
+        let info = ::std::vec![
+            ("code", Property::Text(units("EISDIR"))),
+            ("message", Property::Text(units("is a directory"))),
+            ("path", Property::Text(units(path))),
+            ("syscall", Property::Text(units("rm"))),
+            ("errno", Property::Number(21.0)),
+        ];
+        let properties = ::std::vec![
+            ("code", Property::Text(units("ERR_FS_EISDIR"))),
+            ("info", Property::Object(info)),
+            ("errno", Property::Number(21.0)),
+            ("syscall", Property::Text(units("rm"))),
+            ("path", Property::Text(units(path))),
+        ];
+        Error::system("SystemError", units(&message), "ERR_FS_EISDIR", true, properties)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -37940,7 +38011,20 @@ pub mod __tsr_host_fs {
             };
             let name = field("name").unwrap_or_else(|| String::from("Error"));
             let message = field("message").unwrap_or_else(|| error.as_string().unwrap_or_default());
-            Error::new(&name, message.encode_utf16().collect())
+            let Some(code) = field("code") else {
+                return Error::new(&name, message.encode_utf16().collect());
+            };
+            // A system error's own properties, in Node.js's order.
+            let mut properties = Vec::new();
+            for key in ["errno", "code", "syscall", "path", "dest"] {
+                let value = Reflect::get(&error, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED);
+                if let Some(number) = value.as_f64() {
+                    properties.push((key, super::super::__tsr_error::Property::Number(number)));
+                } else if let Some(text) = value.as_string() {
+                    properties.push((key, super::super::__tsr_error::Property::Text(text.encode_utf16().collect())));
+                }
+            }
+            Error::system(&name, message.encode_utf16().collect(), &code, name != "Error", properties)
         }
 
         /// `fs[name](...args)`.
@@ -38127,11 +38211,7 @@ pub mod __tsr_host_fs {
             Ok(meta) => {
                 if meta.is_dir() {
                     if !recursive {
-                        return Err(failure(
-                            ("ERR_FS_EISDIR", "Path is a directory"),
-                            "rm",
-                            Some(path),
-                        ));
+                        return Err(rm_directory(path));
                     }
                     ::std::fs::remove_dir_all(path).map_err(|error| io_failure(&error, "rm", path))
                 } else {
@@ -38145,14 +38225,16 @@ pub mod __tsr_host_fs {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn rename_entry(old_path: &str, new_path: &str) -> Result<(), Error> {
-        ::std::fs::rename(old_path, new_path).map_err(|error| io_failure(&error, "rename", old_path))
+        ::std::fs::rename(old_path, new_path).map_err(|error| {
+            system_failure(code(&error), "rename", Some(old_path), Some(new_path))
+        })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn copy_entry(src: &str, dest: &str) -> Result<(), Error> {
         ::std::fs::copy(src, dest)
             .map(|_| ())
-            .map_err(|error| io_failure(&error, "copyfile", src))
+            .map_err(|error| system_failure(code(&error), "copyfile", Some(src), Some(dest)))
     }
 
     /// `appendFileSync(path, text)`.
@@ -38754,6 +38836,26 @@ pub mod __tsr_dyn {
         }
     }
 
+    /// A Node.js error's own property value (`error.code`, `error.errno`, ...).
+    fn reason_property(property: &super::__tsr_error::Property) -> Value {
+        use super::__tsr_error::Property;
+        match property {
+            Property::Text(text) => Value::Text(text.clone()),
+            Property::Number(number) => Value::Number(*number),
+            Property::Object(entries) => {
+                Value::object(entries.iter().map(|(key, value)| (units(key), reason_property(value))).collect())
+            }
+        }
+    }
+
+    /// The own enumerable properties of a caught error (Node.js's `code`, `errno`, ...).
+    fn reason_properties(reason: &Thrown) -> Vec<(Vec<u16>, Value)> {
+        if reason.reason().is_some() {
+            return Vec::new();
+        }
+        reason.own_properties().iter().map(|(key, value)| (units(key), reason_property(value))).collect()
+    }
+
     impl Value {
         pub fn reason_field(&self, name: &str) -> Option<Vec<u16>> {
             match self.get(&units(name)).ok()? {
@@ -39068,6 +39170,7 @@ pub mod __tsr_dyn {
                         if is(key, "message") { return Ok(Self::Text(reason.message.clone())); }
                         if is(key, "name") { return Ok(Self::Text(reason.name.clone())); }
                         if is(key, "code") && reason.is_dom_exception() { return Ok(Self::Number(reason.dom_code())); }
+                        if let Some(property) = reason.own_property(key) { return Ok(reason_property(property)); }
                     }
                 }
                 Self::Function(row) => {
@@ -39207,7 +39310,7 @@ pub mod __tsr_dyn {
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
                 Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
-                    || is(key, "code") && reason.is_dom_exception(),
+                    || is(key, "code") && reason.is_dom_exception() || reason.own_property(key).is_some(),
                 _ => {
                     return Err(type_error(joined(&[
                         &units("Cannot use 'in' operator to search for '"),
@@ -39235,7 +39338,8 @@ pub mod __tsr_dyn {
                 }
                 Self::Text(text) => self.text_own(text, key),
                 Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack")
-                    || is(key, "message") && !reason.is_dom_exception() && !reason.message.is_empty()),
+                    || is(key, "message") && !reason.is_dom_exception() && !reason.message.is_empty()
+                    || reason.own_property(key).is_some()),
                 Self::Function(row) => {
                     is(key, "name") || is(key, "length") || BUILTINS[*row as usize].2.is_empty() && is(key, "prototype")
                 }
@@ -39291,6 +39395,46 @@ pub mod __tsr_dyn {
         }
 
         /// `value.constructor === Object` (`Array`, `String`, `Number`, `Boolean`).
+        /// `value.constructor.name`: the name of the built-in constructor of a caught value that
+        /// is not an object of a compiled class (Node.js's for its errors), or of an object's
+        /// own `constructor` property.
+        pub fn constructor_name(&self) -> Result<Value, Thrown> {
+            use super::__tsr_error::Primitive;
+            let constructor = units("constructor");
+            let name = match self {
+                Self::Undefined | Self::Null => return self.get(&constructor),
+                Self::Object(object) => match read(object).get(&constructor).cloned() {
+                    Some(own) => return own.get(&units("name")),
+                    None => "Object",
+                },
+                Self::Array(array) => match read(&array.properties).get(&constructor).cloned() {
+                    Some(own) => return own.get(&units("name")),
+                    None => "Array",
+                },
+                Self::Text(_) => "String",
+                Self::Number(_) => "Number",
+                Self::Bool(_) => "Boolean",
+                Self::Function(_) => "Function",
+                Self::Reason(reason) => match reason.reason() {
+                    Some(Primitive::BigInt) => "BigInt",
+                    Some(Primitive::Symbol(_)) => "Symbol",
+                    None if reason.is_dom_exception() => "DOMException",
+                    None => return Ok(Value::Text(reason.name.clone())),
+                    Some(_) => panic!("the constructor of this caught value is not modelled"),
+                },
+            };
+            Ok(Value::Text(units(name)))
+        }
+
+        /// `value[key]()` where the front end knows the property is no compiled method: the
+        /// `TypeError` V8 throws (`e.describe is not a function`), after reading the property.
+        pub fn call_missing(&self, key: &[u16], callee: Option<&str>) -> Result<Value, Thrown> {
+            match self.get(key)? {
+                Value::Function(_) => panic!("calling the built-in method {:?} of a caught value is unsupported", lossy(key)),
+                _ => Err(not_function(callee)),
+            }
+        }
+
         pub fn constructor_is(&self, name: &str) -> Result<bool, Thrown> {
             // A function's constructor is `Function`, none of the names compared with.
             if let Self::Function(_) = self {
@@ -39342,7 +39486,8 @@ pub mod __tsr_dyn {
                     .map(|(index, &unit)| (number_text(index as f64), Value::Text(::std::vec![unit])))
                     .collect(),
                 Self::Undefined | Self::Null => return Err(not_object()),
-                Self::Bool(_) | Self::Number(_) | Self::Function(_) | Self::Reason(_) => Vec::new(),
+                Self::Reason(reason) => reason_properties(reason),
+                Self::Bool(_) | Self::Number(_) | Self::Function(_) => Vec::new(),
             })
         }
 
@@ -39843,6 +39988,13 @@ pub mod __tsr_dyn {
             let value = match self.replacer.as_mut() {
                 Some(replacer) => replacer(holder.clone(), &key.text(), value)?,
                 None => value,
+            };
+            // A Node.js error serializes its own enumerable properties (`code`, `errno`, ...).
+            let value = match &value {
+                Value::Reason(reason) if !reason.own_properties().is_empty() && reason.reason().is_none() => {
+                    Value::object(reason_properties(reason))
+                }
+                _ => value,
             };
             match &value {
                 Value::Undefined | Value::Function(_) => return Ok(false),
@@ -40447,9 +40599,23 @@ pub mod __tsr_error {
     // DOMException accepts arbitrary names, including the names of built-in errors.
     struct DomException;
 
-    // The code of one of Node.js's internal errors (`ERR_INVALID_STATE`), which its `toString`
-    // shows after the name: `TypeError [ERR_INVALID_STATE]: Invalid state: ...`.
-    struct NodeCode(&'static str);
+    /// The code of one of Node.js's errors and its own enumerable properties, in Node.js's
+    /// order: an internal error's `code` (`ERR_INVALID_STATE`, which its `toString` shows after
+    /// the name: `TypeError [ERR_INVALID_STATE]: Invalid state: ...`), or a system error's
+    /// `errno`, `code`, `syscall`, `path` and `dest` (whose `toString` is `Error: <message>`).
+    struct NodeCode {
+        code: ::std::string::String,
+        tagged: bool,
+        properties: ::std::vec::Vec<(&'static str, Property)>,
+    }
+
+    /// An own property value of one of Node.js's errors.
+    #[derive(Clone)]
+    pub enum Property {
+        Text(::std::vec::Vec<u16>),
+        Number(f64),
+        Object(::std::vec::Vec<(&'static str, Property)>),
+    }
 
     /// A thrown JavaScript error: its name and message (UTF-16) when it was thrown and, for an
     /// instance of a class extending `Error`, the thrown object itself.
@@ -40750,8 +40916,34 @@ pub mod __tsr_error {
         }
 
         /// One of Node.js's internal errors: a built-in error with a code.
-        pub fn coded(name: &str, code: &'static str, message: ::std::vec::Vec<u16>) -> Self {
-            Self::object(name.encode_utf16().collect(), message, NodeCode(code))
+        pub fn coded(name: &str, code: &str, message: ::std::vec::Vec<u16>) -> Self {
+            let properties = ::std::vec![("code", Property::Text(code.encode_utf16().collect()))];
+            Self::object(name.encode_utf16().collect(), message, NodeCode { code: code.into(), tagged: true, properties })
+        }
+
+        /// One of Node.js's errors with a code and the own properties `properties` (`code`
+        /// among them); `tagged` shows the code in its `toString` (`SystemError [ERR_FS_EISDIR]: ...`).
+        pub fn system(
+            name: &str,
+            message: ::std::vec::Vec<u16>,
+            code: &str,
+            tagged: bool,
+            properties: ::std::vec::Vec<(&'static str, Property)>,
+        ) -> Self {
+            Self::object(name.encode_utf16().collect(), message, NodeCode { code: code.into(), tagged, properties })
+        }
+
+        /// The own enumerable properties of one of Node.js's errors (`code`, `errno`, ...).
+        pub fn own_properties(&self) -> &[(&'static str, Property)] {
+            match self.value.as_deref().and_then(|value| value.downcast_ref::<NodeCode>()) {
+                ::core::option::Option::Some(coded) => &coded.properties,
+                ::core::option::Option::None => &[],
+            }
+        }
+
+        /// The own property `key` of one of Node.js's errors.
+        pub fn own_property(&self, key: &[u16]) -> ::core::option::Option<&Property> {
+            self.own_properties().iter().find(|(name, _)| name.encode_utf16().eq(key.iter().copied())).map(|(_, value)| value)
         }
 
         /// An error a built-in constructor made (Node.js's internal errors included).
@@ -40762,13 +40954,13 @@ pub mod __tsr_error {
         /// `String(error)`: `Error.prototype.toString`, or Node.js's for an internal error.
         pub fn to_text(&self) -> ::std::vec::Vec<u16> {
             match self.value.as_deref().and_then(|value| value.downcast_ref::<NodeCode>()) {
-                ::core::option::Option::Some(NodeCode(code)) => {
+                ::core::option::Option::Some(NodeCode { code, tagged: true, .. }) => {
                     let mut text = self.name.clone();
                     text.extend(::std::format!(" [{code}]: ").encode_utf16());
                     text.extend_from_slice(&self.message);
                     text
                 }
-                ::core::option::Option::None => text(&self.name, &self.message),
+                _ => text(&self.name, &self.message),
             }
         }
 
@@ -40823,6 +41015,33 @@ pub mod __tsr_error {
             let mut error = Self::primitive(Primitive::Function(identity), "[Function]".encode_utf16().collect());
             error.instance = ::core::option::Option::Some(::std::sync::Arc::new(value));
             error
+        }
+
+        /// The first line Node.js prints for an unhandled rejection with this reason: `None` for an
+        /// Error (whose own line it prints) or a function, else Node.js's `UnhandledPromiseRejection`
+        /// naming the reason as its `noSideEffectsToString` does (the string itself, `#<Object>`,
+        /// `[object Array]`, or `#<Failure>` for an object of the class `Failure`).
+        pub fn rejection_line(&self) -> ::core::option::Option<::std::string::String> {
+            let reason = match self.reason() {
+                ::core::option::Option::None => {
+                    if let Some(data) = super::__tsr_dyn::data(self) {
+                        let reason = if data.is_array() { "[object Array]" } else { "\u{23}<Object>" };
+                        return ::core::option::Option::Some(::std::format!("UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"{reason}\"."));
+                    }
+                    return ::core::option::Option::None;
+                }
+                ::core::option::Option::Some(Primitive::Object(_)) => {
+                    // The class name `util.inspect` shows first.
+                    let inspected = (self.inspect?)(self.instance.as_deref()?);
+                    let text = ::std::string::String::from_utf16_lossy(&inspected);
+                    ::std::format!("\u{23}<{}>", text.split(" {").next()?)
+                }
+                ::core::option::Option::Some(Primitive::Function(_)) => return ::core::option::Option::None,
+                ::core::option::Option::Some(_) => ::std::string::String::from_utf16_lossy(&self.message),
+            };
+            ::core::option::Option::Some(::std::format!(
+                "UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"{reason}\"."
+            ))
         }
 
         /// The error with `inspect` as the `util.inspect` of its thrown object.
@@ -41457,12 +41676,24 @@ pub mod __tsr_async {
     /// (`cfg(test)`) it panics with that line instead, so a test harness reports it rather
     /// than exiting.
     fn uncaught(error: &Error) -> ! {
+        fatal(::std::format!("{error}"))
+    }
+
+    /// An unhandled rejection: Node.js's `UnhandledPromiseRejection` line for a reason that is
+    /// not an Error (see `Error::rejection_line`), else the error's own line.
+    fn unhandled_rejection(error: &Error) -> ! {
+        match error.rejection_line() {
+            ::core::option::Option::Some(line) => fatal(line),
+            ::core::option::Option::None => uncaught(error),
+        }
+    }
+
+    fn fatal(line: ::std::string::String) -> ! {
         #[cfg(test)]
-        ::std::panic!("{error}");
+        ::std::panic!("{line}");
         #[cfg(all(not(test), target_arch = "wasm32"))]
         {
             flush_warnings();
-            let line = ::std::format!("{error}");
             super::__tsr_js::write_line(line.as_bytes(), true);
             ::std::panic!("{line}")
         }
@@ -41472,7 +41703,7 @@ pub mod __tsr_async {
             // Node.js ends the lines of a fatal error with CRLF on Windows (an inspected object
             // can have several).
             let end = if ::core::cfg!(windows) { "\r\n" } else { "\n" };
-            let text = ::std::format!("{error}").replace('\n', end);
+            let text = line.replace('\n', end);
             ::std::eprint!("{text}{end}");
             ::std::process::exit(1)
         }
@@ -42675,7 +42906,7 @@ pub mod __tsr_async {
         let rejected = with_loop(|state| ::core::mem::take(&mut state.rejected));
         for promise in rejected {
             if let Some(error) = promise.unhandled() {
-                uncaught(&error);
+                unhandled_rejection(&error);
             }
         }
     }
