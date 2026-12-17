@@ -42715,6 +42715,11 @@ pub mod __tsr_async {
 
     fn add_frames(_: &mut Frames, _: Frames) {}
 
+    /// What a combinator's reaction holds: the promise it settles.
+    fn settles<U>(_: &Promise<U>) -> Frames {
+        ::core::marker::PhantomData
+    }
+
     /// Marks a suspended computation (an async function, an async generator) as polled with
     /// `waker` until `leave_waiting`.
     pub fn enter_waiting<W: ?Sized>(_: &Arc<W>, _: &Waker) {}
@@ -43587,12 +43592,16 @@ pub mod __tsr_async {
         /// Erases the value type, for `Promise.all` over promises of different types.
         pub fn erased(&self) -> Erased {
             let promise = self.clone();
-            Erased(Box::new(move |reaction| {
-                promise.subscribe(Box::new(move |outcome| {
-                    reaction(
-                        outcome.map(|value| Box::new(value) as Box<dyn ::core::any::Any + Send>),
-                    );
-                }));
+            Erased(Box::new(move |reaction, frames| {
+                promise.subscribe_with(
+                    Box::new(move |outcome| {
+                        reaction(
+                            outcome
+                                .map(|value| Box::new(value) as Box<dyn ::core::any::Any + Send>),
+                        );
+                    }),
+                    frames,
+                );
             }))
         }
 
@@ -43603,10 +43612,11 @@ pub mod __tsr_async {
             map: impl FnOnce(Result<T, Error>) -> R + Send + 'static,
         ) -> Erased {
             let promise = self.clone();
-            Erased(Box::new(move |reaction| {
-                promise.subscribe(Box::new(move |outcome| {
-                    reaction(Ok(Box::new(map(outcome))))
-                }));
+            Erased(Box::new(move |reaction, frames| {
+                promise.subscribe_with(
+                    Box::new(move |outcome| reaction(Ok(Box::new(map(outcome))))),
+                    frames,
+                );
             }))
         }
 
@@ -43678,8 +43688,9 @@ pub mod __tsr_async {
     /// What runs when an erased promise settles.
     type AnyReaction = Box<dyn FnOnce(Result<AnyValue, Error>) + Send>;
 
-    /// A promise of any value type, for combinators over promises of different types.
-    pub struct Erased(Box<dyn FnOnce(AnyReaction) + Send>);
+    /// A promise of any value type, for combinators over promises of different types: it
+    /// subscribes a reaction, with what the reaction holds that the cycle collector traces.
+    pub struct Erased(Box<dyn FnOnce(AnyReaction, Frames) + Send>);
 
     /// The `index`th value of a `Promise.all` result over erased promises.
     pub fn take<T: 'static>(values: &mut [Option<AnyValue>], index: usize) -> T {
@@ -43754,13 +43765,17 @@ pub mod __tsr_async {
             lock(&gather).remaining += 1;
             let gather = Arc::clone(&gather);
             let result = result.clone();
-            (promise.0)(Box::new(move |outcome| match outcome {
-                Ok(value) => {
-                    lock(&gather).values[index] = Some(value);
-                    gathered(&gather, &result);
-                }
-                Err(error) => result.reject(error),
-            }));
+            let frames = settles(&result);
+            (promise.0)(
+                Box::new(move |outcome| match outcome {
+                    Ok(value) => {
+                        lock(&gather).values[index] = Some(value);
+                        gathered(&gather, &result);
+                    }
+                    Err(error) => result.reject(error),
+                }),
+                frames,
+            );
         }
         gathered(&gather, &result);
         result
@@ -43771,7 +43786,8 @@ pub mod __tsr_async {
         let result = Promise::pending();
         for promise in promises {
             let target = result.clone();
-            promise.subscribe(Box::new(move |outcome| target.complete(outcome)));
+            let frames = settles(&target);
+            promise.subscribe_with(Box::new(move |outcome| target.complete(outcome)), frames);
         }
         result
     }
@@ -43791,17 +43807,21 @@ pub mod __tsr_async {
             *lock(&remaining) += 1;
             let target = result.clone();
             let remaining = Arc::clone(&remaining);
-            promise.subscribe(Box::new(move |outcome| match outcome {
-                Ok(value) => target.resolve_value(value),
-                Err(_) => {
-                    let mut left = lock(&remaining);
-                    *left -= 1;
-                    if *left == 0 {
-                        drop(left);
-                        target.reject(aggregate());
+            let frames = settles(&target);
+            promise.subscribe_with(
+                Box::new(move |outcome| match outcome {
+                    Ok(value) => target.resolve_value(value),
+                    Err(_) => {
+                        let mut left = lock(&remaining);
+                        *left -= 1;
+                        if *left == 0 {
+                            drop(left);
+                            target.reject(aggregate());
+                        }
                     }
-                }
-            }));
+                }),
+                frames,
+            );
         }
         let mut left = lock(&remaining);
         *left -= 1;

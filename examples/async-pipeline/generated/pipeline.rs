@@ -1052,11 +1052,50 @@ pub mod __tsr_object {
     struct FrameBox<S> {
         value: S,
         trace: fn(&S, &mut Tracer),
+        /// The locals the body moved out of its future while it is suspended (see `spill`).
+        spilled: Mutex<Option<Arc<dyn Traced>>>,
     }
 
     impl<S: Send + Sync> Traced for FrameBox<S> {
         fn trace(&self, tracer: &mut Tracer) {
             (self.trace)(&self.value, tracer);
+            // A busy lock: the body is moving its locals; they count as held from outside.
+            if let Ok(spilled) = self.spilled.try_lock()
+                && let Some(spilled) = &*spilled
+            {
+                spilled.trace(tracer);
+            }
+        }
+    }
+
+    /// The locals a body keeps across one `await` or `yield` (see `Frame::spill`).
+    struct SpillCell<V> {
+        value: Mutex<Option<V>>,
+        trace: fn(&V, &mut Tracer),
+    }
+
+    impl<V: Send> Traced for SpillCell<V> {
+        fn trace(&self, tracer: &mut Tracer) {
+            if let Ok(value) = self.value.try_lock()
+                && let Some(value) = &*value
+            {
+                (self.trace)(value, tracer);
+            }
+        }
+    }
+
+    /// Locals moved into a frame for one suspension (see `Frame::spill`).
+    pub struct Spill<V>(Arc<SpillCell<V>>);
+
+    impl<V> Spill<V> {
+        /// Gives the locals back to the body that resumed.
+        pub fn restore(self) -> V {
+            self.0
+                .value
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .expect("spilled locals are restored once")
         }
     }
 
@@ -1071,7 +1110,30 @@ pub mod __tsr_object {
 
     impl<S: Send + Sync + 'static> Frame<S> {
         pub fn new(value: S, trace: fn(&S, &mut Tracer)) -> Self {
-            Self(Arc::new(FrameBox { value, trace }))
+            Self(Arc::new(FrameBox {
+                value,
+                trace,
+                spilled: Mutex::new(None),
+            }))
+        }
+
+        /// Moves the locals a suspending body keeps across an `await` or a `yield` out of its
+        /// future and into the frame, which its holder traces, until `Spill::restore`. A body
+        /// suspends at one point at a time, so the frame holds one set of spilled locals.
+        pub fn spill<V: Send + 'static>(&self, value: V, trace: fn(&V, &mut Tracer)) -> Spill<V> {
+            let cell = Arc::new(SpillCell {
+                value: Mutex::new(Some(value)),
+                trace,
+            });
+            let traced: Arc<dyn Traced> = cell.clone();
+            let previous = self
+                .0
+                .spilled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(traced);
+            drop(previous);
+            Spill(cell)
         }
 
         #[inline]
@@ -1488,9 +1550,10 @@ pub mod __tsr_async {
     // follows its fulfilled value. A pending promise also passes what its reactions hold that
     // the collector can see: the frames of `then` and `finally` callbacks (the values they
     // captured), the promise a `then` settles, and the async function an `await` resumes,
-    // itself a node that passes its captured values and the promise it settles. Everything else
-    // (other reactions, observers, a rejection, an async function's locals) stays untraced, so
-    // the objects it reaches count as held from outside.
+    // itself a node that passes its captured values (with the locals it moved into its frame
+    // while it waits) and the promise it settles, and a combinator's reaction passes the promise
+    // the combinator settles. Everything else (other reactions, observers, a rejection, what a
+    // combinator gathered) stays untraced, so the objects it reaches count as held from outside.
 
     /// What one reaction of a pending promise holds that the collector traces.
     enum Held {
@@ -1552,6 +1615,13 @@ pub mod __tsr_async {
         frames.extend(more);
     }
 
+    /// What a combinator's reaction (`Promise.all`, `race`, `any`, `allSettled`) holds that the
+    /// collector traces: the promise it settles, which it holds once. What the combinator
+    /// gathered so far stays untraced.
+    fn settles<U: Clone + Send + 'static>(promise: &Promise<U>) -> Frames {
+        ::std::vec![held_promise(promise)]
+    }
+
     fn trace_held(held: &[Held], tracer: &mut super::__tsr_object::Tracer) {
         for held in held {
             match held {
@@ -1567,6 +1637,9 @@ pub mod __tsr_async {
     }
 
     fn held_promise<U: Clone + Send + 'static>(promise: &Promise<U>) -> Held {
+        // A collection may find it alive through another handle: dropping that one makes it a
+        // candidate again, as for a promise a traced value holds.
+        let _ = promise.0.rebuffer.set(rebuffer::<U>);
         let node: ::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync> =
             Arc::downgrade(&promise.0) as ::std::sync::Weak<Shared<U>>;
         Held::Node(node)
@@ -1655,6 +1728,7 @@ pub mod __tsr_async {
     }
 
     fn task_target<T: Clone + Send + 'static>(promise: &Promise<T>) -> Settles {
+        let _ = promise.0.rebuffer.set(rebuffer::<T>);
         Arc::downgrade(&promise.0) as ::std::sync::Weak<Shared<T>>
     }
 
@@ -1803,7 +1877,18 @@ pub mod __tsr_async {
 
     fn rebuffer<T: Clone + Send + 'static>(node: &Arc<Shared<T>>) {
         use super::__tsr_object::Erased as _;
-        if Arc::strong_count(node) > 1 && node.buffer_once() {
+        // A settled promise whose value the collector does not trace leads nowhere: as a
+        // candidate it would only be found alive, and lose its turn before what holds it
+        // (traced later in the same collection) could give it a hook.
+        let leads = match node.inner.try_lock() {
+            Ok(inner) => match inner.state {
+                State::Pending(_) => true,
+                State::Fulfilled(_) => inner.hook.is_some(),
+                State::Rejected(_) => false,
+            },
+            Err(_) => true,
+        };
+        if leads && Arc::strong_count(node) > 1 && node.buffer_once() {
             let node: Arc<dyn super::__tsr_object::Erased> = node.clone();
             super::__tsr_object::candidate(Arc::downgrade(&node));
         }
@@ -2723,12 +2808,16 @@ pub mod __tsr_async {
         /// Erases the value type, for `Promise.all` over promises of different types.
         pub fn erased(&self) -> Erased {
             let promise = self.clone();
-            Erased(Box::new(move |reaction| {
-                promise.subscribe(Box::new(move |outcome| {
-                    reaction(
-                        outcome.map(|value| Box::new(value) as Box<dyn ::core::any::Any + Send>),
-                    );
-                }));
+            Erased(Box::new(move |reaction, frames| {
+                promise.subscribe_with(
+                    Box::new(move |outcome| {
+                        reaction(
+                            outcome
+                                .map(|value| Box::new(value) as Box<dyn ::core::any::Any + Send>),
+                        );
+                    }),
+                    frames,
+                );
             }))
         }
 
@@ -2739,10 +2828,11 @@ pub mod __tsr_async {
             map: impl FnOnce(Result<T, Error>) -> R + Send + 'static,
         ) -> Erased {
             let promise = self.clone();
-            Erased(Box::new(move |reaction| {
-                promise.subscribe(Box::new(move |outcome| {
-                    reaction(Ok(Box::new(map(outcome))))
-                }));
+            Erased(Box::new(move |reaction, frames| {
+                promise.subscribe_with(
+                    Box::new(move |outcome| reaction(Ok(Box::new(map(outcome))))),
+                    frames,
+                );
             }))
         }
 
@@ -2814,8 +2904,9 @@ pub mod __tsr_async {
     /// What runs when an erased promise settles.
     type AnyReaction = Box<dyn FnOnce(Result<AnyValue, Error>) + Send>;
 
-    /// A promise of any value type, for combinators over promises of different types.
-    pub struct Erased(Box<dyn FnOnce(AnyReaction) + Send>);
+    /// A promise of any value type, for combinators over promises of different types: it
+    /// subscribes a reaction, with what the reaction holds that the cycle collector traces.
+    pub struct Erased(Box<dyn FnOnce(AnyReaction, Frames) + Send>);
 
     /// The `index`th value of a `Promise.all` result over erased promises.
     pub fn take<T: 'static>(values: &mut [Option<AnyValue>], index: usize) -> T {
@@ -2890,13 +2981,17 @@ pub mod __tsr_async {
             lock(&gather).remaining += 1;
             let gather = Arc::clone(&gather);
             let result = result.clone();
-            (promise.0)(Box::new(move |outcome| match outcome {
-                Ok(value) => {
-                    lock(&gather).values[index] = Some(value);
-                    gathered(&gather, &result);
-                }
-                Err(error) => result.reject(error),
-            }));
+            let frames = settles(&result);
+            (promise.0)(
+                Box::new(move |outcome| match outcome {
+                    Ok(value) => {
+                        lock(&gather).values[index] = Some(value);
+                        gathered(&gather, &result);
+                    }
+                    Err(error) => result.reject(error),
+                }),
+                frames,
+            );
         }
         gathered(&gather, &result);
         result
@@ -2907,7 +3002,8 @@ pub mod __tsr_async {
         let result = Promise::pending();
         for promise in promises {
             let target = result.clone();
-            promise.subscribe(Box::new(move |outcome| target.complete(outcome)));
+            let frames = settles(&target);
+            promise.subscribe_with(Box::new(move |outcome| target.complete(outcome)), frames);
         }
         result
     }
@@ -2927,17 +3023,21 @@ pub mod __tsr_async {
             *lock(&remaining) += 1;
             let target = result.clone();
             let remaining = Arc::clone(&remaining);
-            promise.subscribe(Box::new(move |outcome| match outcome {
-                Ok(value) => target.resolve_value(value),
-                Err(_) => {
-                    let mut left = lock(&remaining);
-                    *left -= 1;
-                    if *left == 0 {
-                        drop(left);
-                        target.reject(aggregate());
+            let frames = settles(&target);
+            promise.subscribe_with(
+                Box::new(move |outcome| match outcome {
+                    Ok(value) => target.resolve_value(value),
+                    Err(_) => {
+                        let mut left = lock(&remaining);
+                        *left -= 1;
+                        if *left == 0 {
+                            drop(left);
+                            target.reject(aggregate());
+                        }
                     }
-                }
-            }));
+                }),
+                frames,
+            );
         }
         let mut left = lock(&remaining);
         *left -= 1;

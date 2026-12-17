@@ -6901,11 +6901,50 @@ pub mod __tsr_object {
     struct FrameBox<S> {
         value: S,
         trace: fn(&S, &mut Tracer),
+        /// The locals the body moved out of its future while it is suspended (see `spill`).
+        spilled: Mutex<Option<Arc<dyn Traced>>>,
     }
 
     impl<S: Send + Sync> Traced for FrameBox<S> {
         fn trace(&self, tracer: &mut Tracer) {
             (self.trace)(&self.value, tracer);
+            // A busy lock: the body is moving its locals; they count as held from outside.
+            if let Ok(spilled) = self.spilled.try_lock()
+                && let Some(spilled) = &*spilled
+            {
+                spilled.trace(tracer);
+            }
+        }
+    }
+
+    /// The locals a body keeps across one `await` or `yield` (see `Frame::spill`).
+    struct SpillCell<V> {
+        value: Mutex<Option<V>>,
+        trace: fn(&V, &mut Tracer),
+    }
+
+    impl<V: Send> Traced for SpillCell<V> {
+        fn trace(&self, tracer: &mut Tracer) {
+            if let Ok(value) = self.value.try_lock()
+                && let Some(value) = &*value
+            {
+                (self.trace)(value, tracer);
+            }
+        }
+    }
+
+    /// Locals moved into a frame for one suspension (see `Frame::spill`).
+    pub struct Spill<V>(Arc<SpillCell<V>>);
+
+    impl<V> Spill<V> {
+        /// Gives the locals back to the body that resumed.
+        pub fn restore(self) -> V {
+            self.0
+                .value
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .expect("spilled locals are restored once")
         }
     }
 
@@ -6920,7 +6959,30 @@ pub mod __tsr_object {
 
     impl<S: Send + Sync + 'static> Frame<S> {
         pub fn new(value: S, trace: fn(&S, &mut Tracer)) -> Self {
-            Self(Arc::new(FrameBox { value, trace }))
+            Self(Arc::new(FrameBox {
+                value,
+                trace,
+                spilled: Mutex::new(None),
+            }))
+        }
+
+        /// Moves the locals a suspending body keeps across an `await` or a `yield` out of its
+        /// future and into the frame, which its holder traces, until `Spill::restore`. A body
+        /// suspends at one point at a time, so the frame holds one set of spilled locals.
+        pub fn spill<V: Send + 'static>(&self, value: V, trace: fn(&V, &mut Tracer)) -> Spill<V> {
+            let cell = Arc::new(SpillCell {
+                value: Mutex::new(Some(value)),
+                trace,
+            });
+            let traced: Arc<dyn Traced> = cell.clone();
+            let previous = self
+                .0
+                .spilled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(traced);
+            drop(previous);
+            Spill(cell)
         }
 
         #[inline]
