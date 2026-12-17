@@ -1442,7 +1442,7 @@ impl<'m> Emitter<'m> {
                         | (Mutation::SpliceSpread, 2) => ty,
                         (Mutation::PushLength | Mutation::Unshift, _)
                         | (Mutation::Fill, 0)
-                        | (Mutation::SetIndex, 1) => element,
+                        | (Mutation::SetIndex | Mutation::HoleSet, 1) => element,
                         (Mutation::Splice, 1) => Scalar::Bool,
                         (Mutation::Splice, index) if index > 2 => element,
                         _ => Scalar::F64,
@@ -1546,6 +1546,24 @@ impl<'m> Emitter<'m> {
                             "let length = {length}; if length >= 0.0 && length.fract() == 0.0 && length <= v.len() as f64 {{ v.truncate(length as usize); }} else {{ ::core::panic!(\"a length that is greater than the array's (holes) or not an array length is unsupported\") }}"
                         ),
                     ),
+                    (Mutation::HoleSet, [index, value]) => (
+                        Scalar::Void,
+                        format!(
+                            "let index = {index}; if index >= 0.0 && index.fract() == 0.0 && index < 4294967295.0 {{ let index = index as usize; if index >= v.len() {{ v.resize_with(index + 1, || ::core::option::Option::None); }} v[index] = {value}; }} else {{ ::core::panic!(\"an element write at an index that is not an array index is unsupported\") }}"
+                        ),
+                    ),
+                    (Mutation::HoleLength, [length]) => (
+                        Scalar::Void,
+                        format!(
+                            "let length = {length}; if length >= 0.0 && length.fract() == 0.0 && length < 4294967296.0 {{ v.resize_with(length as usize, || ::core::option::Option::None); }} else {{ ::core::panic!(\"an invalid array length\") }}"
+                        ),
+                    ),
+                    (Mutation::HoleDelete, [index]) => (
+                        Scalar::Void,
+                        format!(
+                            "let index = {index}; if index >= 0.0 && index.fract() == 0.0 && index < v.len() as f64 {{ v[index as usize] = ::core::option::Option::None; }}"
+                        ),
+                    ),
                     _ => return invalid("unsupported in-place array change"),
                 };
                 let closure = match &place.accessor {
@@ -1593,6 +1611,9 @@ impl<'m> Emitter<'m> {
                 | Mutation::CopyWithin
                 | Mutation::SetIndex
                 | Mutation::SetLength
+                | Mutation::HoleSet
+                | Mutation::HoleLength
+                | Mutation::HoleDelete
         )
     }
 

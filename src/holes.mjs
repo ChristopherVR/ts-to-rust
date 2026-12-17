@@ -22,6 +22,11 @@
 // declares at module level (`prepare` finds them all before signatures are compiled). A
 // parameter only reads the caller's array; other calls pass a dense array as a copy. Any other
 // use (storing it, aliasing it, assigning it again) fails at conversion.
+//
+// A class field or module data (a module-level array literal) that the program may leave with
+// holes is held the same way, decided from every use of it in the program; it is changed in
+// place through its field (`mutate` with the `hole*` changes of native/src/emitter/classes.rs)
+// and read where it is, and any use that would hand it on fails at conversion.
 import ts from 'typescript';
 import { createBounds } from './array-bounds.mjs';
 
@@ -259,16 +264,52 @@ export function createHoles(ctx) {
   // Whether `a.sort()` (or `reverse`) used as a value is kept where nothing can tell it from a
   // copy: it initializes a local and `a` is used no more (the local takes the sorted array), or
   // `for...of` iterates it and nothing in the loop (or a function nested anywhere) uses `a`.
+  //
+  // Either may also be kept while the array is still used when nothing changes either of them
+  // after the call: the loop only reads `a`, or neither `a` (after the call) nor the local
+  // changes, and the statement is not in a loop. The value is then a copy nothing can tell from
+  // the array itself.
   function keptSorted(call, symbol, owner) {
     const site = outermost(call);
     const parent = site.parent;
     const uses = usesOf(symbol, owner.body);
     if (uses.some(use => nested(use, owner))) return false;
     if (ts.isForOfStatement(parent) && parent.expression === site && !parent.awaitModifier) {
-      return !uses.some(use => use.pos >= parent.statement.pos && use.end <= parent.statement.end);
+      return !uses.some(use => use.pos >= parent.statement.pos && use.end <= parent.statement.end && changingUse(use));
     }
     if (!ts.isVariableDeclaration(parent) || parent.initializer !== site || !ts.isIdentifier(parent.name)) return false;
-    return usedNoMore(call, symbol, owner);
+    if (usedNoMore(call, symbol, owner)) return true;
+    for (let at = call.parent; at && at !== owner; at = at.parent) if (ts.isIterationStatement(at, false)) return false;
+    const kept = usesOf(symbolOf(parent.name), owner.body, parent.name);
+    return !uses.some(use => use.pos >= call.end && changingUse(use)) && !kept.some(use => nested(use, owner) || changingUse(use));
+  }
+  // Whether a use of an array local may change it: an element write, `delete`, a length change,
+  // a changing method, or a call that lends it to a function.
+  function changingUse(use) {
+    const parent = parentOf(use);
+    const site = outermost(use);
+    if (ts.isElementAccessExpression(parent) && outermost(parent.expression) === site) {
+      const above = outermost(parent).parent;
+      return ts.isDeleteExpression(above) || isIncrement(above)
+        || ts.isBinaryExpression(above) && above.left === outermost(parent) && ts.isAssignmentOperator(above.operatorToken.kind);
+    }
+    if (ts.isPropertyAccessExpression(parent) && outermost(parent.expression) === site) {
+      const access = outermost(parent);
+      if (parent.name.text === 'length') {
+        return isIncrement(access.parent) || ts.isBinaryExpression(access.parent) && access.parent.left === access
+          && ts.isAssignmentOperator(access.parent.operatorToken.kind);
+      }
+      return CHANGES.has(parent.name.text) || !READS.has(parent.name.text);
+    }
+    if (ts.isCallExpression(parent) && parent.arguments.some(arg => outermost(arg) === site)) {
+      if (isConsoleOutput(parent) || builtinCall(parent, 'JSON', 'stringify') || builtinCall(parent, 'Array', 'from')
+          || builtinCall(parent, 'Object', 'hasOwn')) return false;
+      const { fn } = programFunction(parent);
+      const parameter = fn?.parameters[parent.arguments.findIndex(arg => outermost(arg) === site)];
+      return !parameter || lent.has(parameter);
+    }
+    if (ts.isBinaryExpression(parent) && parent.left === site && ts.isAssignmentOperator(parent.operatorToken.kind)) return true;
+    return false;
   }
   // Whether a local of `owner` is used no more after `call`: no later use, the call not in a
   // loop, and no use in a nested function.
@@ -335,15 +376,18 @@ export function createHoles(ctx) {
           continue;
         }
         if (ts.isCallExpression(access.parent) && access.parent.expression === access && (READS.has(name) || CHANGES.has(name))) {
-          if (param && ['sort', 'reverse', 'shift'].includes(name)) unsupported(`cannot use ${name} in a function it is passed to; ${name} it where it is declared`);
           if (CHANGES.has(name)) change();
           if (name === 'push' && access.parent.arguments.some(storesUndefined)) unsupported('cannot store undefined (a hole and undefined would be told apart)');
           if (name === 'push' && access.parent.arguments.some(ts.isSpreadElement)) unsupported('cannot push spread values');
+          if ((name === 'sort' || name === 'reverse') && param && !ts.isExpressionStatement(access.parent.parent)) {
+            unsupported(`can be ${name === 'sort' ? 'sorted' : 'reversed'} only as a statement in a function it is passed to`);
+          }
           if ((name === 'sort' || name === 'reverse') && !ts.isExpressionStatement(access.parent.parent) && !sortedRead(access.parent)
-              && (param || !keptSorted(access.parent, symbolOf(use), owner))) {
+              && !keptSorted(access.parent, symbolOf(use), owner)) {
             unsupported(`can be ${name === 'sort' ? 'sorted' : 'reversed'} as a value only to read the result at once`
-              + ` (${[...SORTED_READS].join(', ')}, JSON.stringify, a spread or Array.from), to iterate it with for...of when the loop does not use the array,`
-              + ` or to initialize a local when the array is used no more (the result is the array itself, which would be shared); otherwise ${name} it as a statement first`);
+              + ` (${[...SORTED_READS].join(', ')}, JSON.stringify, a spread or Array.from), to iterate it with for...of when the loop does not change the array,`
+              + ` or to initialize a local when the array is used no more, or when neither changes afterwards and the statement is not in a loop`
+              + ` (the result is the array itself, which the two would share); otherwise ${name} it as a statement first`);
           }
           continue;
         }
@@ -379,9 +423,10 @@ export function createHoles(ctx) {
         unsupported(`cannot be returned here: ${problem}`);
       }
       if (param && ts.isReturnStatement(returned)) {
-        // A parameter that only reads its array returns a copy of it: its callers pass a fresh
-        // array or a local used no more (see `resultInfo`).
-        if (lent.has(param) || both) unsupported('cannot be returned by a function that changes it, or stores undefined in it (the caller would share it)');
+        // A parameter returns a copy of its array (changed or not): its callers pass a fresh
+        // array or a local used no more (see `checkReturnedArguments`), so nothing tells the
+        // copy from the array itself.
+        if (both) unsupported('cannot be returned when it stores undefined alongside holes');
         const problem = resultProblem(returned, owner);
         if (problem) unsupported(`cannot be returned here: ${problem}`);
         returnedParams.add(param);
@@ -463,6 +508,223 @@ export function createHoles(ctx) {
     const signature = checker.getSignatureFromDeclaration(fn);
     if (!signature || !checker.isArrayType(checker.getReturnTypeOfSignature(signature))) return 'the function must return an array type';
     return undefined;
+  }
+
+  // Arrays held in class fields (instance or static) and in module data (a module-level `const`
+  // or `let` made by an array literal): one that the program may leave with holes is held as
+  // `Vec<Option<T>>` like a local, and every use of it, wherever it is, is checked as a local's
+  // are. One the program never leaves with holes keeps the dense representation.
+  const places = new Map();
+  // The array literals and `new Array(n)` calls that initialize or replace a field with holes.
+  const placeValues = new Map();
+  // The class field (`this.items`, `box.items`, `Box.items`) or module data (`ITEMS`) an
+  // expression reads, if it is one.
+  function placeDeclaration(node) {
+    node = stripParens(node);
+    if (ts.isIdentifier(node)) {
+      let symbol = checker.getSymbolAtLocation(node);
+      if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+      const decl = symbol?.valueDeclaration;
+      return decl && moduleArray(decl) ? decl : undefined;
+    }
+    if (!ts.isPropertyAccessExpression(node) || node.questionDotToken) return undefined;
+    const symbol = checker.getSymbolAtLocation(node.name);
+    const declarations = symbol?.declarations ?? [];
+    const decl = declarations[0];
+    return declarations.length === 1 && ts.isPropertyDeclaration(decl) && ts.isClassLike(decl.parent) ? decl : undefined;
+  }
+  // A module-level `const` or `let` made by an array literal.
+  const moduleArray = decl => ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && Boolean(decl.initializer)
+    && ts.isVariableDeclarationList(decl.parent) && Boolean(decl.parent.flags & ts.NodeFlags.BlockScoped)
+    && !(decl.parent.flags & ts.NodeFlags.Using) && ts.isVariableStatement(decl.parent.parent) && ts.isSourceFile(decl.parent.parent.parent)
+    && ts.isArrayLiteralExpression(stripParens(ctx.stripAssertions(decl.initializer)));
+  // What a field of an array with holes holds, or undefined.
+  function placeDeclared(decl) {
+    if (places.has(decl)) return places.get(decl);
+    places.set(decl, undefined);
+    const info = analyzePlace(decl);
+    places.set(decl, info);
+    return info;
+  }
+  function analyzePlace(decl) {
+    if (fromPackage(decl) || decl.getSourceFile().isDeclarationFile || !ts.isPropertyDeclaration(decl) && !moduleArray(decl)) return undefined;
+    if (!ts.isIdentifier(decl.name) && !ts.isPrivateIdentifier(decl.name)) return undefined;
+    // (Generic classes are analyzed for each instance.)
+    if (decl.parent.typeParameters?.length) return undefined;
+    const data = ts.isVariableDeclaration(decl);
+    const symbol = checker.getSymbolAtLocation(decl.name);
+    const declaredType = symbol && checker.getTypeOfSymbol(symbol);
+    if (!declaredType || !checker.isArrayType(declaredType) || decl.questionToken) return undefined;
+    const sites = [];
+    const others = [];
+    for (const file of ctx.sourceFiles()) {
+      if (file.isDeclarationFile || /[\\/]node_modules[\\/]/u.test(file.fileName)) continue;
+      (function scan(node) {
+        let target = (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) && node !== decl.name && checker.getSymbolAtLocation(node);
+        if (target && target.flags & ts.SymbolFlags.Alias && data) target = checker.getAliasedSymbol(target);
+        if (target && target === symbol) {
+          if (data) {
+            // (Imports and exports name it; a shorthand property copies it.)
+            if (ts.isImportSpecifier(node.parent) || ts.isExportSpecifier(node.parent) || ts.isImportClause(node.parent)) {
+              // nothing
+            } else if (ts.isShorthandPropertyAssignment(node.parent)) others.push(node);
+            else sites.push(node);
+          } else if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node && !node.parent.questionDotToken) sites.push(node.parent);
+          else others.push(node);
+        } else if (ts.isStringLiteralLike(node) && ts.isElementAccessExpression(node.parent) && node.parent.argumentExpression === node
+            && checker.getTypeAtLocation(node.parent.expression).getProperty(node.text) === symbol) {
+          others.push(node);
+        } else if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && !node.dotDotDotToken) {
+          // `const { items } = box` copies the array out.
+          const key = node.propertyName ?? node.name;
+          const name = ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : undefined;
+          if (name !== undefined && checker.getTypeAtLocation(node.parent).getProperty(name) === symbol) others.push(node);
+        }
+        ts.forEachChild(node, scan);
+      })(file);
+    }
+    const init = decl.initializer && stripParens(ctx.stripAssertions(decl.initializer));
+    let reason;
+    if (init && ts.isArrayLiteralExpression(init) && init.elements.some(ts.isOmittedExpression)) reason = 'an array literal with holes';
+    else if (init && isArrayConstructor(init) && !ctx.filledArray(init)) reason = 'new Array(n) without a fill';
+    for (const site of sites) {
+      const parent = parentOf(site);
+      const above = outermost(site).parent;
+      if (ts.isBinaryExpression(above) && above.left === outermost(site) && above.operatorToken.kind === K.EqualsToken) {
+        const value = stripParens(ctx.stripAssertions(above.right));
+        if (ts.isArrayLiteralExpression(value) && value.elements.some(ts.isOmittedExpression)) reason ??= 'an array literal with holes';
+        else if (isArrayConstructor(value) && !ctx.filledArray(value)) reason ??= 'new Array(n) without a fill';
+      }
+      if (ts.isElementAccessExpression(parent) && outermost(parent.expression) === outermost(site)) {
+        const access = outermost(parent);
+        const write = access.parent;
+        if (ts.isDeleteExpression(write)) reason ??= 'delete of an element';
+        else if ((ts.isBinaryExpression(write) && write.left === access && ts.isAssignmentOperator(write.operatorToken.kind) || isIncrement(write))
+            && (lengthPlus(parent.argumentExpression, site) || !bounds.within(parent))) reason ??= 'a write at an index that may be past the end';
+      } else if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'length') {
+        const access = outermost(parent);
+        const change = access.parent;
+        if (isIncrement(change) || ts.isBinaryExpression(change) && change.left === access && ts.isAssignmentOperator(change.operatorToken.kind)
+            && !bounds.shortens(change)) reason ??= 'a length change that may grow it';
+      }
+    }
+    if (!reason) return undefined;
+    const what = `${data ? 'module data' : 'a field'} that may have holes (${reason})`;
+    const element = elementOf(ctx.unshared(ctx.valueType(declaredType)));
+    const base = definedOf(element) ?? element;
+    if (!element || base === 'dyn') fail(decl, `${what} needs an array of typed elements`);
+    if (!base || nullishOf(base) || definedOf(base) || base === 'undefined' || base === 'unit' || holdsNull(declaredType)) {
+      fail(decl, `${what} needs an array of defined elements (holes read as undefined)`);
+    }
+    const type = arrayOf(optionalOf(base));
+    if (ctx.isShared(type)) fail(decl, `${what}: an array with holes cannot share its kind with arrays of optional elements another reference holds`);
+    for (const other of others) fail(other, `${what} can only be read and changed through ${data ? 'its name' : 'its property (`this.items`, `box.items`)'}`);
+    if (init) placeValue(init, decl, what);
+    for (const site of sites) checkPlace(site, decl, what, base);
+    return { type, element, base, reason, decl, symbol };
+  }
+  // Registers an array literal or `new Array(n)` a field with holes takes.
+  function placeValue(value, decl, what) {
+    if (ts.isArrayLiteralExpression(value) && !value.elements.some(ts.isSpreadElement) || isArrayConstructor(value)) {
+      if (ts.isArrayLiteralExpression(value) && value.elements.some(mayStoreUndefined)) fail(value, `${what} cannot store undefined (a hole and undefined would be told apart)`);
+      placeValues.set(value, decl);
+      return;
+    }
+    fail(value, `${what} can only be given an array literal (without spreads) or new Array(n)`);
+  }
+  // Checks one use of a field with holes (`site` is the property access).
+  function checkPlace(site, decl, what, base) {
+    const parent = parentOf(site);
+    const at = outermost(site);
+    const unsupported = message => fail(site, `${what} ${message}`);
+    const isWrite = node => ts.isBinaryExpression(node.parent) && node.parent.left === node && ts.isAssignmentOperator(node.parent.operatorToken.kind);
+    if (ts.isElementAccessExpression(parent) && outermost(parent.expression) === at) {
+      const access = outermost(parent);
+      const above = access.parent;
+      if (ts.isDeleteExpression(above)) {
+        if (!ts.isExpressionStatement(above.parent)) unsupported('supports delete only as a statement');
+      } else if (isWrite(access)) {
+        const compound = above.operatorToken.kind !== K.EqualsToken;
+        if (compound && (base !== 'f64' || !COMPOUND.has(above.operatorToken.kind) || above.operatorToken.kind === K.AsteriskAsteriskEqualsToken)) {
+          unsupported('supports compound element assignments only of numbers, with arithmetic operators other than **= or bitwise operators');
+        }
+        if (!isStatement(above)) unsupported('supports element writes only as statements');
+        if (!compound && mayStoreUndefined(above.right)) unsupported('cannot store undefined (a hole and undefined would be told apart)');
+        if (!bounds.isIndex(parent)) unsupported(INDEX_NEEDED);
+      } else if (isIncrement(above)) {
+        if (base !== 'f64') unsupported('can increment or decrement only number elements');
+        if (!isStatement(above)) unsupported('supports element increments only as statements');
+        if (!bounds.isIndex(parent)) unsupported(INDEX_NEEDED);
+      }
+      return;
+    }
+    if (ts.isPropertyAccessExpression(parent) && outermost(parent.expression) === at) {
+      const name = parent.name.text;
+      const access = outermost(parent);
+      if (name === 'length') {
+        if (isWrite(access)) {
+          const kind = access.parent.operatorToken.kind;
+          if (kind !== K.EqualsToken && !COMPOUND.has(kind)) unsupported('supports `length = n` and arithmetic or bitwise compound length changes');
+          if (!isStatement(access.parent)) unsupported('supports length changes only as statements');
+        } else if (isIncrement(access.parent) && !isStatement(access.parent)) unsupported('supports length changes only as statements');
+        return;
+      }
+      if (ts.isCallExpression(access.parent) && access.parent.expression === access && (READS.has(name) || CHANGES.has(name))) {
+        const call = access.parent;
+        if (name === 'push' && call.arguments.some(mayStoreUndefined)) unsupported('cannot store undefined (a hole and undefined would be told apart)');
+        if (name === 'push' && call.arguments.some(ts.isSpreadElement)) unsupported('cannot push spread values');
+        if ((name === 'sort' || name === 'reverse') && !ts.isExpressionStatement(call.parent)) {
+          unsupported(`can be ${name === 'sort' ? 'sorted' : 'reversed'} only as a statement (the result is the array itself)`);
+        }
+        if (['find', 'findIndex', 'findLast', 'findLastIndex'].includes(name)) {
+          const callback = call.arguments[0] && stripParens(call.arguments[0]);
+          if (callback && ts.isFunctionLike(callback) && callback.parameters.length > 2) unsupported(`cannot take the array as an argument of the ${name} callback`);
+        }
+        return;
+      }
+      unsupported(`cannot use ${name} (supported: indexing, length, ${[...READS, ...CHANGES].join(', ')})`);
+    }
+    if (isWrite(at) && at.parent.operatorToken.kind === K.EqualsToken) {
+      if (!isStatement(at.parent)) unsupported('can be assigned only as a statement');
+      placeValue(stripParens(ctx.stripAssertions(at.parent.right)), decl, what);
+      return;
+    }
+    if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.InKeyword && outermost(parent.right) === at) return;
+    if (ts.isCallExpression(parent) && builtinCall(parent, 'Object', 'hasOwn') && outermost(parent.arguments[0] ?? parent) === at) return;
+    if (ts.isForOfStatement(parent) && outermost(parent.expression) === at && !parent.awaitModifier) return;
+    if (ts.isSpreadElement(parent) && ts.isArrayLiteralExpression(parent.parent)) return;
+    if (ts.isCallExpression(parent) && (builtinCall(parent, 'Array', 'from') || builtinCall(parent, 'JSON', 'stringify'))
+        && parent.arguments.length === 1 && outermost(parent.arguments[0]) === at) return;
+    if (ts.isCallExpression(parent) && parent.arguments.some(arg => outermost(arg) === at) && isConsoleOutput(parent)) return;
+    unsupported('can only be indexed, measured, iterated, spread, given to Array.from, JSON.stringify or console output, '
+      + 'used with its array methods or given a new array literal; it cannot be stored, passed or returned');
+  }
+  // An array literal or `new Array(n)` a field with holes takes, lowered as one with holes.
+  function lowerPlaceValue(node, locals) {
+    const decl = placeValues.get(node);
+    if (!decl) return undefined;
+    const { type } = placeDeclared(decl);
+    const element = definedOf(elementOf(type));
+    if (ts.isArrayLiteralExpression(node)) {
+      const items = node.elements.map(item => ts.isOmittedExpression(item) ? hole(element)
+        : ctx.coerce(ctx.owned(ctx.expression(item, locals), item), optionalOf(element), item));
+      return { type, ir: { kind: 'arrayliteral', type, items } };
+    }
+    const length = ctx.coerce(ctx.expression(node.arguments[0], locals), 'f64', node.arguments[0]);
+    return { type, ir: { kind: 'arrayfill', type, length, value: hole(element) } };
+  }
+  // The compiled type of a class field that may hold holes, or undefined.
+  const fieldType = decl => placeDeclared(decl)?.type;
+  // A field with holes an expression reads: what `holeyInput` gives for it (the element type the
+  // program reads as `holes`, and the place).
+  function placeInput(node, locals) {
+    const decl = placeDeclaration(node);
+    const info = decl && placeDeclared(decl);
+    if (!info) return undefined;
+    // Inside a constructor, before the object exists, the field is a local.
+    const local = ctx.constructorLocal(stripParens(node));
+    if (local) return { name: local, type: info.type, holes: info.element, mutable: true };
+    return { type: info.type, holes: info.element, place: info, node: stripParens(node) };
   }
 
   // A parameter that a call gives an array with holes: it holds them too (read only).
@@ -681,6 +943,7 @@ export function createHoles(ctx) {
     const declaration = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver)?.valueDeclaration;
     if (declaration && ts.isVariableDeclaration(declaration) && declared(declaration)) return;
     if (declaration && ts.isParameter(declaration) && lent.has(declaration)) return;
+    if (placeDeclaration(receiver) && placeDeclared(placeDeclaration(receiver))) return;
     fail(node, 'a write past the end of an array would leave holes, and this array cannot hold them'
       + ' (only a const or let local of a function made by an array literal, new Array(n) or map, or a parameter of a module function'
       + ' that the program calls directly with such locals, can; see docs/language/arrays.md#holes)');
@@ -732,6 +995,7 @@ export function createHoles(ctx) {
     const declaration = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver)?.valueDeclaration;
     if (declaration && ts.isVariableDeclaration(declaration) && declared(declaration)) return false;
     if (declaration && ts.isParameter(declaration) && (lent.has(declaration) || parameters.get(declaration))) return false;
+    if (placeDeclaration(receiver) && placeDeclared(placeDeclaration(receiver))) return false;
     return true;
   }
   function failBounds(node, array, what) {
@@ -979,6 +1243,8 @@ export function createHoles(ctx) {
 
   // `delete a[i]` and `a.length = n` as statements, or undefined for another update.
   function update(node, locals) {
+    const placed = placeUpdate(node, locals);
+    if (placed) return placed;
     const op = ts.isBinaryExpression(node) ? (node.operatorToken.kind === K.EqualsToken ? '=' : COMPOUND.get(node.operatorToken.kind))
       : isIncrement(node) ? (node.operator === K.PlusPlusToken ? '+=' : '-=') : undefined;
     const target = ts.isDeleteExpression(node) ? stripParens(node.expression)
@@ -989,9 +1255,9 @@ export function createHoles(ctx) {
     const access = isDelete ? ts.isElementAccessExpression(target) && target
       : ts.isPropertyAccessExpression(target) && target.name.text === 'length' && target;
     if (!access) return undefined;
-    const receiver = stripParens(access.expression);
-    const local = ts.isIdentifier(receiver) && locals.get(checker.getSymbolAtLocation(receiver));
-    if (!local?.holes) return undefined;
+    // (A local, or a field local of a constructor.)
+    const local = holeyInput(access.expression, locals);
+    if (!local?.name) return undefined;
     const element = definedOf(elementOf(local.type));
     const length = { kind: 'arraylength', input: variable(local.name) };
     if (isDelete) {
@@ -1020,15 +1286,137 @@ export function createHoles(ctx) {
     ];
   }
 
+  // The changes of a field with holes, as statements (see `checkPlace`): element writes,
+  // compound writes and increments, `delete`, length changes, `sort` and `reverse`. Each is one
+  // change of the field (its operands evaluated first); `push`, `pop` and `shift` are those of
+  // any array field. In a constructor before the object exists the field is a local, changed
+  // as one.
+  function placeUpdate(node, locals) {
+    const op = ts.isBinaryExpression(node) ? (node.operatorToken.kind === K.EqualsToken ? '=' : COMPOUND.get(node.operatorToken.kind))
+      : isIncrement(node) ? (node.operator === K.PlusPlusToken ? '+=' : '-=') : undefined;
+    const strip = part => {
+      part = stripParens(part);
+      return ts.isNonNullExpression(part) ? strip(part.expression) : part;
+    };
+    const target = ts.isDeleteExpression(node) ? strip(node.expression)
+      : ts.isBinaryExpression(node) && op ? strip(node.left)
+        : op ? strip(node.operand) : undefined;
+    let access;
+    let kind;
+    if (target && ts.isElementAccessExpression(target)) {
+      access = target;
+      kind = ts.isDeleteExpression(node) ? 'delete' : 'write';
+    } else if (target && !ts.isDeleteExpression(node) && ts.isPropertyAccessExpression(target) && target.name.text === 'length') {
+      access = target;
+      kind = 'length';
+    } else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && ['sort', 'reverse', 'pop', 'shift'].includes(node.expression.name.text)) {
+      access = node.expression;
+      kind = node.expression.name.text;
+    }
+    if (!access) return undefined;
+    if (kind === 'pop' || kind === 'shift') {
+      // (Of a local as a statement: its value is dropped.)
+      const local = holeyInput(access.expression, locals);
+      if (local?.name) {
+        const removed = ctx.expression(node, locals);
+        return [{ kind: 'let', name: fresh('dropped'), type: removed.type, mutable: false, value: removed.ir }];
+      }
+    }
+    const place = placeInput(access.expression, locals);
+    if (!place) return undefined;
+    if (place.name) {
+      // A constructor's field local: changed as a local array with holes (`update` below).
+      if (kind === 'write') return write(access, ts.isBinaryExpression(node) ? node.right : undefined, place, locals, op);
+      if (kind !== 'delete' && kind !== 'length') fail(node, `${kind} of a field with holes in a constructor, before the object exists, is unsupported`);
+      return undefined;
+    }
+    ctx.checkFieldWrite(access, [ts.isElementAccessExpression(access) && access.argumentExpression, node.right, ...(node.arguments ?? [])].filter(Boolean));
+    const element = definedOf(elementOf(place.type));
+    const length = () => ({ kind: 'arraylength', input: ctx.expression(access.expression, locals).ir });
+    const change = (op, args) => ({ kind: 'expr', value: { kind: 'mutate', target: ctx.placeTarget(access.expression, locals), op, args } });
+    if (kind === 'pop' || kind === 'shift') {
+      if (node.arguments.length) fail(node, `${kind} takes no arguments`);
+      return [change(kind, [])];
+    }
+    if (kind === 'sort' || kind === 'reverse') {
+      const input = ctx.expression(access.expression, locals);
+      const array = fresh('array');
+      const local = { name: array, type: place.type, holes: place.holes };
+      if (kind === 'reverse') {
+        if (node.arguments.length) fail(node, 'reverse takes no arguments');
+        return [{ kind: 'let', name: array, type: place.type, mutable: false, value: { kind: 'arraysort', input: input.ir, reverse: true } },
+          change('writeback', [{ kind: 'move', name: array }])];
+      }
+      if (node.arguments.length > 1) fail(node, 'sort takes at most a comparator');
+      if (!node.arguments.length && !['text', 'f64', 'bool'].includes(place.place.base)) {
+        fail(node, 'sort without a comparator compares strings; supported for string, number and boolean arrays');
+      }
+      const symbol = place.place.symbol;
+      if (node.arguments.length) {
+        (function scan(child) {
+          if ((ts.isIdentifier(child) || ts.isPrivateIdentifier(child)) && checker.getSymbolAtLocation(child) === symbol) fail(child, 'a sort comparator cannot use the array it sorts');
+          ts.forEachChild(child, scan);
+        })(node.arguments[0]);
+      }
+      const compare = node.arguments.length ? ctx.comparator(node, locals) : undefined;
+      return [{ kind: 'let', name: array, type: place.type, mutable: true, value: input.ir },
+        ...sort(local, compare, node),
+        change('writeback', [{ kind: 'move', name: array }])];
+    }
+    if (kind === 'delete') {
+      const index = ctx.expression(access.argumentExpression, locals);
+      if (index.type !== 'f64') fail(access.argumentExpression, 'delete of an array element needs a numeric index');
+      return [change('holedelete', [index.ir])];
+    }
+    if (kind === 'length') {
+      // `a.length op= v` reads the length before evaluating `v`.
+      const current = fresh('current');
+      const before = op === '=' ? [] : [{ kind: 'let', name: current, type: 'f64', mutable: false, value: length() }];
+      const amount = node.right ? ctx.coerce(ctx.expression(node.right, locals), 'f64', node.right) : num(1);
+      const value = op === '=' ? amount : combine(op, variable(current), amount);
+      const n = fresh('length');
+      return [
+        ...before,
+        { kind: 'let', name: n, type: 'f64', mutable: false, value },
+        { kind: 'if', test: binary('!==', binary('>>>', variable(n), num(0)), variable(n)),
+          yes: [{ kind: 'throw', value: { kind: 'newerror', name: 'RangeError', message: text('Invalid array length') } }] },
+        change('holelength', [variable(n)]),
+      ];
+    }
+    // An element write: the index, then (for a compound write) the old element, then the value.
+    const index = ctx.expression(access.argumentExpression, locals);
+    if (index.type !== 'f64') fail(access.argumentExpression, 'element writes need a numeric index');
+    const i = fresh('index');
+    const v = fresh('value');
+    const before = [{ kind: 'let', name: i, type: 'f64', mutable: false, value: index.ir }];
+    let value;
+    if (op === '=') value = ctx.coerce(ctx.owned(ctx.expression(node.right, locals), node.right), optionalOf(element), node.right);
+    else {
+      if (element !== 'f64') fail(access, 'compound assignment of an element of an array that may have holes needs numbers');
+      const old = fresh('old');
+      before.push({ kind: 'let', name: old, type: 'optionalnumber', mutable: false,
+        value: { kind: 'arrayat', input: ctx.expression(access.expression, locals).ir, index: variable(i) } });
+      const amount = node.right ? ctx.coerce(ctx.expression(node.right, locals), 'f64', node.right) : num(1);
+      const read = { kind: 'conditional', test: { kind: 'isundefined', value: variable(old), negate: false },
+        yes: { kind: 'nonfinite', value: 'nan' }, no: { kind: 'unwrap', value: variable(old) } };
+      value = ctx.coerce({ type: 'f64', ir: combine(op, read, amount) }, optionalOf(element), access);
+    }
+    return [...before, { kind: 'let', name: v, type: optionalOf(element), mutable: false, value }, change('holeset', [variable(i), variable(v)])];
+  }
+
   // `i in a` and `Object.hasOwn(a, i)` of a holey local: an element that is not a hole.
   function has(arrayNode, keyNode, locals) {
-    const receiver = stripParens(arrayNode);
-    const local = ts.isIdentifier(receiver) && locals.get(checker.getSymbolAtLocation(receiver));
-    if (!local?.holes) return undefined;
+    const local = holeyInput(arrayNode, locals);
+    if (!local) return undefined;
+    // (`i in a` evaluates `i` first; `Object.hasOwn(a, i)` evaluates `a` first.)
+    const keyFirst = ts.isBinaryExpression(keyNode.parent) && keyNode.parent.left === keyNode;
+    let input;
+    if (!local.name && !keyFirst) input = ctx.expression(arrayNode, locals);
     const key = ctx.expression(keyNode, locals);
     if (key.type !== 'f64') fail(keyNode, 'membership in an array with holes needs a numeric index');
+    if (!local.name) input ??= ctx.expression(arrayNode, locals);
     return { type: 'bool', ir: { kind: 'isundefined', negate: true,
-      value: { kind: 'arrayat', input: variable(local.name), index: key.ir } } };
+      value: { kind: 'arrayat', input: local.name ? variable(local.name) : input.ir, index: key.ir } } };
   }
 
   // The holey local an array expression names, if it is one. Its `holes` is the element type
@@ -1036,7 +1424,7 @@ export function createHoles(ctx) {
   const holeyInput = (node, locals) => {
     const receiver = stripParens(node);
     const local = ts.isIdentifier(receiver) && locals.get(checker.getSymbolAtLocation(receiver));
-    return local?.holes ? local : undefined;
+    return local?.holes ? local : placeInput(receiver, locals);
   };
 
   // The callback of a method that skips holes, over the optional elements: a hole returns
@@ -1227,7 +1615,8 @@ export function createHoles(ctx) {
 
   // `a.reverse()` of a holey local: the holes reverse with the elements.
   function reverse(local, statement) {
-    const reversed = { kind: 'arraysort', input: { kind: 'move', name: local.name }, reverse: true };
+    // (A parameter, which its callers lend, is read as a copy.)
+    const reversed = { kind: 'arraysort', input: { kind: local.parameter ? 'copy' : 'move', name: local.name }, reverse: true };
     return statement ? [{ kind: 'assign', name: local.name, op: '=', value: reversed }]
       : { kind: 'assignvalue', name: local.name, value: reversed };
   }
@@ -1274,5 +1663,5 @@ export function createHoles(ctx) {
   // Whether a parameter's function may change (and leave holes in) the array its caller lends.
   const lentParameter = parameter => (prepare(), lent.has(parameter));
 
-  return { returnedParameter, lentParameter, liveMap, declared, declaration, write, update, has, callbackMethod, search, sort, holeyInput, parameterType, parameterHoles, resultType, holeyValue, sortValue, reverse, undefinedToo, baseOf, prepare, flatRead };
+  return { returnedParameter, lentParameter, liveMap, declared, declaration, write, update, has, callbackMethod, search, sort, holeyInput, parameterType, parameterHoles, resultType, holeyValue, sortValue, reverse, undefinedToo, baseOf, prepare, flatRead, fieldType, valueOf: lowerPlaceValue, isValue: node => placeValues.has(node) };
 }
