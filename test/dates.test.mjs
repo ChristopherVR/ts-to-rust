@@ -279,6 +279,75 @@ export function calendars(): string {
 }`, [{ TZ: 'UTC' }]);
 });
 
+// The astronomical Islamic calendar and the Chinese and Dangi calendars run a port of ICU's
+// astronomy; scripts/calendar-check.mjs compares every day of several thousand years.
+test('Astronomical Islamic, Chinese and Dangi calendars match Node', async t => {
+  await compareStrings(t, `
+export function islamic(): string {
+  const out: string[] = [];
+  const civil = new Intl.DateTimeFormat('en-u-ca-islamic', { timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short' });
+  const rgsa = new Intl.DateTimeFormat('ar-SA-u-ca-islamic-rgsa', { timeZone: 'Asia/Riyadh', dateStyle: 'full' });
+  for (let t = Date.UTC(1890, 0, 1, 5); t < Date.UTC(2110, 0, 1); t += 86400000 * 29 + 3600000 * 7) {
+    out.push(civil.format(t), rgsa.format(t));
+  }
+  for (const t of [-8.64e15, -62167219200000, -42521587200000, 0, 8.64e15]) {
+    const d = new Date(t);
+    out.push(civil.format(t), d.toLocaleDateString('fr', { calendar: 'islamic', timeZone: '+14:00', era: 'short', year: 'numeric', month: 'long', day: 'numeric' }));
+  }
+  return out.join('|');
+}
+
+function show(format: Intl.DateTimeFormat, t: number): string {
+  try {
+    return format.formatToParts(t).map(part => part.type + '=' + part.value).join(',');
+  } catch (error) {
+    return error instanceof TypeError ? 'TypeError: ' + error.message : 'other';
+  }
+}
+
+export function chinese(): string {
+  const out: string[] = [];
+  const formats = [
+    new Intl.DateTimeFormat('en-u-ca-chinese', { timeZone: 'UTC', dateStyle: 'full' }),
+    new Intl.DateTimeFormat('zh-u-ca-chinese', { timeZone: 'Asia/Shanghai', dateStyle: 'long' }),
+    new Intl.DateTimeFormat('zh-Hant', { calendar: 'chinese', timeZone: 'UTC', year: 'numeric', month: 'long', day: 'numeric' }),
+    new Intl.DateTimeFormat('ja-u-ca-chinese', { timeZone: 'Asia/Tokyo', dateStyle: 'full' }),
+    new Intl.DateTimeFormat('ko-u-ca-dangi', { timeZone: 'Asia/Seoul', dateStyle: 'full' }),
+    new Intl.DateTimeFormat('ko-u-ca-dangi', { timeZone: 'UTC', dateStyle: 'medium' }),
+    new Intl.DateTimeFormat('vi-u-ca-chinese', { timeZone: 'UTC', dateStyle: 'short' }),
+    new Intl.DateTimeFormat('de-u-ca-dangi', { timeZone: 'UTC', month: 'narrow', year: '2-digit' }),
+    new Intl.DateTimeFormat('es-u-ca-chinese', { timeZone: 'UTC', dateStyle: 'full', timeStyle: 'short' }),
+  ];
+  for (let t = Date.UTC(1890, 0, 1, 2); t < Date.UTC(2110, 0, 1); t += 86400000 * 113 + 3600000 * 5) {
+    for (const format of formats) out.push(format.format(t));
+  }
+  // Far from the present ICU fails on some days, by the locale's week data.
+  for (let t = -8.64e15; t <= 8.64e15; t += 86400000 * 1999993 + 3600000 * 5) {
+    for (const format of formats) out.push(format.format(t), show(format, t));
+  }
+  for (const t of [-8.64e15, -62167219200000, Date.UTC(1897, 0, 1), Date.UTC(1912, 0, 1), Date.UTC(2023, 2, 25), Date.UTC(2033, 11, 25), 0, 8.64e15]) {
+    for (const format of formats) out.push(format.format(t), show(format, t));
+    const d = new Date(t);
+    out.push(d.toLocaleDateString('zh-u-ca-chinese', { timeZone: 'UTC' }), d.toLocaleString('en', { calendar: 'dangi', timeZone: '-12:00' }));
+  }
+  return out.join('|');
+}
+`, ['islamic', 'chinese']);
+});
+
+test('Astronomical calendars format in the host time zone', async t => {
+  await matchesNodeIn(t, `
+export function local(): string {
+  const out: string[] = [];
+  for (const t of [0, Date.UTC(2023, 2, 21, 12), Date.UTC(2024, 1, 9, 20), Date.UTC(2033, 11, 22, 3)]) {
+    const d = new Date(t);
+    out.push(d.toLocaleTimeString('fa-IR', { calendar: 'dangi' }), d.toLocaleDateString('en-u-ca-chinese'),
+      d.toLocaleDateString('en-u-ca-islamic'), d.toLocaleString('ja-JP', { calendar: 'chinese' }));
+  }
+  return out.join('|');
+}`, ['UTC', 'America/New_York', 'Asia/Shanghai'].map(TZ => ({ TZ })));
+});
+
 test('Umm al-Qura dates match Node inside and around ICU\'s table', async t => {
   await compareStrings(t, `
 export function umalqura(): string {
@@ -851,10 +920,6 @@ test('Intl.DateTimeFormat outside format fails at conversion', async t => {
 
 test('Date operations requiring other locales or options fail at conversion', async t => {
   await rejects(t, [
-    ['unavailable calendar override', 'export function f(d: Date): string { return d.toLocaleTimeString("fa-IR", { calendar: "dangi" }); }', /Unsupported Date calendar/u],
-    ['unavailable calendar model', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-chinese"); }', /Unsupported Date calendar/u],
-    ['non-tabular Islamic calendar', 'export function f(d: Date): string { return d.toLocaleDateString("en-u-ca-islamic"); }', /Unsupported Date calendar/u],
-    ['other calendar', 'export function f(d: Date): string { return d.toLocaleString("ja-JP", { calendar: "chinese" }); }', /Unsupported Date calendar/u],
     ['invalid numbering system', 'export function f(d: Date): string { return d.toLocaleDateString("en", { numberingSystem: "bad_tag" }); }', /Invalid Date locale options/u],
     ['unavailable locale', 'export function f(d: Date): string { return d.toLocaleString(["zz-ZZ"]); }', /Unsupported Date locale/u],
     ['null locale', 'export function f(d: Date): string { return d.toLocaleString(null as unknown as string); }', /literal locale/u],
@@ -869,6 +934,7 @@ test('Date operations requiring other locales or options fail at conversion', as
     ['unbounded time zone', 'export function f(d: Date, zone: string): string { return d.toLocaleString("en-GB", { timeZone: zone }); }', /literal values/u],
     ['unbounded record zone', 'export function f(d: Date, opts: {timeZone: string}): string { return d.toLocaleString("en-GB", opts); }', /literal values/u],
     ['local zone name', 'export function f(d: Date): string { return d.toLocaleTimeString("en-US", { timeStyle: "long" }); }', /time zone names require/u],
+    ['ISO 8601 calendar', 'export function f(d: Date): string { return d.toLocaleString("ja-JP", { calendar: "iso8601" }); }', /Unsupported Date calendar/u],
     ['invalid month', 'export function f(d: Date): string { return d.toLocaleString("en-US", { month: "bad" as "long" }); }', /Invalid Date locale options/u],
     ['invalid period', 'export function f(d: Date): string { return d.toLocaleString("en", { dayPeriod: "bad" as "long" }); }', /Invalid Date locale options/u],
     ['invalid precision', 'export function f(d: Date): string { return d.toLocaleString("en-US", { fractionalSecondDigits: 4 as 3 }); }', /Invalid Date locale options/u],

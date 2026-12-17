@@ -14051,6 +14051,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ['islamic-tbla', { kind: 'islamic-tbla', starts: [[-100000000, 0, false]] }],
     // (native/src/date.rs carries ICU's Umm al-Qura month lengths of AH 1300 to 1600.)
     ['islamic-umalqura', { kind: 'islamic-umalqura', starts: [[-100000000, 0, false]] }],
+    // ICU's `islamic-rgsa` calendar is its astronomical `islamic` calendar. These and the
+    // Chinese and Dangi calendars run a port of ICU's astronomy (native/src/date_astronomy.rs).
+    ['islamic', { kind: 'islamic-astronomical', starts: [[-100000000, 0, false]] }],
+    ['islamic-rgsa', { kind: 'islamic-astronomical', starts: [[-100000000, 0, false]] }],
+    ['chinese', { kind: 'chinese', starts: [[-100000000, 0, false]] }],
+    ['dangi', { kind: 'dangi', starts: [[-100000000, 0, false]] }],
     ['coptic', { kind: 'alexandrian', starts: [[-100000000, 1, true], [-615558, 0, false]] }],
     ['ethiopic', { kind: 'alexandrian', starts: [[-100000000, -5776, false], [-716367, -276, false]] }],
     ['ethioaa', { kind: 'alexandrian', starts: [[-100000000, -5776, false]] }],
@@ -14063,6 +14069,59 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function hebrewMonth(year, month) {
     return month + (((7 * year + 1) % 19 + 19) % 19 < 7 ? 12 : 0);
   }
+  // The part types of a Chinese or Dangi date: the related Gregorian year, the year of the
+  // 60-year cycle as a name or number, the month (leap months formatted with a pattern) and day.
+  const CHINESE_TYPES = ['relatedYear', 'yearName', 'year', 'month', 'day'];
+  // A Chinese or Dangi date as ICU computes it, read from an English format (whose leap months
+  // are `2bis`), and sample times for each year of the cycle, day, month and leap month.
+  function chineseSamples(rule, reference) {
+    if (rule.chinese) return rule.chinese;
+    const read = t => {
+      const parts = reference.formatToParts(t);
+      const get = type => parts.find(p => p.type === type)?.value ?? '';
+      const related = Number(get('relatedYear'));
+      return { related, cycle: ((related + 2636) % 60 + 60) % 60 + 1, month: parseInt(get('month'), 10),
+        leap: get('month').endsWith('bis'), day: Number(get('day')) };
+    };
+    const years = new Map(), days = new Map(), months = new Map(), leaps = new Map();
+    for (let year = 1984; year < 2044; year++) years.set(read(Date.UTC(year, 6, 15)).cycle, Date.UTC(year, 6, 15));
+    for (let i = 0; i < 400; i++) {
+      const t = Date.UTC(2024, 0, 1 + i);
+      const date = read(t);
+      if (date.leap) continue;
+      if (!days.has(date.day)) days.set(date.day, t);
+      if (!months.has(date.month)) months.set(date.month, t);
+    }
+    for (let t = Date.UTC(1900, 0, 1); t < Date.UTC(2100, 0, 1); t += 10 * 86400000) {
+      const date = read(t);
+      if (date.leap && !leaps.has(date.month)) leaps.set(date.month, t);
+    }
+    rule.chinese = { read, years, days, months, leaps };
+    return rule.chinese;
+  }
+
+  // ICU's Chinese dates far from the present can fail by the locale's minimal days in the first
+  // week, which Intl does not expose: for each first day of the week (ICU's, 1 for Sunday), a
+  // day (since 1970) ICU formats with one setting (1 or 4) and not the other, and whether it is
+  // the one with 1 (found with native/src/date_astronomy.rs).
+  const CHINESE_WEEK_PROBES = {
+    chinese: [[24292283, false], [24292283, false], [24152041, false], [24152041, false], [24152041, false],
+      [24293374, true], [24292283, false]],
+    dangi: [[24435476, false], [24298130, false], [24296682, false], [24295206, false], [24293758, false],
+      [24293758, false], [24293758, false]],
+  };
+  function chineseWeek(rule, format, locale) {
+    const first = new Intl.Locale(locale).getWeekInfo().firstDay % 7 + 1;
+    const [day, withOne] = CHINESE_WEEK_PROBES[rule.kind][first - 1];
+    let formats = true;
+    try {
+      format.formatToParts(day * 86400000);
+    } catch {
+      formats = false;
+    }
+    return [first, formats === withOne ? 1 : 4];
+  }
+
   // Probe day three of every month to distinguish padded dates. Stepping
   // through Gregorian months would miss the short thirteenth month.
   function calendarMonths(rule, reference, sample) {
@@ -15401,7 +15460,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const hebrew = resolved.calendar === 'hebrew';
     const reference = rule && new Intl.DateTimeFormat(hebrew ? 'fr' : 'en', { calendar: resolved.calendar, timeZone: 'UTC',
       year: 'numeric', month: 'numeric', day: 'numeric' });
-    const months = rule && rule.kind !== 'hybrid' ? calendarMonths(rule, reference, sample) : undefined;
+    const chinese = rule?.kind === 'chinese' || rule?.kind === 'dangi' ? chineseSamples(rule, reference) : undefined;
+    const months = rule && rule.kind !== 'hybrid' && !chinese ? calendarMonths(rule, reference, sample) : undefined;
     if (months?.includes(undefined)) fail(node, 'Unsupported Date months for ' + resolved.calendar);
     const shape = format.formatToParts(months?.[0] ?? sample);
     // V8 normalizes ICU's narrow no-break spaces in format() but not formatToParts().
@@ -15429,24 +15489,43 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const gematria = hebrew && shape.some(p => ['day', 'year'].includes(p.type) && /[א-ת]/u.test(p.value))
       && new Intl.DateTimeFormat('he', { calendar: 'hebrew', dateStyle: 'long', timeZone: 'UTC' });
     let calendar;
-    if (rule && (hebrew || shape.some(p => [...date, 'era'].includes(p.type)))) {
+    if (rule && (hebrew || chinese || shape.some(p => [...date, 'era'].includes(p.type)))) {
       // Capture the localized era labels and first-year form independently
       // of how the requested formatter pads, abbreviates or omits the year.
       const eraIndex = shape.findIndex(p => p.type === 'era');
-      const yearIndex = shape.findIndex(p => p.type === 'year');
+      const yearIndex = shape.findIndex(p => p.type === (chinese ? 'relatedYear' : 'year'));
+      if (chinese && eraIndex >= 0) unsupported('era');
       const starts = rule.starts ?? japaneseEraStarts();
       const eras = starts.map(([day, origin, reverse]) => [day, origin, reverse,
         eraIndex < 0 ? '' : normalize(probe(day * 86400000)[eraIndex].value)]);
       const first = yearIndex >= 0 && resolved.calendar === 'japanese'
         ? normalize(probe(Date.UTC(2019, 4, 1))[yearIndex].value) : '';
       const negative = yearIndex >= 0 && resolved.calendar !== 'roc'
-        ? [...normalize(probe(-8.64e15)[yearIndex].value)].filter(c => !digits.includes(c)).join('') : '';
+        ? [...normalize(probe(chinese ? Date.UTC(-500, 6) : -8.64e15)[yearIndex].value)].filter(c => !digits.includes(c)).join('') : '';
       calendar = { kind: rule.kind, eras, first: [...first].some(c => !digits.includes(c)) ? first : '', negative };
       // ICU returns a partial pattern on the two days past the last
       // month of Hebrew year 193151, including for time-only formats.
       if (hebrew) {
         calendar.overflow = format.format(68455172 * 86400000);
         calendar.gematria = !!gematria;
+      }
+      // Far from the present ICU fails to compute some Chinese dates (format() then gives the
+      // pattern's text without fields, and formatToParts throws), depending on the locale's
+      // week data (date_astronomy.rs).
+      if (chinese) {
+        calendar.week = chineseWeek(rule, format, resolved.locale);
+        const failing = [];
+        for (let i = 0; i < 400 && failing.length < 5; i++) {
+          const t = (100000000 - 997 * i) * 86400000;
+          try {
+            format.formatToParts(t);
+          } catch {
+            failing.push(t);
+          }
+        }
+        if (!failing.length) unsupported('far dates');
+        calendar.overflow = format.format(failing[0]);
+        if (failing.some(t => format.format(t) !== calendar.overflow)) unsupported('far dates');
       }
     }
     const fields = shape.map(({ type, value }, index) => {
@@ -15486,6 +15565,27 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           punctuation: signs.map(sign => sign.slice(1)) };
       }
       if (type === 'literal') return { kind: 'literal', value: normalize(value) };
+      if (chinese && CHINESE_TYPES.includes(type)) {
+        if (type === 'relatedYear') return { kind: 'number', field: 'year', two: false };
+        const field = type === 'yearName' ? 'year' : type;
+        const samples = { year: chinese.years, month: chinese.months, day: chinese.days }[field];
+        const names = Array.from({ length: field === 'year' ? 60 : field === 'month' ? 12 : 30 }, (_, i) => {
+          if (!samples.has(i + 1)) unsupported(type);
+          return name(samples.get(i + 1));
+        });
+        if (field !== 'month') return { kind: 'cyclic', field, names };
+        // ICU formats a leap month with one pattern around the month's name or number.
+        let pattern;
+        for (const [month, t] of chinese.leaps) {
+          const text = name(t);
+          const at = text.indexOf(names[month - 1]);
+          if (at < 0) unsupported('leap month');
+          pattern ??= [text.slice(0, at), text.slice(at + names[month - 1].length)];
+          if (pattern[0] + names[month - 1] + pattern[1] !== text) unsupported('leap month');
+        }
+        if (!pattern) unsupported('leap month');
+        return { kind: 'cyclic', field, names: [...names, ...names.map(month => pattern[0] + month + pattern[1])] };
+      }
       if (type === 'month' && (hebrew || ![...value].every(char => digits.includes(char)))) {
         return { kind: 'month', names: months ? months.map(name)
           : Array.from({ length: 12 }, (_, i) => name(Date.UTC(2024, i, 3))) };
@@ -15511,6 +15611,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // Verify the inferred field widths, names and punctuation against ICU across
     // both eras, every month and weekday, and both sides of clock boundaries.
     const check = t => {
+      // (Where ICU fails, the runtime does too: see above.)
+      if (chinese) {
+        try {
+          format.formatToParts(t);
+          chinese.read(t);
+        } catch {
+          return;
+        }
+      }
       const d = new Date(t);
       const year = d.getUTCFullYear();
       const hour = d.getUTCHours(), minute = d.getUTCMinutes(), second = d.getUTCSeconds();
@@ -15522,6 +15631,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         if (hebrew) values.month = hebrewMonth(values.year, values.month);
       }
+      const lunar = chinese?.read(t);
+      if (lunar) values.year = lunar.related;
       const observed = probe(t);
       for (const [i, part] of fields.entries()) {
         if (shape[i].type === 'timeZoneName') continue; // UTC probe, actual zone checked separately.
@@ -15538,6 +15649,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             break;
           }
           case 'fraction': text = localize(String(d.getUTCMilliseconds()).padStart(3, '0').slice(0, part.digits)); break;
+          case 'cyclic': text = part.names[part.field === 'year' ? lunar.cycle - 1
+            : part.field === 'day' ? lunar.day - 1 : lunar.month - 1 + (lunar.leap ? 12 : 0)]; break;
           case 'era': text = calendar ? calendar.eras.findLast(([day]) => day * 86400000 <= t)[3] : part.names[Number(year > 0)]; break;
           case 'month': text = part.names[values.month - 1]; break;
           case 'weekday': text = part.names[d.getUTCDay()]; break;
@@ -15552,6 +15665,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (const t of [0, Date.UTC(-1, 0), -62167219200000, -8.64e15, 8.64e15]) check(t);
     if (calendar) {
       for (const t of months ?? []) check(t);
+      for (const samples of chinese ? [chinese.years, chinese.days, chinese.months, chinese.leaps] : []) {
+        for (const t of samples.values()) check(t);
+      }
       for (const [day] of calendar.eras.slice(1)) {
         check(day * 86400000 - 1);
         check(day * 86400000);

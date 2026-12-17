@@ -904,7 +904,26 @@ impl<'m> Emitter<'m> {
             if emitter.uses_global_name("__tsr_date") {
                 return invalid("module binding conflicts with the Date helper");
             }
-            let date = include_str!("date.rs");
+            let mut date = ::std::borrow::Cow::Borrowed(include_str!("date.rs"));
+            // The astronomical calendars' code, only for programs that format with them.
+            if ["IslamicAstronomical", "Chinese", "Dangi"]
+                .iter()
+                .any(|kind| {
+                    emitter
+                        .output
+                        .borrow()
+                        .contains(&format!("CalendarKind::{kind},"))
+                })
+            {
+                let start = date.find("    // @astronomy\n").expect("astronomy marker");
+                let end = date
+                    .find("    // @astronomy-end\n")
+                    .expect("astronomy marker");
+                let mut text = date[..start].to_owned();
+                text.push_str(include_str!("date_astronomy.rs"));
+                text.push_str(&date[end + "    // @astronomy-end\n".len()..]);
+                date = ::std::borrow::Cow::Owned(text);
+            }
             if module.virtualclock && emitter.output.borrow().contains("pub mod __tsr_async {") {
                 // `Date.now()` adds the time the virtual clock skipped, as `performance.now()`.
                 emitter.output.borrow_mut().push_str(&date.replacen(
@@ -913,7 +932,7 @@ impl<'m> Emitter<'m> {
                     1,
                 ));
             } else {
-                emitter.output.borrow_mut().push_str(date);
+                emitter.output.borrow_mut().push_str(&date);
             }
         }
         if emitter.output.borrow().contains("self::__tsr_bigint::")
@@ -5936,12 +5955,13 @@ impl<'m> Emitter<'m> {
                         return invalid("Date calendar needs an ordered list of eras");
                     }
                     format!(
-                        "::core::option::Option::Some(&{module}::Calendar {{ kind: {module}::CalendarKind::{:?}, eras: &{eras:?}, negative: {:?}, first: {:?}, overflow: {:?}, gematria: {} }})",
+                        "::core::option::Option::Some(&{module}::Calendar {{ kind: {module}::CalendarKind::{:?}, eras: &{eras:?}, negative: {:?}, first: {:?}, overflow: {:?}, gematria: {}, week: {:?} }})",
                         calendar.kind,
                         calendar.negative,
                         calendar.first,
                         calendar.overflow,
-                        calendar.gematria
+                        calendar.gematria,
+                        calendar.week
                     )
                 } else {
                     "::core::option::Option::None".to_owned()
@@ -5987,6 +6007,23 @@ impl<'m> Emitter<'m> {
                                     format!("Offset(&{labels:?}, {long}, &{patterns})")
                                 }
                                 P::Era { names } => format!("Era(&{names:?})"),
+                                P::Cyclic { field, names } => {
+                                    let (index, count) = match field {
+                                        crate::ir::CyclicField::Year => (0, 60),
+                                        crate::ir::CyclicField::Month => (1, 24),
+                                        crate::ir::CyclicField::Day => (2, 30),
+                                    };
+                                    let chinese = format.calendar.as_ref().is_some_and(|c| {
+                                        matches!(
+                                            c.kind,
+                                            CalendarKind::Chinese | CalendarKind::Dangi
+                                        )
+                                    });
+                                    if names.len() != count || !chinese {
+                                        return invalid("invalid Chinese calendar field names");
+                                    }
+                                    format!("Cyclic({index}, &{names:?})")
+                                }
                             };
                             Ok(format!("{module}::Part::{value}"))
                         })

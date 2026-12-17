@@ -727,6 +727,14 @@ pub(crate) enum DateField {
     Second,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CyclicField {
+    Year,
+    Month,
+    Day,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum DatePart {
@@ -748,6 +756,12 @@ pub(crate) enum DatePart {
     },
     Era {
         names: [String; 2],
+    },
+    /// A Chinese or Dangi calendar field by its names: the year of the cycle (60 names), the
+    /// month (12, then the 12 leap months) or the day (30).
+    Cyclic {
+        field: CyclicField,
+        names: Vec<String>,
     },
     Period {
         names: [String; 2],
@@ -778,6 +792,9 @@ pub(crate) enum CalendarKind {
     IslamicCivil,
     IslamicTbla,
     IslamicUmalqura,
+    IslamicAstronomical,
+    Chinese,
+    Dangi,
     Alexandrian,
     Indian,
     Persian,
@@ -797,6 +814,9 @@ pub(crate) struct DateCalendar {
     pub overflow: String,
     #[serde(default)]
     pub gematria: bool,
+    /// The locale's first day of the week (1 for Sunday) and minimal days in the first week.
+    #[serde(default)]
+    pub week: [u8; 2],
 }
 
 #[derive(Debug, Deserialize)]
