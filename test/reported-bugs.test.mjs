@@ -240,3 +240,175 @@ export function optionalInstanceof(): string {
 }
 `, ['optionalInstanceof']);
 });
+
+test('isDeepStrictEqual of an invalid Date with itself is true, as Node.js checks identity first', async t => {
+  await matchesNode(t, `import { isDeepStrictEqual } from 'node:util';
+export function plain(): string {
+  const d = new Date(NaN);
+  return [isDeepStrictEqual(d, d), isDeepStrictEqual([d], [d]), isDeepStrictEqual(d, new Date(NaN))].join();
+}
+`);
+  // A program comparing objects that refer to themselves takes the memo path.
+  await matchesNode(t, `import { isDeepStrictEqual } from 'node:util';
+class N { next: N | null = null; when = new Date(NaN); }
+export function memo(): string {
+  const d = new Date(NaN);
+  const a = new N(); a.next = a;
+  return [isDeepStrictEqual(a, a), isDeepStrictEqual(d, d), isDeepStrictEqual([d], [d]), isDeepStrictEqual(d, new Date(NaN))].join();
+}
+`);
+});
+
+test('a named function passed to then, catch or finally, and function expressions called where they are written', async t => {
+  await matchesNode(t, `function show(v: number): string { return 'v' + v; }
+async function later(v: string): Promise<string> { await null; return v + '!'; }
+function reason(e: Error): string { return 'caught ' + e.message; }
+function done(): void { console.log('done'); }
+const twice = (v: number) => v * 2;
+export async function thens(): Promise<string> {
+  const s = await Promise.resolve(2).then(show).then(later);
+  const c = await Promise.reject(new Error('no')).catch(reason);
+  const f = await Promise.resolve(3).then(twice).finally(done);
+  return s + c + f;
+}
+export function sync(): string { const r = (() => { return 'x'; })(); let n = 1; (() => { n++; })(); return r + n; }
+export async function iife(): Promise<string> {
+  const r = await (async () => { await null; return 'iife'; })();
+  (async () => { console.log('side'); await null; console.log('after'); })();
+  console.log('sync');
+  let n = 0;
+  const both = (() => { n++; return n; })() + (() => { n += 10; return n; })();
+  const nested = await (async () => {
+    const inner = (() => 'in')();
+    return inner + await Promise.resolve(1).then(show);
+  })();
+  return r + both + nested + n;
+}
+`);
+});
+
+test('an Error field TypeScript proved set reads its message and name', async t => {
+  await matchesNode(t, `type H = { err: Error | null; opt?: Error; inner: { e: Error | undefined } };
+class Holder { err: Error | null = null; read(): string { if (this.err) return this.err.name + ':' + this.err.message; return 'none'; } }
+export function narrowed(): string {
+  const h: H = { err: new Error('boom'), inner: { e: new TypeError('t') } };
+  const out: string[] = [];
+  if (h.err) out.push(h.err.message, h.err.name);
+  if (h.opt) out.push(h.opt.message); else out.push('no opt');
+  if (h.inner.e) out.push(h.inner.e.message + h.inner.e.name);
+  h.err = null;
+  if (h.err) out.push('never'); else out.push('cleared');
+  const k = new Holder(); out.push(k.read()); k.err = new RangeError('r'); out.push(k.read());
+  return out.join('|');
+}
+export function assigned(): string { const h: H = { err: null, inner: { e: undefined } }; h.err = new Error('b2'); return h.err.message; }
+`);
+});
+
+test('optional chains through a BYOB request and over optional typed arrays', async t => {
+  await matchesNode(t, `export async function byob(): Promise<string> {
+  let saved: ReadableByteStreamController | undefined;
+  const s = new ReadableStream({ type: 'bytes', start(c) { saved = c; } });
+  const reader = s.getReader({ mode: 'byob' });
+  const p = reader.read(new Uint8Array(4));
+  const n = saved!.byobRequest?.view?.byteLength;
+  const req = saved!.byobRequest;
+  const view = req?.view;
+  console.log(String(view?.byteLength));
+  saved!.close();
+  saved!.byobRequest?.respond(0);
+  const r = await p;
+  return String(n) + ' ' + String(r.value?.length) + ' ' + String(r.done);
+}
+`);
+});
+
+test('a find whose predicate proves never runs its callback and gives undefined', async t => {
+  await matchesNode(t, `export function never(): string {
+  const r = [true, false].find((x): x is never => false);
+  const s = [1, 2].find((x): x is never => { console.log(x); return false; });
+  return String(r) + String(s);
+}
+`);
+});
+
+test('a class in a function keeps the arrays, records and Maps of the function it uses', async t => {
+  await matchesNode(t, `export function captured(): string { const xs = [1]; class P { n() { xs.push(5); return xs.length; } } const p = new P(); p.n(); return String(p.n()) + xs.join(); }
+type R = { n: number; tags: string[] };
+export function shared(): string {
+  const xs: number[] = [1];
+  const rec: R = { n: 1, tags: ['a'] };
+  const m = new Map<string, number>([['k', 1]]);
+  class P { add(v: number) { xs.push(v); rec.n = rec.n + v; rec.tags.push('t' + v); m.set('k' + v, v); return xs.length; } read() { return xs.join() + '/' + rec.n + rec.tags.join() + m.size; } }
+  const p = new P(); const q = new P();
+  p.add(2); xs.push(3); rec.n = 10; q.add(4);
+  if (xs.length > 0) xs[0] = 9;
+  return p.read() + '|' + q.read() + '|' + xs.join() + '|' + rec.tags.join();
+}
+function make(seed: number[]): string { class C { get first(): number { return seed[0] ?? -1; } grow() { seed.push(seed.length); return seed.length; } } const c = new C(); c.grow(); seed.push(5); return String(c.first) + c.grow() + seed.join(); }
+export function perRun(): string { const a = [1]; const b = [7]; return make(a) + make(b) + make(a) + a.join() + b.join(); }
+`);
+});
+
+test('types declared in a function, also in the helpers isDeepStrictEqual generates', async t => {
+  await matchesNode(t, `import { isDeepStrictEqual } from 'node:util';
+export function localAlias(): string { type R = { a: number }; const x: R = { a: 1 }; const y: R = { a: 1 }; return String(isDeepStrictEqual(x, y)); }
+export function other(): string {
+  type R = { a: string; b: boolean };
+  interface Box { r: R; n: number }
+  const box: Box = { r: { a: 'x', b: true }, n: 2 };
+  const copy: Box = { r: { a: 'x', b: true }, n: 2 };
+  return JSON.stringify(box) + String(isDeepStrictEqual(box, copy)) + box.r.a;
+}
+export function third(): string { type Pair = [number, string]; const p: Pair = [1, 'a']; const list: Pair[] = [p, [2, 'b']]; return list.map(([n, s]) => s + n).join(); }
+`);
+});
+
+test('forEach whose callback assigns the array it iterates again, held by a module, field or record', async t => {
+  await matchesNode(t, `let xs = [1, 2, 3];
+export function moduleArray(): string { const seen: number[] = []; xs.forEach(x => { seen.push(x); xs = [9]; }); return seen.join() + '|' + xs.join(); }
+let ys = [1, 2, 3];
+export function moduleSpread(): string { ys.forEach(x => { ys = [...ys, x * 10]; }); return ys.join(); }
+class K { xs = [1, 2, 3]; run(): string { const seen: number[] = []; this.xs.forEach(x => { seen.push(x); this.xs = [9]; }); return seen.join() + '|' + this.xs.join(); } }
+export function field(): string { return new K().run(); }
+export function record(): string { const o = { xs: [1, 2, 3] }; const seen: number[] = []; o.xs.forEach(x => { seen.push(x); o.xs = [9]; }); return seen.join() + '|' + o.xs.join(); }
+`);
+});
+
+test('promises of a wider type: an async function compiles, a narrower promise fails at conversion', async t => {
+  await matchesNode(t, `export async function tuples(): Promise<string> {
+  const steps: [string, () => Promise<unknown>][] = [['a', async () => 1], ['b', () => Promise.resolve<unknown>('x')], ['c', async () => 'y']];
+  const out: string[] = [];
+  for (const [name, run] of steps) { const v = await run(); out.push(name + String(v)); }
+  return out.join();
+}
+`);
+});
+
+test('round 8: what stays unsupported fails at conversion with a reason', async t => {
+  await rejects(t, [
+    ['a promise of a narrower type where a wider one is expected', `
+export async function f(): Promise<string> {
+  const steps: [string, () => Promise<unknown>][] = [['b', () => Promise.resolve('x')]];
+  return String(steps.length);
+}`, /a Promise<string> used where a promise of a wider type is expected .* one job later/u],
+    ['a field initializer of a class extending Promise reading a name its constructor declares', `
+const prefix = 'outer';
+class P<T> extends Promise<T> { tag = prefix; constructor(e: (r: (v: T) => void) => void) { const prefix = 'inner'; console.log(prefix); super(e); } }
+export async function f(): Promise<string> { const p = new P<number>(r => r(1)); return p.tag + String(await p); }`,
+    /P: the field initializer reads prefix, a name the constructor of P also declares/u],
+    ['a module constant holding a thenable a call made', `
+function outer() { return { n: 1, then(ok: (v: number) => void) { this.n++; ok(this.n); } }; }
+const shared = outer();
+export async function f(): Promise<string> { return String(await shared); }`,
+    /a module constant holding the thenable object a call made \(outer\(\)\) is unsupported/u],
+    ['a class a function made, in an array with another class', `
+class Dog { static sound = 'woof'; }
+function kennel(s: string) { return class extends Dog { static tag = s; }; }
+export function f(): string { return String([kennel('!'), Dog].length); }`,
+    /a class in a function used as a value can only be constructed/u],
+    ['forEach whose callback assigns its local array again', `
+export function f(): string { let xs = [1, 2, 3]; xs.forEach(x => { xs = [x]; }); return xs.join(); }`,
+    /an array assigned again cannot be used by a closure/u],
+  ]);
+});

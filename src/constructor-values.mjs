@@ -588,6 +588,13 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
       }
       if ((ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) && isValueSite(node)) {
         const info = classNamed(node);
+        // A class with a class decorator, which may replace it with another class
+        // (src/decorators.mjs): this rewrite waits until the decorators are lowered.
+        if (info && ts.canHaveDecorators(info.node) && ts.getDecorators(info.node)?.length && classNames
+            && !classNames.get('\0decorated class values')) {
+          deferred.push(node);
+          return;
+        }
         if (info) {
           let family = contextFamily(node);
           // A class in a function as its own value (`typeof Dog`) stays with src/local-classes.mjs.
@@ -633,6 +640,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
   // their classes, then runs (src/class-rewrite.mjs).
   if (deferred.length && classNames) {
     classNames.set('\0deferred class values', true);
+    classNames.set('\0decorated class values', true);
     return false;
   }
   if (deferred.length) fail(deferred[0], `${deferred[0].text} holds the class a mixin call made, and passing or storing it as a class value is unsupported here`);

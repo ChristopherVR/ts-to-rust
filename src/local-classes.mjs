@@ -988,10 +988,20 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       const before = node => node.end <= classStart && scopeOf(item.statement) === scope
         && ts.findAncestor(node.parent, ancestor => ancestor !== node && ts.isFunctionLike(ancestor)) === scope
         && !ts.findAncestor(node.parent, ancestor => ancestor === binding ? 'quit' : iteration(ancestor) && inClassRun(ancestor));
+      // `changed`: the variable or its contents (`xs.push(1)`, `xs[0] = 1`) are written after the
+      // declaration runs; `rebound`: the variable itself is.
       let changed = false;
+      let rebound = false;
       (function visit(node) {
-        if (changed) return;
-        if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && (written(node) || assignedByPattern(node)) && !before(node)) changed = true;
+        if (rebound) return;
+        if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && (written(node) || assignedByPattern(node)) && !before(node)) {
+          changed = true;
+          let target = node;
+          while (ts.isParenthesizedExpression(target.parent)) target = target.parent;
+          const parent = target.parent;
+          if (assignedByPattern(node) || ts.isBinaryExpression(parent) && parent.left === target
+              || ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) rebound = true;
+        }
         ts.forEachChild(node, visit);
       })(scope);
       const owner = ts.isParameter(declaration) ? declaration.parent : undefined;
@@ -1003,18 +1013,20 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
           && list.flags & ts.NodeFlags.Let && list.declarations.length === 1 && ts.isVariableStatement(list.parent)
           && (ts.isBlock(list.parent.parent) || ts.isCaseClause(list.parent.parent) || ts.isDefaultClause(list.parent.parent))
         : !declaration.dotDotDotToken && owner?.body && ts.isBlock(owner.body);
-      if (changed && !cellable) return `it uses ${name} from the function, which changes`;
       const type = checker.getTypeOfSymbolAtLocation(symbol, declaration);
       const plain = t => t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike
         | ts.TypeFlags.Undefined | ts.TypeFlags.Null)
         || Boolean(t.getSymbol()?.declarations?.some(other => ts.isClassDeclaration(other) && ts.isSourceFile(other.parent)));
       const parts = type.isUnion() ? type.types : [type];
-      // A local decorator factory's argument (src/decorators.mjs), a const of a plain type: the
-      // class holds the same array or object, as the decorator's closure does.
-      const factoryArgument = /^__tsr_factory_arg_\d+$/u.test(name) && !changed;
+      // A variable holding an array or object that is never assigned again (also a local
+      // decorator factory's argument, src/decorators.mjs): the class holds the same array or
+      // object, as a closure does, and sees the changes made to it.
       const shared = t => checker.isArrayType(t) || checker.isTupleType(t)
-        || Boolean(t.flags & ts.TypeFlags.Object && t.getSymbol()?.flags & (ts.SymbolFlags.TypeLiteral | ts.SymbolFlags.ObjectLiteral));
-      if (!parts.every(t => plain(t) || factoryArgument && shared(t))) return `it uses ${name} from the function, which holds neither a primitive nor an object of a class`;
+        || Boolean(t.flags & ts.TypeFlags.Object && t.getSymbol()?.flags & (ts.SymbolFlags.TypeLiteral | ts.SymbolFlags.ObjectLiteral))
+        || ['Map', 'Set'].includes(t.getSymbol()?.name) && Boolean(t.getSymbol().declarations?.every(other => other.getSourceFile().isDeclarationFile));
+      if (!rebound && parts.some(shared) && parts.every(t => plain(t) || shared(t))) return undefined;
+      if (changed && !cellable) return `it uses ${name} from the function, which changes`;
+      if (!parts.every(plain)) return `it uses ${name} from the function, which holds neither a primitive nor an object of a class`;
       if (changed && !cells.has(symbol)) {
         const text = checker.typeToString(checker.getBaseTypeOfLiteralType(type), declaration, ts.TypeFormatFlags.NoTruncation);
         cells.set(symbol, { declaration, type: text, name: fresh(`__tsr_${name}_cell`), className: fresh(`${name}_cell`) });

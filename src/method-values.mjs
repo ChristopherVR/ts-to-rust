@@ -8,6 +8,10 @@
 //   reads a property of `this`, and a built-in method that checks its `this` first, throw a
 //   TypeError when called: the reference becomes an arrow function throwing it. Other methods
 //   that use `this` fail at conversion.
+// - A function of the program passed by name to then, catch or finally (`p.then(show)`), which
+//   becomes an arrow function calling it (`(a) => show(a)`).
+// - A function expression called where it is written (`(async () => { ... })()`), which becomes a
+//   const declared before its statement and called by name.
 // - `f.name` and `f.length` of a function the program declares (`add.name`, `arrow.length`,
 //   `obj.method.name`), which are constants.
 // - `String(f)` of such a function: its source text as Node.js runs the TypeScript file, with
@@ -168,10 +172,14 @@ function collect(files, checker, assigned, fail) {
       return name;
     };
     const context = { file, checker, assigned, fail, fresh, list, classes, used };
+    const calls = [];
     (function visit(node) {
       if (methodArgument(context, node) || functionProperty(context, node) || functionText(context, node)) return;
+      const call = immediateCall(node);
+      if (call) calls.push(call);
       ts.forEachChild(node, visit);
     })(file);
+    for (const call of calls.sort((a, b) => a.end - b.end)) nameImmediateCall(context, call);
     if (list.length) edits.set(file, list);
   }
   return edits;
@@ -297,7 +305,7 @@ function methodArgument(context, node) {
   if (!declarations.length) return false;
   const declared = declarations[0];
   const fromLib = isLibFile(declared.getSourceFile());
-  if (ts.isIdentifier(node) && !fromLib) return false;
+  if (ts.isIdentifier(node) && !fromLib) return promiseCallback(context, node, symbol, declarations);
   const place = callbackCall(context, node);
   if (!place) return false;
   const label = node.getText(context.file);
@@ -391,6 +399,96 @@ function methodArgument(context, node) {
   }
   context.list.push({ start: node.getStart(context.file), end: node.end,
     text: `(${names.join(', ')}) => ${label}(${names.join(', ')})` });
+  return true;
+}
+
+// `(() => { ... })()` and `(async () => { ... })()`: a function expression called where it is
+// written. Making a function has no effects, so the function is declared as a const just before
+// the statement and called by that name (`const __tsr_call0 = async () => { ... }; ... __tsr_call0()`).
+// Only where that statement sees the same names: no function, class or loop header between them.
+function immediateCall(node) {
+  if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isParenthesizedExpression(node.expression)) return undefined;
+  const fn = strip(node.expression);
+  if (!(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) || fn.asteriskToken || fn.typeParameters?.length) return undefined;
+  let statement = node.parent;
+  for (; statement && !ts.isStatement(statement); statement = statement.parent) {
+    if (ts.isFunctionLike(statement) || ts.isClassLike(statement) || ts.isClassStaticBlockDeclaration(statement)) return undefined;
+  }
+  if (!statement || ts.isIterationStatement(statement, true) || ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) return undefined;
+  const parent = statement.parent;
+  if (!(ts.isBlock(parent) || ts.isSourceFile(parent) || ts.isModuleBlock(parent) || ts.isCaseClause(parent) || ts.isDefaultClause(parent))) return undefined;
+  return { statement, callee: node.expression, fn, end: node.expression.end };
+}
+
+// The parts of the text from `start` to `end` with the edits inside it applied (and taken out of
+// the list), or undefined when an edit crosses either end.
+function editedParts(context, start, end, taken) {
+  const parts = [];
+  let at = start;
+  const inside = context.list.filter(edit => !taken.has(edit) && edit.end > start && edit.start < end);
+  if (inside.some(edit => edit.start < start || edit.end > end)) return undefined;
+  for (const edit of inside.sort((a, b) => a.start - b.start || (a.start === a.end ? 0 : 1) - (b.start === b.end ? 0 : 1))) {
+    if (edit.start < at) return undefined;
+    if (edit.start > at) parts.push({ text: context.file.text.slice(at, edit.start), origin: at, verbatim: true });
+    for (const part of edit.parts ?? [{ text: edit.text }]) parts.push({ ...part, origin: part.origin ?? edit.origin ?? edit.start });
+    at = edit.end;
+    taken.add(edit);
+  }
+  if (at < end) parts.push({ text: context.file.text.slice(at, end), origin: at, verbatim: true });
+  return parts;
+}
+
+function nameImmediateCall(context, { statement, callee, fn }) {
+  const { file } = context;
+  const start = statement.getStart(file);
+  const taken = new Set();
+  const before = editedParts(context, start, callee.getStart(file), taken);
+  const body = before && editedParts(context, fn.getStart(file), fn.end, taken);
+  if (!body) return;
+  // Edits in the parentheses around the function (none are made there) would be lost.
+  if (context.list.some(edit => !taken.has(edit) && edit.start < callee.end && edit.end > callee.getStart(file))) return;
+  context.list.splice(0, context.list.length, ...context.list.filter(edit => !taken.has(edit)));
+  const name = context.fresh('__tsr_call');
+  const line = file.text.lastIndexOf('\n', start - 1) + 1;
+  const indent = /^[ \t]*$/u.test(file.text.slice(line, start)) ? file.text.slice(line, start) : ' ';
+  const parts = [{ text: `const ${name} = ` }, ...body, { text: `;\n${indent}` }, ...before, { text: name }];
+  context.list.push({ start, end: callee.end, origin: start, parts, text: parts.map(part => part.text).join('') });
+}
+
+// A function of the program passed by name to then, catch or finally (`p.then(show)`): the
+// promise calls it once with `this` undefined and one argument (none for finally), as the arrow
+// function `(a) => show(a)` does. A function declaration, or a const holding an arrow or function
+// expression declared before the call; never one the program assigns.
+function promiseCallback(context, node, symbol, declarations) {
+  const call = node.parent;
+  if (!ts.isCallExpression(call) || !call.arguments.includes(node)) return false;
+  const callee = strip(call.expression);
+  if (!ts.isPropertyAccessExpression(callee) || !['then', 'catch', 'finally'].includes(callee.name.text)) return false;
+  if (context.assigned.has(symbol)) return false;
+  const place = callbackCall(context, node);
+  if (!place?.lib || place.array) return false;
+  let fn;
+  if (declarations.every(ts.isFunctionDeclaration)) fn = declarations.find(item => item.body);
+  else if (declarations.length === 1 && ts.isVariableDeclaration(declarations[0]) && declarations[0].parent.flags & ts.NodeFlags.Const
+      && declarations[0].initializer && declarations[0].getSourceFile() === context.file && declarations[0].end < node.getStart(context.file)) {
+    const value = strip(declarations[0].initializer);
+    if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) fn = value;
+  }
+  if (!fn || fn.asteriskToken || ownParameters(fn).some(parameter => parameter.dotDotDotToken)) return false;
+  const supplied = contextualCount(context, node);
+  if (supplied === undefined) return false;
+  const parameters = ownParameters(fn).slice(0, supplied);
+  const names = parameters.map(() => context.fresh());
+  // Each parameter typed as the function declares it (catch passes `any`).
+  const typed = parameters.map((parameter, index) => {
+    let text = parameter.type && parameter.getSourceFile() === context.file ? parameter.type.getText(context.file)
+      : context.checker.typeToString(context.checker.getTypeAtLocation(parameter), undefined, ts.TypeFormatFlags.NoTruncation);
+    if (/\bimport\(/u.test(text)) return names[index];
+    if (parameter.questionToken) text += ' | undefined';
+    return `${names[index]}: ${text}`;
+  });
+  context.list.push({ start: node.getStart(context.file), end: node.end,
+    text: `(${typed.join(', ')}) => ${node.text}(${names.join(', ')})` });
   return true;
 }
 
