@@ -3021,6 +3021,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && declaration.getSourceFile() === statement.getSourceFile()) return 'own';
       if (ownerClass && declaration === ownerClass) return 'class';
       if (moduleLevel(declaration)) return ts.isFunctionDeclaration(declaration) ? 'function' : 'constant';
+      // Module state (a module-level `let`): top-level code runs at compile time, and the state
+      // starts with the value that run leaves.
+      if (!ownerClass && declaration && project.has(declaration.getSourceFile()) && ts.isVariableDeclaration(declaration)
+          && ts.isIdentifier(declaration.name) && ts.isSourceFile(declaration.parent.parent?.parent)
+          && (declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Let) return 'state';
       return (builtin(identifier) || host.isGlobalFunction(identifier)) && pure.has(identifier.text) ? 'builtin' : 'other';
     };
     let ok = true;
@@ -3034,13 +3039,29 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         : (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
           && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) ? node.operand
           : ts.isDeleteExpression(node) ? node.expression : undefined;
-      if (target) {
-        let root = target;
+      // The targets of an assignment, also the leaves of a destructuring pattern.
+      const leaves = [];
+      if (target) (function leavesOf(node) {
+        node = stripParens(node);
+        if (ts.isArrayLiteralExpression(node)) node.elements.forEach(element => leavesOf(ts.isSpreadElement(element) ? element.expression
+          : ts.isBinaryExpression(element) && element.operatorToken.kind === K.EqualsToken ? element.left : element));
+        else if (ts.isObjectLiteralExpression(node)) {
+          for (const property of node.properties) {
+            if (ts.isSpreadAssignment(property)) leavesOf(property.expression);
+            else if (ts.isShorthandPropertyAssignment(property)) leaves.push(property.name);
+            else if (ts.isPropertyAssignment(property)) leavesOf(ts.isBinaryExpression(property.initializer)
+              && property.initializer.operatorToken.kind === K.EqualsToken ? property.initializer.left : property.initializer);
+            else ok = false;
+          }
+        } else if (!ts.isOmittedExpression(node)) leaves.push(node);
+      })(target);
+      for (const leaf of leaves) {
+        let root = leaf;
         while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isParenthesizedExpression(root)
             || ts.isNonNullExpression(root)) root = root.expression;
         const ownClass = ownerClass && (root.kind === K.ThisKeyword || ts.isIdentifier(root) && kind(root) === 'class');
-        if (!ownClass && (!ts.isIdentifier(root) || !['own', 'constant'].includes(kind(root)))) ok = false;
-        if ((ownClass || ts.isIdentifier(root) && kind(root) === 'constant') && root === stripParens(target)) ok = false;
+        if (!ownClass && (!ts.isIdentifier(root) || !['own', 'constant', 'state'].includes(kind(root)))) ok = false;
+        if ((ownClass || ts.isIdentifier(root) && kind(root) === 'constant') && root === stripParens(leaf)) ok = false;
       }
       ts.forEachChild(node, scan);
     })(statement);
@@ -3305,10 +3326,47 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           : !numericTyped(definedOf(type) ?? type) && !['bytes', 'dataview'].includes(definedOf(type) ?? type))) {
       fail(declaration, 'unsupported module state type: ' + typeName(checker.getTypeAtLocation(declaration.name)));
     }
-    if (!initializer && !definedOf(type)) fail(declaration, 'module state without an initializer must admit undefined');
+    if (!initializer && !definedOf(type) && !assignedAtTopLevel(declaration)) {
+      fail(declaration, 'module state without an initializer must admit undefined, or be assigned by top-level code');
+    }
     const name = moduleBindingName(declaration.name);
     return { declaration, name, module, exported: Boolean(exportedObject && module === source), data: true, state: true, type, key: name,
       irName: module === source ? name : joinName('__tsr_m' + index, name) };
+  }
+
+  // Whether a statement of the module's top-level code (which runs at compile time, and whose
+  // final values module state starts with) assigns the module-level `let`.
+  function assignedAtTopLevel(declaration) {
+    const symbol = checker.getSymbolAtLocation(declaration.name);
+    const module = declaration.getSourceFile();
+    let found = false;
+    for (const statement of module.statements) {
+      if (ts.isVariableStatement(statement) || ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)
+          || ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement) || ts.isInterfaceDeclaration(statement)
+          || ts.isTypeAliasDeclaration(statement) || ts.isModuleDeclaration(statement) || ts.isEnumDeclaration(statement)) continue;
+      (function scan(node) {
+        if (found || ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+        if (ts.isIdentifier(node) && (ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+          ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node)) === symbol) {
+          let target = node;
+          for (;;) {
+            const parent = target.parent;
+            if (ts.isParenthesizedExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isSpreadElement(parent)
+                || ts.isObjectLiteralExpression(parent) || ts.isShorthandPropertyAssignment(parent)
+                || ts.isPropertyAssignment(parent) && parent.initializer === target || ts.isSpreadAssignment(parent)
+                || ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.left === target
+                  && (ts.isArrayLiteralExpression(parent.parent) || ts.isPropertyAssignment(parent.parent))) {
+              target = parent;
+              continue;
+            }
+            if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.left === target) found = true;
+            break;
+          }
+        }
+        ts.forEachChild(node, scan);
+      })(statement);
+    }
+    return found;
   }
 
   // A module-level `const` array, Map, Set or dictionary that function code changes in place

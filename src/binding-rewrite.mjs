@@ -1,10 +1,11 @@
 // Local code the lowering takes in another form, written that way first: `var` declarations in
 // functions (hoisted to one function-scoped `let`, or a `let` in place where nothing could tell
-// the difference), destructuring assignments to existing targets (`[a, b] = [b, a]`,
-// `({ x, y } = point)`), `for...of` and `for...in` heads that assign an existing target
-// (`for (x of xs)`, `for (this.cur of xs)`, `for ([k, v] of map)`), and symbol index entry
-// updates used as values (`const old = row[key]!++`). Each rewrite keeps JavaScript's evaluation
-// order. The compiler edits the sources, builds the program again from the edited text
+// the difference) and in module code (a `let` or `const`), destructuring assignments to existing
+// targets (`[a, b] = [b, a]`, `({ x, y } = point)`, also from iterators, one value at a time),
+// also used as values (run as statements before their statement), `for...of` and `for...in`
+// heads that assign an existing target (`for (x of xs)`, `for (this.cur of xs)`,
+// `for ([k, v] of map)`), and symbol index entry updates used as values
+// (`const old = row[key]!++`). Each rewrite keeps JavaScript's evaluation order. The compiler edits the sources, builds the program again from the edited text
 // (TypeScript checks it) and compiles that program; diagnostics point at the source as written.
 import { resolve } from 'node:path';
 import ts from 'typescript';
@@ -16,8 +17,8 @@ import { applyEdits } from './source-edits.mjs';
 
 const K = ts.SyntaxKind;
 const NOTE = ' (in the code as the compiler rewrote it for its var declarations, destructuring assignments or loop heads)';
-const VALUE_PLACES = 'a destructuring assignment is supported as a statement, a for-loop update of names, a declaration\'s'
-  + ' initializer, a returned value or an arrow function\'s body';
+const VALUE_PLACES = 'a destructuring assignment is supported as a statement, a for-loop update, a declaration\'s'
+  + ' initializer, a returned value or an arrow function\'s body, and as a value that can run before its statement';
 
 const strip = node => {
   while (ts.isParenthesizedExpression(node)) node = node.expression;
@@ -224,8 +225,11 @@ function collect(files, checker, fail, vars) {
       do name = `${base}${count++}`; while (file.identifiers?.has(name));
       return name;
     };
-    const context = { file, checker, fail, fresh, list, text: node => node.getText(file) };
-    if (vars) hoistVars(context, vars, places);
+    const context = { file, checker, fail, fresh, list, text: node => node.getText(file), claimed: [] };
+    if (vars) {
+      hoistVars(context, vars, places);
+      moduleVars(context);
+    }
     // Other rewrites of a module whose `var` declarations change wait for the next round.
     if (!list.length) (function visit(node) {
       if (rewriteNode(context, node)) return;
@@ -268,6 +272,12 @@ function destructuringAssignment(context, node) {
   const use = outermost(node);
   const parent = use.parent;
   const replace = (target, replacement) => list.push({ start: target.getStart(context.file), end: target.end, text: replacement });
+  const whole = ts.isExpressionStatement(parent) || ts.isReturnStatement(parent) ? parent
+    : ts.isArrowFunction(parent) && parent.body === use ? use
+    : ts.isVariableDeclaration(parent) && parent.initializer === use && ts.isVariableStatement(parent.parent.parent)
+      && statementPlace(parent.parent.parent) && !ts.isSourceFile(parent.parent.parent.parent) ? parent.parent.parent
+    : undefined;
+  if (whole && !claim(context, whole)) return true;
   if (ts.isExpressionStatement(parent)) {
     const { statements } = lowerDestructuring(context, node, false);
     replace(parent, `{ ${statements.join(' ')} }`);
@@ -305,38 +315,355 @@ function destructuringAssignment(context, node) {
     loopAssignment(context, node, head.parent, head);
     return true;
   }
-  fail(node, VALUE_PLACES);
+  // Anywhere else (a call argument, a condition, a template): the assignment runs as statements
+  // before its statement, when nothing the statement evaluates before it can tell.
+  const place = hoistPlace(context, use, destructuringEffects(context, node));
+  if (place === CLAIMED) return true;
+  if (typeof place === 'string') fail(node, VALUE_PLACES + ': this one is ' + place);
+  const { statements, value } = lowerDestructuring(context, node, true);
+  hoist(context, place, use, statements, value);
+  return true;
 }
 
-// `[a, b] = [b, a + b]` as a for-loop update or initializer: a comma expression through
-// temporaries typed as their targets, declared before the loop.
-function loopAssignment(context, node, loop, head) {
-  const { fail, text, fresh, list, file } = context;
-  const source = strip(node.right);
+// ---- Effects moved before their statement -----------------------------------------------------
+
+const CLAIMED = Symbol('claimed');
+
+// Claims the source range of `node` for this round's edits: false when an edit of the round
+// already touches it (the other rewrite waits for the next round).
+function claim(context, node) {
+  const start = node.getStart(context.file);
+  if (context.claimed.some(range => range.start < node.end && start < range.end)) return false;
+  context.claimed.push({ start, end: node.end });
+  return true;
+}
+
+// What a destructuring assignment touches: the names (and `this`) its targets start from, whether
+// it writes fields or elements, and whether it runs code of the program (calls, getters of an
+// iterator, defaults that call).
+function destructuringEffects(context, node) {
   const pattern = strip(node.left);
-  const parts = ts.isArrayLiteralExpression(pattern) ? patternParts(pattern) : [];
-  if (!ts.isArrayLiteralExpression(source) || source.elements.some(ts.isSpreadElement)
-      || !parts.length || parts.some(part => part.omitted || part.rest || part.initializer || !part.target || !ts.isIdentifier(part.target))) {
-    fail(node, 'a destructuring assignment in a for-loop head assigns names from an array literal ([a, b] = [b, a + b])');
+  const roots = new Set();
+  let fields = false;
+  let runsCode = !inert(node.right, new Set()) || !patternExpressions(pattern).every(item => inert(item, new Set()));
+  (function walk(pattern, type) {
+    if (ts.isArrayLiteralExpression(pattern) && type && !(context.checker.isArrayType(type) || context.checker.isTupleType(type))) runsCode = true;
+    for (const part of patternParts(pattern)) {
+      if (part.omitted || part.unsupported) continue;
+      if (isPattern(part.target)) {
+        walk(part.target, undefined);
+        continue;
+      }
+      let root = strip(part.target);
+      if (!ts.isIdentifier(root)) fields = true;
+      if (!pureReference(root)) runsCode = true;
+      while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isNonNullExpression(root)
+          || ts.isParenthesizedExpression(root)) root = root.expression;
+      if (ts.isIdentifier(root)) roots.add(root.text);
+      else if (root.kind === K.ThisKeyword) roots.add('this');
+      else runsCode = true;
+    }
+  })(pattern, context.checker.getNonNullableType(context.checker.getTypeAtLocation(node.right)));
+  // A nested pattern reads its part of an iterable or object whose type decides.
+  if (patternParts(pattern).some(part => part.target && isPattern(part.target))) runsCode ||= !ts.isArrayLiteralExpression(strip(node.right));
+  return { roots, fields, runsCode };
+}
+
+// Where the effects of `use` (an expression in a function) can run first, as statements: the
+// statement (or arrow function body) they go before, `CLAIMED` when another edit of the round
+// touches that statement, or a string saying why they cannot. Everything the statement evaluates
+// before `use` must run no code, read none of `effects.roots` (nor fields or elements, when `use`
+// writes some), and, when `use` runs code, read only bindings nothing can change.
+function hoistPlace(context, use, effects) {
+  let node = use;
+  const before = [];
+  for (;;) {
+    const parent = node.parent;
+    if (!parent || ts.isSourceFile(parent)) return 'outside a function';
+    if (ts.isArrowFunction(parent) && parent.body === node) {
+      if (!claim(context, node)) return CLAIMED;
+      return checkBefore(context, before, effects) ?? { body: node };
+    }
+    if (isFunctionLike(parent) || ts.isClassLike(parent) || ts.isParameter(parent) || ts.isPropertyDeclaration(parent)
+        || ts.isDecorator(parent)) return 'outside a statement of a function body';
+    let statement;
+    if (ts.isExpressionStatement(parent) || ts.isReturnStatement(parent) || ts.isThrowStatement(parent)) statement = parent;
+    else if ((ts.isIfStatement(parent) || ts.isSwitchStatement(parent)) && parent.expression === node) statement = parent;
+    else if ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.expression === node) statement = parent;
+    else if (ts.isForStatement(parent) && parent.initializer === node) statement = parent;
+    else if (ts.isVariableDeclarationList(parent)) {
+      const owner = parent.parent;
+      if (ts.isVariableStatement(owner)) {
+        if (ts.isSourceFile(owner.parent)) return 'outside a function';
+        statement = owner;
+      } else if (ts.isForStatement(owner) && owner.initializer === parent) statement = owner;
+      else return 'in a loop head';
+      for (const declaration of parent.declarations) if (declaration.end <= node.getStart(context.file)) before.push(declaration);
+    }
+    if (statement) {
+      let outer = statement;
+      while (ts.isLabeledStatement(outer.parent)) outer = outer.parent;
+      const problem = checkBefore(context, before, effects);
+      if (problem) return problem;
+      if (!claim(context, outer)) return CLAIMED;
+      return { statement: outer };
+    }
+    if (ts.isWhileStatement(parent) || ts.isDoStatement(parent) || ts.isForStatement(parent)) return 'in a loop condition or update, which runs each step';
+    if (ts.isCaseClause(parent)) return 'in a case expression, which runs only when no earlier case matches';
+    if (ts.isBinaryExpression(parent)) {
+      const kind = parent.operatorToken.kind;
+      if (parent.right === node && (kind === K.AmpersandAmpersandToken || kind === K.BarBarToken || kind === K.QuestionQuestionToken
+          || kind === K.AmpersandAmpersandEqualsToken || kind === K.BarBarEqualsToken || kind === K.QuestionQuestionEqualsToken)) {
+        return 'in the right operand of &&, || or ??, which runs only when the left operand decides';
+      }
+    } else if (ts.isConditionalExpression(parent)) {
+      if (parent.condition !== node) return 'in a branch of ?:, which runs only when the condition chooses it';
+    } else if (ts.isOptionalChain(parent) && parent.expression !== node) {
+      return 'after ?., which runs only when the base is present';
+    } else if (!(ts.isCallExpression(parent) || ts.isNewExpression(parent) || ts.isPropertyAccessExpression(parent)
+        || ts.isElementAccessExpression(parent) || ts.isParenthesizedExpression(parent) || ts.isPrefixUnaryExpression(parent)
+        || ts.isTemplateSpan(parent) || ts.isTemplateExpression(parent) || ts.isTaggedTemplateExpression(parent)
+        || ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent) || ts.isPropertyAssignment(parent)
+        || ts.isComputedPropertyName(parent) || ts.isSpreadElement(parent) || ts.isSpreadAssignment(parent)
+        || ts.isAsExpression(parent) || ts.isNonNullExpression(parent) || ts.isSatisfiesExpression(parent)
+        || ts.isTypeAssertionExpression(parent) || ts.isTypeOfExpression(parent) || ts.isVoidExpression(parent)
+        || ts.isAwaitExpression(parent) || ts.isYieldExpression(parent) || ts.isVariableDeclaration(parent) && parent.initializer === node)) {
+      return 'in this position';
+    }
+    // `x = <use>` resolves the name `x` first, which reads nothing.
+    const assignedName = ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.right === node
+      && ts.isIdentifier(strip(parent.left));
+    ts.forEachChild(parent, child => {
+      if (child.end <= node.getStart(context.file) && !ts.isTypeNode(child) && !(assignedName && child === parent.left)) before.push(child);
+    });
+    node = parent;
   }
+}
+
+// Why the expressions `before` cannot run after the hoisted effects, or undefined when they can.
+function checkBefore(context, before, effects) {
+  const { checker } = context;
+  for (const item of before) {
+    let problem;
+    (function visit(node) {
+      if (problem || ts.isTypeNode(node)) return;
+      if (pureCall(checker, node)) {
+        node.arguments.forEach(visit);
+        return;
+      }
+      if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isTaggedTemplateExpression(node)
+          || isFunctionLike(node) || ts.isClassExpression(node) || ts.isAwaitExpression(node) || ts.isYieldExpression(node)
+          || ts.isDeleteExpression(node) || ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
+          || (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+            && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) {
+        problem = 'after code that runs before it in its statement';
+        return;
+      }
+      if (ts.isIdentifier(node)) {
+        if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node
+            || ts.isPropertyAssignment(node.parent) && node.parent.name === node) return;
+        if (effects.roots.has(node.text)) problem = `after a read of ${node.text} in its statement`;
+        else if (effects.runsCode && !stableName(checker, node)) problem = `after a read of ${node.text} in its statement, which the code it runs could change`;
+        return;
+      }
+      if (node.kind === K.ThisKeyword) {
+        if (effects.roots.has('this')) problem = 'after a read of this in its statement';
+        return;
+      }
+      if (ts.isPropertyAccessExpression(node) && (effects.fields || effects.runsCode)) {
+        const symbol = checker.getSymbolAtLocation(node.name);
+        const method = symbol?.declarations?.length && symbol.declarations.every(declaration => ts.isMethodDeclaration(declaration)
+          || ts.isMethodSignature(declaration));
+        const fixed = symbol?.declarations?.length && symbol.declarations.every(declaration => declaration.getSourceFile().isDeclarationFile)
+          && (ts.getCombinedModifierFlags(symbol.declarations[0]) & ts.ModifierFlags.Readonly);
+        if (!method && !fixed) {
+          problem = 'after a property read in its statement';
+          return;
+        }
+        visit(node.expression);
+        return;
+      }
+      if (ts.isElementAccessExpression(node) && (effects.fields || effects.runsCode)) {
+        problem = 'after an element read in its statement';
+        return;
+      }
+      ts.forEachChild(node, visit);
+    })(item);
+    if (problem) return problem;
+  }
+  return undefined;
+}
+
+const PURE_FUNCTIONS = new Set(['String', 'Number', 'Boolean', 'parseInt', 'parseFloat', 'isNaN', 'isFinite']);
+// A call of a built-in conversion or \`Math\` function with primitive arguments: it runs no code of
+// the program.
+function pureCall(checker, node) {
+  if (!ts.isCallExpression(node) || node.questionDotToken) return false;
+  const callee = strip(node.expression);
+  const global = ts.isIdentifier(callee) ? PURE_FUNCTIONS.has(callee.text) && callee
+    : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === 'Math' && callee.expression;
+  if (!global || !stableName(checker, global) || !checker.getSymbolAtLocation(global)?.declarations?.every(item => item.getSourceFile().isDeclarationFile)) return false;
+  return node.arguments.every(argument => !ts.isSpreadElement(argument) && primitive(checker.getTypeAtLocation(argument)));
+}
+const primitive = type => (type.isUnion() ? type.types : [type]).every(item => item.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike
+  | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null));
+
+// Whether a name reads a binding nothing can change: a const, a function, class, enum or import,
+// or a global of the declaration files.
+function stableName(checker, node) {
+  if (node.text === 'undefined') return true;
+  let symbol = checker.getSymbolAtLocation(node);
+  if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+  if (!declaration) return false;
+  if (declaration.getSourceFile().isDeclarationFile) return true;
+  if (ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration) || ts.isEnumDeclaration(declaration)
+      || ts.isModuleDeclaration(declaration)) return true;
+  let binding = declaration;
+  while (ts.isBindingElement(binding)) binding = binding.parent.parent;
+  return ts.isVariableDeclaration(binding) && (binding.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const;
+}
+
+// Moves `statements` before `place` and replaces `use` with `value`.
+function hoist(context, place, use, statements, value) {
+  const { list, file } = context;
+  if (place.body) {
+    list.push({ start: place.body.getStart(file), end: place.body.getStart(file), text: `{ ${statements.join(' ')} return ` });
+    list.push({ start: use.getStart(file), end: use.end, text: value });
+    list.push({ start: place.body.end, end: place.body.end, text: '; }' });
+    return;
+  }
+  const statement = place.statement;
+  const block = !statementPlace(statement);
+  list.push({ start: statement.getStart(file), end: statement.getStart(file), text: `${block ? '{ ' : ''}${statements.join(' ')} ` });
+  list.push({ start: use.getStart(file), end: use.end, text: value });
+  if (block) list.push({ start: statement.end, end: statement.end, text: ' }' });
+}
+
+// `[a, b] = [b, a + b]` as a for-loop update or initializer, also with defaults, rest elements and
+// nested patterns over arrays, tuples and objects: a comma expression of assignments through
+// temporaries declared (and typed) before the loop.
+function loopAssignment(context, node, loop, head) {
+  const { fail, text, fresh, list, file, checker } = context;
   let outer = loop;
   while (ts.isLabeledStatement(outer.parent)) outer = outer.parent;
   if (!statementPlace(outer)) fail(node, 'a destructuring assignment in a for-loop head needs the loop in a block');
-  // Every element runs first, in order (also those past the pattern), then each name takes its own.
-  const temps = source.elements.map(element => ts.isOmittedExpression(element) ? undefined : fresh('element'));
-  // Typed as their targets (`typeof a`, or the declared type of a name the loop declares).
-  const typeOf = target => {
-    const symbol = context.checker.getSymbolAtLocation(target);
-    const declaration = symbol?.valueDeclaration;
-    if (declaration && loop.initializer && declaration.pos >= loop.initializer.pos && declaration.end <= loop.initializer.end) {
-      return context.checker.typeToString(context.checker.getTypeOfSymbol(symbol), outer, ts.TypeFormatFlags.NoTruncation);
-    }
-    return `typeof ${text(target)}`;
+  const declarations = [];
+  const steps = [];
+  const typeText = type => checker.typeToString(type, outer, ts.TypeFormatFlags.NoTruncation);
+  const temp = type => {
+    const name = fresh('element');
+    declarations.push(`let ${name}: ${type};`);
+    return name;
   };
-  const declarations = temps.map((temp, index) => temp && (parts[index]
-    ? `let ${temp}: ${typeOf(parts[index].target)};` : `let ${temp}: unknown;`)).filter(Boolean);
-  const steps = temps.map((temp, index) => temp && `${temp} = ${text(source.elements[index])}`).filter(Boolean);
-  parts.forEach((part, index) => steps.push(`${text(part.target)} = ${temps[index] ?? 'undefined'}`));
+  // Typed as its target (`typeof a`, or the declared type of a name the loop declares or of a field).
+  const typeOf = target => {
+    if (ts.isIdentifier(target)) {
+      const symbol = checker.getSymbolAtLocation(target);
+      const declaration = symbol?.valueDeclaration;
+      if (declaration && loop.initializer && declaration.pos >= loop.initializer.pos && declaration.end <= loop.initializer.end) {
+        return typeText(checker.getTypeOfSymbol(symbol));
+      }
+      return `typeof ${text(target)}`;
+    }
+    return typeText(declaredType(checker, target));
+  };
+  const orUndefined = type => /=>/u.test(type) ? `(${type}) | undefined` : `${type} | undefined`;
+  const leaf = target => {
+    if (!pureReference(target)) fail(target, 'a destructuring assignment in a for-loop head assigns names, or fields or elements of a name or this');
+    return text(target);
+  };
+  // The write of `part` from `read` (an expression without effects) of type `type`.
+  const put = (part, read, type) => {
+    if (isPattern(part.target)) {
+      if (!type) fail(part.target, 'the type of this destructured part is unknown');
+      let held = read;
+      if (part.initializer) {
+        const raw = temp(orUndefined(typeText(type)));
+        held = temp(typeText(checker.getNonNullableType(type)));
+        steps.push(`${raw} = ${read}`, `${held} = ${raw} === undefined ? (${text(part.initializer)}) : ${raw}`);
+      }
+      lower(part.target, { temp: held, type: checker.getNonNullableType(type) });
+      return;
+    }
+    if (part.initializer) {
+      const raw = temp(orUndefined(typeOf(part.target)));
+      steps.push(`${raw} = ${read}`, `${leaf(part.target)} = ${raw} === undefined ? (${text(part.initializer)}) : ${raw}`);
+    } else steps.push(`${leaf(part.target)} = ${read}`);
+  };
+  // `pattern = source`, where source is { node } (an expression) or { temp, type }.
+  function lower(pattern, source) {
+    const parts = patternParts(pattern);
+    const unsupported = parts.find(part => part.unsupported);
+    if (unsupported) fail(unsupported.unsupported, 'a destructuring assignment pattern takes names, fields, elements and defaults');
+    const array = ts.isArrayLiteralExpression(pattern);
+    const literal = source.node && strip(source.node);
+    if (array && literal && ts.isArrayLiteralExpression(literal) && !literal.elements.some(ts.isSpreadElement)) {
+      // Every element runs first, in order (also those past the pattern), then each part takes its own.
+      const items = literal.elements.map((element, index) => {
+        if (ts.isOmittedExpression(element)) return undefined;
+        const part = parts[index];
+        const simple = part && !part.omitted && !part.rest && !part.initializer && !isPattern(part.target);
+        const restIndex = parts.findIndex(item => item.rest);
+        const kept = part && !part.omitted || restIndex >= 0 && index >= restIndex;
+        const held = temp(simple ? typeOf(part.target) : kept ? typeText(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(element))) : 'unknown');
+        steps.push(`${held} = ${text(element)}`);
+        return { temp: held, node: element };
+      });
+      parts.forEach((part, index) => {
+        if (part.omitted) return;
+        if (part.rest) {
+          if (isPattern(part.target)) fail(part.target, 'a rest pattern in a for-loop head is unsupported');
+          steps.push(`${leaf(part.target)} = [${items.slice(index).map(item => item ? item.temp : 'undefined').join(', ')}]`);
+          return;
+        }
+        const item = items[index];
+        if (!item) {
+          if (isPattern(part.target) && !part.initializer) fail(part.target, 'destructuring a missing element throws a TypeError, which is unsupported here');
+          if (part.initializer) steps.push(`${leaf(part.target)} = (${text(part.initializer)})`);
+          else steps.push(`${leaf(part.target)} = undefined`);
+          return;
+        }
+        put(part, item.temp, checker.getTypeAtLocation(item.node));
+      });
+      return;
+    }
+    const type = source.type ?? checker.getNonNullableType(checker.getTypeAtLocation(source.node));
+    if (array && !(checker.isArrayType(type) || checker.isTupleType(type))) {
+      fail(source.node ?? pattern, 'a destructuring assignment in a for-loop head takes arrays, tuples and objects (an iterator would run code between its parts)');
+    }
+    let from = source.temp;
+    if (!from) {
+      from = temp(typeText(type));
+      steps.push(`${from} = ${text(source.node)}`);
+    }
+    parts.forEach((part, index) => {
+      if (part.omitted) return;
+      if (array) {
+        if (part.rest) {
+          if (isPattern(part.target)) fail(part.target, 'a rest pattern in a for-loop head is unsupported');
+          steps.push(`${leaf(part.target)} = ${from}.slice(${index})`);
+          return;
+        }
+        const found = checker.isTupleType(type) ? checker.getTypeArguments(type)[index] : checker.getIndexTypeOfType(type, ts.IndexKind.Number);
+        put(part, `${from}[${index}]`, found);
+        return;
+      }
+      if (part.rest) fail(part.target, 'object rest in a for-loop head is unsupported');
+      let read;
+      let found;
+      if (ts.isComputedPropertyName(part.key)) {
+        const key = temp(typeText(checker.getTypeAtLocation(part.key.expression)));
+        steps.push(`${key} = ${text(part.key.expression)}`);
+        read = `${from}[${key}]`;
+      } else {
+        read = ts.isIdentifier(part.key) ? `${from}.${part.key.text}` : `${from}[${text(part.key)}]`;
+        found = checker.getTypeOfPropertyOfType(type, part.key.text);
+      }
+      put(part, read, found);
+    });
+  }
+  lower(strip(node.left), { node: node.right });
   list.push({ start: outer.getStart(file), end: outer.getStart(file), text: declarations.join(' ') + ' ' });
   const use = outermost(node);
   list.push({ start: use.getStart(file), end: use.end, text: use === head ? steps.join(', ') : `(${steps.join(', ')})` });
@@ -366,9 +693,12 @@ function assignPattern(context, pattern, source, statements, needValue) {
   }
   const names = leafNames(pattern);
   const leaves = new Set(names ?? []);
-  // Names only, with defaults that run no code: one binding pattern of fresh names, then each
-  // name in order (nothing can observe the order).
-  if (names && patternExpressions(pattern).every(item => inert(item, leaves))) {
+  const type = source.type ?? checker.getNonNullableType(checker.getTypeAtLocation(source.node));
+  const iterable = array && !(checker.isArrayType(type) || checker.isTupleType(type));
+  if (iterable && !parts.length) fail(pattern, 'an empty pattern closes the iterator without a step, which is unsupported');
+  // Names only from an array, with defaults that run no code: one binding pattern of fresh names,
+  // then each name in order (nothing can observe the order).
+  if (names && !iterable && patternExpressions(pattern).every(item => inert(item, leaves))) {
     let from = source.text;
     if (needValue && !source.temp) {
       from = fresh('value');
@@ -381,17 +711,14 @@ function assignPattern(context, pattern, source, statements, needValue) {
     return needValue ? from : undefined;
   }
   // Otherwise, one element or field at a time, as JavaScript does.
-  for (const target of patternTargets(pattern)) {
-    if (!pureReference(target)) fail(target, 'a destructuring assignment target must be a name, or a field or element of a name or this');
-  }
-  const type = source.type ?? checker.getNonNullableType(checker.getTypeAtLocation(source.node));
-  if (array && !(checker.isArrayType(type) || checker.isTupleType(type))) {
-    fail(source.node, 'destructuring an iterable other than an array into fields, elements or defaults that run code is unsupported');
-  }
   let from = source.text;
   if (!source.temp) {
     from = fresh('value');
     statements.push(`const ${from} = ${source.text};`);
+  }
+  if (iterable) {
+    iteratePattern(context, pattern, from, statements);
+    return needValue ? from : undefined;
   }
   // The type of an element or field, for a nested pattern.
   const partType = (index, key) => {
@@ -401,22 +728,31 @@ function assignPattern(context, pattern, source, statements, needValue) {
     else found = checker.getIndexTypeOfType(type, ts.IndexKind.Number);
     return found && checker.getNonNullableType(found);
   };
+  // A part: its target's reference first (a field or element of an expression that runs code is
+  // evaluated into temporaries before the read), then the read, the default and the write, which
+  // evaluates a name, field or element of a name or `this` before the default runs.
   const step = (part, read, index, key) => {
-    if (part.initializer || isPattern(part.target)) {
-      const temp = fresh('element');
-      statements.push(`const ${temp} = ${read};`);
-      let held = temp;
+    if (isPattern(part.target)) {
+      let held = fresh('element');
+      statements.push(`const ${held} = ${read};`);
       if (part.initializer) {
+        const temp = held;
         held = fresh('element');
         statements.push(`const ${held} = ${temp} === undefined ? (${text(part.initializer)}) : ${temp};`);
       }
-      if (isPattern(part.target)) {
-        const inner = partType(index, key);
-        if (!inner) fail(part.target, 'the type of this destructured part is unknown');
-        assignPattern(context, part.target, { text: held, temp: true, type: inner }, statements, false);
-      } else statements.push(`${text(part.target)} = ${held};`);
-    } else statements.push(`${text(part.target)} = ${read};`);
+      const inner = partType(index, key);
+      if (!inner) fail(part.target, 'the type of this destructured part is unknown');
+      assignPattern(context, part.target, { text: held, temp: true, type: inner }, statements, false);
+      return;
+    }
+    const target = targetReference(context, part.target, statements);
+    if (part.initializer) {
+      const temp = fresh('element');
+      statements.push(`const ${temp} = ${read};`);
+      statements.push(`${target} = ${temp} === undefined ? (${text(part.initializer)}) : ${temp};`);
+    } else statements.push(`${target} = ${read};`);
   };
+  const keys = [];
   parts.forEach((part, index) => {
     if (part.omitted) return;
     if (array) {
@@ -426,24 +762,180 @@ function assignPattern(context, pattern, source, statements, needValue) {
           statements.push(`const ${temp} = ${from}.slice(${index});`);
           assignPattern(context, part.target, { text: temp, temp: true, type: checker.getNonNullableType(checker.isTupleType(type)
             ? checker.getIndexTypeOfType(type, ts.IndexKind.Number) ?? type : type) }, statements, false);
-        } else statements.push(`${text(part.target)} = ${from}.slice(${index});`);
+        } else statements.push(`${targetReference(context, part.target, statements)} = ${from}.slice(${index});`);
         return;
       }
       step(part, `${from}[${index}]`, index);
       return;
     }
-    if (part.rest) fail(part.target, 'object rest in a destructuring assignment to fields or elements is unsupported');
+    if (part.rest) {
+      // The other own properties: a binding pattern that leaves out the keys taken before.
+      if (isPattern(part.target)) fail(part.target, 'object rest into a nested pattern is unsupported');
+      const accessor = checker.getPropertiesOfType(type).find(property => property.declarations?.some(declaration =>
+        ts.isGetAccessorDeclaration(declaration) || ts.isSetAccessorDeclaration(declaration)));
+      if (accessor) fail(part.target, `object rest from a value with the accessor ${accessor.name} into a field or element is unsupported (the rest would read it again)`);
+      const target = targetReference(context, part.target, statements);
+      const rest = fresh('rest');
+      const skipped = keys.map(key => `${key}: ${fresh('taken')}`);
+      statements.push(`const { ${[...skipped, `...${rest}`].join(', ')} } = ${from};`);
+      statements.push(`${target} = ${rest};`);
+      return;
+    }
     let read;
     const key = ts.isComputedPropertyName(part.key) ? undefined : ts.isIdentifier(part.key) ? part.key.text : part.key.text;
-    if (ts.isIdentifier(part.key)) read = `${from}.${part.key.text}`;
-    else if (ts.isComputedPropertyName(part.key)) {
+    if (ts.isIdentifier(part.key) || ts.isPrivateIdentifier(part.key)) {
+      read = `${from}.${part.key.text}`;
+      keys.push(part.key.text);
+    } else if (ts.isComputedPropertyName(part.key)) {
       const computed = fresh('key');
       statements.push(`const ${computed} = ${text(part.key.expression)};`);
       read = `${from}[${computed}]`;
-    } else read = `${from}[${text(part.key)}]`;
+      keys.push(`[${computed}]`);
+    } else {
+      read = `${from}[${text(part.key)}]`;
+      keys.push(text(part.key));
+    }
     step(part, read, undefined, key);
   });
   return needValue ? from : undefined;
+}
+
+// A destructuring target as text to assign: a name, or a field or element whose receiver (and key)
+// are evaluated into temporaries first when evaluating them runs code (`[f().x] = ...`).
+function targetReference(context, target, statements) {
+  const { text, fresh, fail } = context;
+  target = strip(target);
+  if (pureReference(target)) return text(target);
+  let access = target;
+  while (ts.isNonNullExpression(access) || ts.isParenthesizedExpression(access)) access = access.expression;
+  if (!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) {
+    fail(target, 'a destructuring assignment target must be a name, a field or an element');
+  }
+  const held = node => {
+    if (pureReference(node)) return text(node);
+    const temp = fresh('target');
+    statements.push(`const ${temp} = ${text(node)};`);
+    return temp;
+  };
+  const receiver = held(access.expression);
+  if (ts.isPropertyAccessExpression(access)) return `${receiver}.${access.name.text}`;
+  return `${receiver}[${held(access.argumentExpression)}]`;
+}
+
+// `[a, o.b = f(), ...rest] = iterable`: a `for...of` loop over the iterable takes one value a
+// step and assigns the step's part, as JavaScript's iteration does: the loop leaves after the
+// last part (closing the iterator, as JavaScript does when the pattern takes fewer values than
+// the iterator has, and when a default or write throws); parts the iterator did not reach take
+// `undefined` after it. A nested pattern is a destructuring assignment of its own.
+function iteratePattern(context, pattern, from, statements) {
+  const { fail, fresh, text, checker } = context;
+  const parts = patternParts(pattern);
+  if (!parts.length) fail(pattern, 'an empty pattern closes the iterator without a step, which is unsupported');
+  for (const target of patternTargets(pattern)) {
+    if (!fixedReference(context, target, pattern)) {
+      fail(target, 'a destructuring target of an iterable other than an array must be a name, or a field or element of a name or this whose reference nothing else changes (the iterator runs code between)');
+    }
+  }
+  const step = fresh('step');
+  const item = fresh('item');
+  const restIndex = parts.findIndex(part => part.rest);
+  const last = restIndex < 0 ? parts.length - 1 : restIndex;
+  statements.push(`let ${step} = 0;`);
+  let rest;
+  if (restIndex >= 0) {
+    rest = fresh('rest');
+    const restType = checker.typeToString(checker.getTypeAtLocation(parts[restIndex].target), undefined, ts.TypeFormatFlags.NoTruncation);
+    if (isPattern(parts[restIndex].target)) fail(parts[restIndex].target, 'a rest pattern of an iterable other than an array is unsupported');
+    statements.push(`const ${rest}: ${restType} = [];`);
+  }
+  // The write of part `index` from `value` (a temporary or `undefined`).
+  const assign = (part, value) => {
+    if (part.omitted) return '';
+    if (value === 'undefined' && !part.initializer && isPattern(part.target)) {
+      fail(part.target, 'the iterator may end before this nested pattern, which JavaScript then fails to destructure (a TypeError): give it a default');
+    }
+    if (value === 'undefined' && !part.initializer && !admitsUndefined(declaredType(checker, part.target))) {
+      fail(part.target, 'the iterator may end before this part, which JavaScript then sets to undefined: its type must admit undefined, or the part needs a default');
+    }
+    const held = !part.initializer ? value : value === 'undefined' ? `(${text(part.initializer)})`
+      : `(${value} === undefined ? (${text(part.initializer)}) : ${value})`;
+    if (isPattern(part.target)) {
+      // A default typed as the iterated values, as the pattern gives it its type in the source.
+      if (part.initializer && value !== 'undefined') {
+        const typed = fresh('element');
+        return `const ${typed}: typeof ${value} = ${held}; (${text(part.target)} = ${typed});`;
+      }
+      return `(${text(part.target)} = ${held});`;
+    }
+    return `${text(part.target)} = ${held};`;
+  };
+  const branches = [];
+  parts.forEach((part, index) => {
+    if (part.rest) return;
+    const done = index === last ? ` ${step}++; break;` : ` ${step}++;`;
+    branches.push(`if (${step} === ${index}) { ${assign(part, item)}${done} }`);
+  });
+  if (rest) branches.push(`{ ${rest}.push(${item}); }`);
+  statements.push(`for (const ${item} of ${from}) { ${branches.join(' else ')} }`);
+  parts.forEach((part, index) => {
+    if (part.rest || part.omitted) return;
+    statements.push(`if (${step} <= ${index}) { ${assign(part, 'undefined')} }`);
+  });
+  if (rest) statements.push(`${text(parts[restIndex].target)} = ${rest};`);
+}
+
+// The declared type of an assignment target (not the type narrowed by the assignment).
+function declaredType(checker, target) {
+  target = strip(target);
+  while (ts.isNonNullExpression(target)) target = strip(target.expression);
+  if (ts.isIdentifier(target) || ts.isPropertyAccessExpression(target)) {
+    const symbol = checker.getSymbolAtLocation(ts.isIdentifier(target) ? target : target.name);
+    if (symbol) return checker.getTypeOfSymbol(symbol);
+  }
+  if (ts.isElementAccessExpression(target)) {
+    const receiver = checker.getTypeAtLocation(target.expression);
+    const index = checker.getIndexTypeOfType(receiver, ts.IndexKind.Number) ?? checker.getIndexTypeOfType(receiver, ts.IndexKind.String);
+    if (index) return index;
+  }
+  return checker.getTypeAtLocation(target);
+}
+
+const admitsUndefined = type => Boolean(type.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Void)
+  || type.isUnion() && type.types.some(admitsUndefined));
+
+// Whether evaluating a target's reference gives the same reference at any time during the
+// destructuring `within`: a name, or a field or element of `this` or of a name nothing but this
+// function assigns (and not the destructuring itself), with a literal key or such a name.
+function fixedReference(context, target, within) {
+  target = strip(target);
+  if (ts.isIdentifier(target)) return true;
+  while (ts.isNonNullExpression(target)) target = strip(target.expression);
+  const fixed = node => {
+    node = strip(node);
+    while (ts.isNonNullExpression(node)) node = strip(node.expression);
+    if (node.kind === K.ThisKeyword || ts.isStringLiteral(node) || ts.isNumericLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return true;
+    return ts.isIdentifier(node) && fixedName(context, node, within);
+  };
+  if (ts.isPropertyAccessExpression(target)) return fixed(target.expression);
+  if (ts.isElementAccessExpression(target)) return fixed(target.expression) && fixed(target.argumentExpression);
+  return false;
+}
+
+function fixedName(context, node, within) {
+  const { checker, file } = context;
+  if (stableName(checker, node)) return true;
+  const symbol = checker.getSymbolAtLocation(node);
+  const declaration = symbol?.valueDeclaration;
+  if (!declaration || declaration.getSourceFile() !== file) return false;
+  const owner = enclosingFunction(declaration);
+  let fixed = true;
+  (function visit(child) {
+    if (!fixed) return;
+    if (ts.isIdentifier(child) && child.text === node.text && isWrite(child) && checker.getSymbolAtLocation(child) === symbol
+        && (enclosingFunction(child) !== owner || child.pos >= within.pos && child.end <= within.end)) fixed = false;
+    ts.forEachChild(child, visit);
+  })(file);
+  return fixed;
 }
 
 // The sources of an array pattern's elements from an array literal: each element in a const (a
@@ -558,7 +1050,7 @@ function loopHead(context, loop) {
 // statement (which the lowering takes) and the value read from the entry (a prefix or compound
 // update's value is the entry it stores) or, for a postfix update, its old numeric value.
 function symbolUpdate(context, node) {
-  const { checker, text, fresh, list, file } = context;
+  const { checker, text, fresh } = context;
   let access;
   let postfix = false;
   if (ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node)) {
@@ -578,17 +1070,16 @@ function symbolUpdate(context, node) {
   const use = outermost(node);
   const parent = use.parent;
   if (ts.isExpressionStatement(parent)) return false;
-  // Where the update's statement can run first: the whole initializer, returned value or
-  // assigned value of a statement whose other parts are names.
-  let statement;
-  if (ts.isVariableDeclaration(parent) && parent.initializer === use && ts.isVariableStatement(parent.parent.parent)
-      && parent.parent.declarations.length === 1 && statementPlace(parent.parent.parent) && !ts.isSourceFile(parent.parent.parent.parent)) {
-    statement = parent.parent.parent;
-  } else if (ts.isReturnStatement(parent) || ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken
-      && parent.right === use && ts.isIdentifier(strip(parent.left)) && ts.isExpressionStatement(outermost(parent).parent)) {
-    statement = ts.isReturnStatement(parent) ? parent : outermost(parent).parent;
-  } else return false;
   if (!pureReference(access.expression) || !pureReference(access.argumentExpression)) return false;
+  // The update runs as a statement before its statement, when nothing evaluated before it there
+  // can tell.
+  let root = strip(access.expression);
+  while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isNonNullExpression(root)
+      || ts.isParenthesizedExpression(root)) root = strip(root.expression);
+  const roots = new Set([ts.isIdentifier(root) ? root.text : 'this']);
+  const place = hoistPlace(context, use, { roots, fields: true, runsCode: ts.isBinaryExpression(node) && !inert(node.right, new Set()) });
+  if (place === CLAIMED) return true;
+  if (typeof place === 'string') return false;
   const before = [];
   let value;
   if (postfix) {
@@ -604,10 +1095,7 @@ function symbolUpdate(context, node) {
     value = type.flags & ts.TypeFlags.Undefined || type.isUnion() && type.types.some(item => item.flags & ts.TypeFlags.Undefined)
       ? text(access) : `${text(access)}!`;
   }
-  const block = !statementPlace(statement);
-  list.push({ start: statement.getStart(file), end: statement.getStart(file), text: `${block ? '{ ' : ''}${before.join(' ')} ` });
-  list.push({ start: use.getStart(file), end: use.end, text: value });
-  if (block) list.push({ start: statement.end, end: statement.end, text: ' }' });
+  hoist(context, place, use, before, value);
   return true;
 }
 
@@ -659,6 +1147,7 @@ function hoistVars(context, { unassigned, hoisted }, places) {
       symbols.add(symbol);
       if (symbol.declarations.some(declaration => ts.isParameter(declaration))) continue;
       const mode = !hoisted.has(symbol) && names.length === 1 && symbol.declarations.length === 1
+        && !closureAssigned(checker, symbol, names, references.get(symbol), fn)
         && inPlaceLet(names[0], references.get(symbol), fn);
       if (mode) inPlace.set(symbol, mode);
     }
@@ -677,8 +1166,20 @@ function hoistVars(context, { unassigned, hoisted }, places) {
       let type = declaration && ts.isVariableDeclaration(declaration) && declaration.type ? text(declaration.type)
         : checker.typeToString(checker.getTypeOfSymbol(symbol), fn.body, ts.TypeFormatFlags.NoTruncation);
       const early = unassigned.has(symbol) || closureBefore(references.get(symbol), names, fn);
-      if (early) type = `${/=>/u.test(type) ? `(${type})` : type} | undefined`;
-      hoistedHere.push(`let ${names[0].text}: ${type};`);
+      // A closure that reads it only after an assignment that runs before the closure is made:
+      // the binding starts as `undefined` (a closure shares a binding with an initial value) and
+      // the closure's reads assert it is set, which it is.
+      const assigned = !early && closureAssigned(checker, symbol, names, references.get(symbol), fn);
+      if (early || assigned) type = `${/=>/u.test(type) ? `(${type})` : type} | undefined`;
+      hoistedHere.push(`let ${names[0].text}: ${type}${assigned ? ' = undefined' : ''};`);
+      if (assigned) {
+        for (const use of references.get(symbol)) {
+          if (enclosingFunction(use) === fn || isWrite(use)) continue;
+          if (ts.isShorthandPropertyAssignment(use.parent) && use.parent.name === use) {
+            list.push({ start: use.end, end: use.end, text: `: ${use.text}!` });
+          } else list.push({ start: use.end, end: use.end, text: '!' });
+        }
+      }
     }
     for (const declarationList of lists) {
       const all = declarationList.declarations.flatMap(declaration => bindingNames(declaration.name));
@@ -713,6 +1214,78 @@ function hoistVars(context, { unassigned, hoisted }, places) {
     }
   }
   places.push({ file, symbols });
+}
+
+// `var` in module code: a `let` (a `const` when nothing assigns it again), which module code
+// cannot tell apart from the `var` (the modules load at compile time from the code as written,
+// see src/const-eval.mjs). A `var` declared more than once, or inside a top-level statement and
+// used outside it, fails at conversion.
+function moduleVars(context) {
+  const { file, checker, fail, list } = context;
+  const lists = [];
+  (function visit(node) {
+    if (isFunctionLike(node) || ts.isClassLike(node) || ts.isModuleDeclaration(node)) return;
+    if (ts.isVariableDeclarationList(node) && !(node.flags & ts.NodeFlags.BlockScoped)
+        && !(ts.isVariableStatement(node.parent) && node.parent.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword))) lists.push(node);
+    ts.forEachChild(node, visit);
+  })(file);
+  for (const declarationList of lists) {
+    const names = declarationList.declarations.flatMap(declaration => bindingNames(declaration.name));
+    let top = declarationList;
+    while (!ts.isSourceFile(top.parent)) top = top.parent;
+    const direct = ts.isVariableStatement(declarationList.parent) && declarationList.parent === top;
+    let written = false;
+    for (const name of names) {
+      const symbol = checker.getSymbolAtLocation(name);
+      if (symbol.declarations.length !== 1) fail(name, `a module-level var declared more than once is unsupported (${name.text})`);
+      (function visit(node) {
+        if (ts.isIdentifier(node) && node !== name && node.text === name.text && checker.getSymbolAtLocation(node) === symbol) {
+          if (!direct && !(node.pos >= top.pos && node.end <= top.end)) {
+            fail(node, `a module-level var declared inside a top-level statement and used outside it is unsupported (${name.text})`);
+          }
+          if (isWrite(node)) written = true;
+        }
+        ts.forEachChild(node, visit);
+      })(file);
+    }
+    const constant = direct && !written && declarationList.declarations.every(declaration => declaration.initializer);
+    if (!constant && direct && declarationList.declarations.some(declaration => !ts.isIdentifier(declaration.name))) {
+      moduleLetPatterns(context, declarationList.parent);
+      continue;
+    }
+    const keyword = declarationList.getFirstToken(file);
+    list.push({ start: keyword.getStart(file), end: keyword.end, text: constant ? 'const' : 'let' });
+  }
+  // A module-level `let` pattern (`let [a, b] = pair;`), which module state takes as names.
+  for (const statement of file.statements) {
+    if (ts.isVariableStatement(statement) && (statement.declarationList.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Let
+        && statement.declarationList.declarations.some(declaration => !ts.isIdentifier(declaration.name))) {
+      moduleLetPatterns(context, statement);
+    }
+  }
+}
+
+// `let [a, b] = pair, c = 1;` in module code: `let a: A; let b: B; ([a, b] = pair); let c = 1;`,
+// the pattern a destructuring assignment of top-level code (which runs at compile time).
+function moduleLetPatterns(context, statement) {
+  const { checker, text, list, file, fail } = context;
+  if (statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) {
+    fail(statement, 'exporting mutable module state (a live binding) is unsupported');
+  }
+  const parts = [];
+  for (const declaration of statement.declarationList.declarations) {
+    if (ts.isIdentifier(declaration.name)) {
+      parts.push(`let ${text(declaration)};`);
+      continue;
+    }
+    if (!declaration.initializer) fail(declaration, 'a destructuring declaration needs an initializer');
+    for (const name of bindingNames(declaration.name)) {
+      const type = checker.typeToString(checker.getTypeOfSymbol(checker.getSymbolAtLocation(name)), statement, ts.TypeFormatFlags.NoTruncation);
+      parts.push(`let ${name.text}: ${type};`);
+    }
+    parts.push(`(${patternText(text, declaration.name)} = ${text(declaration.initializer)});`);
+  }
+  list.push({ start: statement.getStart(file), end: statement.end, text: parts.join(' ') });
 }
 
 // Whether a name is assigned or updated there (also as a destructuring target or loop head).
@@ -797,6 +1370,37 @@ function closureBefore(uses, names, fn) {
   }
   const first = Math.min(...assigned);
   return uses.some(use => use.pos < first && !names.includes(use) && enclosingFunction(use) !== fn);
+}
+
+// Whether a `var` without an initializer whose type has no `undefined` is used by a closure, and
+// every closure that uses it is made after an assignment to it (in a later statement of a block
+// whose earlier statement assigns it, outside any closure), so no closure reads `undefined`.
+function closureAssigned(checker, symbol, names, uses, fn) {
+  if (names.some(name => ts.findAncestor(name, ts.isVariableDeclaration)?.initializer)) return false;
+  const declared = checker.getTypeOfSymbol(symbol);
+  if (admitsUndefined(declared)) return false;
+  const closures = new Set();
+  for (const use of uses) {
+    if (enclosingFunction(use) === fn) continue;
+    let closure = enclosingFunction(use);
+    while (enclosingFunction(closure) !== fn) closure = enclosingFunction(closure);
+    closures.add(closure);
+  }
+  if (!closures.size) return false;
+  // The statements that assign it in `fn` itself.
+  const assignments = uses.filter(use => enclosingFunction(use) === fn && !names.includes(use) && isWrite(use)).map(use => {
+    let node = use;
+    while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+    const assignment = node.parent;
+    if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== K.EqualsToken || assignment.left !== node) return undefined;
+    return ts.isExpressionStatement(outermost(assignment).parent) ? outermost(assignment).parent : undefined;
+  }).filter(Boolean);
+  return [...closures].every(closure => assignments.some(statement => {
+    const block = statement.parent;
+    if (!(ts.isBlock(block) || ts.isSourceFile(block) || ts.isCaseClause(block) || ts.isDefaultClause(block))) return false;
+    const index = block.statements.indexOf(statement);
+    return block.statements.slice(index + 1).some(later => closure.pos >= later.pos && closure.end <= later.end);
+  }));
 }
 
 // The declarations of a hoisted `var` list as assignments where they were.

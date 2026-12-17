@@ -62,6 +62,14 @@ release workflow uses it as the GitHub release notes.
   Node.js does, instead of 128. Arrays that may have holes take compound element writes
   (`a[i] += 1`, `a[i]++`), compound `length` updates (`a.length++`), `indexOf` and
   `lastIndexOf` with a start index, and callbacks that read the array as their last argument.
+- Destructuring assignments work as values anywhere their statement allows them to run first
+  (`f([a, b] = [b, a])`, conditions, templates), with targets that run code (`[f().x] = ...`),
+  object rest into fields (`({ a, ...this.rest } = o)`), and from generators and other iterables
+  into fields, elements and defaults, one value at a time and closing the iterator as Node.js
+  does. `for` loop updates destructure with defaults, rest elements and nested patterns. Symbol
+  entry updates give values in the same places (`String(row[k]!++)`). Module-level `var`, `let`
+  patterns and top-level destructuring statements become module state, and a function's `var`
+  that closures read only after an assignment no longer needs an initializer.
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
   `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
   for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal

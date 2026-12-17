@@ -351,30 +351,323 @@ test('a stored function value capturing a for loop\'s own let fails at conversio
   ]);
 });
 
-test('destructuring assignments outside the exact subset fail at conversion', async t => {
-  await rejects(t, [
-    ['as a call argument', `export function inCall(): number {
+test('destructuring assignments and symbol entry updates in other value positions run before their statement', async t => {
+  await compareStrings(t, `
+const A = Symbol('a');
+interface Row { [key: symbol]: number }
+export function inCall(): string {
   let a = 1, b = 2;
-  const f = (xs: number[]) => xs.length + a + b;
-  return f([a, b] = [b, a]);
-}`, /a destructuring assignment is supported as a statement/],
-    ['object rest into a field', `interface O { a: number; rest: { b: number } }
-export function f(): number {
-  const o: O = { a: 0, rest: { b: 0 } };
-  ({ a: o.a, ...o.rest } = { a: 1, b: 2 });
-  return o.a;
-}`, /object rest in a destructuring assignment to fields or elements is unsupported/],
-    ['a default in a for-loop update', `export function f(): string {
+  const f = (xs: number[]) => xs.length * 10 + a + b;
+  return String(f([a, b] = [b, a])) + a + b;
+}
+export function inCondition(): string {
+  let a = 1, b = 2;
+  let s = '';
+  if (([a, b] = [b, a])[0] === 2) s += 'yes';
+  return s + a + b;
+}
+export function inTemplate(): string {
+  let x = 0, y = 0;
+  const p = { x: 3, y: 4 };
+  const before = \`\${x}\${y}\`;
+  return \`\${before}:\${({ x, y } = p).x}:\${x}\${y}\`;
+}
+export function inArrowBody(): string {
+  let a = 0;
+  const g = (v: [number, number]) => ([a] = v).length + a;
+  return String(g([7, 8])) + a;
+}
+export function symbolInCall(): string {
+  const row: Row = { [A]: 1 };
+  const k: symbol = A;
+  const s = String(row[k]!++) + '|' + String(++row[k]!);
+  return s + row[k];
+}
+`, ['inCall', 'inCondition', 'inTemplate', 'inArrowBody', 'symbolInCall']);
+});
+
+test('destructuring targets that run code, object rest into fields and iterables keep JavaScript order', async t => {
+  await compareStrings(t, `
+class Box { x = 0; y = 0; rest: { b: number; c: number } = { b: 0, c: 0 }; }
+class Slots { a: number | undefined = 0; b: number | undefined = 0; rest: number[] = []; }
+const log: string[] = [];
+function pick(b: Box, tag: string): Box { log.push('pick ' + tag); return b; }
+function val(n: number): number { log.push('val ' + n); return n; }
+function* gen(n: number): Generator<number> {
+  try {
+    for (let i = 1; i <= n; i++) { log.push('yield ' + i); yield i; }
+  } finally { log.push('finally'); }
+}
+function boom(): number { throw new Error('boom'); }
+function* gen2(): Generator<number | undefined> {
+  try { yield 1; log.push('after1'); yield undefined; log.push('after2'); yield 3; } finally { log.push('fin2'); }
+}
+export function callTargets(): string {
+  log.length = 0;
+  const b = new Box();
+  const src: (number | undefined)[] = [undefined, 5];
+  [pick(b, 'a').x = val(7), pick(b, 'b').y = val(8)] = src;
+  return \`\${b.x}\${b.y}|\${log.join(',')}\`;
+}
+export function nestedIndex(): string {
+  const a = [10, 20, 30];
+  const idx = [2, 0];
+  [a[idx[0]!], a[idx[1]!]] = [1, 2];
+  return a.join(',');
+}
+export function objectTargets(): string {
+  log.length = 0;
+  const b = new Box();
+  ({ x: pick(b, 'x').x, y: pick(b, 'y').y = val(3) } = { x: 4 } as { x: number; y?: number });
+  return \`\${b.x}\${b.y}|\${log.join(',')}\`;
+}
+export function objectRest(): string {
+  const b = new Box();
+  const o = { a: 1, b: 2, c: 3 };
+  let a = 0;
+  ({ a, ...b.rest } = o);
+  return \`\${a}:\${b.rest.b}\${b.rest.c}\`;
+}
+export function generatorFields(): string {
+  log.length = 0;
+  const o = new Slots();
+  [o.a, o.b] = gen(3);
+  return \`\${o.a}\${o.b}|\${log.join(',')}\`;
+}
+export function shortIterator(): string {
+  log.length = 0;
+  const o = new Slots();
+  [o.a, o.b = 9] = gen(1);
+  return \`\${o.a}\${o.b}|\${log.join(',')}\`;
+}
+export function restField(): string {
+  log.length = 0;
+  const o = new Slots();
+  [o.a, ...o.rest] = gen(3);
+  return \`\${o.a}|\${o.rest.join(',')}|\${log.join(',')}\`;
+}
+export function namesSeenByTheGenerator(): string {
+  log.length = 0;
+  let a: number | undefined = 0, b: number | undefined = 0;
+  function* g(): Generator<number> { yield 1; log.push('a=' + a); yield 2; }
+  [a, b] = g();
+  return \`\${a}\${b}|\${log.join(',')}\`;
+}
+export function mapEntries(): string {
+  const m = new Map<string, number>([['x', 1], ['y', 2]]);
+  const o = { k: '', v: 0 };
+  let first: [string, number] | undefined = ['', 0];
+  [first, [o.k, o.v] = ['none', -1]] = m;
+  return \`\${first ? first[0] + first[1] : 'none'} \${o.k}\${o.v}\`;
+}
+export function throwingDefault(): string {
+  log.length = 0;
+  let a: number | undefined = 0, b: number | undefined = 0;
+  try {
+    [a, b = boom()] = gen2();
+  } catch (e) { log.push('caught ' + (e as Error).message); }
+  return \`\${a}\${b}|\${log.join(',')}\`;
+}
+`, ['callTargets', 'nestedIndex', 'objectTargets', 'objectRest', 'generatorFields', 'shortIterator', 'restField',
+    'namesSeenByTheGenerator', 'mapEntries', 'throwingDefault']);
+});
+
+test('destructuring assignments from iterators close them when the pattern takes fewer values', async t => {
+  await compareStrings(t, `
+const log: string[] = [];
+function* gen(n: number): Generator<number> {
+  try {
+    for (let i = 1; i <= n; i++) { log.push('yield ' + i); yield i; }
+  } finally { log.push('finally'); }
+}
+class Bag implements Iterable<number> {
+  *[Symbol.iterator](): Iterator<number> { try { log.push('b1'); yield 1; log.push('b2'); yield 2; log.push('b3'); yield 3; } finally { log.push('bfin'); } }
+}
+export function names(): string {
+  log.length = 0;
+  let a: number | undefined = 0, b: number | undefined = 0;
+  [a, b] = gen(5);
+  return \`\${a}\${b}|\${log.join(',')}\`;
+}
+export function namesRest(): string {
+  log.length = 0;
+  let a: number | undefined = 0; let r: number[] = [];
+  [a, ...r] = gen(3);
+  return \`\${a}\${r.join()}|\${log.join(',')}\`;
+}
+export function classIterable(): string {
+  log.length = 0;
+  const o = { a: 0 as number | undefined };
+  [o.a] = new Bag();
+  return \`\${o.a}|\${log.join(',')}\`;
+}
+export function asCallArgument(): string {
+  log.length = 0;
+  let a: number | undefined = 0;
+  const f = (g: Iterable<number>) => [...g].length;
+  return String(f([a] = gen(3))) + a + '|' + log.join(',');
+}
+export function stringSource(): string {
+  const o = { a: '', b: '' as string | undefined };
+  [o.a = 'z', o.b] = 'h\\u{1F600}';
+  return \`\${o.a}|\${o.b}\`;
+}
+`, ['names', 'namesRest', 'classIterable', 'asCallArgument', 'stringSource']);
+});
+
+test('for-loop updates destructure with defaults, rest elements and nested patterns', async t => {
+  await compareStrings(t, `
+export function withDefault(): string {
   let a = 0, b = 0;
   let s = '';
-  for (let i = 0; i < 3; [a, b = 1] = [b, a + b], i++) s += a;
+  for (let i = 0; i < 3; [a, b = 1] = [b, a + b], i++) s += a + ',' + b + ';';
   return s;
-}`, /a destructuring assignment in a for-loop head assigns names from an array literal/],
-    ['a generator into fields', `function* gen() { yield 1; yield 2; }
-export function genFields(): string {
-  const o: { a: number | undefined; b: number | undefined } = { a: 0, b: 0 };
-  [o.a, o.b] = gen();
-  return \`\${o.a}\${o.b}\`;
-}`, /destructuring an iterable other than an array into fields/],
+}
+export function withRest(): string {
+  let a = 0; let rest: number[] = [];
+  let s = '';
+  for (let i = 0; i < 3; [a, ...rest] = [i, i * 2, i * 3], i++) s += a + ':' + rest.join('/') + ';';
+  return s;
+}
+export function nested(): string {
+  let a = 0, b = 0, c = 0;
+  let s = '';
+  for (let i = 0; i < 3; i++, [a, [b, c]] = [c, [a + 1, b + 2]]) s += \`\${a}\${b}\${c};\`;
+  return s;
+}
+export function fromObject(): string {
+  const pts: { x: number; y?: number }[] = [{ x: 1, y: 2 }, { x: 3, y: 4 }, { x: 5 }];
+  let x = 0, y = 0;
+  let s = '';
+  for (let i = 0; i < pts.length; i++, { x, y = -1 } = pts[i] ?? { x: 0 }) s += \`\${x}\${y};\`;
+  return s;
+}
+export function fromTuple(): string {
+  const pairs: [number, [number, number]][] = [[1, [2, 3]], [4, [5, 6]]];
+  let a = 0, b = 0, c = 0;
+  let s = '';
+  for (let i = 0; i < 2; [a, [b, c]] = pairs[i]!, i++) s += \`\${a}\${b}\${c};\`;
+  return s + \`\${a}\${b}\${c}\`;
+}
+`, ['withDefault', 'withRest', 'nested', 'fromObject', 'fromTuple']);
+});
+
+test('a var a closure reads only after an assignment', async t => {
+  await compareStrings(t, `
+function make(flag: boolean): () => number {
+  if (flag) {
+    var x: number = 1;
+  }
+  x = 2;
+  return () => x;
+}
+export function hoisted(): string { return String(make(true)()); }
+export function inPlace(): string {
+  var s: string;
+  s = 'v';
+  const g = () => s + '!';
+  s = 'w';
+  return g() + s;
+}
+export function inLoop(): string {
+  let out = '';
+  for (let i = 0; i < 2; i++) {
+    var label: string;
+    label = 'L' + i;
+    const show = () => ({ label }).label;
+    out += show();
+  }
+  return out;
+}
+export function written(): string {
+  var n: number;
+  n = 1;
+  const bump = () => { n = n + 1; };
+  bump(); bump();
+  return String(n);
+}
+`, ['hoisted', 'inPlace', 'inLoop', 'written']);
+});
+
+test('module-level var, let patterns and destructuring statements', async t => {
+  await compareStrings(t, `
+var count = 0;
+var label = 'x', table: number[] = [];
+for (var i = 0; i < 3; i++) table.push(i * 2);
+var [first, second] = [10, 20];
+var { p, q = 'dq' }: { p: number; q?: string } = { p: 7 };
+let late: number;
+late = 42;
+let m1 = 1, m2 = 2;
+[m1, m2] = [m2, m1];
+let [a, b] = [1, 2];
+var { x, y = 'dy' }: { x: number; y?: string } = { x: 5 };
+const pair = { u: 3, v: 4 };
+let u = 0, v = 0;
+({ u, v } = pair);
+export function inc(): string { count++; return String(count); }
+export function all(): string { return inc() + inc() + label + table.join() + first + second + p + q + late + m1 + m2 + u + v; }
+export function bump(): string { a++; b += 10; x--; y += '!'; return \`\${a}\${b}\${x}\${y}\`; }
+export function twice(): string { return bump() + '|' + bump(); }
+`, ['all', 'twice']);
+});
+
+test('destructuring assignments outside the exact subset fail at conversion', async t => {
+  await rejects(t, [
+    ['in the right operand of &&', `export function f(flag: boolean): number {
+  let a = 1, b = 2;
+  const ok = flag && ([a, b] = [b, a]).length > 0;
+  return ok ? a : b;
+}`, /this one is in the right operand of &&, \|\| or \?\?/],
+    ['after a call in its statement', `function g(): number { return 1; }
+export function f(): number {
+  let a = 1, b = 2;
+  const h = (n: number, xs: number[]) => n + xs.length;
+  return h(g(), [a, b] = [b, a]) + a;
+}`, /this one is after code that runs before it in its statement/],
+    ['after a read of its target', `export function f(): number {
+  let a = 1, b = 2;
+  const h = (n: number, xs: number[]) => n + xs.length;
+  return h(a, [a, b] = [b, a]) + b;
+}`, /this one is after a read of a in its statement/],
+    ['in a while condition', `export function f(): number {
+  let a = 1, b = 2;
+  while (([a, b] = [b, a + b])[0] < 10) {}
+  return a;
+}`, /this one is in a loop condition or update/],
+    ['an iterable into a target whose reference runs code', `function* gen(): Generator<number | undefined> { yield 1; }
+const o: { a: number | undefined } = { a: 0 };
+function pick() { return o; }
+export function f(): string {
+  [pick().a] = gen();
+  return String(o.a);
+}`, /a destructuring target of an iterable other than an array must be a name/],
+    ['an empty pattern of an iterable', `function* gen() { yield 1; }
+export function f(): number {
+  [] = gen();
+  return 1;
+}`, /an empty pattern closes the iterator/],
+    ['an iterable in a for-loop update', `function* gen(): Generator<number> { yield 1; yield 2; }
+export function f(): number {
+  let a: number | undefined = 0, b: number | undefined = 0;
+  for (let i = 0; i < 2; [a, b] = gen(), i++) {}
+  return (a ?? 0) + (b ?? 0);
+}`, /a destructuring assignment in a for-loop head takes arrays, tuples and objects/],
+    ['object rest from a value with an accessor', `class P { a = 1; get b(): number { return 2; } }
+export function f(): number {
+  const o: { rest: { b?: number } } = { rest: {} };
+  let a = 0;
+  ({ a, ...o.rest } = new P());
+  return a;
+}`, /object rest from a value with the accessor b/],
+    ['a module-level var declared twice', `var n = 1;
+var n = 2;
+export function f(): number { return n; }`, /a module-level var declared more than once is unsupported/],
+    ['a var a closure may read before it is assigned', `export function f(): string {
+  var s: string;
+  const g = () => s;
+  s = 'v';
+  return g();
+}`, /a local shared with a closure needs an initial value/],
   ]);
 });
