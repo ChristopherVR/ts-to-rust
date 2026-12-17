@@ -264,8 +264,37 @@ function rewriteNode(context, node) {
   }
   if (symbolUpdate(context, node)) return true;
   if (caughtPattern(context, node)) return true;
+  if (constructorReturn(context, node)) return true;
   if (thisArgCallback(context, node)) return true;
   return false;
+}
+
+// ---- Returns in constructors ---------------------------------------------------------------------
+
+// `return;` in a constructor leaves it with the object as it is: the statements after the
+// `super(...)` call (all of them in a base class) become a labeled block that a `break` leaves.
+function constructorReturn(context, node) {
+  const { file, fresh, list } = context;
+  if (!ts.isConstructorDeclaration(node) || !node.body) return false;
+  const returns = [];
+  let other = false;
+  (function scan(child) {
+    if (ts.isReturnStatement(child)) (child.expression ? other = true : returns.push(child));
+    if (isFunctionLike(child) || ts.isClassLike(child)) return;
+    ts.forEachChild(child, scan);
+  })(node.body);
+  if (!returns.length || other) return false;
+  const statements = node.body.statements;
+  const superAt = statements.findIndex(statement => ts.isExpressionStatement(statement)
+    && ts.isCallExpression(strip(statement.expression)) && strip(statement.expression).expression.kind === K.SuperKeyword);
+  const rest = statements.slice(superAt + 1);
+  // A return before the super call, or with the call nested, stays unsupported.
+  if (!rest.length || returns.some(ret => ret.pos < rest[0].pos)) return false;
+  const label = fresh('__tsr_constructor');
+  list.push({ start: rest[0].getStart(file), end: rest[0].getStart(file), text: `${label}: { ` });
+  list.push({ start: rest.at(-1).end, end: rest.at(-1).end, text: ' }' });
+  for (const ret of returns) list.push({ start: ret.getStart(file), end: ret.end, text: `break ${label};` });
+  return true;
 }
 
 // ---- Destructured catch bindings ----------------------------------------------------------------

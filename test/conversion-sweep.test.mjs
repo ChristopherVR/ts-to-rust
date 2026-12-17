@@ -68,6 +68,38 @@ test('thisArg of Map, Set and other array methods', async t => {
   await compareStrings(t, 'export function main(): string {\n  const out: string[] = [];\n  new Map([[\'a\', 1]]).forEach((v, k) => { out.push(k + v); }, null);\n  new Set([7]).forEach(v => { out.push(String(v)); }, 0);\n  const xs = [1, 2, 3];\n  out.push(String(xs.some(x => x > 2, null)), String(xs.every(x => x > 0, null)), String(xs.find(x => x > 1, null)), String(xs.findIndex(x => x > 1, null)));\n  out.push(Array.from([1, 2], x => x * 2, null).join());\n  out.push(xs.flatMap(x => [x, x], null).join());\n  return out.join(\'|\');\n}\n', ['main']);
 });
 
+test('return in a constructor', async t => {
+  await compareStrings(t, 'class C { x = 0; y: number; constructor(n: number) { this.y = 1; if (n < 0) return; this.x = n; for (const k of [1, 2, 3]) { if (k > n) return; this.y += k; } } }\nclass D extends C { z = 5; constructor(n: number) { super(n); if (n > 2) return; this.z = n; } }\nclass E { v = \'a\'; constructor(s: string) { try { if (!s) return; this.v = s; } finally { this.v += \'!\'; } } }\nexport function main(): string { const a = new C(-1), b = new C(3), c = new C(1), d = new D(3), e = new D(1); return [a.x, a.y, b.x, b.y, c.y, d.z, e.z, d.x, new E(\'\').v, new E(\'q\').v].join(); }\n', ['main']);
+});
+
+test('an early return in a constructor without fields left', async t => {
+  await compareStrings(t, 'class C { x = 0; constructor(n: number) { if (n < 0) return; this.x = n; } }\nexport function main(): string { return String(new C(-1).x) + new C(3).x; }\n', ['main']);
+});
+
+test('new this() in a static method', async t => {
+  await compareStrings(t, 'class P { constructor(public x: number) {} static of(x: number): P { return new this(x); } static pair(): P[] { return [1, 2].map(n => new this(n * 10)); } }\nexport function main(): string { return String(P.of(3).x) + P.pair().map(p => p.x).join(); }\n', ['main']);
+});
+
+test('mixins applied in a function to locals and parameters', async t => {
+  await compareStrings(t, 'type Ctor<T = {}> = new (...args: any[]) => T;\nfunction Tagged<B extends Ctor>(Base: B, tag: string) { return class extends Base { tag = tag; }; }\nclass Base { x = 1; }\nfunction make(prefix: string, n: number): string {\n  const label = prefix + n;\n  const T = Tagged(Base, label);\n  const a = new T(), b = new T();\n  return a.tag + b.tag + new (Tagged(Base, prefix))().tag + a.x;\n}\nexport function main(): string { return make(\'p\', 1) + \'|\' + make(\'q\', 2); }\n', ['main']);
+});
+
+test('a mixin applied to a computed argument and returned', async t => {
+  await compareStrings(t, 'type Ctor<T = {}> = new (...args: any[]) => T;\nfunction Scaled<B extends Ctor>(Base: B, factor: number) { return class extends Base { scale(v: number): number { return v * factor; } }; }\nclass Base { x = 1; }\nfunction build(factor: number) { const S = Scaled(Base, factor * 2); return S; }\nexport function main(): string { const A = build(2), B = build(3); const a = new A(), b = new B(); return [a.scale(1), b.scale(1), a instanceof A, a instanceof B].join(); }\n', ['main']);
+});
+
+test('a mixin argument read before the local changes', async t => {
+  await compareStrings(t, 'type Ctor<T = {}> = new (...args: any[]) => T;\nfunction Tagged<B extends Ctor>(Base: B, tag: string) { return class extends Base { tag = tag; }; }\nclass Base { x = 1; }\nexport function f(): string { return h("x"); }\nfunction h(t: string): string { const T = Tagged(Base, t); t = \'later\'; return new T().tag + t; }\n', ['f']);
+});
+
+test('each run of a mixin application with an argument is a class of its own', async t => {
+  await compareStrings(t, 'type C = new (...args: any[]) => object;\nfunction M<T extends C>(Base: T, n: number) { return class extends Base { k = n; }; }\nclass B {}\nfunction check(n: number): boolean { const Local = M(B, n); const Other = M(B, n); const a = new Local(); const b = new Other(); return a instanceof Local && !(b instanceof Local) && a.k === n; }\nexport function main(): string { return String(check(4)); }\n', ['main']);
+});
+
+test('a mixin given a computed tag', async t => {
+  await compareStrings(t, 'type Ctor<T = {}> = new (...args: any[]) => T;\nfunction Tagged<B extends Ctor>(Base: B, tag: string) { return class extends Base { tag = tag; }; }\nclass Base { x = 1; }\nexport function main(): string { const t = \'hi\' + 1; const T = Tagged(Base, t); return new T().tag; }\n', ['main']);
+});
+
 test('neighbouring cases still fail at conversion', async t => {
   await rejects(t, [
     ['this in a static method of a class that is extended', 'class A { static x = 1; static make(): number { return this.x; } }\nclass B extends A {}\nexport function f(): number { return B.make(); }\n', /`this` in static methods is unsupported/u],
@@ -78,6 +110,8 @@ test('neighbouring cases still fail at conversion', async t => {
     ['a caught value asserted to Error and passed on', 'function f(n: number): number { if (n > 1) throw new Error(\'big\'); if (n < 0) throw \'neg\'; return n; }\nfunction describe(e: Error): string { return String(e.message); }\nexport function main(): string { const out: string[] = []; for (const n of [2, -1]) { try { f(n); } catch (e) { const err = e as Error; out.push(describe(err)); } } return out.join(\',\'); }\n', /a caught error can only be used through/u],
     ['a destructured catch binding a primitive may reach', 'function f(n: number): number { if (n > 1) throw new TypeError(\'big\'); if (n < 0) throw \'neg\'; return n; }\nexport function main(): string { try { return String(f(2)); } catch ({ message }: any) { return String(message); } }\n', /destructuring a caught value that may be a primitive/u],
     ['a destructured assertion a primitive may reach, stored as a string', 'function f(n: number): number { if (n > 1) throw new TypeError(\'big\'); if (n < 0) throw \'neg\'; return n; }\nexport function main(): string { const out: string[] = []; for (const n of [2, -1]) { try { f(n); } catch (e) { const { message } = e as Error; out.push(String(message)); } } return out.join(); }\n', /message of a caught value or rejection reason typed Error is undefined/u],
+    ['a mixin argument a function changes, inside a larger expression', 'type Ctor<T = {}> = new (...args: any[]) => T;\nfunction Tagged<B extends Ctor>(Base: B, tag: string) { return class extends Base { tag = tag; }; }\nclass Base { x = 1; }\nexport function g(t: string): string { t = t + \'!\'; return new (Tagged(Base, t))().tag; }\n', /arguments of a mixin applied in a function, other than its base, must be literals/u],
+    ['a constructor returning a value', 'class A { x = 1; constructor(n: number) { if (n) return { x: 2 } as A; } }\nexport function f(): number { return new A(1).x; }', /return in a constructor is unsupported/u],
     ['a thisArg with effects', 'let n = 0;\nfunction next(): number { return n++; }\nexport function f(): number { return [1].map(x => x, next()).length; }', /no thisArg/u],
   ]);
 });

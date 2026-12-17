@@ -24254,7 +24254,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function newObject(node, locals) {
     const target = node.expression;
     if (ts.isClassExpression(stripParens(target))) fail(node, 'class expressions are unsupported');
-    let info = (ts.isIdentifier(target) || ts.isPropertyAccessExpression(target)) && classBySymbol.get(targetSymbol(target));
+    // (`new this(...)` in a static method of a class nothing extends: see staticThisClass.)
+    let info = (ts.isIdentifier(target) || ts.isPropertyAccessExpression(target)) && classBySymbol.get(targetSymbol(target))
+      || staticThisClass(stripParens(target));
     if (!info) return undefined;
     if (info.abstract) fail(node, 'cannot create an instance of an abstract class');
     if (info.generic) {
