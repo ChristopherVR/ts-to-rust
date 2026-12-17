@@ -232,8 +232,10 @@ test('Promise subclasses fail at conversion where they would differ', async t =>
       /an object of U cannot be given where a T is expected/u],
     ['super members in a subclass of the subclass', 'class T<V> extends Promise<V> { name(): string { return "t"; } }\nclass U<V> extends T<V> { override name(): string { return super.name() + "u"; } }\nexport async function f(): Promise<string> { return new U<number>(r => r(1)).name(); }',
       /U: super members in a class extending T, a class extending Promise, are unsupported/u],
-    ['statics read through a subclass', 'class T<V> extends Promise<V> { static count = 1; }\nclass U<V> extends T<V> {}\nexport function f(): number { return U.count; }',
+    ['statics written through a subclass', 'class T<V> extends Promise<V> { static count = 1; }\nclass U<V> extends T<V> {}\nexport function f(): number { U.count += 1; return T.count; }',
       /U.count: static members of T read through U are unsupported \(use T.count\)/u],
+    ['a static method using this called through a subclass', 'class T<V> extends Promise<V> { static count = 1; static next(): number { return ++this.count; } }\nclass U<V> extends T<V> {}\nexport function f(): number { return U.next(); }',
+      /U.next: static members of T read through U are unsupported \(use T.next\)/u],
     ['declarations in the constructors of a chain', 'class T<V> extends Promise<V> { constructor(e: (ok: (v: V) => void, no: (r: unknown) => void) => void) { super(e); const x = 1; void x; } }\nclass U<V> extends T<V> {}\nexport function f(): number { return 1; }',
       /U: declarations in the constructor of T, which U is or extends, are unsupported/u],
     ['generic in something else', 'class N<K> extends Promise<number> { k?: K; }\nexport function f(): number { return 1; }',
@@ -439,6 +441,23 @@ export async function f(): Promise<string> {
 // The resolving function a Promise subclass's constructor passes on stores arrays, so a program
 // sharing arrays must gather Promise.all's results into a shared array; any program sharing
 // them does.
+test('static fields and methods of a class extending Promise read through a class extending it', async t => {
+  await compareAwaited(t, `class Task<T> extends Promise<T> {
+  static made = 0;
+  static label = 'task';
+  static describe(n: number): string { return 'n=' + n + Task.label; }
+}
+class Retry<T> extends Task<T> {}
+export async function main(): Promise<string> {
+  Task.made += 2;
+  const r = new Retry<number>(resolve => resolve(4));
+  const v = await r;
+  const [a, b] = [Retry.made, Retry.label];
+  return [a, b, Retry.describe(v), String(Retry.made + 1)].join(',');
+}
+`, ['main']);
+});
+
 test('Promise.all and allSettled of a kind the program shares match Node.js', async t => {
   await compareAwaited(t, `const keep: number[][] = [];
 function hold(a: number[]): void { keep.push(a); }

@@ -11,6 +11,7 @@ release workflow uses it as the GitHub release notes.
   converts to a string or number while it may be both `null` and `undefined`, and
   `JSON.stringify` writes a namespace held in an array, a record or a union, also with a key
   list or indentation.
+- Overloads may return a member of the union their implementation returns (`function parse(x: string): number; function parse(x: number): string;` over `number | string`), a smaller union of its members, or the type without `undefined`: calls they type narrow the result, as `as` does. A conditional expression as a statement (`ready ? start() : queue.push(job);`) runs as `if`/`else`, and a destructuring assignment of an existing array in a conditional place compiles when its value is not read (`flag && ([a, b] = xs);`). Static fields and `this`-free static methods of a class extending Promise can be read and called through a class extending it. Printing an `Error` and `Atomics.waitAsync` still fail at conversion, now with messages that say why (the stack trace holds the file's path and Node.js's own line numbers; a wait's timeout order depends on Node.js's start-up time).
 - More decorators compile. A class decorator may return another module-level class
   (`return Fallback;`): the decorated class's name then names that class everywhere, as in
   JavaScript. A class decorator may apply a mixin to its target (`return wrap(target);`).

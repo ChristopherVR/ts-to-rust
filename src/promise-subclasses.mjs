@@ -293,6 +293,42 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
   };
   const helpers = [];
   const callRewrites = [];
+  // `Sub.member` of a static `member` that `declaredIn`, a class above `Sub`, declares: the name
+  // of `declaredIn` to read it through, when the access only reads a field (or calls a method)
+  // whose body uses neither `this` nor `super`, and that name means the class where it is read.
+  function inheritedStaticRead(node, declaration, declaredIn) {
+    if (!declaration.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)) return undefined;
+    let use = node;
+    while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+    const parent = use.parent;
+    // A destructuring target: inside array and object literals that are the left of `=` or the
+    // head of a for...of or for...in loop.
+    let pattern = use;
+    while (ts.isArrayLiteralExpression(pattern.parent) || ts.isPropertyAssignment(pattern.parent) && pattern.parent.initializer === pattern
+        || ts.isObjectLiteralExpression(pattern.parent) || ts.isSpreadElement(pattern.parent) || ts.isParenthesizedExpression(pattern.parent)) {
+      pattern = pattern.parent;
+    }
+    const target = pattern !== use && (ts.isBinaryExpression(pattern.parent) && pattern.parent.left === pattern
+      || (ts.isForOfStatement(pattern.parent) || ts.isForInStatement(pattern.parent)) && pattern.parent.initializer === pattern);
+    const written = target || ts.isBinaryExpression(parent) && parent.left === use && ts.isAssignmentOperator(parent.operatorToken.kind)
+      || ts.isPrefixUnaryExpression(parent) && [K.PlusPlusToken, K.MinusMinusToken].includes(parent.operator)
+      || ts.isPostfixUnaryExpression(parent) || ts.isDeleteExpression(parent)
+      || (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === use;
+    if (written) return undefined;
+    if (ts.isMethodDeclaration(declaration)) {
+      if (!ts.isCallExpression(parent) || parent.expression !== use) return undefined;
+    } else if (!ts.isPropertyDeclaration(declaration) || ts.isPrivateIdentifier(declaration.name)) return undefined;
+    let usesThis = false;
+    (function scan(child) {
+      if (child.kind === K.ThisKeyword || child.kind === K.SuperKeyword) usesThis = true;
+      else if (!usesThis && !(ts.isFunctionLike(child) && !ts.isArrowFunction(child) && child !== declaration)
+        && !ts.isClassLike(child)) ts.forEachChild(child, scan);
+    })(declaration);
+    if (usesThis) return undefined;
+    const name = declaredIn.node.name.text;
+    const here = checker.resolveName(name, node, ts.SymbolFlags.Value, false);
+    return aliased(here) === checker.getSymbolAtLocation(declaredIn.node.name) ? name : undefined;
+  }
   for (const file of files) {
     (function visit(node) {
       if (ts.isHeritageClause(node) && node.token === K.ImplementsKeyword) {
@@ -350,7 +386,16 @@ export function lowerPromiseSubclasses({ program, checker, files, fail, edits })
           const declaration = checker.getSymbolAtLocation(node.name)?.declarations?.[0];
           const declaredIn = declaration && classes.get(declaration.parent?.name && checker.getSymbolAtLocation(declaration.parent.name));
           if (declaredIn && declaredIn !== info && !info.written) {
-            fail(node, `${owner.name}.${key}: static members of ${declaredIn.node.name.text} read through ${owner.name} are unsupported (use ${declaredIn.node.name.text}.${key})`);
+            // A read of a static field, or a call of a static method, that does not use `this` or
+            // `super`: the same through the class that declares it, when its name means that class
+            // here. (A write through the subclass would make a property of its own.)
+            const read = inheritedStaticRead(node, declaration, declaredIn);
+            if (read) {
+              callRewrites.push({ node: node.expression, text: () => read });
+              ts.forEachChild(node, visit);
+              return;
+            }
+            fail(node,`${owner.name}.${key}: static members of ${declaredIn.node.name.text} read through ${owner.name} are unsupported (use ${declaredIn.node.name.text}.${key})`);
           }
         }
         if (info && ts.isIdentifier(node.expression)) {

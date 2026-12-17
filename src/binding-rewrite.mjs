@@ -29,6 +29,23 @@ const outermost = node => {
   while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
   return node;
 };
+// Whether the value of the expression `use` (its outermost parentheses) is read: not when it is
+// an expression statement, the left of a comma, the operand of `void`, or the right operand of
+// `&&`, `||` and `??` or a branch of `?:` whose own value is not read.
+const valueRead = use => {
+  const parent = use.parent;
+  if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) return false;
+  if (ts.isForStatement(parent) && (parent.incrementor === use || parent.initializer === use)) return false;
+  if (ts.isBinaryExpression(parent)) {
+    const kind = parent.operatorToken.kind;
+    if (kind === K.CommaToken) return parent.right === use && valueRead(outermost(parent));
+    if ([K.AmpersandAmpersandToken, K.BarBarToken, K.QuestionQuestionToken].includes(kind)) {
+      return parent.left === use || valueRead(outermost(parent));
+    }
+  }
+  if (ts.isConditionalExpression(parent) && parent.condition !== use) return valueRead(outermost(parent));
+  return true;
+};
 const isFunctionLike = node => ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)
   || ts.isMethodDeclaration(node) || ts.isConstructorDeclaration(node) || ts.isGetAccessorDeclaration(node)
   || ts.isSetAccessorDeclaration(node);
@@ -515,7 +532,8 @@ function destructuringAssignment(context, node) {
     if (!claim(context, outer)) return true;
     let loop = outer;
     while (ts.isLabeledStatement(loop)) loop = loop.statement;
-    commaAssignment(context, node, outer, { loop: ts.isForStatement(loop) ? loop : undefined, where: 'used as a value here', needValue: true });
+    commaAssignment(context, node, outer, { loop: ts.isForStatement(loop) ? loop : undefined, where: 'used as a value here',
+      needValue: valueRead(use) });
     return true;
   }
   const { statements, value } = lowerDestructuring(context, node, true);
@@ -864,6 +882,13 @@ function commaAssignment(context, node, outer, { loop, head, where, needValue = 
       fail(source.node ?? pattern, `a destructuring assignment ${where} takes arrays, tuples and objects (an iterator would run code between its parts)`);
     }
     let from = source.temp;
+    // An array a name holds, when the value is not read and no target assigns the name: read in
+    // place, as JavaScript's array iterator reads it (a temporary would hold the array too).
+    if (!from && !needValue && array && made && ts.isIdentifier(made)) {
+      const symbol = checker.getSymbolAtLocation(made);
+      const assigned = parts.some(part => !part.omitted && ts.isIdentifier(part.target) && checker.getSymbolAtLocation(part.target) === symbol);
+      if (symbol && !assigned) from = text(made);
+    }
     if (!from) {
       from = temp(typeText(type));
       steps.push(`${from} = ${text(source.node)}`);

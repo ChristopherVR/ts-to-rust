@@ -434,7 +434,14 @@ export function createBufferViews(ctx) {
     if (args.some(arg => ts.isSpreadElement(arg))) fail(node, 'spread arguments are unsupported');
     if (name === 'isLockFree') return host('views.lock_free', [number(args[0], locals, 'the size')], 'bool');
     if (name === 'waitAsync') {
-      fail(node, 'Atomics.waitAsync is unsupported: Node.js settles its promise from a task of its platform, whose order among timers compiled code does not reproduce');
+      // Measured with Node.js 24: with no other thread, the promise settles through
+      // `Atomics.notify` on this thread, from a V8 platform task that Node.js runs in the loop's
+      // poll phase (after due timers, before immediates; a deterministic order not implemented
+      // here), or through its timeout, a platform task whose libuv timer starts when the poll
+      // phase first runs, so its order among timers of the same delay depends on how long Node.js
+      // took to start. A pending wait does not keep Node.js running.
+      fail(node, 'Atomics.waitAsync is unsupported: Node.js settles its promise from V8 platform tasks; a timeout\'s order'
+        + ' among timers depends on how long Node.js took to start, and settling through Atomics.notify is not implemented');
     }
     if (!ATOMICS.has(name)) fail(node, `Atomics.${name} is unsupported`);
     const kind = kindAt(args[0]);
