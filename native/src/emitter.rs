@@ -11607,34 +11607,65 @@ fn union_module(output: &str) -> String {
     }
     let mut module = UNION_MODULE.trim_end().trim_end_matches('}').to_owned();
     // Unions with a module namespace member (`typeof ns | number`): the namespace is its
-    // module's number, compared by identity as numbers compare (never NaN).
+    // module's number, compared by identity as numbers compare (never NaN). One array or class
+    // handle may come last (`typeof ns | Box`): a handle compares by identity, an owned array
+    // equals nothing.
     let mut namespaced: Vec<_> = used
         .iter()
         .filter(|name| {
             let parts: Vec<_> = name.split("Or").collect();
+            let (last, rest) = parts.split_last().unwrap_or((&"", &[]));
             parts.contains(&"Module")
-                && parts
+                && rest
                     .iter()
                     .all(|part| matches!(*part, "Number" | "Boolean" | "String" | "Module"))
+                && matches!(
+                    *last,
+                    "Number" | "Boolean" | "String" | "Module" | "Array" | "Object"
+                )
         })
         .collect();
     namespaced.sort_unstable();
     for name in namespaced {
+        let mut params = "";
+        let mut equal = String::new();
         let variants: String = name
             .split("Or")
             .map(|variant| {
-                let ty = if variant == "String" {
-                    "::std::vec::Vec<u16>"
-                } else if variant == "Boolean" {
-                    "bool"
-                } else {
-                    "f64"
+                let ty = match variant {
+                    "String" => "::std::vec::Vec<u16>",
+                    "Boolean" => "bool",
+                    "Array" => {
+                        params = "<A>";
+                        "::std::vec::Vec<A>"
+                    }
+                    "Object" => {
+                        params = "<O>";
+                        "O"
+                    }
+                    _ => "f64",
                 };
+                if variant != "Array" {
+                    equal.push_str(&format!(
+                        "                (Self::{variant}(a), Self::{variant}(b)) => a == b,\n"
+                    ));
+                }
                 format!("        {variant}({ty}),\n")
             })
             .collect();
+        if params.is_empty() {
+            module.push_str(&format!(
+                "\n    #[derive(Clone, Debug, PartialEq)]\n    pub enum {name} {{\n{variants}    }}\n"
+            ));
+            continue;
+        }
+        let bound = if params == "<O>" {
+            "<O: PartialEq>"
+        } else {
+            "<A>"
+        };
         module.push_str(&format!(
-            "\n    #[derive(Clone, Debug, PartialEq)]\n    pub enum {name} {{\n{variants}    }}\n"
+            "\n    #[derive(Clone, Debug)]\n    pub enum {name}{params} {{\n{variants}    }}\n\n    impl{bound} PartialEq for {name}{params} {{\n        fn eq(&self, other: &Self) -> bool {{\n            match (self, other) {{\n{equal}                _ => false,\n            }}\n        }}\n    }}\n"
         ));
     }
     if dates {

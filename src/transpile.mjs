@@ -133,9 +133,12 @@ const callableHandle = type => ['date', 'regexp', 'host<buffer>'].includes(type)
 const unionOf = type => {
   if (!type?.startsWith('union<') || !type.endsWith('>')) return undefined;
   const members = splitTypes(type.slice(6, -1));
-  // A module namespace (its module's number) alongside numbers, strings and booleans.
+  // A module namespace (its module's number) alongside numbers, strings and booleans, and at most
+  // one array or class handle (last).
   if (members.includes('module')) {
-    return members.length >= 2 && members.every(member => UNION_NAMESPACE.includes(member)) ? members : undefined;
+    const extra = members.filter(member => !UNION_NAMESPACE.includes(member));
+    return members.length >= 2 && extra.length <= 1
+      && (!extra.length || members.at(-1) === extra[0] && heldObject(extra[0]) && !recordOf(extra[0])) ? members : undefined;
   }
   if (members.length >= 2 && promisedOf(members[0]) && members.slice(1).every(member => member.startsWith('class<'))) return members;
   if (members.some(member => member.startsWith('func<'))) {

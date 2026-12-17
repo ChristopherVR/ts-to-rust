@@ -507,6 +507,29 @@ export function main(): string {
 `,
 }, ['main']));
 
+// A namespace can also share a union with one class or array type: instanceof, Array.isArray,
+// typeof and === tell the members apart.
+test('namespaces in unions with class instances and arrays', t => compareModules(t, {
+  'lib.ts': "export const label: string = 'lib';\nexport function twice(n: number): number { return n * 2; }\n",
+  'entry.ts': `import * as lib from './lib.js';
+class Box { constructor(public v: number) {} }
+type Held = typeof lib | Box;
+function show(x: Held): string { return x instanceof Box ? 'box' + x.v : 'lib ' + x.label + x.twice(2); }
+function arr(x: typeof lib | number[] | string): string {
+  return Array.isArray(x) ? 'arr' + x.length : typeof x === 'string' ? x : typeof x + x.label;
+}
+export function main(): string {
+  const items: Held[] = [lib, new Box(2)];
+  let h: Held = lib;
+  const same = h === lib;
+  h = new Box(3);
+  const maybe: Held | undefined = items[1];
+  return items.map(show).join() + arr([1, 2]) + arr(lib) + arr('s') + same + show(h) + typeof h + (items[1] === lib)
+    + (maybe ? show(maybe) : 'none') + items.filter(x => x === lib).length;
+}
+`,
+}, ['main']));
+
 // Object.entries lists function exports as [name, function] pairs, and Object.values of
 // functions of one signature beside numbers, strings and booleans is a list of their union.
 test('namespace lists of functions beside other values', t => compareModules(t, {
@@ -588,6 +611,10 @@ export function get(): typeof lib { return lib; }` }, /an entry-point function c
     ['a namespace or a Date in one value', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 function count(all: Array<typeof lib | Date>): number { return all.length; }
 export function main(): string { return count([lib, new Date(0)]) + ''; }` },
+    /a module namespace and other values in one union/u],
+    ['a namespace or a record in one value', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+function count(all: Array<typeof lib | { n: number }>): number { return all.length; }
+export function main(): string { return count([lib, { n: 1 }]) + ''; }` },
     /a module namespace and other values in one union/u],
     ['a namespace or a number converted to a string', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string { const u: typeof lib | number = [lib, 1][0]!; return 'is ' + u; }` },
