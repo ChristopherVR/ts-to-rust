@@ -108,7 +108,8 @@ pub(crate) fn throws(op: &str) -> bool {
         | "views.data_get"
         | "views.data_set"
         | "views.atomic"
-        | "views.notify" => true,
+        | "views.notify"
+        | "views.wait" => true,
         // A copy for an operation that checks its view first.
         "views.numbers" | "views.bigints" => !detail.is_empty(),
         "views.copy" => detail.contains('|'),
@@ -666,6 +667,22 @@ impl Emitter<'_> {
                     format!(
                         "{module}::atomic(\"{operation}\", {handle}, {index}, {value}, {replacement})"
                     ),
+                )
+            }
+            "wait" => {
+                arity(4)?;
+                let (handle, kind) = self.view_kind(&args[0], scope)?;
+                let index = self.view_number(&args[1], scope)?;
+                let value = self.view_element(kind, &args[2], scope)?;
+                let timeout = self.view_number(&args[3], scope)?;
+                let function = if kind.is_bigint() {
+                    "wait_bits"
+                } else {
+                    "wait"
+                };
+                (
+                    Scalar::Text,
+                    format!("{module}::{function}({handle}, {index}, {value}, {timeout})"),
                 )
             }
             "notify" => {

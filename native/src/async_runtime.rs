@@ -1622,6 +1622,16 @@ pub mod __tsr_async {
         }
     }
 
+    /// Whether `util.isDeepStrictEqual` has met a cycle in this process (and `on` switches it on):
+    /// Node.js then compares with its memo algorithm from that call on (src/node-util.mjs).
+    pub fn deep_cycles(on: bool) -> bool {
+        static CYCLES: ::std::sync::atomic::AtomicBool = ::std::sync::atomic::AtomicBool::new(false);
+        if on {
+            CYCLES.store(true, ::std::sync::atomic::Ordering::Relaxed);
+        }
+        CYCLES.load(::std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Where Node.js would do something compiled code does not reproduce (src/node-util.mjs
     /// writes the call): a panic naming it, rather than a different result.
     pub fn unsupported(message: &[u16]) {

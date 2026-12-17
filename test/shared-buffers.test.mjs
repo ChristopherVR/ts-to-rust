@@ -433,6 +433,33 @@ export function atomics(): string {
 `, ['atomics']);
 });
 
+// With no other thread, Atomics.wait answers "not-equal", or "timed-out" once its timeout has
+// passed (blocking the thread, as in Node.js); notify wakes none.
+test('Atomics.wait on the main thread, with no other thread', async t => {
+  await matchesNode(t, `/// <reference lib="es2024.sharedmemory" />
+function attempt(run: () => string): string {
+  try { return run(); } catch (e) { return (e as Error).name + ': ' + (e as Error).message; }
+}
+export function waits(): string {
+  const s = new SharedArrayBuffer(16);
+  const i = new Int32Array(s);
+  const big = new BigInt64Array(s);
+  Atomics.store(i, 1, -1);
+  const out: string[] = [Atomics.wait(i, 0, 1), Atomics.wait(i, 0, 0, 0), Atomics.wait(i, 0, 2 ** 32, -5),
+    Atomics.wait(i, 1, 4294967295, 0), Atomics.wait(i, 1, -1, 1), Atomics.wait(big, 1, 0n, 1), Atomics.wait(big, 0, 2n ** 64n + 1n, 0),
+    Atomics.wait(big, 1, 1n)];
+  const start = performance.now();
+  out.push(Atomics.wait(i, 2, 0, 30));
+  out.push(String(performance.now() - start >= 29));
+  out.push(attempt(() => Atomics.wait(new Int32Array(4), 0, 0, 0)), attempt(() => Atomics.wait(big, 2, 0n, 0)),
+    attempt(() => Atomics.wait(i, -1, 0, 0)), attempt(() => Atomics.wait(new BigInt64Array(2), 0, 0n, 0)));
+  out.push(String(Atomics.notify(i, 0)), String(Atomics.notify(i, 0, 1)), String(Atomics.notify(new Int32Array(4), 1)),
+    attempt(() => String(Atomics.notify(i, 4))));
+  return out.join(' ');
+}
+`);
+});
+
 test('views of shared buffers the compiler cannot follow exactly fail at conversion', async t => {
   await rejects(t, [
     ['a call that reads a view after a later argument writes it', `export function f(): string {
@@ -445,9 +472,10 @@ export function f(): number {
   const w = new Uint16Array(new ArrayBuffer(4)); let n = 0; w.forEach(x => { u[0] = 1; n += x; }); return n;
 }`, /detach or shrink/u],
     ['sort with a comparator', 'export function f(): number { const f = new Float32Array(new ArrayBuffer(8)); f.sort((a, b) => b - a); return f[0] ?? 0; }', /comparator/u],
-    ['Atomics.wait', `export function f(): string {
-  const i = new Int32Array(new SharedArrayBuffer(4)); return Atomics.wait(i, 0, 1);
-}`, /Atomics.wait is unsupported/u],
+    ['Atomics.waitAsync', `/// <reference lib="es2024.sharedmemory" />
+export function f(): boolean {
+  const i = new Int32Array(new SharedArrayBuffer(4)); Atomics.waitAsync(i, 0, 1); return true;
+}`, /Atomics.waitAsync is unsupported/u],
     ['structuredClone of a SharedArrayBuffer', `export function f(): number {
   const s = new SharedArrayBuffer(4); return structuredClone(s).byteLength;
 }`, /shares its memory/u],

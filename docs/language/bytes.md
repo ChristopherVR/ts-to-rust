@@ -149,9 +149,10 @@ Spreads, templates and `String(x)` read the view where they stand, so a later wr
 
 A compiled program has one thread, so a `SharedArrayBuffer` is an ArrayBuffer that is never detached. It is not resized but grown: `new SharedArrayBuffer(n, { maxByteLength })`, `grow`, `growable`, `maxByteLength`. `slice` gives a new `SharedArrayBuffer`. Typed arrays and DataViews over it behave as over an ArrayBuffer.
 
-`Atomics.load`, `store`, `add`, `sub`, `and`, `or`, `xor`, `exchange` and `compareExchange` work on integer typed arrays over either kind of buffer. With no other thread, each one is the plain read and write, which is exact. They check the view and the index as Node.js does (`Invalid atomic access index`). `store` returns its value as an integer, and the others return the old element. `Atomics.notify` returns 0, because no thread waits. `Atomics.isLockFree(n)` is true for 1, 2, 4 and 8, also in a program with no typed array over a buffer. These fail at conversion:
+`Atomics.load`, `store`, `add`, `sub`, `and`, `or`, `xor`, `exchange` and `compareExchange` work on integer typed arrays over either kind of buffer. With no other thread, each one is the plain read and write, which is exact. They check the view and the index as Node.js does (`Invalid atomic access index`). `store` returns its value as an integer, and the others return the old element. `Atomics.notify` returns 0, because no thread waits. `Atomics.isLockFree(n)` is true for 1, 2, 4 and 8, also in a program with no typed array over a buffer. `Atomics.wait(view, index, value, timeout?)` on an `Int32Array` or `BigInt64Array` over a `SharedArrayBuffer` answers as Node.js's main thread does when no other thread exists: `"not-equal"` when the element differs from the value, else `"timed-out"` after blocking for the timeout (a negative timeout waits 0 ms; no timeout, or `NaN`, blocks for ever, as in Node.js). A view over an `ArrayBuffer` throws V8's `TypeError` (`[object Int32Array] is not a shared typed array.`), and an index out of range its `RangeError`. These fail at conversion:
 
-- `Atomics.wait` and `waitAsync`. With one thread, a wait could only time out or never end.
+- `Atomics.wait` on a typed array of another kind (a `TypeError` in Node.js).
+- `Atomics.waitAsync`. Node.js settles its promise from a task of V8's platform, whose order among timers and immediates compiled code does not reproduce.
 - `structuredClone` of a `SharedArrayBuffer`, which shares its memory with the clone.
 - Console output of a buffer handle.
 

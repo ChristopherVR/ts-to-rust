@@ -646,6 +646,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const host = createHost({ checker, fail, isDefaultLibrary, unionOf, definedOf, expression: (node, locals) => expression(node, locals),
     // Whether an array expression names a local array that may have holes (src/holes.mjs).
     holeyArray: (node, locals) => holes.holeyInput(node, locals),
+    // Whether values of a record type are shared (have identity), by its compiler type.
+    sharedRecord: type => sharedRecords.has(recordOf(type)),
+    // The collection kind to share so that its values have identity, if sharing it can help.
+    shareableKind: type => shareableKind(type),
+    failShared: (node, kind, message) => failShared(node, kind, message),
     jsonPayload,
     inspectShape: (type, irType, node) => inspectShape(type, irType, node),
     inspectHazards: shape => inspectHazards(shape),
@@ -23255,6 +23260,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           for (const arg of node.expression.name.text === 'register' ? [target, token] : [target]) {
             if (arg) weakKeys.push(checker.getTypeAtLocation(arg));
           }
+        }
+        // `__tsrSameObject(a, b)` (src/node-util.mjs): the objects isDeepStrictEqual compares by
+        // identity once Node.js has met a cycle.
+        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === '__tsrSameObject') {
+          for (const arg of node.arguments) weakKeys.push(checker.getTypeAtLocation(arg));
         }
         for (const key of weakKeys.flatMap(key => key.isUnion() && key.types.some(part => part.flags & ts.TypeFlags.ESSymbolLike)
           ? key.types : [key])) {

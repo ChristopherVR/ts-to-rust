@@ -113,6 +113,7 @@ export function fatalStream(): string {
 // (src/legacy-text.mjs), whose decoders are ICU's, not WHATWG's.
 test('the derived tables decode every two-byte input as Node.js does', () => {
   for (const encoding of TABLE_ENCODINGS) {
+    if (encoding === 'iso-2022-jp') continue;
     const table = decodingTable(encoding);
     const decoder = new TextDecoder(encoding);
     for (let a = 0; a < 256; a++) {
@@ -216,11 +217,133 @@ export function properties(): string {
 `);
 });
 
-test('ISO-2022-JP and decoders chosen at run time still fail at conversion', async t => {
+// ISO-2022-JP runs ICU's state machine (native/src/host/encoding.rs, `iso2022jp_chunk`) with
+// the JIS X 0208 table derived from Node.js: escape sequences, the empty segment error, bytes an
+// invalid escape returns to read again (across chunks too), and Node.js's output buffer, which
+// fills (a TypeError even without `fatal`) when replayed bytes add output.
+test('ISO-2022-JP decodes as Node.js decodes it', async t => {
+  await matchesNode(t, `
+const units = (text: string): string => {
+  const out: string[] = [];
+  for (let i = 0; i < text.length; i++) out.push(text.charCodeAt(i).toString(16));
+  return out.join(',');
+};
+
+function attempt(decoder: TextDecoder, bytes: number[], stream: boolean): string {
+  try {
+    return units(decoder.decode(new Uint8Array(bytes), { stream }));
+  } catch (error) {
+    return error instanceof TypeError ? 'TypeError: ' + error.message : 'other';
+  }
+}
+
+function hashOf(hash: number, text: string): number {
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619) >>> 0;
+  return hash;
+}
+
+export function fixed(): string {
+  const cases: number[][] = [
+    [0x1b, 0x24, 0x42, 0x30, 0x21, 0x1b, 0x28, 0x42, 0x41], [0x1b, 0x24, 0x40, 0x24, 0x22], [0x1b, 0x28, 0x4a, 0x5c, 0x7e],
+    [0x1b, 0x28, 0x49, 0x31, 0x5f, 0x60], [0x1b, 0x24, 0x42, 0x1b, 0x28, 0x42, 0x41], [0x1b, 0x28, 0x48, 0x41], [0x1b, 0x26, 0x40],
+    [0x1b, 0x4e, 0x41], [0x1b, 0x4f, 0x41], [0x1b, 0x41], [0x1b], [0x1b, 0x24], [0x1b, 0x24, 0x28], [0x1b, 0x24, 0x28, 0x44, 0x30, 0x21],
+    [0x1b, 0x24, 0x42, 0x30], [0x1b, 0x24, 0x42, 0x30, 0x0a, 0x41], [0x1b, 0x24, 0x42, 0x80, 0x21], [0x1b, 0x24, 0x42, 0x21, 0x80],
+    [0x1b, 0x24, 0x42, 0x29, 0x21], [0x1b, 0x24, 0x42, 0x30, 0x1b, 0x28, 0x42], [0x0e, 0x41, 0x0f], [0x80, 0xa1, 0xff],
+    [0x1b, 0x28, 0x49, 0x0d, 0x41], [0x1b, 0x2e, 0x41, 0x1b, 0x4e, 0x41], [0x1b, 0x24, 0x41, 0x30, 0x21],
+  ];
+  const lines: string[] = [];
+  for (const fatal of [false, true]) {
+    const decoder = new TextDecoder('iso-2022-jp', { fatal });
+    for (const bytes of cases) lines.push(attempt(decoder, bytes, false));
+  }
+  return lines.join('; ');
+}
+
+export function streamed(): string {
+  const lines: string[] = [];
+  const runs: number[][][] = [
+    [[0x1b, 0x24], [0x42, 0x30], [0x21, 0x1b], [0x28, 0x42, 0x41], []],
+    [[0x1b, 0x24, 0x28], [0x5a], []],
+    [[0x1b, 0x24], [0x5a], [0x41]],
+    [[0x1b, 0x24, 0x28], [0x5a, 0x42], [0x41]],
+    [[0x1b, 0x24, 0x42, 0x30], [], [0x21], [0x30]],
+  ];
+  for (const fatal of [false, true]) {
+    for (const parts of runs) {
+      const decoder = new TextDecoder('iso-2022-jp', { fatal });
+      lines.push(parts.map((part, i) => attempt(decoder, part, i < parts.length - 1)).join(' / '));
+    }
+  }
+  return lines.join('; ');
+}
+
+export function properties(): string {
+  const decoder = new TextDecoder('csISO2022JP', { fatal: true });
+  return decoder.encoding + ' ' + decoder.fatal + ' ' + decoder.ignoreBOM;
+}
+
+export function everyTwoBytes(): string {
+  let hash = 2166136261;
+  for (const fatal of [false, true]) {
+    const decoder = new TextDecoder('iso-2022-jp', { fatal });
+    for (let a = 0; a < 256; a++) {
+      hash = hashOf(hash, attempt(decoder, [a], false));
+      for (let b = 0; b < 256; b++) {
+        hash = hashOf(hash, attempt(decoder, [a, b], false));
+        hash = hashOf(hash, attempt(decoder, [0x1b, 0x24, 0x42, a, b], false));
+        hash = hashOf(hash, attempt(decoder, [0x1b, a, b], false));
+      }
+    }
+  }
+  return String(hash);
+}
+
+const ALPHABET = [0x1b, 0x1b, 0x24, 0x28, 0x42, 0x40, 0x4a, 0x49, 0x48, 0x44, 0x41, 0x43, 0x4e, 0x4f, 0x2e, 0x26, 0x0a, 0x0d,
+  0x0e, 0x0f, 0x21, 0x30, 0x7e, 0x7f, 0x80, 0xa1, 0x5c, 0x20, 0x00, 0x46];
+
+class Random {
+  seed = 2022;
+  next(): number {
+    this.seed = (Math.imul(this.seed, 1103515245) + 12345) >>> 0;
+    return this.seed / 4294967296;
+  }
+  pick(): number {
+    const k = this.next();
+    if (k < 0.7) return ALPHABET[Math.floor(this.next() * ALPHABET.length)] ?? 0;
+    if (k < 0.9) return 0x21 + Math.floor(this.next() * 94);
+    return Math.floor(this.next() * 256);
+  }
+}
+
+export function randomized(): string {
+  const random = new Random();
+  let hash = 2166136261;
+  let errors = 0;
+  for (let n = 0; n < 30000; n++) {
+    const decoder = new TextDecoder('iso-2022-jp', { fatal: random.next() < 0.3 });
+    const count = 1 + Math.floor(random.next() * 4);
+    let text = '';
+    for (let c = 0; c < count; c++) {
+      const length = Math.floor(random.next() * (random.next() < 0.5 ? 4 : 12));
+      const bytes: number[] = [];
+      for (let i = 0; i < length; i++) bytes.push(random.pick());
+      const stream = c < count - 1 ? random.next() < 0.85 : random.next() < 0.1;
+      const part = attempt(decoder, bytes, stream);
+      if (part.startsWith('TypeError')) errors++;
+      text += part + '/';
+    }
+    hash = hashOf(hash, text);
+  }
+  return hash + ' ' + errors;
+}
+`);
+});
+
+test('decoders chosen at run time still fail at conversion', async t => {
   await rejects(t, [
-    ['ISO-2022-JP', "export function f(b: Uint8Array): string { return new TextDecoder('iso-2022-jp').decode(b); }",
-      /iso-2022-jp encoding is not supported by the host layer/u],
     ['computed label', "export function f(b: Uint8Array, l: 'big5' | 'utf-8'): string { return new TextDecoder(l).decode(b); }",
-      /a Shift_JIS, EUC-JP, Big5 or EUC-KR decoder needs a literal label/u],
+      /a Shift_JIS, EUC-JP, Big5, EUC-KR or ISO-2022-JP decoder needs a literal label/u],
+    ['computed ISO-2022-JP label', "export function f(b: Uint8Array, l: 'iso-2022-jp' | 'utf-8'): string { return new TextDecoder(l).decode(b); }",
+      /a Shift_JIS, EUC-JP, Big5, EUC-KR or ISO-2022-JP decoder needs a literal label/u],
   ]);
 });

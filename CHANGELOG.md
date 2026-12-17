@@ -75,6 +75,12 @@ release workflow uses it as the GitHub release notes.
   stream of that runtime behind a port of Node.js's webstreams adapters. A write resolves when
   zlib takes the chunk, the last chunk gets zlib's finishing flush, and bad or truncated data
   written in several chunks errors the writer, the reader and `close()` as in Node.js.
+- `TextDecoder('iso-2022-jp')` compiles and decodes as Node.js does (ICU's converter, ported, with
+  its stream and `fatal` behavior). `util.isDeepStrictEqual` compares objects that refer to
+  themselves with Node.js's memo algorithm, including the process-wide switch after the first
+  cycle; it now rejects sets of objects and maps with object keys, which it compared by identity.
+  `Atomics.wait` compiles (`"not-equal"`, or `"timed-out"` after its timeout), and BYOB readers
+  read into typed arrays of every kind, filling whole elements as Node.js does.
 - `zstdCompressSync`, `zstdCompress`, `zstdDecompressSync` and `zstdDecompress` of `node:zlib`
   compile and give Node.js's bytes, errors and callback timing. They use Node.js's zstd 1.5.7, the C
   library, through the `zstd-safe` and `zstd-sys` crates, so a program that uses them needs a C

@@ -5,8 +5,10 @@
 /// lowercasing and trimming ASCII whitespace). UTF-8 and UTF-16 decode as WHATWG specifies, the
 /// single-byte encodings by WHATWG's index tables (which Node.js uses too). GBK and gb18030
 /// decode with `encoding_rs` (WHATWG's decoder, whose output Node.js's ICU matches) in a decoder
-/// made from a literal label (the `host_legacy_text` fragment). The other multi-byte encodings
-/// Node.js decodes with ICU (Shift_JIS, Big5, ...) are not provided: a decoder for one panics
+/// made from a literal label (the `host_legacy_text` fragment). Shift_JIS, EUC-JP, Big5, EUC-KR
+/// and ISO-2022-JP, which Node.js decodes with ICU's own converters, decode by tables the front
+/// end derives from Node.js (the `host_table_text` fragment; ISO-2022-JP runs a port of ICU's
+/// converter over its table); a decoder made for one from a label computed at run time panics
 /// rather than decoding differently. The tables below are generated from Node.js's own
 /// (`test/host-platform.test.mjs` checks them). Std only, but for that fragment.
 pub mod __tsr_host_encoding {
@@ -24,10 +26,10 @@ pub mod __tsr_host_encoding {
         ignore_bom: bool,
         stream: ::std::sync::Arc<::std::sync::Mutex<Stream>>,
         /// How a GBK or gb18030 decoder decodes (from the `host_legacy_text` fragment), or a
-        /// Shift_JIS, EUC-JP, Big5 or EUC-KR decoder (the `host_table_text` fragment).
+        /// Shift_JIS, EUC-JP, Big5, EUC-KR or ISO-2022-JP decoder (the `host_table_text` fragment).
         legacy: Option<LegacyChunk>,
-        /// The decoding table of a Shift_JIS, EUC-JP, Big5 or EUC-KR decoder, which the front end
-        /// derived from Node.js's own decoder (src/legacy-text.mjs).
+        /// The decoding table of a Shift_JIS, EUC-JP, Big5, EUC-KR or ISO-2022-JP decoder, which
+        /// the front end derived from Node.js's own decoder (src/legacy-text.mjs).
         table: Option<::std::sync::Arc<[u16]>>,
     }
 
@@ -508,15 +510,464 @@ pub mod __tsr_host_encoding {
         ignore_bom: bool,
         table: &[u16],
     ) -> Result<TextDecoder, Error> {
+        let chunk: LegacyChunk = if table.first() == Some(&u16::from(b'J')) {
+            iso2022jp_chunk
+        } else {
+            table_chunk
+        };
         let mut decoder = make_decoder(
             label,
             fatal,
             ignore_bom,
-            Some(table_chunk),
-            &["shift_jis", "euc-jp", "big5", "euc-kr"],
+            Some(chunk),
+            &["shift_jis", "euc-jp", "big5", "euc-kr", "iso-2022-jp"],
         )?;
         decoder.table = Some(::std::sync::Arc::from(table));
         Ok(decoder)
+    }
+
+    /// ICU's ISO-2022-JP escape sequence tables (ucnv2022.cpp): the bytes an escape sequence
+    /// can hold, the keys of the sequences and prefixes it knows, whether each is complete
+    /// (0 a prefix, 1 complete, 2 complete for ISO-2022-JP), and the charset each designates
+    /// (-1 none, 0x10 single shift 2).
+    const ESCAPE_BYTES: [(u8, u8); 29] = [
+        (27, 1),
+        (36, 4),
+        (37, 7),
+        (38, 29),
+        (40, 2),
+        (41, 24),
+        (42, 26),
+        (43, 27),
+        (45, 3),
+        (46, 23),
+        (47, 6),
+        (64, 5),
+        (65, 8),
+        (66, 9),
+        (67, 10),
+        (68, 11),
+        (69, 12),
+        (70, 13),
+        (71, 14),
+        (72, 15),
+        (73, 16),
+        (74, 17),
+        (75, 18),
+        (76, 19),
+        (77, 20),
+        (78, 25),
+        (79, 28),
+        (82, 21),
+        (90, 22),
+    ];
+    const ESCAPE_KEYS: [i32; 74] = [
+        1, 34, 36, 39, 55, 57, 60, 61, 1093, 1096, 1097, 1098, 1099, 1100, 1101, 1102, 1103, 1104,
+        1105, 1106, 1109, 1154, 1157, 1160, 1161, 1176, 1178, 1179, 1254, 1257, 1768, 1773, 1957,
+        35105, 36933, 36936, 36937, 36938, 36939, 36940, 36942, 36943, 36944, 36945, 36946, 36947,
+        36948, 37640, 37642, 37644, 37646, 37711, 37744, 37745, 37746, 37747, 37748, 40133, 40136,
+        40138, 40139, 40140, 40141, 1123363, 35947624, 35947625, 35947626, 35947627, 35947629,
+        35947630, 35947631, 35947635, 35947636, 35947638,
+    ];
+    const ESCAPE_PREFIXES: [usize; 13] = [0, 1, 2, 3, 4, 7, 21, 25, 26, 27, 28, 33, 63];
+    const ESCAPE_MAYBE_COMPLETE: usize = 10;
+
+    /// The charset an escape sequence (its index) designates for ISO-2022-JP.
+    fn iso2022jp_designates(offset: usize) -> i8 {
+        match offset {
+            5 => 0x10,
+            10 => 0,
+            16 | 18 => 3,
+            17 => 8,
+            22 | 24 | 32 => 4,
+            23 => 6,
+            30 => 1,
+            31 => 2,
+            37 => 7,
+            38 => 5,
+            _ => -1,
+        }
+    }
+
+    /// ICU's `getKey_2022`, its binary search included: (value, key, offset), value -1 for an
+    /// invalid sequence, 0 a prefix, 1 complete, 2 complete but for generic ISO-2022.
+    fn iso2022_key(byte: u8, key: i32) -> (i8, i32, usize) {
+        let togo = ESCAPE_BYTES
+            .iter()
+            .find(|(b, _)| *b == byte)
+            .map_or(0, |(_, n)| i32::from(*n));
+        if togo == 0 {
+            return (-1, 0, 0);
+        }
+        let togo = (key << 5) + togo;
+        let (mut low, mut hi, mut oldmid) = (0usize, ESCAPE_KEYS.len(), 0usize);
+        while hi != low {
+            let mid = (hi + low) >> 1;
+            if mid == oldmid {
+                break;
+            }
+            match ESCAPE_KEYS[mid].cmp(&togo) {
+                ::std::cmp::Ordering::Greater => hi = mid,
+                ::std::cmp::Ordering::Less => low = mid,
+                ::std::cmp::Ordering::Equal => {
+                    let value = if ESCAPE_PREFIXES.contains(&mid) {
+                        0
+                    } else if mid == ESCAPE_MAYBE_COMPLETE {
+                        2
+                    } else {
+                        1
+                    };
+                    return (value, togo, mid);
+                }
+            }
+            oldmid = mid;
+        }
+        (-1, 0, 0)
+    }
+
+    /// The state of Node.js's ISO-2022-JP decoder: ICU's converter (version 0) and the
+    /// framework around it (ucnv.cpp).
+    #[derive(Default)]
+    struct Iso2022Jp {
+        /// The G0 charset: 0 ASCII, 3 JIS X 0201 Roman, 4 JIS X 0208, 8 half-width Katakana.
+        g0: i8,
+        /// An unfinished escape sequence's key.
+        key: i32,
+        /// The bytes of the unfinished or erroneous sequence (`toUBytes`).
+        held: Vec<u8>,
+        /// Whether the last escape sequence has had no text after it yet.
+        empty_segment: bool,
+        /// Bytes an erroneous escape sequence returned to read again (`preToU`).
+        replay: Vec<u8>,
+        /// Output that did not fit Node.js's buffer (`UCharErrorBuffer`).
+        overflow: Vec<u16>,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Iso2022Error {
+        None,
+        Overflow,
+        IllegalEscape,
+        Callback,
+    }
+
+    /// One `decode` call, as Node.js's `ConverterObject::Decode` makes it: its output buffer
+    /// holds twice the input's length (or the pending bytes', when flushing), ICU stops with
+    /// an error when it fills, and a flush resets the converter.
+    fn iso2022jp_chunk(
+        decoder: &TextDecoder,
+        state: &mut Stream,
+        bytes: &[u8],
+        stream: bool,
+    ) -> Result<Vec<u16>, Error> {
+        let table: &[u16] = decoder.table.as_deref().unwrap_or_default();
+        let jp = state
+            .legacy
+            .get_or_insert_with(|| ::std::boxed::Box::new(Iso2022Jp::default()))
+            .downcast_mut::<Iso2022Jp>()
+            .expect("an ISO-2022-JP stream");
+        let flush = !stream;
+        let pending = if jp.replay.is_empty() {
+            jp.held.len()
+        } else {
+            jp.replay.len()
+        };
+        let limit = 2 * if flush {
+            bytes.len().max(pending)
+        } else {
+            bytes.len()
+        };
+        let mut out = Vec::with_capacity(limit);
+        let ok = iso2022jp_run(jp, table, bytes, flush, decoder.fatal, limit, &mut out);
+        if flush {
+            *jp = Iso2022Jp::default();
+        }
+        if ok {
+            Ok(out)
+        } else {
+            Err(invalid("iso-2022-jp"))
+        }
+    }
+
+    /// The source ICU reads: the real input, or bytes it replays before it.
+    struct Source<'a> {
+        bytes: ::std::borrow::Cow<'a, [u8]>,
+        at: usize,
+        flush: bool,
+    }
+
+    /// Reads the bytes to replay first, if any: the real source to return to.
+    fn iso2022jp_replay<'a>(jp: &mut Iso2022Jp, src: &mut Source<'a>) -> Option<Source<'a>> {
+        if jp.replay.is_empty() {
+            return None;
+        }
+        let replayed = Source {
+            bytes: ::std::borrow::Cow::Owned(::std::mem::take(&mut jp.replay)),
+            at: 0,
+            flush: false,
+        };
+        Some(::std::mem::replace(src, replayed))
+    }
+
+    /// `ucnv_toUnicode` with `_toUnicodeWithCallback`: whether it succeeded.
+    fn iso2022jp_run(
+        jp: &mut Iso2022Jp,
+        table: &[u16],
+        bytes: &[u8],
+        flush: bool,
+        fatal: bool,
+        limit: usize,
+        out: &mut Vec<u16>,
+    ) -> bool {
+        while !jp.overflow.is_empty() {
+            if out.len() == limit {
+                return false;
+            }
+            out.push(jp.overflow.remove(0));
+        }
+        if !flush && bytes.is_empty() && jp.replay.is_empty() {
+            return true;
+        }
+        let mut src = Source {
+            bytes: ::std::borrow::Cow::Borrowed(bytes),
+            at: 0,
+            flush,
+        };
+        let mut real = iso2022jp_replay(jp, &mut src);
+        let mut err = Iso2022Error::None;
+        loop {
+            let mut saw_end = false;
+            if err == Iso2022Error::None {
+                err = iso2022jp_convert(jp, table, &mut src, limit, out);
+                saw_end = err == Iso2022Error::None
+                    && src.flush
+                    && src.at == src.bytes.len()
+                    && jp.held.is_empty();
+            }
+            let mut called = false;
+            loop {
+                if !jp.replay.is_empty() {
+                    if real.is_some() {
+                        ::std::panic!("TextDecoder: ISO-2022-JP replayed bytes twice");
+                    }
+                    real = iso2022jp_replay(jp, &mut src);
+                }
+                if err == Iso2022Error::None {
+                    if src.at < src.bytes.len() {
+                        break;
+                    }
+                    if let Some(source) = real.take() {
+                        src = source;
+                        break;
+                    }
+                    if src.flush && !jp.held.is_empty() {
+                        err = Iso2022Error::Callback;
+                        called = false;
+                    } else {
+                        if src.flush && !saw_end {
+                            break;
+                        }
+                        return true;
+                    }
+                }
+                if called || err == Iso2022Error::Overflow {
+                    if real.is_some() {
+                        jp.replay = src.bytes[src.at..].to_vec();
+                    }
+                    return false;
+                }
+                jp.held.clear();
+                if !fatal {
+                    err = Iso2022Error::None;
+                    if out.len() < limit {
+                        out.push(0xFFFD);
+                    } else {
+                        jp.overflow.push(0xFFFD);
+                        err = Iso2022Error::Overflow;
+                    }
+                }
+                called = true;
+            }
+        }
+    }
+
+    /// ICU's `UConverter_toUnicode_ISO_2022_JP_OFFSETS_LOGIC` for version 0.
+    fn iso2022jp_convert(
+        jp: &mut Iso2022Jp,
+        table: &[u16],
+        src: &mut Source<'_>,
+        limit: usize,
+        out: &mut Vec<u16>,
+    ) -> Iso2022Error {
+        if jp.key != 0 {
+            let err = iso2022jp_escape(jp, src);
+            if err != Iso2022Error::None {
+                return err;
+            }
+        } else if jp.held.len() == 1 && src.at < src.bytes.len() && out.len() < limit {
+            let lead = jp.held[0];
+            jp.held.clear();
+            let err = iso2022jp_trail(jp, table, src, lead, out);
+            if err != Iso2022Error::None {
+                return err;
+            }
+        }
+        while src.at < src.bytes.len() {
+            if out.len() >= limit {
+                return Iso2022Error::Overflow;
+            }
+            let byte = src.bytes[src.at];
+            src.at += 1;
+            match byte {
+                0x0E | 0x0F => {
+                    jp.empty_segment = false;
+                    jp.held = ::std::vec![byte];
+                    return Iso2022Error::Callback;
+                }
+                0x1B => {
+                    src.at -= 1;
+                    let err = iso2022jp_escape(jp, src);
+                    if err != Iso2022Error::None {
+                        return err;
+                    }
+                    continue;
+                }
+                // A line ends a JIS X 0208 or Katakana run.
+                0x0A | 0x0D if jp.g0 != 0 && jp.g0 != 3 => jp.g0 = 0,
+                _ => {}
+            }
+            jp.empty_segment = false;
+            let unit = match jp.g0 {
+                0 => (byte <= 0x7F).then_some(u16::from(byte)),
+                3 => (byte <= 0x7F).then_some(match byte {
+                    0x5C => 0xA5,
+                    0x7E => 0x203E,
+                    _ => u16::from(byte),
+                }),
+                8 => (0x21..=0x5F)
+                    .contains(&byte)
+                    .then_some(u16::from(byte) + (0xFF61 - 0x21)),
+                _ => {
+                    if src.at < src.bytes.len() {
+                        let err = iso2022jp_trail(jp, table, src, byte, out);
+                        if err != Iso2022Error::None {
+                            return err;
+                        }
+                    } else {
+                        jp.held = ::std::vec![byte];
+                        return Iso2022Error::None;
+                    }
+                    continue;
+                }
+            };
+            match unit {
+                Some(unit) => out.push(unit),
+                None => {
+                    jp.held = ::std::vec![byte];
+                    return Iso2022Error::Callback;
+                }
+            }
+        }
+        Iso2022Error::None
+    }
+
+    /// A JIS X 0208 lead byte and the byte after it (ICU's `getTrailByte`).
+    fn iso2022jp_trail(
+        jp: &mut Iso2022Jp,
+        table: &[u16],
+        src: &mut Source<'_>,
+        lead: u8,
+        out: &mut Vec<u16>,
+    ) -> Iso2022Error {
+        let trail = src.bytes[src.at];
+        let lead_ok = (0x21..=0x7E).contains(&lead);
+        let trail_ok = (0x21..=0x7E).contains(&trail);
+        if lead_ok && trail_ok {
+            src.at += 1;
+            let index = 1 + usize::from(lead - 0x21) * 94 + usize::from(trail - 0x21);
+            let unit = table.get(index).copied().unwrap_or(0xFFFD);
+            if unit == 0xFFFD {
+                jp.held = ::std::vec![lead, trail];
+                return Iso2022Error::Callback;
+            }
+            out.push(unit);
+            return Iso2022Error::None;
+        }
+        let control = trail < 0x20 && (1u32 << trail) & 0x0800_C000 != 0;
+        if !(trail_ok || control) {
+            src.at += 1;
+            jp.held = ::std::vec![lead, trail];
+        } else {
+            jp.held = ::std::vec![lead];
+        }
+        Iso2022Error::Callback
+    }
+
+    /// An escape sequence, from its start or continuing one an earlier chunk began (ICU's
+    /// `changeState_2022` and the empty segment check after it).
+    fn iso2022jp_escape(jp: &mut Iso2022Jp, src: &mut Source<'_>) -> Iso2022Error {
+        let initial = jp.held.len();
+        let start = src.at;
+        let mut value = 0i8;
+        let mut key = jp.key;
+        let mut offset = 0usize;
+        while src.at < src.bytes.len() {
+            let byte = src.bytes[src.at];
+            src.at += 1;
+            jp.held.push(byte);
+            (value, key, offset) = iso2022_key(byte, key);
+            match value {
+                0 => continue,
+                1 | 2 => {
+                    value = 1;
+                    key = 0;
+                }
+                _ => {}
+            }
+            break;
+        }
+        jp.key = key;
+        let mut err = Iso2022Error::None;
+        if value != 0 {
+            if value < 0 {
+                err = Iso2022Error::IllegalEscape;
+            } else {
+                match iso2022jp_designates(offset) {
+                    // Single shift 2 before a G2 designation (which version 0 never makes).
+                    0x10 => err = Iso2022Error::IllegalEscape,
+                    charset @ (0 | 3 | 4 | 8) => jp.g0 = charset,
+                    _ => err = Iso2022Error::Callback,
+                }
+            }
+            if err == Iso2022Error::None {
+                jp.held.clear();
+            } else if err == Iso2022Error::IllegalEscape && jp.held.len() > 1 {
+                // Only the ESC is the error: the bytes after it are read again, those of an
+                // earlier chunk from the replay buffer.
+                let back = jp.held.len() - 1;
+                let this_chunk = jp.held.len() - initial;
+                if back <= this_chunk {
+                    src.at -= back;
+                } else {
+                    jp.replay = jp.held[1..1 + back - this_chunk].to_vec();
+                    src.at -= this_chunk;
+                }
+                jp.held.truncate(1);
+            }
+        }
+        // ISO-2022-JP: an escape sequence right after another is an error (the whole sequence).
+        if jp.key == 0 && err == Iso2022Error::None && jp.empty_segment {
+            err = Iso2022Error::Callback;
+            jp.held = ::std::vec![0x1B; initial + src.at - start];
+        }
+        if err != Iso2022Error::None {
+            jp.empty_segment = false;
+            return Iso2022Error::Callback;
+        }
+        if jp.key == 0 {
+            jp.empty_segment = true;
+        }
+        Iso2022Error::None
     }
 
     /// Table markers: U+FFFD, then decode the last byte (or two bytes) again; and a longer

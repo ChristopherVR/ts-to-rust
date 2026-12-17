@@ -588,8 +588,8 @@ export async function both(): Promise<string> {
 
 test('stream forms that are not supported fail at conversion', async t => {
   await rejects(t, [
-    ['a BYOB read into a wider typed array', "export async function f(): Promise<number> { const s = new ReadableStream({ type: 'bytes' }); const r = await s.getReader({ mode: 'byob' }).read(new Uint16Array(2)); return r.done ? 0 : 1; }",
-      /read takes a Uint8Array or a DataView: views of other kinds \(Uint16Array\)/u],
+    ['a BYOB read into a view of a kind known only at run time', "export async function f(v: ArrayBufferView<ArrayBuffer>): Promise<number> { const s = new ReadableStream({ type: 'bytes' }); const r = await s.getReader({ mode: 'byob' }).read(v); return r.done ? 0 : 1; }",
+      /read takes a typed array \(not a Buffer\) or a DataView: views of other kinds \(ArrayBufferView/u],
     ['respondWithNewView of a DataView', "export function f(): ReadableStream<Uint8Array> { return new ReadableStream({ type: 'bytes', pull(c) { const r = c.byobRequest; if (r) r.respondWithNewView(new DataView(new ArrayBuffer(1))); } }); }",
       /respondWithNewView takes a Uint8Array/u],
     ['getReader with a computed mode', "export function f(mode: 'byob'): boolean { const s = new ReadableStream({ type: 'bytes' }); return s.getReader({ mode }) !== null; }",
@@ -1532,6 +1532,218 @@ export async function enqueueDiscardsAuto(): Promise<string> {
   log.put('a ' + show((await a).value));
   log.put('b ' + show((await b).value));
   return log.text();
+}
+`);
+});
+
+// Node.js fills whole elements: the bytes past the last whole one stay queued (or are queued),
+// and closing in the middle of an element errors the stream.
+test('BYOB reads into typed arrays of every kind settle in Node.js job order', async t => {
+  await matchesNode(t, `/// <reference lib="es2024.arraybuffer" />
+class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+function attempt(log: Log, label: string, run: () => void): void {
+  try { run(); } catch (e) { log.put(label + ' ' + String(e)); }
+}
+
+// Whole elements from enqueued chunks of odd sizes; the leftover bytes stay queued.
+export async function typed(): Promise<string> {
+  const log = new Log();
+  let saved: ReadableByteStreamController | undefined;
+  const stream = new ReadableStream({ type: 'bytes', start(c: ReadableByteStreamController) { saved = c; c.enqueue(new Uint8Array([1, 2, 3])); } });
+  const reader = stream.getReader({ mode: 'byob' });
+  const a = await reader.read(new Uint16Array(4));
+  log.put('a ' + String(a.done) + ' ' + a.value!.join(' ') + ' ' + String(a.value!.length) + ' ' + String(a.value!.buffer.byteLength));
+  const pending = reader.read(new Float64Array(new ArrayBuffer(24), 8, 2));
+  pending.then(r => log.put('b ' + String(r.done) + ' ' + r.value!.join(' ') + ' ' + String(r.value!.byteOffset)));
+  saved!.enqueue(new Uint8Array([0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 0, 0, 0, 0]));
+  await null;
+  log.put('after 12');
+  saved!.enqueue(new Uint8Array([0, 0, 0, 0x40, 9]));
+  await pending;
+  const c = await reader.read(new Int32Array(2));
+  log.put('c ' + c.value!.join(' '));
+  const big = reader.read(new BigInt64Array(1));
+  saved!.enqueue(new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0x80]));
+  const d = await big;
+  log.put('d ' + d.value!.join(' '));
+  const e = reader.read(new Int16Array(3));
+  saved!.enqueue(new Uint8Array([0xff]));
+  attempt(log, 'close', () => saved!.close());
+  try { const r = await e; log.put('e ' + String(r.done) + ' ' + (r.value === undefined ? '-' : r.value.join(' '))); } catch (err) { log.put('e ' + String(err)); }
+  return log.text();
+}
+
+// byobRequest views, respond with part of an element, and close at a whole element.
+export async function requests(): Promise<string> {
+  const log = new Log();
+  let saved: ReadableByteStreamController | undefined;
+  const stream = new ReadableStream({ type: 'bytes', start(c: ReadableByteStreamController) { saved = c; } });
+  const reader = stream.getReader({ mode: 'byob' });
+  const p = reader.read(new Uint32Array(new ArrayBuffer(16), 4, 3));
+  await null;
+  const request = saved!.byobRequest!;
+  log.put('view ' + String(request.view!.byteOffset) + ' ' + String(request.view!.byteLength));
+  (request.view as Uint8Array).set([1, 0, 0, 0, 2, 0]);
+  request.respond(6);
+  const r = await p;
+  log.put('p ' + r.value!.join(' ') + ' ' + String(r.value!.length));
+  const q = reader.read(new Uint32Array(2));
+  await null;
+  const second = saved!.byobRequest!;
+  log.put('second ' + String(second.view!.byteLength) + ' ' + (second.view as Uint8Array).join(' '));
+  (second.view as Uint8Array).set([3, 0]);
+  second.respond(2);
+  log.put('state ' + (saved!.byobRequest === null ? 'none' : 'some'));
+  try { const s = await q; log.put('q ' + String(s.done) + ' ' + (s.value === undefined ? '-' : s.value.join(' '))); } catch (e) { log.put('q ' + String(e)); }
+  const q2 = reader.read(new Uint32Array(2));
+  await null;
+  (saved!.byobRequest!.view as Uint8Array).set([4, 0]);
+  saved!.byobRequest!.respond(2);
+  (saved!.byobRequest!.view as Uint8Array).set([0, 0, 9]);
+  saved!.byobRequest!.respond(3);
+  attempt(log, 'close', () => saved!.close());
+  log.put('third ' + (saved!.byobRequest === null ? 'none' : 'some'));
+  try { const s = await q2; log.put('q2 ' + String(s.done) + ' ' + (s.value === undefined ? '-' : s.value.join(' ') + ' ' + String(s.value.length))); } catch (e) { log.put('q2 ' + String(e)); }
+  try {
+    const t = await reader.read(new Float32Array(3));
+    log.put('t ' + String(t.done) + ' ' + (t.value === undefined ? '-' : String(t.value.length) + ' ' + String(t.value.buffer.byteLength)));
+  } catch (e) { log.put('t ' + String(e)); }
+  const u = reader.read(new Uint16Array(2));
+  const partial = new ReadableStream({ type: 'bytes', start(c: ReadableByteStreamController) { saved = c; } });
+  const r2 = partial.getReader({ mode: 'byob' });
+  const v = r2.read(new Uint16Array(2));
+  await null;
+  (saved!.byobRequest!.view as Uint8Array).set([7]);
+  saved!.byobRequest!.respond(1);
+  attempt(log, 'partial close', () => saved!.close());
+  try { const w = await v; log.put('v ' + String(w.done)); } catch (e) { log.put('v ' + String(e)); }
+  try { const w = await u; log.put('u ' + String(w.done) + ' ' + (w.value === undefined ? '-' : String(w.value.length))); } catch (e) { log.put('u ' + String(e)); }
+  return log.text();
+}
+
+// Errors before a read starts.
+export async function errors(): Promise<string> {
+  const log = new Log();
+  const stream = new ReadableStream({ type: 'bytes' });
+  const reader = stream.getReader({ mode: 'byob' });
+  try { await reader.read(new Float64Array(0)); } catch (e) { log.put('zero ' + String(e)); }
+  try { await reader.read(new Int8Array(new ArrayBuffer(0))); } catch (e) { log.put('empty buffer ' + String(e)); }
+  const ok = reader.read(new Uint8ClampedArray(2));
+  reader.releaseLock();
+  try { await ok; } catch (e) { log.put('released ' + String(e)); }
+  return log.text();
+}
+`);
+});
+
+test('random BYOB reads into typed arrays of every kind match Node.js', async t => {
+  await matchesNode(t, `/// <reference lib="es2024.arraybuffer" />
+// Random enqueues, responds and reads into views of every kind, against one byte stream at a time.
+class Log { items: string[] = []; push(s: string): void { this.items.push(s); } }
+let seed = 7;
+function next(n: number): number {
+  seed = (seed * 1103515245 + 12345) % 2147483648;
+  return Math.floor(seed / 65536) % n;
+}
+function bytes(n: number): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(n);
+  for (let i = 0; i < n; i++) out[i] = next(256);
+  return out;
+}
+function shown(done: boolean, kind: string, buffer: ArrayBufferLike, offset: number, length: number, text: string): string {
+  return kind + ' ' + String(done) + ' ' + String(offset) + ' ' + String(length) + ' ' + String(buffer.byteLength) + ' ' + text;
+}
+async function read(reader: ReadableStreamBYOBReader, kind: number, log: Log): Promise<void> {
+  const size = 1 + next(5);
+  const lead = next(2);
+  try {
+    if (kind === 0) {
+      const r = await reader.read(new Uint16Array(new ArrayBuffer(2 * (size + lead + 1)), 2 * lead, size));
+      log.push(r.value === undefined ? 'u16 undefined' : shown(r.done, 'u16', r.value.buffer, r.value.byteOffset, r.value.length, r.value.join(' ')));
+    } else if (kind === 1) {
+      const r = await reader.read(new Int32Array(new ArrayBuffer(4 * (size + lead)), 4 * lead, size));
+      log.push(r.value === undefined ? 'i32 undefined' : shown(r.done, 'i32', r.value.buffer, r.value.byteOffset, r.value.length, r.value.join(' ')));
+    } else if (kind === 2) {
+      const r = await reader.read(new Float64Array(size));
+      log.push(r.value === undefined ? 'f64 undefined' : shown(r.done, 'f64', r.value.buffer, r.value.byteOffset, r.value.length, r.value.join(' ')));
+    } else if (kind === 3) {
+      const r = await reader.read(new BigUint64Array(size));
+      log.push(r.value === undefined ? 'u64 undefined' : shown(r.done, 'u64', r.value.buffer, r.value.byteOffset, r.value.length, r.value.join(' ')));
+    } else if (kind === 4) {
+      const r = await reader.read(new Float32Array(new ArrayBuffer(4 * (size + lead)), 4 * lead));
+      log.push(r.value === undefined ? 'f32 undefined' : shown(r.done, 'f32', r.value.buffer, r.value.byteOffset, r.value.length, r.value.join(' ')));
+    } else if (kind === 5) {
+      const r = await reader.read(new Int8Array(size));
+      log.push(r.value === undefined ? 'i8 undefined' : shown(r.done, 'i8', r.value.buffer, r.value.byteOffset, r.value.length, r.value.join(' ')));
+    } else if (kind === 6) {
+      const r = await reader.read(new Uint8ClampedArray(size));
+      log.push(r.value === undefined ? 'c8 undefined' : shown(r.done, 'c8', r.value.buffer, r.value.byteOffset, r.value.length, r.value.join(' ')));
+    } else if (kind === 7) {
+      const r = await reader.read(new Int16Array(size));
+      log.push(r.value === undefined ? 'i16 undefined' : shown(r.done, 'i16', r.value.buffer, r.value.byteOffset, r.value.length, r.value.join(' ')));
+    } else if (kind === 8) {
+      const r = await reader.read(new Uint32Array(size));
+      log.push(r.value === undefined ? 'u32 undefined' : shown(r.done, 'u32', r.value.buffer, r.value.byteOffset, r.value.length, r.value.join(' ')));
+    } else {
+      const r = await reader.read(new BigInt64Array(size));
+      log.push(r.value === undefined ? 'i64 undefined' : shown(r.done, 'i64', r.value.buffer, r.value.byteOffset, r.value.length, r.value.join(' ')));
+    }
+  } catch (e) {
+    log.push('error ' + String(e));
+  }
+}
+
+export async function random(): Promise<string> {
+  const log = new Log();
+  for (let round = 0; round < 150; round++) {
+    let saved: ReadableByteStreamController | undefined;
+    const stream = new ReadableStream({ type: 'bytes', start(c: ReadableByteStreamController) { saved = c; } });
+    const reader = stream.getReader({ mode: 'byob' });
+    const pending: Promise<void>[] = [];
+    for (let step = 0; step < 12; step++) {
+      const action = next(10);
+      try {
+        if (action < 3) {
+          saved!.enqueue(bytes(1 + next(11)));
+        } else if (action < 5) {
+          const request = saved!.byobRequest;
+          if (request !== null) {
+            const view = request.view as Uint8Array;
+            const n = Math.min(view.byteLength, 1 + next(6));
+            view.set(bytes(n));
+            request.respond(n);
+            log.push('responded ' + String(n));
+          }
+        } else if (action < 8) {
+          pending.push(read(reader, next(10), log));
+        } else if (action === 8) {
+          await null;
+        } else if (next(4) === 0) {
+          saved!.close();
+          log.push('closed');
+        }
+      } catch (e) {
+        log.push('threw ' + String(e));
+      }
+    }
+    try {
+      saved!.close();
+    } catch (e) {
+      log.push('end ' + String(e));
+    }
+    try {
+      const request = saved!.byobRequest;
+      if (request !== null) request.respond(0);
+    } catch (e) {
+      log.push('respond ' + String(e));
+    }
+    await Promise.all(pending);
+    log.push('round ' + String(round));
+  }
+  let hash = 0;
+  const text = log.items.join('\\n');
+  for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) % 1000000007;
+  return String(log.items.length) + ' ' + String(hash) + '\\n' + log.items.slice(0, 400).join('\\n');
 }
 `);
 });
