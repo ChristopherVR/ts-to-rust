@@ -1894,6 +1894,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           || classInstance(part) || recordOf(valueType(part)))) {
       return type.types.some(part => part.flags & F.Undefined) ? optionalOf('weakkey') : 'weakkey';
     }
+    // A union of function types with one compiled signature (`Object.values` of a namespace
+    // of such functions) is that function type.
+    if (type.isUnion() && type.types.every(part => part.flags & F.Object && part.getCallSignatures().length
+        && !part.getConstructSignatures().length && !checker.getPropertiesOfType(part).length)) {
+      const parts = new Set(type.types.map(part => valueType(part)));
+      if (parts.size === 1 && [...parts][0] && hasFn([...parts][0])) return [...parts][0];
+    }
     if (dynamic.isDynamic(type)) return DYN;
     const handle = interop.valueType(type) ?? host.valueType(type);
     if (handle) return handle;
@@ -5104,8 +5111,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const check = symbol => {
         if (seen.has(symbol)) return;
         seen.add(symbol);
+        // The plain object read back lists array index keys first, in numeric order: the
+        // namespace's code unit order must already be that.
+        const names = namespaceExports(symbol).map(entry => entry.name);
+        const plain = [...names.filter(indexName).sort((a, b) => Number(a) - Number(b)), ...names.filter(name => !indexName(name))];
+        const moved = names.find((name, index) => plain[index] !== name);
+        if (moved !== undefined) {
+          fail(node, 'JSON.stringify of a module namespace with the array index export ' + (names.find(indexName) ?? moved)
+            + ' and indentation is unsupported (a plain object lists such keys first, in numeric order)');
+        }
         for (const entry of namespaceExports(symbol)) {
-          if (indexName(entry.name)) fail(node, 'JSON.stringify of a module namespace with the array index export ' + entry.name + ' and indentation is unsupported (a plain object lists such keys first)');
           const read = namespaceExportRead(entry, valueNode);
           if (read.module) check(read.module);
         }
@@ -5129,23 +5144,39 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: 'text', ir };
   }
   function namespaceCompactJson(module, valueNode, locals) {
+    const concat = parts => parts.reduce((left, right) => ({ kind: 'textconcat', left, right }));
     function write(symbol) {
       const parts = [];
+      // Whether an earlier export was written (JSON skips an export holding undefined): TRUE
+      // once one always is, else a test of the optional ones.
+      let written = FALSE;
       for (const entry of namespaceExports(symbol)) {
         const read = namespaceExportRead(entry, valueNode);
         if (read.callable) continue;
-        let json;
-        if (read.module) json = write(read.module);
-        else {
-          const shape = jsonShape(checker.getTypeOfSymbol(canonical(entry)), read.type, valueNode);
-          if (shape.t === 'dyn' || shape.t === 'opt' && !shape.null) {
-            fail(valueNode, 'JSON.stringify of a module namespace whose export ' + entry.name + ' may be undefined is unsupported');
-          }
-          json = jsonWriter(read.ir, shape);
+        const key = JSON.stringify(entry.name) + ':';
+        const separator = written === TRUE ? textUnits(',' + key) : written === FALSE ? textUnits(key)
+          : { kind: 'conditional', test: written, yes: textUnits(',' + key), no: textUnits(key) };
+        if (read.module) {
+          parts.push(separator, write(read.module));
+          written = TRUE;
+          continue;
         }
-        parts.push(textUnits((parts.length ? ',' : '') + JSON.stringify(entry.name) + ':'), json);
+        const shape = jsonShape(checker.getTypeOfSymbol(canonical(entry)), read.type, valueNode);
+        if (shape.t === 'dyn') {
+          fail(valueNode, 'JSON.stringify of a module namespace whose export ' + entry.name + ' has a dynamic type is unsupported');
+        }
+        if (shape.t === 'opt' && !shape.null) {
+          // Written only while it holds a value: each test reads the live binding again.
+          const present = () => ({ kind: 'isundefined', value: namespaceExportRead(entry, valueNode).ir, negate: true });
+          parts.push({ kind: 'conditional', test: present(), no: textUnits(''),
+            yes: { kind: 'textconcat', left: separator, right: jsonWriter({ kind: 'unwrap', value: read.ir }, shape.v) } });
+          if (written !== TRUE) written = written === FALSE ? present() : { kind: 'binary', op: '||', left: written, right: present() };
+          continue;
+        }
+        parts.push(separator, jsonWriter(read.ir, shape));
+        written = TRUE;
       }
-      return [...parts, textUnits('}')].reduce((left, right) => ({ kind: 'textconcat', left, right }), textUnits('{'));
+      return concat([textUnits('{'), ...parts, textUnits('}')]);
     }
     if (!module.choices) return { type: 'text', ir: write(module) };
     return { type: 'text', ir: selectImport(module.choices, namespaceId(valueNode, locals), item => moduleId(item.target),
@@ -5161,15 +5192,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const pair = tupleOf(element ?? '');
     const value = method === 'values' ? element : pair?.[0].type === 'text' ? pair[1]?.type
       : elementOf(element ?? '') === 'text' ? 'text' : undefined;
-    // A list mixing functions or classes with other values has no compiled element type.
+    // Classes have no value of a compiled element type, and neither has a list of functions of
+    // several signatures beside other values.
     for (const symbol of module.choices?.map(choice => choice.symbol) ?? [module]) {
-      if (namespaceExports(symbol).some(entry => canonical(entry).flags & (ts.SymbolFlags.Function | ts.SymbolFlags.Class))) {
-        fail(node, 'Object.' + method + ' of a module namespace with function or class exports is unsupported: a list mixing functions and other values has no compiled element type');
+      if (namespaceExports(symbol).some(entry => canonical(entry).flags & ts.SymbolFlags.Class)) {
+        fail(node, 'Object.' + method + ' of a module namespace with class exports is unsupported: a class has no compiled value of the list\'s element type');
       }
     }
-    if (!value) fail(node, 'Object.' + method + ' of this module namespace needs exports of a supported common type');
+    if (!value) {
+      fail(node, 'Object.' + method + ' of this module namespace needs exports of a supported common type (a list mixing functions of different signatures or with other values may have none)');
+    }
     const list = symbol => ({ kind: 'arrayliteral', type, items: namespaceExports(symbol).map(entry => {
-      const read = namespaceExportRead(entry, subject);
+      // A function export is the function itself, as a value of the element type.
+      const fn = funcs.get(canonical(entry));
+      const read = fn ? functionReference(fn, node) : namespaceExportRead(entry, subject);
       if (read.callable) fail(node, 'Object.' + method + ' of a module namespace with function or class exports is unsupported');
       if (isCollection(read.type)) fail(node, 'Object.' + method + ' of a module namespace with collection exports is unsupported');
       const item = coerce(read, value, node);

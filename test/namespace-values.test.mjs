@@ -442,6 +442,27 @@ export function main(): string { return A + ' | ' + B + ' | ' + order.join(); }
 `,
 }, ['main']));
 
+// Object.values of a namespace lists its function exports as the functions themselves (when
+// they share one signature); JSON.stringify skips an export that holds undefined, and with indentation keeps
+// array index exports that already come first in numeric order.
+test('namespace lists with functions and JSON of optional or index exports', t => compareModules(t, {
+  'entry.ts': `import * as ops from './ops.js';
+import * as opt from './opt.js';
+import * as idx from './idx.js';
+export function main(): string {
+  const fns = Object.values(ops);
+  let out = String(fns.length);
+  for (const f of fns) out += ',' + f(2);
+  const before = JSON.stringify(opt) + JSON.stringify(opt, null, 2);
+  opt.set(4);
+  return out + '|' + before + JSON.stringify(opt) + JSON.stringify(opt, ['a', 'b', 'c']) + '|' + JSON.stringify(idx, null, 1);
+}
+`,
+  'ops.ts': 'export function double(n: number): number { return n * 2; }\nexport function square(n: number): number { return n * n; }\nexport const inc = (n: number): number => n + 1;\n',
+  'opt.ts': "export let a: number | undefined;\nexport const b: string = 'bee';\nexport let c: string | undefined = 'see';\nexport function set(n: number): void { a = n; c = undefined; }\n",
+  'idx.ts': "const zero = 0, one = 1;\nexport { zero as '0', one as '1' };\nexport const x: string = 'x';\n",
+}, ['main']));
+
 // An immediate and a timer pending at once, where Node's loop fixes their order: set in a timer
 // callback (or the jobs after it), the immediate runs in the check phase that follows, after
 // the timers due in that phase and before the new timer; the immediates a check phase began
@@ -508,8 +529,12 @@ export function main(): string {
 }` }, /expected module, got record/u],
     ['a namespace where a plain object is expected', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string { const objs: { label: string }[] = [lib, { label: 'x' }]; return objs[0]!.label; }` }, /got module/u],
-    ['Object.values of a namespace with functions', { ...lib, 'entry.ts': `import * as lib from './lib.js';
-export function main(): string { return String(Object.values(lib).length); }` }, /Object\.values of this module namespace|Object\.values of a module namespace with function/u],
+    ['Object.values of a namespace with functions of several signatures and other values', { ...lib, 'entry.ts': `import * as lib from './lib.js';
+export function main(): string { return String(Object.values(lib).length); }` }, /Object\.values of this module namespace needs exports of a supported common type/u],
+    ['Object.values of a namespace with a class export', { 'shapes.ts': 'export class Box {}\nexport const n: number = 1;\n', 'entry.ts': `import * as shapes from './shapes.js';
+export function main(): string { return String(Object.values(shapes).length); }` }, /Object\.values of a module namespace with class exports/u],
+    ['JSON.stringify with indentation of array index exports a plain object reorders', { 'idx.ts': "const a = 1, b = 2;\nexport { a as '10', b as '9' };\n", 'entry.ts': `import * as idx from './idx.js';
+export function main(): string { return JSON.stringify(idx, null, 2); }` }, /array index export 10 and indentation is unsupported/u],
     ['JSON.stringify of a namespace with a replacer function', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export function main(): string { return JSON.stringify(lib, (k, v) => v, 2); }` }, /JSON\.stringify of a module namespace with a replacer function is unsupported/u],
     ['JSON.stringify of a namespace with an indentation that runs code', { ...lib, 'entry.ts': `import * as lib from './lib.js';
