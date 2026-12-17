@@ -155,10 +155,15 @@ pub(crate) enum Host {
     ListFormat,
     RelativeTimeFormat,
     DisplayNames,
+    /// An `ArrayBuffer` that views of several kinds share (see native/src/host/views.rs).
+    ArrayBuffer,
+    /// A typed array or DataView over a shared ArrayBuffer, by element kind (the same Rust
+    /// type for every kind).
+    View(Typed),
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 34] = [
+    const ALL: [(Self, &'static str, &'static str); 48] = [
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (
@@ -288,6 +293,76 @@ impl Host {
             Self::DisplayNames,
             "displaynames",
             "self::__tsr_host_intl::DisplayNames",
+        ),
+        (
+            Self::ArrayBuffer,
+            "arraybuffer",
+            "self::__tsr_host_views::ArrayBuffer",
+        ),
+        (
+            Self::View(Typed::U8),
+            "view_u8",
+            "self::__tsr_host_views::View",
+        ),
+        (
+            Self::View(Typed::U8Clamped),
+            "view_u8c",
+            "self::__tsr_host_views::View",
+        ),
+        (
+            Self::View(Typed::I8),
+            "view_i8",
+            "self::__tsr_host_views::View",
+        ),
+        (
+            Self::View(Typed::U16),
+            "view_u16",
+            "self::__tsr_host_views::View",
+        ),
+        (
+            Self::View(Typed::I16),
+            "view_i16",
+            "self::__tsr_host_views::View",
+        ),
+        (
+            Self::View(Typed::U32),
+            "view_u32",
+            "self::__tsr_host_views::View",
+        ),
+        (
+            Self::View(Typed::I32),
+            "view_i32",
+            "self::__tsr_host_views::View",
+        ),
+        (
+            Self::View(Typed::F16),
+            "view_f16",
+            "self::__tsr_host_views::View",
+        ),
+        (
+            Self::View(Typed::F32),
+            "view_f32",
+            "self::__tsr_host_views::View",
+        ),
+        (
+            Self::View(Typed::F64),
+            "view_f64",
+            "self::__tsr_host_views::View",
+        ),
+        (
+            Self::View(Typed::I64),
+            "view_i64",
+            "self::__tsr_host_views::View",
+        ),
+        (
+            Self::View(Typed::U64),
+            "view_u64",
+            "self::__tsr_host_views::View",
+        ),
+        (
+            Self::View(Typed::View),
+            "view_data",
+            "self::__tsr_host_views::View",
         ),
     ];
 
@@ -929,6 +1004,14 @@ impl Scalar {
     }
 
     /// A value of the host platform layer.
+    /// The kind of a host platform value type.
+    pub(crate) fn host_kind(self) -> Option<Host> {
+        match self.def() {
+            Def::Host(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
     pub(crate) fn host(kind: Host) -> Self {
         Self::intern(Def::Host(kind))
     }

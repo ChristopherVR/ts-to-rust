@@ -451,6 +451,7 @@ type FragmentCrates = (Option<&'static str>, &'static [&'static str]);
 /// The runtime modules: name, source and the crates of their fragments.
 const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (BLOB, include_str!("../host/blob.rs"), &[]),
+    (super::buffers::VIEWS, include_str!("../host/views.rs"), &[]),
     (BASE64, include_str!("../host/base64.rs"), &[]),
     (BUFFER, include_str!("../host/buffer.rs"), &[]),
     (NODE_BUFFER, include_str!("../host/node_buffer.rs"), &[]),
@@ -5637,6 +5638,9 @@ pub(crate) fn throws(name: &str, update: bool) -> bool {
     if update {
         return true;
     }
+    if name.starts_with("views.") {
+        return super::buffers::throws(name);
+    }
     op(name).is_some_and(|op| op.throws)
 }
 
@@ -5824,6 +5828,9 @@ impl Emitter<'_> {
         }
         if let Some(function) = name.strip_prefix("console.") {
             return self.console(function, args, scope);
+        }
+        if name.starts_with("views.") {
+            return self.views_expression(name, args, scope, propagate);
         }
         let Some(op) = op(name) else {
             return invalid(format!("unknown host operation {name}"));

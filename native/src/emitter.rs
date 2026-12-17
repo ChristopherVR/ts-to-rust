@@ -1,6 +1,7 @@
 mod aliases;
 mod appends;
 mod bigints;
+mod buffers;
 mod classes;
 mod dynamic;
 mod errors;

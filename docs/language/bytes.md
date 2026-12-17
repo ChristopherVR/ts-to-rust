@@ -91,7 +91,7 @@ The start of the window is resolved as `subarray` resolves it, so negative bound
 
 ### `ArrayBuffer`
 
-An `ArrayBuffer` is its bytes: owned bytes (`Vec<u8>`) where a value keeps it (locals, results, fields), a borrowed read-only slice as a parameter, like a `Uint8Array`. Fixed-length buffers only: resizing and `transfer` are not supported. The one detaching operation is [`structuredClone(x, { transfer: [x.buffer] })`](host-apis.md#structuredclone) of a typed array local nothing else holds.
+An `ArrayBuffer` is its bytes: owned bytes (`Vec<u8>`) where a value keeps it (locals, results, fields), a borrowed read-only slice as a parameter, like a `Uint8Array`. A program that does more with its buffers, such as typed arrays of other kinds over them, views of part of a buffer or `transfer`, uses [shared ArrayBuffers](#shared-arraybuffers) instead. In this owned model, the one detaching operation is [`structuredClone(x, { transfer: [x.buffer] })`](host-apis.md#structuredclone) of a typed array local nothing else holds.
 
 - `new ArrayBuffer(length)` (zero-filled, with the same length conversion as typed arrays and the `ArrayBuffer` range error message), `byteLength` and `slice(start?, end?)` (a copy).
 - `new Uint8Array(buffer)` and `new DataView(buffer)` view the whole buffer and share its bytes. A `const` view of a `const` buffer local (or a parameter) is the buffer under another name: writes through any view show through the others and the buffer, as in JavaScript (`const out = new ArrayBuffer(n); const view = new DataView(out); const bytes = new Uint8Array(out); ...; return out;`). Elsewhere the view takes the buffer: a fresh buffer (`new Uint8Array(build())`), or a local at its last use.
@@ -102,7 +102,33 @@ An `ArrayBuffer` is its bytes: owned bytes (`Vec<u8>`) where a value keeps it (l
 
 `ArrayBuffer | Uint8Array` uses a tagged union with owned bytes. `instanceof`, `ArrayBuffer.isView` and `Object.prototype.toString.call` distinguish the two members. Both support `byteLength`. Use `x instanceof Uint8Array ? x : new Uint8Array(x)` to read either as bytes.
 
-Passing two views of one buffer to a call that changes them, and keeping a view of a buffer that is used again beyond the [views that share their typed array](#views-that-share-their-typed-array), fail at conversion: the general shared-buffer model behind them (a buffer handle with views of `(buffer, byteOffset, length)`, needed for views that escape, typed arrays of other kinds over one buffer, and transferring or detaching it) is not implemented yet.
+Passing two views of one buffer to a call that changes them, and keeping a view of a buffer that is used again beyond the [views that share their typed array](#views-that-share-their-typed-array), fail at conversion in this owned model.
+
+### Shared ArrayBuffers
+
+JavaScript's full buffer model is used when a program needs it. In that model an `ArrayBuffer` is a handle to its bytes and a detached flag. A typed array or `DataView` is a handle to a buffer, a byte offset, a length and an element kind (`native/src/host/views.rs`, after Boa's `ArrayBuffer` and typed arrays). An element is the native-endian bytes at `byteOffset + index * size`, so every view of a buffer sees what every other view wrote, as in Node.js on a little-endian machine.
+
+Like [shared collections](sharing.md#which-collections-are-shared), this is decided for the whole program, per typed array kind. A kind becomes a view kind when the program does something the owned model cannot follow:
+
+- a typed array of another kind over a buffer (`new Float32Array(bytes.buffer)`, `new Uint16Array(buffer)`, `new DataView(floats.buffer)`);
+- a typed array over part of a buffer (`new Uint16Array(buffer, 4, 3)`);
+- `buffer.transfer(length?)`, `buffer.transferToFixedLength(length?)` or `buffer.detached`;
+- the `buffer` of a typed array whose kind is not yet a view kind, in a program that already has view kinds.
+
+The program is then lowered again with those kinds as views. Every `ArrayBuffer` becomes a handle, and `Uint8Array` and `DataView` become view kinds as well, because the owned model's buffer idioms are built on them. Every other kind stays owned. A program that does none of these things compiles exactly as before. `TS_TO_RUST_TRACE_SHARING=1` prints each kind made a view kind, and why.
+
+Supported on views:
+
+- `new XArray(length | numbers | typedArray | buffer, byteOffset?, length?)`, `new DataView(buffer, byteOffset?, byteLength?)` and `new ArrayBuffer(length)`, with Node.js's `RangeError`s (`start offset of Float32Array should be a multiple of 4`, `Invalid typed array length: 3`, `Start offset 12 is outside the bounds of the buffer`, `Invalid DataView length 7`, ...) and `TypeError`s for detached buffers.
+- `length`, `byteLength`, `byteOffset`, `buffer` and `BYTES_PER_ELEMENT`. On a detached buffer the length, byte length and byte offset read as 0, and a `DataView`'s throw, as in Node.js.
+- Element reads (`undefined` outside the view), writes (converted as for owned arrays: modular integers, clamped bytes, binary16 and binary32 rounding) and compound writes, `fill`, `set` from numbers or another view (read in full before any write, even over the same buffer), `subarray` (a view of the same buffer) and `slice` (a view of a new one).
+- The `DataView` number methods (`getInt8` to `getFloat64`, `getFloat16`, and the matching setters) with either byte order.
+- Reading methods (`join`, `indexOf`, `includes`, `toString`, ...), the callback methods (`map`, `filter`, `forEach`, `reduce`, ...), `for...of`, spreads, `Array.from`, `String(x)`, templates and `console.log`. These read a copy of the elements, which is exact only when nothing in that statement (the loop, the call, its callbacks) can write a view, call a method that changes one, or call the program's own functions. Otherwise conversion fails and says so.
+- `buffer.byteLength`, `slice`, `transfer`, `transferToFixedLength` and `detached`. A transfer moves the bytes into a new buffer and detaches the old one, so its views read as empty.
+- Views and buffers kept in fields, arrays and results, passed to functions and compared with `===`: they are handles, so every holder sees the same bytes.
+- Host functions that read bytes (`TextDecoder.decode`, `crypto.subtle.digest`, ...) get a copy of a view's or a buffer's bytes, when nothing else in the call can write them first.
+
+Not supported on views, failing at conversion: `BigInt64Array` and `BigUint64Array` views, the `DataView` bigint methods, resizable buffers (`maxByteLength`, `resize`), `copyWithin`, `sort`, `reverse` and the other methods not listed above.
 
 ### The buffer of a returned window
 
@@ -132,7 +158,7 @@ A read-only `const w = bytes.subarray(a, b)` of shared bytes is exact as a copy 
 
 A callback over an array of owned `Uint8Array`s (`chunks.map((chunk: Uint8Array) => chunk.length)`) may declare its parameter `Uint8Array`: it borrows the element.
 
-Typed arrays over part of a buffer (`new Uint8Array(buffer, offset)`, except [the buffer of a returned window](#the-buffer-of-a-returned-window)), other typed arrays over an `ArrayBuffer`, the results of `sort`/`reverse` and aliasing a typed array fail at conversion. Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
+Typed arrays over part of a buffer and typed arrays of other kinds over an `ArrayBuffer` use [shared ArrayBuffers](#shared-arraybuffers), except in a BigInt64Array or BigUint64Array. The results of `sort`/`reverse` and aliasing a typed array fail at conversion. Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
 
 ## `DataView`
 

@@ -71,5 +71,5 @@ Several cases JavaScript shares are exact as copies, because no program can tell
 
 - Shared collections crossing into packages kept as JavaScript.
 - Element writes past the end of a shared array (JavaScript would leave holes); only a local array confined to its function can hold [holes](arrays.md#holes).
-- Views (`subarray`, `new Uint8Array(buffer, offset, length)`) of typed arrays the program shares and writes.
+- Views (`subarray`) of typed arrays the program shares and writes. Views over a buffer, of any kind, use [shared ArrayBuffers](bytes.md#shared-arraybuffers), a separate per-kind decision made the same way.
 - A kind is shared program-wide; a finer, per-value analysis would keep more collections owned.

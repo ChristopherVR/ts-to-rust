@@ -51,6 +51,11 @@ release workflow uses it as the GitHub release notes.
   found alive through a handle the collector does not trace becomes a candidate again when that
   handle goes away, so a cycle through a `then` or combinator result no longer survives a
   collection that ran while a job held it.
+- Shared `ArrayBuffer`s: typed arrays of several kinds and `DataView`s over one buffer
+  (`new Float32Array(bytes.buffer)`), views over part of a buffer (`new Uint16Array(buffer, 4, 3)`),
+  views kept in fields and arrays, and `transfer`/`transferToFixedLength`/`detached` now compile
+  and match Node.js, including its RangeErrors and detached-buffer TypeErrors. The kinds a program
+  needs become views of a shared buffer for the whole program; other programs compile as before.
 - A method can be passed as a callback without its object (`dates.map(fmt.format)` for
   `Intl.NumberFormat` and `Intl.DateTimeFormat`, `apply(shape.describe, 3)`, `xs.map(Shape.twice)`,
   `xs.map(parseInt)`, `promise.then(P.show)`) when it does not use `this`. A method that uses `this`

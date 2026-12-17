@@ -185,7 +185,6 @@ test('ArrayBuffer sharing the compiled code cannot reproduce fails closed', asyn
   await rejects(t, [
     ['an unknown backing size behind a borrowed DataView', 'export function f(v: DataView): number { return v.buffer.byteLength; }', /backing buffer length/u],
     ['a live view after extracting its buffer', 'export function f(): number { const a = new Uint8Array([1]); const b = a.buffer; a[0] = 2; return new Uint8Array(b)[0] ?? 0; }', /share|read more than once|used again/u],
-    ['a Uint32Array over a buffer', 'export function f(): number { return new Uint32Array(new ArrayBuffer(8)).length; }', /only a Uint8Array can view an ArrayBuffer/u],
     // Stored and used again, a buffer nothing writes is stored as a copy (src/aliases.mjs);
     // one written afterwards would show the write through the stored view.
     ['a view of a buffer used again and written', 'export function f(): number { const b = new ArrayBuffer(2); const u = [new Uint8Array(b)]; new Uint8Array(b)[0] = 1; return b.byteLength + (u[0]?.[0] ?? 0); }', /cannot be used afterwards/u],
