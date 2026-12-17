@@ -3,21 +3,29 @@
 // By default a typed array is its elements (`Vec<f32>` for a Float32Array) and an ArrayBuffer is
 // its bytes. A program that needs more of JavaScript's buffer model, a typed array of another
 // kind over a buffer (`new Float32Array(u8.buffer)`), a view over part of a buffer, `transfer`,
-// makes the kinds it involves views: every value of such a kind is a handle to a view of a
-// shared buffer (native/src/host/views.rs), and every ArrayBuffer is a handle to its bytes. Like
-// sharing (docs/language/sharing.md), this is decided for the whole program, per kind: lowering
-// asks for a kind where the owned model cannot follow (`requestView`), and the program is
-// lowered again with that kind a view. A program that needs no views lowers exactly as before.
+// a resizable buffer, a SharedArrayBuffer or `Atomics`, makes the kinds it involves views: every
+// value of such a kind is a handle to a view of a shared buffer (native/src/host/views.rs), and
+// every ArrayBuffer is a handle to its bytes. Like sharing (docs/language/sharing.md), this is
+// decided for the whole program, per kind: lowering asks for a kind where the owned model cannot
+// follow (`requestView`), and the program is lowered again with that kind a view. A program that
+// needs no views lowers exactly as before.
 
 const KINDS = new Map([['Uint8Array', 'u8'], ['Uint8ClampedArray', 'u8c'], ['Int8Array', 'i8'], ['Uint16Array', 'u16'],
   ['Int16Array', 'i16'], ['Uint32Array', 'u32'], ['Int32Array', 'i32'], ['Float16Array', 'f16'], ['Float32Array', 'f32'],
   ['Float64Array', 'f64'], ['BigInt64Array', 'i64'], ['BigUint64Array', 'u64'], ['DataView', 'view']]);
 const SIZES = { u8: 1, u8c: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f16: 2, f32: 4, f64: 8, i64: 8, u64: 8, view: 1 };
 const BUFFER = 'host<arraybuffer>';
+// BigInt64Array and BigUint64Array: their elements are bigints.
+const BIG = new Set(['i64', 'u64']);
+// The kinds `Atomics` works on.
+const INTEGER = new Set(['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'i64', 'u64']);
+const ATOMICS = new Set(['load', 'store', 'add', 'sub', 'and', 'or', 'xor', 'exchange', 'compareExchange', 'notify', 'isLockFree']);
 // Methods that change a typed array, DataView or ArrayBuffer in place.
-const WRITES = new Set(['set', 'fill', 'copyWithin', 'reverse', 'sort', 'transfer', 'transferToFixedLength', 'resize',
+const WRITES = new Set(['set', 'fill', 'copyWithin', 'reverse', 'sort', 'transfer', 'transferToFixedLength', 'resize', 'grow',
   'setInt8', 'setUint8', 'setInt16', 'setUint16', 'setInt32', 'setUint32', 'setFloat16', 'setFloat32', 'setFloat64',
   'setBigInt64', 'setBigUint64']);
+// Operations that detach or shrink a buffer, after which a view can be out of bounds.
+const SHRINKS = new Set(['transfer', 'transferToFixedLength', 'resize']);
 // Methods that only read a typed array, without calling back into the program.
 const READS = new Set(['join', 'indexOf', 'lastIndexOf', 'includes', 'toString', 'toLocaleString', 'at', 'toReversed', 'toSorted',
   'with', 'keys', 'values', 'entries']);
@@ -51,9 +59,7 @@ export function createBufferViews(ctx) {
 
   // A kind the owned model cannot follow here: lower the program again with it a view.
   function request(node, kinds, message) {
-    // BigInt64Array and BigUint64Array views are not modeled: such a program keeps failing.
-    const missing = kinds.some(kind => ['i64', 'u64'].includes(kind)) ? []
-      : kinds.filter(kind => !viewKinds.has(viewKindName(kind)));
+    const missing = kinds.filter(kind => !viewKinds.has(viewKindName(kind)));
     try {
       fail(node, message);
     } catch (error) {
@@ -63,24 +69,26 @@ export function createBufferViews(ctx) {
   }
 
   const library = type => type?.symbol?.declarations?.every(decl => ctx.isDefaultLibrary(decl.getSourceFile()));
+  const isBufferName = name => name === 'ArrayBuffer' || name === 'SharedArrayBuffer';
   // The typed array kind (`f32`, `view` for a DataView) of a checked type, or `buffer` for an
-  // ArrayBuffer (or `ArrayBufferLike`).
+  // ArrayBuffer or SharedArrayBuffer (or `ArrayBufferLike`).
   function kindOfType(type) {
     if (!type) return undefined;
     if (type.isUnion?.()) {
       const parts = type.types.filter(part => !(part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)));
-      if (parts.length && parts.every(part => ['ArrayBuffer', 'SharedArrayBuffer'].includes(part.symbol?.name) && library(part))) {
+      if (parts.length && parts.every(part => isBufferName(part.symbol?.name) && library(part))) {
         return parts.length === type.types.length ? 'buffer' : undefined;
       }
       return undefined;
     }
     const name = type.symbol?.name;
     if (!library(type)) return undefined;
-    if (name === 'ArrayBuffer') return 'buffer';
+    if (isBufferName(name)) return 'buffer';
     return KINDS.get(name);
   }
   const kindAt = node => kindOfType(checker.getTypeAtLocation(node));
   const isView = kind => kind && kind !== 'buffer' && viewKinds.has(viewKindName(kind));
+  const elementType = kind => BIG.has(kind) ? 'bigint' : 'f64';
 
   // The value type of a checked type in a program with views: an ArrayBuffer handle, or a view
   // of a kind that is one.
@@ -96,6 +104,13 @@ export function createBufferViews(ctx) {
     if (value.type !== 'f64') fail(node, `${what} must be a number`);
     return value.ir;
   };
+  const bigint = (node, locals, what) => {
+    const value = ctx.expression(node, locals);
+    if (value.type !== 'bigint') fail(node, `${what} must be a bigint`);
+    return value.ir;
+  };
+  // An element value: a bigint for a BigInt64Array or BigUint64Array, else a number.
+  const elementValue = (kind, node, locals, what) => BIG.has(kind) ? bigint(node, locals, what) : number(node, locals, what);
   // An optional numeric argument: `undefined` when absent or `undefined`.
   const optional = (node, locals, what) => {
     if (!node) return none();
@@ -107,6 +122,9 @@ export function createBufferViews(ctx) {
   };
   const handle = (node, locals, expected, what) => {
     const value = ctx.expression(node, locals);
+    // A new typed array the owned model made (`view.map(...)`) becomes a view.
+    const made = viewKindOf(expected) && value.type === `typed<${viewKindOf(expected)}>` && fromValue(viewKindOf(expected), value, node);
+    if (made) return made.ir;
     if (value.type !== expected) fail(node, `${what} must be ${expected === BUFFER ? 'an ArrayBuffer' : 'a view'}, got ${value.type}`);
     return value.ir;
   };
@@ -115,8 +133,15 @@ export function createBufferViews(ctx) {
   function fromValue(kind, value, node) {
     const source = viewKindOf(value.type);
     if (source) {
-      if (source === 'view' || ['i64', 'u64'].includes(source)) fail(node, 'a typed array is built from numbers');
-      return host('views.from:' + kind, [host('views.numbers', [value.ir], 'array<f64>').ir], viewType(kind));
+      if (source === 'view') fail(node, 'a typed array is built from numbers');
+      if (BIG.has(source) !== BIG.has(kind)) fail(node, 'a BigInt64Array or BigUint64Array is built from bigints only');
+      const elements = BIG.has(kind) ? host('views.bigints:Construct', [value.ir], 'array<bigint>')
+        : host('views.numbers:Construct', [value.ir], 'array<f64>');
+      return host('views.from:' + kind, [elements.ir], viewType(kind));
+    }
+    if (BIG.has(kind)) {
+      return value.type === 'array<bigint>' || /^typed<(i64|u64)>$/u.test(value.type)
+        ? host('views.from:' + kind, [value.ir], viewType(kind)) : undefined;
     }
     if (value.type === 'array<f64>' || /^typed<(u8|u8c|i8|u16|i16|u32|i32|f16|f32|f64)>$/u.test(value.type)) {
       return host('views.from:' + kind, [value.ir], viewType(kind));
@@ -124,14 +149,24 @@ export function createBufferViews(ctx) {
     return undefined;
   }
 
+  // `{ maxByteLength }`, the options of a resizable ArrayBuffer or growable SharedArrayBuffer:
+  // the maximum, or `undefined` for a fixed-length one.
+  function maxOption(node, locals) {
+    if (!node) return none();
+    const options = strip(node);
+    if (!ts.isObjectLiteralExpression(options) || options.properties.some(property => !ts.isPropertyAssignment(property)
+        || !ts.isIdentifier(property.name) || property.name.text !== 'maxByteLength')) {
+      fail(node, 'the options of an ArrayBuffer must be an object literal with only maxByteLength');
+    }
+    const max = options.properties[0];
+    return max ? optional(max.initializer, locals, 'maxByteLength') : none();
+  }
+
   // `new XArray(...)` or `new DataView(...)` of a kind that is a view.
   function construct(node, kind, locals) {
     const args = node.arguments ?? [];
     if (args.some(arg => ts.isSpreadElement(arg))) fail(node, 'spread arguments are unsupported');
     const name = node.expression.text;
-    if (['i64', 'u64'].includes(kind)) {
-      fail(node, `a ${name} that shares its ArrayBuffer with other views is unsupported`);
-    }
     if (kind === 'view') {
       const buffer = handle(args[0], locals, BUFFER, 'the DataView buffer');
       return host('views.over:data', [buffer, optional(args[1], locals, 'the byte offset'), optional(args[2], locals, 'the byte length')],
@@ -158,6 +193,19 @@ export function createBufferViews(ctx) {
     return fromValue(kind, owned, node) ?? fail(node, `${name} is built from a length, a buffer, numbers or another typed array`);
   }
 
+  // Whether a call runs code that may write a view: a method that changes one, a host function
+  // that writes bytes, or the program's own code.
+  function callWrites(call) {
+    const callee = strip(call.expression);
+    if (ts.isPropertyAccessExpression(callee) && WRITES.has(callee.name.text) && kindAt(callee.expression)) return true;
+    if (ts.isPropertyAccessExpression(callee) && ['getRandomValues', 'encodeInto'].includes(callee.name.text)) return true;
+    if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === 'Atomics'
+        && !['load', 'isLockFree', 'notify'].includes(callee.name.text)) return true;
+    const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(callee) ? callee.name : callee);
+    const declarations = symbol?.declarations ?? [];
+    return !declarations.length || declarations.some(decl => !ctx.isDefaultLibrary(decl.getSourceFile()));
+  }
+
   // Whether running `root` may write the elements of a view or the bytes of a buffer: a write
   // through one, a method that changes one, or a call of the program's own code.
   function mayWrite(root) {
@@ -169,16 +217,7 @@ export function createBufferViews(ctx) {
         const target = strip(ts.isBinaryExpression(child) ? child.left : child.operand);
         if (ts.isElementAccessExpression(target) && kindAt(target.expression)) found = true;
       }
-      if (ts.isCallExpression(child) || ts.isNewExpression(child)) {
-        const callee = strip(child.expression);
-        if (ts.isPropertyAccessExpression(callee) && WRITES.has(callee.name.text) && kindAt(callee.expression)) found = true;
-        else if (ts.isPropertyAccessExpression(callee) && ['getRandomValues', 'encodeInto'].includes(callee.name.text)) found = true;
-        else {
-          const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(callee) ? callee.name : callee);
-          const declarations = symbol?.declarations ?? [];
-          if (!declarations.length || declarations.some(decl => !ctx.isDefaultLibrary(decl.getSourceFile()))) found = true;
-        }
-      }
+      if ((ts.isCallExpression(child) || ts.isNewExpression(child)) && callWrites(child)) found = true;
       // A closure's body counts too: a callback the statement passes may run in it.
       ts.forEachChild(child, visit);
     };
@@ -186,39 +225,89 @@ export function createBufferViews(ctx) {
     return found;
   }
 
+  // Whether the program can detach or shrink a buffer (`transfer`, `resize`,
+  // `structuredClone(x, { transfer })`), after which a view can lose elements.
+  let shrinks;
+  function canShrink() {
+    if (shrinks !== undefined) return shrinks;
+    shrinks = false;
+    const visit = child => {
+      if (shrinks) return;
+      if (ts.isPropertyAccessExpression(child) && SHRINKS.has(child.name.text) && kindAt(child.expression) === 'buffer') shrinks = true;
+      if (ts.isCallExpression(child) && ts.isIdentifier(child.expression)
+          && ['structuredClone', 'postMessage'].includes(child.expression.text) && child.arguments.length > 1) shrinks = true;
+      ts.forEachChild(child, visit);
+    };
+    for (const file of ctx.sourceFiles()) visit(file);
+    return shrinks;
+  }
+
   // A typed array view read whole (iterated, spread, logged, joined, ...) is a copy of its
-  // elements when nothing can write them while the copy stands in for the view.
+  // elements when nothing can write them between the copy and the read. A callback method
+  // whose callback may write reads each element when its turn comes instead.
   function snapshot(value, node) {
     const kind = value.type === BUFFER ? 'buffer' : viewKindOf(value.type);
     if (!kind) return value;
     let at = node;
     while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent) || ts.isAsExpression(at.parent)) at = at.parent;
     const parent = at.parent;
-    let scope;
-    if (ts.isForOfStatement(parent) && parent.expression === at) scope = parent;
-    else if (ts.isSpreadElement(parent) || ts.isTemplateSpan(parent)) scope = parent.parent;
-    else if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(at)) scope = parent;
-    else if (ts.isPropertyAccessExpression(parent) && parent.expression === at
-        && (READS.has(parent.name.text) || CALLBACKS.has(parent.name.text)) && ts.isCallExpression(parent.parent)) {
-      scope = parent.parent;
-    }
     // The view constructors and methods lowered here take the handle itself.
     if (ts.isNewExpression(parent) && ts.isIdentifier(parent.expression)
-        && (isView(KINDS.get(parent.expression.text)) || parent.expression.text === 'ArrayBuffer')) return value;
-    if (!scope) return value;
+        && (isView(KINDS.get(parent.expression.text)) || isBufferName(parent.expression.text))) return value;
+    const call = (ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(at) ? parent : undefined;
+    const callee = call && strip(call.expression);
+    // `Object.prototype.toString.call(x)` reads the handle's tag.
+    if (callee && ts.isPropertyAccessExpression(callee) && callee.name.text === 'call') return value;
+    if (callee && ts.isPropertyAccessExpression(callee)
+        && (callee.name.text === 'set' && isView(kindAt(callee.expression))
+          || ts.isIdentifier(callee.expression) && callee.expression.text === 'Atomics' && ATOMICS.has(callee.name.text))) return value;
+    // What runs between the copy and the read: nothing for a spread or a template (read where
+    // they stand); the later arguments of a call; a method's arguments.
+    let later;
+    let operation = 'values';
+    let method;
+    // `for (const x of view)` reads the view live (see `forOf`).
+    if (ts.isForOfStatement(parent) && parent.expression === at && !parent.awaitModifier && kind !== 'buffer' && kind !== 'view'
+        && ts.isVariableDeclarationList(parent.initializer) && parent.initializer.declarations.length === 1
+        && ts.isIdentifier(parent.initializer.declarations[0].name)) return value;
+    if (ts.isForOfStatement(parent) && parent.expression === at) later = [parent.statement];
+    else if (ts.isSpreadElement(parent)) later = [];
+    else if (ts.isTemplateSpan(parent)) {
+      later = [];
+      operation = 'join';
+    } else if (call) {
+      later = call.arguments.slice(call.arguments.indexOf(at) + 1);
+      const name = ts.isIdentifier(callee) ? callee.text
+        : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) ? `${callee.expression.text}.${callee.name.text}` : '';
+      // console output shows an out-of-bounds view as empty; JSON shows `{}`.
+      if (name.startsWith('console.') || name === 'JSON.stringify') operation = undefined;
+      if (name === 'String') operation = 'join';
+      if (ts.isNewExpression(call) && KINDS.has(name)) operation = 'Construct';
+    } else if (ts.isPropertyAccessExpression(parent) && parent.expression === at
+        && (READS.has(parent.name.text) || CALLBACKS.has(parent.name.text)) && ts.isCallExpression(parent.parent)) {
+      method = parent.name.text;
+      later = [...parent.parent.arguments];
+      operation = method === 'toString' ? 'join' : method;
+    }
+    if (!later) return value;
     // A host function's byte argument (a `BufferSource`): the bytes the view covers.
-    const bytes = (ts.isCallExpression(parent) || ts.isNewExpression(parent)) && takesBytes(at);
-    if (!bytes && (kind === 'buffer' || kind === 'view' || ['i64', 'u64'].includes(kind))) return value;
-    // `target.set(source, offset?)` reads all of its source before it writes: only the offset
-    // runs while the copy stands in for it.
-    const setSource = ts.isCallExpression(parent) && parent.arguments[0] === at && ts.isPropertyAccessExpression(strip(parent.expression))
-      && strip(parent.expression).name.text === 'set' && kindAt(strip(parent.expression).expression);
-    if (setSource ? parent.arguments.slice(1).some(mayWrite) : mayWrite(scope)) {
+    const bytes = call && takesBytes(at);
+    if (!bytes && (kind === 'buffer' || kind === 'view')) return value;
+    if (later.some(mayWrite) || call && callWrites(call)) {
+      if (method && CALLBACKS.has(method) && !bytes) {
+        if (canShrink()) {
+          fail(node, `${method} over a typed array that shares its ArrayBuffer reads each element when its turn comes, and this`
+            + ' program can detach or shrink buffers (transfer, resize), after which JavaScript passes undefined for the elements'
+            + ' it no longer has; read the elements one at a time');
+        }
+        return host(`views.live:${kind}|${method}`, [value.ir], `typed<${kind}>`);
+      }
       fail(node, 'reading a typed array that shares its ArrayBuffer copies its elements, and this statement may write them'
         + ' (through a view, a changing method or the program\'s own functions); read the elements one at a time');
     }
     if (bytes) return host(kind === 'buffer' ? 'views.buffer_bytes' : 'views.bytes', [value.ir], 'typed<u8>');
-    return host('views.copy:' + kind, [value.ir], `typed<${kind}>`);
+    const check = !operation ? '' : operation === 'Construct' ? '|Construct' : `|%TypedArray%.prototype.${operation}`;
+    return host(`views.copy:${kind}${check}`, [value.ir], `typed<${kind}>`);
   }
 
   // Whether a call argument is declared as bytes of any view (`BufferSource`,
@@ -238,8 +327,8 @@ export function createBufferViews(ctx) {
   const wrap = (bindings, ir) => bindings.reduceRight((then, binding) => ({ ...binding, then }), ir);
 
   // `view[i] = v`, `view[i] += v`, `view[i]++` of a typed array view: the key and the view are
-  // held across the read and the write.
-  function update(node, locals) {
+  // held across the read and the write. As a statement, the write ends it.
+  function update(node, locals, asStatement = false) {
     if (!enabled) return undefined;
     const binary = ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind);
     const increment = (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
@@ -252,36 +341,114 @@ export function createBufferViews(ctx) {
     if (kind === 'view') fail(left, 'a DataView has no elements; use its set methods');
     const op = binary ? ts.tokenToString(node.operatorToken.kind) : node.operator === K.PlusPlusToken ? '+=' : '-=';
     if (['&&=', '||=', '??='].includes(op)) fail(node, `${op} on an element of a typed array that shares its ArrayBuffer is unsupported`);
+    const big = BIG.has(kind);
+    const type = elementType(kind);
     const bindings = [];
     const view = bind(bindings, handle(left.expression, locals, viewType(kind), 'the typed array'));
     const key = bind(bindings, number(left.argumentExpression, locals, 'a typed array index'));
-    const right = binary ? number(node.right, locals, 'the element value') : literal(1);
+    const one = big ? { kind: 'literal', type: 'bigint', value: '1' } : literal(1);
     const write = value => host('views.set', [view, key, value], 'void').ir;
+    const finish = (stored, result) => {
+      if (asStatement) return { type: 'void', ir: wrap(bindings, write(stored)) };
+      bindings.at(-1).effects = [write(stored)];
+      return { type, ir: wrap(bindings, result) };
+    };
     if (op === '=') {
-      const value = bind(bindings, right);
-      bindings.at(-1).effects = [write(value)];
-      return { type: 'f64', ir: wrap(bindings, value) };
+      const value = bind(bindings, elementValue(kind, node.right, locals, 'the element value'));
+      return finish(value, value);
     }
+    if (big) {
+      // A missing element reads as `undefined`, which a bigint operator rejects once the right
+      // side has run.
+      if (ctx.insideCaughtBlock(node)) {
+        fail(node, 'a compound write of a BigInt64Array or BigUint64Array element inside a try block with a catch clause is unsupported'
+          + ' (outside the array, JavaScript throws a TypeError the catch clause would see)');
+      }
+      if (op === '>>>=') fail(node, 'BigInts have no unsigned right shift');
+      const old = bind(bindings, host('views.get', [view, key], 'optional<bigint>').ir);
+      const right = binary ? bind(bindings, bigint(node.right, locals, 'the element value')) : one;
+      const operand = bind(bindings, host('views.operand', [old], 'bigint').ir);
+      const changed = bind(bindings, ctx.bigintOperation(op.slice(0, -1), operand, right));
+      return finish(changed, ts.isPostfixUnaryExpression(node) ? operand : changed);
+    }
+    const right = binary ? number(node.right, locals, 'the element value') : one;
     const old = bind(bindings, { kind: 'bytefallback', left: host('views.get', [view, key], 'optionalnumber').ir,
       right: { kind: 'nonfinite', value: 'nan' } });
     const changed = bind(bindings, op === '**=' ? { kind: 'pow', left: old, right }
       : { kind: 'binary', op: op.slice(0, -1), left: old, right });
-    bindings.at(-1).effects = [write(changed)];
-    return { type: 'f64', ir: wrap(bindings, ts.isPostfixUnaryExpression(node) ? old : changed) };
+    return finish(changed, ts.isPostfixUnaryExpression(node) ? old : changed);
   }
 
-  // Before any kind is a view: an operation only the shared model has (`transfer`, `detached`)
-  // asks for it.
+  // The kind of the typed array an element update changes, if it is one.
+  function updatedKind(node) {
+    const target = ts.isBinaryExpression(node) ? node.left : ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node) ? node.operand : undefined;
+    const left = target && strip(target);
+    return left && ts.isElementAccessExpression(left) ? kindAt(left.expression) : undefined;
+  }
+
+  // Before any kind is a view: an operation only the shared model has (`transfer`, `detached`,
+  // resizable buffers, SharedArrayBuffers, `Atomics`) asks for it.
   function trigger(node) {
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && ctx.builtin(node.expression)) {
+      const name = node.expression.text;
+      if (name === 'SharedArrayBuffer') request(node, ['u8'], 'a SharedArrayBuffer needs ArrayBuffers shared by views');
+      if (name === 'ArrayBuffer' && (node.arguments ?? []).length > 1) {
+        request(node, ['u8'], 'a resizable ArrayBuffer needs ArrayBuffers shared by views');
+      }
+      return;
+    }
     const member = ts.isCallExpression(node) ? strip(node.expression) : node;
-    if (!ts.isPropertyAccessExpression(member) || kindAt(member.expression) !== 'buffer') return;
+    if (!ts.isPropertyAccessExpression(member)) return;
+    if (ts.isCallExpression(node) && ts.isIdentifier(member.expression) && member.expression.text === 'Atomics'
+        && ctx.builtin(member.expression)) {
+      const kind = node.arguments[0] && kindAt(node.arguments[0]);
+      if (kind && kind !== 'buffer') request(node, [kind], `Atomics.${member.name.text} needs its typed array to be a view`);
+      return;
+    }
+    if (kindAt(member.expression) !== 'buffer') return;
     const name = member.name.text;
-    if (ts.isCallExpression(node) ? ['transfer', 'transferToFixedLength'].includes(name) : name === 'detached') {
+    if (ts.isCallExpression(node) ? ['transfer', 'transferToFixedLength', 'resize', 'grow'].includes(name)
+      : ['detached', 'resizable', 'maxByteLength', 'growable'].includes(name)) {
       request(node, ['u8'], `ArrayBuffer.prototype.${name} needs ArrayBuffers shared by views`);
     }
   }
 
+  // `structuredClone(sab)` gives a SharedArrayBuffer over the same memory, which the copy a
+  // buffer clones to would not be.
+  function cloneShared(node) {
+    if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression) || node.expression.text !== 'structuredClone'
+        || !ctx.builtin(node.expression) || !node.arguments[0]) return;
+    const type = checker.getTypeAtLocation(node.arguments[0]);
+    if ((type.isUnion?.() ? type.types : [type]).some(part => part.symbol?.name === 'SharedArrayBuffer')) {
+      fail(node, 'structuredClone of a SharedArrayBuffer shares its memory, which is unsupported');
+    }
+  }
+
+  // `Atomics.op(view, index, ...)`.
+  function atomics(node, locals) {
+    const callee = strip(node.expression);
+    const name = callee.name.text;
+    const args = node.arguments;
+    if (args.some(arg => ts.isSpreadElement(arg))) fail(node, 'spread arguments are unsupported');
+    if (name === 'isLockFree') return host('views.lock_free', [number(args[0], locals, 'the size')], 'bool');
+    if (!ATOMICS.has(name)) fail(node, `Atomics.${name} is unsupported (with no other thread, a wait could only time out or never end)`);
+    const kind = kindAt(args[0]);
+    if (!INTEGER.has(kind)) fail(args[0], `Atomics.${name} works on an integer typed array`);
+    if (!isView(kind)) request(node, [kind], `Atomics.${name} needs its typed array to be a view`);
+    const view = handle(args[0], locals, viewType(kind), 'the typed array');
+    const index = number(args[1], locals, 'the index');
+    if (name === 'notify') {
+      if (kind !== 'i32' && kind !== 'i64') fail(args[0], 'Atomics.notify works on an Int32Array or BigInt64Array');
+      return host('views.notify', [view, index, args[2] ? number(args[2], locals, 'the count') : literal(Infinity)], 'f64');
+    }
+    const zero = BIG.has(kind) ? { kind: 'literal', type: 'bigint', value: '0' } : literal(0);
+    const value = name === 'load' ? zero : elementValue(kind, args[2], locals, 'the value');
+    const replacement = name === 'compareExchange' ? elementValue(kind, args[3], locals, 'the replacement') : zero;
+    return host('views.atomic:' + name, [view, index, value, replacement], elementType(kind));
+  }
+
   function expression(node, locals) {
+    cloneShared(node);
     if (!enabled) {
       trigger(node);
       return undefined;
@@ -290,10 +457,11 @@ export function createBufferViews(ctx) {
     if (changed) return changed;
     if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && ctx.builtin(node.expression)) {
       const name = node.expression.text;
-      if (name === 'ArrayBuffer') {
+      if (isBufferName(name)) {
         const args = node.arguments ?? [];
-        if (args.length > 1) fail(node, 'resizable ArrayBuffers (maxByteLength) are unsupported');
-        return host('views.buffer_new', [args.length ? number(args[0], locals, 'an ArrayBuffer length') : literal(0)], BUFFER);
+        if (args.some(arg => ts.isSpreadElement(arg))) fail(node, 'spread arguments are unsupported');
+        const length = args.length ? number(args[0], locals, 'an ArrayBuffer length') : literal(0);
+        return host(name === 'ArrayBuffer' ? 'views.buffer_new' : 'views.shared_new', [length, maxOption(args[1], locals)], BUFFER);
       }
       const kind = KINDS.get(name);
       if (kind && isView(kind)) return construct(node, kind, locals);
@@ -307,14 +475,11 @@ export function createBufferViews(ctx) {
       if (!kind) return undefined;
       const member = node.name.text;
       if (kind === 'buffer') {
-        if (member === 'byteLength' || member === 'maxByteLength') {
-          return host('views.buffer_length', [handle(node.expression, locals, BUFFER, 'the ArrayBuffer')], 'f64');
-        }
-        if (member === 'detached') return host('views.detached', [handle(node.expression, locals, BUFFER, 'the ArrayBuffer')], 'bool');
-        if (member === 'resizable') {
-          ctx.expression(node.expression, locals);
-          return { type: 'bool', ir: { kind: 'literal', type: 'bool', value: 'false' } };
-        }
+        const buffer = () => handle(node.expression, locals, BUFFER, 'the ArrayBuffer');
+        if (member === 'byteLength') return host('views.buffer_length', [buffer()], 'f64');
+        if (member === 'maxByteLength') return host('views.max_byte_length', [buffer()], 'f64');
+        if (member === 'detached') return host('views.detached', [buffer()], 'bool');
+        if (member === 'resizable' || member === 'growable') return host('views.resizable', [buffer()], 'bool');
         return undefined;
       }
       if (member === 'buffer' && !isView(kind)) {
@@ -337,16 +502,20 @@ export function createBufferViews(ctx) {
       const kind = kindAt(node.expression);
       if (!isView(kind) || kind === 'view') return undefined;
       const view = handle(node.expression, locals, viewType(kind), 'the typed array');
-      return host('views.get', [view, number(node.argumentExpression, locals, 'a typed array index')], 'optionalnumber');
+      return host('views.get', [view, number(node.argumentExpression, locals, 'a typed array index')],
+        BIG.has(kind) ? 'optional<bigint>' : 'optionalnumber');
     }
     return call(node, locals);
   }
 
-  // A method call on a view or an ArrayBuffer.
+  // A method call on a view or an ArrayBuffer, or an `Atomics` function.
   function call(node, locals) {
     if (!enabled) return undefined;
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(strip(node.expression)) && !node.questionDotToken) {
       const callee = strip(node.expression);
+      if (ts.isIdentifier(callee.expression) && callee.expression.text === 'Atomics' && ctx.builtin(callee.expression)) {
+        return atomics(node, locals);
+      }
       const kind = kindAt(callee.expression);
       if (!kind || kind !== 'buffer' && !isView(kind)) return undefined;
       const method = callee.name.text;
@@ -361,36 +530,60 @@ export function createBufferViews(ctx) {
           return host(method === 'transfer' ? 'views.transfer' : 'views.transfer_fixed',
             [buffer(), optional(args[0], locals, 'the new length')], BUFFER);
         }
+        if (method === 'resize' || method === 'grow') {
+          return host('views.resize', [buffer(), args[0] ? number(args[0], locals, 'the new length') : literal(0)], 'void');
+        }
         fail(node, `ArrayBuffer.prototype.${method} is unsupported`);
       }
       const name = checker.getTypeAtLocation(callee.expression).symbol?.name;
       const view = () => handle(callee.expression, locals, viewType(kind), 'the view');
       if (kind === 'view') {
-        const access = /^(get|set)(Int8|Uint8|Int16|Uint16|Float16|Int32|Uint32|Float32|Float64)$/u.exec(method);
+        const access = /^(get|set)(Int8|Uint8|Int16|Uint16|Float16|Int32|Uint32|Float32|Float64|BigInt64|BigUint64)$/u.exec(method);
         if (!access) fail(node, `DataView.prototype.${method} on a DataView that shares its ArrayBuffer is unsupported`);
         const target = view();
         const offset = number(args[0], locals, 'the byte offset');
         const littleArg = args[access[1] === 'get' ? 1 : 2];
-        const value = access[1] === 'set' ? number(args[1], locals, 'the value') : undefined;
+        const big = access[2].startsWith('Big');
+        const value = access[1] === 'set' ? (big ? bigint : number)(args[1], locals, 'the value') : undefined;
         const little = littleArg ? ctx.condition(littleArg, locals).ir : { kind: 'literal', type: 'bool', value: 'false' };
-        if (access[1] === 'get') return host('views.data_get:' + method, [target, offset, little], 'f64');
+        if (access[1] === 'get') return host('views.data_get:' + method, [target, offset, little], big ? 'bigint' : 'f64');
         return host('views.data_set:' + method, [target, offset, value, little], 'void');
       }
       if (method === 'fill') {
-        return host('views.fill', [view(), number(args[0], locals, 'the fill value'), optional(args[1], locals, 'the start'),
+        return host('views.fill', [view(), elementValue(kind, args[0], locals, 'the fill value'), optional(args[1], locals, 'the start'),
           optional(args[2], locals, 'the end')], viewType(kind));
       }
       if (method === 'subarray' || method === 'slice') {
         return host('views.' + method, [view(), optional(args[0], locals, 'the start'), optional(args[1], locals, 'the end')], viewType(kind));
       }
+      if (method === 'copyWithin') {
+        return host('views.copy_within', [view(), number(args[0], locals, 'the target'),
+          args[1] ? number(args[1], locals, 'the start') : literal(0), optional(args[2], locals, 'the end')], viewType(kind));
+      }
+      if (method === 'reverse' || method === 'sort') {
+        if (args.length) fail(node, `${name}.prototype.sort with a comparator on a typed array that shares its ArrayBuffer is unsupported`);
+        return host('views.' + method, [view()], viewType(kind));
+      }
       if (method === 'set') {
         const target = view();
         const source = ctx.expression(args[0], locals);
-        const values = viewKindOf(source.type) ? host('views.numbers', [source.ir], 'array<f64>').ir
-          : source.type === 'array<f64>' ? source.ir
-            : /^typed<(u8|u8c|i8|u16|i16|u32|i32|f16|f32|f64)>$/u.test(source.type) ? { kind: 'typedtoarray', input: source.ir } : undefined;
+        const offset = () => optional(args[1], locals, 'the offset');
+        if (viewKindOf(source.type)) {
+          if (viewKindOf(source.type) === 'view' || BIG.has(viewKindOf(source.type)) !== BIG.has(kind)) {
+            fail(args[0], `${name}.prototype.set takes ${BIG.has(kind) ? 'bigints' : 'numbers'} or another typed array of them`);
+          }
+          return host('views.set_view', [target, source.ir, offset()], 'void');
+        }
+        if (BIG.has(kind)) {
+          const values = source.type === 'array<bigint>' ? source.ir
+            : /^typed<(i64|u64)>$/u.test(source.type) ? { kind: 'typedtoarray', input: source.ir } : undefined;
+          if (!values) fail(args[0], `${name}.prototype.set takes bigints or another BigInt64Array or BigUint64Array`);
+          return host('views.set_bigints', [target, values, offset()], 'void');
+        }
+        const values = source.type === 'array<f64>' ? source.ir
+          : /^typed<(u8|u8c|i8|u16|i16|u32|i32|f16|f32|f64)>$/u.test(source.type) ? { kind: 'typedtoarray', input: source.ir } : undefined;
         if (!values) fail(args[0], `${name}.prototype.set takes numbers or another typed array`);
-        return host('views.set_numbers', [target, values, optional(args[1], locals, 'the offset')], 'void');
+        return host('views.set_numbers', [target, values, offset()], 'void');
       }
       if (READS.has(method) || CALLBACKS.has(method)) return undefined;
       fail(node, `${name}.prototype.${method} on a typed array that shares its ArrayBuffer is unsupported`);
@@ -427,9 +620,23 @@ export function createBufferViews(ctx) {
       }
       return undefined;
     }
-    return update(node, locals) ?? call(node, locals)
+    return update(node, locals, BIG.has(updatedKind(node))) ?? call(node, locals)
       ?? (ts.isNewExpression(node) || ts.isPropertyAccessExpression(node) && kindAt(node.expression) ? expression(node, locals) : undefined);
   }
 
-  return { valueType, expression, statement, coerce, snapshot, kindOfType, request };
+  // `for (const x of view)`: a loop that reads the view live, as JavaScript's array iterator
+  // does: the length when each step starts (throwing once the view is out of bounds), then the
+  // element at the index. `lower` lowers the body with the element bound.
+  function forOf(node, input) {
+    const kind = viewKindOf(input.type);
+    if (!kind || kind === 'view') return undefined;
+    return {
+      element: elementType(kind),
+      start: host('views.iterate', [input.ir], input.type).ir,
+      length: handleIr => host('views.iter_length', [handleIr], 'f64').ir,
+      at: (handleIr, index) => host('views.iter_at', [handleIr, index], elementType(kind)).ir,
+    };
+  }
+
+  return { valueType, expression, statement, coerce, snapshot, kindOfType, request, forOf };
 }

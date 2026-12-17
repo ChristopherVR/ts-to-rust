@@ -5,6 +5,13 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Shared ArrayBuffers cover more of JavaScript. `BigInt64Array` and `BigUint64Array` can be views, with
+  the `DataView` bigint methods. Resizable buffers (`maxByteLength`, `resize`), views that track their
+  buffer's length and views out of bounds behave as in Node.js. Views support `copyWithin`, `sort` and
+  `reverse`, and their methods throw Node's `TypeError` when the view is out of bounds. `for...of`
+  and callback methods read a view live while the statement writes it. An optional view compares
+  with a view by identity. A `SharedArrayBuffer` and `Atomics` (except `wait`) work as they do with
+  one thread.
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
   streams runtime, made as undici makes it. It can be read, piped into the program's own streams and
   iterated. `bodyUsed`, `clone()` and `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()`
