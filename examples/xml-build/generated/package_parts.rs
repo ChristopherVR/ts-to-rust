@@ -6967,6 +6967,85 @@ pub mod __tsr_object {
         }
     }
 
+    /// What a suspended computation keeps that the collector can trace: the values it
+    /// captured (see `Frame`).
+    pub trait Traced: Send + Sync {
+        fn trace(&self, tracer: &mut Tracer);
+    }
+
+    struct FrameBox<S> {
+        value: S,
+        trace: fn(&S, &mut Tracer),
+    }
+
+    impl<S: Send + Sync> Traced for FrameBox<S> {
+        fn trace(&self, tracer: &mut Tracer) {
+            (self.trace)(&self.value, tracer);
+        }
+    }
+
+    /// The values a suspended computation captured that can hold objects on a cycle through
+    /// it: a promise reaction's callback, an async function's or a generator's body. The body
+    /// reads them through a borrow of the frame, never copying them out, so the handles they
+    /// hold are the frame's own. What holds the computation (a pending promise's reaction, a
+    /// waiting async function, a generator object) traces them through the frame; a frame
+    /// held more often than expected is not traced, so its objects count as held from
+    /// outside.
+    pub struct Frame<S>(Arc<FrameBox<S>>);
+
+    impl<S: Send + Sync + 'static> Frame<S> {
+        pub fn new(value: S, trace: fn(&S, &mut Tracer)) -> Self {
+            Self(Arc::new(FrameBox { value, trace }))
+        }
+
+        #[inline]
+        pub fn get(&self) -> &S {
+            &self.0.value
+        }
+
+        /// Another handle to the frame: the one the computation's holder traces.
+        pub fn share(&self) -> Self {
+            Self(Arc::clone(&self.0))
+        }
+
+        /// A reference to a frame one callback holds, for the promise holding the callback.
+        pub fn weak(&self) -> FrameRef {
+            let frame: Arc<dyn Traced> = self.0.clone();
+            FrameRef(Arc::downgrade(&frame))
+        }
+
+        /// The frame as its holder keeps it.
+        pub fn erased(self) -> Kept {
+            Kept(self.0)
+        }
+    }
+
+    /// A frame a callback holds once (see `Frame::weak`).
+    pub struct FrameRef(Weak<dyn Traced>);
+
+    impl FrameRef {
+        /// Passes the frame's handles while the callback is its only holder.
+        pub fn trace(&self, tracer: &mut Tracer) {
+            if let Some(frame) = self.0.upgrade()
+                && Arc::strong_count(&frame) == 2
+            {
+                frame.trace(tracer);
+            }
+        }
+    }
+
+    /// A frame its holder shares with the body it suspended (see `Frame::share`).
+    pub struct Kept(Arc<dyn Traced>);
+
+    impl Kept {
+        /// Passes the frame's handles while only the holder and its body hold the frame.
+        pub fn trace(&self, tracer: &mut Tracer) {
+            if Arc::strong_count(&self.0) <= 2 {
+                self.0.trace(tracer);
+            }
+        }
+    }
+
     /// A static class field: a lazily initialized shared cell.
     pub struct Static<T>(RwLock<T>);
 
