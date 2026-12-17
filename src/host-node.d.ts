@@ -165,6 +165,13 @@ declare function clearImmediate(id: number | undefined): void;
 /** Give timer callbacks the types of their extra arguments, which the DOM declares as any. */
 declare function setTimeout<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, delay?: number, ...args: Args): NodeTimeoutHandle;
 declare function setInterval<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, delay?: number, ...args: Args): NodeTimeoutHandle;
+/** `util.promisify(setTimeout)` and `util.promisify(setImmediate)`: the value after the delay. */
+declare namespace setTimeout {
+  const __promisify__: <T = void>(delay?: number, value?: T) => Promise<T>;
+}
+declare namespace setImmediate {
+  const __promisify__: <T = void>(value?: T) => Promise<T>;
+}
 
 declare namespace NodeJS {
   /** Node.js's error of a failed system call (`node:fs`): see docs/language/host-apis.md. */
@@ -210,6 +217,44 @@ declare module 'node:fs' {
   export function rmdirSync(path: string | URL): void;
   export function truncateSync(path: string | URL, len?: number): void;
   export function accessSync(path: string | URL): void;
+  // The callback forms, for `util.promisify` (which gives node:fs/promises's function); called
+  // directly, they fail at conversion.
+  type Callback<T> = (error: Error | null, result: T) => void;
+  type VoidCallback = (error: Error | null) => void;
+  type Promises = typeof import('node:fs/promises');
+  export function readFile(path: string | URL, callback: Callback<Uint8Array<ArrayBuffer>>): void;
+  export function readFile(path: string | URL, encoding: 'utf8' | 'utf-8' | 'latin1', callback: Callback<string>): void;
+  export namespace readFile { const __promisify__: Promises['readFile']; }
+  export function writeFile(path: string | URL, data: string | Uint8Array, callback: VoidCallback): void;
+  export namespace writeFile { const __promisify__: Promises['writeFile']; }
+  export function appendFile(path: string | URL, data: string | Uint8Array, callback: VoidCallback): void;
+  export namespace appendFile { const __promisify__: Promises['appendFile']; }
+  export function readdir(path: string | URL, callback: Callback<string[]>): void;
+  export namespace readdir { const __promisify__: Promises['readdir']; }
+  export function mkdir(path: string | URL, options: { recursive?: boolean }, callback: VoidCallback): void;
+  export namespace mkdir { const __promisify__: Promises['mkdir']; }
+  export function unlink(path: string | URL, callback: VoidCallback): void;
+  export namespace unlink { const __promisify__: Promises['unlink']; }
+  export function rm(path: string | URL, options: { recursive?: boolean; force?: boolean }, callback: VoidCallback): void;
+  export namespace rm { const __promisify__: Promises['rm']; }
+  export function rename(oldPath: string | URL, newPath: string | URL, callback: VoidCallback): void;
+  export namespace rename { const __promisify__: Promises['rename']; }
+  export function copyFile(src: string | URL, dest: string | URL, callback: VoidCallback): void;
+  export namespace copyFile { const __promisify__: Promises['copyFile']; }
+  export function stat(path: string | URL, callback: Callback<Stats>): void;
+  export namespace stat { const __promisify__: Promises['stat']; }
+  export function lstat(path: string | URL, callback: Callback<Stats>): void;
+  export namespace lstat { const __promisify__: Promises['lstat']; }
+  export function realpath(path: string | URL, callback: Callback<string>): void;
+  export namespace realpath { const __promisify__: Promises['realpath']; }
+  export function mkdtemp(prefix: string, callback: Callback<string>): void;
+  export namespace mkdtemp { const __promisify__: Promises['mkdtemp']; }
+  export function rmdir(path: string | URL, callback: VoidCallback): void;
+  export namespace rmdir { const __promisify__: Promises['rmdir']; }
+  export function truncate(path: string | URL, len: number, callback: VoidCallback): void;
+  export namespace truncate { const __promisify__: Promises['truncate']; }
+  export function access(path: string | URL, callback: VoidCallback): void;
+  export namespace access { const __promisify__: Promises['access']; }
 }
 
 declare module 'fs' {
@@ -480,6 +525,98 @@ declare module 'node:zlib' {
 
 declare module 'zlib' {
   export * from 'node:zlib';
+}
+
+declare namespace TsrNodeUtil {
+  interface CustomPromisifyLegacy<TCustom extends Function> extends Function {
+    __promisify__: TCustom;
+  }
+  /** The promise form of a callback function (see docs/language/host-apis.md for the supported ones). */
+  function promisify<TCustom extends Function>(fn: CustomPromisifyLegacy<TCustom>): TCustom;
+  function promisify<TResult>(fn: (callback: (err: any, result: TResult) => void) => void): () => Promise<TResult>;
+  function promisify(fn: (callback: (err?: any) => void) => void): () => Promise<void>;
+  function promisify<T1, TResult>(fn: (arg1: T1, callback: (err: any, result: TResult) => void) => void): (arg1: T1) => Promise<TResult>;
+  function promisify<T1>(fn: (arg1: T1, callback: (err?: any) => void) => void): (arg1: T1) => Promise<void>;
+  function promisify<T1, T2, TResult>(fn: (arg1: T1, arg2: T2, callback: (err: any, result: TResult) => void) => void): (arg1: T1, arg2: T2) => Promise<TResult>;
+  function promisify<T1, T2>(fn: (arg1: T1, arg2: T2, callback: (err?: any) => void) => void): (arg1: T1, arg2: T2) => Promise<void>;
+  function promisify<T1, T2, T3, TResult>(fn: (arg1: T1, arg2: T2, arg3: T3, callback: (err: any, result: TResult) => void) => void): (arg1: T1, arg2: T2, arg3: T3) => Promise<TResult>;
+  function promisify<T1, T2, T3>(fn: (arg1: T1, arg2: T2, arg3: T3, callback: (err?: any) => void) => void): (arg1: T1, arg2: T2, arg3: T3) => Promise<void>;
+  function promisify<T1, T2, T3, T4, TResult>(fn: (arg1: T1, arg2: T2, arg3: T3, arg4: T4, callback: (err: any, result: TResult) => void) => void): (arg1: T1, arg2: T2, arg3: T3, arg4: T4) => Promise<TResult>;
+  function promisify<T1, T2, T3, T4>(fn: (arg1: T1, arg2: T2, arg3: T3, arg4: T4, callback: (err?: any) => void) => void): (arg1: T1, arg2: T2, arg3: T3, arg4: T4) => Promise<void>;
+  /** Node.js's printf-like formatting of strings, numbers, booleans, symbols, null and undefined. */
+  function format(format?: unknown, ...param: unknown[]): string;
+  /** A primitive as Node.js shows it (strings quoted). */
+  function inspect(object: unknown, options?: object): string;
+  function isDeepStrictEqual(val1: unknown, val2: unknown): boolean;
+  function deprecate<T extends Function>(fn: T, msg: string, code?: string): T;
+  function inherits(constructor: unknown, superConstructor: unknown): void;
+  function callbackify(fn: () => Promise<void>): (callback: (err: Error | null) => void) => void;
+  const TextEncoder: typeof globalThis.TextEncoder;
+  type TextEncoder = globalThis.TextEncoder;
+  const TextDecoder: typeof globalThis.TextDecoder;
+  type TextDecoder = globalThis.TextDecoder;
+  namespace types {
+    function isDate(object: unknown): object is Date;
+    function isRegExp(object: unknown): object is RegExp;
+    function isMap<T>(object: T | {}): object is T extends ReadonlyMap<any, any> ? (unknown extends T ? never : ReadonlyMap<any, any>) : Map<unknown, unknown>;
+    function isSet<T>(object: T | {}): object is T extends ReadonlySet<any> ? (unknown extends T ? never : ReadonlySet<any>) : Set<unknown>;
+    function isWeakMap(object: unknown): object is WeakMap<object, unknown>;
+    function isWeakSet(object: unknown): object is WeakSet<object>;
+    function isPromise(object: unknown): object is Promise<unknown>;
+    function isNativeError(object: unknown): object is Error;
+    function isArrayBuffer(object: unknown): object is ArrayBuffer;
+    function isSharedArrayBuffer(object: unknown): object is SharedArrayBuffer;
+    function isAnyArrayBuffer(object: unknown): object is ArrayBufferLike;
+    function isDataView(object: unknown): object is DataView;
+    function isTypedArray(object: unknown): object is Int8Array | Uint8Array | Uint8ClampedArray | Int16Array | Uint16Array | Int32Array | Uint32Array | Float32Array | Float64Array | BigInt64Array | BigUint64Array;
+    function isArrayBufferView(object: unknown): object is ArrayBufferView;
+    function isInt8Array(object: unknown): object is Int8Array;
+    function isUint8Array(object: unknown): object is Uint8Array;
+    function isUint8ClampedArray(object: unknown): object is Uint8ClampedArray;
+    function isInt16Array(object: unknown): object is Int16Array;
+    function isUint16Array(object: unknown): object is Uint16Array;
+    function isInt32Array(object: unknown): object is Int32Array;
+    function isUint32Array(object: unknown): object is Uint32Array;
+    function isFloat16Array(object: unknown): boolean;
+    function isFloat32Array(object: unknown): object is Float32Array;
+    function isFloat64Array(object: unknown): object is Float64Array;
+    function isBigInt64Array(object: unknown): object is BigInt64Array;
+    function isBigUint64Array(object: unknown): object is BigUint64Array;
+    function isGeneratorObject(object: unknown): object is Generator;
+    function isMapIterator(object: unknown): boolean;
+    function isSetIterator(object: unknown): boolean;
+    function isCryptoKey(object: unknown): object is CryptoKey;
+    function isAsyncFunction(object: unknown): boolean;
+    function isGeneratorFunction(object: unknown): object is GeneratorFunction;
+  }
+}
+
+declare module 'node:util' {
+  export import promisify = TsrNodeUtil.promisify;
+  export import format = TsrNodeUtil.format;
+  export import inspect = TsrNodeUtil.inspect;
+  export import isDeepStrictEqual = TsrNodeUtil.isDeepStrictEqual;
+  export import deprecate = TsrNodeUtil.deprecate;
+  export import inherits = TsrNodeUtil.inherits;
+  export import callbackify = TsrNodeUtil.callbackify;
+  export import TextEncoder = TsrNodeUtil.TextEncoder;
+  export import TextDecoder = TsrNodeUtil.TextDecoder;
+  export import types = TsrNodeUtil.types;
+  export default TsrNodeUtil;
+}
+
+declare module 'util' {
+  export import promisify = TsrNodeUtil.promisify;
+  export import format = TsrNodeUtil.format;
+  export import inspect = TsrNodeUtil.inspect;
+  export import isDeepStrictEqual = TsrNodeUtil.isDeepStrictEqual;
+  export import deprecate = TsrNodeUtil.deprecate;
+  export import inherits = TsrNodeUtil.inherits;
+  export import callbackify = TsrNodeUtil.callbackify;
+  export import TextEncoder = TsrNodeUtil.TextEncoder;
+  export import TextDecoder = TsrNodeUtil.TextDecoder;
+  export import types = TsrNodeUtil.types;
+  export default TsrNodeUtil;
 }
 
 interface ImportMeta {

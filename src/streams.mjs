@@ -3,18 +3,23 @@
 //
 // The program is compiled with a streams runtime written in TypeScript next to it
 // (src/streams-runtime.ts), which follows Node.js's implementation promise for promise, so the
-// job ordering is Node.js's. This pass adds the runtime to the module that uses streams and
-// renames the standard library's stream types and constructors to the runtime's classes. The
-// underlying source, sink or transformer written in a constructor call becomes the runtime's
-// canonical shape: each callback is marked synchronous or asynchronous (`startSync`,
-// `pullAsync`, ...) by its return type, since Node.js resolves a promise with a callback's
-// result, which takes two more jobs when the result is a promise.
+// job ordering is Node.js's. This pass adds the runtime to one module that uses streams (one
+// importing no other such module; the others import the runtime's classes from it) and renames
+// the standard library's stream types and constructors to the runtime's classes. The underlying
+// source, sink or transformer written in a constructor call becomes the runtime's canonical
+// shape: each callback is marked synchronous or asynchronous (`startSync`, `pullAsync`, ...) by
+// its return type, since Node.js resolves a promise with a callback's result, which takes two
+// more jobs when the result is a promise. One built elsewhere (a class instance, a variable, a
+// function's result) goes through a generated function giving the same shape by its type, whose
+// callbacks call its methods (so `this` is the object, as in Node.js).
 //
-// Fails at conversion: byte streams and BYOB readers, sources and strategies other than object
-// literals in the call, `signal` options and the writable controller's `signal`, transferring
-// streams, `CompressionStream`, streams in more than one module, and a program that also reads
-// fetch bodies as streams (`response.body` is the host's own stream).
+// Fails at conversion: byte streams and BYOB readers, sources of the standard library's types
+// (`UnderlyingDefaultSource`, which do not say which callbacks return promises), callbacks of
+// object literals that use `this`, ReadableStream.from of anything but an async generator,
+// transferring streams, `CompressionStream`, and a program that also reads fetch bodies as
+// streams (`response.body` is the host's own stream).
 import { readFileSync } from 'node:fs';
+import { dirname, relative } from 'node:path';
 import ts from 'typescript';
 import { afterImports } from './rewrite-imports.mjs';
 
@@ -43,11 +48,11 @@ const UNSUPPORTED = new Map([
   ['ReadableStreamBYOBReader', 'BYOB readers are unsupported'],
   ['ReadableStreamBYOBRequest', 'byte streams are unsupported'],
   ['ReadableByteStreamController', 'byte streams are unsupported'],
-  ['UnderlyingSource', 'write the underlying source as an object literal in the ReadableStream constructor call'],
-  ['UnderlyingDefaultSource', 'write the underlying source as an object literal in the ReadableStream constructor call'],
+  ['UnderlyingSource', 'the standard library\'s UnderlyingSource type does not say which callbacks return promises; give the source its own type (a class or an object type) or write it in the ReadableStream constructor call'],
+  ['UnderlyingDefaultSource', 'the standard library\'s UnderlyingDefaultSource type does not say which callbacks return promises; give the source its own type (a class or an object type) or write it in the ReadableStream constructor call'],
   ['UnderlyingByteSource', 'byte streams are unsupported'],
-  ['UnderlyingSink', 'write the underlying sink as an object literal in the WritableStream constructor call'],
-  ['Transformer', 'write the transformer as an object literal in the TransformStream constructor call'],
+  ['UnderlyingSink', 'the standard library\'s UnderlyingSink type does not say which callbacks return promises; give the sink its own type (a class or an object type) or write it in the WritableStream constructor call'],
+  ['Transformer', 'the standard library\'s Transformer type does not say which callbacks return promises; give the transformer its own type (a class or an object type) or write it in the TransformStream constructor call'],
   ['CompressionStream', 'CompressionStream is unsupported: Node.js compresses with its own zlib build, whose output no Rust crate reproduces (see the Compression section of docs/language/host-apis.md)'],
 ]);
 // The members the runtime provides, by the standard library interface.
@@ -57,7 +62,7 @@ const MEMBERS = {
   ReadableStreamDefaultController: ['desiredSize', 'close', 'enqueue', 'error'],
   WritableStream: ['locked', 'abort', 'close', 'getWriter'],
   WritableStreamDefaultWriter: ['closed', 'desiredSize', 'ready', 'abort', 'close', 'releaseLock', 'write'],
-  WritableStreamDefaultController: ['error'],
+  WritableStreamDefaultController: ['error', 'signal'],
   TransformStream: ['readable', 'writable'],
   TransformStreamDefaultController: ['desiredSize', 'enqueue', 'error', 'terminate'],
   DecompressionStream: ['readable', 'writable'],
@@ -103,6 +108,38 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
   };
   const typeText = (type, node) => checker.typeToString(type, node,
     ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType);
+  // A type's text with the standard library's stream names replaced by the runtime's.
+  const runtimeText = text => text.replace(new RegExp(`(?<![\\w$.])(${[...NAMES.keys()].join('|')})(?![\\w$])`, 'gu'),
+    name => NAMES.get(name));
+  const involvesTypeParameter = (type, seen = new Set()) => {
+    if (seen.has(type)) return false;
+    seen.add(type);
+    if (type.flags & ts.TypeFlags.TypeParameter) return true;
+    if (type.isUnion() || type.isIntersection()) return type.types.some(part => involvesTypeParameter(part, seen));
+    return Boolean(type.objectFlags & ts.ObjectFlags.Reference) && checker.getTypeArguments(type).some(arg => involvesTypeParameter(arg, seen));
+  };
+  // The standard library interface a value's type is (`UnderlyingDefaultSource`), if it is one.
+  const libraryType = type => {
+    const symbol = type.aliasSymbol ?? type.symbol;
+    return symbol && /^(Underlying\w*(Source|Sink)|Transformer|QueuingStrategy)$/u.test(symbol.name) && libraryOnly(program, symbol)
+      ? symbol.name : undefined;
+  };
+  // Whether ReadableStream.from takes an iterable: an async generator. (Node.js wraps a sync
+  // iterable in an async generator that returns `yield* iterable`, which compiled async
+  // generators cannot write.)
+  const iterableKind = type => {
+    const symbol = type.aliasSymbol ?? type.symbol;
+    return symbol?.name === 'AsyncGenerator' && libraryOnly(program, symbol) ? 'async' : undefined;
+  };
+  // Synchronous or returning a promise, by a callback's return type.
+  const modeOf = (type, node, name) => {
+    const parts = type.isUnion() ? type.types : [type];
+    if (parts.every(part => checker.getPromisedTypeOfPromise(part) || part.symbol?.name === 'PromiseLike')) return 'Async';
+    if (parts.some(part => checker.getPromisedTypeOfPromise(part))) {
+      fail(node, `the ${name} callback must always return a promise or never return one`);
+    }
+    return 'Sync';
+  };
   const anyIn = (type, seen = new Set()) => {
     if (seen.has(type)) return false;
     seen.add(type);
@@ -131,22 +168,74 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     })(file);
   }
   if (!constructs) return false;
-  if (bodies) fail(bodies, 'a program that constructs streams cannot also read a fetch body as a stream (response.body is the host\'s own stream)');
-  if (users.size > 1) {
-    const [, second] = users;
-    fail(second, 'streams used in more than one module are unsupported; keep the code that uses streams in one module');
+  // A module that only reads members of streams made elsewhere (`stream.pipeThrough(...)`) is
+  // rewritten too.
+  for (const file of files) {
+    if (users.has(file) || file.isDeclarationFile) continue;
+    (function visit(node) {
+      if (users.has(file)) return;
+      if (ts.isPropertyAccessExpression(node) && interfaceOf(checker.getTypeAtLocation(node.expression))) users.add(file);
+      ts.forEachChild(node, visit);
+    })(file);
   }
-  const [file] = users;
+  if (bodies) fail(bodies, 'a program that constructs streams cannot also read a fetch body as a stream (response.body is the host\'s own stream)');
+  // The runtime goes into one module the others import it from: one that imports no other
+  // module using streams (directly or not), so the runtime is evaluated before any of them.
+  const dependencies = new Map();
+  const imported = file => {
+    if (!dependencies.has(file)) {
+      const found = new Set();
+      dependencies.set(file, found);
+      for (const statement of file.statements) {
+        const specifier = (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) && !statement.isTypeOnly
+          ? statement.moduleSpecifier : undefined;
+        const target = specifier && checker.getSymbolAtLocation(specifier)?.valueDeclaration;
+        if (target && ts.isSourceFile(target) && !target.isDeclarationFile) found.add(target);
+      }
+    }
+    return dependencies.get(file);
+  };
+  const reaches = (from, to) => {
+    const seen = new Set();
+    const stack = [...imported(from)];
+    while (stack.length) {
+      const next = stack.pop();
+      if (next === to) return true;
+      if (seen.has(next)) continue;
+      seen.add(next);
+      stack.push(...imported(next));
+    }
+    return false;
+  };
+  const home = [...users].find(file => ![...users].some(other => other !== file && reaches(file, other)));
+  if (!home) {
+    const [, second] = users;
+    fail(second, 'streams used in modules that import one another in a cycle are unsupported; keep the code that uses streams out of the cycle');
+  }
+  const runtimeNames = new Set([...RUNTIME.matchAll(/^(?:class|interface|type|function) (__[Tt]sr\w+)/gmu)].map(match => match[1]));
+  const exported = new Set();
+  for (const file of users) lowerFile(file);
+  let runtime = RUNTIME;
+  for (const name of exported) runtime = runtime.replace(new RegExp(`^((?:class|interface|type|function) ${name}\\b)`, 'mu'), 'export $1');
+  const homeList = edits.get(home);
+  homeList.push({ start: afterImports(home), end: afterImports(home), text: runtime + '\n', order: -1 });
+  return true;
+
+  function lowerFile(file) {
   const list = edits.get(file);
+  const start = list.length;
   const replace = (node, text) => list.push({ start: node.getStart(file), end: node.end, text });
   const insert = (at, text, order = 0) => list.push({ start: at, end: at, text, order });
   let discarded = 0;
 
-  // An underlying source, sink or transformer: its callbacks in the canonical shape.
-  const callbacks = (kind, literal, inject) => {
-    if (!literal || !ts.isObjectLiteralExpression(literal)) {
-      fail(literal, `the ${KINDS[kind]} of a ${kind} must be an object literal written in the constructor call`);
-    }
+  let adapters = 0;
+  const helpers = [];
+  // An underlying source, sink or transformer: its callbacks in the canonical shape. One written
+  // as an object literal in the call is rewritten in place; another (a variable, a class
+  // instance, a function's result) is passed through a generated function whose callbacks call
+  // its methods, so `this` is the object, as in Node.js.
+  const callbacks = (kind, literal, inject, types) => {
+    if (!literal || !ts.isObjectLiteralExpression(literal)) return adapted(kind, literal, inject, types);
     const names = CALLBACKS[kind];
     const seen = new Set();
     for (const prop of literal.properties) {
@@ -165,7 +254,9 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
         if (!ts.isFunctionDeclaration(node) && !ts.isFunctionExpression(node) && !ts.isClassLike(node)
             && !(ts.isMethodDeclaration(node) && node !== prop)) ts.forEachChild(node, visit);
       })(ts.isMethodDeclaration(prop) ? prop.body ?? prop : ts.isFunctionExpression(fn) ? fn.body : fn);
-      if (usesThis) fail(usesThis, `the ${name} callback of a ${KINDS[kind]} cannot use ${usesThis.getText(file)}`);
+      if (usesThis) {
+        fail(usesThis, `the ${name} callback of a ${KINDS[kind]} written as an object literal cannot use ${usesThis.getText(file)} (compiled object literals have no this); make the ${KINDS[kind]} an instance of a class, whose methods are called on it`);
+      }
       // Synchronous or returning a promise, by its return type.
       const type = ts.isMethodDeclaration(prop)
         ? checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(prop))
@@ -174,15 +265,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
             if (signatures.length !== 1) fail(prop, `the ${name} callback must be a function`);
             return checker.getReturnTypeOfSignature(signatures[0]);
           })();
-      const promised = parts => parts.every(part => checker.getPromisedTypeOfPromise(part)
-        || part.symbol?.name === 'PromiseLike');
-      const parts = type.isUnion() ? type.types : [type];
-      let mode;
-      if (promised(parts)) mode = 'Async';
-      else if (parts.every(part => part.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined))) mode = 'Sync';
-      else if (parts.some(part => checker.getPromisedTypeOfPromise(part))) {
-        fail(prop, `the ${name} callback must always return a promise or never return one`);
-      } else mode = 'Sync';
+      const mode = modeOf(type, prop, name);
       // The runtime's function type has every parameter: a function written with fewer takes
       // unused ones.
       const arity = ARITY[name];
@@ -231,6 +314,56 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     }
   };
 
+  // A source, sink or transformer not written in the call: its type's callbacks.
+  const adapted = (kind, node, inject, types) => {
+    const type = checker.getTypeAtLocation(node);
+    if (type.flags & ts.TypeFlags.Undefined) return;
+    if (type.isUnion() || !(type.flags & ts.TypeFlags.Object) || involvesTypeParameter(type)) {
+      fail(node, `the ${KINDS[kind]} of a ${kind} must be an object literal, or an object of one class or object type (not a union or a type parameter)`);
+    }
+    const sourceType = libraryType(type);
+    if (sourceType) {
+      fail(node, `the ${KINDS[kind]} of a ${kind} has the standard library's type ${sourceType}, whose callbacks may or may not return promises; give it its own type (a class or an object type) or write it in the call`);
+    }
+    if (kind === 'ReadableStream' && checker.getPropertyOfType(type, 'type')) fail(node, 'byte streams (type: \'bytes\') are unsupported');
+    const members = [];
+    const reads = [];
+    for (const name of CALLBACKS[kind]) {
+      const prop = checker.getPropertyOfType(type, name);
+      if (!prop) continue;
+      if (prop.flags & ts.SymbolFlags.Optional) {
+        fail(node, `the ${name} callback of a ${KINDS[kind]} not written in the call must not be optional`);
+      }
+      if (prop.flags & ts.SymbolFlags.GetAccessor) fail(node, `the ${name} callback of a ${KINDS[kind]} cannot be a getter`);
+      const signatures = checker.getTypeOfSymbolAtLocation(prop, node).getCallSignatures();
+      if (signatures.length !== 1) fail(node, `the ${name} member of a ${KINDS[kind]} must be a function of one signature`);
+      const [signature] = signatures;
+      const mode = modeOf(checker.getReturnTypeOfSignature(signature), node, name);
+      const arity = ARITY[name];
+      const declared = signature.getParameters();
+      if (declared.slice(arity).some(param => {
+        const declaration = param.valueDeclaration;
+        return !declaration || !ts.isParameter(declaration) || !(declaration.questionToken || declaration.initializer || declaration.dotDotDotToken);
+      })) fail(node, `the ${name} callback takes at most ${arity} arguments`);
+      const params = Array.from({ length: arity }, (_, index) => `__tsr_argument${index}`);
+      // A method is called on the object (its `this`); a function-valued property is read once,
+      // when the stream is constructed, as Node.js reads each callback.
+      const method = prop.declarations?.length && prop.declarations.every(declaration => ts.isMethodDeclaration(declaration)
+        && ts.isClassLike(declaration.parent));
+      if (!method) reads.push(`const ${name} = source.${name};`);
+      const call = `${method ? 'source.' : ''}${name}(${params.slice(0, Math.min(declared.length, arity)).join(', ')})`;
+      members.push(`${name}${mode}: (${params.join(', ')}) => ${mode === 'Async' ? call : `{ ${call}; }`}`);
+    }
+    if (inject && !checker.getPropertyOfType(type, 'transform')) members.push('transformSync: (chunk, controller) => controller.enqueue(chunk)');
+    const result = { ReadableStream: '__TsrUnderlyingSource', WritableStream: '__TsrUnderlyingSink', TransformStream: '__TsrTransformer' }[kind];
+    const helper = `__tsr_stream_callbacks${adapters++}`;
+    helpers.push(`function ${helper}(source: ${runtimeText(typeText(type, node))}): ${result}<${types.join(', ')}> {
+  ${reads.map(read => read + '\n  ').join('')}return { ${members.join(', ')} };
+}`);
+    insert(node.getStart(file), `${helper}(`);
+    insert(node.end, ')', 1);
+  };
+
   // A queuing strategy: an object literal, or `new CountQueuingStrategy(...)` written in place.
   const strategy = (node, chunk) => {
     if (!node) return;
@@ -247,8 +380,14 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       return;
     }
     if (!ts.isObjectLiteralExpression(node)) {
+      // Another object with highWaterMark and size only (its type names the runtime's).
       const type = checker.getTypeAtLocation(node);
-      if (!(type.flags & ts.TypeFlags.Undefined)) fail(node, 'a queuing strategy must be an object literal written in the call');
+      if (type.flags & ts.TypeFlags.Undefined) return;
+      if (type.isUnion() || !(type.flags & ts.TypeFlags.Object) || involvesTypeParameter(type)
+          || type.getProperties().some(prop => !['highWaterMark', 'size'].includes(prop.name))
+          || type.getProperties().some(prop => prop.flags & ts.SymbolFlags.GetAccessor)) {
+        fail(node, 'a queuing strategy must be an object literal written in the call, or an object with highWaterMark and size only');
+      }
       return;
     }
     for (const prop of node.properties) {
@@ -262,24 +401,66 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     if (!ts.isObjectLiteralExpression(node)) fail(node, 'pipe options must be an object literal written in the call');
     for (const prop of node.properties) {
       const name = prop.name?.getText(file);
-      if (name === 'signal') fail(prop, 'the signal option of pipeTo and pipeThrough is unsupported');
-      if (!['preventClose', 'preventAbort', 'preventCancel'].includes(name)) fail(prop, `the pipe option ${name ?? '...'} is unsupported`);
+      if (!['preventClose', 'preventAbort', 'preventCancel', 'signal'].includes(name)) fail(prop, `the pipe option ${name ?? '...'} is unsupported`);
     }
   };
 
   // The type arguments of a constructed stream, as written or inferred.
+  // An `any` chunk type is taken from how the callbacks written in the call use it: the type of
+  // what they enqueue (a readable stream's or a transform's output), or of the chunk parameter
+  // they declare (a sink's or a transform's input).
   const typeArguments = (node, count) => {
     const type = checker.getTypeAtLocation(node);
     const args = checker.getTypeArguments(type).slice(0, count);
-    if (args.length !== count || args.some(arg => anyIn(arg))) {
-      fail(node, `give ${node.expression.getText(file)} its chunk type (new ${node.expression.getText(file)}<T>(...)); a stream of any is unsupported`);
-    }
-    return args.map(arg => typeText(arg, node));
+    const name = node.expression.getText(file);
+    const unsupported = () => fail(node, `give ${name} its chunk type (new ${name}<T>(...)); a stream of any is unsupported unless the callbacks written in the call show it`);
+    if (args.length !== count) unsupported();
+    return args.map((arg, index) => {
+      if (!anyIn(arg)) return typeText(arg, node);
+      const literal = node.arguments?.[0];
+      if (!literal || !ts.isObjectLiteralExpression(literal)) unsupported();
+      const output = name === 'ReadableStream' || name === 'TransformStream' && index === 1;
+      const found = output ? enqueued(literal) : declaredChunk(literal, name === 'WritableStream' ? 'write' : 'transform');
+      if (!found || anyIn(found) || involvesTypeParameter(found)) unsupported();
+      return typeText(found, node);
+    });
+  };
+  // The one (widened) type of the chunks the callbacks of `literal` enqueue.
+  const enqueued = literal => {
+    const types = new Set();
+    (function visit(node) {
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'enqueue'
+          && ['ReadableStreamDefaultController', 'TransformStreamDefaultController'].includes(interfaceOf(checker.getTypeAtLocation(node.expression.expression)))
+          && node.arguments.length === 1) {
+        types.add(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(node.arguments[0])));
+      }
+      ts.forEachChild(node, visit);
+    })(literal);
+    return types.size === 1 ? [...types][0] : undefined;
+  };
+  // The declared type of the chunk parameter of the `name` callback of `literal`.
+  const declaredChunk = (literal, name) => {
+    const prop = literal.properties.find(item => item.name?.getText(file) === name);
+    const fn = prop && (ts.isMethodDeclaration(prop) ? prop : ts.isPropertyAssignment(prop) ? prop.initializer : undefined);
+    const parameter = fn && (ts.isMethodDeclaration(fn) || ts.isFunctionLike(fn)) ? fn.parameters?.[0] : undefined;
+    return parameter?.type ? checker.getTypeFromTypeNode(parameter.type) : undefined;
   };
 
   (function visit(node) {
     if (ts.isIdentifier(node)) {
       const name = libraryName(node);
+      // `class Source implements UnderlyingDefaultSource<T>`: the class's own type is what counts.
+      const heritage = node.parent;
+      if (['UnderlyingSource', 'UnderlyingDefaultSource', 'UnderlyingSink', 'Transformer'].includes(name)
+          && ts.isExpressionWithTypeArguments(heritage) && heritage.expression === node && ts.isHeritageClause(heritage.parent)
+          && heritage.parent.token === K.ImplementsKeyword) {
+        const clause = heritage.parent;
+        const index = clause.types.indexOf(heritage);
+        if (clause.types.length === 1) list.push({ start: clause.getStart(file), end: clause.end, text: '' });
+        else if (index > 0) list.push({ start: clause.types[index - 1].end, end: heritage.end, text: '' });
+        else list.push({ start: heritage.getStart(file), end: clause.types[1].getStart(file), text: '' });
+        return;
+      }
       if (name && UNSUPPORTED.has(name)) fail(node, UNSUPPORTED.get(name));
       if (name === 'CountQueuingStrategy' || name === 'ByteLengthQueuingStrategy') {
         const call = node.parent;
@@ -317,7 +498,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       if (name === 'ReadableStream' || name === 'WritableStream') {
         const types = typeArguments(node, 1);
         constructor(types);
-        if (args[0]) callbacks(name, args[0], false);
+        if (args[0]) callbacks(name, args[0], false, types);
         strategy(args[1], types[0]);
         if (args.length > 2) fail(args[2], `${name} takes a source and a strategy`);
         for (const arg of args) ts.forEachChild(arg, visit);
@@ -326,7 +507,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       if (name === 'TransformStream') {
         const types = typeArguments(node, 2);
         constructor(types);
-        if (args[0]) callbacks(name, args[0], true);
+        if (args[0]) callbacks(name, args[0], true, types);
         else insert(node.end - 1, '{ transformSync: (chunk, controller) => controller.enqueue(chunk) }');
         strategy(args[1], types[0]);
         strategy(args[2], types[1]);
@@ -336,27 +517,46 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       }
       if (name === 'DecompressionStream') {
         const [format] = args;
-        if (!format || !ts.isStringLiteralLike(format) || !DECOMPRESSION_FORMATS.has(format.text)) {
-          fail(format ?? node, 'DecompressionStream takes a literal format: \'gzip\', \'deflate\' or \'deflate-raw\'');
-        }
+        const message = 'DecompressionStream takes a format that is \'gzip\', \'deflate\' or \'deflate-raw\' (a literal, or a string of a union of them)';
+        if (!format || ts.isSpreadElement(format) || args.length > 1) fail(format ?? node, message);
         replace(node.expression, NAMES.get(name));
-        replace(format, String(DECOMPRESSION_FORMATS.get(format.text)));
+        if (ts.isStringLiteralLike(format)) {
+          if (!DECOMPRESSION_FORMATS.has(format.text)) fail(format, message);
+          replace(format, String(DECOMPRESSION_FORMATS.get(format.text)));
+          return;
+        }
+        // A format computed at run time, of a finite union of the formats.
+        const type = checker.getTypeAtLocation(format);
+        const parts = type.isUnion() ? type.types : [type];
+        if (!parts.every(part => part.isStringLiteral() && DECOMPRESSION_FORMATS.has(part.value))) fail(format, message);
+        insert(format.getStart(file), '__tsrDecompressionFormat(');
+        insert(format.end, ')', 1);
+        ts.forEachChild(format, visit);
         return;
       }
     }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
         && libraryName(node.expression.expression) === 'ReadableStream' && node.expression.name.text === 'from') {
-      // TypeScript's DOM library does not declare it, and Node.js's own types are not the
-      // library's, so no checked program reaches it: it is not provided.
-      fail(node, 'ReadableStream.from is unsupported');
+      // `ReadableStream.from(asyncGenerator)` (declared by `@types/node`; TypeScript's DOM
+      // library does not declare it).
+      const [arg] = node.arguments;
+      if (node.arguments.length !== 1 || ts.isSpreadElement(arg)) fail(node, 'ReadableStream.from takes an iterable');
+      const [chunk] = checker.getTypeArguments(checker.getTypeAtLocation(node));
+      if (!chunk || anyIn(chunk)) fail(node, 'give ReadableStream.from its chunk type (ReadableStream.from<T>(...)); a stream of any is unsupported');
+      const kind = iterableKind(checker.getTypeAtLocation(arg));
+      if (!kind) {
+        fail(arg, 'ReadableStream.from takes an async generator (Node.js wraps other iterables in an async generator returning yield* iterable, which compiled async generators cannot write)');
+      }
+      const text = typeText(chunk, node);
+      list.push({ start: node.expression.getStart(file), end: node.typeArguments ? node.typeArguments.end + 1 : node.expression.end,
+        text: `__tsrReadableStreamFrom<${text}>` });
+      visit(arg);
+      return;
     }
     if (ts.isPropertyAccessExpression(node)) {
       const owner = interfaceOf(checker.getTypeAtLocation(node.expression));
       if (owner) {
         const member = node.name.text;
-        if (owner === 'WritableStreamDefaultController' && member === 'signal') {
-          fail(node.name, 'the signal of a WritableStreamDefaultController is unsupported');
-        }
         if (!MEMBERS[owner].includes(member)) fail(node.name, `${owner}.${member} is unsupported`);
         const call = node.parent;
         if (ts.isCallExpression(call) && call.expression === node) {
@@ -383,7 +583,18 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     ts.forEachChild(node, visit);
   })(file);
 
-  const at = afterImports(file);
-  insert(at, RUNTIME + '\n', -1);
-  return true;
+  if (helpers.length) insert(file.end, '\n' + helpers.join('\n') + '\n');
+  if (file === home) return;
+  // The runtime's names this module's rewritten code uses, imported from the module with it.
+  const names = new Set();
+  for (const edit of list.slice(start)) {
+    for (const [name] of (edit.text ?? '').matchAll(/__[Tt]sr\w+/gu)) if (runtimeNames.has(name)) names.add(name);
+  }
+  if (!names.size) return;
+  for (const name of names) exported.add(name);
+  let specifier = relative(dirname(file.fileName), home.fileName).replace(/\\/gu, '/')
+    .replace(/\.(m|c)?tsx?$/u, (_, kind) => `.${kind ?? ''}js`);
+  if (!specifier.startsWith('.')) specifier = './' + specifier;
+  insert(afterImports(file), `import { ${[...names].join(', ')} } from ${JSON.stringify(specifier)};\n`, -1);
+  }
 }

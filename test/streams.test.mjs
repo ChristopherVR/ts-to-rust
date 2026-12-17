@@ -3,6 +3,7 @@
 // must settle in Node.js's job order (each case logs from callbacks and from a chain of
 // microtasks running beside them), and DecompressionStream, whose chunks must be Node.js's.
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { matchesNode } from './support/host.mjs';
 import { rejects } from './support/compare.mjs';
@@ -358,19 +359,210 @@ test('stream forms that are not supported fail at conversion', async t => {
   await rejects(t, [
     ['CompressionStream', "export function f(): ReadableStream<Uint8Array> { return new CompressionStream('gzip').readable; }",
       /CompressionStream is unsupported/u],
-    ['a computed DecompressionStream format', "export function f(format: 'gzip' | 'deflate'): ReadableStream<Uint8Array> { return new DecompressionStream(format).readable; }",
-      /literal format/u],
     ['a byte stream', "export function f(): ReadableStream<Uint8Array> { return new ReadableStream({ type: 'bytes' }); }",
       /byte streams/u],
     ['a BYOB reader', "export function f(): void { const s = new ReadableStream<number>(); s.getReader({ mode: 'byob' }); }",
       /BYOB/u],
-    ['a source built elsewhere', "const source: UnderlyingDefaultSource<number> = {};\nexport function f(): ReadableStream<number> { return new ReadableStream<number>(source); }",
-      /object literal/u],
-    ['a pipe signal', "export async function f(): Promise<void> { const s = new ReadableStream<number>(); await s.pipeTo(new WritableStream<number>(), { signal: new AbortController().signal }); }",
-      /signal option/u],
+    ['a source of the standard library type', "const source: UnderlyingDefaultSource<number> = {};\nexport function f(): ReadableStream<number> { return new ReadableStream<number>(source); }",
+      /UnderlyingDefaultSource type does not say which callbacks return promises/u],
+    ['an optional callback of a source built elsewhere', "class S { pull?: (c: ReadableStreamDefaultController<number>) => void; }\nexport function f(): ReadableStream<number> { return new ReadableStream<number>(new S()); }",
+      /must not be optional/u],
+    ['a stream of any', "export function f(): ReadableStream { return new ReadableStream(); }", /a stream of any is unsupported/u],
     ['a callback using this', "export function f(): ReadableStream<number> { return new ReadableStream<number>({ start() { console.log(this); } }); }",
       /cannot use this/u],
     ['a fetch body beside constructed streams', "export async function f(): Promise<number> { const r = await fetch('http://localhost/'); const s = new ReadableStream<number>(); return (r.body === null ? 0 : 1) + (s.locked ? 1 : 0); }",
       /fetch body/u],
   ]);
+});
+
+test('streams used in several modules share one runtime', async t => {
+  await matchesNode(t, `import { numbers, collect } from './source';
+import { doubler } from './transform';
+export async function piped(): Promise<string> {
+  const out = await collect(numbers(4).pipeThrough(doubler()));
+  return out.join(',');
+}
+`, undefined, {
+    'source.ts': `export function numbers(n: number): ReadableStream<number> {
+  let i = 0;
+  return new ReadableStream<number>({ pull(controller) { if (i < n) controller.enqueue(i++); else controller.close(); } });
+}
+export async function collect(stream: ReadableStream<number>): Promise<number[]> {
+  const out: number[] = [];
+  const reader = stream.getReader();
+  for (;;) { const r = await reader.read(); if (r.done) break; out.push(r.value); }
+  return out;
+}
+`,
+    'transform.ts': `export function doubler(): TransformStream<number, number> {
+  return new TransformStream<number, number>({ transform(chunk, controller) { controller.enqueue(chunk * 2); } });
+}
+`,
+  });
+});
+
+test('sources, sinks, transformers and strategies built elsewhere settle in Node.js job order', async t => {
+  await matchesNode(t, `class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+function ticker(log: Log, n: number): void {
+  let p: Promise<void> = Promise.resolve();
+  for (let i = 0; i < n; i++) { const k = i; p = p.then(() => { log.put('t' + String(k)); }); }
+}
+class Counter implements UnderlyingDefaultSource<number> {
+  n = 0;
+  constructor(private log: Log, private limit: number) {}
+  start(controller: ReadableStreamDefaultController<number>): void { this.log.put('start'); controller.enqueue(this.n++); }
+  async pull(controller: ReadableStreamDefaultController<number>): Promise<void> {
+    this.log.put('pull ' + String(this.n));
+    await null;
+    if (this.n >= this.limit) controller.close(); else controller.enqueue(this.n++);
+  }
+  cancel(reason: unknown): void { this.log.put('cancel'); }
+}
+class Collect {
+  seen: number[] = [];
+  constructor(private log: Log) {}
+  write(chunk: number): void { this.log.put('write ' + String(chunk)); this.seen.push(chunk); }
+  close(): void { this.log.put('close'); }
+}
+class Scale {
+  constructor(readonly factor: number) {}
+  transform(chunk: number, controller: TransformStreamDefaultController<number>): void { controller.enqueue(chunk * this.factor); }
+  flush(controller: TransformStreamDefaultController<number>): void { controller.enqueue(0); }
+}
+function makeSink(log: Log) {
+  return { write(chunk: number): Promise<void> { log.put('w' + String(chunk)); return Promise.resolve(); } };
+}
+export async function adapted(): Promise<string> {
+  const log = new Log();
+  const sink = new Collect(log);
+  ticker(log, 30);
+  await new ReadableStream<number>(new Counter(log, 3)).pipeThrough(new TransformStream<number, number>(new Scale(10)))
+    .pipeTo(new WritableStream<number>(sink));
+  const strategy = { highWaterMark: 2 };
+  await new ReadableStream<number>(new Counter(log, 2), strategy).pipeTo(new WritableStream<number>(makeSink(log)));
+  return log.text() + ' | ' + sink.seen.join(',');
+}
+export async function cancelled(): Promise<string> {
+  const log = new Log();
+  const reader = new ReadableStream<number>(new Counter(log, 5)).getReader();
+  await reader.read();
+  await reader.cancel('enough');
+  return log.text();
+}
+`);
+});
+
+test('pipe signals and the writable controller signal settle in Node.js job order', async t => {
+  await matchesNode(t, `class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+function ticker(log: Log, n: number): void {
+  let p: Promise<void> = Promise.resolve();
+  for (let i = 0; i < n; i++) { const k = i; p = p.then(() => { log.put('t' + String(k)); }); }
+}
+export async function pipeSignal(): Promise<string> {
+  const log = new Log();
+  const controller = new AbortController();
+  let n = 0;
+  const source = new ReadableStream<number>({ pull(c) { log.put('pull'); c.enqueue(n++); }, cancel(reason) { log.put('cancel ' + String(reason)); } });
+  const dest = new WritableStream<number>({
+    write(chunk) { log.put('w' + String(chunk)); if (chunk === 2) controller.abort(); },
+    abort(reason) { log.put('abort ' + String(reason)); },
+  });
+  ticker(log, 20);
+  try { await source.pipeTo(dest, { signal: controller.signal }); } catch (e) { log.put('rejected ' + (e instanceof DOMException ? e.name : '?')); }
+  return log.text() + ' ' + String(source.locked) + ' ' + String(dest.locked);
+}
+export async function preAborted(): Promise<string> {
+  const log = new Log();
+  const source = new ReadableStream<number>({ cancel(reason) { log.put('cancel ' + String(reason)); } });
+  const dest = new WritableStream<number>({ abort(reason) { log.put('abort ' + String(reason)); } });
+  ticker(log, 10);
+  try { await source.pipeTo(dest, { signal: AbortSignal.abort('why'), preventCancel: true }); } catch (e) { log.put('rejected ' + String(e)); }
+  return log.text() + ' ' + String(source.locked);
+}
+export async function throughSignal(): Promise<string> {
+  const log = new Log();
+  const controller = new AbortController();
+  let n = 0;
+  const source = new ReadableStream<number>({ pull(c) { c.enqueue(n++); if (n === 2) controller.abort('halt'); }, cancel(reason) { log.put('cancel ' + String(reason)); } });
+  const out = source.pipeThrough(new TransformStream<number, number>(), { signal: controller.signal, preventAbort: true });
+  const reader = out.getReader();
+  ticker(log, 12);
+  const r = await reader.read();
+  log.put(r.done ? 'done' : 'v' + String(r.value));
+  await new Promise<void>(resolve => setTimeout(resolve, 5));
+  return log.text();
+}
+export async function controllerSignal(): Promise<string> {
+  const log = new Log();
+  const stream = new WritableStream<number>({
+    start(c) { const signal = c.signal; signal.addEventListener('abort', () => log.put('aborted ' + String(signal.reason?.message))); },
+    write(chunk, c) { log.put('write ' + String(c.signal.aborted)); return new Promise<void>(resolve => setTimeout(resolve, 5)); },
+  });
+  const writer = stream.getWriter();
+  const w = writer.write(1);
+  ticker(log, 6);
+  await writer.abort(new Error('stop'));
+  try { await w; } catch (e) { log.put('write rejected ' + (e instanceof Error ? e.message : '?')); }
+  return log.text();
+}
+`);
+});
+
+test('chunk types of any come from the callbacks, and DecompressionStream takes a format of a union', async t => {
+  const df = [...zlib.deflateSync(Buffer.from('computed format'))];
+  await matchesNode(t, `export async function inferred(): Promise<string> {
+  const source = new ReadableStream({ start(c) { c.enqueue(1); c.enqueue(2); c.close(); } });
+  const out: string[] = [];
+  const sink = new WritableStream({ write(chunk: number) { out.push(String(chunk * 3)); } });
+  await source.pipeThrough(new TransformStream({ transform(chunk: number, c) { c.enqueue('n' + String(chunk)); } }))
+    .pipeTo(new WritableStream({ write(chunk: string) { out.push(chunk); } }));
+  await new ReadableStream({ start(c) { c.enqueue(4); c.close(); } }).pipeTo(sink);
+  return out.join(',');
+}
+async function inflate(format: 'deflate' | 'gzip', data: Uint8Array<ArrayBuffer>): Promise<string> {
+  const stream = new DecompressionStream(format);
+  const writer = stream.writable.getWriter();
+  void writer.write(data);
+  void writer.close();
+  const reader = stream.readable.getReader();
+  let text = '';
+  for (;;) { const r = await reader.read(); if (r.done) break; text += new TextDecoder().decode(r.value); }
+  return text;
+}
+export async function computed(): Promise<string> {
+  const formats: ('deflate' | 'gzip')[] = ['deflate'];
+  return inflate(formats[0] ?? 'gzip', new Uint8Array(${JSON.stringify(df)}));
+}
+`);
+});
+
+test('ReadableStream.from of an async generator settles in Node.js job order', async t => {
+  // TypeScript's DOM library does not declare ReadableStream.from; @types/node does.
+  const typeRoots = fileURLToPath(new URL('../node_modules/@types', import.meta.url));
+  const tsconfig = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true, exactOptionalPropertyTypes: true,
+    target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', lib: ['ES2022'], types: ['node'], typeRoots: [typeRoots] }, include: ['*.ts'] });
+  await matchesNode(t, `class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+function ticker(log: Log, n: number): void {
+  let p: Promise<void> = Promise.resolve();
+  for (let i = 0; i < n; i++) { const k = i; p = p.then(() => { log.put('t' + String(k)); }); }
+}
+async function* numbers(log: Log): AsyncGenerator<number, void, undefined> {
+  try { log.put('g0'); yield 1; log.put('g1'); await null; yield 2; log.put('g2'); } finally { log.put('finally'); }
+}
+export async function drained(): Promise<string> {
+  const log = new Log();
+  const stream = ReadableStream.from(numbers(log));
+  ticker(log, 14);
+  for await (const value of stream) log.put('v' + String(value));
+  return log.text();
+}
+export async function cancelled(): Promise<string> {
+  const log = new Log();
+  const reader = ReadableStream.from(numbers(log)).getReader();
+  ticker(log, 8);
+  await reader.read();
+  await reader.cancel('stop');
+  return log.text();
+}
+`, undefined, { 'tsconfig.json': tsconfig });
 });
