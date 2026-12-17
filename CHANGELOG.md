@@ -5,6 +5,13 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- A program can build its own `node:stream` streams: `Readable`, `Writable`, `Duplex`,
+  `Transform` and `PassThrough`, from options or as subclasses, in byte mode or object mode (the
+  chunk type is the class's type argument), with their events, backpressure, `pipe`, `pipeline`
+  and `finished`, mixed with node:zlib's streams. They run on a port of Node.js's
+  `lib/internal/streams`, compared against Node.js with random event-log scenarios.
+  `Readable.from`, `for await` over a stream, `setEncoding` and `compose` still fail at
+  conversion.
 - More decorators compile. A class decorator may return another module-level class
   (`return Fallback;`): the decorated class's name then names that class everywhere, as in
   JavaScript. A class decorator may apply a mixin to its target (`return wrap(target);`).

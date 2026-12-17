@@ -2945,7 +2945,7 @@ function __tsrZlibPairFromDuplex(zlib: __TsrNodeZlib): __TsrZlibPair {
 // settles at its 'drain' or its end.
 function __tsrZlibPairWrite(pair: __TsrZlibPair, chunk: Uint8Array): Promise<void> | undefined {
   const zlib = pair.zlib;
-  if (zlib.writableNeedDrain || !zlib.write(chunk)) {
+  if (zlib.writableNeedDrain || !__tsrNodeWriteBytes(zlib, chunk)) {
     const deferred = new __TsrVoidDeferred();
     pair.backpressure = deferred;
     return __tsrSafeFinally(deferred.promise, (): void => { pair.backpressure = undefined; });
@@ -2959,7 +2959,7 @@ function __tsrZlibPairClose(pair: __TsrZlibPair): Promise<void> {
   if (pair.closed === undefined && !__tsrNodeIsWritableEnded(zlib)) {
     const closed = new __TsrVoidDeferred();
     pair.closed = closed;
-    zlib.end();
+    zlib._endWith();
     return closed.promise;
   }
   pair.wController = undefined;
