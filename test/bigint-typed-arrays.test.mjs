@@ -182,7 +182,7 @@ test('BigInt64Array and BigUint64Array forms the compiler does not model fail at
   await rejects(t, [
     ['an alias that changes the array', 'export function f(): number { const a = new BigInt64Array(1); const b = a; b[0] = 1n; return a.length; }', /an alias of an array/u],
     ['a number array source', 'export function f(): number { return new BigInt64Array([1, 2] as unknown as bigint[]).length; }', /./u],
-    ['a DataView over its buffer', 'export function f(): bigint { const a = new BigInt64Array(1); return new DataView(a.buffer).getBigInt64(0); }', /./u],
+    ['a DataView over its buffer', 'export function f(): bigint { const a = new BigInt64Array(1); return new DataView(a.buffer).getBigInt64(0); }', /other than a Uint8Array/u],
     ['a compound write a catch clause could observe', 'export function f(): number { const a = new BigInt64Array(1); try { a[3]! += 1n; } catch { return 1; } return 0; }', /try block/u],
     ['a format string before a typed array', 'export function f(s: string): void { console.log(s, new BigInt64Array(1)); }', /format string/u],
     ['a callback taking the array', 'export function f(): number { return new BigInt64Array(2).map((x, i, all) => x + all[0]!).length; }', /the array itself/u],

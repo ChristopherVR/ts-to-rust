@@ -5583,13 +5583,18 @@ impl Emitter<'_> {
             Typed::U64 => "BigUint64Array",
         };
         let view = if ty == Scalar::Bytes {
-            self.expression(arg, scope)?.expect(Scalar::Bytes, "typed array")?
+            self.expression(arg, scope)?
+                .expect(Scalar::Bytes, "typed array")?
         } else {
             self.array_view(arg, scope)?
         };
         let items = match kind {
             Typed::I64 | Typed::U64 => {
-                let from = if kind == Typed::I64 { "from_i64" } else { "from_u64" };
+                let from = if kind == Typed::I64 {
+                    "from_i64"
+                } else {
+                    "from_u64"
+                };
                 format!(
                     "self::{CONSOLE}::bigints(({view}).iter().map(|&value| self::__tsr_bigint::to_text(&self::__tsr_bigint::BigInt::{from}(value), 10.0)))"
                 )

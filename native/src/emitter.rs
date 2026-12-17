@@ -2037,7 +2037,12 @@ impl<'m> Emitter<'m> {
             Stmt::Let {
                 name,
                 ty,
-                value: Expr::TypedWindow { name: array, args },
+                value:
+                    Expr::TypedWindow {
+                        name: array,
+                        args,
+                        live,
+                    },
                 ..
             } => {
                 let Some(kind) = ty.typed() else {
@@ -2062,6 +2067,36 @@ impl<'m> Emitter<'m> {
                     .map_or("::core::primitive::f64::INFINITY", String::as_str);
                 let helper = self.text_module();
                 let array = self.emitted_name(array, scope).to_owned();
+                if *live {
+                    // Each use of the view borrows its window of the array again, so the array
+                    // stays usable in between.
+                    self.require_helpers(&["window_span"]);
+                    let start_name = self.fresh_local_name("__tsr_view_start", scope);
+                    let end_name = self.fresh_local_name("__tsr_view_end", scope);
+                    self.line(
+                        depth,
+                        &format!(
+                            "let ({start_name}, {end_name}) = self::{helper}::window_bounds({array}.len(), {start}, {end});"
+                        ),
+                    );
+                    // The bounds stay reserved while the view is in scope.
+                    for bound in [&start_name, &end_name] {
+                        let local = Local {
+                            ty: Scalar::F64,
+                            mutable: false,
+                            borrowed: false,
+                        };
+                        scope.bind(bound, local, bound.clone())?;
+                    }
+                    let emitted =
+                        format!("self::{helper}::span(&mut {array}, {start_name}, {end_name})");
+                    let local = Local {
+                        ty: *ty,
+                        mutable: true,
+                        borrowed: true,
+                    };
+                    return scope.bind(name, local, emitted);
+                }
                 self.bind_local(
                     scope,
                     name,
@@ -2942,8 +2977,15 @@ impl<'m> Emitter<'m> {
                 };
                 // Two distinct local slices are already disjoint. Keep snapshot
                 // semantics for overlapping windows and effectful offsets.
+                // A view sharing an array borrows it at each use: never alongside the array.
+                let spans = |name: &str| {
+                    scope
+                        .emitted(name)
+                        .is_some_and(|rust| rust.contains("::span("))
+                };
                 let borrow = matches!(source, Expr::Variable { name: input }
-                    if input != name && scope.get(input).is_some_and(|local| local.ty == ty
+                    if input != name && !spans(input) && !spans(name)
+                        && scope.get(input).is_some_and(|local| local.ty == ty
                         || (local.ty == Scalar::Bytes && kind == crate::types::Typed::U8)))
                     && matches!(
                         offset,
@@ -3809,7 +3851,10 @@ impl<'m> Emitter<'m> {
             // same bits).
             let convert = if Scalar::array(Scalar::bigint()) == Some(source_ty) {
                 format!("|value| {}", self.typed_conversion(kind, "value.clone()"))
-            } else if source_ty.typed().is_some_and(crate::types::Typed::is_bigint) {
+            } else if source_ty
+                .typed()
+                .is_some_and(crate::types::Typed::is_bigint)
+            {
                 format!("|&value| value as {}", kind.rust())
             } else {
                 return invalid(format!("set cannot copy from {source_ty}"));

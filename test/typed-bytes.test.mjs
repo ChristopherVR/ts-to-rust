@@ -98,7 +98,7 @@ export function main(): string { return String(f({ length: callback => 7 + callb
 test('unsupported typed array semantics fail closed and preserve existing Rust output', async t => {
   for (const [label, body, expected] of [
     ['window write', 'const part = bytes.subarray(1); part[0] = 5; return 1;', /assignment requires a mutable scalar/u],
-    ['method', 'bytes.set(bytes); return 1;', /only be read by copying/u],
+    ['method', 'bytes.fill(1, bytes.indexOf(2)); return 1;', /only be read by copying/u],
     ['identity', 'if (bytes === bytes) return 1; return 0;', /identity/u],
     ['rest', 'const [first, ...rest] = bytes; return first ?? 0;', /unsupported Uint8Array binding/u],
     ['default', 'const [first = 0] = bytes; return first;', /unsupported Uint8Array binding/u],

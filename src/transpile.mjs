@@ -6429,6 +6429,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (input.type !== 'typed<u8>') fail(node, 'the backing buffer needs an owned Uint8Array');
       return owned(input, node.expression);
     }
+    const liveViewOf = target => ts.isIdentifier(stripParens(target)) && locals.get(checker.getSymbolAtLocation(stripParens(target)))?.liveView;
+    if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'byteOffset' && liveViewOf(node.expression)) {
+      return { type: 'f64', ir: { kind: 'variable', name: liveViewOf(node.expression).offset } };
+    }
+    if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'byteLength'
+        && ts.isPropertyAccessExpression(stripParens(node.expression)) && stripParens(node.expression).name.text === 'buffer'
+        && liveViewOf(stripParens(node.expression).expression)) {
+      const view = liveViewOf(stripParens(node.expression).expression);
+      const type = locals.get(checker.getSymbolAtLocation(stripParens(stripParens(node.expression).expression))).type;
+      return { type: 'f64', ir: byteLengthIr({ type, ir: { kind: 'variable', name: view.array } }) };
+    }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'byteOffset' && !q(node)
         && !symbols.has(targetSymbol(node))) {
       const input = readShared(expression(node.expression, locals), node.expression);
@@ -6573,6 +6584,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && ts.isIdentifier(args[0].expression)) {
         // The whole buffer of an owned Uint8Array is exactly its bytes.
         const input = expression(args[0].expression, locals);
+        if (typedOf(input.type) && input.type !== 'typed<u8>') {
+          fail(node, 'new DataView(x.buffer) of a typed array other than a Uint8Array is unsupported: its elements are not kept as bytes a DataView could share');
+        }
         if (input.type !== 'typed<u8>') fail(node, 'new DataView(x.buffer) requires an owned Uint8Array (a borrowed one may be a window of a larger buffer)');
         return { type: 'dataview', ir: { kind: 'dataview', input: { kind: 'byteview', input: input.ir } } };
       }
@@ -7569,7 +7583,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           let input = expression(receiver, locals);
           if (input.type === 'typed<u8>') input = { type: 'bytes', ir: coerce(input, 'bytes', receiver) };
           if (numericTyped(input.type) && args.length <= 2 && args.every(arg => arg.type === 'f64')) {
-            if (!aliasesOf().copyExact(node, { window: true })) fail(node, 'cannot copy a typed array subarray with observable storage or backing buffer');
+            // The source of `set` is read in full before it writes: a copy taken at once is exact.
+            const setSource = ts.isCallExpression(node.parent) && ts.isPropertyAccessExpression(node.parent.expression)
+              && !q(node.parent.expression) && node.parent.expression.name.text === 'set' && node.parent.arguments[0] === node;
+            if (!setSource && !aliasesOf().copyExact(node, { window: true })) fail(node, 'cannot copy a typed array subarray with observable storage or backing buffer');
             const ir = { kind: 'arrayslice', input: input.ir, start: args[0]?.ir ?? { kind: 'literal', type: 'f64', value: '0' } };
             if (args[1]) ir.end = args[1].ir;
             return { type: input.type, ir };
@@ -15043,6 +15060,170 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // either), `w` is a mutable window borrowing `o` (`&mut o[a..b]`), so the writes land in `o`
   // too. `w` itself may only be indexed, measured, windowed or passed to calls. Undefined when
   // the declaration is not such a window; other uses fail at conversion.
+  // `const v = x.subarray(a, b)` of a typed array local `x` this function owns, where `x` stays
+  // in use while `v` is (or `v.byteOffset` or `v.buffer` is read, or `x` is a BigInt64Array or
+  // BigUint64Array): `v` shares `x`'s elements as in JavaScript. Its bounds are fixed when it is
+  // made (a typed array never changes length) and each use of `v` borrows that window of `x`
+  // afresh, so writes through either show through the other. The plan (`{ symbol,
+  // arraySymbol }`), or undefined when the declaration is not such a view (other forms are
+  // lowered, or rejected, as before).
+  const liveViewPlans = new Map();
+  const LIVE_VIEW_METHODS = new Set(['set', 'fill', 'copyWithin', 'sort', 'reverse', 'slice', 'indexOf', 'lastIndexOf',
+    'includes', 'join', 'at', 'some', 'every', 'find', 'findIndex', 'findLast', 'findLastIndex', 'reduce', 'reduceRight',
+    'forEach', 'map', 'filter', 'toSorted', 'toReversed', 'with']);
+  function liveViewPlan(decl) {
+    if (liveViewPlans.has(decl)) return liveViewPlans.get(decl);
+    liveViewPlans.set(decl, undefined);
+    const init = decl.initializer && stripParens(decl.initializer);
+    if (!init || !ts.isIdentifier(decl.name) || !(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const)
+        || !ts.isCallExpression(init) || !ts.isPropertyAccessExpression(init.expression) || q(init.expression)
+        || init.expression.name.text !== 'subarray' || !ts.isIdentifier(stripParens(init.expression.expression))
+        || init.arguments.length > 2 || init.arguments.some(ts.isSpreadElement)) return undefined;
+    let owner = decl.parent;
+    while (owner && !ts.isFunctionLike(owner)) owner = owner.parent;
+    if (!owner?.body || owner.asteriskToken || owner.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword)) return undefined;
+    const symbol = checker.getSymbolAtLocation(decl.name);
+    const arrayNode = stripParens(init.expression.expression);
+    const arraySymbol = checker.getSymbolAtLocation(arrayNode);
+    const arrayDecl = arraySymbol?.valueDeclaration;
+    if (!symbol || !arrayDecl || !ts.isVariableDeclaration(arrayDecl) || !ts.isIdentifier(arrayDecl.name)
+        || !(ts.getCombinedNodeFlags(arrayDecl) & ts.NodeFlags.Const) || !arrayDecl.initializer) return undefined;
+    let arrayOwner = arrayDecl.parent;
+    while (arrayOwner && !ts.isFunctionLike(arrayOwner)) arrayOwner = arrayOwner.parent;
+    if (arrayOwner !== owner) return undefined;
+    const kind = TYPED_ARRAYS.get(checker.getTypeAtLocation(arrayNode).symbol?.name);
+    if (!kind) return undefined;
+    const inClosure = node => {
+      for (let parent = node.parent; parent && parent !== owner; parent = parent.parent) {
+        if (ts.isFunctionLike(parent)) return true;
+      }
+      return false;
+    };
+    const viewUses = [];
+    const arrayUses = [];
+    (function scan(node) {
+      if (ts.isIdentifier(node) && node !== decl.name) {
+        const target = checker.getSymbolAtLocation(node);
+        if (target === symbol) viewUses.push(node);
+        else if (target === arraySymbol && node.pos >= decl.end) arrayUses.push(node);
+      }
+      ts.forEachChild(node, scan);
+    })(owner.body);
+    let storage = false;
+    let span = false;
+    const outer = node => {
+      let child = node;
+      while (ts.isParenthesizedExpression(child.parent) || ts.isNonNullExpression(child.parent)) child = child.parent;
+      return child;
+    };
+    for (const use of viewUses) {
+      if (inClosure(use)) return undefined;
+      const child = outer(use);
+      const parent = child.parent;
+      const offsetRead = ts.isPropertyAccessExpression(parent) && parent.expression === child && !q(parent)
+        && (parent.name.text === 'byteOffset' || parent.name.text === 'buffer');
+      if (!offsetRead) span = true;
+      if (ts.isElementAccessExpression(parent) && parent.expression === child) continue;
+      if (ts.isForOfStatement(parent) && parent.expression === child) continue;
+      if (ts.isTemplateSpan(parent)) continue;
+      if (ts.isCallExpression(parent) && parent.arguments.includes(child)) {
+        const callee = stripParens(parent.expression);
+        if (ts.isIdentifier(callee) && callee.text === 'String' && builtin(callee)) continue;
+        if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === 'console') continue;
+        // A function of the program (which borrows its parameter), or getRandomValues filling it.
+        if (funcs.get(targetSymbol(callee)) || host.randomFillTarget(parent) === stripParens(child)) continue;
+        // The source of a typed array's `set`, copied before it writes.
+        if (ts.isPropertyAccessExpression(callee) && !q(callee) && callee.name.text === 'set' && parent.arguments[0] === child
+            && TYPED_ARRAYS.has(checker.getTypeAtLocation(callee.expression).symbol?.name)) continue;
+        return undefined;
+      }
+      if (ts.isPropertyAccessExpression(parent) && parent.expression === child && !q(parent)) {
+        const name = parent.name.text;
+        const call = ts.isCallExpression(parent.parent) && parent.parent.expression === parent;
+        if (!call && ['length', 'byteLength'].includes(name)) continue;
+        if (!call && name === 'byteOffset') { storage = true; continue; }
+        if (!call && name === 'buffer' && ts.isPropertyAccessExpression(parent.parent) && parent.parent.name.text === 'byteLength') {
+          storage = true;
+          continue;
+        }
+        if (call && LIVE_VIEW_METHODS.has(name)) continue;
+      }
+      return undefined;
+    }
+    const last = Math.max(decl.end, ...viewUses.map(use => use.end));
+    let shared = false;
+    for (const use of arrayUses) {
+      if (inClosure(use)) return undefined;
+      const child = outer(use);
+      const parent = child.parent;
+      // Moving the array into another value while the view needs it is not modelled.
+      if (use.pos < last && (ts.isArrayLiteralExpression(parent) || ts.isPropertyAssignment(parent)
+          || ts.isShorthandPropertyAssignment(parent) || ts.isSpreadElement(parent) || ts.isReturnStatement(parent)
+          || ts.isVariableDeclaration(parent) || ts.isBinaryExpression(parent) && parent.right === child)) return undefined;
+      if (use.pos < last) shared = true;
+      for (let parent = use.parent; parent && parent !== owner; parent = parent.parent) {
+        if (ts.isIterationStatement(parent, false) && viewUses.some(w => w.pos >= parent.pos && w.end <= parent.end)
+            && !(decl.pos >= parent.pos && decl.end <= parent.end)) shared = true;
+      }
+    }
+    // A call mentioning both (other than `set`, which copies its source first) would borrow
+    // the array twice at once.
+    for (const use of viewUses) {
+      for (let parent = use.parent; parent && parent !== owner && !ts.isStatement(parent); parent = parent.parent) {
+        if (ts.isCallExpression(parent) && !(ts.isPropertyAccessExpression(parent.expression) && parent.expression.name.text === 'set')
+            && arrayUses.some(other => other.pos >= parent.pos && other.end <= parent.end)) return undefined;
+      }
+    }
+    if (!shared && !storage && !['i64', 'u64'].includes(kind)) return undefined;
+    const plan = { symbol, arraySymbol, kind, span };
+    liveViewPlans.set(decl, plan);
+    return plan;
+  }
+
+  function liveView(decl, locals) {
+    const plan = liveViewPlan(decl);
+    if (!plan) return undefined;
+    const array = locals.get(plan.arraySymbol);
+    if (!array || !(array.type === 'typed<u8>' || numericTyped(array.type) || bigTyped(array.type))
+        || array.parameter || array.loopBorrow || array.viewOf || array.cell || array.lent || array.reassignable
+        || plan.span && !pushedArrays.has(plan.arraySymbol) || symbols.get(canonical(plan.arraySymbol))?.data) return undefined;
+    const init = stripParens(decl.initializer);
+    const statements = [];
+    const bounds = init.arguments.map(arg => {
+      const value = expression(arg, locals);
+      if (value.type !== 'f64') fail(arg, 'subarray takes at most two numbers');
+      const name = '__tsr_view_bound' + chainCount++;
+      locals.set(Symbol(name), { name, type: 'f64', mutable: false });
+      statements.push({ kind: 'let', name, type: 'f64', mutable: false, value: value.ir });
+      return { kind: 'variable', name };
+    });
+    // `v.byteOffset`: the start, resolved as subarray resolves it, in bytes.
+    const length = { kind: 'arraylength', input: { kind: 'variable', name: array.name } };
+    const zero = numberIr('f64', '0');
+    let start = zero;
+    if (bounds[0]) {
+      const integer = { kind: 'conditional', test: { kind: 'numbertest', op: 'nan', value: bounds[0] }, yes: zero,
+        no: numericMathCall('trunc', [bounds[0]]) };
+      const name = '__tsr_view_start' + chainCount++;
+      const relative = { kind: 'variable', name };
+      start = { kind: 'bind', name, value: integer, then: { kind: 'conditional',
+        test: { kind: 'binary', op: '<', left: relative, right: zero },
+        yes: numericMathCall('max', [{ kind: 'binary', op: '+', left: length, right: relative }, zero]),
+        no: numericMathCall('min', [relative, length]) } };
+    }
+    const size = { u8: 1, u8c: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f16: 2, f32: 4, f64: 8, i64: 8, u64: 8 }[typedOf(array.type)];
+    const offset = '__tsr_view_offset' + chainCount++;
+    locals.set(Symbol(offset), { name: offset, type: 'f64', mutable: false });
+    statements.push({ kind: 'let', name: offset, type: 'f64', mutable: false,
+      value: size === 1 ? start : { kind: 'binary', op: '*', left: start, right: numberIr('f64', String(size)) } });
+    const local = bindLocal(decl.name, { type: array.type, mutable: true, liveView: { array: array.name, offset } }, locals);
+    // Only its offset and buffer are read: no window is needed.
+    if (!plan.span) return statements;
+    statements.push({ kind: 'let', name: local.name, type: array.type, mutable: true,
+      value: { kind: 'typedwindow', name: array.name, args: bounds, live: true } });
+    return statements;
+  }
+
   function typedWindow(decl, locals) {
     const init = decl.initializer && stripParens(decl.initializer);
     if (!init || !ts.isIdentifier(decl.name) || !ts.isCallExpression(init) || !ts.isPropertyAccessExpression(init.expression)
@@ -15844,6 +16025,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return statements;
         }
       }
+      const live = liveView(decl, locals);
+      if (live) return live;
       const window = typedWindow(decl, locals);
       if (window) return window;
       if (!reasonBindings.has(decl) && literalReason(decl)) {
@@ -16721,6 +16904,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       else ts.forEachChild(child, scan);
     })(node);
     return found;
+  }
+
+  // Whether `node` names the typed array local `symbol`, or a live view sharing its elements (or,
+  // for a view, the array it views or another view of it).
+  function sharingMentioned(node, symbol, local, locals) {
+    if (mentionsSymbol(node, symbol)) return true;
+    const base = local.liveView?.array ?? local.name;
+    for (const [other, info] of locals) {
+      if (typeof other === 'symbol' || other === symbol) continue;
+      if ((info.name === base || info.liveView?.array === base) && mentionsSymbol(node, other)) return true;
+    }
+    return false;
   }
 
   // Whether `node` assigns the binding `symbol` itself (not one of its elements).
@@ -17988,7 +18183,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const iteratedLocal = iterated && locals.get(iterated);
         if (iteratedLocal && !pattern && !fields && input.ir.kind === 'variable' && !iteratedLocal.cell
             && (numericTyped(iteratedLocal.type) || bigTyped(iteratedLocal.type))
-            && mentionsSymbol(node.statement, iterated) && !assignsSymbol(node.statement, iterated)) {
+            && sharingMentioned(node.statement, iterated, iteratedLocal, locals) && !assignsSymbol(node.statement, iterated)) {
           const counter = '__tsr_index' + forOfEntries++;
           const index = { kind: 'variable', name: counter };
           const body = lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true);
@@ -22240,6 +22435,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression) && init.expression.name.text === 'subarray'
             && ts.isIdentifier(stripParens(init.expression.expression))) {
           windows.push([checker.getSymbolAtLocation(node.name), checker.getSymbolAtLocation(stripParens(init.expression.expression))]);
+          // A view sharing the array borrows it mutably at each use.
+          const plan = liveViewPlan(node);
+          if (plan?.span) pushedArrays.add(plan.arraySymbol);
         }
       }
       ts.forEachChild(node, scan);

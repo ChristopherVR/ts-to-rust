@@ -242,6 +242,20 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
+    // @helper window_span
+    /// The bounds of `o.subarray(start, end)` in an array of `length` elements, resolved as
+    /// `subarray` resolves them.
+    pub(super) fn window_bounds(length: usize, start: f64, end: f64) -> (usize, usize) {
+        let start = relative(length, start);
+        (start, relative(length, end).max(start))
+    }
+
+    /// The window `start..end` of `input`, borrowed for one use of a view that shares it.
+    pub(super) fn span<T>(input: &mut [T], start: usize, end: usize) -> &mut [T] {
+        &mut input[start..end]
+    }
+
+    // @end-helper
     // @helper view_window
     /// `new DataView(x.buffer, x.byteOffset + offset, length?)`: the bytes from `offset`
     /// (ECMAScript ToIndex), `length` of them or the rest. An offset or length outside the

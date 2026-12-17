@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { compareStrings, success, workspace } from './support/compare.mjs';
+import { matchesNode } from './support/host.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -317,18 +318,93 @@ export function iterate(): string {
 `, ['overlap', 'iterate']);
 });
 
+// A view `x.subarray(...)` of a typed array local that stays in use shares its elements: each
+// use of the view borrows its window of `x` afresh, so writes through either show through the
+// other, and `byteOffset` and `buffer.byteLength` are those of the window in `x`.
+test('subarray views share their typed array as in JavaScript', async t => {
+  await compareStrings(t, `
+export function later(): string {
+  const x = new Int16Array(4);
+  const v = x.subarray(1);
+  x[1] = 3;
+  const first = v[0] ?? 0;
+  v[2] = -7;
+  x.fill(9, 0, 1);
+  return first + ';' + v.join() + ';' + x.join() + ';' + v.length + ';' + v.byteLength;
+}
+export function storage(): string {
+  const x = new Int16Array(6);
+  const v = x.subarray(1, -1);
+  const f = new Float32Array(4);
+  const w = f.subarray(-3);
+  const b = new Uint8Array(8);
+  const u = b.subarray(2, 5);
+  return [v.byteOffset, v.buffer.byteLength, w.byteOffset, w.buffer.byteLength, u.byteOffset, u.buffer.byteLength, u.length].join();
+}
+export function bytes(): string {
+  const x = new Uint8Array(4);
+  const v = x.subarray(0, 2);
+  x[0] = 1;
+  const seen = v[0] ?? 0;
+  x.reverse();
+  v.set([5, 6]);
+  for (const e of v) x[3] = e;
+  return seen + ';' + v.join() + ';' + x.join();
+}
+export function bigints(): string {
+  const a = new BigInt64Array([1n, 2n, 3n, 4n]);
+  const tail = a.subarray(2);
+  tail[0] = 30n;
+  a[3] = -1n;
+  const view = new BigUint64Array(3);
+  const mid = view.subarray(1, 2);
+  mid.fill(2n ** 64n - 1n);
+  return a.join() + ';' + tail.join() + ';' + String(tail) + ';' + view.join() + ';' + mid.byteOffset;
+}
+function change(a: Uint8Array): void { a[0] = 1; }
+export function lent(): string {
+  const x = new Uint8Array(4);
+  const t = x.subarray(1);
+  change(x);
+  change(t);
+  return t.length + ';' + x.join() + ';' + t.join();
+}
+export function copies(): string {
+  const x = new Uint16Array([1, 2, 3, 4, 5]);
+  const v = x.subarray(1, 4);
+  x.set(v);
+  v.set(x.subarray(3));
+  const sum = v.reduce((acc, e) => acc + e, 0);
+  return x.join() + ';' + v.join() + ';' + sum + ';' + v.indexOf(5) + ';' + String(v.includes(4));
+}
+`, ['later', 'storage', 'bytes', 'bigints', 'lent', 'copies']);
+});
+
+test('crypto.getRandomValues fills a view of a typed array the function keeps using', async t => {
+  await matchesNode(t, `
+export function view(): string {
+  const x = new Uint8Array(64);
+  const v = x.subarray(16, 48);
+  crypto.getRandomValues(v);
+  x[0] = 1;
+  let outside = 0;
+  for (let i = 1; i < 16; i++) outside += x[i]!;
+  for (let i = 48; i < 64; i++) outside += x[i]!;
+  let inside = 0;
+  for (const b of v) if (b !== 0) inside++;
+  return outside + ' ' + String(inside > 10) + ' ' + v.length;
+}
+`);
+});
+
 test('typed array changes that JavaScript would share fail closed', async t => {
   for (const [body, expected] of [
-    ['const x = new Int16Array(4); const v = x.subarray(1); x[1] = 3; return v[0] ?? 0;', /subarray|view of a typed array/u],
-    ['const x = new Int16Array(4); const v = x.subarray(1); return v.byteOffset;', /observable storage or backing buffer/u],
-    ['const x = new Float32Array(4); const v = x.subarray(1); return v.buffer.byteLength;', /observable storage or backing buffer/u],
-    ['const x = new Uint8Array(4); const v = x.subarray(0, 2); x[0] = 1; return v[0] ?? 0;', /view of a typed array that changes later/u],
-    ['const x = new Uint8Array(4); const t = x.subarray(1); change(x); return t.length;', /view of a typed array that changes later/u],
     ['const x = [1, 2]; try { x[5] = 1; } catch { return 1; } return 0;', /try block/u],
     ['const x = new Uint8Array(4); change2(x, x); return 0;', /cannot also be used in another argument/u],
     ['const x = new Uint8Array(4); x.fill(x[0] ?? 0, x.subarray(1).length); x.set([1], x.subarray(1).length); return 0;', /only be read by copying/u],
-    ['const x = new Uint8Array(4); const v = x.subarray(0, 2); x.reverse(); return v[0] ?? 0;', /view of a typed array that changes later/u],
     ['bytes[0] = 1; return 0;', /needs a local/u],
+    ['const x = new Int16Array(4); const v = x.subarray(1); const rows = [x]; v[0] = 1; return rows.length;', /./u],
+    ['const x = new Int16Array(4); const v = x.subarray(1); const read = (): number => v[0] ?? 0; x[1] = 2; return read();', /./u],
   ]) await t.test(body, child => {
     const { write, read, compile } = workspace(child, 'ts-rust-typed-');
     write('entry.ts', 'function change(a: Uint8Array): void { a[0] = 1; }\n'
