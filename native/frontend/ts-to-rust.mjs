@@ -38025,7 +38025,7 @@ function isCommonJsEntry(source, options) {
   if (source.impliedNodeFormat !== void 0) return source.impliedNodeFormat === typescript_default.ModuleKind.CommonJS;
   return options.module === typescript_default.ModuleKind.CommonJS;
 }
-function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [], target = "node" } = {}) {
+function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [], target = "node", onChecked } = {}) {
   if (target !== "node" && target !== "browser") throw new Error(`--target ${target}: the target is node or browser`);
   checkInteropPackages(interopPackages);
   const both = interopPackages.find((name) => compilePackages.includes(name));
@@ -38093,6 +38093,7 @@ function analyzeFile(input, project, { allowPackages = [], compilePackages = [],
     source = program.getSourceFile(input);
     diagnostics = errorsOf(program);
   }
+  onChecked?.(program, diagnostics.length);
   if (diagnostics.length) {
     const note = (diagnostic) => dom && diagnostic.file && lowered.consumers.has(resolve12(diagnostic.file.fileName)) ? ` (lib.dom's node types name the ${XMLDOM} classes compiled from source, whose members the program must use as they are typed)` : "";
     throw new Error(diagnostics.map((diagnostic) => formatDiagnostic2(diagnostic) + note(diagnostic)).join("\n"));
@@ -54186,8 +54187,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       } }];
     }
     if (typescript_default.isIdentifier(bare)) {
-      const local = locals.get(checker.getSymbolAtLocation(bare));
-      if (local && !local.mutable && !local.parameter && numericTyped(local.type)) {
+      const symbol = checker.getSymbolAtLocation(bare);
+      const local = locals.get(symbol);
+      const loopElement = symbol?.valueDeclaration && typescript_default.isVariableDeclaration(symbol.valueDeclaration) && typescript_default.isVariableDeclarationList(symbol.valueDeclaration.parent) && typescript_default.isForOfStatement(symbol.valueDeclaration.parent.parent);
+      if (local && loopElement && !local.mutable && !local.parameter && numericTyped(local.type)) {
         failShared(bare, shareableKind(local.type), "getRandomValues fills the typed array a value holds; JavaScript shares it");
       }
       return void 0;
@@ -60709,6 +60712,13 @@ function convert({
   const rust = emitNative(ir, emitter);
   const target = resolve13(output);
   const dependencies2 = target.replace(/\.rs$/u, ".deps.toml");
+  const manifest = cargoDependencies(rust, basename2(target));
+  if (manifest) writeAtomically(dependencies2, manifest);
+  else if (existsSync5(dependencies2)) unlinkSync(dependencies2);
+  writeAtomically(target, rust);
+  return rust;
+}
+function cargoDependencies(rust, name) {
   const header = [];
   const wasm = [];
   const native = [];
@@ -60717,24 +60727,19 @@ function convert({
     if (!match) break;
     (match[1] === "wasm32" ? wasm : match[1] ? native : header).push(match[2]);
   }
-  if (header.length || wasm.length || native.length) {
-    const sections = [];
-    if (header.length) sections.push(`[dependencies]
+  if (!header.length && !wasm.length && !native.length) return void 0;
+  const sections = [];
+  if (header.length) sections.push(`[dependencies]
 ${header.join("\n")}
 `);
-    if (native.length) sections.push(`[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+  if (native.length) sections.push(`[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ${native.join("\n")}
 `);
-    if (wasm.length) sections.push(`[target.'cfg(target_arch = "wasm32")'.dependencies]
+  if (wasm.length) sections.push(`[target.'cfg(target_arch = "wasm32")'.dependencies]
 ${wasm.join("\n")}
 `);
-    writeAtomically(dependencies2, `# Cargo dependencies of ${basename2(target)}.
-${sections.join("\n")}`);
-  } else if (existsSync5(dependencies2)) {
-    unlinkSync(dependencies2);
-  }
-  writeAtomically(target, rust);
-  return rust;
+  return `# Cargo dependencies of ${name}.
+${sections.join("\n")}`;
 }
 
 // src/project.mjs
