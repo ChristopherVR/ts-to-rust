@@ -458,6 +458,13 @@ declare module 'node:zlib' {
   export function inflateRawSync(buffer: InputType): Buffer;
   export function gunzipSync(buffer: InputType): Buffer;
   export function unzipSync(buffer: InputType): Buffer;
+  export function brotliDecompressSync(buffer: InputType): Buffer;
+  type CompressCallback = (error: Error | null, result: Buffer) => void;
+  export function inflate(buffer: InputType, callback: CompressCallback): void;
+  export function inflateRaw(buffer: InputType, callback: CompressCallback): void;
+  export function gunzip(buffer: InputType, callback: CompressCallback): void;
+  export function unzip(buffer: InputType, callback: CompressCallback): void;
+  export function brotliDecompress(buffer: InputType, callback: CompressCallback): void;
   export function crc32(data: string | Uint8Array, value?: number): number;
 }
 

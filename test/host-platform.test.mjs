@@ -2,6 +2,7 @@
 // file system and compression, each compared with Node byte for byte.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { rejects } from './support/compare.mjs';
 import { matchesNode, workspace } from './support/host.mjs';
 
 // A deterministic pseudo-random source for generated inputs (mulberry32).
@@ -276,6 +277,111 @@ export async function elapsed(): Promise<string> {
 }
 `;
   await matchesNode(t, source, 'elapsed: true true true true true\n');
+});
+
+test('performance marks and measures match Node: entries, order, relations and errors', async t => {
+  // Times are not deterministic: the program prints their relations (an entry's start is a
+  // mark's, a duration is end minus start, times only grow) and the times it chose itself.
+  const source = `
+function show(entry: PerformanceEntry): string {
+  return entry.name + ':' + entry.entryType;
+}
+
+function attempt(run: () => void): string {
+  try {
+    run();
+    return 'ok';
+  } catch (error) {
+    return error instanceof Error ? error.name + ': ' + error.message : 'other';
+  }
+}
+
+export function timeline(): string {
+  const out: string[] = [];
+  const a = performance.mark('a');
+  const later = performance.now();
+  out.push(show(a) + ' ' + a.duration + ' ' + (a.startTime >= 0) + ' ' + (a.startTime <= later) + ' ' + String(a.detail));
+  const b = performance.mark('b', { startTime: 1e9, detail: { x: 1, y: [1, 'two', null] } });
+  out.push(b.startTime + ' ' + JSON.stringify(b.detail));
+  const ab = performance.measure('a-b', 'a', 'b');
+  out.push(show(ab) + ' ' + (ab.startTime === a.startTime) + ' ' + (ab.duration === 1e9 - a.startTime) + ' ' + String(ab.detail));
+  const fixed = performance.measure('fixed', { start: 1e6, end: 1e6 + 4, detail: [1] });
+  out.push(fixed.startTime + ' ' + fixed.duration + ' ' + JSON.stringify(fixed.detail));
+  const fromB = performance.measure('from-b', { start: 'b', duration: 3 });
+  out.push(fromB.startTime + ' ' + fromB.duration);
+  const untilB = performance.measure('until-b', { end: 'b', duration: 2.5 });
+  out.push(untilB.startTime + ' ' + untilB.duration);
+  const toB = performance.measure('to-b', undefined, 'b');
+  out.push(toB.startTime + ' ' + toB.duration);
+  const before = performance.now();
+  const now = performance.measure('now');
+  const sinceA = performance.measure('since-a', 'a');
+  const after = performance.now();
+  out.push(now.startTime + ' ' + (now.duration >= before) + ' ' + (now.duration <= after));
+  out.push((sinceA.startTime === a.startTime) + ' ' + (sinceA.startTime + sinceA.duration >= before));
+  const options = performance.measure('options', { duration: 5, detail: 'text' });
+  out.push(options.startTime + ' ' + (options.duration >= before) + ' ' + String(options.detail));
+  performance.mark('b', { startTime: 2e9 });
+  out.push(String(performance.measure('b-again', 'b').startTime));
+  out.push(attempt(() => { performance.measure('x', 'nope'); }));
+  out.push(attempt(() => { performance.measure('x', 'a', 'nope'); }));
+  out.push(attempt(() => { performance.measure('x', { start: 'nope' }); }));
+  out.push(attempt(() => { performance.measure('x', { start: 1, end: 2, duration: 3 }); }));
+  out.push(attempt(() => { performance.measure('x', { start: 1 }, 'b'); }));
+  out.push(attempt(() => { performance.measure('x', { end: -2 }); }));
+  out.push(attempt(() => { performance.measure('x', { start: 1, duration: -1e21 }); }));
+  out.push(attempt(() => { performance.mark('y', { startTime: -1.5e-7 }); }));
+  out.push(attempt(() => { performance.mark('y', { startTime: -Infinity }); }));
+  out.push(attempt(() => { performance.mark('nodeStart'); }));
+  out.push(attempt(() => { performance.clearMarks('loopExit'); }));
+  out.push(performance.getEntries().map(show).join(','));
+  out.push(performance.getEntriesByName('b').map(entry => String(entry.startTime)).join(','));
+  out.push(performance.getEntriesByName('a', 'measure').length + ' ' + performance.getEntriesByName('a', 'mark').length
+    + ' ' + performance.getEntriesByType('mark').length + ' ' + performance.getEntriesByType('measure').length
+    + ' ' + performance.getEntriesByType('bogus').length + ' ' + performance.getEntriesByName('a', 'bogus').length);
+  performance.clearMarks('b');
+  out.push(performance.getEntriesByType('mark').map(show).join(',') + ' ' + attempt(() => { performance.measure('x', 'b'); }));
+  performance.clearMeasures('fixed');
+  out.push(performance.getEntriesByType('measure').length + ' ' + performance.getEntriesByName('fixed').length);
+  performance.clearMeasures();
+  out.push(performance.getEntries().map(show).join(','));
+  performance.clearMarks();
+  out.push(performance.getEntries().length + ' ' + typeof performance.mark + ' ' + typeof performance.getEntries);
+  return out.join('\\n');
+}
+
+// Entries with equal start times keep the order they were made in, marks before measures.
+export function ties(): string {
+  for (const name of ['c', 'a', 'b']) performance.mark(name, { startTime: 7 });
+  performance.measure('m', { start: 7, end: 9 });
+  performance.mark('first', { startTime: 3 });
+  performance.mark('nan', { startTime: NaN });
+  performance.measure('m0', { start: 0, end: 7 });
+  const names = performance.getEntries().map(entry => entry.name).join(',');
+  performance.clearMarks();
+  performance.clearMeasures();
+  return names;
+}
+`;
+  await matchesNode(t, source);
+});
+
+test('performance user timing forms that cannot be exact fail at conversion', async t => {
+  await rejects(t, [
+    ['a milestone', "export function f(): number { return performance.measure('x', 'nodeStart').duration; }", /milestone is unsupported/u],
+    ['a milestone in options', "export function f(): number { return performance.measure('x', { start: 'loopStart' }).duration; }",
+      /milestone is unsupported/u],
+    ['getEntries with fetch', "export async function f(): Promise<number> { await fetch('http://localhost:1'); return performance.getEntries().length; }",
+      /resource entry for each fetch/u],
+    ['resource entries with fetch', "export async function f(): Promise<number> { await fetch('http://localhost:1'); return performance.getEntriesByType('resource').length; }",
+      /resource entry for each fetch/u],
+    ['a function detail', "export function f(): void { performance.mark('x', { detail: () => 1 }); }", /dynamically typed value|unsupported/u],
+    ['a class instance detail', "class Point { x = 1; }\nexport function f(): void { performance.mark('x', { detail: new Point() }); }",
+      /class instance/u],
+    ['options that are not a literal', "export function f(): void { const options = { startTime: 1 }; performance.mark('x', options); }",
+      /object literal/u],
+    ['an entry method', "export function f(): string { return JSON.stringify(performance.mark('x').toJSON()); }", /toJSON|not supported/u],
+  ]);
 });
 
 test('node:fs reads, writes, lists and makes directories as Node does, with its errors', async t => {

@@ -1,0 +1,376 @@
+// WHATWG streams the program constructs (src/streams.mjs, src/streams-runtime.ts): readable,
+// writable and transform streams, readers, writers, pipes and tees, whose callbacks and promises
+// must settle in Node.js's job order (each case logs from callbacks and from a chain of
+// microtasks running beside them), and DecompressionStream, whose chunks must be Node.js's.
+import { test } from 'node:test';
+import zlib from 'node:zlib';
+import { matchesNode } from './support/host.mjs';
+import { rejects } from './support/compare.mjs';
+
+test('readable streams settle in Node.js job order', async t => {
+  await matchesNode(t, `class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+
+function ticker(log: Log, n: number): void {
+  let p: Promise<void> = Promise.resolve();
+  for (let i = 0; i < n; i++) {
+    const k = i;
+    p = p.then(() => { log.put('t' + String(k)); });
+  }
+}
+
+export async function ordering(): Promise<string> {
+  const log = new Log();
+  const stream = new ReadableStream<string>({
+    start(controller) { log.put('start'); controller.enqueue('a'); },
+    async pull(controller) { log.put('pull'); await null; log.put('pulled'); controller.enqueue('b'); },
+  });
+  ticker(log, 8);
+  const reader = stream.getReader();
+  const first = reader.read();
+  first.then(r => log.put('first ' + (r.done ? 'done' : r.value)));
+  const second = reader.read();
+  second.then(r => log.put('second ' + (r.done ? 'done' : r.value)));
+  await second;
+  await null; await null; await null; await null; await null;
+  return log.text();
+}
+
+export async function asyncStart(): Promise<string> {
+  const log = new Log();
+  const stream = new ReadableStream<number>({
+    async start(controller) { log.put('start'); await null; log.put('started'); controller.enqueue(1); controller.close(); },
+    pull() { log.put('pull'); },
+  });
+  ticker(log, 10);
+  const reader = stream.getReader();
+  reader.closed.then(() => log.put('closed'));
+  const a = await reader.read();
+  log.put('a ' + String(a.value));
+  const b = await reader.read();
+  log.put('b ' + String(b.done));
+  await null; await null;
+  return log.text();
+}
+
+export async function errors(): Promise<string> {
+  const log = new Log();
+  try {
+    new ReadableStream<number>({ start() { throw new Error('start failed'); } });
+  } catch (error) {
+    log.put('caught ' + (error instanceof Error ? error.message : '?'));
+  }
+  const rejecting = new ReadableStream<number>({ async start() { await null; throw new TypeError('async start'); } });
+  try { await rejecting.getReader().read(); } catch (error) { log.put('read ' + String(error)); }
+  let saved: ReadableStreamDefaultController<number> | undefined;
+  const erroring = new ReadableStream<number>({ start(controller) { saved = controller; } });
+  const reader = erroring.getReader();
+  const pending = reader.read();
+  reader.closed.catch((error: unknown) => log.put('closed ' + String(error)));
+  saved?.error(new RangeError('boom'));
+  try { await pending; } catch (error) { log.put('pending ' + String(error)); }
+  log.put('desired ' + String(saved?.desiredSize));
+  try { saved?.enqueue(1); } catch (error) { log.put('enqueue ' + String(error)); }
+  return log.text();
+}
+
+export async function cancelAndRelease(): Promise<string> {
+  const log = new Log();
+  const stream = new ReadableStream<number>({
+    start(controller) { controller.enqueue(1); },
+    cancel(reason) { log.put('cancel ' + String(reason)); },
+  });
+  const reader = stream.getReader();
+  log.put('locked ' + String(stream.locked));
+  const read = await reader.read();
+  log.put('read ' + String(read.value));
+  const pending = reader.read();
+  const cancelled = reader.cancel('stop');
+  const after = await pending;
+  log.put('after ' + String(after.done));
+  await cancelled;
+  log.put('cancelled');
+  const other = new ReadableStream<number>();
+  const r2 = other.getReader();
+  const p = r2.read();
+  r2.releaseLock();
+  try { await p; } catch (error) { log.put('released ' + String(error)); }
+  try { await r2.closed; } catch (error) { log.put('closed ' + String(error)); }
+  log.put('locked ' + String(other.locked));
+  try { other.getReader(); other.getReader(); } catch (error) { log.put('twice ' + String(error)); }
+  try { await other.cancel(); } catch (error) { log.put('cancel locked ' + String(error)); }
+  return log.text();
+}
+
+export async function strategies(): Promise<string> {
+  const log = new Log();
+  let saved: ReadableStreamDefaultController<string> | undefined;
+  const stream = new ReadableStream<string>({
+    start(controller) { saved = controller; log.put('d ' + String(controller.desiredSize)); },
+    pull(controller) { log.put('pull ' + String(controller.desiredSize)); },
+  }, { highWaterMark: 10, size: chunk => chunk.length });
+  await null;
+  saved?.enqueue('abcd');
+  log.put('d ' + String(saved?.desiredSize));
+  saved?.enqueue('abcdefgh');
+  log.put('d ' + String(saved?.desiredSize));
+  await null; await null;
+  const reader = stream.getReader();
+  const r = await reader.read();
+  log.put('r ' + (r.done ? '' : r.value) + ' ' + String(saved?.desiredSize));
+  try { new ReadableStream<number>({}, { highWaterMark: -1 }); } catch (error) { log.put(String(error)); }
+  const counted = new ReadableStream<number>({ start(c) { log.put('count ' + String(c.desiredSize)); } }, new CountQueuingStrategy({ highWaterMark: 3 }));
+  log.put(String(counted.locked));
+  const bytes = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array(5)); log.put('bytes ' + String(c.desiredSize)); } }, new ByteLengthQueuingStrategy({ highWaterMark: 16 }));
+  log.put(String(bytes.locked));
+  return log.text();
+}
+
+export async function iterate(): Promise<string> {
+  const log = new Log();
+  const stream = new ReadableStream<number>({
+    start(controller) { controller.enqueue(1); controller.enqueue(2); controller.enqueue(3); },
+    cancel(reason) { log.put('cancel ' + String(reason)); },
+  });
+  ticker(log, 12);
+  for await (const chunk of stream) {
+    log.put('chunk ' + String(chunk));
+    if (chunk === 2) break;
+  }
+  log.put('locked ' + String(stream.locked));
+  const done = new ReadableStream<string>({ start(c) { c.enqueue('x'); c.close(); } });
+  for await (const chunk of done) log.put('x ' + chunk);
+  log.put('end');
+  return log.text();
+}
+
+export async function errorShape(): Promise<string> {
+  const log = new Log();
+  const stream = new ReadableStream<number>();
+  stream.getReader();
+  try { stream.getReader(); } catch (e) {
+    log.put(String(e instanceof TypeError) + ' ' + String(e instanceof Error) + ' ' + (e instanceof Error ? e.name + '|' + e.message : '') + ' ' + \`\${e}\`);
+  }
+  try { await stream.cancel(); } catch (e) { log.put('cancel ' + String(e)); }
+  return log.text();
+}
+`);
+});
+
+test('writable and transform streams, pipes and tees settle in Node.js job order', async t => {
+  await matchesNode(t, `class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+
+function ticker(log: Log, n: number): void {
+  let p: Promise<void> = Promise.resolve();
+  for (let i = 0; i < n; i++) {
+    const k = i;
+    p = p.then(() => { log.put('t' + String(k)); });
+  }
+}
+
+export async function writable(): Promise<string> {
+  const log = new Log();
+  const stream = new WritableStream<string>({
+    start() { log.put('start'); },
+    write(chunk) { log.put('write ' + chunk); },
+    close() { log.put('close'); },
+  }, { highWaterMark: 2 });
+  const writer = stream.getWriter();
+  log.put('desired ' + String(writer.desiredSize));
+  ticker(log, 10);
+  const a = writer.write('a');
+  const b = writer.write('b');
+  log.put('desired ' + String(writer.desiredSize));
+  a.then(() => log.put('a done'));
+  b.then(() => log.put('b done'));
+  writer.ready.then(() => log.put('ready'));
+  await writer.close();
+  log.put('closed');
+  await writer.closed;
+  log.put('end');
+  return log.text();
+}
+
+export async function asyncSink(): Promise<string> {
+  const log = new Log();
+  const stream = new WritableStream<number>({
+    async write(chunk) { log.put('w' + String(chunk)); await null; log.put('w' + String(chunk) + ' end'); },
+    async close() { log.put('close'); },
+  });
+  const writer = stream.getWriter();
+  ticker(log, 12);
+  writer.write(1);
+  writer.write(2);
+  log.put('d ' + String(writer.desiredSize));
+  await writer.ready;
+  log.put('ready');
+  await writer.close();
+  log.put('end');
+  return log.text();
+}
+
+export async function abortSink(): Promise<string> {
+  const log = new Log();
+  const stream = new WritableStream<number>({
+    write(chunk) { log.put('w' + String(chunk)); return new Promise<void>((resolve) => { setTimeout(resolve, 5); }); },
+    abort(reason) { log.put('abort ' + String(reason)); },
+  });
+  const writer = stream.getWriter();
+  const w1 = writer.write(1).then(() => log.put('w1 ok'), (e) => log.put('w1 ' + String(e)));
+  const w2 = writer.write(2).then(() => log.put('w2 ok'), (e) => log.put('w2 ' + String(e)));
+  const ab = writer.abort('stop').then(() => log.put('aborted'));
+  await w1; await w2; await ab;
+  try { await writer.closed; } catch (e) { log.put('closed ' + String(e)); }
+  return log.text();
+}
+
+export async function transform(): Promise<string> {
+  const log = new Log();
+  const upper = new TransformStream<string, string>({
+    start() { log.put('tstart'); },
+    transform(chunk, controller) { log.put('t ' + chunk); controller.enqueue(chunk.toUpperCase()); },
+    flush(controller) { log.put('flush'); controller.enqueue('!'); },
+  });
+  const source = new ReadableStream<string>({
+    start(controller) { controller.enqueue('a'); controller.enqueue('b'); controller.close(); },
+  });
+  ticker(log, 20);
+  const out = source.pipeThrough(upper);
+  const reader = out.getReader();
+  for (;;) {
+    const r = await reader.read();
+    if (r.done) break;
+    log.put('got ' + r.value);
+  }
+  log.put('end');
+  return log.text();
+}
+
+export async function pipe(): Promise<string> {
+  const log = new Log();
+  const source = new ReadableStream<number>({
+    start(controller) { controller.enqueue(1); controller.enqueue(2); controller.enqueue(3); controller.close(); },
+  });
+  const sink = new WritableStream<number>({
+    write(chunk) { log.put('w' + String(chunk)); },
+    close() { log.put('sink close'); },
+  });
+  ticker(log, 25);
+  await source.pipeTo(sink);
+  log.put('piped ' + String(source.locked) + ' ' + String(sink.locked));
+  return log.text();
+}
+
+export async function pipeError(): Promise<string> {
+  const log = new Log();
+  const source = new ReadableStream<number>({
+    pull(controller) { controller.error(new Error('src fail')); },
+  });
+  const sink = new WritableStream<number>({
+    abort(reason) { log.put('abort ' + String(reason)); },
+  });
+  try { await source.pipeTo(sink); } catch (e) { log.put('pipe ' + String(e)); }
+  const s2 = new ReadableStream<number>({ start(c) { c.enqueue(1); } , cancel(r) { log.put('cancel ' + String(r)); } });
+  const k2 = new WritableStream<number>({ write() { throw new RangeError('sink fail'); } });
+  try { await s2.pipeTo(k2); } catch (e) { log.put('pipe2 ' + String(e)); }
+  const s3 = new ReadableStream<number>({ start(c) { c.enqueue(1); c.close(); } });
+  const k3 = new WritableStream<number>({ close() { log.put('k3 close'); } });
+  await s3.pipeTo(k3, { preventClose: true });
+  log.put('k3 locked ' + String(k3.locked));
+  return log.text();
+}
+
+export async function tee(): Promise<string> {
+  const log = new Log();
+  const source = new ReadableStream<string>({
+    start(controller) { controller.enqueue('x'); controller.enqueue('y'); controller.close(); },
+  });
+  const [left, right] = source.tee();
+  ticker(log, 15);
+  const l = left.getReader();
+  const r = right.getReader();
+  const a = await l.read();
+  log.put('l ' + String(a.value));
+  const b = await r.read();
+  log.put('r ' + String(b.value));
+  const c = await l.read();
+  log.put('l ' + String(c.value));
+  await l.cancel('done');
+  const d = await r.read();
+  log.put('r ' + String(d.value));
+  const e = await r.read();
+  log.put('r done ' + String(e.done));
+  return log.text();
+}
+
+`);
+});
+
+test('DecompressionStream gives Node.js chunks and errors', async t => {
+  const text = Array.from({ length: 3000 }, (_, i) => `line ${i} ${'x'.repeat(i % 17)}\n`).join('');
+  const lit = b => `new Uint8Array([${[...b].join(',')}])`;
+  const gz = zlib.gzipSync(text), df = zlib.deflateSync(text), raw = zlib.deflateRawSync('hello hello hello');
+  const multi = Buffer.concat([zlib.gzipSync('first '), zlib.gzipSync('second')]);
+  const junk = Buffer.concat([zlib.deflateSync('abc'), Buffer.from([1, 2])]);
+  const trunc = gz.subarray(0, 100);
+  await matchesNode(t, `class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+async function drain(stream: ReadableStream<Uint8Array>, log: Log): Promise<void> {
+  const reader = stream.getReader();
+  let total = 0;
+  const sizes: number[] = [];
+  try {
+    for (;;) {
+      const r = await reader.read();
+      if (r.done) break;
+      sizes.push(r.value.byteLength);
+      total += r.value.byteLength;
+    }
+    log.put('sizes ' + sizes.join('/') + ' total ' + String(total));
+  } catch (e) {
+    log.put('error ' + String(e) + ' after ' + sizes.join('/'));
+  }
+}
+async function run(ds: DecompressionStream, data: Uint8Array<ArrayBuffer>, split: number, log: Log): Promise<void> {
+  const writer = ds.writable.getWriter();
+  const done = drain(ds.readable, log);
+  for (let i = 0; i < data.length; i += split) writer.write(data.slice(i, Math.min(data.length, i + split))).catch(() => {});
+  writer.close().catch(() => {});
+  await done;
+}
+export async function gzipWhole(): Promise<string> { const log = new Log(); await run(new DecompressionStream('gzip'), ${lit(gz)}, 1 << 30, log); return log.text(); }
+export async function gzipSplit(): Promise<string> { const log = new Log(); await run(new DecompressionStream('gzip'), ${lit(gz)}, 1000, log); return log.text(); }
+export async function deflateSplit(): Promise<string> { const log = new Log(); await run(new DecompressionStream('deflate'), ${lit(df)}, 777, log); return log.text(); }
+export async function raw(): Promise<string> { const log = new Log(); await run(new DecompressionStream('deflate-raw'), ${lit(raw)}, 5, log); return log.text(); }
+export async function multi(): Promise<string> { const log = new Log(); await run(new DecompressionStream('gzip'), ${lit(multi)}, 1 << 30, log); return log.text(); }
+export async function junk(): Promise<string> { const log = new Log(); await run(new DecompressionStream('deflate'), ${lit(junk)}, 1 << 30, log); return log.text(); }
+export async function truncated(): Promise<string> { const log = new Log(); await run(new DecompressionStream('gzip'), ${lit(trunc)}, 1 << 30, log); return log.text(); }
+export async function bad(): Promise<string> { const log = new Log(); await run(new DecompressionStream('deflate'), new Uint8Array([1, 2, 3, 4]), 1 << 30, log); return log.text(); }
+export async function piped(): Promise<string> {
+  const log = new Log();
+  const data = ${lit(df)};
+  const source = new ReadableStream<Uint8Array<ArrayBuffer>>({ start(c) { c.enqueue(data.slice(0, 500)); c.enqueue(data.slice(500)); c.close(); } });
+  await drain(source.pipeThrough(new DecompressionStream('deflate')), log);
+  return log.text();
+}
+`);
+});
+
+test('stream forms that are not supported fail at conversion', async t => {
+  await rejects(t, [
+    ['CompressionStream', "export function f(): ReadableStream<Uint8Array> { return new CompressionStream('gzip').readable; }",
+      /CompressionStream is unsupported/u],
+    ['a computed DecompressionStream format', "export function f(format: 'gzip' | 'deflate'): ReadableStream<Uint8Array> { return new DecompressionStream(format).readable; }",
+      /literal format/u],
+    ['a byte stream', "export function f(): ReadableStream<Uint8Array> { return new ReadableStream({ type: 'bytes' }); }",
+      /byte streams/u],
+    ['a BYOB reader', "export function f(): void { const s = new ReadableStream<number>(); s.getReader({ mode: 'byob' }); }",
+      /BYOB/u],
+    ['a source built elsewhere', "const source: UnderlyingDefaultSource<number> = {};\nexport function f(): ReadableStream<number> { return new ReadableStream<number>(source); }",
+      /object literal/u],
+    ['a pipe signal', "export async function f(): Promise<void> { const s = new ReadableStream<number>(); await s.pipeTo(new WritableStream<number>(), { signal: new AbortController().signal }); }",
+      /signal option/u],
+    ['a callback using this', "export function f(): ReadableStream<number> { return new ReadableStream<number>({ start() { console.log(this); } }); }",
+      /cannot use this/u],
+    ['a fetch body beside constructed streams', "export async function f(): Promise<number> { const r = await fetch('http://localhost/'); const s = new ReadableStream<number>(); return (r.body === null ? 0 : 1) + (s.locked ? 1 : 0); }",
+      /fetch body/u],
+  ]);
+});

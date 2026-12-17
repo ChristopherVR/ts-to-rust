@@ -61,6 +61,15 @@ release workflow uses it as the GitHub release notes.
   instances and functions (they cross as opaque objects), and an object a package throws keeps
   its prototype, accessors and symbol keys when the program passes the error back. An uncaught
   class instance or named function prints as Node's `util.inspect` shows it.
+- `node:zlib`: `brotliDecompressSync` and the callback forms `inflate`, `inflateRaw`, `gunzip`,
+  `unzip` and `brotliDecompress`, with Node.js's errors; callbacks run in the turns of the event
+  loop Node.js's thread pool passes give them. Brotli compression still fails at conversion.
+- `performance.mark`, `performance.measure`, `getEntries`, `getEntriesByName`, `getEntriesByType`,
+  `clearMarks` and `clearMeasures`, with Node.js's entries, order and errors.
+- WHATWG streams the program constructs: `ReadableStream` (sources, controllers, strategies,
+  readers, `for await`, `tee`), `WritableStream` and writers, `TransformStream`, `pipeTo` and
+  `pipeThrough`, with Node.js's job order and errors; and `DecompressionStream` for gzip, deflate
+  and deflate-raw, with Node.js's chunk sizes.
 - Stateful thenable literals can spread a source `const` from an enclosing block or function
   (loop bodies, nested callbacks), appear in concise arrow bodies, and use a `then` arrow that
   reads the enclosing method's `this`.

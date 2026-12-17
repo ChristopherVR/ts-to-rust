@@ -1286,7 +1286,7 @@ pub mod __tsr_dyn {
         fn primitive_text(&self) -> Vec<u16> {
             match self {
                 Self::Undefined => units("undefined"),
-                Self::Reason(reason) => super::__tsr_error::text(&reason.name, &reason.message),
+                Self::Reason(reason) => reason.to_text(),
                 Self::Null => units("null"),
                 Self::Bool(value) => units(if *value { "true" } else { "false" }),
                 Self::Number(value) => number_text(*value),

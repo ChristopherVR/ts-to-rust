@@ -365,7 +365,8 @@ export function createPromiseLowering(ctx) {
             const kind = !reassigned ? ctx.shareableKind(local.type) : undefined;
             ctx.failShared(node, kind, `${what} cannot capture ${node.text}, which changes (JavaScript would share the variable)`);
           }
-          if (local.parameter && ctx.isComposite(local.type) && !isAsync(ctx.currentFunction())) {
+          // (The streams runtime's chunk parameters hold chunks it owns; see `streamsRuntimeCall`.)
+          if (local.parameter && ctx.isComposite(local.type) && !isAsync(ctx.currentFunction()) && !streamsRuntime(fnNode)) {
             fail(node, `${what} cannot capture the parameter ${node.text}: its caller may change it later`);
           }
         }
@@ -477,7 +478,17 @@ export function createPromiseLowering(ctx) {
       : { type: 'text', ir: { kind: 'textliteral', units: [] } };
     if (message.type !== 'text') fail(args[0], 'error message must be a string');
     const cause = args.length >= 2 ? errorOptionsCause(args[1], locals) : undefined;
+    const code = nodeErrorCode(bare);
+    if (code) return { kind: 'newerror', name: `Coded:${code}:${bare.expression.text}`, message: message.ir };
     return { kind: 'newerror', name: bare.expression.text, message: message.ir, ...(cause ? { cause } : {}) };
+  }
+
+  // The streams runtime (src/streams-runtime.ts) makes Node.js's internal errors in functions
+  // named for their code (`__tsrError_ERR_INVALID_STATE`): the error they build has that code.
+  function nodeErrorCode(node) {
+    let top = node;
+    while (top.parent && !ts.isSourceFile(top.parent)) top = top.parent;
+    return ts.isFunctionDeclaration(top) && /^__tsrError_(ERR_[A-Z_]+)$/u.exec(top.name?.text ?? '')?.[1];
   }
 
   function errorValue(node, locals, operation = 'reject') {
@@ -1352,6 +1363,8 @@ export function createPromiseLowering(ctx) {
       const fresh = assimilated.has(value)
         || !(ts.isIdentifier(operand) || ts.isPropertyAccessExpression(operand) || ts.isElementAccessExpression(operand));
       if (inner) return { type: inner, ir: { kind: 'await', value: value.ir, fresh } };
+      // `await null` / `await undefined`: a job for nothing.
+      if (value.type === 'undefined') return { type: 'undefined', ir: { kind: 'await', value: { kind: 'void' }, fresh: true } };
       return { type: value.type, ir: { kind: 'await', value: ctx.owned(value, node.expression).ir ?? value.ir, fresh: true } };
     }
     const head = ts.isCallExpression(node) || ts.isNewExpression(node) ? node.expression : node;
@@ -1407,8 +1420,22 @@ export function createPromiseLowering(ctx) {
     // A host operation (`crypto.subtle.digest(...)`) copies its arguments when called.
     const declaration = checker.getResolvedSignature(node)?.declaration;
     const host = declaration && isDefaultLibrary(declaration.getSourceFile());
-    if (isPromiseType(ctx.typeAt(node)) && !host) checkAsyncArguments(node.arguments, locals);
+    if (isPromiseType(ctx.typeAt(node)) && !host && !streamsRuntimeCall(node, declaration)) checkAsyncArguments(node.arguments, locals);
     return undefined;
+  }
+
+  // A call inside the streams runtime (src/streams-runtime.ts) to one of its functions, or to an
+  // underlying source's or sink's function: the chunks it passes on are ones it owns and never
+  // changes (the program's own calls are checked where it makes them).
+  function streamsRuntimeCall(node, declaration) {
+    return Boolean(declaration && streamsRuntime(declaration) && streamsRuntime(node));
+  }
+  // Whether `node` is in a declaration of the streams runtime, whose names start with `__tsr`.
+  function streamsRuntime(node) {
+    let top = node;
+    while (top.parent && !ts.isSourceFile(top.parent)) top = top.parent;
+    return (ts.isFunctionDeclaration(top) || ts.isClassDeclaration(top) || ts.isInterfaceDeclaration(top))
+      && /^__[Tt]sr/u.test(top.name?.text ?? '');
   }
 
   // Statements: `await x;`, `void promise;`, scheduling calls and promise operations for

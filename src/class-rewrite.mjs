@@ -11,6 +11,7 @@ import { setEvaluatedTexts } from './const-eval.mjs';
 import { lowerDecorators, lowerLocalDecorators } from './decorators.mjs';
 import { lowerMixins } from './mixins.mjs';
 import { hasBuiltinSubclasses, lowerBuiltinSubclasses } from './builtin-subclasses.mjs';
+import { hasStreams, lowerStreams } from './streams.mjs';
 import { setRewrittenOrigin } from './js-lane.mjs';
 import { applyEdits, blank } from './source-edits.mjs';
 import { afterImports, createImporter } from './rewrite-imports.mjs';
@@ -545,7 +546,8 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   }
   const builtins = [...files].some(file => hasBuiltinSubclasses(file.text));
   const thens = [...files].some(file => /\bthen\b/u.test(file.text));
-  if (!found.decorators && !found.mixins && !receivers.size && !builtins && !thens) return undefined;
+  const streams = [...files].some(file => hasStreams(file.text));
+  if (!found.decorators && !found.mixins && !receivers.size && !builtins && !thens && !streams) return undefined;
   const edits = new Map([...files].map(file => [file, []]));
   const runtimeNodes = [];
   const decoratorNodes = [];
@@ -563,6 +565,12 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
     generatedNames.add(name);
     return name;
   };
+  // Streams the program constructs are classes of a runtime compiled with it (src/streams.mjs).
+  if (streams && lowerStreams({ program, checker, files, fail, edits })) {
+    const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
+    const first = rebuild(program, host, edits, evaluationExtras, sources);
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks) ?? first.program;
+  }
   // Classes extending Map or Set extend a generated class instead; the rest of the rewrite sees
   // ordinary classes.
   if (builtins && lowerBuiltinSubclasses({ program, checker, files, entry, fail, edits, fresh })) {

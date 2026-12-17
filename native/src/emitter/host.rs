@@ -349,6 +349,36 @@ fn blob_callback() -> Scalar {
     .expect("a blob callback")
 }
 
+fn performance_entry() -> Scalar {
+    Scalar::host(Host::PerformanceEntry)
+}
+
+fn performance_entries() -> Scalar {
+    Scalar::array(performance_entry()).expect("an array of performance entries")
+}
+
+/// The callback of `inflate(data, callback)` and the other asynchronous decompressions of
+/// `node:zlib`: `(error: Error | null, result: Buffer) => void`.
+fn zlib_callback() -> Scalar {
+    Scalar::func(vec![optional_error(), buffer()], Scalar::Void).expect("a zlib callback")
+}
+
+fn optional_error() -> Scalar {
+    Scalar::optional(Scalar::error()).expect("an optional error")
+}
+
+/// A zlib callback whose result parameter is optional (`result?: Buffer`).
+fn zlib_optional_callback() -> Scalar {
+    Scalar::func(
+        vec![
+            optional_error(),
+            Scalar::optional(buffer()).expect("an optional buffer"),
+        ],
+        Scalar::Void,
+    )
+    .expect("a zlib callback")
+}
+
 /// The crate the JavaScript host bridge of a `wasm32` build needs (`native/src/host/js.rs`).
 pub(crate) const WASM_BINDGEN: &str = r#"wasm32:wasm-bindgen = "=0.2.130""#;
 
@@ -427,13 +457,23 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (
         ZLIB,
         include_str!("../host/zlib.rs"),
-        &[(
-            Some("host_zlib_inflate"),
-            &[
-                r#"flate2 = { version = "=1.1.9", default-features = false, features = ["zlib-rs"] }"#,
-                r#"zlib-rs = "=0.6.9""#,
-            ],
-        )],
+        &[
+            (
+                Some("host_zlib_inflate"),
+                &[
+                    r#"flate2 = { version = "=1.1.9", default-features = false, features = ["zlib-rs"] }"#,
+                    r#"zlib-rs = "=0.6.9""#,
+                ],
+            ),
+            (
+                Some("host_brotli"),
+                &[
+                    r#"alloc-no-stdlib = "=3.0.0""#,
+                    r#"alloc-stdlib = "=0.3.0""#,
+                    r#"brotli-decompressor = "=6.4.2""#,
+                ],
+            ),
+        ],
     ),
     (
         NODE_CRYPTO,
@@ -2284,6 +2324,124 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "performance.mark",
+        TIME,
+        "performance_mark",
+        Some("host_performance_entries"),
+        [Text, Value(optional_number), Value(dynamic)],
+        Returns::Type(performance_entry),
+        true
+    ),
+    op!(
+        "performance.measure",
+        TIME,
+        "performance_measure",
+        Some("host_performance_entries"),
+        [
+            Text,
+            Bits,
+            Value(optional_text),
+            Value(optional_number),
+            Value(optional_text),
+            Value(optional_number),
+            Value(optional_number),
+            Value(optional_text),
+            Value(dynamic)
+        ],
+        Returns::Type(performance_entry),
+        true
+    ),
+    op!(
+        "performance.getEntries",
+        TIME,
+        "performance_get_entries()",
+        Some("host_performance_entries"),
+        [],
+        Returns::Type(performance_entries),
+        false
+    ),
+    op!(
+        "performance.getEntriesByName",
+        TIME,
+        "performance_get_entries_by_name",
+        Some("host_performance_entries"),
+        [Text, Value(optional_text)],
+        Returns::Type(performance_entries),
+        false
+    ),
+    op!(
+        "performance.getEntriesByType",
+        TIME,
+        "performance_get_entries_by_type",
+        Some("host_performance_entries"),
+        [Text],
+        Returns::Type(performance_entries),
+        false
+    ),
+    op!(
+        "performance.clearMarks",
+        TIME,
+        "performance_clear_marks",
+        Some("host_performance_entries"),
+        [Value(optional_text)],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "performance.clearMeasures",
+        TIME,
+        "performance_clear_measures",
+        Some("host_performance_entries"),
+        [Value(optional_text)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "performanceEntry.name",
+        TIME,
+        "entry_name",
+        Some("host_performance_entries"),
+        [Value(performance_entry)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "performanceEntry.entryType",
+        TIME,
+        "entry_type",
+        Some("host_performance_entries"),
+        [Value(performance_entry)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "performanceEntry.startTime",
+        TIME,
+        "entry_start_time",
+        Some("host_performance_entries"),
+        [Value(performance_entry)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "performanceEntry.duration",
+        TIME,
+        "entry_duration",
+        Some("host_performance_entries"),
+        [Value(performance_entry)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "performanceEntry.detail",
+        TIME,
+        "entry_detail",
+        Some("host_performance_entries"),
+        [Value(performance_entry)],
+        Returns::Type(dynamic),
+        false
+    ),
+    op!(
         "formdata.new",
         FORMDATA,
         "formdata_new()",
@@ -2471,6 +2629,96 @@ const OPS: &[Op] = &[
         [Bits, Bytes],
         Returns::Type(buffer),
         true
+    ),
+    op!(
+        "zlib.inflateCallback",
+        ZLIB,
+        "inflate_callback",
+        Some("host_zlib_inflate_callback"),
+        [Bits, Bytes, Value(zlib_callback)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "zlib.inflateCallbackOptional",
+        ZLIB,
+        "inflate_callback_optional",
+        Some("host_zlib_inflate_callback"),
+        [Bits, Bytes, Value(zlib_optional_callback)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "zlib.brotliDecompress",
+        ZLIB,
+        "brotli_decompress",
+        Some("host_brotli"),
+        [Bytes],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "zlib.brotliCallback",
+        ZLIB,
+        "brotli_callback",
+        Some("host_brotli_callback"),
+        [Bytes, Value(zlib_callback)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "zlib.brotliCallbackOptional",
+        ZLIB,
+        "brotli_callback_optional",
+        Some("host_brotli_callback"),
+        [Bytes, Value(zlib_optional_callback)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "zlib.inflaterOpen",
+        ZLIB,
+        "inflater_open",
+        Some("host_zlib_inflater"),
+        [Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.inflaterWrite",
+        ZLIB,
+        "inflater_write",
+        Some("host_zlib_inflater"),
+        [Number, Bytes],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "zlib.inflaterFinish",
+        ZLIB,
+        "inflater_finish",
+        Some("host_zlib_inflater"),
+        [Number],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "zlib.inflaterChunk",
+        ZLIB,
+        "inflater_chunk",
+        Some("host_zlib_inflater"),
+        [Number],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "zlib.inflaterClose",
+        ZLIB,
+        "inflater_close",
+        Some("host_zlib_inflater"),
+        [Number],
+        Returns::Type(void),
+        false
     ),
     op!(
         "zlib.crc32",
@@ -5114,6 +5362,21 @@ impl Emitter<'_> {
                 "host_subtle_gen" | "host_subtle_asym" => self.require_helpers(&["host_subtle"]),
                 // A JSON Web Key of an EC, Ed25519, X25519 or RSA key uses their runtime.
                 "host_subtle_jwk" => self.require_helpers(&["host_subtle", "host_subtle_asym"]),
+                // The callback forms of node:zlib decompress, then call back.
+                "host_zlib_inflate_callback" => {
+                    self.require_helpers(&["host_zlib_inflate", "host_zlib_callback"]);
+                }
+                "host_zlib_inflater" => self.require_helpers(&["host_zlib_inflate"]),
+                "host_brotli_callback" => {
+                    self.require_helpers(&["host_brotli", "host_zlib_callback"])
+                }
+                // Entries sort with the runtime of `Array.prototype.sort`.
+                "host_performance_entries" => {
+                    self.require_helpers(&["array_timsort"]);
+                    if self.array_module() != "__tsr_array_ops" {
+                        return invalid("module binding conflicts with the array runtime");
+                    }
+                }
                 // Wrapping exports and imports in any format, and RSA-OAEP wraps.
                 "host_subtle_wrap" => {
                     self.require_helpers(&["host_subtle", "host_subtle_asym", "host_subtle_jwk"])

@@ -914,9 +914,7 @@ impl Emitter<'_> {
                 )?;
                 Ok(format!("{{ {check}; {text} }}"))
             }
-            CaughtPart::Text if self.error_root().is_none() => Ok(format!(
-                "self::__tsr_error::text(&{caught}.name, &{caught}.message)"
-            )),
+            CaughtPart::Text if self.error_root().is_none() => Ok(format!("{caught}.to_text()")),
             CaughtPart::Text => Ok(format!(
                 "self::__tsr_error::text(&{}, &{})",
                 self.caught_field(caught, "name")?,
@@ -997,7 +995,7 @@ impl Emitter<'_> {
                             return invalid(format!("unsupported error constructor {builtin}"));
                         }
                         let units = builtin.encode_utf16().collect::<Vec<_>>();
-                        format!("{caught}.value.is_none() && {caught}.name == {units:?}")
+                        format!("{caught}.is_builtin() && {caught}.name == {units:?}")
                     }
                     _ => return invalid("instanceof needs one class or built-in error"),
                 };

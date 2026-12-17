@@ -19,7 +19,7 @@ const appName = `host-app-${process.pid}`;
 const crate = join(repository, 'target', 'host-tests', appName);
 const targetDir = join(repository, 'target', 'host-tests', 'target');
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
-  exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', lib: ['ES2022', 'DOM', 'DOM.Iterable'] },
+  exactOptionalPropertyTypes: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', lib: ['ES2022', 'DOM', 'DOM.Iterable', 'DOM.AsyncIterable'] },
 include: ['*.ts'] });
 
 function run(command, args, options = {}) {
