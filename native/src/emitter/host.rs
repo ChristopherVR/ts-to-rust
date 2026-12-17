@@ -5456,9 +5456,11 @@ impl Emitter<'_> {
             "group_end" if !args.is_empty() => {
                 return invalid("console.groupEnd takes no arguments");
             }
-            "dir" if args.len() > 1 => return invalid("console.dir takes at most one argument"),
+            "dir" | "inspect" if args.len() > 1 => {
+                return invalid(format!("console.{function} takes at most one argument"));
+            }
             "log" | "error" | "assert" | "assert_spread" | "dir" | "group" | "group_end"
-            | "count" | "count_reset" | "time" | "time_end" => {}
+            | "count" | "count_reset" | "time" | "time_end" | "format" | "inspect" => {}
             _ => return invalid(format!("unknown console function {function}")),
         }
         let (condition, args) = if function == "assert" {
@@ -5507,8 +5509,8 @@ impl Emitter<'_> {
         for arg in args {
             let ty = self.expression_type(arg, scope)?;
             let element = ty.element();
-            if function == "dir" && element.is_some() {
-                return invalid("console.dir does not take a spread");
+            if matches!(function, "dir" | "inspect") && element.is_some() {
+                return invalid(format!("console.{function} does not take a spread"));
             }
             let nullable = ty.defined().and_then(Scalar::defined);
             let scalar = element.or(nullable).unwrap_or(ty);
@@ -5549,8 +5551,14 @@ impl Emitter<'_> {
                 .collect::<Vec<_>>();
             format!("&[{}]", items.join(", "))
         };
+        // `util.format` and `util.inspect`: the text the console would write.
+        let (result, function) = match function {
+            "format" => (Scalar::Text, "format_text"),
+            "inspect" => (Scalar::Text, "inspected"),
+            _ => (Scalar::Void, function),
+        };
         Ok((
-            Scalar::Void,
+            result,
             format!("self::{CONSOLE}::{function}({condition}{arguments})"),
         ))
     }

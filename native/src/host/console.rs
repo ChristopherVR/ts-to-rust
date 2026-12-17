@@ -287,6 +287,18 @@ pub mod __tsr_host_console {
         INDENT.set(INDENT.get().saturating_sub(2));
     }
 
+    /// `util.format(...)`: the text `console.log` writes.
+    pub fn format_text(args: &[Arg]) -> Vec<u16> {
+        format(args)
+    }
+
+    /// `util.inspect(value)` of a primitive: the text `console.dir` writes.
+    pub fn inspected(args: &[Arg]) -> Vec<u16> {
+        let mut text = Vec::new();
+        shown(&mut text, args.first().unwrap_or(&Arg::Undefined), true);
+        text
+    }
+
     pub fn dir(args: &[Arg]) {
         let mut text = Vec::new();
         shown(&mut text, args.first().unwrap_or(&Arg::Undefined), true);

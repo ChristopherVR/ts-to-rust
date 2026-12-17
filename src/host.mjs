@@ -2927,6 +2927,8 @@ export function createHost(ctx) {
     if (ts.isCallExpression(node)) {
       const inflater = inflaterCall(node, locals);
       if (inflater) return inflater;
+      const formatted = utilFormatCall(node, locals);
+      if (formatted) return formatted;
       const imported = nodeFunction(node.expression);
       if (imported) return nodeCall(node, imported, locals);
     }
@@ -3650,6 +3652,13 @@ export function createHost(ctx) {
       const test = inputs.shift();
       args.push(test ? ctx.condition(test, locals).ir : { kind: 'literal', type: 'bool', value: 'false' });
     }
+    args.push(...consoleArguments(inputs, locals));
+    return [{ kind: 'expr', value: { kind: 'host', op: leadingSpread ? 'console.assert_spread' : 'console.' + function_, args } }];
+  }
+
+  // The console's arguments: primitives, possibly optional, and spreads of their arrays.
+  function consoleArguments(inputs, locals, what = 'console') {
+    const args = [];
     for (const arg of inputs) {
       if (ts.isSpreadElement(arg)) {
         const source = copyBuffer(ctx.readShared(ctx.expression(arg.expression, locals), arg.expression));
@@ -3657,7 +3666,7 @@ export function createHost(ctx) {
         if (value.type === 'text') args.push({ kind: 'textop', op: 'codepoints', input: value.ir });
         else if (value.type === 'bytes' || ctx.numericTyped(value.type)) args.push({ kind: 'typedtoarray', input: value.ir });
         else if (consolePrimitive(ctx.elementOf(value.type))) args.push(value.ir);
-        else fail(arg, 'console spread requires a string, a numeric typed array, a Buffer or an array of strings, numbers, booleans or symbols');
+        else fail(arg, `${what} spread requires a string, a numeric typed array, a Buffer or an array of strings, numbers, booleans or symbols`);
         continue;
       }
       const value = ctx.expression(strip(arg), locals);
@@ -3667,10 +3676,23 @@ export function createHost(ctx) {
       } else if (consolePrimitive(ctx.nullishOf(value.type) ?? value.type)) {
         args.push(value.ir);
       } else {
-        fail(arg, 'console output supports strings, numbers, booleans, symbols, null and undefined');
+        fail(arg, `${what} output supports strings, numbers, booleans, symbols, null and undefined`);
       }
     }
-    return [{ kind: 'expr', value: { kind: 'host', op: leadingSpread ? 'console.assert_spread' : 'console.' + function_, args } }];
+    return args;
+  }
+
+  // `util.format(...)` and `util.inspect(value)`, which src/node-util.mjs rewrites to calls of
+  // the ambient `__tsrUtilFormat` and `__tsrUtilInspect`: the console's formatting, as text.
+  function utilFormatCall(node, locals) {
+    if (!ts.isIdentifier(node.expression) || !['__tsrUtilFormat', '__tsrUtilInspect'].includes(node.expression.text)) return undefined;
+    const declaration = checker.getResolvedSignature(node)?.declaration;
+    if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body
+        || !declaration.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword)) return undefined;
+    const inspect = node.expression.text === '__tsrUtilInspect';
+    if (inspect && node.arguments.some(ts.isSpreadElement)) fail(node, 'util.inspect takes a single primitive value');
+    const args = consoleArguments([...node.arguments], locals, inspect ? 'util.inspect' : 'util.format');
+    return host(inspect ? 'console.inspect' : 'console.format', args, 'text');
   }
 
   // `new DOMException(message?, name?)`: the error's name and message, or undefined for another

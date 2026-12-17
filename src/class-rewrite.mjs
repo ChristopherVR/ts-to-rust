@@ -12,6 +12,7 @@ import { lowerDecorators, lowerLocalDecorators } from './decorators.mjs';
 import { lowerMixins } from './mixins.mjs';
 import { hasBuiltinSubclasses, lowerBuiltinSubclasses } from './builtin-subclasses.mjs';
 import { hasStreams, lowerStreams } from './streams.mjs';
+import { hasNodeUtil, lowerNodeUtil } from './node-util.mjs';
 import { setRewrittenOrigin } from './js-lane.mjs';
 import { applyEdits, blank } from './source-edits.mjs';
 import { afterImports, createImporter } from './rewrite-imports.mjs';
@@ -547,7 +548,8 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   const builtins = [...files].some(file => hasBuiltinSubclasses(file.text));
   const thens = [...files].some(file => /\bthen\b/u.test(file.text));
   const streams = [...files].some(file => hasStreams(file.text));
-  if (!found.decorators && !found.mixins && !receivers.size && !builtins && !thens && !streams) return undefined;
+  const util = [...files].some(file => hasNodeUtil(file.text));
+  if (!found.decorators && !found.mixins && !receivers.size && !builtins && !thens && !streams && !util) return undefined;
   const edits = new Map([...files].map(file => [file, []]));
   const runtimeNodes = [];
   const decoratorNodes = [];
@@ -565,6 +567,12 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
     generatedNames.add(name);
     return name;
   };
+  // node:util's functions become plain TypeScript (src/node-util.mjs).
+  if (util && lowerNodeUtil({ program, checker, files, fail, edits })) {
+    const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
+    const first = rebuild(program, host, edits, evaluationExtras, sources);
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks) ?? first.program;
+  }
   // Streams the program constructs are classes of a runtime compiled with it (src/streams.mjs).
   if (streams && lowerStreams({ program, checker, files, fail, edits })) {
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));

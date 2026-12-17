@@ -1,0 +1,430 @@
+// `node:util` (and `util`): the functions compiled code supports, rewritten to plain TypeScript
+// before the program is lowered, after which no import of the module remains.
+//
+// - `promisify(f)` called at once, or bound to a const that is only called: each call becomes
+//   the promise Node.js's wrapper makes (`new Promise((resolve, reject) => f(...args, callback))`,
+//   whose callback rejects with a truthy error and resolves with the first result). `f` is a
+//   node:zlib callback function, a function the program declares, `setTimeout` or
+//   `setImmediate` (whose custom forms resolve with the value after the delay), or a node:fs
+//   callback function (which becomes node:fs/promises's function of the same name).
+// - `format(...)` and `inspect(value)` call ambient functions the host layer lowers with the
+//   console's formatter (src/host.mjs, native/src/host/console.rs).
+// - `types.isDate(value)` and the other checks: the answer the argument's type fixes, else an
+//   `instanceof` test.
+// - `isDeepStrictEqual(a, b)` of primitives (`Object.is`, `===`) and arrays of them (a generated
+//   function comparing lengths and elements).
+// - `TextEncoder` and `TextDecoder` are the globals.
+//
+// Everything else fails at conversion (`deprecate`, whose warning names the process id, and
+// `inherits`, which rewires prototypes, among them).
+import ts from 'typescript';
+import { afterImports } from './rewrite-imports.mjs';
+import { emitNode } from './source-edits.mjs';
+
+const K = ts.SyntaxKind;
+const UTIL_MODULES = new Set(['node:util', 'util']);
+const ZLIB_MODULES = new Set(['node:zlib', 'zlib']);
+const FS_MODULES = new Set(['node:fs', 'fs']);
+const ZLIB_CALLBACKS = new Set(['inflate', 'inflateRaw', 'gunzip', 'unzip', 'brotliDecompress']);
+// node:fs callback functions whose node:fs/promises function has the same name and result.
+const FS_CALLBACKS = new Set(['readFile', 'writeFile', 'appendFile', 'readdir', 'mkdir', 'unlink', 'rm', 'rename',
+  'copyFile', 'stat', 'lstat', 'realpath', 'mkdtemp', 'rmdir', 'truncate', 'access']);
+const TYPED_ARRAYS = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array',
+  'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array'];
+const ERRORS = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError',
+  'AggregateError', 'SuppressedError', 'DOMException'];
+// The `util.types` checks: the standard library types whose values answer true, and the class an
+// `instanceof` test uses when the argument's type does not fix the answer.
+const TYPE_CHECKS = {
+  isDate: [['Date'], 'Date'],
+  isRegExp: [['RegExp'], 'RegExp'],
+  isMap: [['Map'], 'Map'],
+  isSet: [['Set'], 'Set'],
+  isWeakMap: [['WeakMap'], 'WeakMap'],
+  isWeakSet: [['WeakSet'], 'WeakSet'],
+  isPromise: [['Promise'], 'Promise'],
+  isNativeError: [ERRORS, 'Error'],
+  isArrayBuffer: [['ArrayBuffer'], 'ArrayBuffer'],
+  isSharedArrayBuffer: [['SharedArrayBuffer'], 'SharedArrayBuffer'],
+  isAnyArrayBuffer: [['ArrayBuffer', 'SharedArrayBuffer'], undefined],
+  isDataView: [['DataView'], 'DataView'],
+  isTypedArray: [[...TYPED_ARRAYS, 'Buffer'], undefined],
+  isArrayBufferView: [[...TYPED_ARRAYS, 'Buffer', 'DataView'], undefined],
+  isGeneratorObject: [['Generator', 'AsyncGenerator'], undefined],
+  isMapIterator: [['MapIterator'], undefined],
+  isSetIterator: [['SetIterator'], undefined],
+  isCryptoKey: [['CryptoKey'], 'CryptoKey'],
+  ...Object.fromEntries(TYPED_ARRAYS.map(name => [`is${name}`, [name === 'Uint8Array' ? [name, 'Buffer'] : [name], name]])),
+};
+// Checks of functions, answered from the function's declaration.
+const FUNCTION_CHECKS = new Set(['isAsyncFunction', 'isGeneratorFunction']);
+// Standard library types whose values are only what they name: a value of one is never another.
+const CONCRETE = new Set([...Object.values(TYPE_CHECKS).flatMap(([names]) => names), 'Array', 'ReadonlyArray',
+  'Function', 'URL', 'URLSearchParams', 'Blob', 'TextEncoder', 'TextDecoder', 'AbortController', 'AbortSignal',
+  'ReadableStream', 'WritableStream', 'TransformStream', 'Headers', 'Request', 'Response', 'FormData', 'WeakRef',
+  'FinalizationRegistry', 'Iterator', 'BigInt', 'Symbol']);
+const UNSUPPORTED = {
+  deprecate: 'util.deprecate is unsupported: Node.js\'s warning names the process id, which compiled code cannot reproduce',
+  inherits: 'util.inherits is unsupported: it rewires prototypes, which compiled classes do not have; use class extends',
+  callbackify: 'util.callbackify is unsupported; call the async function and pass its result to the callback',
+};
+
+export const hasNodeUtil = text => /\bfrom\s*['"](?:node:)?util['"]|require\s*\(\s*['"](?:node:)?util['"]/u.test(text);
+
+const TYPE_FLAGS = ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType;
+
+export function lowerNodeUtil({ program, checker, files, fail, edits }) {
+  let changed = false;
+  for (const file of files) {
+    if (!hasNodeUtil(file.text) || program.isSourceFileDefaultLibrary(file) || file.isDeclarationFile) continue;
+    if (lowerFile(file)) changed = true;
+  }
+  return changed;
+
+  function lowerFile(file) {
+    // The util bindings: a named import is its function's path, a default or namespace import the
+    // module's.
+    const bindings = new Map();
+    const imports = [];
+    for (const statement of file.statements) {
+      if (ts.isImportEqualsDeclaration(statement) && ts.isExternalModuleReference(statement.moduleReference)
+          && ts.isStringLiteral(statement.moduleReference.expression) && UTIL_MODULES.has(statement.moduleReference.expression.text)) {
+        fail(statement, 'import node:util with an import declaration');
+      }
+      if (ts.isExportDeclaration(statement) && statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)
+          && UTIL_MODULES.has(statement.moduleSpecifier.text)) {
+        fail(statement, 're-exporting node:util is unsupported');
+      }
+      if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)
+          || !UTIL_MODULES.has(statement.moduleSpecifier.text)) continue;
+      imports.push(statement);
+      const clause = statement.importClause;
+      if (!clause) continue;
+      if (clause.name) bindings.set(checker.getSymbolAtLocation(clause.name), []);
+      const named = clause.namedBindings;
+      if (named && ts.isNamespaceImport(named)) bindings.set(checker.getSymbolAtLocation(named.name), []);
+      else if (named) {
+        for (const element of named.elements) {
+          bindings.set(checker.getSymbolAtLocation(element.name), [(element.propertyName ?? element.name).text]);
+        }
+      }
+    }
+    if (!imports.length) return false;
+    const list = edits.get(file);
+    const overrides = new Map();
+    const textOf = node => emitNode(node, inner => overrides.has(inner) ? overrides.get(inner)() : undefined);
+    const argsText = args => args.map(textOf).join(', ');
+    const helpers = [];
+    const fsImports = new Set();
+    const ambient = new Set();
+    let helperCount = 0;
+
+    // The util path a reference names (`['types', 'isDate']`), if it is one.
+    const utilPath = node => {
+      if (ts.isIdentifier(node)) return bindings.get(checker.getSymbolAtLocation(node));
+      if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && ts.isIdentifier(node.name)) {
+        const base = utilPath(node.expression);
+        return base && [...base, node.name.text];
+      }
+      if (ts.isQualifiedName(node)) {
+        const base = utilPath(node.left);
+        return base && [...base, node.right.text];
+      }
+      return undefined;
+    };
+    const handled = new Set();
+    const importNodes = new Set(imports);
+
+    (function visit(node) {
+      if (importNodes.has(node)) return;
+      if (ts.isIdentifier(node) && bindings.has(checker.getSymbolAtLocation(node)) && !handled.has(node)) {
+        let ref = node;
+        while ((ts.isPropertyAccessExpression(ref.parent) && ref.parent.expression === ref)
+            || (ts.isQualifiedName(ref.parent) && ref.parent.left === ref)) ref = ref.parent;
+        handled.add(node);
+        site(ref, utilPath(ref));
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+
+    for (const statement of imports) overrides.set(statement, () => '');
+    // The rewritten text: each outermost override replaces its node.
+    (function apply(node) {
+      if (overrides.has(node)) {
+        list.push({ start: node.getStart(file), end: node.end, text: overrides.get(node)() });
+        return;
+      }
+      ts.forEachChild(node, apply);
+    })(file);
+    const at = afterImports(file);
+    const head = [...fsImports].map(name => `import { ${name} as __tsr_promisified_${name} } from 'node:fs/promises';`);
+    if (ambient.has('format')) head.push('declare function __tsrUtilFormat(...args: unknown[]): string;');
+    if (ambient.has('inspect')) head.push('declare function __tsrUtilInspect(value: unknown): string;');
+    if (head.length) list.push({ start: at, end: at, text: head.join('\n') + '\n', order: -1 });
+    if (helpers.length) list.push({ start: file.end, end: file.end, text: '\n' + helpers.join('\n') + '\n' });
+    return true;
+
+    function calledAt(ref) {
+      const call = ref.parent;
+      return ts.isCallExpression(call) && call.expression === ref && !call.questionDotToken ? call : undefined;
+    }
+
+    function site(ref, path) {
+      const name = path.join('.');
+      if (!path.length) fail(ref, 'node:util is not a value in compiled code; call its functions');
+      if (Object.hasOwn(UNSUPPORTED, name)) fail(ref, UNSUPPORTED[name]);
+      if (name === 'TextEncoder' || name === 'TextDecoder') {
+        const global = checker.resolveName(name, ref, ts.SymbolFlags.Value, false);
+        if (!bindings.has(global) && !global?.declarations?.every(decl => decl.getSourceFile().isDeclarationFile)) {
+          fail(ref, `util.${name} is the global ${name}, which a declaration of the program hides here`);
+        }
+        overrides.set(ref, () => name);
+        return;
+      }
+      const call = calledAt(ref);
+      const known = name === 'promisify' || name === 'format' || name === 'inspect' || name === 'isDeepStrictEqual'
+        || path[0] === 'types' && path.length === 2 && (Object.hasOwn(TYPE_CHECKS, path[1]) || FUNCTION_CHECKS.has(path[1]));
+      if (!known) fail(ref, `util.${name} is not supported by the host layer`);
+      if (!call) fail(ref, `util.${name} must be called directly`);
+      if (call.arguments.some(ts.isSpreadElement)) fail(call, `spread arguments to util.${name} are unsupported`);
+      if (name === 'promisify') return promisified(call);
+      if (name === 'format') {
+        ambient.add('format');
+        overrides.set(call, () => `__tsrUtilFormat(${argsText(call.arguments)})`);
+        return;
+      }
+      if (name === 'inspect') {
+        if (call.arguments.length !== 1) fail(call, 'util.inspect takes a single primitive value (options are unsupported)');
+        ambient.add('inspect');
+        overrides.set(call, () => `__tsrUtilInspect(${textOf(call.arguments[0])})`);
+        return;
+      }
+      if (name === 'isDeepStrictEqual') return deepEqual(call);
+      return typeCheck(call, path[1]);
+    }
+
+    // `promisify(f)`: called at once, or bound to a const that is only called.
+    function promisified(call) {
+      if (call.arguments.length !== 1) fail(call, 'util.promisify takes a function');
+      const target = ts.skipParentheses(call.arguments[0]);
+      const kind = promisifyKind(target);
+      const outer = call.parent;
+      if (ts.isCallExpression(outer) && outer.expression === call && !outer.questionDotToken) {
+        if (outer.arguments.some(ts.isSpreadElement)) fail(outer, 'spread arguments to a promisified function are unsupported');
+        overrides.set(outer, () => invocation(kind, target, outer));
+        return;
+      }
+      const declaration = ts.isParenthesizedExpression(outer) ? undefined : outer;
+      if (!declaration || !ts.isVariableDeclaration(declaration) || declaration.initializer !== call || !ts.isIdentifier(declaration.name)
+          || !(declaration.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(declaration.parent.parent)
+          || declaration.parent.declarations.length !== 1
+          || declaration.parent.parent.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) {
+        fail(call, 'a promisified function must be called at once (promisify(f)(...)) or bound alone to a const that is only called');
+      }
+      const symbol = checker.getSymbolAtLocation(declaration.name);
+      const targetSymbol = ts.isIdentifier(target) ? checker.getSymbolAtLocation(target) : undefined;
+      (function visit(node) {
+        if (ts.isIdentifier(node) && node !== declaration.name && checker.getSymbolAtLocation(node) === symbol) {
+          const use = calledAt(node);
+          if (!use) fail(node, 'a promisified function must only be called');
+          if (use.arguments.some(ts.isSpreadElement)) fail(use, 'spread arguments to a promisified function are unsupported');
+          if (targetSymbol && checker.resolveName(target.text, use, ts.SymbolFlags.Value, false) !== targetSymbol) {
+            fail(use, `${target.text} names another declaration here than where it is promisified`);
+          }
+          overrides.set(use, () => invocation(kind, target, use));
+        }
+        ts.forEachChild(node, visit);
+      })(file);
+      overrides.set(declaration.parent.parent, () => '');
+    }
+
+    // What `promisify` wraps: 'callback' (node:zlib or the program's own), 'fs', 'setTimeout' or
+    // 'setImmediate'.
+    function promisifyKind(target) {
+      const fail_ = () => fail(target, 'util.promisify takes a node:zlib or node:fs callback function, setTimeout, setImmediate or a function the program declares, by its name');
+      if (!ts.isIdentifier(target)) fail_();
+      const local = checker.getSymbolAtLocation(target);
+      const specifier = local?.declarations?.[0];
+      if (specifier && ts.isImportSpecifier(specifier)) {
+        const module = specifier.parent.parent.parent.moduleSpecifier.text;
+        const imported = (specifier.propertyName ?? specifier.name).text;
+        if (ZLIB_MODULES.has(module) && ZLIB_CALLBACKS.has(imported)) return { kind: 'callback', parameters: 2 };
+        if (FS_MODULES.has(module) && FS_CALLBACKS.has(imported)) return { kind: 'fs', name: imported };
+      }
+      let symbol = local;
+      if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+      const declarations = symbol?.declarations ?? [];
+      if ((target.text === 'setTimeout' || target.text === 'setImmediate') && declarations.length
+          && declarations.every(decl => decl.getSourceFile().isDeclarationFile)) return { kind: target.text };
+      const [declaration] = declarations;
+      if (declarations.length !== 1 || declaration.getSourceFile().isDeclarationFile) fail_();
+      const fn = ts.isVariableDeclaration(declaration) ? declaration.initializer && ts.skipParentheses(declaration.initializer) : declaration;
+      if (!fn || !(ts.isFunctionDeclaration(fn) || ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) fail_();
+      if (ts.isVariableDeclaration(declaration) && !(declaration.parent.flags & ts.NodeFlags.Const)) fail_();
+      const signatures = checker.getTypeAtLocation(target).getCallSignatures();
+      if (signatures.length !== 1) fail(target, 'util.promisify takes a function with one signature');
+      const parameters = signatures[0].getParameters();
+      const last = parameters[parameters.length - 1];
+      const callback = last && checker.getTypeOfSymbolAtLocation(last, target).getNonNullableType().getCallSignatures();
+      if (!callback || callback.length !== 1 || !callback[0].getParameters().length) {
+        fail(target, 'util.promisify takes a function whose last parameter is a callback (error, result)');
+      }
+      return { kind: 'callback', parameters: Math.min(2, callback[0].getParameters().length) };
+    }
+
+    // The promise a call of a promisified function makes.
+    function invocation({ kind, name, parameters }, target, use) {
+      const type = checker.getAwaitedType(checker.getTypeAtLocation(use)) ?? checker.getTypeAtLocation(use);
+      const result = checker.typeToString(type, use, TYPE_FLAGS);
+      if (type.flags & ts.TypeFlags.Any) fail(use, 'the result type of this promisified call is any; give the callback\'s result a type');
+      const args = use.arguments.map(textOf);
+      if (kind === 'fs') {
+        fsImports.add(name);
+        return `__tsr_promisified_${name}(${args.join(', ')})`;
+      }
+      if (kind === 'setTimeout' || kind === 'setImmediate') {
+        const max = kind === 'setTimeout' ? 2 : 1;
+        if (args.length > max) fail(use, `the promisified ${kind} takes ${kind === 'setTimeout' ? 'a delay and ' : ''}a value (options are unsupported)`);
+        const [delay, value] = kind === 'setTimeout' ? args : [undefined, args[0]];
+        const lines = [];
+        if (delay !== undefined) lines.push(`const __tsr_delay = ${delay};`);
+        if (value !== undefined) lines.push(`const __tsr_value = ${value};`);
+        const resolve = `() => __tsr_resolve(${value !== undefined ? '__tsr_value' : ''})`;
+        lines.push(`${kind}(${resolve}${delay !== undefined ? ', __tsr_delay' : ''});`);
+        return `new Promise<${result}>((__tsr_resolve) => { ${lines.join(' ')} })`;
+      }
+      const callback = parameters >= 2
+        ? '(__tsr_error, __tsr_value) => { if (__tsr_error) { __tsr_reject(__tsr_error); return; } __tsr_resolve(__tsr_value); }'
+        : '(__tsr_error) => { if (__tsr_error) { __tsr_reject(__tsr_error); return; } __tsr_resolve(); }';
+      return `new Promise<${result}>((__tsr_resolve, __tsr_reject) => { ${target.text}(${[...args, callback].join(', ')}); })`;
+    }
+
+    // `isDeepStrictEqual(a, b)` of primitives and arrays of them.
+    function deepEqual(call) {
+      if (call.arguments.length !== 2) fail(call, 'util.isDeepStrictEqual takes two values');
+      const [a, b] = call.arguments;
+      const unsupported = () => fail(call, 'util.isDeepStrictEqual compares two numbers, strings, booleans or bigints, or arrays of them, of the same type');
+      const kindOf = type => {
+        const parts = type.isUnion() ? type.types : [type];
+        for (const [kind, flags] of [['number', ts.TypeFlags.NumberLike], ['string', ts.TypeFlags.StringLike],
+          ['boolean', ts.TypeFlags.BooleanLike], ['bigint', ts.TypeFlags.BigIntLike]]) {
+          if (parts.every(part => part.flags & flags)) return kind;
+        }
+        if (checker.isArrayType(type)) return 'array';
+        return undefined;
+      };
+      // A comparison of `x` and `y`, of types `tx` and `ty`.
+      const compare = (tx, ty, x, y) => {
+        const kind = kindOf(tx);
+        if (!kind || kind !== kindOf(ty)) unsupported();
+        if (kind !== 'array') return `Object.is(${x}, ${y})`;
+        const [ex] = checker.getTypeArguments(tx);
+        const [ey] = checker.getTypeArguments(ty);
+        const helper = `__tsr_deep_equal_${helperCount++}`;
+        const text = type => checker.typeToString(type, call, TYPE_FLAGS);
+        const inner = compare(ex, ey, 'x', 'y');
+        helpers.push(`function ${helper}(a: ${text(tx)}, b: ${text(ty)}): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i] as ${text(ex)};
+    const y = b[i] as ${text(ey)};
+    if (!(${inner})) return false;
+  }
+  return true;
+}`);
+        return `${helper}(${x}, ${y})`;
+      };
+      const ta = checker.getTypeAtLocation(a);
+      const tb = checker.getTypeAtLocation(b);
+      // The helpers depend on the types only; the arguments go in where the text is made.
+      const [before, middle, after] = compare(ta, tb, '\u0000', '\u0000').split('\u0000');
+      overrides.set(call, () => `${before}(${textOf(a)})${middle}(${textOf(b)})${after}`);
+    }
+
+    // `types.isDate(value)` and the other checks.
+    function typeCheck(call, check) {
+      if (call.arguments.length !== 1) fail(call, `util.types.${check} takes one value`);
+      const [arg] = call.arguments;
+      const value = ts.skipParentheses(arg);
+      let answer;
+      if (FUNCTION_CHECKS.has(check)) {
+        const type = checker.getTypeAtLocation(value);
+        const parts = type.isUnion() ? type.types : [type];
+        if (parts.every(part => !part.getCallSignatures().length && !(part.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown))
+            && !(part.flags & ts.TypeFlags.Object && !part.getProperties().length && !part.getCallSignatures().length))) {
+          answer = false;
+        } else {
+          let fn = value;
+          if (ts.isIdentifier(value)) {
+            let symbol = checker.getSymbolAtLocation(value);
+            if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+            const [declaration] = symbol?.declarations ?? [];
+            fn = declaration && ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const
+              ? declaration.initializer && ts.skipParentheses(declaration.initializer) : declaration;
+          }
+          if (!fn || !(ts.isFunctionDeclaration(fn) || ts.isFunctionExpression(fn) || ts.isArrowFunction(fn) || ts.isMethodDeclaration(fn))) {
+            fail(arg, `util.types.${check} takes a function the program declares (by its name) or writes in the call`);
+          }
+          answer = check === 'isAsyncFunction'
+            ? Boolean(fn.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword))
+            : Boolean(fn.asteriskToken);
+        }
+      } else {
+        const [names, constructor] = TYPE_CHECKS[check];
+        const answers = constituents(checker.getTypeAtLocation(value)).map(part => classify(part, names));
+        if (answers.every(item => item === true)) answer = true;
+        else if (answers.every(item => item === false)) answer = false;
+        else if (constructor) {
+          overrides.set(call, () => `(${textOf(arg)} instanceof ${constructor})`);
+          return;
+        } else {
+          fail(arg, `util.types.${check} needs an argument whose type decides the answer`);
+        }
+      }
+      // The answer the types fix; the argument still runs.
+      if (ts.isIdentifier(value) || value.kind === K.ThisKeyword || ts.isLiteralExpression(value)
+          || value.kind === K.NullKeyword || value.kind === K.TrueKeyword || value.kind === K.FalseKeyword) {
+        overrides.set(call, () => String(answer));
+        return;
+      }
+      const helper = `__tsr_util_answer_${helperCount++}`;
+      helpers.push(`function ${helper}(_value: ${checker.typeToString(checker.getTypeAtLocation(value), call, TYPE_FLAGS)}): boolean {
+  return ${answer};
+}`);
+      overrides.set(call, () => `${helper}(${textOf(arg)})`);
+    }
+
+    function constituents(type) {
+      return type.isUnion() ? type.types : [type];
+    }
+
+    // Whether a value of `type` is one of `names` (true), never is (false), or may be (undefined).
+    function classify(type, names) {
+      const primitive = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike
+        | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Never
+        | ts.TypeFlags.EnumLike;
+      if (type.flags & primitive) return false;
+      if (!(type.flags & ts.TypeFlags.Object)) return undefined;
+      if (checker.isArrayType(type) || checker.isTupleType(type)) return false;
+      const seen = new Set();
+      const walk = current => {
+        const symbol = current.symbol ?? current.aliasSymbol;
+        if (!symbol || seen.has(symbol)) return undefined;
+        seen.add(symbol);
+        const declarations = symbol.declarations ?? [];
+        const library = declarations.length && declarations.every(decl => decl.getSourceFile().isDeclarationFile);
+        if (library) {
+          if (names.includes(symbol.name)) return true;
+          return CONCRETE.has(symbol.name) ? false : undefined;
+        }
+        if (!(symbol.flags & ts.SymbolFlags.Class)) return current.getCallSignatures().length && !current.getProperties().length ? false : undefined;
+        // A class of the program: what it extends decides.
+        const target = current.objectFlags & ts.ObjectFlags.Reference ? current.target : current;
+        const bases = target.objectFlags & (ts.ObjectFlags.Class | ts.ObjectFlags.Interface) ? checker.getBaseTypes(target) : [];
+        if (!bases.length) return false;
+        return walk(bases[0]);
+      };
+      return walk(type);
+    }
+  }
+}
