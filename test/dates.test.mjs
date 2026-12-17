@@ -331,6 +331,33 @@ export function parts(): string {
 `, ['parts']);
 });
 
+test('options built at run time from spreads and conditionals match Node', async t => {
+  await compareStrings(t, `
+const base = { timeZone: 'UTC', year: 'numeric' } as const;
+const yearOnly = { year: '2-digit' } as const;
+type Extra = { month?: 'long' | 'short'; weekday?: 'narrow' };
+let calls = 0;
+function zone(): 'UTC' | '+05:30' { calls++; return calls % 2 ? 'UTC' : '+05:30'; }
+export function built(): string {
+  const out: string[] = [];
+  const extras: Extra[] = [{}, { month: 'long' }, { month: 'short', weekday: 'narrow' }];
+  for (const t of [0, 951782400000, -62198755200000, 1719000000123]) {
+    const d = new Date(t);
+    for (const long of [true, false]) {
+      for (const extra of extras) {
+        out.push(d.toLocaleDateString('en-US', { ...base, ...extra, day: long ? 'numeric' : '2-digit' }));
+        out.push(new Intl.DateTimeFormat('de', { ...extra, timeZone: zone(), hour: 'numeric', ...yearOnly }).format(d));
+      }
+      out.push(d.toLocaleString('fr', long ? { dateStyle: 'full', timeZone: 'UTC' } : { month: 'short', day: 'numeric', hour12: true, hour: 'numeric', timeZone: '+01:00' }));
+      out.push(d.toLocaleDateString('ja', long ? { timeZone: 'UTC' } : { era: 'long', timeZone: 'UTC' }));
+      out.push((t / 7).toLocaleString('en', long ? { style: 'percent', maximumFractionDigits: 1 } : { notation: 'compact' }));
+    }
+  }
+  return out.join('|') + calls;
+}
+`, ['built']);
+});
+
 test('Islamic cycle boundaries and a thirteenth month follow the selected local day', async t => {
   // Find each New Year using ICU, independently of the runtime's cycle formula.
   const format = new Intl.DateTimeFormat('en-u-ca-islamic-civil', { month: 'numeric', day: 'numeric', timeZone: 'UTC' });

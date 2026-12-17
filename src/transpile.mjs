@@ -13378,8 +13378,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       : { kind: 'conditional', test, yes, no };
     // The same declaration can select a different calendar, zone or pattern
     // on every call. Check each possible combination with the host ICU.
-    function format({ tag }, options = config, index = 0) {
-      if (index === fields.length) {
+    function format({ tag }, options = config, index = 0, list = fields) {
+      // A conditional's options: the chosen object's, then the fields after it.
+      if (list[index]?.variants) {
+        const [yes, no] = list[index].variants.map(variant => format({ tag }, { ...options, ...variant.config }, 0,
+          [...variant.fields, ...list.slice(index + 1)]));
+        return choose({ kind: 'variable', name: list[index].name }, yes, no);
+      }
+      if (index === list.length) {
         if (fields.length) {
           try {
             localeFormat(method, 0, tag, options);
@@ -13389,12 +13395,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         return { kind: 'datecall', op, args, format: dateLocale(node, method, [tag], options, Boolean(parts), ranges) };
       }
-      const { key, choices, name, optional } = fields[index];
+      const { key, choices, name, optional } = list[index];
       const variable = { kind: 'variable', name };
       const left = optional ? { kind: 'unwrap', value: variable } : variable;
       let result;
       for (const choice of choices) {
-        const branch = format({ tag }, choice === undefined ? options : { ...options, [key]: choice }, index + 1);
+        const branch = format({ tag }, choice === undefined ? options : { ...options, [key]: choice }, index + 1, list);
         if (!result) result = branch;
         else {
           const test = choice === undefined ? { kind: 'isundefined', value: variable, negate: false }
@@ -13824,8 +13830,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       error: { kind: 'newerror', name, message: literal(message) } });
     const choose = (test, yes, no) => JSON.stringify(yes) === JSON.stringify(no) ? yes
       : { kind: 'conditional', test, yes, no };
-    function format({ tag }, options = config, index = 0) {
-      if (index === fields.length) {
+    function format({ tag }, options = config, index = 0, list = fields) {
+      // A conditional's options (see dateLocaleOptions).
+      if (list[index]?.variants) {
+        const [yes, no] = list[index].variants.map(variant => format({ tag }, { ...options, ...variant.config }, 0,
+          [...variant.fields, ...list.slice(index + 1)]));
+        return choose({ kind: 'variable', name: list[index].name }, yes, no);
+      }
+      if (index === list.length) {
         let text;
         try {
           text = intlSpec(kind, tag, options, Boolean(parts), range || spec && kind === 'NumberFormat' && numberRanges(),
@@ -13851,12 +13863,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           : exact ? parts ? 'intl.numberFormatTextParts' : 'intl.numberFormatText' : parts ? 'intl.numberFormatParts' : 'intl.numberFormat';
         return { kind: 'host', op, args: [input, literal(text)] };
       }
-      const { key, choices, name, optional } = fields[index];
+      const { key, choices, name, optional } = list[index];
       const variable = { kind: 'variable', name };
       const left = optional ? { kind: 'unwrap', value: variable } : variable;
       let result;
       for (const choice of choices) {
-        const branch = format({ tag }, choice === undefined ? options : { ...options, [key]: choice }, index + 1);
+        const branch = format({ tag }, choice === undefined ? options : { ...options, [key]: choice }, index + 1, list);
         if (!result) result = branch;
         else {
           const test = choice === undefined ? { kind: 'isundefined', value: variable, negate: false }
@@ -13889,18 +13901,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const fields = [];
     const seen = new Set();
     let optionalRecord;
+    // A later property overrides an earlier one (after a spread): its choice and value are
+    // dropped, though its expression still runs.
+    function override(key) {
+      delete config[key];
+      const index = fields.findIndex(field => field.key === key);
+      if (index >= 0) fields.splice(index, 1);
+    }
+    // `type` is the value's type, or a list of the types it can have.
     function option(key, value, type, arg, optionalProperty = false) {
-      const parts = type.isUnion() ? type.types : [type];
+      const parts = Array.isArray(type) ? type.flatMap(t => t.isUnion() ? t.types : [t]) : type.isUnion() ? type.types : [type];
       const optional = optionalProperty || parts.some(t => t.flags & ts.TypeFlags.Undefined);
       const present = parts.filter(t => !(t.flags & ts.TypeFlags.Undefined));
       const expected = schema.number.includes(key) ? 'f64' : schema.bool.includes(key)
         && present.every(t => t.flags & ts.TypeFlags.BooleanLiteral) ? 'bool' : 'text';
       const invalid = () => fail(value, `${schema.label} options require literal values or finite choices of the expected type`);
-      const choices = present.map(t => {
+      const choices = [...new Set(present.map(t => {
         if (expected === 'bool' && t.flags & ts.TypeFlags.BooleanLiteral) return t.intrinsicName === 'true';
         if (expected === 'f64' && t.isNumberLiteral() || expected === 'text' && t.isStringLiteral()) return t.value;
         invalid();
-      });
+      }))];
       // The first value is the default branch. Check optional absence
       // on the outside, before any read of the contained value.
       if (expected === 'bool') choices.sort();
@@ -13909,6 +13929,51 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const name = '__tsr_locale_option' + chainCount++;
       (optionalRecord?.reads ?? bindings).push({ name, value: arg.ir });
       fields.push({ key, choices, name, optional });
+    }
+    if (object && ts.isConditionalExpression(object)) {
+      conditionalOptions(object);
+      return { config, fields };
+    }
+    // `test ? { ... } : { ... }`: the test runs first and chooses one object's options (a field
+    // with `variants`, see format in dateLocaleCall). Values other than literals must be pure,
+    // since they run before the test chooses.
+    function conditionalOptions(conditional) {
+      const test = condition(conditional.condition, locals);
+      if (test.type !== 'bool') fail(conditional, 'conditional requires a boolean test');
+      const name = '__tsr_locale_test' + chainCount++;
+      bindings.push({ name, value: test.ir });
+      const variants = [conditional.whenTrue, conditional.whenFalse].map(branch => {
+        const object = stripAssertions(branch);
+        const chosen = { config: Object.create(null), fields: [] };
+        if (isUndefined(object) && object.kind !== K.NullKeyword) return chosen;
+        if (!ts.isObjectLiteralExpression(object)) fail(branch, `${schema.label} options chosen by a condition must be object literals`);
+        const start = fields.length;
+        for (const property of object.properties) {
+          const shorthand = ts.isShorthandPropertyAssignment(property);
+          const key = (ts.isPropertyAssignment(property) || shorthand) && property.name.text;
+          if (!keys.includes(key)) fail(property, `Unsupported ${schema.label} option in a conditional`);
+          const value = stripAssertions(shorthand ? property.name : property.initializer);
+          if (value.kind !== K.NullKeyword && isUndefined(value)) continue;
+          const literal = literalOption(key, value);
+          if (literal !== undefined) chosen.config[key] = literal;
+          else {
+            if (!isPure(value)) fail(value, `${schema.label} options chosen by a condition take literals or pure values`);
+            option(key, value, checker.getTypeAtLocation(value), expression(value, locals));
+          }
+        }
+        chosen.fields = fields.splice(start);
+        return chosen;
+      });
+      fields.push({ name, variants });
+    }
+    // The value of a literal option (undefined for any other expression).
+    function literalOption(key, value) {
+      if (schema.bool.includes(key) && [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(value.kind)) {
+        return value.kind === ts.SyntaxKind.TrueKeyword;
+      }
+      if (schema.number.includes(key) && ts.isNumericLiteral(value)) return Number(value.text);
+      if (textKey(key) && ts.isStringLiteralLike(value)) return value.text;
+      return undefined;
     }
     if (object && !(ts.isIdentifier(object) && isUndefined(object))) {
       if (!ts.isObjectLiteralExpression(object)) {
@@ -13934,18 +13999,37 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { config, fields, optionalRecord };
       }
       for (const property of object.properties) {
+        // `...record`: each of its fields, as a record argument's (one that may be absent cannot
+        // override an earlier property).
+        if (ts.isSpreadAssignment(property)) {
+          const source = expression(property.expression, locals);
+          const members = recordFields(source.type);
+          if (!members || tupleOf(source.type)) fail(property, `${schema.label} options can spread only a record`);
+          const type = checker.getNonNullableType(checker.getTypeAtLocation(property.expression));
+          const name = '__tsr_date_options' + chainCount++;
+          bindings.push({ name, value: source.ir });
+          for (const field of members) {
+            const symbol = type.getProperty(field.name);
+            if (!symbol || !keys.includes(field.name)) fail(property, `Unsupported ${schema.label} option: ` + field.name);
+            const fieldType = checker.getTypeOfSymbol(symbol);
+            const absent = symbol.flags & ts.SymbolFlags.Optional || (fieldType.isUnion() ? fieldType.types : [fieldType]).some(t => t.flags & ts.TypeFlags.Undefined);
+            if (absent && seen.has(field.name)) fail(property, `a spread option that may be absent cannot override ${field.name}`);
+            override(field.name);
+            seen.add(field.name);
+            option(field.name, property, fieldType, { type: field.type, ir: recordRead(field, { kind: 'variable', name }) }, Boolean(symbol.flags & ts.SymbolFlags.Optional));
+          }
+          continue;
+        }
         const shorthand = ts.isShorthandPropertyAssignment(property);
         const key = (ts.isPropertyAssignment(property) || shorthand) && property.name.text;
-        if (!keys.includes(key) || seen.has(key)) fail(property, `Unsupported or duplicate ${schema.label} option`);
+        if (!keys.includes(key)) fail(property, `Unsupported or duplicate ${schema.label} option`);
+        override(key);
         seen.add(key);
         const value = stripAssertions(shorthand ? property.name : property.initializer);
         if (value.kind !== K.NullKeyword && isUndefined(value)) continue;
-        if (schema.bool.includes(key) && [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(value.kind)) {
-          config[key] = value.kind === ts.SyntaxKind.TrueKeyword;
-        } else if (schema.number.includes(key) && ts.isNumericLiteral(value)) {
-          config[key] = Number(value.text);
-        } else if (textKey(key) && ts.isStringLiteralLike(value)) {
-          config[key] = value.text;
+        const literal = literalOption(key, value);
+        if (literal !== undefined) {
+          config[key] = literal;
         } else {
           // A shorthand name is the property symbol, while its value comes
           // from the enclosing scope. Keep ordinary cell and optional reads.
