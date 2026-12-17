@@ -2,12 +2,13 @@
 // named zero-argument export that returns a string, and compare the outputs line by line.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { build } from 'esbuild';
 import { frontEnd } from './front-end.mjs';
+import { nativeDependencies, runRustMain } from './host.mjs';
 
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
@@ -43,7 +44,7 @@ export function success({ status, stdout, stderr }) {
 // generated Rust must build warning-free under strict Clippy.
 // `modules` maps further file names to their source, for programs of several modules.
 export async function compareStrings(t, source, names, modules = {}, awaited = false) {
-  const { root, run, write, compile } = workspace(t);
+  const { root, run, write, read, compile } = workspace(t);
   write('entry.ts', source);
   for (const [path, text] of Object.entries(modules)) write(path, text);
   await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
@@ -52,7 +53,7 @@ export async function compareStrings(t, source, names, modules = {}, awaited = f
   const expected = [];
   for (const name of names) expected.push(JSON.stringify(awaited ? await js[name]() : js[name]()));
   success(compile());
-  write('main.rs', [
+  const main = [
     '#[allow(dead_code, unused_imports)]',
     'mod generated;',
     // A function calling owned function values is fallible: it returns a Result.
@@ -63,7 +64,15 @@ export async function compareStrings(t, source, names, modules = {}, awaited = f
     'fn main() {',
     ...names.map(name => `    println!("{}", show(generated::${name}()));`),
     '}',
-  ].join('\n'));
+  ].join('\n');
+  // A module that uses crates (the `// Cargo dependency:` lines the command line writes to
+  // `generated.deps.toml`, such as jiff for the host's time zone) builds with Cargo.
+  const deps = existsSync(join(root, 'generated.deps.toml')) ? nativeDependencies(read('generated.deps.toml')) : [];
+  if (deps.length) {
+    assert.deepEqual(success(runRustMain(read('generated.rs'), deps, `#![deny(warnings)]\n${main}\n`)).trim().split(/\r?\n/u), expected);
+    return;
+  }
+  write('main.rs', main);
   const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
   success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), expected);

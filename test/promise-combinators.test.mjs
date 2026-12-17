@@ -286,3 +286,94 @@ test('Promise.allSettled rejects unsupported inputs at conversion', async t => {
       /unsupported promise type/u],
   ]);
 });
+
+// Each element is resolved, then subscribed, before the next is read: a settled promise's
+// reaction and a thenable's NewPromiseResolveThenableJob interleave in input order. The thenables
+// are literals and class instances that log when their `then` is called (and settle at once or a
+// job later), beside settled, pending and rejected promises.
+test('combinators over settled promises and literal and class thenables run jobs in Node order', async t => {
+  await compareAwaited(t, `
+class Log { text = ''; put(s: string): void { this.text += s + ' '; } }
+const log = new Log();
+class Task {
+  name: string;
+  value: number;
+  fail: boolean;
+  constructor(name: string, value: number, fail: boolean) { this.name = name; this.value = value; this.fail = fail; }
+  then(ok: (v: number) => void, bad: (e: string) => void): void {
+    log.put('then ' + this.name);
+    if (this.fail) bad('no ' + this.name);
+    else ok(this.value);
+  }
+}
+function seen(name: string, value: number): Promise<number> {
+  return Promise.resolve(value).then(v => { log.put('settle ' + name); return v; });
+}
+function ticks(): void {
+  Promise.resolve().then(() => log.put('t1')).then(() => log.put('t2')).then(() => log.put('t3')).then(() => log.put('t4'))
+    .then(() => log.put('t5'));
+}
+export async function all(): Promise<string> {
+  log.text = '';
+  const now = { then(ok: (v: number) => void) { log.put('then now'); ok(7); } };
+  const soon = { then(ok: (v: number) => void) { log.put('then soon'); queueMicrotask(() => { log.put('soon done'); ok(8); }); } };
+  const p = Promise.all([seen('a', 1), new Task('b', 2, false), Promise.resolve(3), now, soon, new Task('c', 4, false)]);
+  ticks();
+  p.then(values => log.put('all ' + values.join(',')));
+  log.put('sync');
+  await p;
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  return log.text;
+}
+export async function allRejected(): Promise<string> {
+  log.text = '';
+  const now = { then(ok: (v: number) => void) { log.put('then now'); ok(7); } };
+  const soon = { then(ok: (v: number) => void) { log.put('then soon'); queueMicrotask(() => { log.put('soon done'); ok(8); }); } };
+  const p = Promise.all([Promise.resolve(1), new Task('b', 2, true), now, new Task('c', 3, true)]);
+  ticks();
+  p.then(() => log.put('ok'), (e: unknown) => log.put('all ' + String(e)));
+  log.put('sync');
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  return log.text;
+}
+export async function allSettled(): Promise<string> {
+  log.text = '';
+  const now = { then(ok: (v: number) => void) { log.put('then now'); ok(7); } };
+  const soon = { then(ok: (v: number) => void) { log.put('then soon'); queueMicrotask(() => { log.put('soon done'); ok(8); }); } };
+  const p = Promise.allSettled([new Task('b', 2, true), seen('a', 1), soon, Promise.reject(new Error('x')), now]);
+  ticks();
+  p.then(results => log.put('settled ' + results.map(r => r.status).join(',')));
+  log.put('sync');
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  return log.text;
+}
+export async function race(): Promise<string> {
+  log.text = '';
+  const now = { then(ok: (v: number) => void) { log.put('then now'); ok(7); } };
+  const soon = { then(ok: (v: number) => void) { log.put('then soon'); queueMicrotask(() => { log.put('soon done'); ok(8); }); } };
+  const first = Promise.race([new Task('b', 2, false), now, Promise.resolve(3)]);
+  const second = Promise.race([Promise.resolve(1), new Task('c', 4, false), soon]);
+  const third = Promise.race([soon, new Task('d', 5, true)]);
+  ticks();
+  first.then(v => log.put('first ' + v));
+  second.then(v => log.put('second ' + v));
+  third.then(v => log.put('third ' + v), (e: unknown) => log.put('third ' + String(e)));
+  log.put('sync');
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  return log.text;
+}
+export async function any(): Promise<string> {
+  log.text = '';
+  const now = { then(ok: (v: number) => void) { log.put('then now'); ok(7); } };
+  const soon = { then(ok: (v: number) => void) { log.put('then soon'); queueMicrotask(() => { log.put('soon done'); ok(8); }); } };
+  const first = Promise.any([new Task('b', 2, true), Promise.reject(new Error('x')), now, seen('a', 1)]);
+  const none = Promise.any([new Task('c', 3, true), Promise.reject(new Error('y'))]);
+  ticks();
+  first.then(v => log.put('first ' + v));
+  none.then(v => log.put('none ' + v), (e: unknown) => log.put('none ' + String(e)));
+  log.put('sync');
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  return log.text;
+}
+`, ['all', 'allRejected', 'allSettled', 'race', 'any']);
+});

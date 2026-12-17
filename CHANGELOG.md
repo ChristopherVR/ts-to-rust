@@ -5,6 +5,14 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- More programs now match Node.js. Web Crypto takes Node.js's experimental SHA3-256, SHA3-384 and
+  SHA3-512 as the hash of HMAC, PBKDF2, HKDF, ECDSA and RSA keys, literal or computed at run time,
+  with its `ExperimentalWarning`, its explicit HMAC `length` and no JWK `alg`. A
+  `CompressionStream` or `DecompressionStream` format cast from a string that is not a format
+  throws Node.js's `TypeError` (code `ERR_INVALID_ARG_VALUE`) instead of decoding as gzip, and
+  `'brotli'` throws an error naming it as unsupported. `xs.map(String)` and `xs.map(Boolean)` over
+  arrays of unions no longer stop the emitter. The string comparison test harness builds modules
+  that need crates (such as `jiff` for local dates) with Cargo.
 - A method can be passed as a callback without its object (`dates.map(fmt.format)` for
   `Intl.NumberFormat` and `Intl.DateTimeFormat`, `apply(shape.describe, 3)`, `xs.map(Shape.twice)`,
   `xs.map(parseInt)`, `promise.then(P.show)`) when it does not use `this`. A method that uses `this`
