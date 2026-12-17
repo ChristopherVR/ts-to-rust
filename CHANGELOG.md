@@ -34,6 +34,14 @@ release workflow uses it as the GitHub release notes.
   such a call evaluates it once, a class value cast through `unknown` back to its own type is
   the value itself, and a function whose `try` assigns a local read after it builds
   clippy-clean.
+- `new Uint8Array(dt.buffer, dt.byteOffset)` (and `new Uint8Array(dt.buffer)`) gives back the
+  whole buffer behind a window a function returned (`return buf.subarray(0, end)`), sharing its
+  bytes as in JavaScript. The compiler must prove that the buffer starts at its first byte. That
+  proof follows locals, parameters and class fields back to where the bytes were made. fflate's
+  streaming `Inflate` uses this. A read-only `subarray` of shared bytes that only a later `set`
+  consumes, with nothing in between that can write bytes, is copied exactly (fflate's rolling
+  window). Windows that may start inside their buffer, other offsets, and windows written or read
+  after their buffer is taken fail at conversion with the rule they break.
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend
