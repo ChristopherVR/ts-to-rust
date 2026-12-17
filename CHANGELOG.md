@@ -3,6 +3,19 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.109
+
+- Name the caught-value read check apart from the collection one (91fd6d7)
+- Format, regenerate the examples and the front-end bundle (3e51ad4)
+- Merge branch 'worktree-agent-a895572072650569e' into integrate-unsupported (b4004d5)
+- Print uncaught objects with the console's util.inspect (689fd22)
+- Merge caught-value writes and uncaught util.inspect into integrate-unsupported (7eb22ce)
+- Merge node:util's util.inspect into integrate-unsupported (114e47b)
+- Support writes, optional arguments, array reads and util.inspect for caught values (56ed2fc)
+- Show objects with util.inspect, console and util.format, and deep-compare them (db61b87)
+
+Built from main commit 91fd6d74b8c9226cd281ea1354a3137fa94eb29e.
+
 ## Unreleased
 
 - A method can be passed as a callback without its object (`dates.map(fmt.format)` for
