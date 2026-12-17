@@ -378,6 +378,91 @@ export function detection(): string {
   assert.deepEqual(dependencies(space), ['getrandom = "=0.3.4"']);
 });
 
+// Typed arrays held by other values: the element of an array (its kind becomes a shared handle,
+// so the array JavaScript fills is the one read later) and a class field (filled under the
+// object's lock).
+test('crypto.getRandomValues of typed arrays held in arrays and fields', async t => {
+  await matchesNode(t, `
+class Pool {
+  words = new Uint32Array(4);
+  floats = new Float64Array(2);
+  constructor() {
+    crypto.getRandomValues(this.words);
+  }
+  refill(): number {
+    const before = this.words[0]! + this.words[1]! + this.words[2]! + this.words[3]!;
+    crypto.getRandomValues(this.words);
+    const after = this.words[0]! + this.words[1]! + this.words[2]! + this.words[3]!;
+    return before === after ? 0 : this.words.length;
+  }
+  floatsError(): string {
+    try {
+      crypto.getRandomValues(this.floats);
+      return 'filled';
+    } catch (error) {
+      return (error as Error).name;
+    }
+  }
+}
+
+function fillAll(rows: Uint16Array[]): void {
+  for (const row of rows) crypto.getRandomValues(row);
+}
+
+export function rows(): string {
+  const rows = [new Uint8Array(64), new Uint8Array(64)];
+  const first = rows[0]!;
+  crypto.getRandomValues(rows[0]!);
+  let nonZero = 0;
+  for (const byte of first) if (byte !== 0) nonZero++;
+  const words = [new Uint16Array(3), new Uint16Array(2)];
+  fillAll(words);
+  const big = [new Uint8Array(65537)];
+  const held = big[0]!;
+  let quota = '';
+  try {
+    crypto.getRandomValues(held);
+  } catch (error) {
+    quota = (error as Error).name;
+  }
+  return \`\${nonZero > 40} \${words.map(row => row.length).join(',')} \${quota}\`;
+}
+
+export function fields(): string {
+  const pool = new Pool();
+  return \`\${pool.refill()} \${pool.floatsError()}\`;
+}
+`);
+});
+
+// structuredClone transferring a typed array's buffer: the clone takes the elements and the
+// source is detached (empty), as in Node.js.
+test('structuredClone transferring the buffer of a typed array local', async t => {
+  await matchesNode(t, `
+export function transfer(): string {
+  const bytes = new Uint8Array([1, 2, 3]);
+  bytes[0] = 7;
+  const total = bytes.reduce((sum, byte) => sum + byte, 0);
+  const moved = structuredClone(bytes, { transfer: [bytes.buffer] });
+  bytes[1] = 9;
+  return \`\${moved.join(',')} \${moved.byteLength} \${total} \${bytes.length} \${bytes.byteLength} \${bytes.byteOffset} \${bytes.buffer.byteLength} \${String(bytes[0])}\`;
+}
+
+export function perPass(): string {
+  const out: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const values = Float64Array.of(i, i / 2);
+    const moved = structuredClone(values, { transfer: [values.buffer] });
+    out.push(\`\${moved.join('/')}:\${values.length}\`);
+  }
+  const big = BigInt64Array.from([1n, -2n]);
+  const bigMoved = structuredClone(big, { transfer: [big.buffer] });
+  out.push(\`\${bigMoved.join('/')}:\${big.length}\`);
+  return out.join(' ');
+}
+`);
+});
+
 test('crypto.subtle digests match Node byte for byte', async t => {
   const next = random(11);
   const messages = ['', 'abc', 'abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq', 'a'.repeat(1000)];
@@ -637,9 +722,19 @@ test('unsupported host API forms fail closed', async t => {
       /console spread requires/u],
     ['console mixed collection', 'export function f(value: string | number[]): void { console.log(value); }',
       /console output supports strings/u],
-    ['HMAC key wrapping', `export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
-  return (await crypto.subtle.wrapKey('raw', k, w, 'HMAC')).byteLength;
-}`, /HMAC algorithm is not supported by the host layer/u],
+    ['AES-OCB key wrapping (Node.js has it)', `export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
+  return (await crypto.subtle.wrapKey('raw', k, w, { name: 'AES-OCB', iv: new Uint8Array(12) })).byteLength;
+}`, /AES-OCB algorithm is not supported by the host layer/u],
+    ['an unencrypting wrap algorithm with parameters that run code', `function iv(): Uint8Array { return new Uint8Array(1); }
+export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
+  return (await crypto.subtle.wrapKey('raw', k, w, { name: 'HMAC', iv: iv() } as Algorithm)).byteLength;
+}`, /Node.js cannot wrap keys with HMAC and rejects the call; its parameters must be literals or names/u],
+    ['an encrypt algorithm name typed string', `export async function f(name: string, k: CryptoKey): Promise<number> {
+  return (await crypto.subtle.encrypt({ name, iv: new Uint8Array(16) }, k, new Uint8Array(1))).byteLength;
+}`, /a string could name an algorithm Node.js supports and compiled code does not/u],
+    ['an experimental SHA3 hash outside digest', `export async function f(): Promise<CryptoKey> {
+  return crypto.subtle.importKey('raw', new Uint8Array(16), { name: 'HMAC', hash: 'SHA3-256' }, false, ['sign']);
+}`, /experimental SHA3-256 hash is supported only by digest/u],
     ['a runtime wrapping format', `export async function f(format: string, k: CryptoKey, w: CryptoKey): Promise<number> {
   return (await crypto.subtle.wrapKey(format as KeyFormat, k, w, 'AES-KW')).byteLength;
 }`, /the format must be 'raw', 'spki', 'pkcs8', 'jwk'/u],
@@ -654,10 +749,30 @@ test('unsupported host API forms fail closed', async t => {
   params.hash = 'SHA-1';
   return (await crypto.subtle.sign(params, k, new Uint8Array(1))).byteLength;
 }`, /algorithm name must be a string literal/u],
-    ['structuredClone transferring a buffer', `export function f(): number {
+    ['a transferred array used after the transfer', `export function f(): string {
   const bytes = new Uint8Array(2);
+  const copy = structuredClone(bytes, { transfer: [bytes.buffer] });
+  return bytes.join(',') + copy.join(',');
+}`, /line 4 uses it after the transfer, where Node.js detached it/u],
+    ['a transferred array another value holds', `export function f(rows: Uint8Array[]): number {
+  const bytes = new Uint8Array(2);
+  rows.push(bytes);
   return structuredClone(bytes, { transfer: [bytes.buffer] }).length;
-}`, /structuredClone options are supported only without transferred objects/u],
+}`, /line 3 lets another value see it/u],
+    ['a transferred parameter', `export function f(bytes: Uint8Array): number {
+  return structuredClone(bytes, { transfer: [bytes.buffer] }).length;
+}`, /structuredClone cannot transfer bytes's buffer: it must be a typed array local this function owns/u],
+    ['a transfer in a loop outside the declaration', `export function f(): number {
+  const bytes = new Uint8Array(2);
+  let n = 0;
+  for (let i = 0; i < 2; i++) n += structuredClone(bytes, { transfer: [bytes.buffer] }).length;
+  return n;
+}`, /a second pass would clone a detached array/u],
+    ['a transfer of another buffer', `export function f(): number {
+  const a = new Uint8Array(2);
+  const b = new Uint8Array(2);
+  return structuredClone(a, { transfer: [b.buffer] }).length;
+}`, /structuredClone transfers only the buffer of the typed array local it clones/u],
     ['a runtime algorithm object for importKey', `export async function f(name: string): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', new Uint8Array(16), { name }, false, ['encrypt']);
 }`, /algorithm name must be a string literal/u],
@@ -691,9 +806,9 @@ test('generated modules list exactly the crates their host APIs need', async t =
   return (await crypto.subtle.digest('SHA-1', new Uint8Array(1))).byteLength;
 }`);
   success(space.compile());
-  const header = space.read('generated.rs').split('\n').slice(0, 7);
-  assert.deepEqual(header.slice(1, 6), ['aes = "=0.8.4"', 'cbc = { version = "=0.1.2", features = ["alloc"] }', 'hmac = "=0.12.1"',
-    'sha1 = "=0.10.7"', 'sha2 = "=0.10.9"'].map(line => `// Cargo dependency: ${line}`));
+  const header = space.read('generated.rs').split('\n').slice(0, 8);
+  assert.deepEqual(header.slice(1, 7), ['aes = "=0.8.4"', 'cbc = { version = "=0.1.2", features = ["alloc"] }', 'hmac = "=0.12.1"',
+    'sha1 = "=0.10.7"', 'sha2 = "=0.10.9"', 'sha3 = "=0.10.8"'].map(line => `// Cargo dependency: ${line}`));
   assert.equal(space.read('generated.deps.toml'), `# Cargo dependencies of generated.rs.
 [dependencies]
 aes = "=0.8.4"
@@ -701,6 +816,7 @@ cbc = { version = "=0.1.2", features = ["alloc"] }
 hmac = "=0.12.1"
 sha1 = "=0.10.7"
 sha2 = "=0.10.9"
+sha3 = "=0.10.8"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "=0.2.130"

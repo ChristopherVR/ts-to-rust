@@ -1295,6 +1295,24 @@ impl<'m> Emitter<'m> {
                 };
                 return Ok((Scalar::Void, wrap_prelude(&place.prelude, change)));
             }
+            (Mutation::RandomFill, [object]) => {
+                let (object, function) = self.random_fill(object, ty, scope)?;
+                let object = temp(object, &mut place);
+                let (binding, target) = match &place.accessor {
+                    Some(field) => ("o", format!("o.mut_{field}()")),
+                    None => ("v", "v".to_owned()),
+                };
+                let call = format!("{function}({object}, {target}.as_mut_slice())");
+                let call = if held {
+                    call
+                } else {
+                    format!("{}.with_mut(|{binding}| {call})", place.receiver)
+                };
+                return Ok((
+                    Scalar::Void,
+                    wrap_prelude(&place.prelude, self.must_propagate(&call)?),
+                ));
+            }
             (Mutation::TypedFill, [value, bounds @ ..]) if bounds.len() <= 2 => {
                 let Some(kind) = ty.typed().filter(|kind| *kind != crate::types::Typed::View)
                 else {

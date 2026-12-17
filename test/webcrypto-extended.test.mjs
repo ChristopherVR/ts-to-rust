@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { matchesNode } from './support/host.mjs';
 
@@ -270,4 +271,36 @@ export async function runtime(): Promise<string> {
   return out.join('\\n');
 }
 `);
+});
+
+// digest's name is matched at run time, including Node.js's experimental SHA3 digests (with
+// its ExperimentalWarning, once per process for each) and the cSHAKE names, which need a length.
+test('digest of an algorithm name typed string matches Node.js, SHA3 and its warnings included', async t => {
+  const { stderr, nodeStderr } = await matchesNode(t, `
+function hex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += (bytes[i]! < 16 ? '0' : '') + bytes[i]!.toString(16);
+  return out;
+}
+async function hash(name: string, data: Uint8Array): Promise<string> {
+  try {
+    return name + ' ' + hex(new Uint8Array(await crypto.subtle.digest(name, data as BufferSource)));
+  } catch (e) {
+    return name + ' ' + (e as Error).name + ': ' + (e as Error).message + ' ' + String((e as { code?: unknown }).code);
+  }
+}
+export async function digests(): Promise<string> {
+  const data = new TextEncoder().encode('digest me');
+  const out: string[] = [];
+  for (const name of ['SHA-256', 'sha-1', 'SHA3-256', 'sha3-384', 'SHA3-512', 'Sha3-256', 'cSHAKE128', 'cshake256', 'MD5', 'SHA-224', 'HMAC', '']) {
+    out.push(await hash(name, data));
+  }
+  out.push(hex(new Uint8Array(await crypto.subtle.digest({ name: 'SHA3-384' }, data))));
+  return out.join('\\n');
+}
+`);
+  const warnings = text => text.split(/\r?\n/u).filter(line => line && !line.startsWith('(Use `node --trace-warnings'))
+    .map(line => line.replace(/^\([^:]+:\d+\) /u, '(pid) '));
+  assert.deepEqual(warnings(stderr), warnings(nodeStderr));
+  assert.equal(warnings(nodeStderr).length, 5);
 });

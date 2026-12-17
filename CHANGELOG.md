@@ -5,6 +5,16 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Typed arrays held by other values can change: element writes into an array of typed arrays
+  (`rows[0]![i] = v`, compound writes and increments) and `crypto.getRandomValues(rows[0]!)`
+  share the typed array kind, and `crypto.getRandomValues(this.words)` fills a class field.
+  `structuredClone(x, { transfer: [x.buffer] })` moves a typed array local into the clone and
+  leaves it detached. `crypto.subtle.digest` takes Node.js's experimental SHA3 digests (with its
+  `ExperimentalWarning`) and rejects `cSHAKE` names as Node.js does, where a name computed at run
+  time silently rejected before. `wrapKey`/`unwrapKey` with an algorithm that cannot encrypt
+  (`'HMAC'`, ...) reject with Node.js's `NotSupportedError`. SHA3 hashes elsewhere and
+  `string`-typed algorithm names of other operations fail at conversion with the reason.
+
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
   `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
   for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal

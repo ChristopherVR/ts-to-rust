@@ -9663,6 +9663,18 @@ impl<'m> Emitter<'m> {
                 };
                 (local.ty, self.emitted_name(name, scope).to_owned())
             }
+            Expr::Take { name } => {
+                let Some(local) = scope
+                    .get(name)
+                    .filter(|local| local.mutable && !local.borrowed)
+                else {
+                    return invalid(format!("only a mutable owned local can be taken: {name}"));
+                };
+                (
+                    local.ty,
+                    format!("::core::mem::take(&mut {})", self.emitted_name(name, scope)),
+                )
+            }
             Expr::Undefined { ty, annotated } => {
                 let Some(defined) = ty.defined() else {
                     return invalid("undefined requires an optional type");
@@ -12442,6 +12454,8 @@ fn is_fresh(value: &Expr) -> bool {
     matches!(
         value,
         Expr::Copy { .. }
+            // A taken local is empty afterwards: the value is moved, not shared.
+            | Expr::Take { .. }
             // A dictionary read clones the stored value.
             | Expr::DictGet { .. }
             | Expr::ArrayFill { .. }

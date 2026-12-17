@@ -196,6 +196,9 @@ pub(crate) enum Mutation {
     TypedCopy,
     /// `typed.fill(value, start?, end?)` of a typed array.
     TypedFill,
+    /// `crypto.getRandomValues(typed)` of a typed array held in a field or a shared handle: the
+    /// argument is the crypto object.
+    RandomFill,
     /// `sort`/`reverse` writing a reordered copy back: its elements replace the first
     /// positions, and elements a comparator appended beyond them stay (as V8 writes back).
     WriteBack,
@@ -1680,6 +1683,11 @@ pub(crate) enum Expr {
     },
     /// The last use of an owned local array, moved into a value such as a record field.
     Move {
+        name: String,
+    },
+    /// An owned local's value, leaving it empty (`structuredClone(x, { transfer: [x.buffer] })`
+    /// detaches `x`, which then reads as an empty typed array).
+    Take {
         name: String,
     },
     /// `input.name` on a record.

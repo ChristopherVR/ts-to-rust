@@ -122,6 +122,7 @@ cbc = { version = "=0.1.2", features = ["alloc"] }
 hmac = "=0.12.1"
 sha1 = "=0.10.7"
 sha2 = "=0.10.9"
+sha3 = "=0.10.8"
 ```
 
 A crate only `wasm32` needs is listed as `// Cargo dependency (wasm32): ...` and goes in a target section. A program that uses timers, `console` or `Date.now` lists `wasm-bindgen`, for the [WebAssembly](#webassembly) host bridge:

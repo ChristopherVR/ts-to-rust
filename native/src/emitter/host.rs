@@ -613,6 +613,7 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
                     r#"hmac = "=0.12.1""#,
                     r#"sha1 = "=0.10.7""#,
                     r#"sha2 = "=0.10.9""#,
+                    r#"sha3 = "=0.10.8""#,
                 ],
             ),
             (
@@ -3985,6 +3986,24 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "wrapKeyUnrecognized",
+        CRYPTO,
+        "wrap_key_unrecognized",
+        Some("host_subtle"),
+        [Value(subtle), Value(key), Value(key)],
+        Returns::Type(promised_bytes),
+        false
+    ),
+    op!(
+        "unwrapKeyUnrecognized",
+        CRYPTO,
+        "unwrap_key_unrecognized",
+        Some("host_subtle"),
+        [Value(subtle), Bytes, Value(key), Bool],
+        Returns::Type(promised_key),
+        false
+    ),
+    op!(
         "wrapKeyRaw",
         CRYPTO,
         "wrap_key_raw",
@@ -5871,6 +5890,36 @@ impl Emitter<'_> {
         }
         let value = self.expression(value, scope)?;
         Ok((value.ty, value.rust))
+    }
+
+    /// `crypto.getRandomValues` of a typed array of type `ty` held in a field or a shared
+    /// handle (`Mutation::RandomFill`): the rendered crypto argument and the function filling a
+    /// `&mut [T]` after it.
+    pub(super) fn random_fill(
+        &self,
+        object: &Expr,
+        ty: Scalar,
+        scope: &Scopes,
+    ) -> Result<(String, String)> {
+        self.host_module(CRYPTO)?;
+        self.require_helpers(&["host_random"]);
+        let function = match ty.typed() {
+            Some(Typed::F16 | Typed::F32 | Typed::F64) => "reject_random_values",
+            Some(
+                Typed::I8
+                | Typed::U8
+                | Typed::U8Clamped
+                | Typed::I16
+                | Typed::U16
+                | Typed::I32
+                | Typed::U32
+                | Typed::I64
+                | Typed::U64,
+            ) => "get_random_values",
+            _ => return invalid("getRandomValues fills a typed array"),
+        };
+        let object = self.host_argument(Value(crypto), object, scope)?;
+        Ok((object, format!("self::{CRYPTO}::{function}")))
     }
 
     /// `Stmt::HostUpdate`: an operation changing the typed array in the local `name`.
