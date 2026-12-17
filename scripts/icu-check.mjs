@@ -1,10 +1,11 @@
 // Compares the compiler's Intl.Collator, localeCompare with locales or options, and
 // Intl.Segmenter (ICU4X, native/src/host/icu.rs) with this Node.js on random text: every locale
 // and collation type the compiler has data for (src/icu-data.mjs), with several option sets, and
-// grapheme and sentence segmentation in many locales. test/intl-icu.test.mjs runs the same
-// programs (test/support/icu.mjs) at a smaller size.
+// grapheme and sentence segmentation in many locales, and word segmentation (ICU4C's word break
+// iterator, ported). test/intl-icu.test.mjs runs the same programs (test/support/icu.mjs) at a
+// smaller size.
 //
-//   node scripts/icu-check.mjs [--seed n] [--pairs n] [--texts n] [--only collation|conjuncts|segmentation]
+//   node scripts/icu-check.mjs [--seed n] [--pairs n] [--texts n] [--only collation|conjuncts|segmentation|words]
 //
 // Builds ts-to-rust-emit (debug) and the programs (release) with Cargo under target/icu-check,
 // and prints each line that differs, with the strings of the first pair or text that differs.
@@ -18,7 +19,7 @@ import { build } from 'esbuild';
 import { COLLATION } from '../src/icu-data.mjs';
 import { collatorSpec } from '../src/intl.mjs';
 import { nativeDependencies } from '../test/support/host.mjs';
-import { collationProgram, segmentationProgram } from '../test/support/icu.mjs';
+import { collationProgram, segmentationProgram, wordSegmentationProgram } from '../test/support/icu.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const work = join(root, 'target', 'icu-check');
@@ -191,6 +192,15 @@ if (!values.only || values.only === 'segmentation') {
   compare('segmentation', result);
   console.log(`segmentation: ${texts} texts in ${SEGMENTATION_LOCALES.length} locales, grapheme and sentence `
     + `(${texts * SEGMENTATION_LOCALES.length * 2} segmentations)`);
+}
+
+// Word segmentation: its rules with and without POSIX, and locales whose text it splits with
+// dictionaries (all locales share the rules and dictionaries).
+const WORD_LOCALES = ['en', 'ja', 'th', 'ko', 'en-US-u-va-posix'];
+if (!values.only || values.only === 'words') {
+  const texts = Number(values.texts);
+  compare('words', await outputs('words', wordSegmentationProgram({ seed, texts, locales: WORD_LOCALES }), ['words']));
+  console.log(`words: ${texts} texts in ${WORD_LOCALES.length} locales (${texts * WORD_LOCALES.length} segmentations)`);
 }
 
 console.log(failures ? `${failures} lines differ` : 'every line matches Node.js');

@@ -35,6 +35,12 @@ release workflow uses it as the GitHub release notes.
   Thenable literals can copy methods from a `const` holding what a literal-returning call made, and
   the remaining thenable conversion failures (getters of mixed signatures, keys computed at run
   time, methods spread from a parameter, `declare`d thenables) name what fails.
+- `Intl.Segmenter` with `granularity: 'word'` compiles, with `isWordLike`. The runtime ports ICU4C's
+  word break iterator and its Thai, Lao, Burmese, Khmer, Chinese and Japanese dictionary engines and
+  runs them on the rules and dictionaries of Node.js's ICU data, so the boundaries match Node.js
+  (over 400,000 random texts). It adds about 4.1 MB to the generated source. `containing` fails at
+  conversion in a program that segments by word, where ICU's own `containing` can differ from
+  iteration.
 - `zstdCompressSync`, `zstdCompress`, `zstdDecompressSync` and `zstdDecompress` of `node:zlib`
   compile and give Node.js's bytes, errors and callback timing. They use Node.js's zstd 1.5.7, the C
   library, through the `zstd-safe` and `zstd-sys` crates, so a program that uses them needs a C

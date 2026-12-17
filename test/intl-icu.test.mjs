@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { rejects } from './support/compare.mjs';
 import { dependencies, matchesNode, runRust, workspace } from './support/host.mjs';
-import { collationProgram, segmentationProgram } from './support/icu.mjs';
+import { collationProgram, segmentationProgram, wordSegmentationProgram } from './support/icu.mjs';
 
 const OPTIONS = ['{}', "{ sensitivity: 'base' }", "{ sensitivity: 'accent' }", "{ sensitivity: 'case' }",
   "{ caseFirst: 'upper' }", "{ caseFirst: 'lower', usage: 'sort' }", '{ numeric: true }'];
@@ -18,6 +18,32 @@ test('Intl.Collator and localeCompare compare random strings as Node.js does', a
 
 test('Intl.Segmenter splits random text as Node.js does', async t => {
   await matchesNode(t, segmentationProgram({ seed: 20261217, texts: 250, locales: ['en', 'el', 'ja', 'de-CH'] }));
+});
+
+test('Intl.Segmenter splits random text into words as Node.js does', async t => {
+  await matchesNode(t, wordSegmentationProgram({ seed: 20261217, texts: 800, locales: ['en', 'th', 'ja', 'en-US-u-va-posix'] }));
+});
+
+test('word segmentation of dictionary scripts, isWordLike and segmenters as values', async t => {
+  await matchesNode(t, `
+function words(segmenter: Intl.Segmenter, text: string): string {
+  return Array.from(segmenter.segment(text), part => (part.isWordLike ? '+' : '-') + part.index + part.segment).join('|');
+}
+const words2 = new Intl.Segmenter('zh', { granularity: 'word' });
+const TEXTS = ['สวัสดีครับผมชื่อสมชายๆ ไปโรงเรียนฯ', 'ສະບາຍດີປະເທດລາວ', 'ខ្ញុំស្រលាញ់ប្រទេសកម្ពុជា', 'မြန်မာနိုင်ငံသည်',
+  '東京都に住んでいます。カタカナとひらがな、漢字。', '我们是中国人，喜欢学习中文。', '한국어 텍스트입니다', "It's 3.14 o'clock, e.g. U.S.A.",
+  '👨‍👩‍👧🇿🇦 x_y a:b 1,000.5', '\\uD800abc\\uDFFF 日本\\uD83D', 'ﾃｽﾄ㌀⼈々〆豈', ''];
+
+export function main(): string {
+  const segmenter = new Intl.Segmenter('en', { granularity: 'word' });
+  const out = TEXTS.map(text => words(segmenter, text) + ' / ' + words(words2, text));
+  for (const { segment, isWordLike } of new Intl.Segmenter('th', { granularity: 'word' }).segment('ภาษาไทย')) out.push(segment + isWordLike);
+  for (const part of new Intl.Segmenter('en').segment('ab')) out.push(String(part.isWordLike));
+  out.push(JSON.stringify(segmenter.resolvedOptions()), JSON.stringify(new Intl.Segmenter('en-US-u-va-posix', { granularity: 'word' }).resolvedOptions()));
+  out.push(words(new Intl.Segmenter('en-US-u-va-posix', { granularity: 'word' }), 'a.b c:d 3.5'));
+  return out.join('\\n');
+}
+`);
 });
 
 test('collators and segmenters as values, with resolvedOptions', async t => {
@@ -79,10 +105,12 @@ export function long(): string {
   assert.doesNotMatch(space.read('generated.rs'), /input: __tsr_segment_input/u);
 });
 
-test('a numeric collator stops on digits other than ASCII, and a collator on unpaired surrogates', async t => {
+test('a numeric collator stops on digits other than ASCII, a collator on unpaired surrogates, and a word segmenter on history-dependent text', async t => {
   for (const [label, call, message] of [
     ['digits', "new Intl.Collator('en', { numeric: true }).compare(a, '\\u0661')", /numeric: true only compares text whose decimal digits are ASCII/u],
     ['surrogates', "a.localeCompare('\\ud800', 'en')", /does not compare text with unpaired surrogates/u],
+    ['words after a prolonged sound mark', "[...new Intl.Segmenter('en', { granularity: 'word' }).segment('\\u30FC\\u78B9' + a)].length",
+      /depending on whether the process has segmented Chinese or Japanese text before/u],
   ]) {
     await t.test(label, () => {
       const space = workspace(t);
@@ -96,10 +124,12 @@ test('a numeric collator stops on digits other than ASCII, and a collator on unp
   }
 });
 
-test('collations and segmentations ICU4X does not match fail at conversion', async t => {
+test('collations and segmentations that would not match fail at conversion', async t => {
   await rejects(t, [
-    ['word', "export function f(a: string): number { return [...new Intl.Segmenter('en', { granularity: 'word' }).segment(a)].length; }\n",
-      /word segmentation is not supported: ICU4X finds different word boundaries/u],
+    ['containing with word segmentation', "export function f(a: string): number { const s = new Intl.Segmenter('en', { granularity: 'word' }); return s.segment(a).containing(1)?.index ?? -1; }\n",
+      /containing is not supported in a program that segments by word/u],
+    ['word segmentation after containing', "export function f(a: string): number { return (new Intl.Segmenter('en').segment(a).containing(1)?.index ?? 0) + [...new Intl.Segmenter('en', { granularity: 'word' }).segment(a)].length; }\n",
+      /containing is not supported in a program that segments by word/u],
     ['search', "export function f(a: string, b: string): number { return new Intl.Collator('en', { usage: 'search' }).compare(a, b); }\n",
       /usage: 'search' is not supported: ICU4X orders Hangul jamo differently/u],
     ['ignorePunctuation', "export function f(a: string, b: string): number { return new Intl.Collator('en', { ignorePunctuation: true }).compare(a, b); }\n",
