@@ -393,7 +393,8 @@ impl Emitter<'_> {
                 (sent, self.resumed(&value, returns, true, (at, scope))?)
             }
             Expr::YieldFrom { input } => {
-                let (returned, text) = self.delegation(input, scope)?;
+                let at = expr as *const Expr as usize;
+                let (returned, text) = self.delegation(input, scope, at)?;
                 // A delegate without a return value completes with JavaScript undefined.
                 let result = if returned == Scalar::Void {
                     Scalar::unit()
@@ -883,7 +884,12 @@ impl Emitter<'_> {
     /// iterator over an array or sync iterator): each request is forwarded
     /// and its result awaited; values are yielded as they are (not awaited again), and a value
     /// returned to the outer generator is awaited before it is forwarded.
-    fn async_delegation(&self, input: &Expr, scope: &Scopes) -> Result<(Scalar, String)> {
+    fn async_delegation(
+        &self,
+        input: &Expr,
+        scope: &Scopes,
+        at: usize,
+    ) -> Result<(Scalar, String)> {
         let (yields, returns, sent, _) = any_parts(self.body_type()?)?;
         let (input_ty, inner) = self.async_source(input, scope, true)?;
         let (inner_yields, inner_returns, inner_sent, _) = any_parts(input_ty)?;
@@ -894,11 +900,26 @@ impl Emitter<'_> {
         {
             return invalid(format!("yield* of {input_ty} in a generator of {yields}"));
         }
+        // The delegate moves into the frame with the body's locals while the body waits or
+        // is suspended (see `spills`).
+        let keep = [("__tsr_inner", input_ty)];
+        let spilled = std::cell::Cell::new(false);
         let request = |how: String| {
             let promise = self.must_propagate(&format!(
                 "__tsr_inner.request({GEN}::Resume::{how}, ::core::convert::identity)"
             ))?;
-            self.must_propagate(&format!("{ASYNC}::wait({promise}).await"))
+            let wait = self
+                .spilling_with(
+                    at,
+                    scope,
+                    &keep,
+                    Some(&promise),
+                    &format!("{ASYNC}::wait(__tsr_p).await"),
+                    "__tsr_r",
+                )
+                .inspect(|_| spilled.set(true))
+                .unwrap_or_else(|| format!("{ASYNC}::wait({promise}).await"));
+            self.must_propagate(&wait)
         };
         let first = request(format!(
             "Next({})",
@@ -911,17 +932,28 @@ impl Emitter<'_> {
         // The inner result's returned value is not awaited again (ecma262 #2819, as in V8).
         let (returned, argument, done, leave) = self.delegated_return(returns, inner_returns);
         let close = request(format!("Return({argument})"))?;
+        let delegate = format!(
+            "{CO}.delegate(__tsr_value, |__tsr_input| {forward}, |__tsr_reason| {rejected}).await"
+        );
+        let resumed = match self.spilling_with(at, scope, &keep, None, &delegate, "__tsr_r") {
+            Some(spilling) => {
+                spilled.set(true);
+                format!("let __tsr_resumed = {spilling}; __tsr_step = match __tsr_resumed")
+            }
+            None => format!("__tsr_step = match {delegate}"),
+        };
+        let binding = delegate_binding(spilled.get());
         let text = format!(
-            "{{ let __tsr_inner = {inner}; let mut __tsr_step = {first}; loop {{ match __tsr_step {{ {GEN}::Step::Done(__tsr_done) => break __tsr_done, {GEN}::Step::Yield(__tsr_value) => {{ __tsr_step = match {CO}.delegate(__tsr_value, |__tsr_input| {forward}, |__tsr_reason| {rejected}).await {{ {GEN}::Resume::Next(__tsr_sent) => {next}, {GEN}::Resume::Throw(__tsr_thrown) => {throw}, {GEN}::Resume::Return({returned}) => {{ match {close} {{ {GEN}::Step::Done({done}) => {{ {leave} }} __tsr_left => __tsr_left }} }} }}; }} }} }} }}"
+            "{{ {binding}__tsr_inner = {inner}; let mut __tsr_step = {first}; loop {{ match __tsr_step {{ {GEN}::Step::Done(__tsr_done) => break __tsr_done, {GEN}::Step::Yield(__tsr_value) => {{ {resumed} {{ {GEN}::Resume::Next(__tsr_sent) => {next}, {GEN}::Resume::Throw(__tsr_thrown) => {throw}, {GEN}::Resume::Return({returned}) => {{ match {close} {{ {GEN}::Step::Done({done}) => {{ {leave} }} __tsr_left => __tsr_left }} }} }}; }} }} }} }}"
         );
         Ok((inner_returns, text))
     }
 
     /// `yield* input` of an iterator: a block delegating `next(value)`, `return(value)` and
     /// `throw(error)` to it, evaluating to what it returns; and the type of that value.
-    fn delegation(&self, input: &Expr, scope: &Scopes) -> Result<(Scalar, String)> {
+    fn delegation(&self, input: &Expr, scope: &Scopes, at: usize) -> Result<(Scalar, String)> {
         if any_parts(self.body_type()?)?.3 {
-            return self.async_delegation(input, scope);
+            return self.async_delegation(input, scope, at);
         }
         let (yields, returns, sent) = parts(self.body_type()?)?;
         let input_ty = self.expression_type(input, scope)?;
@@ -956,6 +988,23 @@ impl Emitter<'_> {
             ));
         }
         let inner = self.expression(input, scope)?.rust;
+        // The delegate moves into the frame with the body's locals while the body is
+        // suspended (see `spills`).
+        let suspend = self.spilling_with(
+            at,
+            scope,
+            &[("__tsr_inner", input_ty)],
+            Some("__tsr_value"),
+            &format!("{CO}.suspend(__tsr_p).await"),
+            "__tsr_r",
+        );
+        let binding = delegate_binding(suspend.is_some());
+        let resumed = match suspend {
+            Some(spilling) => {
+                format!("let __tsr_resumed = {spilling}; __tsr_step = match __tsr_resumed")
+            }
+            None => format!("__tsr_step = match {CO}.suspend(__tsr_value).await"),
+        };
         let first = self.must_propagate(&format!(
             "__tsr_inner.step({})",
             Self::forwarded(Scalar::unit(), inner_sent, "()")?
@@ -973,7 +1022,7 @@ impl Emitter<'_> {
             "__tsr_sent"
         };
         let text = format!(
-            "{{ let __tsr_inner = {inner}; let mut __tsr_step = {first}; loop {{ match __tsr_step {{ {GEN}::Step::Done(__tsr_done) => break __tsr_done, {GEN}::Step::Yield(__tsr_value) => {{ __tsr_step = match {CO}.suspend(__tsr_value).await {{ {GEN}::Resume::Next({sent_pattern}) => {next}, {GEN}::Resume::Throw(__tsr_thrown) => {throw}, {GEN}::Resume::Return({returned}) => match {close} {{ {GEN}::Step::Done({done}) => {{ {leave} }} __tsr_left => __tsr_left }} }}; }} }} }} }}"
+            "{{ {binding}__tsr_inner = {inner}; let mut __tsr_step = {first}; loop {{ match __tsr_step {{ {GEN}::Step::Done(__tsr_done) => break __tsr_done, {GEN}::Step::Yield(__tsr_value) => {{ {resumed} {{ {GEN}::Resume::Next({sent_pattern}) => {next}, {GEN}::Resume::Throw(__tsr_thrown) => {throw}, {GEN}::Resume::Return({returned}) => match {close} {{ {GEN}::Step::Done({done}) => {{ {leave} }} __tsr_left => __tsr_left }} }}; }} }} }} }}"
         );
         Ok((inner_returns, text))
     }
@@ -1000,7 +1049,7 @@ impl Emitter<'_> {
                 );
             }
             Stmt::YieldFrom { input } => {
-                let (_, text) = self.delegation(input, scope)?;
+                let (_, text) = self.delegation(input, scope, super::spills::DELEGATION)?;
                 self.line(depth, &format!("{text};"));
             }
             Stmt::GenStep {
@@ -1046,6 +1095,16 @@ impl Emitter<'_> {
             _ => return invalid("expected a generator statement"),
         }
         Ok(())
+    }
+}
+
+/// The binding of a `yield*` delegate: a mutable one when the body moves it into its frame
+/// while suspended (see `spills`).
+fn delegate_binding(spilled: bool) -> &'static str {
+    if spilled {
+        "#[allow(unused_mut)] let mut "
+    } else {
+        "let "
     }
 }
 

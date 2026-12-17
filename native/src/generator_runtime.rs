@@ -227,6 +227,17 @@ pub mod __tsr_gen {
     /// What the cycle collector traces through a suspended body: nothing unless the program
     /// has objects on reference cycles, which replaces this with `generator_cycles.rs`.
     type GenFrame = ::core::marker::PhantomData<()>;
+
+    /// The generator an erased adapter forwards to, as the adapter's body holds it.
+    type Adapted<T, R, N> = Gen<T, R, N>;
+
+    fn adapted<T, R, N>(inner: Gen<T, R, N>) -> (Adapted<T, R, N>, GenFrame) {
+        (inner, ::core::marker::PhantomData)
+    }
+
+    fn forwarded<T, R, N>(adapted: &Adapted<T, R, N>) -> &Gen<T, R, N> {
+        adapted
+    }
     // @suspended-frames-end
 
     // Array.from closes the iterator if the mapper throws, preserving the
@@ -397,8 +408,9 @@ pub mod __tsr_gen {
                     }),
                 );
             }
-            let inner = self.clone();
-            Gen::new(move |co| async move {
+            let (inner, frame) = adapted(self.clone());
+            let generator = Gen::new(move |co| async move {
+                let inner = forwarded(&inner);
                 let mut step = inner.next()?;
                 while let Some(value) = step {
                     step = match co.suspend(value).await {
@@ -414,7 +426,10 @@ pub mod __tsr_gen {
                     };
                 }
                 Ok(())
-            })
+            });
+            // The adapter traces the generator it forwards to while it is suspended.
+            lock(&generator.0).frame = frame;
+            generator
         }
 
         fn resume(&self, how: Resume<N, R>) -> Result<Step<T, R>, Error> {

@@ -5,8 +5,9 @@
     // follows the values the body captured (in a frame the body reads through a borrow). An
     // `await` in the body holds the generator through its waker, so the awaited promise traces
     // it (see `enter_waiting`). The locals the body moved into its frame while it waits are
-    // traced with it; locals it could not move and the requests' promises stay untraced, so the
-    // objects they reach count as held from outside.
+    // traced with it, and so are the promises of the requests waiting in its queue; locals it
+    // could not move and the values requests send stay untraced, so the objects they reach
+    // count as held from outside.
 
     /// The node of an async generator object (`None` for other async iterators).
     type GenNode = Option<Weak<dyn super::__tsr_object::Erased + Send + Sync>>;
@@ -14,6 +15,27 @@
     /// What a suspended body holds that the collector traces: its frame.
     #[derive(Default)]
     struct GenFrame(Option<super::__tsr_object::Kept>);
+
+    /// The promise a queued request settles, which its settling function holds once.
+    type Requested = Option<Weak<dyn super::__tsr_object::Erased + Send + Sync>>;
+
+    ::std::thread_local! {
+        /// The promise of the request being made on this thread (see `requesting`).
+        static REQUESTING: ::core::cell::RefCell<Requested> =
+            const { ::core::cell::RefCell::new(None) };
+    }
+
+    fn requesting<U: Clone + Send + 'static>(promise: &Promise<U>) {
+        let node = super::__tsr_async::held_node(promise);
+        let _ = REQUESTING.try_with(|requesting| *requesting.borrow_mut() = Some(node));
+    }
+
+    fn requested() -> Requested {
+        REQUESTING
+            .try_with(|requesting| requesting.borrow_mut().take())
+            .ok()
+            .flatten()
+    }
 
     fn generator_node<T, R, N>(generator: &Arc<Generator<T, R, N>>) -> GenNode
     where
@@ -75,6 +97,14 @@
                 && let Some(frame) = &self.frame.0
             {
                 frame.trace(tracer);
+            }
+            // The promises of the requests waiting for results (their reactions may hold
+            // what asked: an async function or generator awaiting one).
+            for request in &self.queue {
+                if let Some(promise) = request.promise.as_ref().and_then(Weak::upgrade) {
+                    let promise: Arc<dyn super::__tsr_object::Erased> = promise;
+                    tracer.visit_erased(&promise);
+                }
             }
         }
 

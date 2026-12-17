@@ -62,6 +62,22 @@ pub mod __tsr_async {
         ::core::marker::PhantomData
     }
 
+    /// How the collector traces the values `Promise.all` gathered: not at all.
+    type Values = ::core::marker::PhantomData<()>;
+
+    /// Lets the promise a combinator settles trace the values it gathered.
+    fn trace_gathered<R, F>(_: &Promise<R>, _: &Arc<Mutex<Gather<F>>>, _: Values) {}
+
+    /// What a queued reaction keeps of the settled promise it reacts to: nothing.
+    type Reacted<T> = ::core::marker::PhantomData<fn(T)>;
+
+    fn reacted<T>(_: &Promise<T>, _: &Result<T, Error>) -> Reacted<T> {
+        ::core::marker::PhantomData
+    }
+
+    /// A rejected promise's unhandled-rejection check let go of it.
+    fn released<T>(_: &Arc<Shared<T>>) {}
+
     /// Marks a suspended computation (an async function, an async generator) as polled with
     /// `waker` until `leave_waiting`.
     pub fn enter_waiting<W: ?Sized>(_: &Arc<W>, _: &Waker) {}
@@ -72,6 +88,8 @@ pub mod __tsr_async {
     /// A rejected promise, checked for a handler once the microtask queue is empty.
     trait Tracked: Send + Sync {
         fn unhandled(&self) -> Option<Error>;
+        /// The check let go of the promise.
+        fn released(self: Arc<Self>);
     }
 
     type Restart = Box<dyn Fn() -> Job + Send>;
@@ -580,6 +598,10 @@ pub mod __tsr_async {
                 _ => None,
             }
         }
+
+        fn released(self: Arc<Self>) {
+            released(&self);
+        }
     }
 
     impl<T: Clone + Send + 'static> Promise<T> {
@@ -672,7 +694,12 @@ pub mod __tsr_async {
             let (reactions, observers) = self.transition(&outcome);
             for reaction in reactions {
                 let outcome = outcome.clone();
-                enqueue(Box::new(move || reaction(outcome)));
+                let reacted = reacted(self, &outcome);
+                enqueue(Box::new(move || {
+                    // Kept until the reaction ran.
+                    let _reacted = reacted;
+                    reaction(outcome);
+                }));
             }
             for observer in observers {
                 observer(outcome.clone());
@@ -855,7 +882,11 @@ pub mod __tsr_async {
                 State::Rejected(error) => Err(error.clone()),
             };
             drop(inner);
-            enqueue(Box::new(move || reaction(ready)));
+            let reacted = reacted(self, &ready);
+            enqueue(Box::new(move || {
+                let _reacted = reacted;
+                reaction(ready);
+            }));
         }
 
         /// The settled outcome, if any.
@@ -1045,7 +1076,7 @@ pub mod __tsr_async {
     /// `Promise.all(promises)`: fulfilled with every value in order once all fulfill, or
     /// rejected with the first rejection.
     pub fn all<T: Clone + Send + 'static>(promises: Vec<Promise<T>>) -> Promise<Vec<T>> {
-        gather_array(promises.iter().map(Promise::erased).collect())
+        gather_array(promises.iter().map(Promise::erased).collect(), Values::default())
     }
 
     pub fn all_settled<T: Clone + Send + 'static, R: Clone + Send + 'static>(
@@ -1057,15 +1088,23 @@ pub mod __tsr_async {
                 .iter()
                 .map(|promise| promise.settled(map))
                 .collect(),
+            Values::default(),
         )
     }
 
-    fn gather_array<T: Clone + Send + 'static>(promises: Vec<Erased>) -> Promise<Vec<T>> {
-        all_erased(promises, |mut values| {
-            (0..values.len())
-                .map(|index| take::<T>(&mut values, index))
-                .collect()
-        })
+    fn gather_array<T: Clone + Send + 'static>(
+        promises: Vec<Erased>,
+        traced: Values,
+    ) -> Promise<Vec<T>> {
+        gather(
+            promises,
+            |mut values| {
+                (0..values.len())
+                    .map(|index| take::<T>(&mut values, index))
+                    .collect()
+            },
+            traced,
+        )
     }
 
     struct Gather<F> {
@@ -1096,6 +1135,15 @@ pub mod __tsr_async {
         promises: Vec<Erased>,
         finish: impl FnOnce(Vec<Option<AnyValue>>) -> R + Send + 'static,
     ) -> Promise<R> {
+        gather(promises, finish, Values::default())
+    }
+
+    /// `all_erased`, with how the collector traces the values gathered.
+    fn gather<R: Clone + Send + 'static>(
+        promises: Vec<Erased>,
+        finish: impl FnOnce(Vec<Option<AnyValue>>) -> R + Send + 'static,
+        traced: Values,
+    ) -> Promise<R> {
         let result = Promise::pending();
         let count = promises.len();
         let gather = Arc::new(Mutex::new(Gather {
@@ -1103,6 +1151,7 @@ pub mod __tsr_async {
             remaining: 1,
             finish: Some(finish),
         }));
+        trace_gathered(&result, &gather, traced);
         for (index, promise) in promises.into_iter().enumerate() {
             lock(&gather).remaining += 1;
             let gather = Arc::clone(&gather);
@@ -1853,6 +1902,7 @@ pub mod __tsr_async {
             if let Some(error) = promise.unhandled() {
                 unhandled_rejection(&error);
             }
+            promise.released();
         }
         // @weak-checkpoint
     }

@@ -519,14 +519,27 @@ impl Emitter<'_> {
                                 value
                             }) =>
                     {
-                        format!("{ASYNC}::all({items})")
+                        let element = if value == Scalar::Void {
+                            Scalar::unit()
+                        } else {
+                            value
+                        };
+                        match self.gathered_hook(&[element], true) {
+                            Some(hook) => format!("{ASYNC}::all_traced({items}, {hook})"),
+                            None => format!("{ASYNC}::all({items})"),
+                        }
                     }
                     Combinator::AllSettled => {
                         let Some(record) = ty.promised().and_then(Scalar::element) else {
                             return invalid("Promise.allSettled needs an array result");
                         };
                         let map = self.settled_mapper(record, value)?;
-                        format!("{ASYNC}::all_settled({items}, {map})")
+                        match self.gathered_hook(&[record], true) {
+                            Some(hook) => {
+                                format!("{ASYNC}::all_settled_traced({items}, {map}, {hook})")
+                            }
+                            None => format!("{ASYNC}::all_settled({items}, {map})"),
+                        }
                     }
                     Combinator::Race if ty.promised() == Some(value) => {
                         format!("{ASYNC}::race({items})")
@@ -1289,6 +1302,7 @@ impl Emitter<'_> {
         let values = self.fresh_local_name("__tsr_values", scope);
         let mut erased = Vec::with_capacity(items.len());
         let mut built = Vec::with_capacity(items.len());
+        let types: Vec<Scalar> = fields.iter().map(|(field, _)| field.ty).collect();
         for (index, (item, (field, emitted))) in items.iter().zip(fields).enumerate() {
             let item_ty = self.expression_type(item, scope)?;
             let value = item_ty.promised().unwrap_or(item_ty);
@@ -1313,11 +1327,53 @@ impl Emitter<'_> {
                 field.ty
             ));
         }
+        let erased = erased.join(", ");
+        let built = built.join(", ");
+        if !self.traces_suspended() {
+            return Ok(format!(
+                "{ASYNC}::all_erased(::std::vec![{erased}], |mut {values}| {record} {{ {built} }})"
+            ));
+        }
+        // The promises erased from temporaries are dropped before the statement goes on: one
+        // held across an `await` would hold its objects from outside.
+        let inputs = self.fresh_local_name("__tsr_inputs", scope);
+        let call = match self.gathered_hook(&types, false) {
+            Some(hook) => format!(
+                "{ASYNC}::all_erased_traced({inputs}, |mut {values}| {record} {{ {built} }}, {hook})"
+            ),
+            None => format!("{ASYNC}::all_erased({inputs}, |mut {values}| {record} {{ {built} }})"),
+        };
         Ok(format!(
-            "{ASYNC}::all_erased(::std::vec![{}], |mut {values}| {record} {{ {} }})",
-            erased.join(", "),
-            built.join(", ")
+            "{{ let {inputs} = ::std::vec![{erased}]; {call} }}"
         ))
+    }
+
+    /// The function passing the handles the values a combinator gathered hold to a collection
+    /// (see `promise_cycles.rs`), when the program has objects on cycles through suspended
+    /// computations and the values can hold them: the values have the one type `types[0]`
+    /// (`uniform`), or the type of their index.
+    fn gathered_hook(&self, types: &[Scalar], uniform: bool) -> Option<String> {
+        if !self.traces_suspended() {
+            return None;
+        }
+        let mut body = String::new();
+        for (index, ty) in types.iter().enumerate() {
+            let Some(lines) = self.frame_trace(*ty, "__tsr_value") else {
+                continue;
+            };
+            let lines: String = lines.iter().map(|line| format!("{line} ")).collect();
+            let values = if uniform {
+                "__tsr_values.iter()".to_owned()
+            } else if index == 0 {
+                "__tsr_values.first().into_iter()".to_owned()
+            } else {
+                format!("__tsr_values.get({index}).into_iter()")
+            };
+            body.push_str(&format!(
+                "for __tsr_value in {values}.flatten().filter_map(|__tsr_value| __tsr_value.downcast_ref::<{ty}>()) {{ {lines}}} "
+            ));
+        }
+        (!body.is_empty()).then(|| format!("|__tsr_values, __tsr_tracer| {{ {body}}}"))
     }
 }
 
