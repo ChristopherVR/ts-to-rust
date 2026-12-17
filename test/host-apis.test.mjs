@@ -714,14 +714,12 @@ export async function office(): Promise<string> {
 
 test('unsupported host API forms fail closed', async t => {
   await rejects(t, [
-    ['console object inspection', 'export function f(): void { console.log({ name: "x" }); }',
-      /console output supports strings/u],
-    ['console dir options', 'export function f(): void { console.dir("test", { colors: true }); }',
-      /console.dir.*options/u],
+    ['console dir colors', 'export function f(): void { console.dir("test", { colors: true }); }',
+      /the colors option is unsupported unless false/u],
     ['console object spread', 'export function f(): void { console.log(...[{ name: "x" }]); }',
       /console spread requires/u],
     ['console mixed collection', 'export function f(value: string | number[]): void { console.log(value); }',
-      /console output supports strings/u],
+      /console output and util\.inspect of a union of objects are unsupported/u],
     ['AES-OCB key wrapping (Node.js has it)', `export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
   return (await crypto.subtle.wrapKey('raw', k, w, { name: 'AES-OCB', iv: new Uint8Array(12) })).byteLength;
 }`, /AES-OCB algorithm is not supported by the host layer/u],

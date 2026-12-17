@@ -1195,7 +1195,6 @@ impl<'a> Effects<'a> {
             | Expr::ArrayFlat { input: value }
             | Expr::MapValues { input: value }
             | Expr::TypedToArray { input: value }
-            | Expr::ConsoleArray { input: value, .. }
             | Expr::Diverge { value, .. }
             | Expr::NumberText { value }
             | Expr::NumberRadix { value, .. }
@@ -1263,6 +1262,7 @@ impl<'a> Effects<'a> {
                 }
                 self.expressions(args);
             }
+            Expr::Inspect { value, .. } => self.expression(value),
             Expr::JsonStringify {
                 value,
                 space,

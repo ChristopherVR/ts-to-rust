@@ -11,8 +11,9 @@
 //   console's formatter (src/host.mjs, native/src/host/console.rs).
 // - `types.isDate(value)` and the other checks: the answer the argument's type fixes, else an
 //   `instanceof` test.
-// - `isDeepStrictEqual(a, b)` of primitives (`Object.is`, `===`) and arrays of them (a generated
-//   function comparing lengths and elements).
+// - `isDeepStrictEqual(a, b)`: generated functions comparing the values as Node.js does, by
+//   the arguments' types (primitives, arrays, records, class instances, maps, sets, dates and
+//   typed arrays).
 // - `TextEncoder` and `TextDecoder` are the globals.
 // - `deprecate(f, message, code?)` of a function the program declares: a wrapper with `f`'s
 //   parameters that calls the ambient `__tsrDeprecationWarning` (Node.js's warning emitter, in
@@ -122,6 +123,8 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
     const fsImports = new Set();
     const ambient = new Set();
     let helperCount = 0;
+    // isDeepStrictEqual's generated functions comparing values of two types, by the pair of types.
+    const generated = new Map();
 
     // The util path a reference names (`['types', 'isDate']`), if it is one.
     const utilPath = node => {
@@ -162,8 +165,8 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
     })(file);
     const at = afterImports(file);
     const head = [...fsImports].map(name => `import { ${name} as __tsr_promisified_${name} } from 'node:fs/promises';`);
-    if (ambient.has('format')) head.push('declare function __tsrUtilFormat(...args: unknown[]): string;');
-    if (ambient.has('inspect')) head.push('declare function __tsrUtilInspect(value: unknown): string;');
+    if (ambient.has('format')) head.push('declare function __tsrUtilFormat(...args: any[]): string;');
+    if (ambient.has('inspect')) head.push('declare function __tsrUtilInspect(value: any, options?: any): string;');
     if (ambient.has('deprecate')) {
       head.push('declare function __tsrDeprecationWarning(id: number, hasCode: boolean, message: string, code: string): void;');
     }
@@ -201,9 +204,15 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
         return;
       }
       if (name === 'inspect') {
-        if (call.arguments.length !== 1) fail(call, 'util.inspect takes a single primitive value (options are unsupported)');
+        if (call.arguments.length < 1 || call.arguments.length > 2) {
+          fail(call, 'util.inspect takes a value and an options object (the legacy showHidden, depth and colors arguments are unsupported)');
+        }
+        const [value, options] = call.arguments;
+        if (options && (checker.getTypeAtLocation(options).flags & ts.TypeFlags.BooleanLike)) {
+          fail(options, 'util.inspect\'s legacy showHidden argument is unsupported; pass an options object');
+        }
         ambient.add('inspect');
-        overrides.set(call, () => `__tsrUtilInspect(${textOf(call.arguments[0])})`);
+        overrides.set(call, () => `__tsrUtilInspect(${argsText(call.arguments)})`);
         return;
       }
       if (name === 'isDeepStrictEqual') return deepEqual(call);
@@ -362,40 +371,228 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
       overrides.set(call, () => bare ? wrapper : `(${wrapper})`);
     }
 
-    // `isDeepStrictEqual(a, b)` of primitives and arrays of them.
+    // `isDeepStrictEqual(a, b)`: a comparison of the two values the arguments' types decide,
+    // written as generated functions that follow Node.js's `isDeepStrictEqual`
+    // (lib/internal/util/comparisons.js): primitives by `Object.is`, arrays by length and
+    // elements, records by their own keys and values, class instances by their class and own
+    // fields, maps by their keys and values, sets by their members, dates by their time and
+    // typed arrays by their elements.
     function deepEqual(call) {
       if (call.arguments.length !== 2) fail(call, 'util.isDeepStrictEqual takes two values');
       const [a, b] = call.arguments;
-      const unsupported = () => fail(call, 'util.isDeepStrictEqual compares two numbers, strings, booleans or bigints, or arrays of them, of the same type');
+      const unsupported = (why = 'its values are of types compiled code cannot compare as Node.js does') =>
+        fail(call, `util.isDeepStrictEqual of these values is unsupported: ${why}`);
+      const text = type => checker.typeToString(type, call, TYPE_FLAGS);
+      const library = type => {
+        const declarations = (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
+        return declarations.length > 0 && declarations.every(decl => decl.getSourceFile().isDeclarationFile);
+      };
+      const nameOf = type => (type.symbol ?? type.aliasSymbol)?.name;
+      const typeArguments = type => type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [];
+      // The kind of value a type holds, or undefined for one this does not compare.
       const kindOf = type => {
+        if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return undefined;
         const parts = type.isUnion() ? type.types : [type];
+        const nullish = parts.filter(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void));
+        if (nullish.length && nullish.length < parts.length) return 'nullable';
         for (const [kind, flags] of [['number', ts.TypeFlags.NumberLike], ['string', ts.TypeFlags.StringLike],
-          ['boolean', ts.TypeFlags.BooleanLike], ['bigint', ts.TypeFlags.BigIntLike]]) {
+          ['boolean', ts.TypeFlags.BooleanLike], ['bigint', ts.TypeFlags.BigIntLike], ['symbol', ts.TypeFlags.ESSymbolLike]]) {
           if (parts.every(part => part.flags & flags)) return kind;
         }
-        if (checker.isArrayType(type)) return 'array';
-        return undefined;
+        if (type.isUnion() || !(type.flags & ts.TypeFlags.Object)) return undefined;
+        if (checker.isArrayType(type) || checker.isTupleType(type)) return 'array';
+        if (checker.getIndexInfoOfType(type, ts.IndexKind.String) && !type.getProperties().length
+            && !type.getCallSignatures().length) return 'dict';
+        if (library(type)) {
+          const name = nameOf(type);
+          if (name === 'Date') return 'date';
+          if (name === 'Map' || name === 'ReadonlyMap') return 'map';
+          if (name === 'Set' || name === 'ReadonlySet') return 'set';
+          if (TYPED_ARRAYS.includes(name)) return 'typed';
+          return undefined;
+        }
+        if (type.symbol && type.symbol.flags & ts.SymbolFlags.Class) return 'class';
+        if (type.getCallSignatures().length || type.getConstructSignatures().length) return undefined;
+        if (checker.getIndexInfoOfType(type, ts.IndexKind.String)) return type.getProperties().length ? undefined : 'dict';
+        if (checker.getIndexInfoOfType(type, ts.IndexKind.Number)) return undefined;
+        return 'record';
       };
-      // A comparison of `x` and `y`, of types `tx` and `ty`.
+      const inProgress = new Set();
+      const helper = (tx, ty, kind, body) => {
+        const key = `${tx.id}|${ty.id}`;
+        if (generated.has(key)) return generated.get(key);
+        const name = `__tsr_deep_equal_${helperCount++}`;
+        generated.set(key, name);
+        const lines = body(name);
+        helpers.push(`function ${name}(a: ${text(tx)}, b: ${text(ty)}): boolean {\n${lines.map(line => '  ' + line).join('\n')}\n}`);
+        return name;
+      };
+      // The own fields of a class instance type JavaScript enumerates: its property
+      // declarations and parameter properties (not methods, accessors or #private fields).
+      const ownFields = type => type.getProperties().filter(property => {
+        const declaration = property.valueDeclaration;
+        if (!declaration || ts.isPrivateIdentifier(declaration.name ?? declaration)) return false;
+        if (declaration.modifiers?.some(modifier => modifier.kind === K.StaticKeyword || modifier.kind === K.DeclareKeyword)) return false;
+        return ts.isPropertyDeclaration(declaration) || ts.isParameter(declaration);
+      });
+      // The classes of the program that extend `symbol`'s class, deepest first.
+      const subclasses = symbol => {
+        const found = [];
+        for (const file of program.getSourceFiles()) {
+          if (file.isDeclarationFile || program.isSourceFileDefaultLibrary(file)) continue;
+          (function visit(node) {
+            if (ts.isClassLike(node)) {
+              const own = node.name ? checker.getSymbolAtLocation(node.name) : checker.getTypeAtLocation(node).symbol;
+              let depth = 0;
+              for (let base = checker.getDeclaredTypeOfSymbol(own); base;) {
+                const [next] = checker.getBaseTypes(base);
+                if (!next) break;
+                depth++;
+                const target = next.objectFlags & ts.ObjectFlags.Reference ? next.target : next;
+                if (target.symbol === symbol) { found.push({ symbol: own, depth }); break; }
+                base = target;
+              }
+            }
+            ts.forEachChild(node, visit);
+          })(file);
+        }
+        return found.sort((x, y) => y.depth - x.depth).map(entry => entry.symbol);
+      };
+      const access = (object, property) => /^[A-Za-z_$][\w$]*$/u.test(property.name)
+        ? `${object}.${property.name}` : unsupported(`the key ${property.name} is not a plain name`);
+      // A comparison of `x` and `y` (each used once), of types `tx` and `ty`.
+      // Whether the class type `type` is `base` or extends it.
+      const derives = (type, base) => {
+        for (let current = type; current;) {
+          if ((current.target ?? current).symbol === (base.target ?? base).symbol) return true;
+          [current] = checker.getBaseTypes(current.target ?? current);
+        }
+        return false;
+      };
       const compare = (tx, ty, x, y) => {
-        const kind = kindOf(tx);
-        if (!kind || kind !== kindOf(ty)) unsupported();
-        if (kind !== 'array') return `Object.is(${x}, ${y})`;
-        const [ex] = checker.getTypeArguments(tx);
-        const [ey] = checker.getTypeArguments(ty);
-        const helper = `__tsr_deep_equal_${helperCount++}`;
-        const text = type => checker.typeToString(type, call, TYPE_FLAGS);
-        const inner = compare(ex, ey, 'x', 'y');
-        helpers.push(`function ${helper}(a: ${text(tx)}, b: ${text(ty)}): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i] as ${text(ex)};
-    const y = b[i] as ${text(ey)};
-    if (!(${inner})) return false;
-  }
-  return true;
-}`);
-        return `${helper}(${x}, ${y})`;
+        const kind = [kindOf(tx), kindOf(ty)].includes('nullable') ? 'nullable' : kindOf(tx);
+        if (!kind || kind !== 'nullable' && kind !== kindOf(ty)) unsupported();
+        // Instances of a class and of one of its subclasses: compared as the base class's.
+        if (kind === 'class' && (tx.target ?? tx).symbol !== (ty.target ?? ty).symbol) {
+          if (derives(ty, tx)) ty = tx;
+          else if (derives(tx, ty)) tx = ty;
+          else unsupported('they are instances of different classes');
+        }
+        if (kind === 'class' && inProgress.has((tx.target ?? tx).symbol)) {
+          unsupported(`objects of the class ${(tx.target ?? tx).symbol.name} can refer to objects of their own class, and Node.js compares such cycles in a way compiled code does not reproduce`);
+        }
+        if (['number', 'string', 'boolean', 'bigint', 'symbol'].includes(kind)) return `Object.is(${x}, ${y})`;
+        const name = helper(tx, ty, kind, self => {
+          switch (kind) {
+            case 'nullable': {
+              const nonNull = type => checker.getNonNullableType(type);
+              const parts = type => type.isUnion() ? type.types : [type];
+              const has = (type, flag) => parts(type).some(part => part.flags & flag);
+              const lines = [];
+              if (has(tx, ts.TypeFlags.Undefined | ts.TypeFlags.Void) || has(ty, ts.TypeFlags.Undefined | ts.TypeFlags.Void)) {
+                lines.push('if (a === undefined || b === undefined) return a === undefined && b === undefined;');
+              }
+              if (has(tx, ts.TypeFlags.Null) || has(ty, ts.TypeFlags.Null)) {
+                lines.push('if (a === null || b === null) return a === null && b === null;');
+              }
+              lines.push(`return ${compare(nonNull(tx), nonNull(ty), 'a', 'b')};`);
+              return lines;
+            }
+            case 'array': {
+              const element = type => checker.getIndexTypeOfType(type, ts.IndexKind.Number) ?? unsupported();
+              return ['if (a.length !== b.length) return false;', 'for (let i = 0; i < a.length; i++) {',
+                `  const x = a[i] as ${text(element(tx))};`, `  const y = b[i] as ${text(element(ty))};`,
+                `  if (!(${compare(element(tx), element(ty), 'x', 'y')})) return false;`, '}', 'return true;'];
+            }
+            case 'date':
+              return ['return a.getTime() === b.getTime();'];
+            case 'typed': {
+              if (nameOf(tx) !== nameOf(ty)) unsupported('they are typed arrays of different types');
+              // Node.js compares the bytes: like Object.is for floats, but for the bits of a NaN.
+              const element = /^Big/u.test(nameOf(tx)) ? 'bigint' : 'number';
+              const test = /^Float/u.test(nameOf(tx)) ? 'Object.is(x, y)' : 'x === y';
+              return ['if (a.length !== b.length) return false;', 'for (let i = 0; i < a.length; i++) {',
+                `  const x = a[i] as ${element};`, `  const y = b[i] as ${element};`,
+                `  if (!(${test})) return false;`, '}', 'return true;'];
+            }
+            case 'set':
+              return ['if (a.size !== b.size) return false;', 'for (const value of b) {', '  if (!a.has(value)) return false;', '}', 'return true;'];
+            case 'map': {
+              const [, vx] = typeArguments(tx);
+              const [, vy] = typeArguments(ty);
+              if (!vx || !vy) unsupported();
+              return ['if (a.size !== b.size) return false;', 'for (const [key, value] of b) {', '  if (!a.has(key)) return false;',
+                `  const item = a.get(key) as ${text(vx)};`, `  if (!(${compare(vx, vy, 'item', 'value')})) return false;`, '}', 'return true;'];
+            }
+            case 'dict': {
+              const vx = checker.getIndexTypeOfType(tx, ts.IndexKind.String);
+              const vy = checker.getIndexTypeOfType(ty, ts.IndexKind.String);
+              return ['const keys = Object.keys(b);', 'if (Object.keys(a).length !== keys.length) return false;',
+                'for (const key of keys) {', '  if (!(key in a)) return false;', `  const x = a[key] as ${text(vx)};`,
+                `  const y = b[key] as ${text(vy)};`, `  if (!(${compare(vx, vy, 'x', 'y')})) return false;`, '}', 'return true;'];
+            }
+            case 'record': {
+              const px = tx.getProperties();
+              const py = ty.getProperties();
+              if (px.length !== py.length || px.some(property => !py.some(other => other.name === property.name))) {
+                unsupported('they are objects of different types');
+              }
+              const lines = [];
+              for (const property of px) {
+                if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)) unsupported(`the member ${property.name} is not a field`);
+                const other = py.find(entry => entry.name === property.name);
+                const fx = checker.getTypeOfSymbolAtLocation(property, call);
+                const fy = checker.getTypeOfSymbolAtLocation(other, call);
+                const key = JSON.stringify(property.name);
+                if ((property.flags | other.flags) & ts.SymbolFlags.Optional) {
+                  lines.push(`if ((${key} in a) !== (${key} in b)) return false;`);
+                  lines.push(`if (${key} in a && !(${compare(fx, fy, access('a', property), access('b', other))})) return false;`);
+                } else {
+                  lines.push(`if (!(${compare(fx, fy, access('a', property), access('b', other))})) return false;`);
+                }
+              }
+              lines.push('return true;');
+              return lines;
+            }
+            case 'class': {
+              const symbol = (tx.target ?? tx).symbol;
+              if ((ty.target ?? ty).symbol !== symbol) unsupported('they are instances of different classes');
+              inProgress.add(symbol);
+              for (let base = checker.getDeclaredTypeOfSymbol(symbol); base;) {
+                if (library(base)) unsupported(`the class ${symbol.name} extends a built-in class`);
+                const [next] = checker.getBaseTypes(base);
+                base = next && (next.objectFlags & ts.ObjectFlags.Reference ? next.target : next);
+              }
+              const lines = ['if (a === b) return true;'];
+              const fieldsOf = (type, cast) => {
+                const tests = ownFields(type).map(property => {
+                  const field = checker.getTypeOfSymbolAtLocation(property, call);
+                  return `if (!(${compare(field, field, access(cast('a'), property), access(cast('b'), property))})) return false;`;
+                });
+                return tests;
+              };
+              for (const sub of subclasses(symbol)) {
+                if (tx !== ty || typeArguments(tx).length) unsupported('a generic class with subclasses');
+                const subType = checker.getDeclaredTypeOfSymbol(sub);
+                const name = sub.name;
+                const declaration = sub.valueDeclaration;
+                if (!declaration || !ts.isClassDeclaration(declaration) || !declaration.name
+                    || declaration.parent !== call.getSourceFile() || subType.typeParameters?.length) {
+                  unsupported(`the class ${symbol.name} has a subclass that is not a top-level class declaration of this file`);
+                }
+                lines.push(`if ((a instanceof ${name}) !== (b instanceof ${name})) return false;`);
+                lines.push(`if (a instanceof ${name} && b instanceof ${name}) {`);
+                lines.push(...fieldsOf(subType, side => side).map(line => '  ' + line), '  return true;', '}');
+              }
+              lines.push(...fieldsOf(tx, side => side), 'return true;');
+              inProgress.delete(symbol);
+              return lines;
+            }
+            default:
+              return unsupported();
+          }
+        });
+        return `${name}(${x}, ${y})`;
       };
       const ta = checker.getTypeAtLocation(a);
       const tb = checker.getTypeAtLocation(b);

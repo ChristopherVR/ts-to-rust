@@ -59,6 +59,14 @@ impl Emitter<'_> {
         let mut source = include_str!("../dyn_value.rs")
             .replace("__TSR_INT__", self.int_module())
             .replace("__TSR_TEXT__", self.text_module());
+        // Thrown data prints with the console runtime, embedded with it (see `host_runtimes`).
+        if !self.data_reasons {
+            source = super::without_region(
+                &source,
+                "    // @uncaught-data\n",
+                "    // @uncaught-data-end\n",
+            );
+        }
         // Only loose comparisons need the bigint runtime for caught bigint reasons.
         if self.output.borrow().contains(".loose_equals(") {
             source.push_str(include_str!("../dyn_equality.rs"));

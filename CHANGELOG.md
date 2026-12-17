@@ -99,6 +99,28 @@ release workflow uses it as the GitHub release notes.
 - The Tree-sitter project graph (`ts-to-rust-graph`) and its dependencies are behind the
   `graph` Cargo feature, on by default; the emitter library builds without it.
 
+- `console.log`, `console.dir`, `util.inspect` and `util.format` show objects as Node.js does:
+  arrays, records, class instances, maps, sets, dates and typed arrays, nested, with Node.js's
+  line breaking, grouping and `[Circular *1]` markers, and `util.inspect`'s `depth`, `compact`,
+  `breakLength`, `sorted`, `showHidden`, `maxArrayLength` and `maxStringLength` options. `%o`,
+  `%O` and `%j` format objects. `util.isDeepStrictEqual` compares records, class instances,
+  maps, sets, dates and typed arrays. These failed at conversion before.
+- More uses of a caught value that is not narrowed compile in programs that throw class
+  instances: `e.key = value` changes the thrown object's field, gives an `Error` an own property
+  (`JSON.stringify`, `Object.keys` and later reads see it, also after a rethrow) and throws
+  JavaScript's `TypeError` for a primitive; method calls may leave out optional arguments and pass
+  arguments with effects; array fields can be read where a copy is not observable (`length`,
+  elements, `join`, `String`, `JSON.stringify`); `Object.hasOwn(e, 'message')` is right for any
+  class extending `Error`; and `const m: string = (e as Error).message` compiles when every
+  thrown class has a string `message`. An uncaught object prints as Node.js's `util.inspect`
+  shows it with nested arrays and class objects, a `[Symbol.toStringTag]`, grouped columns and
+  depth 5, and so does uncaught thrown data (it printed `[object Object]`); an uncaught primitive
+  prints Node.js's `--trace-uncaught` hint after its text.
+- Console output, `util.inspect`, `util.format` and uncaught thrown objects share one port of
+  Node.js's `util.inspect`, so generated programs carry one copy. Array entries grouped in
+  columns are measured as Node.js's ICU measures them (wide, combining and Hangul jamo
+  characters), uncaught objects and data included, and holes in uncaught thrown data print as
+  `<n empty items>` instead of `[object Object]`.
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
   `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
   for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal

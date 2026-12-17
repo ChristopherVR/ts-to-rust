@@ -110,6 +110,18 @@ export function holes(): string {
 `);
 });
 
+test('arrays after a computed format string and nested arrays show as Node.js shows them', async t => {
+  await matchesNode(t, `
+export function formatted(): string {
+  const pick = (n: number): string => n > 0 ? '%j|%d|%s|%o' : 'x';
+  console.log(pick(1), [1], [2.5], ['a'], [3]);
+  console.log(pick(0), [1]);
+  console.log([[1]], [[1, 2], [3]]);
+  return 'done';
+}
+`);
+});
+
 test('typed arrays break lines at the console break length', async t => {
   await matchesNode(t, `
 export function typed(): string {
@@ -128,7 +140,5 @@ test('console output of arrays that could change while the arguments run fails a
   await rejects(t, [
     ['a later argument changes the array', 'export function f(): string { const a = [1]; console.log(a, a.push(2)); return ""; }',
       /followed by an argument that may change it/u],
-    ['a format string', 'export function f(s: string): string { console.log(s, [1]); return ""; }', /after a computed or % format string/u],
-    ['nested arrays', 'export function f(): string { console.log([[1]]); return ""; }', /console output supports/u],
   ]);
 });

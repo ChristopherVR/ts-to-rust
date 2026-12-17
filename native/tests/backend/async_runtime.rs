@@ -20,6 +20,11 @@ mod __tsr_error {
         pub fn rejection_line(&self) -> Option<String> {
             None
         }
+
+        /// An Error prints its own line.
+        pub fn uncaught_line(&self) -> String {
+            self.to_string()
+        }
     }
 
     impl std::fmt::Display for Error {

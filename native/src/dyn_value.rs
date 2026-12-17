@@ -389,6 +389,67 @@ pub mod __tsr_dyn {
         reason.value.as_deref()?.downcast_ref::<Value>()
     }
 
+    // @uncaught-data
+    /// The console runtime's `util.inspect` tree of a thrown value, which an uncaught error
+    /// prints: `None` where Node.js would show more than it holds (a cycle, a symbol key, a
+    /// named array property, a `__proto__` key, a function or a caught error inside).
+    pub fn shown(value: &Value) -> Option<super::__tsr_host_console::Value> {
+        shown_in(value, &mut Vec::new())
+    }
+
+    fn shown_in(value: &Value, stack: &mut Vec<usize>) -> Option<super::__tsr_host_console::Value> {
+        use super::__tsr_host_console::{Object, Value as Shown};
+        Some(match value {
+            Value::Undefined => Shown::Undefined,
+            Value::Null => Shown::Null,
+            Value::Bool(value) => Shown::Bool(*value),
+            Value::Number(value) => Shown::Number(*value),
+            Value::Text(text) => Shown::Text(text.clone()),
+            Value::Array(items) => {
+                let address = Arc::as_ptr(items) as *const () as usize;
+                {
+                    let properties = read(&items.properties);
+                    if stack.contains(&address) || !properties.keys.is_empty() || !properties.symbols.is_empty() {
+                        return None;
+                    }
+                }
+                let slots: Vec<Option<Value>> = read(&items.slots).clone();
+                stack.push(address);
+                let shown = slots
+                    .iter()
+                    .map(|slot| match slot {
+                        Some(item) => shown_in(item, stack),
+                        None => Some(Shown::Hole),
+                    })
+                    .collect::<Option<Vec<_>>>();
+                stack.pop();
+                Shown::Array(shown?)
+            }
+            Value::Object(object) => {
+                let address = Arc::as_ptr(object) as *const () as usize;
+                let entries: Vec<(Vec<u16>, Value)> = {
+                    let object = read(object);
+                    if stack.contains(&address) || !object.symbols.is_empty() {
+                        return None;
+                    }
+                    object.order().into_iter().map(|at| (object.keys[at].clone(), object.values[at].clone())).collect()
+                };
+                if entries.iter().any(|(key, _)| *key == units("__proto__")) {
+                    return None;
+                }
+                stack.push(address);
+                let fields = entries
+                    .into_iter()
+                    .map(|(key, value)| Some((::std::borrow::Cow::Owned(key), shown_in(&value, stack)?)))
+                    .collect::<Option<Vec<_>>>();
+                stack.pop();
+                Shown::Object(Object { id: 0, class: None, fields: fields?, accessors: &[] })
+            }
+            Value::Function(_) | Value::Reason(_) => return None,
+        })
+    }
+    // @uncaught-data-end
+
     pub fn is_error(reason: &Thrown) -> bool {
         reason.reason().is_none() && data(reason).is_none()
     }
@@ -426,11 +487,33 @@ pub mod __tsr_dyn {
     }
 
     /// The own enumerable properties of a caught error (Node.js's `code`, `errno`, ...).
+    /// (Then the properties the program added; setting one it has keeps its place.)
     fn reason_properties(reason: &Thrown) -> Vec<(Vec<u16>, Value)> {
         if reason.reason().is_some() {
             return Vec::new();
         }
-        reason.own_properties().iter().map(|(key, value)| (units(key), reason_property(value))).collect()
+        let mut properties: Vec<(Vec<u16>, Value)> =
+            reason.own_properties().iter().map(|(key, value)| (units(key), reason_property(value))).collect();
+        for (key, value) in added(reason) {
+            match properties.iter_mut().find(|(name, _)| *name == key) {
+                Some((_, existing)) => *existing = value,
+                None => properties.push((key, value)),
+            }
+        }
+        properties
+    }
+
+    /// The properties the program added to a caught error.
+    fn added(reason: &Thrown) -> Vec<(Vec<u16>, Value)> {
+        reason
+            .added()
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, value.downcast_ref::<Value>()?.clone())))
+            .collect()
+    }
+
+    fn added_property(reason: &Thrown, key: &[u16]) -> Option<Value> {
+        added(reason).into_iter().find(|(name, _)| name.as_slice() == key).map(|(_, value)| value)
     }
 
     impl Value {
@@ -747,6 +830,7 @@ pub mod __tsr_dyn {
                         if is(key, "message") { return Ok(Self::Text(reason.message.clone())); }
                         if is(key, "name") { return Ok(Self::Text(reason.name.clone())); }
                         if is(key, "code") && reason.is_dom_exception() { return Ok(Self::Number(reason.dom_code())); }
+                        if let Some(value) = added_property(reason, key) { return Ok(value); }
                         if let Some(property) = reason.own_property(key) { return Ok(reason_property(property)); }
                     }
                 }
@@ -805,6 +889,26 @@ pub mod __tsr_dyn {
                         }
                         properties.insert(key, item);
                     }
+                }
+                // An error gains an own property (its name, message, stack, cause and errors, and a
+                // DOMException's members, are not set this way).
+                Self::Reason(reason)
+                    if reason.reason().is_none()
+                        && !reason.is_dom_exception()
+                        && !["name", "message", "stack", "cause", "errors", "__proto__"].iter().any(|name| is(key, name)) =>
+                {
+                    reason.add(key, Arc::new(item));
+                }
+                Self::Reason(reason) if matches!(reason.reason(), Some(super::__tsr_error::Primitive::BigInt | super::__tsr_error::Primitive::Symbol(_))) => {
+                    return Err(type_error(joined(&[
+                        &units("Cannot create property '"),
+                        key,
+                        &units("' on "),
+                        &units(if matches!(reason.reason(), Some(super::__tsr_error::Primitive::BigInt)) { "bigint" } else { "symbol" }),
+                        &units(" '"),
+                        &self.primitive_text(),
+                        &units("'"),
+                    ])));
                 }
                 Self::Function(_) | Self::Reason(_) => unsupported("setting the property", key),
                 Self::Undefined | Self::Null => {
@@ -887,7 +991,8 @@ pub mod __tsr_dyn {
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
                 Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
-                    || is(key, "code") && reason.is_dom_exception() || reason.own_property(key).is_some(),
+                    || is(key, "code") && reason.is_dom_exception() || reason.own_property(key).is_some()
+                    || added_property(reason, key).is_some(),
                 _ => {
                     return Err(type_error(joined(&[
                         &units("Cannot use 'in' operator to search for '"),
@@ -916,7 +1021,7 @@ pub mod __tsr_dyn {
                 Self::Text(text) => self.text_own(text, key),
                 Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack")
                     || is(key, "message") && !reason.is_dom_exception() && !reason.message.is_empty()
-                    || reason.own_property(key).is_some()),
+                    || reason.own_property(key).is_some() || added_property(reason, key).is_some()),
                 Self::Function(row) => {
                     is(key, "name") || is(key, "length") || BUILTINS[*row as usize].2.is_empty() && is(key, "prototype")
                 }
@@ -1568,7 +1673,7 @@ pub mod __tsr_dyn {
             };
             // A Node.js error serializes its own enumerable properties (`code`, `errno`, ...).
             let value = match &value {
-                Value::Reason(reason) if !reason.own_properties().is_empty() && reason.reason().is_none() => {
+                Value::Reason(reason) if !reason_properties(reason).is_empty() => {
                     Value::object(reason_properties(reason))
                 }
                 _ => value,
