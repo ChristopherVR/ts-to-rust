@@ -40,7 +40,8 @@ Supported:
 - reads (a scalar copy, or one element or the `length` of a typed array);
 - assignments to numbers, strings and booleans as expressions or statements, including numeric compound assignments, string `+=` and numeric prefix and postfix updates;
 - numeric typed array element assignments, compound assignments and prefix and postfix updates. The index runs once. A compound assignment reads the old value before evaluating the right side. Postfix updates return the old number. Other writes return the new number before the element type wraps or rounds it. Out-of-range writes leave the array unchanged;
-- initial values from the initializer or from top-level code run at compile time.
+- initial values from the initializer or from top-level code run at compile time. Top-level code can assign module-level `let`s, also by destructuring (`[a, b] = [b, a];`, `({ x, y } = point);`), and a `let` without an initializer that top-level code assigns starts with the value that run leaves;
+- module-level `var`, which is a `let` (a `const` when nothing assigns it again), and `let` or `var` patterns (`let [a, b] = pair;`), whose names are module state. A `var` declared twice, or declared inside a top-level statement (a loop) and used outside it, fails at conversion.
 
 TypeScript's narrowing of such a binding is not trusted (a call may change it).
 
