@@ -324,3 +324,12 @@ export function pack(): number { return zstdCompressSync('x').length; }`);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /zstdCompressSync of node:zlib is not available with --target browser/u);
 });
+
+test('--target browser rejects the Zstandard stream classes too', t => {
+  const space = workspace(t, ['--target', 'browser']);
+  space.write('entry.ts', `import { createZstdCompress } from 'node:zlib';
+export function pack(): boolean { return createZstdCompress().write('x'); }`);
+  const result = space.compile();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /createZstdCompress of node:zlib is not available with --target browser/u);
+});
