@@ -145,6 +145,11 @@ interface __TsrUnderlyingSource<T> {
   pullAsync?: (controller: __TsrReadableStreamDefaultController<T>) => Promise<void>;
   cancelSync?: (reason: unknown) => void;
   cancelAsync?: (reason: unknown) => Promise<void>;
+  // A byte stream of Node.js's ReadableByteStreamController (in a program with BYOB readers,
+  // BYOB requests, autoAllocateChunkSize or byte tees): its chunks as bytes and back.
+  autoAllocateChunkSize?: number; // @byob
+  fromBytes?: (view: Uint8Array<ArrayBuffer>) => T; // @byob
+  toBytes?: (chunk: T) => Uint8Array; // @byob
 }
 
 interface __TsrPipeOptions {
@@ -174,6 +179,25 @@ class __TsrReadableStream<T> {
     controller._bytes = bytes;
     controller._highWaterMark = highWaterMark;
     controller._sizeAlgorithm = size;
+    // @byob-begin
+    // setupReadableByteStreamControllerFromSource (the strategy's size is the rewrite's).
+    const fromBytes = source.fromBytes;
+    const toBytes = source.toBytes;
+    if (bytes && fromBytes !== undefined && toBytes !== undefined) {
+      controller._byteMode = true;
+      controller._fromBytes = fromBytes;
+      controller._toBytes = toBytes;
+      controller._sizeAlgorithm = undefined;
+      const autoAllocateChunkSize = source.autoAllocateChunkSize;
+      if (autoAllocateChunkSize === 0) {
+        throw __tsrError_ERR_INVALID_ARG_VALUE_2('source.autoAllocateChunkSize', __tsrShownNumber(autoAllocateChunkSize), 'is invalid');
+      }
+      if (autoAllocateChunkSize !== undefined && !(Number.isInteger(autoAllocateChunkSize) && autoAllocateChunkSize > 0)) {
+        throw __tsrError_ERR_INTERNAL_ASSERTION();
+      }
+      controller._autoAllocateChunkSize = autoAllocateChunkSize;
+    }
+    // @byob-end
     const pullSync = source.pullSync;
     const pullAsync = source.pullAsync;
     const cancelSync = source.cancelSync;
@@ -217,6 +241,8 @@ class __TsrReadableStream<T> {
   getReader(): __TsrReadableStreamDefaultReader<T> {
     return new __TsrReadableStreamDefaultReader<T>(this);
   }
+
+  _getBYOBReader(): __TsrReadableStreamBYOBReader { return __tsrGetBYOBReader<T>(this); } // @byob
 
   _pipeThroughStream<O>(transform: __TsrTransformStream<T, O>, options: __TsrPipeOptions = {}): __TsrReadableStream<O> {
     return this.pipeThrough<O>({ readable: transform.readable, writable: transform.writable }, options);
@@ -294,6 +320,9 @@ class __TsrReadableStreamDefaultReader<T> {
   _stream: __TsrReadableStream<T> | undefined = undefined;
   _readRequests: __TsrReadRequest<T>[] = [];
   _close: __TsrVoidDeferred = new __TsrVoidDeferred(true);
+  // A BYOB reader's (the program's reader wraps this one).
+  _byob = false; // @byob
+  _readIntoRequests: __TsrReadIntoRequest[] = []; // @byob
 
   constructor(stream: __TsrReadableStream<T>) {
     if (stream._reader !== undefined) throw __tsrStateError('ReadableStream is locked');
@@ -432,6 +461,15 @@ class __TsrReadableStreamDefaultController<T> {
   _bytes = false;
   // The start result of a stream made of algorithms (`__tsrCreateReadableStream`).
   _startResult: Promise<void> | undefined = undefined;
+  // Node.js's ReadableByteStreamController: its queue of bytes, pull-into descriptors and BYOB
+  // request.
+  _byteMode = false; // @byob
+  _byteQueue: __TsrByteQueueEntry[] = []; // @byob
+  _pendingPullIntos: __TsrPullIntoDescriptor[] = []; // @byob
+  _byobRequestSlot: __TsrReadableStreamBYOBRequest | null = null; // @byob
+  _autoAllocateChunkSize: number | undefined = undefined; // @byob
+  _fromBytes: ((view: Uint8Array<ArrayBuffer>) => T) | undefined = undefined; // @byob
+  _toBytes: ((chunk: T) => Uint8Array) | undefined = undefined; // @byob
 
   constructor(stream: __TsrReadableStream<T>) {
     this._stream = stream;
@@ -450,7 +488,10 @@ class __TsrReadableStreamDefaultController<T> {
     return __tsrReadableStreamDefaultControllerGetDesiredSize<T>(this);
   }
 
+  get byobRequest(): __TsrReadableStreamBYOBRequest | null { return __tsrReadableByteStreamControllerGetBYOBRequest<T>(this); } // @byob
+
   close(): void {
+    if (this._byteMode) { __tsrReadableByteStreamControllerCheck<T>(this); __tsrReadableByteStreamControllerClose<T>(this); return; } // @byob
     if (this._bytes) __tsrReadableByteStreamControllerCheck<T>(this);
     if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(this)) {
       throw __tsrStateError('Controller is already closed');
@@ -459,6 +500,7 @@ class __TsrReadableStreamDefaultController<T> {
   }
 
   enqueue(chunk: T): void {
+    if (this._byteMode) { __tsrReadableByteStreamControllerEnqueueChecked<T>(this, chunk); return; } // @byob
     if (this._bytes) {
       // The size is the chunk's byte length.
       const size = this._sizeAlgorithm;
@@ -472,6 +514,7 @@ class __TsrReadableStreamDefaultController<T> {
   }
 
   error(error: unknown = undefined): void {
+    if (this._byteMode) { __tsrReadableByteStreamControllerError<T>(this, error); return; } // @byob
     __tsrReadableStreamDefaultControllerError<T>(this, error);
   }
 }
@@ -490,7 +533,11 @@ function __tsrReadableStreamCancel<T>(stream: __TsrReadableStream<T>, reason: un
   if (stream._state === 'closed') return Promise.resolve();
   if (stream._state === 'errored') return Promise.reject(stream._storedError);
   __tsrReadableStreamClose<T>(stream);
+  const reader = stream._reader; // @byob
+  if (reader !== undefined && reader._byob) __tsrReadableStreamBYOBReaderCloseReadIntoRequests<T>(reader); // @byob
   const controller = stream._controller;
+  if (controller._byteMode) __tsrReadableByteStreamControllerClearPendingPullIntos<T>(controller); // @byob
+  controller._byteQueue = []; // @byob
   controller._queue = [];
   controller._queueTotalSize = 0;
   const cancel = controller._cancelAlgorithm;
@@ -519,6 +566,7 @@ function __tsrReadableStreamError<T>(stream: __TsrReadableStream<T>, error: unkn
   const requests = reader._readRequests.slice();
   reader._readRequests = [];
   for (const request of requests) request.error(error);
+  if (reader._byob) __tsrReadableStreamBYOBReaderErrorReadIntoRequests<T>(reader, error); // @byob
 }
 
 function __tsrReadableStreamDefaultReaderRelease<T>(reader: __TsrReadableStreamDefaultReader<T>): void {
@@ -536,6 +584,7 @@ function __tsrReadableStreamReaderGenericRelease<T>(reader: __TsrReadableStreamD
   if (stream._state === 'readable') reader._close.reject(released);
   else reader._close = new __TsrVoidDeferred(true, released, true);
   __tsrHandled(reader._close.promise);
+  if (stream._controller._byteMode) __tsrReadableByteStreamControllerRelease<T>(stream._controller); // @byob
   stream._reader = undefined;
   reader._stream = undefined;
 }
@@ -605,6 +654,7 @@ function __tsrReadableStreamDefaultControllerShouldCallPull<T>(controller: __Tsr
 }
 
 function __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller: __TsrReadableStreamDefaultController<T>): void {
+  if (controller._byteMode) { __tsrReadableByteStreamControllerCallPullIfNeeded<T>(controller); return; } // @byob
   if (!__tsrReadableStreamDefaultControllerShouldCallPull<T>(controller)) return;
   if (controller._pulling) {
     controller._pullAgain = true;
@@ -630,6 +680,7 @@ function __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller: __Ts
 
 function __tsrReadableStreamDefaultControllerError<T>(controller: __TsrReadableStreamDefaultController<T>,
     error: unknown): void {
+  if (controller._byteMode) { __tsrReadableByteStreamControllerError<T>(controller, error); return; } // @byob
   const stream = controller._stream;
   if (stream._state === 'readable') {
     controller._queue = [];
@@ -641,6 +692,7 @@ function __tsrReadableStreamDefaultControllerError<T>(controller: __TsrReadableS
 
 function __tsrReadableStreamDefaultControllerPullSteps<T>(controller: __TsrReadableStreamDefaultController<T>,
     request: __TsrReadRequest<T>): void {
+  if (controller._byteMode) { __tsrReadableByteStreamControllerPullSteps<T>(controller, request); return; } // @byob
   const stream = controller._stream;
   const entry = controller._queue.shift();
   if (entry !== undefined) {
@@ -660,6 +712,7 @@ function __tsrReadableStreamDefaultControllerPullSteps<T>(controller: __TsrReada
 }
 
 function __tsrReadableStreamTee<T>(stream: __TsrReadableStream<T>): [__TsrReadableStream<T>, __TsrReadableStream<T>] {
+  if (stream._controller._byteMode) return __tsrReadableByteStreamTee<T>(stream); // @byob
   const tee = new __TsrTee<T>(stream, new __TsrReadableStreamDefaultReader<T>(stream));
   const branch1 = __tsrCreateReadableStream<T>(() => undefined, () => tee.pull(), (reason: unknown) => tee.cancel1(reason), 1, undefined);
   const branch2 = __tsrCreateReadableStream<T>(() => undefined, () => tee.pull(), (reason: unknown) => tee.cancel2(reason), 1, undefined);
@@ -744,6 +797,1061 @@ class __TsrTee<T> {
     return this.cancelPromise.promise;
   }
 }
+
+// @byob-begin
+// ---- Byte streams with BYOB readers, BYOB requests, autoAllocateChunkSize or tees
+//
+// In a program using any of these, every byte stream runs Node.js's ReadableByteStreamController
+// (readablestream.js from readableByteStreamControllerPullInto on), statement for statement:
+// queued chunks are a buffer, an offset and a length, a BYOB read transfers the reader's buffer
+// into a pull-into descriptor the source fills through controller.byobRequest, and the reader
+// gets a view of the buffer transferred back. Buffers and views are the shared ArrayBuffers of
+// docs/language/bytes.md, so transfers detach as in Node.js. src/streams.mjs leaves this part
+// (and the lines marked for it above) out of other programs.
+
+// Node.js's argument errors: the reason and the value as util.inspect shows it.
+function __tsrError_ERR_INVALID_ARG_VALUE_2(name: string, shown: string, reason: string): TypeError {
+  return new TypeError(`The ${name.includes('.') ? 'property' : 'argument'} '${name}' ${reason}. Received ${shown}`);
+}
+
+function __tsrError_ERR_INVALID_ARG_VALUE_3(name: string, shown: string): RangeError {
+  return new RangeError(`The ${name.includes('.') ? 'property' : 'argument'} '${name}' is invalid. Received ${shown}`);
+}
+
+function __tsrError_ERR_INVALID_STATE_2(message: string): RangeError {
+  return new RangeError('Invalid state: ' + message);
+}
+
+function __tsrError_ERR_OUT_OF_RANGE(name: string, range: string, received: number): RangeError {
+  let shown = __tsrShownNumber(received);
+  if (Number.isInteger(received) && Math.abs(received) > 2 ** 32) {
+    // addNumericalSeparator
+    let result = '';
+    let i = shown.length;
+    const start = shown[0] === '-' ? 1 : 0;
+    for (; i >= start + 4; i -= 3) result = `_${shown.slice(i - 3, i)}${result}`;
+    shown = `${shown.slice(0, i)}${result}`;
+  }
+  return new RangeError(`The value of "${name}" is out of range. It must be ${range}. Received ${shown}`);
+}
+
+function __tsrError_ERR_INTERNAL_ASSERTION(): Error {
+  return new Error('This is caused by either a bug in Node.js or incorrect usage of Node.js internals.\n'
+    + 'Please open an issue with this stack trace at https://github.com/nodejs/node/issues\n');
+}
+
+function __tsrShownNumber(value: number): string {
+  return value === 0 && 1 / value < 0 ? '-0' : String(value);
+}
+
+// A Uint8Array as ERR_INVALID_ARG_VALUE shows it: util.inspect's form (formatTypedArray, with
+// groupArrayElements and reduceToSingleString at the top level), cut after 128 characters.
+function __tsrShownView(view: Uint8Array): string {
+  const shown = __tsrInspectView(view);
+  return shown.length > 128 ? `${shown.slice(0, 128)}...` : shown;
+}
+
+function __tsrInspectView(view: Uint8Array): string {
+  const length = view.length;
+  const maxLength = Math.min(100, length);
+  const remaining = length - maxLength;
+  let output: string[] = [];
+  for (let i = 0; i < maxLength; ++i) output.push(String(view[i]!));
+  if (remaining > 0) output.push(`... ${remaining} more item${remaining > 1 ? 's' : ''}`);
+  const open = `Uint8Array(${length}) [`;
+  if (output.length === 0) return `${open}]`;
+  const entries = output.length;
+  if (entries > 6) output = __tsrGroupArrayElements(output, remaining > 0);
+  if (entries === output.length) {
+    // isBelowBreakLength
+    const start = output.length + open.length + 10;
+    let totalLength = output.length + start;
+    let below = totalLength + output.length <= 80;
+    for (let i = 0; below && i < output.length; i++) {
+      totalLength += output[i]!.length;
+      if (totalLength > 80) below = false;
+    }
+    if (below) return `${open} ${output.join(', ')} ]`;
+  }
+  return `${open}\n  ${output.join(',\n  ')}\n]`;
+}
+
+// util.inspect's groupArrayElements for numbers, with the default options.
+function __tsrGroupArrayElements(output: string[], more: boolean): string[] {
+  let totalLength = 0;
+  let maxLength = 0;
+  const outputLength = more ? output.length - 1 : output.length;
+  const separatorSpace = 2;
+  const dataLen: number[] = [];
+  for (let i = 0; i < outputLength; i++) {
+    const len = output[i]!.length;
+    dataLen.push(len);
+    totalLength += len + separatorSpace;
+    if (maxLength < len) maxLength = len;
+  }
+  const actualMax = maxLength + separatorSpace;
+  if (!(actualMax * 3 < 80 && (totalLength / actualMax > 5 || maxLength <= 6))) return output;
+  const approxCharHeights = 2.5;
+  const averageBias = Math.sqrt(actualMax - totalLength / output.length);
+  const biasedMax = Math.max(actualMax - 3 - averageBias, 1);
+  const columns = Math.min(Math.round(Math.sqrt(approxCharHeights * biasedMax * outputLength) / biasedMax),
+    Math.floor(80 / actualMax), 3 * 4, 15);
+  if (columns <= 1) return output;
+  const tmp: string[] = [];
+  const maxLineLength: number[] = [];
+  for (let i = 0; i < columns; i++) {
+    let lineLength = 0;
+    for (let j = i; j < outputLength; j += columns) {
+      if (dataLen[j]! > lineLength) lineLength = dataLen[j]!;
+    }
+    maxLineLength.push(lineLength + separatorSpace);
+  }
+  for (let i = 0; i < outputLength; i += columns) {
+    const max = Math.min(i + columns, outputLength);
+    let str = '';
+    let j = i;
+    for (; j < max - 1; j++) str += `${output[j]!}, `.padStart(maxLineLength[j - i]!, ' ');
+    str += output[j]!.padStart(maxLineLength[j - i]! - separatorSpace, ' ');
+    tmp.push(str);
+  }
+  if (more) tmp.push(output[outputLength]!);
+  return tmp;
+}
+
+// A pull-into descriptor. `kind` is its view constructor: 0 for Uint8Array, 1 for DataView
+// (both of element size 1).
+class __TsrPullIntoDescriptor {
+  buffer: ArrayBuffer;
+  bufferByteLength: number;
+  byteOffset: number;
+  byteLength: number;
+  bytesFilled = 0;
+  minimumFill: number;
+  elementSize = 1;
+  kind: number;
+  type: 'default' | 'byob' | 'none';
+  constructor(buffer: ArrayBuffer, bufferByteLength: number, byteOffset: number, byteLength: number, minimumFill: number,
+      kind: number, type: 'default' | 'byob' | 'none') {
+    this.buffer = buffer;
+    this.bufferByteLength = bufferByteLength;
+    this.byteOffset = byteOffset;
+    this.byteLength = byteLength;
+    this.minimumFill = minimumFill;
+    this.kind = kind;
+    this.type = type;
+  }
+}
+
+class __TsrByteQueueEntry {
+  buffer: ArrayBuffer;
+  byteOffset: number;
+  byteLength: number;
+  constructor(buffer: ArrayBuffer, byteOffset: number, byteLength: number) {
+    this.buffer = buffer;
+    this.byteOffset = byteOffset;
+    this.byteLength = byteLength;
+  }
+}
+
+// A filled view (readableByteStreamControllerConvertPullIntoDescriptor): the arguments of its
+// constructor, `new ctor(buffer, byteOffset, length)`, which the reader calls.
+class __TsrFilledView {
+  buffer: ArrayBuffer;
+  byteOffset: number;
+  length: number;
+  kind: number;
+  constructor(buffer: ArrayBuffer, byteOffset: number, length: number, kind: number) {
+    this.buffer = buffer;
+    this.byteOffset = byteOffset;
+    this.length = length;
+    this.kind = kind;
+  }
+}
+
+class __TsrReadIntoRequest {
+  chunk: (view: __TsrFilledView) => void;
+  close: (view: __TsrFilledView | undefined) => void;
+  error: (reason: unknown) => void;
+  constructor(chunk: (view: __TsrFilledView) => void, close: (view: __TsrFilledView | undefined) => void,
+      error: (reason: unknown) => void) {
+    this.chunk = chunk;
+    this.close = close;
+    this.error = error;
+  }
+}
+
+class __TsrReadableStreamBYOBRequest {
+  _view: Uint8Array<ArrayBuffer> | null;
+  // The view while the request is valid.
+  _viewed: Uint8Array<ArrayBuffer>;
+  // The controller's respond and respondWithNewView (undefined once invalidated).
+  _respond: ((bytesWritten: number) => void) | undefined;
+  _respondWithNewView: ((buffer: ArrayBuffer, byteOffset: number, byteLength: number, shown: () => string) => void) | undefined;
+  constructor(view: Uint8Array<ArrayBuffer>, respond: (bytesWritten: number) => void,
+      respondWithNewView: (buffer: ArrayBuffer, byteOffset: number, byteLength: number, shown: () => string) => void) {
+    this._view = view;
+    this._viewed = view;
+    this._respond = respond;
+    this._respondWithNewView = respondWithNewView;
+  }
+
+  get view(): Uint8Array<ArrayBuffer> | null {
+    return this._view;
+  }
+
+  respond(bytesWritten: number): void {
+    const respond = this._respond;
+    if (respond === undefined) throw __tsrStateError('This BYOB request has been invalidated');
+    const viewBuffer = this._viewed.buffer;
+    if (viewBuffer.detached) throw __tsrStateError('Viewed ArrayBuffer is detached');
+    respond(bytesWritten);
+  }
+
+  respondWithNewView(view: Uint8Array): void {
+    const respond = this._respondWithNewView;
+    if (respond === undefined) throw __tsrStateError('This BYOB request has been invalidated');
+    const buffer = view.buffer as ArrayBuffer;
+    if (buffer.detached) throw __tsrStateError('Viewed ArrayBuffer is detached');
+    respond(buffer, view.byteOffset, view.byteLength, (): string => __tsrShownView(view));
+  }
+}
+
+// ReadableStreamBYOBReader: the program's reader, over a reader of the stream marked as a BYOB
+// reader (the stream's reader for every algorithm).
+class __TsrReadableStreamBYOBReader {
+  _attached: () => boolean;
+  _readInto: (buffer: ArrayBuffer, byteOffset: number, byteLength: number, kind: number, min: number,
+    request: __TsrReadIntoRequest) => void;
+  _release: () => void;
+  _closed: () => Promise<void>;
+  _cancel: (reason: unknown) => Promise<void>;
+  constructor(attached: () => boolean, readInto: (buffer: ArrayBuffer, byteOffset: number, byteLength: number, kind: number,
+      min: number, request: __TsrReadIntoRequest) => void, release: () => void, closed: () => Promise<void>,
+      cancel: (reason: unknown) => Promise<void>) {
+    this._attached = attached;
+    this._readInto = readInto;
+    this._release = release;
+    this._closed = closed;
+    this._cancel = cancel;
+  }
+
+  async read(view: Uint8Array, options: { min?: number } = {}): Promise<__TsrReadResult<Uint8Array<ArrayBuffer>>> {
+    const viewByteLength = view.byteLength;
+    const viewBuffer = view.buffer as ArrayBuffer;
+    const viewBufferByteLength = viewBuffer.byteLength;
+    if (viewByteLength === 0 || viewBufferByteLength === 0) {
+      throw __tsrStateError('View or Viewed ArrayBuffer is zero-length or detached');
+    }
+    const min = options.min ?? 1;
+    __tsrBYOBReadMin(min);
+    if (min > view.length) throw __tsrError_ERR_OUT_OF_RANGE('options.min', '<= view.length', min);
+    if (!this._attached()) throw __tsrStateError('The reader is not attached to a stream');
+    const deferred = new __TsrDeferred<__TsrReadResult<Uint8Array<ArrayBuffer>>>();
+    this._readInto(viewBuffer, view.byteOffset, viewByteLength, 0, min, new __TsrReadIntoRequest(
+      (filled: __TsrFilledView) => deferred.resolve({ value: new Uint8Array(filled.buffer, filled.byteOffset, filled.length), done: false }),
+      (filled: __TsrFilledView | undefined) => deferred.resolve({
+        value: filled === undefined ? undefined : new Uint8Array(filled.buffer, filled.byteOffset, filled.length), done: true }),
+      (reason: unknown) => deferred.reject(reason)));
+    return deferred.promise;
+  }
+
+  async _readDataView(view: DataView, options: { min?: number } = {}): Promise<__TsrReadResult<DataView<ArrayBuffer>>> {
+    const viewByteLength = view.byteLength;
+    const viewBuffer = view.buffer as ArrayBuffer;
+    const viewBufferByteLength = viewBuffer.byteLength;
+    if (viewByteLength === 0 || viewBufferByteLength === 0) {
+      throw __tsrStateError('View or Viewed ArrayBuffer is zero-length or detached');
+    }
+    const min = options.min ?? 1;
+    __tsrBYOBReadMin(min);
+    if (min > viewByteLength) throw __tsrError_ERR_OUT_OF_RANGE('options.min', '<= view.byteLength', min);
+    if (!this._attached()) throw __tsrStateError('The reader is not attached to a stream');
+    const deferred = new __TsrDeferred<__TsrReadResult<DataView<ArrayBuffer>>>();
+    this._readInto(viewBuffer, view.byteOffset, viewByteLength, 1, min, new __TsrReadIntoRequest(
+      (filled: __TsrFilledView) => deferred.resolve({ value: new DataView(filled.buffer, filled.byteOffset, filled.length), done: false }),
+      (filled: __TsrFilledView | undefined) => deferred.resolve({
+        value: filled === undefined ? undefined : new DataView(filled.buffer, filled.byteOffset, filled.length), done: true }),
+      (reason: unknown) => deferred.reject(reason)));
+    return deferred.promise;
+  }
+
+  releaseLock(): void {
+    this._release();
+  }
+
+  get closed(): Promise<void> {
+    return this._closed();
+  }
+
+  cancel(reason: unknown = undefined): Promise<void> {
+    if (!this._attached()) return Promise.reject(__tsrStateError('The reader is not attached to a stream'));
+    return this._cancel(reason);
+  }
+}
+
+// The checks of a BYOB read's `min` before its view's length.
+function __tsrBYOBReadMin(min: number): void {
+  if (!Number.isInteger(min)) throw __tsrError_ERR_INVALID_ARG_VALUE_2('options.min', __tsrShownNumber(min), 'must be an integer');
+  if (min <= 0) throw __tsrError_ERR_INVALID_ARG_VALUE_2('options.min', __tsrShownNumber(min), 'must be greater than 0');
+}
+
+// A value stored closures reach (one they pass to functions that change it).
+class __TsrHolder<V> {
+  value: V;
+  constructor(value: V) {
+    this.value = value;
+  }
+}
+
+// getReader({ mode: 'byob' }).
+function __tsrGetBYOBReader<T>(stream: __TsrReadableStream<T>): __TsrReadableStreamBYOBReader {
+  const holder = new __TsrHolder<__TsrReadableStreamDefaultReader<T>>(__tsrNewBYOBReader<T>(stream));
+  return new __TsrReadableStreamBYOBReader(
+    (): boolean => holder.value._stream !== undefined,
+    (buffer: ArrayBuffer, byteOffset: number, byteLength: number, kind: number, min: number, request: __TsrReadIntoRequest): void => {
+      __tsrReadableStreamBYOBReaderRead<T>(holder.value, buffer, byteOffset, byteLength, kind, min, request);
+    },
+    (): void => {
+      if (holder.value._stream !== undefined) __tsrReadableStreamBYOBReaderRelease<T>(holder.value);
+    },
+    (): Promise<void> => holder.value._close.promise,
+    (reason: unknown): Promise<void> => __tsrReadableStreamCancel<T>(holder.value._stream!, reason));
+}
+
+// new ReadableStreamBYOBReader(stream) (setupReadableStreamBYOBReader).
+function __tsrNewBYOBReader<T>(stream: __TsrReadableStream<T>): __TsrReadableStreamDefaultReader<T> {
+  if (stream._reader !== undefined) throw __tsrStateError('ReadableStream is locked');
+  if (!stream._controller._byteMode) {
+    throw __tsrError_ERR_INVALID_ARG_VALUE_2('stream', `ReadableStream { locked: false, state: '${stream._state}', supportsBYOB: false }`,
+      'must be a byte stream');
+  }
+  const reader = new __TsrReadableStreamDefaultReader<T>(stream);
+  reader._byob = true;
+  return reader;
+}
+
+function __tsrReadableStreamBYOBReaderCloseReadIntoRequests<T>(reader: __TsrReadableStreamDefaultReader<T>): void {
+  const requests = reader._readIntoRequests.slice();
+  reader._readIntoRequests = [];
+  for (const request of requests) request.close(undefined);
+}
+
+function __tsrReadableStreamBYOBReaderRelease<T>(reader: __TsrReadableStreamDefaultReader<T>): void {
+  __tsrReadableStreamReaderGenericRelease<T>(reader);
+  __tsrReadableStreamBYOBReaderErrorReadIntoRequests<T>(reader, __tsrStateError('Releasing reader'));
+}
+
+function __tsrReadableStreamBYOBReaderErrorReadIntoRequests<T>(reader: __TsrReadableStreamDefaultReader<T>, error: unknown): void {
+  const requests = reader._readIntoRequests.slice();
+  reader._readIntoRequests = [];
+  for (const request of requests) request.error(error);
+}
+
+function __tsrReadableStreamBYOBReaderRead<T>(reader: __TsrReadableStreamDefaultReader<T>, buffer: ArrayBuffer, byteOffset: number,
+    byteLength: number, kind: number, min: number, request: __TsrReadIntoRequest): void {
+  const stream = reader._stream;
+  if (stream === undefined) return;
+  stream._disturbed = true;
+  if (stream._state === 'errored') {
+    request.error(stream._storedError);
+    return;
+  }
+  __tsrReadableByteStreamControllerPullInto<T>(stream._controller, buffer, byteOffset, byteLength, kind, min, request);
+}
+
+function __tsrReadableStreamHasDefaultReader<T>(stream: __TsrReadableStream<T>): boolean {
+  const reader = stream._reader;
+  return reader !== undefined && !reader._byob;
+}
+
+function __tsrReadableStreamHasBYOBReader<T>(stream: __TsrReadableStream<T>): boolean {
+  const reader = stream._reader;
+  return reader !== undefined && reader._byob;
+}
+
+function __tsrReadableStreamGetNumReadRequests<T>(stream: __TsrReadableStream<T>): number {
+  return stream._reader!._readRequests.length;
+}
+
+function __tsrReadableStreamGetNumReadIntoRequests<T>(stream: __TsrReadableStream<T>): number {
+  return stream._reader!._readIntoRequests.length;
+}
+
+function __tsrReadableStreamFulfillReadRequest<T>(stream: __TsrReadableStream<T>, chunk: Uint8Array<ArrayBuffer>, done: boolean): void {
+  const reader = stream._reader!;
+  const request = reader._readRequests.shift()!;
+  if (done) request.close();
+  else request.chunk(stream._controller._fromBytes!(chunk));
+}
+
+function __tsrReadableStreamFulfillReadIntoRequest<T>(stream: __TsrReadableStream<T>, chunk: __TsrFilledView, done: boolean): void {
+  const reader = stream._reader!;
+  const request = reader._readIntoRequests.shift()!;
+  if (done) request.close(chunk);
+  else request.chunk(chunk);
+}
+
+function __tsrReadableStreamAddReadIntoRequest<T>(stream: __TsrReadableStream<T>, request: __TsrReadIntoRequest): void {
+  stream._reader!._readIntoRequests.push(request);
+}
+
+function __tsrReadableByteStreamControllerConvertPullIntoDescriptor(desc: __TsrPullIntoDescriptor): __TsrFilledView {
+  const buffer = desc.buffer;
+  const bytesFilled = desc.bytesFilled;
+  const byteLength = desc.byteLength;
+  const byteOffset = desc.byteOffset;
+  const elementSize = desc.elementSize;
+  if (bytesFilled > byteLength) throw __tsrError_ERR_INVALID_STATE_2('The buffer size is invalid');
+  const transferredBuffer = buffer.transfer();
+  return new __TsrFilledView(transferredBuffer, byteOffset, bytesFilled / elementSize, desc.kind);
+}
+
+// The controller's byobRequest getter.
+function __tsrReadableByteStreamControllerGetBYOBRequest<T>(controller: __TsrReadableStreamDefaultController<T>): __TsrReadableStreamBYOBRequest | null {
+  if (!controller._byteMode) return null;
+  if (controller._byobRequestSlot === null && controller._pendingPullIntos.length) {
+    const desc = controller._pendingPullIntos[0]!;
+    const view = new Uint8Array(desc.buffer, desc.byteOffset + desc.bytesFilled, desc.byteLength - desc.bytesFilled);
+    const holder = new __TsrHolder<__TsrReadableStreamDefaultController<T>>(controller);
+    controller._byobRequestSlot = new __TsrReadableStreamBYOBRequest(view,
+      (bytesWritten: number): void => __tsrReadableByteStreamControllerRespond<T>(holder.value, bytesWritten),
+      (buffer: ArrayBuffer, byteOffset: number, byteLength: number, shown: () => string): void => {
+        __tsrReadableByteStreamControllerRespondWithNewView<T>(holder.value, buffer, byteOffset, byteLength, shown);
+      });
+  }
+  return controller._byobRequestSlot;
+}
+
+// The controller's enqueue.
+function __tsrReadableByteStreamControllerEnqueueChecked<T>(controller: __TsrReadableStreamDefaultController<T>, chunk: T): void {
+  const bytes = controller._toBytes!(chunk);
+  const chunkByteLength = bytes.byteLength;
+  const chunkBuffer = bytes.buffer as ArrayBuffer;
+  const chunkBufferByteLength = chunkBuffer.byteLength;
+  if (chunkByteLength === 0 || chunkBufferByteLength === 0) throw __tsrStateError('chunk ArrayBuffer is zero-length or detached');
+  __tsrReadableByteStreamControllerCheck<T>(controller);
+  __tsrReadableByteStreamControllerEnqueue<T>(controller, bytes);
+}
+
+// The controller's kRelease.
+function __tsrReadableByteStreamControllerRelease<T>(controller: __TsrReadableStreamDefaultController<T>): void {
+  if (controller._pendingPullIntos.length > 0) {
+    const firstPendingPullInto = controller._pendingPullIntos[0]!;
+    firstPendingPullInto.type = 'none';
+    controller._pendingPullIntos = [firstPendingPullInto];
+  }
+}
+
+function __tsrReadableByteStreamControllerClose<T>(controller: __TsrReadableStreamDefaultController<T>): void {
+  const stream = controller._stream;
+  if (controller._closeRequested || stream._state !== 'readable') return;
+  if (controller._queueTotalSize) {
+    controller._closeRequested = true;
+    return;
+  }
+  if (controller._pendingPullIntos.length) {
+    const firstPendingPullInto = controller._pendingPullIntos[0]!;
+    if (firstPendingPullInto.bytesFilled % firstPendingPullInto.elementSize !== 0) {
+      const error = __tsrStateError('Partial read');
+      __tsrReadableByteStreamControllerError<T>(controller, error);
+      throw error;
+    }
+  }
+  __tsrReadableByteStreamControllerClearAlgorithms<T>(controller);
+  __tsrReadableStreamClose<T>(stream);
+}
+
+function __tsrReadableByteStreamControllerCommitPullIntoDescriptor<T>(stream: __TsrReadableStream<T>, desc: __TsrPullIntoDescriptor): void {
+  let done = false;
+  if (stream._state === 'closed') done = true;
+  const filledView = __tsrReadableByteStreamControllerConvertPullIntoDescriptor(desc);
+  if (desc.type === 'default') {
+    __tsrReadableStreamFulfillReadRequest<T>(stream, new Uint8Array(filledView.buffer, filledView.byteOffset, filledView.length), done);
+  } else {
+    __tsrReadableStreamFulfillReadIntoRequest<T>(stream, filledView, done);
+  }
+}
+
+function __tsrReadableByteStreamControllerCommitPullIntoDescriptors<T>(stream: __TsrReadableStream<T>,
+    descriptors: __TsrPullIntoDescriptor[]): void {
+  for (let i = 0; i < descriptors.length; ++i) __tsrReadableByteStreamControllerCommitPullIntoDescriptor<T>(stream, descriptors[i]!);
+}
+
+function __tsrReadableByteStreamControllerInvalidateBYOBRequest<T>(controller: __TsrReadableStreamDefaultController<T>): void {
+  const request = controller._byobRequestSlot;
+  if (request === null) return;
+  request._respond = undefined;
+  request._respondWithNewView = undefined;
+  request._view = null;
+  controller._byobRequestSlot = null;
+}
+
+function __tsrReadableByteStreamControllerClearAlgorithms<T>(controller: __TsrReadableStreamDefaultController<T>): void {
+  controller._pullAlgorithm = undefined;
+  controller._cancelAlgorithm = undefined;
+}
+
+function __tsrReadableByteStreamControllerClearPendingPullIntos<T>(controller: __TsrReadableStreamDefaultController<T>): void {
+  __tsrReadableByteStreamControllerInvalidateBYOBRequest<T>(controller);
+  controller._pendingPullIntos = [];
+}
+
+function __tsrReadableByteStreamControllerShouldCallPull<T>(controller: __TsrReadableStreamDefaultController<T>): boolean {
+  const stream = controller._stream;
+  if (stream._state !== 'readable' || controller._closeRequested || !controller._started) return false;
+  if (__tsrReadableStreamHasDefaultReader<T>(stream) && __tsrReadableStreamGetNumReadRequests<T>(stream) > 0) return true;
+  if (__tsrReadableStreamHasBYOBReader<T>(stream) && __tsrReadableStreamGetNumReadIntoRequests<T>(stream) > 0) return true;
+  const desiredSize = __tsrReadableStreamDefaultControllerGetDesiredSize<T>(controller)!;
+  return desiredSize > 0;
+}
+
+function __tsrReadableByteStreamControllerHandleQueueDrain<T>(controller: __TsrReadableStreamDefaultController<T>): void {
+  if (!controller._queueTotalSize && controller._closeRequested) {
+    __tsrReadableByteStreamControllerClearAlgorithms<T>(controller);
+    __tsrReadableStreamClose<T>(controller._stream);
+    return;
+  }
+  __tsrReadableByteStreamControllerCallPullIfNeeded<T>(controller);
+}
+
+function __tsrReadableByteStreamControllerPullInto<T>(controller: __TsrReadableStreamDefaultController<T>, buffer: ArrayBuffer,
+    byteOffset: number, byteLength: number, kind: number, min: number, readIntoRequest: __TsrReadIntoRequest): void {
+  const closeRequested = controller._closeRequested;
+  const stream = controller._stream;
+  const elementSize = 1;
+  const minimumFill = min * elementSize;
+  const bufferByteLength = buffer.byteLength;
+  let transferredBuffer: ArrayBuffer | undefined = undefined;
+  try {
+    transferredBuffer = buffer.transfer();
+  } catch (error) {
+    readIntoRequest.error(error);
+    return;
+  }
+  const desc = new __TsrPullIntoDescriptor(transferredBuffer!, bufferByteLength, byteOffset, byteLength, minimumFill, kind, 'byob');
+  if (controller._pendingPullIntos.length) {
+    controller._pendingPullIntos.push(desc);
+    __tsrReadableStreamAddReadIntoRequest<T>(stream, readIntoRequest);
+    return;
+  }
+  if (stream._state === 'closed') {
+    readIntoRequest.close(new __TsrFilledView(desc.buffer, byteOffset, 0, kind));
+    return;
+  }
+  if (controller._queueTotalSize) {
+    if (__tsrReadableByteStreamControllerFillPullIntoDescriptorFromQueue<T>(controller, desc)) {
+      const filledView = __tsrReadableByteStreamControllerConvertPullIntoDescriptor(desc);
+      __tsrReadableByteStreamControllerHandleQueueDrain<T>(controller);
+      readIntoRequest.chunk(filledView);
+      return;
+    }
+    if (closeRequested) {
+      const error = __tsrStateError('ReadableStream closed');
+      __tsrReadableByteStreamControllerError<T>(controller, error);
+      readIntoRequest.error(error);
+      return;
+    }
+  }
+  controller._pendingPullIntos.push(desc);
+  __tsrReadableStreamAddReadIntoRequest<T>(stream, readIntoRequest);
+  __tsrReadableByteStreamControllerCallPullIfNeeded<T>(controller);
+}
+
+function __tsrReadableByteStreamControllerRespondInternal<T>(controller: __TsrReadableStreamDefaultController<T>, bytesWritten: number): void {
+  const stream = controller._stream;
+  const desc = controller._pendingPullIntos[0]!;
+  __tsrReadableByteStreamControllerInvalidateBYOBRequest<T>(controller);
+  if (stream._state === 'closed') {
+    if (bytesWritten) throw __tsrStateError('Controller is closed but view is not zero-length');
+    __tsrReadableByteStreamControllerRespondInClosedState<T>(controller, desc);
+  } else {
+    if (!bytesWritten) throw __tsrStateError('View cannot be zero-length');
+    __tsrReadableByteStreamControllerRespondInReadableState<T>(controller, bytesWritten, desc);
+  }
+  __tsrReadableByteStreamControllerCallPullIfNeeded<T>(controller);
+}
+
+function __tsrReadableByteStreamControllerRespond<T>(controller: __TsrReadableStreamDefaultController<T>, bytesWritten: number): void {
+  const desc = controller._pendingPullIntos[0]!;
+  const stream = controller._stream;
+  if (stream._state === 'closed') {
+    if (bytesWritten !== 0) throw __tsrError_ERR_INVALID_ARG_VALUE_2('bytesWritten', __tsrShownNumber(bytesWritten), 'is invalid');
+  } else {
+    if (!bytesWritten) throw __tsrError_ERR_INVALID_ARG_VALUE_2('bytesWritten', __tsrShownNumber(bytesWritten), 'is invalid');
+    if ((desc.bytesFilled + bytesWritten) > desc.byteLength) {
+      throw __tsrError_ERR_INVALID_ARG_VALUE_3('bytesWritten', __tsrShownNumber(bytesWritten));
+    }
+  }
+  desc.buffer = desc.buffer.transfer();
+  __tsrReadableByteStreamControllerRespondInternal<T>(controller, bytesWritten);
+}
+
+function __tsrReadableByteStreamControllerRespondInClosedState<T>(controller: __TsrReadableStreamDefaultController<T>,
+    desc: __TsrPullIntoDescriptor): void {
+  if (desc.type === 'none') __tsrReadableByteStreamControllerShiftPendingPullInto<T>(controller);
+  const stream = controller._stream;
+  if (__tsrReadableStreamHasBYOBReader<T>(stream)) {
+    const filledPullIntos: __TsrPullIntoDescriptor[] = [];
+    for (let i = 0; i < __tsrReadableStreamGetNumReadIntoRequests<T>(stream); ++i) {
+      filledPullIntos.push(__tsrReadableByteStreamControllerShiftPendingPullInto<T>(controller));
+    }
+    __tsrReadableByteStreamControllerCommitPullIntoDescriptors<T>(stream, filledPullIntos);
+  }
+}
+
+function __tsrReadableByteStreamControllerFillHeadPullIntoDescriptor<T>(controller: __TsrReadableStreamDefaultController<T>,
+    size: number, desc: __TsrPullIntoDescriptor): void {
+  desc.bytesFilled += size;
+}
+
+function __tsrReadableByteStreamControllerEnqueue<T>(controller: __TsrReadableStreamDefaultController<T>, chunk: Uint8Array): void {
+  const closeRequested = controller._closeRequested;
+  const stream = controller._stream;
+  const buffer = chunk.buffer as ArrayBuffer;
+  const byteOffset = chunk.byteOffset;
+  const byteLength = chunk.byteLength;
+  if (closeRequested || stream._state !== 'readable') return;
+  const transferredBuffer = buffer.transfer();
+  if (controller._pendingPullIntos.length) {
+    const firstPendingPullInto = controller._pendingPullIntos[0]!;
+    if (firstPendingPullInto.buffer.detached) throw __tsrStateError('Destination ArrayBuffer is detached');
+    __tsrReadableByteStreamControllerInvalidateBYOBRequest<T>(controller);
+    firstPendingPullInto.buffer = firstPendingPullInto.buffer.transfer();
+    if (firstPendingPullInto.type === 'none') {
+      __tsrReadableByteStreamControllerEnqueueDetachedPullIntoToQueue<T>(controller, firstPendingPullInto);
+    }
+  }
+  if (__tsrReadableStreamHasDefaultReader<T>(stream)) {
+    __tsrReadableByteStreamControllerProcessReadRequestsUsingQueue<T>(controller);
+    if (!__tsrReadableStreamGetNumReadRequests<T>(stream)) {
+      __tsrReadableByteStreamControllerEnqueueChunkToQueue<T>(controller, transferredBuffer, byteOffset, byteLength);
+    } else {
+      if (controller._pendingPullIntos.length) __tsrReadableByteStreamControllerShiftPendingPullInto<T>(controller);
+      const transferredView = new Uint8Array(transferredBuffer, byteOffset, byteLength);
+      __tsrReadableStreamFulfillReadRequest<T>(stream, transferredView, false);
+    }
+  } else if (__tsrReadableStreamHasBYOBReader<T>(stream)) {
+    __tsrReadableByteStreamControllerEnqueueChunkToQueue<T>(controller, transferredBuffer, byteOffset, byteLength);
+    const filledPullIntos = __tsrReadableByteStreamControllerProcessPullIntoDescriptorsUsingQueue<T>(controller);
+    __tsrReadableByteStreamControllerCommitPullIntoDescriptors<T>(stream, filledPullIntos);
+  } else {
+    __tsrReadableByteStreamControllerEnqueueChunkToQueue<T>(controller, transferredBuffer, byteOffset, byteLength);
+  }
+  __tsrReadableByteStreamControllerCallPullIfNeeded<T>(controller);
+}
+
+function __tsrReadableByteStreamControllerEnqueueClonedChunkToQueue<T>(controller: __TsrReadableStreamDefaultController<T>,
+    buffer: ArrayBuffer, byteOffset: number, byteLength: number): void {
+  let cloneResult: ArrayBuffer | undefined = undefined;
+  try {
+    cloneResult = buffer.slice(byteOffset, byteOffset + byteLength);
+  } catch (error) {
+    __tsrReadableByteStreamControllerError<T>(controller, error);
+    throw error;
+  }
+  __tsrReadableByteStreamControllerEnqueueChunkToQueue<T>(controller, cloneResult!, 0, byteLength);
+}
+
+function __tsrReadableByteStreamControllerEnqueueChunkToQueue<T>(controller: __TsrReadableStreamDefaultController<T>,
+    buffer: ArrayBuffer, byteOffset: number, byteLength: number): void {
+  controller._byteQueue.push(new __TsrByteQueueEntry(buffer, byteOffset, byteLength));
+  controller._queueTotalSize += byteLength;
+}
+
+function __tsrReadableByteStreamControllerEnqueueDetachedPullIntoToQueue<T>(controller: __TsrReadableStreamDefaultController<T>,
+    desc: __TsrPullIntoDescriptor): void {
+  if (desc.bytesFilled > 0) {
+    __tsrReadableByteStreamControllerEnqueueClonedChunkToQueue<T>(controller, desc.buffer, desc.byteOffset, desc.bytesFilled);
+  }
+  __tsrReadableByteStreamControllerShiftPendingPullInto<T>(controller);
+}
+
+function __tsrReadableByteStreamControllerFillPullIntoDescriptorFromQueue<T>(controller: __TsrReadableStreamDefaultController<T>,
+    desc: __TsrPullIntoDescriptor): boolean {
+  const buffer = desc.buffer;
+  const byteLength = desc.byteLength;
+  const byteOffset = desc.byteOffset;
+  const bytesFilled = desc.bytesFilled;
+  const minimumFill = desc.minimumFill;
+  const elementSize = desc.elementSize;
+  const maxBytesToCopy = Math.min(controller._queueTotalSize, byteLength - bytesFilled);
+  const maxBytesFilled = bytesFilled + maxBytesToCopy;
+  const maxAlignedBytes = maxBytesFilled - (maxBytesFilled % elementSize);
+  let totalBytesToCopyRemaining = maxBytesToCopy;
+  let ready = false;
+  if (maxAlignedBytes >= minimumFill) {
+    totalBytesToCopyRemaining = maxAlignedBytes - bytesFilled;
+    ready = true;
+  }
+  while (totalBytesToCopyRemaining !== 0) {
+    const headOfQueue = controller._byteQueue[0]!;
+    const bytesToCopy = Math.min(totalBytesToCopyRemaining, headOfQueue.byteLength);
+    const destStart = byteOffset + desc.bytesFilled;
+    // copyArrayBuffer
+    new Uint8Array(buffer, destStart, bytesToCopy).set(new Uint8Array(headOfQueue.buffer, headOfQueue.byteOffset, bytesToCopy));
+    if (headOfQueue.byteLength === bytesToCopy) {
+      const shifted = controller._byteQueue.shift();
+      if (shifted === undefined) return ready;
+    } else {
+      headOfQueue.byteOffset += bytesToCopy;
+      headOfQueue.byteLength -= bytesToCopy;
+    }
+    controller._queueTotalSize -= bytesToCopy;
+    __tsrReadableByteStreamControllerFillHeadPullIntoDescriptor<T>(controller, bytesToCopy, desc);
+    totalBytesToCopyRemaining -= bytesToCopy;
+  }
+  return ready;
+}
+
+function __tsrReadableByteStreamControllerProcessPullIntoDescriptorsUsingQueue<T>(
+    controller: __TsrReadableStreamDefaultController<T>): __TsrPullIntoDescriptor[] {
+  const filledPullIntos: __TsrPullIntoDescriptor[] = [];
+  while (controller._pendingPullIntos.length) {
+    if (!controller._queueTotalSize) break;
+    const desc = controller._pendingPullIntos[0]!;
+    if (__tsrReadableByteStreamControllerFillPullIntoDescriptorFromQueue<T>(controller, desc)) {
+      __tsrReadableByteStreamControllerShiftPendingPullInto<T>(controller);
+      filledPullIntos.push(desc);
+    }
+  }
+  return filledPullIntos;
+}
+
+function __tsrReadableByteStreamControllerRespondInReadableState<T>(controller: __TsrReadableStreamDefaultController<T>,
+    bytesWritten: number, desc: __TsrPullIntoDescriptor): void {
+  const stream = controller._stream;
+  const buffer = desc.buffer;
+  const bytesFilled = desc.bytesFilled;
+  const byteLength = desc.byteLength;
+  const type = desc.type;
+  if (bytesFilled + bytesWritten > byteLength) throw __tsrError_ERR_INVALID_STATE_2('The buffer size is invalid');
+  __tsrReadableByteStreamControllerFillHeadPullIntoDescriptor<T>(controller, bytesWritten, desc);
+  if (type === 'none') {
+    __tsrReadableByteStreamControllerEnqueueDetachedPullIntoToQueue<T>(controller, desc);
+    const filledPullIntos = __tsrReadableByteStreamControllerProcessPullIntoDescriptorsUsingQueue<T>(controller);
+    __tsrReadableByteStreamControllerCommitPullIntoDescriptors<T>(stream, filledPullIntos);
+    return;
+  }
+  if (desc.bytesFilled < desc.minimumFill) return;
+  __tsrReadableByteStreamControllerShiftPendingPullInto<T>(controller);
+  const remainderSize = desc.bytesFilled % desc.elementSize;
+  if (remainderSize) {
+    const end = desc.byteOffset + desc.bytesFilled;
+    const start = end - remainderSize;
+    const remainder = buffer.slice(start, end);
+    __tsrReadableByteStreamControllerEnqueueChunkToQueue<T>(controller, remainder, 0, remainder.byteLength);
+  }
+  desc.bytesFilled -= remainderSize;
+  const filledPullIntos = __tsrReadableByteStreamControllerProcessPullIntoDescriptorsUsingQueue<T>(controller);
+  __tsrReadableByteStreamControllerCommitPullIntoDescriptor<T>(stream, desc);
+  __tsrReadableByteStreamControllerCommitPullIntoDescriptors<T>(stream, filledPullIntos);
+}
+
+// readableByteStreamControllerRespondWithNewView, with the view's buffer, offset and length
+// (and how ERR_INVALID_ARG_VALUE shows it).
+function __tsrReadableByteStreamControllerRespondWithNewView<T>(controller: __TsrReadableStreamDefaultController<T>,
+    viewBuffer: ArrayBuffer, viewByteOffset: number, viewByteLength: number, shown: () => string): void {
+  const stream = controller._stream;
+  const desc = controller._pendingPullIntos[0]!;
+  const viewBufferByteLength = viewBuffer.byteLength;
+  if (stream._state === 'closed') {
+    if (viewByteLength !== 0) throw __tsrStateError('View is not zero-length');
+  } else {
+    if (viewByteLength === 0) throw __tsrStateError('View is zero-length');
+  }
+  const byteOffset = desc.byteOffset;
+  const byteLength = desc.byteLength;
+  const bytesFilled = desc.bytesFilled;
+  const bufferByteLength = desc.bufferByteLength;
+  if (byteOffset + bytesFilled !== viewByteOffset) throw __tsrError_ERR_INVALID_ARG_VALUE_3('view', shown());
+  if (bytesFilled + viewByteLength > byteLength) throw __tsrError_ERR_INVALID_ARG_VALUE_3('view', shown());
+  if (bufferByteLength !== viewBufferByteLength) throw __tsrError_ERR_INVALID_ARG_VALUE_3('view', shown());
+  desc.buffer = viewBuffer.transfer();
+  __tsrReadableByteStreamControllerRespondInternal<T>(controller, viewByteLength);
+}
+
+function __tsrReadableByteStreamControllerShiftPendingPullInto<T>(controller: __TsrReadableStreamDefaultController<T>): __TsrPullIntoDescriptor {
+  return controller._pendingPullIntos.shift()!;
+}
+
+function __tsrReadableByteStreamControllerCallPullIfNeeded<T>(controller: __TsrReadableStreamDefaultController<T>): void {
+  if (!__tsrReadableByteStreamControllerShouldCallPull<T>(controller)) return;
+  if (controller._pulling) {
+    controller._pullAgain = true;
+    return;
+  }
+  controller._pulling = true;
+  const pull = controller._pullAlgorithm;
+  const result = pull !== undefined ? pull() : Promise.resolve();
+  result.then(() => {
+    controller._pulling = false;
+    if (controller._pullAgain) {
+      controller._pullAgain = false;
+      __tsrReadableByteStreamControllerCallPullIfNeeded<T>(controller);
+    }
+  }, (error: unknown) => __tsrReadableByteStreamControllerError<T>(controller, error));
+}
+
+function __tsrReadableByteStreamControllerError<T>(controller: __TsrReadableStreamDefaultController<T>, error: unknown): void {
+  const stream = controller._stream;
+  if (stream._state !== 'readable') return;
+  __tsrReadableByteStreamControllerClearPendingPullIntos<T>(controller);
+  controller._byteQueue = [];
+  controller._queueTotalSize = 0;
+  __tsrReadableByteStreamControllerClearAlgorithms<T>(controller);
+  __tsrReadableStreamError<T>(stream, error);
+}
+
+function __tsrReadableByteStreamControllerFillReadRequestFromQueue<T>(controller: __TsrReadableStreamDefaultController<T>,
+    readRequest: __TsrReadRequest<T>): void {
+  const entry = controller._byteQueue.shift();
+  if (entry === undefined) throw new TypeError("Cannot destructure property 'buffer' of 'ArrayPrototypeShift(...)' as it is undefined.");
+  controller._queueTotalSize -= entry.byteLength;
+  __tsrReadableByteStreamControllerHandleQueueDrain<T>(controller);
+  const view = new Uint8Array(entry.buffer, entry.byteOffset, entry.byteLength);
+  readRequest.chunk(controller._fromBytes!(view));
+}
+
+function __tsrReadableByteStreamControllerProcessReadRequestsUsingQueue<T>(controller: __TsrReadableStreamDefaultController<T>): void {
+  // (Node.js reads the queue's size once, before the loop.)
+  const queueTotalSize = controller._queueTotalSize;
+  const reader = controller._stream._reader!;
+  while (reader._readRequests.length > 0) {
+    if (queueTotalSize === 0) return;
+    const request = reader._readRequests.shift()!;
+    __tsrReadableByteStreamControllerFillReadRequestFromQueue<T>(controller, request);
+  }
+}
+
+function __tsrReadableByteStreamControllerPullSteps<T>(controller: __TsrReadableStreamDefaultController<T>,
+    readRequest: __TsrReadRequest<T>): void {
+  const stream = controller._stream;
+  if (controller._queueTotalSize) {
+    __tsrReadableByteStreamControllerFillReadRequestFromQueue<T>(controller, readRequest);
+    return;
+  }
+  const autoAllocateChunkSize = controller._autoAllocateChunkSize;
+  if (autoAllocateChunkSize !== undefined) {
+    const buffer = new ArrayBuffer(autoAllocateChunkSize);
+    controller._pendingPullIntos.push(new __TsrPullIntoDescriptor(buffer, autoAllocateChunkSize, 0, autoAllocateChunkSize, 1, 0, 'default'));
+  }
+  stream._reader!._readRequests.push(readRequest);
+  __tsrReadableByteStreamControllerCallPullIfNeeded<T>(controller);
+}
+
+// createReadableByteStream: a byte stream of algorithms (a tee's branches).
+function __tsrCreateReadableByteStream<T>(pull: () => Promise<void>, cancel: (reason: unknown) => Promise<void>,
+    fromBytes: (view: Uint8Array<ArrayBuffer>) => T, toBytes: (chunk: T) => Uint8Array): __TsrReadableStream<T> {
+  return new __TsrReadableStream<T>({ bytes: true, fromBytes: fromBytes, toBytes: toBytes,
+    startSync: (controller: __TsrReadableStreamDefaultController<T>) => {
+      controller._pullAlgorithm = pull;
+      controller._cancelAlgorithm = cancel;
+    } });
+}
+
+function __tsrReadableByteStreamTee<T>(stream: __TsrReadableStream<T>): [__TsrReadableStream<T>, __TsrReadableStream<T>] {
+  const tee = new __TsrByteTee<T>(stream, new __TsrReadableStreamDefaultReader<T>(stream));
+  const controller = stream._controller;
+  const fromBytes = controller._fromBytes!;
+  const toBytes = controller._toBytes!;
+  const branch1 = __tsrCreateReadableByteStream<T>(() => tee.pull1(), (reason: unknown) => tee.cancel1(reason), fromBytes, toBytes);
+  const branch2 = __tsrCreateReadableByteStream<T>(() => tee.pull2(), (reason: unknown) => tee.cancel2(reason), fromBytes, toBytes);
+  tee.branch1 = branch1;
+  tee.branch2 = branch2;
+  tee.forwardReaderError(tee.reader);
+  return [branch1, branch2];
+}
+
+// readableByteStreamTee's state and algorithms.
+class __TsrByteTee<T> {
+  stream: __TsrReadableStream<T>;
+  reader: __TsrReadableStreamDefaultReader<T>;
+  reading = false;
+  readAgainForBranch1 = false;
+  readAgainForBranch2 = false;
+  canceled1 = false;
+  canceled2 = false;
+  reason1: unknown = undefined;
+  reason2: unknown = undefined;
+  branch1: __TsrReadableStream<T> | undefined = undefined;
+  branch2: __TsrReadableStream<T> | undefined = undefined;
+  cancelDeferred = new __TsrVoidDeferred();
+
+  constructor(stream: __TsrReadableStream<T>, reader: __TsrReadableStreamDefaultReader<T>) {
+    this.stream = stream;
+    this.reader = reader;
+  }
+
+  forwardReaderError(thisReader: __TsrReadableStreamDefaultReader<T>): void {
+    const tee: __TsrByteTee<T> = this;
+    thisReader._close.promise.then(undefined, (error: unknown) => {
+      if (thisReader !== tee.reader) return;
+      __tsrReadableByteStreamControllerError<T>(tee.branch1!._controller, error);
+      __tsrReadableByteStreamControllerError<T>(tee.branch2!._controller, error);
+      if (!tee.canceled1 || !tee.canceled2) tee.cancelDeferred.resolve();
+    });
+  }
+
+  // A chunk failed to clone: both branches error and the stream is cancelled.
+  cloneFailed(error: unknown): void {
+    __tsrReadableByteStreamControllerError<T>(this.branch1!._controller, error);
+    __tsrReadableByteStreamControllerError<T>(this.branch2!._controller, error);
+    this.cancelDeferred.resolveWith(__tsrReadableStreamCancel<T>(this.stream, error));
+  }
+
+  pullWithDefaultReader(): void {
+    if (this.reader._byob) {
+      __tsrReadableStreamBYOBReaderRelease<T>(this.reader);
+      this.reader = new __TsrReadableStreamDefaultReader<T>(this.stream);
+      this.forwardReaderError(this.reader);
+    }
+    const tee: __TsrByteTee<T> = this;
+    __tsrReadableStreamDefaultReaderRead<T>(this.reader, new __TsrReadRequest<T>(
+      (chunk: T) => queueMicrotask(() => tee.defaultChunk(chunk)),
+      () => tee.defaultClose(),
+      () => {
+        tee.reading = false;
+      }));
+  }
+
+  defaultChunk(chunk: T): void {
+    this.readAgainForBranch1 = false;
+    this.readAgainForBranch2 = false;
+    const controller = this.stream._controller;
+    const toBytes = controller._toBytes!;
+    const chunk1 = chunk;
+    let chunk2 = chunk;
+    if (!this.canceled1 && !this.canceled2) {
+      // cloneAsUint8Array
+      let cloned: Uint8Array<ArrayBuffer> | undefined = undefined;
+      try {
+        const view = toBytes(chunk);
+        cloned = new Uint8Array((view.buffer as ArrayBuffer).slice(view.byteOffset, view.byteOffset + view.byteLength));
+      } catch (error) {
+        this.cloneFailed(error);
+        return;
+      }
+      chunk2 = controller._fromBytes!(cloned!);
+    }
+    if (!this.canceled1) __tsrReadableByteStreamControllerEnqueue<T>(this.branch1!._controller, toBytes(chunk1));
+    if (!this.canceled2) __tsrReadableByteStreamControllerEnqueue<T>(this.branch2!._controller, toBytes(chunk2));
+    this.reading = false;
+    if (this.readAgainForBranch1) this.pull1();
+    else if (this.readAgainForBranch2) this.pull2();
+  }
+
+  defaultClose(): void {
+    this.reading = false;
+    const controller1 = this.branch1!._controller;
+    const controller2 = this.branch2!._controller;
+    if (!this.canceled1) __tsrReadableByteStreamControllerClose<T>(controller1);
+    if (!this.canceled2) __tsrReadableByteStreamControllerClose<T>(controller2);
+    if (controller1._pendingPullIntos.length > 0) __tsrReadableByteStreamControllerRespond<T>(controller1, 0);
+    if (controller2._pendingPullIntos.length > 0) __tsrReadableByteStreamControllerRespond<T>(controller2, 0);
+    if (!this.canceled1 || !this.canceled2) this.cancelDeferred.resolve();
+  }
+
+  pullWithBYOBReader(view: Uint8Array<ArrayBuffer>, forBranch2: boolean): void {
+    if (!this.reader._byob) {
+      __tsrReadableStreamDefaultReaderRelease<T>(this.reader);
+      this.reader = __tsrNewBYOBReader<T>(this.stream);
+      this.forwardReaderError(this.reader);
+    }
+    const tee: __TsrByteTee<T> = this;
+    __tsrReadableStreamBYOBReaderRead<T>(this.reader, view.buffer, view.byteOffset, view.byteLength, 0, 1, new __TsrReadIntoRequest(
+      (chunk: __TsrFilledView) => queueMicrotask(() => tee.byobChunk(chunk, forBranch2)),
+      (chunk: __TsrFilledView | undefined) => tee.byobClose(chunk, forBranch2),
+      () => {
+        tee.reading = false;
+      }));
+  }
+
+  byobChunk(chunk: __TsrFilledView, forBranch2: boolean): void {
+    this.readAgainForBranch1 = false;
+    this.readAgainForBranch2 = false;
+    const byobController = (forBranch2 ? this.branch2! : this.branch1!)._controller;
+    const otherController = (forBranch2 ? this.branch1! : this.branch2!)._controller;
+    const byobCanceled = forBranch2 ? this.canceled2 : this.canceled1;
+    const otherCanceled = forBranch2 ? this.canceled1 : this.canceled2;
+    const shown = (): string => __tsrShownView(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.length));
+    if (!otherCanceled) {
+      // cloneAsUint8Array
+      let clonedChunk: Uint8Array<ArrayBuffer> | undefined = undefined;
+      try {
+        clonedChunk = new Uint8Array(chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.length));
+      } catch (error) {
+        this.cloneFailed(error);
+        return;
+      }
+      if (!byobCanceled) {
+        __tsrReadableByteStreamControllerRespondWithNewView<T>(byobController, chunk.buffer, chunk.byteOffset, chunk.length, shown);
+      }
+      __tsrReadableByteStreamControllerEnqueue<T>(otherController, clonedChunk!);
+    } else if (!byobCanceled) {
+      __tsrReadableByteStreamControllerRespondWithNewView<T>(byobController, chunk.buffer, chunk.byteOffset, chunk.length, shown);
+    }
+    this.reading = false;
+    if (this.readAgainForBranch1) this.pull1();
+    else if (this.readAgainForBranch2) this.pull2();
+  }
+
+  byobClose(chunk: __TsrFilledView | undefined, forBranch2: boolean): void {
+    this.reading = false;
+    const byobController = (forBranch2 ? this.branch2! : this.branch1!)._controller;
+    const otherController = (forBranch2 ? this.branch1! : this.branch2!)._controller;
+    const byobCanceled = forBranch2 ? this.canceled2 : this.canceled1;
+    const otherCanceled = forBranch2 ? this.canceled1 : this.canceled2;
+    if (!byobCanceled) __tsrReadableByteStreamControllerClose<T>(byobController);
+    if (!otherCanceled) __tsrReadableByteStreamControllerClose<T>(otherController);
+    if (chunk !== undefined) {
+      if (!byobCanceled) {
+        __tsrReadableByteStreamControllerRespondWithNewView<T>(byobController, chunk.buffer, chunk.byteOffset, chunk.length,
+          (): string => __tsrShownView(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.length)));
+      }
+      if (!otherCanceled && otherController._pendingPullIntos.length > 0) __tsrReadableByteStreamControllerRespond<T>(otherController, 0);
+    }
+    if (!byobCanceled || !otherCanceled) this.cancelDeferred.resolve();
+  }
+
+  pull1(): Promise<void> {
+    if (this.reading) {
+      this.readAgainForBranch1 = true;
+      return Promise.resolve();
+    }
+    this.reading = true;
+    const byobRequest = __tsrReadableByteStreamControllerGetBYOBRequest<T>(this.branch1!._controller);
+    if (byobRequest === null) this.pullWithDefaultReader();
+    else this.pullWithBYOBReader(byobRequest._view!, false);
+    return Promise.resolve();
+  }
+
+  pull2(): Promise<void> {
+    if (this.reading) {
+      this.readAgainForBranch2 = true;
+      return Promise.resolve();
+    }
+    this.reading = true;
+    const byobRequest = __tsrReadableByteStreamControllerGetBYOBRequest<T>(this.branch2!._controller);
+    if (byobRequest === null) this.pullWithDefaultReader();
+    else this.pullWithBYOBReader(byobRequest._view!, true);
+    return Promise.resolve();
+  }
+
+  cancel1(reason: unknown): Promise<void> {
+    this.canceled1 = true;
+    this.reason1 = reason;
+    if (this.canceled2) this.cancelDeferred.resolveWith(__tsrReadableStreamCancel<T>(this.stream, [this.reason1, this.reason2]));
+    return this.cancelDeferred.promise;
+  }
+
+  cancel2(reason: unknown): Promise<void> {
+    this.canceled2 = true;
+    this.reason2 = reason;
+    if (this.canceled1) this.cancelDeferred.resolveWith(__tsrReadableStreamCancel<T>(this.stream, [this.reason1, this.reason2]));
+    return this.cancelDeferred.promise;
+  }
+}
+// @byob-end
 
 // ---- WritableStream
 
@@ -1963,6 +3071,8 @@ function __tsrFetchBodyStream(body: __TsrFetchBody): __TsrReadableStream<__TsrBo
     cancelSync: (reason: unknown): void => {
       if (!body._aborted) __tsrFetchAbort(body);
     },
+    fromBytes: (view: Uint8Array<ArrayBuffer>): __TsrBodyChunk => view, // @byob
+    toBytes: (chunk: __TsrBodyChunk): Uint8Array => chunk, // @byob
   }, { size: (chunk: __TsrBodyChunk): number => chunk.byteLength });
 }
 
@@ -2000,7 +3110,10 @@ async function __tsrFetchResume(body: __TsrFetchBody): Promise<void> {
       }
       return;
     }
-    if (result.value.byteLength) controller.enqueue(result.value);
+    // A copy: the host's chunk is an owned array, which a program that shares ArrayBuffers
+    // between views (as BYOB readers and the byte tee do) cannot take as a view.
+    const chunk = new Uint8Array(result.value);
+    if (chunk.byteLength) controller.enqueue(chunk);
     if (controller._stream._state === 'errored') {
       __tsrFetchAbort(body);
       return;
