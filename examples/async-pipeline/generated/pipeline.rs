@@ -3227,6 +3227,12 @@ pub mod __tsr_async {
         ::std::format!("{sign}{body}")
     }
 
+    /// Queues a process warning (`Kind: message`), written on the next tick as Node.js's
+    /// `process.emitWarning` writes it.
+    pub fn emit_warning(message: String) {
+        with_loop(|state| state.warnings.push(message));
+    }
+
     /// Writes the pending timer warnings to stderr as `(program:pid) Kind: message` (Node.js
     /// writes `(node:pid)` and, after the first, a hint about its `--trace-warnings` flag).
     fn flush_warnings() {

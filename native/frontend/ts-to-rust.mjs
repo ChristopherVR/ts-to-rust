@@ -317,7 +317,7 @@ function allowlistedPackages(program, project, allowPackages) {
       fail3("checker and runtime package targets differ (for example, a types-only branch overrides runtime)");
     }
   }
-  function claim(specifier, target, fail3) {
+  function claim2(specifier, target, fail3) {
     const spec = splitPackage(specifier.text);
     if (!spec || isBuiltin(specifier.text)) return void 0;
     return claimExport(spec, currentScope(specifier.getSourceFile(), fail3), specifier, target, fail3);
@@ -395,7 +395,7 @@ function allowlistedPackages(program, project, allowPackages) {
     packageFiles.set(target, folder);
     return true;
   }
-  return { claim, contains, projectImport };
+  return { claim: claim2, contains, projectImport };
 }
 
 // src/js-packages.mjs
@@ -2004,7 +2004,7 @@ function evaluatePackage(pkg, sourceOf) {
       scope.declare(parameter.name.text, value, true);
     });
     if (!typescript_default.isBlock(decl.body)) return evaluate(decl.body, scope);
-    hoist(decl.body.statements, scope, fn.strict);
+    hoist2(decl.body.statements, scope, fn.strict);
     const completion = runStatements(decl.body.statements, scope);
     if (completion?.type === "return") return completion.value;
     if (completion) throw new Unsupported(decl, "break or continue outside a loop");
@@ -2074,7 +2074,7 @@ function evaluatePackage(pkg, sourceOf) {
     }
     return binding;
   }
-  function hoist(statements, scope, strict) {
+  function hoist2(statements, scope, strict) {
     const functionScope = scope.functionScope();
     (function vars(list) {
       for (const statement of list) {
@@ -2776,7 +2776,7 @@ function evaluatePackage(pkg, sourceOf) {
     states.set(file, state);
     const outer = evaluating;
     try {
-      hoist(source.statements, scope, scope.strict);
+      hoist2(source.statements, scope, scope.strict);
       for (const statement of source.statements) {
         site = statement;
         evaluating = statement;
@@ -5794,7 +5794,8 @@ function createHost(ctx) {
     const nameNode = algorithmNameNode(node);
     if (nameNode && choiceOverrides.has(nameNode)) return { name: choiceOverrides.get(nameNode).toUpperCase(), properties: properties2 };
     if (!nameNode || !typescript_default.isStringLiteralLike(nameNode)) {
-      fail3(node, `${what}: the algorithm name must be a string literal, or a const local or unchanged parameter of string literal types`);
+      const open = nameNode && checker.getTypeAtLocation(typescript_default.isShorthandPropertyAssignment(nameNode) ? nameNode.name : nameNode).flags & typescript_default.TypeFlags.String;
+      fail3(node, `${what}: the algorithm name must be a string literal, or a const local or unchanged parameter of string literal types` + (open ? ` (a string could name an algorithm Node.js supports and compiled code does not, such as Ed448, X448, AES-OCB, ChaCha20-Poly1305, KMAC, ML-DSA, ML-KEM or Argon2)` : ""));
     }
     return { name: nameNode.text.toUpperCase(), properties: properties2 };
   }
@@ -5879,6 +5880,10 @@ function createHost(ctx) {
     const properties2 = literalProperties(literal, what, ["name"]);
     const name = properties2 ? properties2.get("name") : literal;
     if (!name) fail3(node, `${what}: the hash needs a name`);
+    const given = strip5(typescript_default.isShorthandPropertyAssignment(name) ? name.name : name);
+    if (what !== "the digest algorithm" && typescript_default.isStringLiteralLike(given) && /^sha3-/iu.test(given.text)) {
+      fail3(node, `${what}: Node.js's experimental ${given.text} hash is supported only by digest`);
+    }
     return lower(name, locals, "text", what);
   }
   function usageBits(node) {
@@ -6193,12 +6198,25 @@ function createHost(ctx) {
       const extra = extraNode ? lower(extraNode, locals, "bytes", kind === 4 ? "the label" : "additionalData") : emptyBytes(algNode);
       return { kind, args: [number(kind), iv, size, extra] };
     };
+    const WRAP_NAMES = ["AES-CBC", "AES-CTR", "AES-GCM", "AES-KW", "RSA-OAEP", "AES-OCB", "CHACHA20-POLY1305"];
+    const inert2 = (member) => {
+      member = strip5(member);
+      return typescript_default.isStringLiteralLike(member) || typescript_default.isNumericLiteral(member) || typescript_default.isIdentifier(member) || member.kind === K3.TrueKeyword || member.kind === K3.FalseKeyword || typescript_default.isObjectLiteralExpression(member) && member.properties.every((property2) => typescript_default.isShorthandPropertyAssignment(property2) || typescript_default.isPropertyAssignment(property2) && !typescript_default.isComputedPropertyName(property2.name) && inert2(property2.initializer));
+    };
+    const unrecognizedWrap = (algNode, what) => {
+      const nameNode = algorithmNameNode(algNode);
+      const text2 = nameNode && choiceOverrides.has(nameNode) ? choiceOverrides.get(nameNode) : nameNode && typescript_default.isStringLiteralLike(nameNode) ? nameNode.text : void 0;
+      if (text2 === void 0 || WRAP_NAMES.includes(text2.toUpperCase())) return false;
+      if (!inert2(algorithmNode(algNode))) fail3(algNode, `${what}: Node.js cannot wrap keys with ${text2} and rejects the call; its parameters must be literals or names`);
+      return true;
+    };
     const FORMATS = ["raw", "spki", "pkcs8", "jwk"];
     if (method === "wrapKey") {
       if (args.length !== 4) fail3(node, "wrapKey takes a format, a key, a wrapping key and a wrap algorithm");
       const format = literalFormat(args[0], "wrapKey", FORMATS);
       const key = lower(args[1], locals, "host<cryptokey>", "the key");
       const wrappingKey = lower(args[2], locals, "host<cryptokey>", "the wrapping key");
+      if (unrecognizedWrap(args[3], "wrapKey")) return host("wrapKeyUnrecognized", [receiver, key, wrappingKey], promise("typed<u8>"));
       const wrap = wrapAlgorithm(args[3], "wrapKey");
       if (format === "raw" && wrap.kind !== 4) return host("wrapKeyRaw", [receiver, key, wrappingKey, ...wrap.args], promise("typed<u8>"));
       return host("wrapKey", [receiver, number(FORMATS.indexOf(format)), key, wrappingKey, ...wrap.args], promise("typed<u8>"));
@@ -6208,6 +6226,12 @@ function createHost(ctx) {
       const format = literalFormat(args[0], "unwrapKey", FORMATS);
       const wrapped = lower(args[1], locals, "bytes", "the wrapped key");
       const unwrappingKey = lower(args[2], locals, "host<cryptokey>", "the unwrapping key");
+      if (unrecognizedWrap(args[3], "unwrapKey")) {
+        if (!inert2(algorithmNode(args[4]))) fail3(args[4], "unwrapKey: Node.js rejects the unwrap algorithm first; the unwrapped key algorithm must be literals or names");
+        const extractable = lower(args[5], locals, "bool", "extractable");
+        usageBits(args[6]);
+        return host("unwrapKeyUnrecognized", [receiver, wrapped, unwrappingKey, extractable], promise("host<cryptokey>"));
+      }
       const wrap = wrapAlgorithm(args[3], "unwrapKey");
       const target = literalAlgorithm(args[4], "unwrapKey unwrappedKeyAlgorithm", ["hash", "namedCurve", "length"]);
       if (target.properties.has("length")) fail3(args[4], "unwrapKey: the length parameter is unsupported");
@@ -8300,9 +8324,8 @@ function createHost(ctx) {
       return host(callee, [lower(node.arguments[0], locals, "text", `the ${callee} argument`)], "text");
     }
     if (callee === "structuredClone") {
-      if (node.arguments.length !== 1 && !(node.arguments.length === 2 && noTransfer(node.arguments[1]))) {
-        fail3(node, "structuredClone options are supported only without transferred objects (omitted, {} or { transfer: [] })");
-      }
+      if (node.arguments.length === 2 && !noTransfer(node.arguments[1])) return ctx.transferClone(node, locals);
+      if (node.arguments.length !== 1 && node.arguments.length !== 2) fail3(node, "structuredClone takes a value and optional options");
       const value = ctx.expression(strip5(node.arguments[0]), locals);
       return { type: value.type, ir: { kind: "host", op: "structuredClone", args: [value.ir] } };
     }
@@ -8888,8 +8911,12 @@ function createHost(ctx) {
   }
   function consoleArguments(inputs, locals, what = "console", typed = void 0) {
     const typedArray = (arg, value) => (value.type === "bytes" || ctx.numericTyped(value.type) || ctx.bigTyped(value.type)) && [...TYPED.keys(), ...FLOAT_TYPED.keys()].includes(checker.getTypeAtLocation(arg).symbol?.name);
+    const primitiveArray = (type) => {
+      const element = ctx.elementOf(type);
+      return Boolean(element) && consolePrimitive(ctx.nullishOf(element) ?? ctx.definedOf(element) ?? element);
+    };
     const args = [];
-    for (const arg of inputs) {
+    for (const [position, arg] of inputs.entries()) {
       if (typescript_default.isSpreadElement(arg)) {
         const source = copyBuffer(ctx.readShared(ctx.expression(arg.expression, locals), arg.expression));
         const value2 = ctx.numericUnionElements(source) ?? source;
@@ -8908,6 +8935,16 @@ function createHost(ctx) {
       } else if (typed && typedArray(arg, value)) {
         if (!typed.formatFree) fail3(arg, "console output of a typed array after a computed or % format string is unsupported");
         args.push(value.ir);
+      } else if (typed && checker.isArrayType(checker.getTypeAtLocation(arg)) && primitiveArray(ctx.readShared(value, arg).type)) {
+        if (!typed.formatFree) fail3(arg, "console output of an array after a computed or % format string is unsupported");
+        const later = inputs.slice(position + 1).find((next) => !ctx.isPure(strip5(typescript_default.isSpreadElement(next) ? next.expression : next)));
+        if (later) fail3(later, "console output of an array followed by an argument that may change it is unsupported (the array is shown after every argument runs)");
+        const read = ctx.readShared(value, arg);
+        const holes = Boolean(ctx.holeyArray(strip5(arg), locals));
+        const element = checker.getIndexTypeOfType(checker.getTypeAtLocation(arg), typescript_default.IndexKind.Number);
+        const parts = element?.isUnion() ? element.types : element ? [element] : [];
+        const isNull = !holes && !ctx.nullishOf(ctx.elementOf(read.type)) && parts.some((part) => part.flags & typescript_default.TypeFlags.Null) && !parts.some((part) => part.flags & (typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Void));
+        args.push({ kind: "consolearray", input: read.ir, holes, null: isNull });
       } else {
         fail3(arg, `${what} output supports strings, numbers, booleans, symbols, null and undefined`);
       }
@@ -8920,7 +8957,7 @@ function createHost(ctx) {
     if (!declaration || !typescript_default.isFunctionDeclaration(declaration) || declaration.body || !declaration.modifiers?.some((modifier) => modifier.kind === typescript_default.SyntaxKind.DeclareKeyword)) return void 0;
     const inspect = node.expression.text === "__tsrUtilInspect";
     if (inspect && node.arguments.some(typescript_default.isSpreadElement)) fail3(node, "util.inspect takes a single primitive value");
-    const args = consoleArguments([...node.arguments], locals, inspect ? "util.inspect" : "util.format");
+    const args = consoleArguments([...node.arguments], locals, inspect ? "util.inspect" : "util.format", inspect ? { formatFree: true } : void 0);
     return host(inspect ? "console.inspect" : "console.format", args, "text");
   }
   function domException(node, locals) {
@@ -8946,7 +8983,7 @@ function createHost(ctx) {
     const declarations2 = checker.getSymbolAtLocation(node)?.declarations;
     return Boolean(declarations2?.length) && declarations2.every((decl) => isNodeDeclarationFile(decl.getSourceFile()) || isDefaultLibrary(decl.getSourceFile()));
   };
-  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment: assignment2, bufferUpdate, bufferCopyTarget, numericWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment: assignment2, bufferUpdate, bufferCopyTarget, numericWindow, bufferBacking, isBlobConstructor: (node) => globalName(node) === "Blob", moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, noTransfer, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }
 
 // src/infer.mjs
@@ -9614,7 +9651,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
   };
   const staticSlot = (info, key) => slot(`static:${info.order}:${key}`, `${info.name}.${key}`);
   const subclassesOf = (info) => [...classes.values()].filter((other) => other !== info && chain(other).includes(info));
-  function hoist(info, key, write = false) {
+  function hoist2(info, key, write = false) {
     const declares = (sub) => own.get(sub).has(key) || sub.members.get(key)?.kind === "accessor";
     const declarers = subclassesOf(info).filter((sub) => declares(sub) && !chain(sub.base).some(declares));
     if (!declarers.length && !(write || hoisted.has(hoistKey(info, key)))) return false;
@@ -9639,7 +9676,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     let common;
     for (let depth = 0; chains2.every((c) => c[depth] && c[depth] === chains2[0][depth]); depth++) common = chains2[0][depth];
     if (!common || declaringClass(common, key) || model.findMember(common, key)) return;
-    hoist(common, key, write);
+    hoist2(common, key, write);
   }
   function overriddenField(info, key) {
     const owner = info.base && declaringClass(info.base, key);
@@ -10978,9 +11015,9 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
     const source = assignmentSource(node);
     return source && assignmentFacts.get(nodeId(source) + sfx(source, context));
   }
-  const closureAssigned = /* @__PURE__ */ new Map();
+  const closureAssigned2 = /* @__PURE__ */ new Map();
   function changedByClosure(symbol) {
-    if (closureAssigned.has(symbol)) return closureAssigned.get(symbol);
+    if (closureAssigned2.has(symbol)) return closureAssigned2.get(symbol);
     const decl = symbol.valueDeclaration;
     const scope = typescript_default.findAncestor(decl.parent, isFunctionNode) ?? decl.getSourceFile();
     let found = false;
@@ -10993,7 +11030,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
       if (inner && (typescript_default.isPrefixUnaryExpression(node) || typescript_default.isPostfixUnaryExpression(node)) && typescript_default.isIdentifier(strip2(node.operand)) && model.resolve(checker.getSymbolAtLocation(strip2(node.operand))) === symbol) found = true;
       typescript_default.forEachChild(node, (child) => visit(child, inner || child !== scope && isFunctionNode(child)));
     })(scope, false);
-    closureAssigned.set(symbol, found);
+    closureAssigned2.set(symbol, found);
     return found;
   }
   const TYPEOF = {
@@ -11973,7 +12010,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
             flowsFrom(typescript_default.isShorthandPropertyAssignment(property3) ? property3.name : property3.initializer, value);
             const owner = declaringClass(asClass, key);
             if (owner) add(propertySlot(owner, key), value);
-            else if (hoist(asClass, key, true)) add(propertySlot(declaringClass(asClass, key), key), value);
+            else if (hoist2(asClass, key, true)) add(propertySlot(declaringClass(asClass, key), key), value);
             else note(property3, `property ${key} is not declared by class ${asClass.name}`);
           }
           return ["class:" + asClass.order];
@@ -12958,7 +12995,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         }
         const owner = declaringClass(info, key);
         if (!owner) {
-          if (!hoist(info, key, true)) note(target, `property ${key} is not declared by class ${info.name}`);
+          if (!hoist2(info, key, true)) note(target, `property ${key} is not declared by class ${info.name}`);
           continue;
         }
         add(propertySlot(owner, key), value);
@@ -13105,7 +13142,7 @@ function inferTypes(model, { seeds, imported, recordClasses = /* @__PURE__ */ ne
         else if (!facts2.includes("undefined")) definiteReads.set(nodeId(node) + sfx(node, context), { owner, key });
         else definiteReads.delete(nodeId(node) + sfx(node, context));
       } else if (owner) result.push(...read(propertySlot(owner, key)));
-      else if (!hoist(info, key)) note(node, `property ${key} is not declared by class ${info.name}`);
+      else if (!hoist2(info, key)) note(node, `property ${key} is not declared by class ${info.name}`);
     }
     for (const fact of receiver.filter((f) => f.startsWith("ctor:"))) {
       matched = true;
@@ -19613,9 +19650,9 @@ ${indent}` });
       typescript_default.forEachChild(node, visit);
     })(fn);
     const hoisted = hoistedVarSymbols(checker, fn);
-    const hoist = [...found].filter(([symbol]) => hoisted.has(symbol)).map(([, declaration]) => declaration);
-    hoistedCache2.set(fn, hoist);
-    return hoist;
+    const hoist2 = [...found].filter(([symbol]) => hoisted.has(symbol)).map(([, declaration]) => declaration);
+    hoistedCache2.set(fn, hoist2);
+    return hoist2;
   }
   function closureRead(declaration, fn) {
     const symbol = checker.getSymbolAtLocation(declaration.name);
@@ -22845,18 +22882,31 @@ var TIMERS = `
   let base = 0;
   let order = 0;
   let failure;
+  // The timer phase running (the expiry it fires and its tasks) or the check phase running (the
+  // immediates it runs and its tasks), if any.
+  let timerPhase;
+  let checkPhase;
   const RealPromise = Promise;
   const MIXED = 'a timer and a setImmediate callback pending at once: which runs first depends on when Node\\'s loop reaches its timer phase';
+  // Whether Node fixes the order of the pending timers and immediates (see above).
+  const ordered = () => {
+    if (!pending.length || !immediates.length) return true;
+    if (timerPhase?.tasks.has(task)) {
+      return immediates.every(item => timerPhase.tasks.has(item.task))
+        && pending.every(timer => timer.expiry === timerPhase.expiry || timerPhase.tasks.has(timer.task));
+    }
+    return Boolean(checkPhase?.tasks.has(task)) && immediates.every(item => checkPhase.items.has(item));
+  };
   function schedule(callback, delay, args, repeat, handle) {
     if (typeof callback !== 'function') throw new TypeError('a timer needs a function');
     delay = Number(delay);
     if (!(delay >= 1 && delay <= 2147483647)) delay = 1;
-    if (immediates.length) throw new Error(MIXED);
     if (pending.some(timer => timer.task !== task && timer.delay > delay)) {
       throw new Error('a timer set while a longer timer of an earlier task is pending: Node orders them by how long the code between them took');
     }
     handle ??= Object.freeze({ __proto__: null });
     pending.push({ handle, callback, args, delay, repeat, task, expiry: base + delay, order: order++ });
+    if (!ordered()) throw new Error(MIXED);
     return handle;
   }
   globalThis.setTimeout = function setTimeout(callback, delay, ...args) {
@@ -22874,9 +22924,9 @@ var TIMERS = `
   };
   globalThis.setImmediate = function setImmediate(callback, ...args) {
     if (typeof callback !== 'function') throw new TypeError('setImmediate needs a function');
-    if (pending.length) throw new Error(MIXED);
     const handle = Object.freeze({ __proto__: null });
-    immediates.push({ handle, callback, args });
+    immediates.push({ handle, callback, args, task });
+    if (!ordered()) throw new Error(MIXED);
     return handle;
   };
   globalThis.clearImmediate = function clearImmediate(handle) {
@@ -22900,16 +22950,24 @@ var TIMERS = `
   Object.defineProperty(globalThis, '__tsr_timers', { value: {
     fire() {
       check();
-      if (immediates.length) {
+      pending.sort((a, b) => a.expiry - b.expiry || a.order - b.order);
+      // The timers due in this timer phase run before its check phase.
+      const due = timerPhase && pending[0]?.expiry === timerPhase.expiry;
+      if (immediates.length && !due) {
+        if (!checkPhase?.items.has(immediates[0])) checkPhase = { items: new Set(immediates), tasks: new Set() };
+        timerPhase = undefined;
         const item = immediates.shift();
         task = ++tasks;
+        checkPhase.tasks.add(task);
         item.callback(...item.args);
         return true;
       }
+      checkPhase = undefined;
       if (!pending.length) return false;
-      pending.sort((a, b) => a.expiry - b.expiry || a.order - b.order);
       const timer = pending.shift();
       task = ++tasks;
+      if (timerPhase?.expiry !== timer.expiry) timerPhase = { expiry: timer.expiry, tasks: new Set() };
+      timerPhase.tasks.add(task);
       base = timer.expiry;
       if (!timer.repeat) {
         timer.callback(...timer.args);
@@ -26906,11 +26964,12 @@ function weakSetClass(name, element, fill) {
 // src/streams.mjs
 import { dirname as dirname11, relative as relative7 } from "node:path";
 var K13 = typescript_default.SyntaxKind;
-var RUNTIME = "// The WHATWG streams runtime the compiler adds to a program that constructs streams (see\n// src/streams.mjs and docs/language/host-apis.md#streams). It is compiled with the program, so it\n// is ordinary TypeScript the compiler supports; each function follows its counterpart in\n// Node.js's lib/internal/webstreams (readablestream.js, writablestream.js, transformstream.js),\n// with the same promises, reactions and microtasks in the same order, so the program sees\n// Node.js's job ordering. The program's underlying sources, sinks and transformers reach it in\n// a canonical shape (`startSync`/`startAsync`, ...) the rewrite makes from the object literal\n// written in the constructor call: a synchronous callback and one returning a promise settle\n// after different numbers of jobs.\n//\n// The names below are the ones the rewrite substitutes for the standard library's.\n\nclass __TsrDeferred<T> {\n  promise: Promise<T> = new Promise<T>(() => {});\n  resolve: (value: T) => void = () => {};\n  reject: (reason: unknown) => void = () => {};\n  pending = true;\n  constructor() {\n    const self: __TsrDeferred<T> = this;\n    this.promise = new Promise<T>((resolve, reject) => {\n      self.resolve = (value: T) => { self.pending = false; resolve(value); };\n      self.reject = (reason: unknown) => { self.pending = false; reject(reason); };\n    });\n  }\n}\n\nclass __TsrVoidDeferred {\n  promise: Promise<void> = Promise.resolve();\n  resolve: () => void = () => {};\n  // Resolving with a promise: the deferred follows it (two jobs after it settles).\n  resolveWith: (value: Promise<void>) => void = () => {};\n  reject: (reason: unknown) => void = () => {};\n  // Node.js tests a promise's state (`isPromisePending`) or whether it has resolving functions.\n  pending = true;\n  constructor(settled = false, reason: unknown = undefined, rejected = false) {\n    if (settled) {\n      this.pending = false;\n      this.promise = rejected ? Promise.reject(reason) : Promise.resolve();\n    } else {\n      const self: __TsrVoidDeferred = this;\n      this.promise = new Promise<void>((resolve, reject) => {\n        self.resolve = () => { self.pending = false; resolve(); };\n        self.resolveWith = (value: Promise<void>) => { self.pending = false; resolve(value); };\n        self.reject = (reason: unknown) => { self.pending = false; reject(reason); };\n      });\n    }\n  }\n}\n\n// An async function returning the promise `call` returns (createPromiseCallback): the result\n// follows it, two jobs after it settles; a throw rejects.\nfunction __tsrPromiseCall(call: () => Promise<void>): Promise<void> {\n  return new Promise<void>(resolve => resolve(call()));\n}\n\n// An async function calling the synchronous `call`.\nfunction __tsrVoidCall(call: () => void): Promise<void> {\n  return new Promise<void>(resolve => {\n    call();\n    resolve();\n  });\n}\n\n// setPromiseHandled: a reaction that marks the promise handled (Node.js adds one).\nfunction __tsrHandled(promise: Promise<void>): void {\n  promise.then(() => {}, () => {});\n}\n\n// Node.js's internal errors: the compiler gives an error built in a function named\n// `__tsrError_<code>` that code (`TypeError [ERR_INVALID_STATE]: ...` as a string).\nfunction __tsrError_ERR_INVALID_STATE(message: string): TypeError {\n  return new TypeError('Invalid state: ' + message);\n}\n\nfunction __tsrError_ERR_INVALID_ARG_VALUE(name: string, value: number): RangeError {\n  // (`util.inspect` of a number, as Node.js shows it.)\n  const shown = value === 0 && 1 / value < 0 ? '-0' : String(value);\n  return new RangeError(`The ${name} is invalid. Received ${shown}`);\n}\n\nfunction __tsrStateError(message: string): TypeError {\n  return __tsrError_ERR_INVALID_STATE(message);\n}\n\nfunction __tsrHighWaterMark(value: number | undefined, fallback: number): number {\n  if (value === undefined) return fallback;\n  const number = +value;\n  if (Number.isNaN(number) || number < 0) {\n    throw __tsrError_ERR_INVALID_ARG_VALUE(\"property 'strategy.highWaterMark'\", number);\n  }\n  return number;\n}\n\ninterface __TsrQueuingStrategy<T> {\n  highWaterMark?: number;\n  size?: (chunk: T) => number;\n}\n\nclass __TsrQueueEntry<T> {\n  value: T;\n  size: number;\n  close: boolean;\n  constructor(value: T, size: number, close: boolean) {\n    this.value = value;\n    this.size = size;\n    this.close = close;\n  }\n}\n\nfunction __tsrChunkSize(size: number): number {\n  const number = +size;\n  if (Number.isNaN(number) || number < 0 || number === Infinity) {\n    throw __tsrError_ERR_INVALID_ARG_VALUE(\"argument 'size'\", number);\n  }\n  return number;\n}\n\ntype __TsrReadResult<T> = { value: T; done: false } | { value: undefined; done: true };\n\nclass __TsrReadRequest<T> {\n  chunk: (value: T) => void;\n  close: () => void;\n  error: (reason: unknown) => void;\n  constructor(chunk: (value: T) => void, close: () => void, error: (reason: unknown) => void) {\n    this.chunk = chunk;\n    this.close = close;\n    this.error = error;\n  }\n}\n\ninterface __TsrUnderlyingSource<T> {\n  startSync?: (controller: __TsrReadableStreamDefaultController<T>) => void;\n  startAsync?: (controller: __TsrReadableStreamDefaultController<T>) => Promise<void>;\n  pullSync?: (controller: __TsrReadableStreamDefaultController<T>) => void;\n  pullAsync?: (controller: __TsrReadableStreamDefaultController<T>) => Promise<void>;\n  cancelSync?: (reason: unknown) => void;\n  cancelAsync?: (reason: unknown) => Promise<void>;\n}\n\ninterface __TsrPipeOptions {\n  preventClose?: boolean;\n  preventAbort?: boolean;\n  preventCancel?: boolean;\n  signal?: AbortSignal;\n}\n\ninterface __TsrReadableWritablePair<T, W> {\n  readable: __TsrReadableStream<T>;\n  writable: __TsrWritableStream<W>;\n}\n\nclass __TsrReadableStream<T> {\n  _state: 'readable' | 'closed' | 'errored' = 'readable';\n  _disturbed = false;\n  _reader: __TsrReadableStreamDefaultReader<T> | undefined = undefined;\n  _storedError: unknown = undefined;\n  _controllerSlot: __TsrReadableStreamDefaultController<T> | undefined = undefined;\n\n  constructor(source: __TsrUnderlyingSource<T> = {}, strategy: __TsrQueuingStrategy<T> = {}) {\n    const size = strategy.size;\n    const highWaterMark = __tsrHighWaterMark(strategy.highWaterMark, 1);\n    const controller = this._controller;\n    controller._highWaterMark = highWaterMark;\n    controller._sizeAlgorithm = size;\n    const pullSync = source.pullSync;\n    const pullAsync = source.pullAsync;\n    const cancelSync = source.cancelSync;\n    const cancelAsync = source.cancelAsync;\n    // createPromiseCallback: an async function calling the callback.\n    if (pullAsync !== undefined) controller._pullAlgorithm = (): Promise<void> => __tsrPromiseCall(() => pullAsync(controller));\n    else if (pullSync !== undefined) controller._pullAlgorithm = (): Promise<void> => __tsrVoidCall(() => pullSync(controller));\n    if (cancelAsync !== undefined) controller._cancelAlgorithm = (reason: unknown): Promise<void> => __tsrPromiseCall(() => cancelAsync(reason));\n    else if (cancelSync !== undefined) controller._cancelAlgorithm = (reason: unknown): Promise<void> => __tsrVoidCall(() => cancelSync(reason));\n    const startAsync = source.startAsync;\n    const startSync = source.startSync;\n    let started: Promise<void>;\n    if (startAsync !== undefined) {\n      const result = startAsync(controller);\n      started = new Promise<void>(resolve => resolve(result));\n    } else {\n      if (startSync !== undefined) startSync(controller);\n      started = new Promise<void>(resolve => resolve());\n    }\n    controller._start(started);\n  }\n\n  get _controller(): __TsrReadableStreamDefaultController<T> {\n    let controller = this._controllerSlot;\n    if (controller === undefined) {\n      controller = new __TsrReadableStreamDefaultController<T>(this);\n      this._controllerSlot = controller;\n    }\n    return controller;\n  }\n\n  get locked(): boolean {\n    return this._reader !== undefined;\n  }\n\n  cancel(reason: unknown = undefined): Promise<void> {\n    if (this._reader !== undefined) return Promise.reject(__tsrStateError('ReadableStream is locked'));\n    return __tsrReadableStreamCancel(this, reason);\n  }\n\n  getReader(): __TsrReadableStreamDefaultReader<T> {\n    return new __TsrReadableStreamDefaultReader<T>(this);\n  }\n\n  _pipeThroughStream<O>(transform: __TsrTransformStream<T, O>, options: __TsrPipeOptions = {}): __TsrReadableStream<O> {\n    return this.pipeThrough<O>({ readable: transform.readable, writable: transform.writable }, options);\n  }\n\n  pipeThrough<O>(transform: __TsrReadableWritablePair<O, T>, options: __TsrPipeOptions = {}): __TsrReadableStream<O> {\n    const readable = transform.readable;\n    const writable = transform.writable;\n    const preventAbort = options.preventAbort;\n    const preventCancel = options.preventCancel;\n    const preventClose = options.preventClose;\n    const signal = options.signal;\n    if (this._reader !== undefined) throw __tsrStateError('The ReadableStream is locked');\n    if (writable._writer !== undefined) throw __tsrStateError('The WritableStream is locked');\n    const promise = __tsrReadableStreamPipeTo<T>(this, writable, preventClose === true, preventAbort === true,\n      preventCancel === true, signal);\n    __tsrHandled(promise);\n    return readable;\n  }\n\n  pipeTo(destination: __TsrWritableStream<T>, options: __TsrPipeOptions = {}): Promise<void> {\n    const preventAbort = options.preventAbort;\n    const preventCancel = options.preventCancel;\n    const preventClose = options.preventClose;\n    const signal = options.signal;\n    if (this._reader !== undefined) return Promise.reject(__tsrStateError('The ReadableStream is locked'));\n    if (destination._writer !== undefined) return Promise.reject(__tsrStateError('The WritableStream is locked'));\n    return __tsrReadableStreamPipeTo<T>(this, destination, preventClose === true, preventAbort === true,\n      preventCancel === true, signal);\n  }\n\n  tee(): [__TsrReadableStream<T>, __TsrReadableStream<T>] {\n    return __tsrReadableStreamTee<T>(this);\n  }\n\n  values(options: { preventCancel?: boolean } = {}): __TsrReadableStreamAsyncIterator<T> {\n    const preventCancel = options.preventCancel === true;\n    return new __TsrReadableStreamAsyncIterator<T>(new __TsrReadableStreamDefaultReader<T>(this), preventCancel);\n  }\n\n  [Symbol.asyncIterator](): __TsrReadableStreamAsyncIterator<T> {\n    return this.values();\n  }\n}\n\n// createReadableStream: a stream of algorithms rather than a source (tee, transform).\nfunction __tsrCreateReadableStream<T>(start: () => Promise<void> | undefined, pull: () => Promise<void>,\n    cancel: (reason: unknown) => Promise<void>, highWaterMark: number,\n    size: ((chunk: T) => number) | undefined): __TsrReadableStream<T> {\n  const stream = new __TsrReadableStream<T>({ startSync: (controller: __TsrReadableStreamDefaultController<T>) => {\n    controller._pullAlgorithm = pull;\n    controller._cancelAlgorithm = cancel;\n    controller._startResult = start();\n  } }, size === undefined ? { highWaterMark } : { highWaterMark, size });\n  return stream;\n}\n\n// ReadableStream.from(asyncGenerator) (readableStreamFromIterable): a stream pulling the\n// generator. Cancelling returns it with undefined rather than the reason, which a generator\n// cannot observe (but for a reason that is a promise, which Node.js's generator awaits).\nfunction __tsrReadableStreamFrom<T>(iterator: AsyncGenerator<T, unknown, undefined>): __TsrReadableStream<T> {\n  const streams: __TsrReadableStream<T>[] = [];\n  const stream = __tsrCreateReadableStream<T>(() => undefined,\n    (): Promise<void> => __tsrPromiseCall(() => iterator.next().then((result: IteratorResult<T, unknown>) => {\n      const controller = streams[0]!._controller;\n      if (result.done) __tsrReadableStreamDefaultControllerClose<T>(controller);\n      else __tsrReadableStreamDefaultControllerEnqueue<T>(controller, result.value);\n    })),\n    (reason: unknown): Promise<void> => __tsrPromiseCall(() => iterator.return(undefined).then(() => {})), 0, undefined);\n  streams.push(stream);\n  return stream;\n}\n\nclass __TsrReadableStreamDefaultReader<T> {\n  _stream: __TsrReadableStream<T> | undefined = undefined;\n  _readRequests: __TsrReadRequest<T>[] = [];\n  _close: __TsrVoidDeferred = new __TsrVoidDeferred(true);\n\n  constructor(stream: __TsrReadableStream<T>) {\n    if (stream._reader !== undefined) throw __tsrStateError('ReadableStream is locked');\n    this._stream = stream;\n    stream._reader = this;\n    if (stream._state === 'readable') this._close = new __TsrVoidDeferred();\n    else if (stream._state === 'closed') this._close = new __TsrVoidDeferred(true);\n    else {\n      this._close = new __TsrVoidDeferred(true, stream._storedError, true);\n      __tsrHandled(this._close.promise);\n    }\n  }\n\n  read(): Promise<__TsrReadResult<T>> {\n    if (this._stream === undefined) return Promise.reject(__tsrStateError('The reader is not attached to a stream'));\n    const deferred = new __TsrDeferred<__TsrReadResult<T>>();\n    __tsrReadableStreamDefaultReaderRead<T>(this, new __TsrReadRequest<T>(\n      (value: T) => deferred.resolve({ value: value, done: false }),\n      () => deferred.resolve({ value: undefined, done: true }),\n      (reason: unknown) => deferred.reject(reason)));\n    return deferred.promise;\n  }\n\n  releaseLock(): void {\n    if (this._stream === undefined) return;\n    __tsrReadableStreamDefaultReaderRelease<T>(this);\n  }\n\n  get closed(): Promise<void> {\n    return this._close.promise;\n  }\n\n  cancel(reason: unknown = undefined): Promise<void> {\n    const stream = this._stream;\n    if (stream === undefined) return Promise.reject(__tsrStateError('The reader is not attached to a stream'));\n    return __tsrReadableStreamCancel<T>(stream, reason);\n  }\n}\n\nclass __TsrReadableStreamAsyncIterator<T> {\n  _reader: __TsrReadableStreamDefaultReader<T>;\n  _preventCancel: boolean;\n  _done = false;\n  _current: Promise<IteratorResult<T, undefined>> | undefined = undefined;\n  _started = false;\n\n  constructor(reader: __TsrReadableStreamDefaultReader<T>, preventCancel: boolean) {\n    this._reader = reader;\n    this._preventCancel = preventCancel;\n  }\n\n  _nextSteps(): Promise<IteratorResult<T, undefined>> {\n    if (this._done) return Promise.resolve<IteratorResult<T, undefined>>({ done: true, value: undefined });\n    if (this._reader._stream === undefined) {\n      return Promise.reject(__tsrStateError('The reader is not bound to a ReadableStream'));\n    }\n    const deferred = new __TsrDeferred<IteratorResult<T, undefined>>();\n    const self: __TsrReadableStreamAsyncIterator<T> = this;\n    __tsrReadableStreamDefaultReaderRead<T>(this._reader, new __TsrReadRequest<T>(\n      (value: T) => {\n        self._current = undefined;\n        deferred.resolve({ value: value, done: false });\n      },\n      () => {\n        self._current = undefined;\n        self._done = true;\n        __tsrReadableStreamReaderGenericRelease<T>(self._reader);\n        deferred.resolve({ done: true, value: undefined });\n      },\n      (reason: unknown) => {\n        self._current = undefined;\n        self._done = true;\n        __tsrReadableStreamReaderGenericRelease<T>(self._reader);\n        deferred.reject(reason);\n      }));\n    return deferred.promise;\n  }\n\n  async _returnSteps(): Promise<IteratorResult<T, undefined>> {\n    if (this._done) return { done: true, value: undefined };\n    this._done = true;\n    const reader = this._reader;\n    if (reader._stream === undefined) throw __tsrStateError('The reader is not bound to a ReadableStream');\n    if (!this._preventCancel) {\n      const result = __tsrReadableStreamCancel<T>(reader._stream, undefined);\n      __tsrReadableStreamReaderGenericRelease<T>(reader);\n      await result;\n      return { done: true, value: undefined };\n    }\n    __tsrReadableStreamReaderGenericRelease<T>(reader);\n    return { done: true, value: undefined };\n  }\n\n  next(): Promise<IteratorResult<T, undefined>> {\n    // Node.js delays the first read by a job.\n    if (!this._started) {\n      this._current = Promise.resolve<IteratorResult<T, undefined>>({ done: true, value: undefined });\n      this._started = true;\n    }\n    const current = this._current;\n    const next = current !== undefined\n      ? current.then(() => this._nextSteps(), () => this._nextSteps())\n      : this._nextSteps();\n    this._current = next;\n    return next;\n  }\n\n  return(): Promise<IteratorResult<T, undefined>> {\n    this._started = true;\n    const current = this._current;\n    const next = current !== undefined\n      ? current.then(() => this._returnSteps(), () => this._returnSteps())\n      : this._returnSteps();\n    this._current = next;\n    return next;\n  }\n\n  [Symbol.asyncIterator](): __TsrReadableStreamAsyncIterator<T> {\n    return this;\n  }\n}\n\nclass __TsrReadableStreamDefaultController<T> {\n  _stream: __TsrReadableStream<T>;\n  _queue: __TsrQueueEntry<T>[] = [];\n  _queueTotalSize = 0;\n  _started = false;\n  _closeRequested = false;\n  _pullAgain = false;\n  _pulling = false;\n  _highWaterMark = 1;\n  _sizeAlgorithm: ((chunk: T) => number) | undefined = undefined;\n  _pullAlgorithm: (() => Promise<void>) | undefined = undefined;\n  _cancelAlgorithm: ((reason: unknown) => Promise<void>) | undefined = undefined;\n  // The start result of a stream made of algorithms (`__tsrCreateReadableStream`).\n  _startResult: Promise<void> | undefined = undefined;\n\n  constructor(stream: __TsrReadableStream<T>) {\n    this._stream = stream;\n  }\n\n  _start(started: Promise<void>): void {\n    const result = this._startResult;\n    const promise = result !== undefined ? new Promise<void>(resolve => resolve(result)) : started;\n    promise.then(() => {\n      this._started = true;\n      __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(this);\n    }, (error: unknown) => __tsrReadableStreamDefaultControllerError<T>(this, error));\n  }\n\n  get desiredSize(): number | null {\n    return __tsrReadableStreamDefaultControllerGetDesiredSize<T>(this);\n  }\n\n  close(): void {\n    if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(this)) {\n      throw __tsrStateError('Controller is already closed');\n    }\n    __tsrReadableStreamDefaultControllerClose<T>(this);\n  }\n\n  enqueue(chunk: T): void {\n    if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(this)) {\n      throw __tsrStateError('Controller is already closed');\n    }\n    __tsrReadableStreamDefaultControllerEnqueue<T>(this, chunk);\n  }\n\n  error(error: unknown = undefined): void {\n    __tsrReadableStreamDefaultControllerError<T>(this, error);\n  }\n}\n\nfunction __tsrReadableStreamCancel<T>(stream: __TsrReadableStream<T>, reason: unknown): Promise<void> {\n  stream._disturbed = true;\n  if (stream._state === 'closed') return Promise.resolve();\n  if (stream._state === 'errored') return Promise.reject(stream._storedError);\n  __tsrReadableStreamClose<T>(stream);\n  const controller = stream._controller;\n  controller._queue = [];\n  controller._queueTotalSize = 0;\n  const cancel = controller._cancelAlgorithm;\n  const result = cancel !== undefined ? cancel(reason) : Promise.resolve();\n  __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n  return result.then(() => {});\n}\n\nfunction __tsrReadableStreamClose<T>(stream: __TsrReadableStream<T>): void {\n  stream._state = 'closed';\n  const reader = stream._reader;\n  if (reader === undefined) return;\n  reader._close.resolve();\n  const requests = reader._readRequests.slice();\n  reader._readRequests = [];\n  for (const request of requests) request.close();\n}\n\nfunction __tsrReadableStreamError<T>(stream: __TsrReadableStream<T>, error: unknown): void {\n  stream._state = 'errored';\n  stream._storedError = error;\n  const reader = stream._reader;\n  if (reader === undefined) return;\n  __tsrHandled(reader._close.promise);\n  reader._close.reject(error);\n  const requests = reader._readRequests.slice();\n  reader._readRequests = [];\n  for (const request of requests) request.error(error);\n}\n\nfunction __tsrReadableStreamDefaultReaderRelease<T>(reader: __TsrReadableStreamDefaultReader<T>): void {\n  __tsrReadableStreamReaderGenericRelease<T>(reader);\n  const error = __tsrStateError('Releasing reader');\n  const requests = reader._readRequests.slice();\n  reader._readRequests = [];\n  for (const request of requests) request.error(error);\n}\n\nfunction __tsrReadableStreamReaderGenericRelease<T>(reader: __TsrReadableStreamDefaultReader<T>): void {\n  const stream = reader._stream;\n  if (stream === undefined) return;\n  const released = __tsrStateError('Reader released');\n  if (stream._state === 'readable') reader._close.reject(released);\n  else reader._close = new __TsrVoidDeferred(true, released, true);\n  __tsrHandled(reader._close.promise);\n  stream._reader = undefined;\n  reader._stream = undefined;\n}\n\nfunction __tsrReadableStreamDefaultReaderRead<T>(reader: __TsrReadableStreamDefaultReader<T>,\n    request: __TsrReadRequest<T>): void {\n  const stream = reader._stream;\n  if (stream === undefined) return;\n  stream._disturbed = true;\n  if (stream._state === 'closed') request.close();\n  else if (stream._state === 'errored') request.error(stream._storedError);\n  else __tsrReadableStreamDefaultControllerPullSteps<T>(stream._controller, request);\n}\n\nfunction __tsrReadableStreamDefaultControllerClose<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller)) return;\n  controller._closeRequested = true;\n  if (!controller._queue.length) {\n    __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n    __tsrReadableStreamClose<T>(controller._stream);\n  }\n}\n\nfunction __tsrReadableStreamDefaultControllerEnqueue<T>(controller: __TsrReadableStreamDefaultController<T>,\n    chunk: T): void {\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller)) return;\n  const stream = controller._stream;\n  const reader = stream._reader;\n  if (reader !== undefined && reader._readRequests.length) {\n    const request = reader._readRequests.shift();\n    if (request !== undefined) request.chunk(chunk);\n  } else {\n    try {\n      const size = controller._sizeAlgorithm;\n      const chunkSize = __tsrChunkSize(size !== undefined ? size(chunk) : 1);\n      controller._queue.push(new __TsrQueueEntry<T>(chunk, chunkSize, false));\n      controller._queueTotalSize += chunkSize;\n    } catch (error) {\n      __tsrReadableStreamDefaultControllerError<T>(controller, error);\n      throw error;\n    }\n  }\n  __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n}\n\nfunction __tsrReadableStreamDefaultControllerHasBackpressure<T>(controller: __TsrReadableStreamDefaultController<T>): boolean {\n  return !__tsrReadableStreamDefaultControllerShouldCallPull<T>(controller);\n}\n\nfunction __tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller: __TsrReadableStreamDefaultController<T>): boolean {\n  return !controller._closeRequested && controller._stream._state === 'readable';\n}\n\nfunction __tsrReadableStreamDefaultControllerGetDesiredSize<T>(controller: __TsrReadableStreamDefaultController<T>): number | null {\n  const state = controller._stream._state;\n  if (state === 'errored') return null;\n  if (state === 'closed') return 0;\n  return controller._highWaterMark - controller._queueTotalSize;\n}\n\nfunction __tsrReadableStreamDefaultControllerShouldCallPull<T>(controller: __TsrReadableStreamDefaultController<T>): boolean {\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller) || !controller._started) return false;\n  const reader = controller._stream._reader;\n  if (reader !== undefined && reader._readRequests.length) return true;\n  return controller._highWaterMark - controller._queueTotalSize > 0;\n}\n\nfunction __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  if (!__tsrReadableStreamDefaultControllerShouldCallPull<T>(controller)) return;\n  if (controller._pulling) {\n    controller._pullAgain = true;\n    return;\n  }\n  controller._pulling = true;\n  const pull = controller._pullAlgorithm;\n  const result = pull !== undefined ? pull() : Promise.resolve();\n  result.then(() => {\n    controller._pulling = false;\n    if (controller._pullAgain) {\n      controller._pullAgain = false;\n      __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n    }\n  }, (error: unknown) => __tsrReadableStreamDefaultControllerError<T>(controller, error));\n}\n\nfunction __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  controller._pullAlgorithm = undefined;\n  controller._cancelAlgorithm = undefined;\n  controller._sizeAlgorithm = undefined;\n}\n\nfunction __tsrReadableStreamDefaultControllerError<T>(controller: __TsrReadableStreamDefaultController<T>,\n    error: unknown): void {\n  const stream = controller._stream;\n  if (stream._state === 'readable') {\n    controller._queue = [];\n    controller._queueTotalSize = 0;\n    __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n    __tsrReadableStreamError<T>(stream, error);\n  }\n}\n\nfunction __tsrReadableStreamDefaultControllerPullSteps<T>(controller: __TsrReadableStreamDefaultController<T>,\n    request: __TsrReadRequest<T>): void {\n  const stream = controller._stream;\n  const entry = controller._queue.shift();\n  if (entry !== undefined) {\n    controller._queueTotalSize = Math.max(0, controller._queueTotalSize - entry.size);\n    if (controller._closeRequested && !controller._queue.length) {\n      __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n      __tsrReadableStreamClose<T>(stream);\n    } else {\n      __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n    }\n    request.chunk(entry.value);\n    return;\n  }\n  const reader = stream._reader;\n  if (reader !== undefined) reader._readRequests.push(request);\n  __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n}\n\nfunction __tsrReadableStreamTee<T>(stream: __TsrReadableStream<T>): [__TsrReadableStream<T>, __TsrReadableStream<T>] {\n  const tee = new __TsrTee<T>(stream, new __TsrReadableStreamDefaultReader<T>(stream));\n  const branch1 = __tsrCreateReadableStream<T>(() => undefined, () => tee.pull(), (reason: unknown) => tee.cancel1(reason), 1, undefined);\n  const branch2 = __tsrCreateReadableStream<T>(() => undefined, () => tee.pull(), (reason: unknown) => tee.cancel2(reason), 1, undefined);\n  tee.branch1 = branch1;\n  tee.branch2 = branch2;\n  tee.reader._close.promise.then(undefined, (error: unknown) => tee.errored(error));\n  return [branch1, branch2];\n}\n\nclass __TsrTee<T> {\n  stream: __TsrReadableStream<T>;\n  reader: __TsrReadableStreamDefaultReader<T>;\n  reading = false;\n  canceled1 = false;\n  canceled2 = false;\n  reason1: unknown = undefined;\n  reason2: unknown = undefined;\n  branch1: __TsrReadableStream<T> | undefined = undefined;\n  branch2: __TsrReadableStream<T> | undefined = undefined;\n  cancelPromise = new __TsrVoidDeferred();\n\n  constructor(stream: __TsrReadableStream<T>, reader: __TsrReadableStreamDefaultReader<T>) {\n    this.stream = stream;\n    this.reader = reader;\n  }\n\n  pull(): Promise<void> {\n    if (this.reading) return Promise.resolve();\n    this.reading = true;\n    const tee: __TsrTee<T> = this;\n    __tsrReadableStreamDefaultReaderRead<T>(this.reader, new __TsrReadRequest<T>(\n      (value: T) => queueMicrotask(() => tee.chunk(value)),\n      // The process.nextTick is Node.js's (nodejs/node#39758), not the specification's.\n      () => process.nextTick(() => tee.close()),\n      () => {\n        tee.reading = false;\n      }));\n    return Promise.resolve();\n  }\n\n  chunk(value: T): void {\n    this.reading = false;\n    const branch1 = this.branch1;\n    const branch2 = this.branch2;\n    if (!this.canceled1 && branch1 !== undefined) __tsrReadableStreamDefaultControllerEnqueue<T>(branch1._controller, value);\n    if (!this.canceled2 && branch2 !== undefined) __tsrReadableStreamDefaultControllerEnqueue<T>(branch2._controller, value);\n  }\n\n  close(): void {\n    this.reading = false;\n    const branch1 = this.branch1;\n    const branch2 = this.branch2;\n    if (!this.canceled1 && branch1 !== undefined) __tsrReadableStreamDefaultControllerClose<T>(branch1._controller);\n    if (!this.canceled2 && branch2 !== undefined) __tsrReadableStreamDefaultControllerClose<T>(branch2._controller);\n    if (!this.canceled1 || !this.canceled2) this.cancelPromise.resolve();\n  }\n\n  errored(error: unknown): void {\n    const branch1 = this.branch1;\n    const branch2 = this.branch2;\n    if (branch1 !== undefined) __tsrReadableStreamDefaultControllerError<T>(branch1._controller, error);\n    if (branch2 !== undefined) __tsrReadableStreamDefaultControllerError<T>(branch2._controller, error);\n    if (!this.canceled1 || !this.canceled2) this.cancelPromise.resolve();\n  }\n\n  cancelBoth(): void {\n    const composite: unknown[] = [this.reason1, this.reason2];\n    this.cancelPromise.resolveWith(__tsrReadableStreamCancel<T>(this.stream, composite));\n  }\n\n  cancel1(reason: unknown): Promise<void> {\n    this.canceled1 = true;\n    this.reason1 = reason;\n    if (this.canceled2) this.cancelBoth();\n    return this.cancelPromise.promise;\n  }\n\n  cancel2(reason: unknown): Promise<void> {\n    this.canceled2 = true;\n    this.reason2 = reason;\n    if (this.canceled1) this.cancelBoth();\n    return this.cancelPromise.promise;\n  }\n}\n\n// ---- WritableStream\n\ninterface __TsrUnderlyingSink<W> {\n  startSync?: (controller: __TsrWritableStreamDefaultController<W>) => void;\n  startAsync?: (controller: __TsrWritableStreamDefaultController<W>) => Promise<void>;\n  writeSync?: (chunk: W, controller: __TsrWritableStreamDefaultController<W>) => void;\n  writeAsync?: (chunk: W, controller: __TsrWritableStreamDefaultController<W>) => Promise<void>;\n  closeSync?: () => void;\n  closeAsync?: () => Promise<void>;\n  abortSync?: (reason: unknown) => void;\n  abortAsync?: (reason: unknown) => Promise<void>;\n}\n\n// A queued write (its processing, with the chunk) or the close sentinel.\nclass __TsrWriteEntry {\n  size: number;\n  close: boolean;\n  process: () => void;\n  constructor(size: number, close: boolean, process: () => void) {\n    this.size = size;\n    this.close = close;\n    this.process = process;\n  }\n}\n\nclass __TsrPendingAbort {\n  abort: __TsrVoidDeferred;\n  reason: unknown;\n  wasAlreadyErroring: boolean;\n  constructor(abort: __TsrVoidDeferred, reason: unknown, wasAlreadyErroring: boolean) {\n    this.abort = abort;\n    this.reason = reason;\n    this.wasAlreadyErroring = wasAlreadyErroring;\n  }\n}\n\nclass __TsrWritableStream<W> {\n  _state: 'writable' | 'erroring' | 'errored' | 'closed' = 'writable';\n  _storedError: unknown = undefined;\n  _writer: __TsrWritableStreamDefaultWriter<W> | undefined = undefined;\n  _backpressure = false;\n  _closeRequest: __TsrVoidDeferred | undefined = undefined;\n  _inFlightWriteRequest: __TsrVoidDeferred | undefined = undefined;\n  _inFlightCloseRequest: __TsrVoidDeferred | undefined = undefined;\n  _pendingAbortRequest: __TsrPendingAbort | undefined = undefined;\n  _writeRequests: __TsrVoidDeferred[] = [];\n  _controllerSlot: __TsrWritableStreamDefaultController<W> | undefined = undefined;\n\n  constructor(sink: __TsrUnderlyingSink<W> = {}, strategy: __TsrQueuingStrategy<W> = {}) {\n    const size = strategy.size;\n    const highWaterMark = __tsrHighWaterMark(strategy.highWaterMark, 1);\n    const controller = this._controller;\n    controller._highWaterMark = highWaterMark;\n    controller._sizeAlgorithm = size;\n    const writeSync = sink.writeSync;\n    const writeAsync = sink.writeAsync;\n    const closeSync = sink.closeSync;\n    const closeAsync = sink.closeAsync;\n    const abortSync = sink.abortSync;\n    const abortAsync = sink.abortAsync;\n    if (writeAsync !== undefined) controller._writeAlgorithm = (chunk: W): Promise<void> => __tsrPromiseCall(() => writeAsync(chunk, controller));\n    else if (writeSync !== undefined) controller._writeAlgorithm = (chunk: W): Promise<void> => __tsrVoidCall(() => writeSync(chunk, controller));\n    if (closeAsync !== undefined) controller._closeAlgorithm = (): Promise<void> => __tsrPromiseCall(() => closeAsync());\n    else if (closeSync !== undefined) controller._closeAlgorithm = (): Promise<void> => __tsrVoidCall(() => closeSync());\n    if (abortAsync !== undefined) controller._abortAlgorithm = (reason: unknown): Promise<void> => __tsrPromiseCall(() => abortAsync(reason));\n    else if (abortSync !== undefined) controller._abortAlgorithm = (reason: unknown): Promise<void> => __tsrVoidCall(() => abortSync(reason));\n    __tsrWritableStreamUpdateBackpressure<W>(this, __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller));\n    const startAsync = sink.startAsync;\n    const startSync = sink.startSync;\n    let started: Promise<void>;\n    if (startAsync !== undefined) {\n      const result = startAsync(controller);\n      started = new Promise<void>(resolve => resolve(result));\n    } else {\n      if (startSync !== undefined) startSync(controller);\n      started = new Promise<void>(resolve => resolve());\n    }\n    controller._start(started);\n  }\n\n  get _controller(): __TsrWritableStreamDefaultController<W> {\n    let controller = this._controllerSlot;\n    if (controller === undefined) {\n      controller = new __TsrWritableStreamDefaultController<W>(this);\n      this._controllerSlot = controller;\n    }\n    return controller;\n  }\n\n  get locked(): boolean {\n    return this._writer !== undefined;\n  }\n\n  abort(reason: unknown = undefined): Promise<void> {\n    if (this._writer !== undefined) return Promise.reject(__tsrStateError('WritableStream is locked'));\n    return __tsrWritableStreamAbort<W>(this, reason);\n  }\n\n  close(): Promise<void> {\n    if (this._writer !== undefined) return Promise.reject(__tsrStateError('WritableStream is locked'));\n    if (__tsrWritableStreamCloseQueuedOrInFlight<W>(this)) {\n      return Promise.reject(__tsrStateError('Failure closing WritableStream'));\n    }\n    return __tsrWritableStreamClose<W>(this);\n  }\n\n  getWriter(): __TsrWritableStreamDefaultWriter<W> {\n    return new __TsrWritableStreamDefaultWriter<W>(this);\n  }\n}\n\n// createWritableStream: a stream of algorithms (transform streams).\nfunction __tsrCreateWritableStream<W>(start: () => Promise<void>, write: (chunk: W) => Promise<void>,\n    close: () => Promise<void>, abort: (reason: unknown) => Promise<void>, highWaterMark: number,\n    size: ((chunk: W) => number) | undefined): __TsrWritableStream<W> {\n  return new __TsrWritableStream<W>({ startSync: (controller: __TsrWritableStreamDefaultController<W>) => {\n    controller._writeAlgorithm = write;\n    controller._closeAlgorithm = close;\n    controller._abortAlgorithm = abort;\n    controller._startResult = start();\n  } }, size === undefined ? { highWaterMark } : { highWaterMark, size });\n}\n\nclass __TsrWritableStreamDefaultWriter<W> {\n  _stream: __TsrWritableStream<W> | undefined = undefined;\n  _close: __TsrVoidDeferred = new __TsrVoidDeferred(true);\n  _ready: __TsrVoidDeferred = new __TsrVoidDeferred(true);\n\n  constructor(stream: __TsrWritableStream<W>) {\n    if (stream._writer !== undefined) throw __tsrStateError('WritableStream is locked');\n    this._stream = stream;\n    stream._writer = this;\n    const state = stream._state;\n    if (state === 'writable') {\n      if (!__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) && stream._backpressure) this._ready = new __TsrVoidDeferred();\n      else this._ready = new __TsrVoidDeferred(true);\n      this._close = new __TsrVoidDeferred();\n    } else if (state === 'erroring') {\n      this._ready = new __TsrVoidDeferred(true, stream._storedError, true);\n      __tsrHandled(this._ready.promise);\n      this._close = new __TsrVoidDeferred();\n    } else if (state === 'closed') {\n      this._ready = new __TsrVoidDeferred(true);\n      this._close = new __TsrVoidDeferred(true);\n    } else {\n      this._ready = new __TsrVoidDeferred(true, stream._storedError, true);\n      this._close = new __TsrVoidDeferred(true, stream._storedError, true);\n      __tsrHandled(this._ready.promise);\n      __tsrHandled(this._close.promise);\n    }\n  }\n\n  get closed(): Promise<void> {\n    return this._close.promise;\n  }\n\n  get desiredSize(): number | null {\n    const stream = this._stream;\n    if (stream === undefined) throw __tsrStateError('Writer is not bound to a WritableStream');\n    if (stream._state === 'errored' || stream._state === 'erroring') return null;\n    if (stream._state === 'closed') return 0;\n    return __tsrWritableStreamDefaultControllerGetDesiredSize<W>(stream._controller);\n  }\n\n  get ready(): Promise<void> {\n    return this._ready.promise;\n  }\n\n  abort(reason: unknown = undefined): Promise<void> {\n    const stream = this._stream;\n    if (stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n    return __tsrWritableStreamAbort<W>(stream, reason);\n  }\n\n  close(): Promise<void> {\n    const stream = this._stream;\n    if (stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n    if (__tsrWritableStreamCloseQueuedOrInFlight<W>(stream)) {\n      return Promise.reject(__tsrStateError('Failure to close WritableStream'));\n    }\n    return __tsrWritableStreamClose<W>(stream);\n  }\n\n  releaseLock(): void {\n    if (this._stream === undefined) return;\n    __tsrWritableStreamDefaultWriterRelease<W>(this);\n  }\n\n  write(chunk: W): Promise<void> {\n    if (this._stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n    return __tsrWritableStreamDefaultWriterWrite<W>(this, chunk);\n  }\n}\n\nclass __TsrWritableStreamDefaultController<W> {\n  _stream: __TsrWritableStream<W>;\n  _queue: __TsrWriteEntry[] = [];\n  _queueTotalSize = 0;\n  _started = false;\n  _highWaterMark = 1;\n  _sizeAlgorithm: ((chunk: W) => number) | undefined = undefined;\n  _writeAlgorithm: ((chunk: W) => Promise<void>) | undefined = undefined;\n  _closeAlgorithm: (() => Promise<void>) | undefined = undefined;\n  _abortAlgorithm: ((reason: unknown) => Promise<void>) | undefined = undefined;\n  _startResult: Promise<void> | undefined = undefined;\n  // Node.js's controller has an AbortController the stream's abort aborts; it is made when its\n  // signal is first read (aborted then with the first reason, if the stream was aborted).\n  _abortController: AbortController | undefined = undefined;\n  _aborted = false;\n  _abortReason: unknown = undefined;\n\n  constructor(stream: __TsrWritableStream<W>) {\n    this._stream = stream;\n  }\n\n  get signal(): AbortSignal {\n    let controller = this._abortController;\n    if (controller === undefined) {\n      controller = new AbortController();\n      this._abortController = controller;\n      if (this._aborted) controller.abort(this._abortReason);\n    }\n    return controller.signal;\n  }\n\n  _abort(reason: unknown): void {\n    if (!this._aborted) {\n      this._aborted = true;\n      this._abortReason = reason;\n    }\n    const controller = this._abortController;\n    if (controller !== undefined) controller.abort(reason);\n  }\n\n  _start(started: Promise<void>): void {\n    const result = this._startResult;\n    const promise = result !== undefined ? new Promise<void>(resolve => resolve(result)) : started;\n    const stream = this._stream;\n    promise.then(() => {\n      this._started = true;\n      __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(this);\n    }, (error: unknown) => {\n      this._started = true;\n      __tsrWritableStreamDealWithRejection<W>(stream, error);\n    });\n  }\n\n  error(error: unknown = undefined): void {\n    if (this._stream._state !== 'writable') return;\n    __tsrWritableStreamDefaultControllerError<W>(this, error);\n  }\n}\n\nfunction __tsrWritableStreamAbort<W>(stream: __TsrWritableStream<W>, reason: unknown): Promise<void> {\n  const state = stream._state;\n  if (state === 'closed' || state === 'errored') return Promise.resolve();\n  stream._controller._abort(reason);\n  const pending = stream._pendingAbortRequest;\n  if (pending !== undefined) return pending.abort.promise;\n  let wasAlreadyErroring = false;\n  let abortReason = reason;\n  if (state === 'erroring') {\n    wasAlreadyErroring = true;\n    abortReason = undefined;\n  }\n  const abort = new __TsrVoidDeferred();\n  stream._pendingAbortRequest = new __TsrPendingAbort(abort, abortReason, wasAlreadyErroring);\n  if (!wasAlreadyErroring) __tsrWritableStreamStartErroring<W>(stream, abortReason);\n  return abort.promise;\n}\n\nfunction __tsrWritableStreamClose<W>(stream: __TsrWritableStream<W>): Promise<void> {\n  const state = stream._state;\n  if (state === 'closed' || state === 'errored') return Promise.reject(__tsrStateError('WritableStream is closed'));\n  const request = new __TsrVoidDeferred();\n  stream._closeRequest = request;\n  const writer = stream._writer;\n  if (writer !== undefined && stream._backpressure && state === 'writable') writer._ready.resolve();\n  const controller = stream._controller;\n  controller._queue.push(new __TsrWriteEntry(0, true, () => {}));\n  __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller);\n  return request.promise;\n}\n\nfunction __tsrWritableStreamUpdateBackpressure<W>(stream: __TsrWritableStream<W>, backpressure: boolean): void {\n  const writer = stream._writer;\n  if (writer !== undefined && stream._backpressure !== backpressure) {\n    if (backpressure) writer._ready = new __TsrVoidDeferred();\n    else writer._ready.resolve();\n  }\n  stream._backpressure = backpressure;\n}\n\nfunction __tsrWritableStreamStartErroring<W>(stream: __TsrWritableStream<W>, reason: unknown): void {\n  const controller = stream._controller;\n  stream._state = 'erroring';\n  stream._storedError = reason;\n  const writer = stream._writer;\n  if (writer !== undefined) __tsrWritableStreamDefaultWriterEnsureReadyPromiseRejected<W>(writer, reason);\n  if (!__tsrWritableStreamHasOperationMarkedInFlight<W>(stream) && controller._started) {\n    __tsrWritableStreamFinishErroring<W>(stream);\n  }\n}\n\nfunction __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream: __TsrWritableStream<W>): void {\n  const closeRequest = stream._closeRequest;\n  if (closeRequest !== undefined) {\n    closeRequest.reject(stream._storedError);\n    stream._closeRequest = undefined;\n  }\n  const writer = stream._writer;\n  if (writer !== undefined) {\n    __tsrHandled(writer._close.promise);\n    writer._close.reject(stream._storedError);\n  }\n}\n\nfunction __tsrWritableStreamHasOperationMarkedInFlight<W>(stream: __TsrWritableStream<W>): boolean {\n  return stream._inFlightWriteRequest !== undefined || stream._inFlightCloseRequest !== undefined;\n}\n\nfunction __tsrWritableStreamFinishInFlightWriteWithError<W>(stream: __TsrWritableStream<W>, error: unknown): void {\n  const request = stream._inFlightWriteRequest;\n  if (request !== undefined) request.reject(error);\n  stream._inFlightWriteRequest = undefined;\n  __tsrWritableStreamDealWithRejection<W>(stream, error);\n}\n\nfunction __tsrWritableStreamFinishInFlightWrite<W>(stream: __TsrWritableStream<W>): void {\n  const request = stream._inFlightWriteRequest;\n  if (request !== undefined) request.resolve();\n  stream._inFlightWriteRequest = undefined;\n}\n\nfunction __tsrWritableStreamFinishInFlightCloseWithError<W>(stream: __TsrWritableStream<W>, error: unknown): void {\n  const request = stream._inFlightCloseRequest;\n  if (request !== undefined) request.reject(error);\n  stream._inFlightCloseRequest = undefined;\n  const pending = stream._pendingAbortRequest;\n  if (pending !== undefined) {\n    pending.abort.reject(error);\n    stream._pendingAbortRequest = undefined;\n  }\n  __tsrWritableStreamDealWithRejection<W>(stream, error);\n}\n\nfunction __tsrWritableStreamFinishInFlightClose<W>(stream: __TsrWritableStream<W>): void {\n  const request = stream._inFlightCloseRequest;\n  if (request !== undefined) request.resolve();\n  stream._inFlightCloseRequest = undefined;\n  if (stream._state === 'erroring') {\n    stream._storedError = undefined;\n    const pending = stream._pendingAbortRequest;\n    if (pending !== undefined) {\n      pending.abort.resolve();\n      stream._pendingAbortRequest = undefined;\n    }\n  }\n  stream._state = 'closed';\n  const writer = stream._writer;\n  if (writer !== undefined) writer._close.resolve();\n}\n\nfunction __tsrWritableStreamFinishErroring<W>(stream: __TsrWritableStream<W>): void {\n  stream._state = 'errored';\n  const controller = stream._controller;\n  controller._queue = [];\n  controller._queueTotalSize = 0;\n  const storedError = stream._storedError;\n  const requests = stream._writeRequests.slice();\n  stream._writeRequests = [];\n  for (const request of requests) request.reject(storedError);\n  const abortRequest = stream._pendingAbortRequest;\n  if (abortRequest === undefined) {\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n    return;\n  }\n  stream._pendingAbortRequest = undefined;\n  if (abortRequest.wasAlreadyErroring) {\n    abortRequest.abort.reject(storedError);\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n    return;\n  }\n  const abort = controller._abortAlgorithm;\n  const result = abort !== undefined ? abort(abortRequest.reason) : Promise.resolve();\n  __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n  result.then(() => {\n    abortRequest.abort.resolve();\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n  }, (error: unknown) => {\n    abortRequest.abort.reject(error);\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n  });\n}\n\nfunction __tsrWritableStreamDealWithRejection<W>(stream: __TsrWritableStream<W>, error: unknown): void {\n  if (stream._state === 'writable') {\n    __tsrWritableStreamStartErroring<W>(stream, error);\n    return;\n  }\n  __tsrWritableStreamFinishErroring<W>(stream);\n}\n\nfunction __tsrWritableStreamCloseQueuedOrInFlight<W>(stream: __TsrWritableStream<W>): boolean {\n  return stream._closeRequest !== undefined || stream._inFlightCloseRequest !== undefined;\n}\n\nfunction __tsrWritableStreamDefaultWriterWrite<W>(writer: __TsrWritableStreamDefaultWriter<W>, chunk: W): Promise<void> {\n  const stream = writer._stream;\n  if (stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n  const controller = stream._controller;\n  const chunkSize = __tsrWritableStreamDefaultControllerGetChunkSize<W>(controller, chunk);\n  if (stream !== writer._stream) return Promise.reject(__tsrStateError('Mismatched WritableStreams'));\n  const state = stream._state;\n  if (state === 'errored') return Promise.reject(stream._storedError);\n  if (__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) || state === 'closed') {\n    return Promise.reject(__tsrStateError('WritableStream is closed'));\n  }\n  if (state === 'erroring') return Promise.reject(stream._storedError);\n  const request = new __TsrVoidDeferred();\n  stream._writeRequests.push(request);\n  __tsrWritableStreamDefaultControllerWrite<W>(controller, chunk, chunkSize);\n  return request.promise;\n}\n\nfunction __tsrWritableStreamDefaultWriterRelease<W>(writer: __TsrWritableStreamDefaultWriter<W>): void {\n  const stream = writer._stream;\n  if (stream === undefined) return;\n  const released = __tsrStateError('Writer has been released');\n  __tsrWritableStreamDefaultWriterEnsureReadyPromiseRejected<W>(writer, released);\n  __tsrWritableStreamDefaultWriterEnsureClosedPromiseRejected<W>(writer, released);\n  stream._writer = undefined;\n  writer._stream = undefined;\n}\n\nfunction __tsrWritableStreamDefaultWriterEnsureReadyPromiseRejected<W>(writer: __TsrWritableStreamDefaultWriter<W>,\n    error: unknown): void {\n  if (writer._ready.pending) writer._ready.reject(error);\n  else writer._ready = new __TsrVoidDeferred(true, error, true);\n  __tsrHandled(writer._ready.promise);\n}\n\nfunction __tsrWritableStreamDefaultWriterEnsureClosedPromiseRejected<W>(writer: __TsrWritableStreamDefaultWriter<W>,\n    error: unknown): void {\n  if (writer._close.pending) writer._close.reject(error);\n  else writer._close = new __TsrVoidDeferred(true, error, true);\n  __tsrHandled(writer._close.promise);\n}\n\nfunction __tsrWritableStreamDefaultWriterCloseWithErrorPropagation<W>(writer: __TsrWritableStreamDefaultWriter<W>): Promise<void> {\n  const stream = writer._stream;\n  if (stream === undefined) return Promise.resolve();\n  const state = stream._state;\n  if (__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) || state === 'closed') return Promise.resolve();\n  if (state === 'errored') return Promise.reject(stream._storedError);\n  return __tsrWritableStreamClose<W>(stream);\n}\n\nfunction __tsrWritableStreamDefaultControllerWrite<W>(controller: __TsrWritableStreamDefaultController<W>, chunk: W,\n    chunkSize: number): void {\n  try {\n    const size = __tsrChunkSize(chunkSize);\n    controller._queue.push(new __TsrWriteEntry(size, false,\n      () => __tsrWritableStreamDefaultControllerProcessWrite<W>(controller, chunk)));\n    controller._queueTotalSize += size;\n  } catch (error) {\n    __tsrWritableStreamDefaultControllerErrorIfNeeded<W>(controller, error);\n    return;\n  }\n  const stream = controller._stream;\n  if (!__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) && stream._state === 'writable') {\n    __tsrWritableStreamUpdateBackpressure<W>(stream, __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller));\n  }\n  __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller);\n}\n\nfunction __tsrWritableStreamDefaultControllerProcessWrite<W>(controller: __TsrWritableStreamDefaultController<W>,\n    chunk: W): void {\n  const stream = controller._stream;\n  stream._inFlightWriteRequest = stream._writeRequests.shift();\n  const write = controller._writeAlgorithm;\n  const result = write !== undefined ? write(chunk) : Promise.resolve();\n  result.then(() => {\n    __tsrWritableStreamFinishInFlightWrite<W>(stream);\n    const state = stream._state;\n    const entry = controller._queue.shift();\n    if (entry !== undefined) controller._queueTotalSize = Math.max(0, controller._queueTotalSize - entry.size);\n    if (!__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) && state === 'writable') {\n      __tsrWritableStreamUpdateBackpressure<W>(stream, __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller));\n    }\n    __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller);\n  }, (error: unknown) => {\n    if (stream._state === 'writable') __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n    __tsrWritableStreamFinishInFlightWriteWithError<W>(stream, error);\n  });\n}\n\nfunction __tsrWritableStreamDefaultControllerProcessClose<W>(controller: __TsrWritableStreamDefaultController<W>): void {\n  const stream = controller._stream;\n  stream._inFlightCloseRequest = stream._closeRequest;\n  stream._closeRequest = undefined;\n  const entry = controller._queue.shift();\n  if (entry !== undefined) controller._queueTotalSize = Math.max(0, controller._queueTotalSize - entry.size);\n  const close = controller._closeAlgorithm;\n  const sinkClosePromise = close !== undefined ? close() : Promise.resolve();\n  __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n  sinkClosePromise.then(() => __tsrWritableStreamFinishInFlightClose<W>(stream),\n    (error: unknown) => __tsrWritableStreamFinishInFlightCloseWithError<W>(stream, error));\n}\n\nfunction __tsrWritableStreamDefaultControllerGetDesiredSize<W>(controller: __TsrWritableStreamDefaultController<W>): number {\n  return controller._highWaterMark - controller._queueTotalSize;\n}\n\nfunction __tsrWritableStreamDefaultControllerGetChunkSize<W>(controller: __TsrWritableStreamDefaultController<W>,\n    chunk: W): number {\n  const size = controller._sizeAlgorithm;\n  if (size === undefined) return 1;\n  try {\n    return size(chunk);\n  } catch (error) {\n    __tsrWritableStreamDefaultControllerErrorIfNeeded<W>(controller, error);\n    return 1;\n  }\n}\n\nfunction __tsrWritableStreamDefaultControllerErrorIfNeeded<W>(controller: __TsrWritableStreamDefaultController<W>,\n    error: unknown): void {\n  if (controller._stream._state === 'writable') __tsrWritableStreamDefaultControllerError<W>(controller, error);\n}\n\nfunction __tsrWritableStreamDefaultControllerError<W>(controller: __TsrWritableStreamDefaultController<W>,\n    error: unknown): void {\n  __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n  __tsrWritableStreamStartErroring<W>(controller._stream, error);\n}\n\nfunction __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller: __TsrWritableStreamDefaultController<W>): void {\n  controller._writeAlgorithm = undefined;\n  controller._closeAlgorithm = undefined;\n  controller._abortAlgorithm = undefined;\n  controller._sizeAlgorithm = undefined;\n}\n\nfunction __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller: __TsrWritableStreamDefaultController<W>): boolean {\n  return __tsrWritableStreamDefaultControllerGetDesiredSize<W>(controller) <= 0;\n}\n\nfunction __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller: __TsrWritableStreamDefaultController<W>): void {\n  const stream = controller._stream;\n  if (!controller._started || stream._inFlightWriteRequest !== undefined) return;\n  if (stream._state === 'erroring') {\n    __tsrWritableStreamFinishErroring<W>(stream);\n    return;\n  }\n  const entry = controller._queue[0];\n  if (entry === undefined) return;\n  if (entry.close) __tsrWritableStreamDefaultControllerProcessClose<W>(controller);\n  else entry.process();\n}\n\n// ---- pipeTo\n\n// The actions a pipe shuts down with.\nconst __TSR_ABORT_DEST = 0;\nconst __TSR_CANCEL_SOURCE = 1;\nconst __TSR_CLOSE_DEST = 2;\n// The pipe's signal aborted: abort the destination and cancel the source, as not prevented.\nconst __TSR_SIGNAL_ACTIONS = 3;\n\nclass __TsrPipeState {\n  currentWrite: Promise<void> = Promise.resolve();\n  shuttingDown = false;\n}\n\nclass __TsrPipe<T> {\n  source: __TsrReadableStream<T>;\n  dest: __TsrWritableStream<T>;\n  reader: __TsrReadableStreamDefaultReader<T>;\n  writer: __TsrWritableStreamDefaultWriter<T>;\n  preventClose: boolean;\n  preventAbort: boolean;\n  preventCancel: boolean;\n  state = new __TsrPipeState();\n  promise = new __TsrVoidDeferred();\n  signal: AbortSignal | undefined = undefined;\n  abortListener: () => void = () => {};\n\n  constructor(source: __TsrReadableStream<T>, dest: __TsrWritableStream<T>, reader: __TsrReadableStreamDefaultReader<T>,\n      writer: __TsrWritableStreamDefaultWriter<T>, preventClose: boolean, preventAbort: boolean, preventCancel: boolean) {\n    this.source = source;\n    this.dest = dest;\n    this.reader = reader;\n    this.writer = writer;\n    this.preventClose = preventClose;\n    this.preventAbort = preventAbort;\n    this.preventCancel = preventCancel;\n  }\n\n  finalize(rejected: boolean, error: unknown): void {\n    __tsrWritableStreamDefaultWriterRelease<T>(this.writer);\n    __tsrReadableStreamReaderGenericRelease<T>(this.reader);\n    const signal = this.signal;\n    if (signal !== undefined) signal.removeEventListener('abort', this.abortListener);\n    if (rejected) this.promise.reject(error);\n    else this.promise.resolve();\n  }\n\n  action(kind: number, error: unknown): Promise<void> {\n    if (kind === __TSR_SIGNAL_ACTIONS) {\n      const promises: Promise<void>[] = [];\n      if (!this.preventAbort) {\n        promises.push(this.dest._state === 'writable' ? __tsrWritableStreamAbort<T>(this.dest, error) : Promise.resolve());\n      }\n      if (!this.preventCancel) {\n        promises.push(this.source._state === 'readable' ? __tsrReadableStreamCancel<T>(this.source, error) : Promise.resolve());\n      }\n      return __tsrSafePromiseAll(promises);\n    }\n    if (kind === __TSR_ABORT_DEST) return __tsrWritableStreamAbort<T>(this.dest, error);\n    if (kind === __TSR_CANCEL_SOURCE) return __tsrReadableStreamCancel<T>(this.source, error);\n    return __tsrWritableStreamDefaultWriterCloseWithErrorPropagation<T>(this.writer);\n  }\n\n  complete(kind: number, actionError: unknown, rejected: boolean, originalError: unknown): void {\n    this.action(kind, actionError).then(() => this.finalize(rejected, originalError),\n      (error: unknown) => this.finalize(true, error));\n  }\n\n  shutdownWithAnAction(kind: number, actionError: unknown, rejected: boolean, originalError: unknown): void {\n    if (this.state.shuttingDown) return;\n    this.state.shuttingDown = true;\n    if (this.dest._state === 'writable' && !__tsrWritableStreamCloseQueuedOrInFlight<T>(this.dest)) {\n      __tsrPipeWaitForCurrentWrite(this.state).then(() => this.complete(kind, actionError, rejected, originalError),\n        (error: unknown) => this.finalize(true, error));\n      return;\n    }\n    this.complete(kind, actionError, rejected, originalError);\n  }\n\n  shutdown(rejected: boolean, error: unknown): void {\n    if (this.state.shuttingDown) return;\n    this.state.shuttingDown = true;\n    if (this.dest._state === 'writable' && !__tsrWritableStreamCloseQueuedOrInFlight<T>(this.dest)) {\n      __tsrPipeWaitForCurrentWrite(this.state).then(() => this.finalize(rejected, error),\n        (failure: unknown) => this.finalize(true, failure));\n      return;\n    }\n    this.finalize(rejected, error);\n  }\n\n  sourceErrored(error: unknown): void {\n    if (!this.preventAbort) this.shutdownWithAnAction(__TSR_ABORT_DEST, error, true, error);\n    else this.shutdown(true, error);\n  }\n\n  destErrored(error: unknown): void {\n    if (!this.preventCancel) this.shutdownWithAnAction(__TSR_CANCEL_SOURCE, error, true, error);\n    else this.shutdown(true, error);\n  }\n\n  // abortAlgorithm: the signal's reason (a DOMException or the program's value) is the error.\n  aborted(reason: unknown): void {\n    this.shutdownWithAnAction(__TSR_SIGNAL_ACTIONS, reason, true, reason);\n  }\n\n  sourceClosed(): void {\n    if (!this.preventClose) this.shutdownWithAnAction(__TSR_CLOSE_DEST, undefined, false, undefined);\n    else this.shutdown(false, undefined);\n  }\n}\n\nclass __TsrPipeCount {\n  value = 1;\n}\n\n// SafePromiseAll: each promise followed by a promise of Node.js's SafePromise, all of them by\n// SafePromise.all (as Promise.all settles), and that by the result.\nfunction __tsrSafePromiseAll(promises: Promise<void>[]): Promise<void> {\n  return new Promise<void>((resolve, reject) => {\n    const all = new __TsrVoidDeferred();\n    const remaining = new __TsrPipeCount();\n    for (const promise of promises) {\n      const wrapped = new Promise<void>((done, fail) => { promise.then(() => done(), (error: unknown) => fail(error)); });\n      remaining.value++;\n      wrapped.then(() => {\n        remaining.value--;\n        if (remaining.value === 0) all.resolve();\n      }, (error: unknown) => all.reject(error));\n    }\n    remaining.value--;\n    if (remaining.value === 0) all.resolve();\n    all.promise.then(() => resolve(), (error: unknown) => reject(error));\n  });\n}\n\nfunction __tsrReadableStreamPipeTo<T>(source: __TsrReadableStream<T>, dest: __TsrWritableStream<T>,\n    preventClose: boolean, preventAbort: boolean, preventCancel: boolean,\n    signal: AbortSignal | undefined): Promise<void> {\n  // The reader and writer throw (and the pipe rejects) only when the stream is locked.\n  if (source._reader !== undefined) return Promise.reject(__tsrStateError('ReadableStream is locked'));\n  if (dest._writer !== undefined) return Promise.reject(__tsrStateError('WritableStream is locked'));\n  const reader = new __TsrReadableStreamDefaultReader<T>(source);\n  const writer = new __TsrWritableStreamDefaultWriter<T>(dest);\n  source._disturbed = true;\n  const pipe = new __TsrPipe<T>(source, dest, reader, writer, preventClose, preventAbort, preventCancel);\n  if (signal !== undefined) {\n    if (signal.aborted) {\n      pipe.aborted(signal.reason);\n      return pipe.promise.promise;\n    }\n    // addAbortListener: a listener run once.\n    pipe.signal = signal;\n    pipe.abortListener = () => pipe.aborted(signal.reason);\n    signal.addEventListener('abort', pipe.abortListener, { once: true });\n  }\n  __tsrHandled(__tsrPipeRun<T>(pipe.state, reader, writer));\n  // watchErrored(source), watchErrored(dest), watchClosed(source)\n  if (source._state === 'errored') pipe.sourceErrored(source._storedError);\n  else reader._close.promise.then(undefined, (error: unknown) => pipe.sourceErrored(error));\n  if (dest._state === 'errored') pipe.destErrored(dest._storedError);\n  else writer._close.promise.then(undefined, (error: unknown) => pipe.destErrored(error));\n  if (source._state === 'closed') pipe.sourceClosed();\n  else reader._close.promise.then(() => pipe.sourceClosed(), () => {});\n  if (__tsrWritableStreamCloseQueuedOrInFlight<T>(dest) || dest._state === 'closed') {\n    const error = __tsrStateError('Destination WritableStream is closed');\n    if (!preventCancel) pipe.shutdownWithAnAction(__TSR_CANCEL_SOURCE, error, true, error);\n    else pipe.shutdown(true, error);\n  }\n  return pipe.promise.promise;\n}\n\nasync function __tsrPipeWaitForCurrentWrite(state: __TsrPipeState): Promise<void> {\n  const write = state.currentWrite;\n  await write;\n  if (write !== state.currentWrite) await __tsrPipeWaitForCurrentWrite(state);\n}\n\nasync function __tsrPipeStep<T>(state: __TsrPipeState, reader: __TsrReadableStreamDefaultReader<T>,\n    writer: __TsrWritableStreamDefaultWriter<T>): Promise<boolean> {\n  if (state.shuttingDown) return true;\n  await writer._ready.promise;\n  const done = new __TsrDeferred<boolean>();\n  __tsrReadableStreamDefaultReaderRead<T>(reader, new __TsrReadRequest<T>(\n    (chunk: T) => {\n      state.currentWrite = __tsrWritableStreamDefaultWriterWrite<T>(writer, chunk);\n      __tsrHandled(state.currentWrite);\n      done.resolve(false);\n    },\n    () => done.resolve(true),\n    (error: unknown) => done.reject(error)));\n  return done.promise;\n}\n\nasync function __tsrPipeRun<T>(state: __TsrPipeState, reader: __TsrReadableStreamDefaultReader<T>,\n    writer: __TsrWritableStreamDefaultWriter<T>): Promise<void> {\n  while (!await __tsrPipeStep<T>(state, reader, writer));\n}\n\n// ---- TransformStream\n\ninterface __TsrTransformer<I, O> {\n  startSync?: (controller: __TsrTransformStreamDefaultController<O>) => void;\n  startAsync?: (controller: __TsrTransformStreamDefaultController<O>) => Promise<void>;\n  transformSync?: (chunk: I, controller: __TsrTransformStreamDefaultController<O>) => void;\n  transformAsync?: (chunk: I, controller: __TsrTransformStreamDefaultController<O>) => Promise<void>;\n  flushSync?: (controller: __TsrTransformStreamDefaultController<O>) => void;\n  flushAsync?: (controller: __TsrTransformStreamDefaultController<O>) => Promise<void>;\n  cancelSync?: (reason: unknown) => void;\n  cancelAsync?: (reason: unknown) => Promise<void>;\n}\n\n// A transform stream's state; the stream's sides reach it through their algorithms.\nclass __TsrTransformState<I, O> {\n  readable: __TsrReadableStream<O> | undefined = undefined;\n  writable: __TsrWritableStream<I> | undefined = undefined;\n  backpressure = false;\n  backpressureChange: __TsrVoidDeferred | undefined = undefined;\n  transformAlgorithm: ((chunk: I) => Promise<void>) | undefined = undefined;\n  flushAlgorithm: (() => Promise<void>) | undefined = undefined;\n  cancelAlgorithm: ((reason: unknown) => Promise<void>) | undefined = undefined;\n  finishPromise: Promise<void> | undefined = undefined;\n}\n\nclass __TsrTransformStream<I, O> {\n  _state: __TsrTransformState<I, O>;\n  _controller: __TsrTransformStreamDefaultController<O>;\n\n  constructor(transformer: __TsrTransformer<I, O> = {}, writableStrategy: __TsrQueuingStrategy<I> = {},\n      readableStrategy: __TsrQueuingStrategy<O> = {}) {\n    const readableHighWaterMark = __tsrHighWaterMark(readableStrategy.highWaterMark, 0);\n    const readableSize = readableStrategy.size;\n    const writableHighWaterMark = __tsrHighWaterMark(writableStrategy.highWaterMark, 1);\n    const writableSize = writableStrategy.size;\n    const startPromise = new __TsrVoidDeferred();\n    const state = new __TsrTransformState<I, O>();\n    state.writable = __tsrCreateWritableStream<I>((): Promise<void> => startPromise.promise,\n      (chunk: I) => __tsrTransformStreamDefaultSinkWriteAlgorithm<I, O>(state, chunk),\n      () => __tsrTransformStreamDefaultSinkCloseAlgorithm<I, O>(state),\n      (reason: unknown) => __tsrTransformStreamDefaultSinkAbortAlgorithm<I, O>(state, reason),\n      writableHighWaterMark, writableSize);\n    const readable = __tsrCreateReadableStream<O>((): Promise<void> => startPromise.promise,\n      () => __tsrTransformStreamDefaultSourcePullAlgorithm<I, O>(state),\n      (reason: unknown) => __tsrTransformStreamDefaultSourceCancelAlgorithm<I, O>(state, reason),\n      readableHighWaterMark, readableSize);\n    state.readable = readable;\n    __tsrTransformStreamSetBackpressure<I, O>(state, true);\n    const controller = new __TsrTransformStreamDefaultController<O>(readable,\n      (error: unknown) => __tsrTransformStreamError<I, O>(state, error),\n      () => __tsrTransformStreamDefaultControllerTerminate<I, O>(state),\n      (chunk: O) => __tsrTransformStreamDefaultControllerEnqueue<I, O>(state, chunk));\n    this._state = state;\n    this._controller = controller;\n    const transformSync = transformer.transformSync;\n    const transformAsync = transformer.transformAsync;\n    const flushSync = transformer.flushSync;\n    const flushAsync = transformer.flushAsync;\n    const cancelSync = transformer.cancelSync;\n    const cancelAsync = transformer.cancelAsync;\n    if (transformAsync !== undefined) state.transformAlgorithm = (chunk: I): Promise<void> => __tsrPromiseCall(() => transformAsync(chunk, controller));\n    else if (transformSync !== undefined) state.transformAlgorithm = (chunk: I): Promise<void> => __tsrVoidCall(() => transformSync(chunk, controller));\n    if (flushAsync !== undefined) state.flushAlgorithm = (): Promise<void> => __tsrPromiseCall(() => flushAsync(controller));\n    else if (flushSync !== undefined) state.flushAlgorithm = (): Promise<void> => __tsrVoidCall(() => flushSync(controller));\n    else state.flushAlgorithm = (): Promise<void> => __tsrVoidCall(() => {});\n    if (cancelAsync !== undefined) state.cancelAlgorithm = (reason: unknown): Promise<void> => __tsrPromiseCall(() => cancelAsync(reason));\n    else if (cancelSync !== undefined) state.cancelAlgorithm = (reason: unknown): Promise<void> => __tsrVoidCall(() => cancelSync(reason));\n    else state.cancelAlgorithm = (): Promise<void> => __tsrVoidCall(() => {});\n    const startAsync = transformer.startAsync;\n    const startSync = transformer.startSync;\n    if (startAsync !== undefined) {\n      startPromise.resolveWith(startAsync(controller));\n    } else {\n      if (startSync !== undefined) startSync(controller);\n      startPromise.resolve();\n    }\n  }\n\n  get readable(): __TsrReadableStream<O> {\n    return this._state.readable!;\n  }\n\n  get writable(): __TsrWritableStream<I> {\n    return this._state.writable!;\n  }\n}\n\nclass __TsrTransformStreamDefaultController<O> {\n  _readable: __TsrReadableStream<O>;\n  _error: (error: unknown) => void;\n  _terminate: () => void;\n  _enqueue: (chunk: O) => void;\n  constructor(readable: __TsrReadableStream<O>, error: (error: unknown) => void, terminate: () => void,\n      enqueue: (chunk: O) => void) {\n    this._readable = readable;\n    this._error = error;\n    this._terminate = terminate;\n    this._enqueue = enqueue;\n  }\n\n  get desiredSize(): number | null {\n    return __tsrReadableStreamDefaultControllerGetDesiredSize<O>(this._readable._controller);\n  }\n\n  enqueue(chunk: O): void {\n    this._enqueue(chunk);\n  }\n\n  error(reason: unknown = undefined): void {\n    this._error(reason);\n  }\n\n  terminate(): void {\n    this._terminate();\n  }\n}\n\nfunction __tsrTransformStreamError<I, O>(stream: __TsrTransformState<I, O>, error: unknown): void {\n  __tsrReadableStreamDefaultControllerError<O>(stream.readable!._controller, error);\n  __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream, error);\n}\n\nfunction __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream: __TsrTransformState<I, O>, error: unknown): void {\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  __tsrWritableStreamDefaultControllerErrorIfNeeded<I>(stream.writable!._controller, error);\n  __tsrTransformStreamUnblockWrite<I, O>(stream);\n}\n\nfunction __tsrTransformStreamUnblockWrite<I, O>(stream: __TsrTransformState<I, O>): void {\n  if (stream.backpressure) __tsrTransformStreamSetBackpressure<I, O>(stream, false);\n}\n\nfunction __tsrTransformStreamSetBackpressure<I, O>(stream: __TsrTransformState<I, O>, backpressure: boolean): void {\n  const change = stream.backpressureChange;\n  if (change !== undefined) change.resolve();\n  stream.backpressureChange = new __TsrVoidDeferred();\n  stream.backpressure = backpressure;\n}\n\nfunction __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream: __TsrTransformState<I, O>): void {\n  stream.transformAlgorithm = undefined;\n  stream.flushAlgorithm = undefined;\n  stream.cancelAlgorithm = undefined;\n}\n\nfunction __tsrTransformStreamDefaultControllerEnqueue<I, O>(stream: __TsrTransformState<I, O>, chunk: O): void {\n  const readable = stream.readable!;\n  const readableController = readable._controller;\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<O>(readableController)) {\n    throw __tsrStateError('Unable to enqueue');\n  }\n  try {\n    __tsrReadableStreamDefaultControllerEnqueue<O>(readableController, chunk);\n  } catch (error) {\n    __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream, error);\n    throw readable._storedError;\n  }\n  const backpressure = __tsrReadableStreamDefaultControllerHasBackpressure<O>(readableController);\n  if (backpressure !== stream.backpressure) __tsrTransformStreamSetBackpressure<I, O>(stream, true);\n}\n\nfunction __tsrTransformStreamDefaultControllerError<I, O>(stream: __TsrTransformState<I, O>, error: unknown): void {\n  __tsrTransformStreamError<I, O>(stream, error);\n}\n\nasync function __tsrTransformStreamDefaultControllerPerformTransform<I, O>(stream: __TsrTransformState<I, O>,\n    chunk: I): Promise<void> {\n  try {\n    const transform = stream.transformAlgorithm;\n    if (transform !== undefined) return await transform(chunk);\n  } catch (error) {\n    __tsrTransformStreamError<I, O>(stream, error);\n    throw error;\n  }\n}\n\nfunction __tsrTransformStreamDefaultControllerTerminate<I, O>(stream: __TsrTransformState<I, O>): void {\n  __tsrReadableStreamDefaultControllerClose<O>(stream.readable!._controller);\n  __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream, __tsrStateError('TransformStream has been terminated'));\n}\n\nfunction __tsrTransformStreamDefaultSinkWriteAlgorithm<I, O>(stream: __TsrTransformState<I, O>, chunk: I): Promise<void> {\n  const change = stream.backpressureChange;\n  if (stream.backpressure && change !== undefined) {\n    return change.promise.then(() => {\n      const writable = stream.writable!;\n      if (writable._state === 'erroring') throw writable._storedError;\n      return __tsrTransformStreamDefaultControllerPerformTransform<I, O>(stream, chunk);\n    });\n  }\n  return __tsrTransformStreamDefaultControllerPerformTransform<I, O>(stream, chunk);\n}\n\nasync function __tsrTransformStreamDefaultSinkAbortAlgorithm<I, O>(stream: __TsrTransformState<I, O>,\n    reason: unknown): Promise<void> {\n  const finish = stream.finishPromise;\n  if (finish !== undefined) return finish;\n  const readable = stream.readable!;\n  const deferred = new __TsrVoidDeferred();\n  stream.finishPromise = deferred.promise;\n  const cancel = stream.cancelAlgorithm;\n  const cancelPromise = cancel !== undefined ? cancel(reason) : Promise.resolve();\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  cancelPromise.then(() => {\n    if (readable._state === 'errored') deferred.reject(readable._storedError);\n    else {\n      __tsrReadableStreamDefaultControllerError<O>(readable._controller, reason);\n      deferred.resolve();\n    }\n  }, (error: unknown) => {\n    __tsrReadableStreamDefaultControllerError<O>(readable._controller, error);\n    deferred.reject(error);\n  });\n  return deferred.promise;\n}\n\nfunction __tsrTransformStreamDefaultSinkCloseAlgorithm<I, O>(stream: __TsrTransformState<I, O>): Promise<void> {\n  const finish = stream.finishPromise;\n  if (finish !== undefined) return finish;\n  const readable = stream.readable!;\n  const deferred = new __TsrVoidDeferred();\n  stream.finishPromise = deferred.promise;\n  const flush = stream.flushAlgorithm;\n  const flushPromise = flush !== undefined ? flush() : Promise.resolve();\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  flushPromise.then(() => {\n    if (readable._state === 'errored') deferred.reject(readable._storedError);\n    else {\n      __tsrReadableStreamDefaultControllerClose<O>(readable._controller);\n      deferred.resolve();\n    }\n  }, (error: unknown) => {\n    __tsrReadableStreamDefaultControllerError<O>(readable._controller, error);\n    deferred.reject(error);\n  });\n  return deferred.promise;\n}\n\nfunction __tsrTransformStreamDefaultSourcePullAlgorithm<I, O>(stream: __TsrTransformState<I, O>): Promise<void> {\n  __tsrTransformStreamSetBackpressure<I, O>(stream, false);\n  const change = stream.backpressureChange;\n  return change !== undefined ? change.promise : Promise.resolve();\n}\n\nfunction __tsrTransformStreamDefaultSourceCancelAlgorithm<I, O>(stream: __TsrTransformState<I, O>,\n    reason: unknown): Promise<void> {\n  const finish = stream.finishPromise;\n  if (finish !== undefined) return finish;\n  const writable = stream.writable!;\n  const deferred = new __TsrVoidDeferred();\n  stream.finishPromise = deferred.promise;\n  const cancel = stream.cancelAlgorithm;\n  const cancelPromise = cancel !== undefined ? cancel(reason) : Promise.resolve();\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  cancelPromise.then(() => {\n    if (writable._state === 'errored') deferred.reject(writable._storedError);\n    else {\n      __tsrWritableStreamDefaultControllerErrorIfNeeded<I>(writable._controller, reason);\n      __tsrTransformStreamUnblockWrite<I, O>(stream);\n      deferred.resolve();\n    }\n  }, (error: unknown) => {\n    __tsrWritableStreamDefaultControllerErrorIfNeeded<I>(writable._controller, error);\n    __tsrTransformStreamUnblockWrite<I, O>(stream);\n    deferred.reject(error);\n  });\n  return deferred.promise;\n}\n\n// `DecompressionStream`: Node.js's zlib stream behind a readable and a writable side. The\n// inflater (native/src/host/zlib.rs) decodes each write in Node.js's passes, so the chunks are\n// Node.js's; a write is decoded in a later turn of the event loop, as Node.js's thread pool does.\ndeclare function __tsrInflaterOpen(format: number): number;\ndeclare function __tsrInflaterWrite(inflater: number, chunk: Uint8Array): number;\ndeclare function __tsrInflaterFinish(inflater: number): number;\ndeclare function __tsrInflaterChunk(inflater: number): Uint8Array;\ndeclare function __tsrInflaterClose(inflater: number): void;\n\nfunction __tsrInflaterTurn(): Promise<void> {\n  return new Promise<void>((resolve) => { setImmediate(() => resolve()); });\n}\n\nasync function __tsrInflaterWriteChunk(inflater: number, chunk: Uint8Array,\n    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {\n  await __tsrInflaterTurn();\n  // Node.js's zlib stream reports an error from the data by erroring both sides; the write\n  // itself succeeds.\n  let count = 0;\n  try {\n    count = __tsrInflaterWrite(inflater, chunk);\n  } catch (error) {\n    // The passes before the error still pushed their chunks.\n    for (;;) {\n      const chunk = __tsrInflaterChunk(inflater);\n      if (!chunk.length) break;\n      controller.enqueue(chunk);\n    }\n    __tsrInflaterClose(inflater);\n    controller.error(error);\n    return;\n  }\n  for (let i = 0; i < count; i++) controller.enqueue(__tsrInflaterChunk(inflater));\n}\n\nasync function __tsrInflaterFlush(inflater: number,\n    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {\n  await __tsrInflaterTurn();\n  let count = 0;\n  try {\n    count = __tsrInflaterFinish(inflater);\n  } finally {\n    // (An error ends the stream: its inflater is no longer needed.)\n    for (let i = 0; i < count; i++) controller.enqueue(__tsrInflaterChunk(inflater));\n    __tsrInflaterClose(inflater);\n  }\n}\n\n// A format computed at run time (of a union of the formats): the inflater's mode.\nfunction __tsrDecompressionFormat(format: string): number {\n  return format === 'deflate' ? 0 : format === 'deflate-raw' ? 1 : 2;\n}\n\nclass __TsrDecompressionStream {\n  _transform: __TsrTransformStream<Uint8Array, Uint8Array>;\n  constructor(format: number) {\n    const inflater = __tsrInflaterOpen(format);\n    // Node.js's adapters: the writable side counts chunks up to the zlib stream's 16 KiB\n    // high water mark, the readable side counts bytes up to it.\n    this._transform = new __TsrTransformStream<Uint8Array, Uint8Array>({\n      transformAsync: (chunk: Uint8Array, controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>\n        __tsrInflaterWriteChunk(inflater, chunk.slice(), controller),\n      flushAsync: (controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>\n        __tsrInflaterFlush(inflater, controller),\n      cancelSync: (reason: unknown): void => { __tsrInflaterClose(inflater); },\n    }, { highWaterMark: 16384 }, { highWaterMark: 16384, size: (chunk: Uint8Array): number => chunk.byteLength });\n  }\n\n  get readable(): __TsrReadableStream<Uint8Array> {\n    return this._transform.readable;\n  }\n\n  get writable(): __TsrWritableStream<Uint8Array> {\n    return this._transform.writable;\n  }\n}\n".replace(/^(?:\/\/[^\n]*\n)+/u, "");
+var RUNTIME = "// The WHATWG streams runtime the compiler adds to a program that constructs streams (see\n// src/streams.mjs and docs/language/host-apis.md#streams). It is compiled with the program, so it\n// is ordinary TypeScript the compiler supports; each function follows its counterpart in\n// Node.js's lib/internal/webstreams (readablestream.js, writablestream.js, transformstream.js),\n// with the same promises, reactions and microtasks in the same order, so the program sees\n// Node.js's job ordering. The program's underlying sources, sinks and transformers reach it in\n// a canonical shape (`startSync`/`startAsync`, ...) the rewrite makes from the object literal\n// written in the constructor call: a synchronous callback and one returning a promise settle\n// after different numbers of jobs.\n//\n// The names below are the ones the rewrite substitutes for the standard library's.\n\nclass __TsrDeferred<T> {\n  promise: Promise<T> = new Promise<T>(() => {});\n  resolve: (value: T) => void = () => {};\n  reject: (reason: unknown) => void = () => {};\n  pending = true;\n  constructor() {\n    const self: __TsrDeferred<T> = this;\n    this.promise = new Promise<T>((resolve, reject) => {\n      self.resolve = (value: T) => { self.pending = false; resolve(value); };\n      self.reject = (reason: unknown) => { self.pending = false; reject(reason); };\n    });\n  }\n}\n\nclass __TsrVoidDeferred {\n  promise: Promise<void> = Promise.resolve();\n  resolve: () => void = () => {};\n  // Resolving with a promise: the deferred follows it (two jobs after it settles).\n  resolveWith: (value: Promise<void>) => void = () => {};\n  reject: (reason: unknown) => void = () => {};\n  // Node.js tests a promise's state (`isPromisePending`) or whether it has resolving functions.\n  pending = true;\n  constructor(settled = false, reason: unknown = undefined, rejected = false) {\n    if (settled) {\n      this.pending = false;\n      this.promise = rejected ? Promise.reject(reason) : Promise.resolve();\n    } else {\n      const self: __TsrVoidDeferred = this;\n      this.promise = new Promise<void>((resolve, reject) => {\n        self.resolve = () => { self.pending = false; resolve(); };\n        self.resolveWith = (value: Promise<void>) => { self.pending = false; resolve(value); };\n        self.reject = (reason: unknown) => { self.pending = false; reject(reason); };\n      });\n    }\n  }\n}\n\n// An async function returning the promise `call` returns (createPromiseCallback): the result\n// follows it, two jobs after it settles; a throw rejects.\nfunction __tsrPromiseCall(call: () => Promise<void>): Promise<void> {\n  return new Promise<void>(resolve => resolve(call()));\n}\n\n// An async function calling the synchronous `call`.\nfunction __tsrVoidCall(call: () => void): Promise<void> {\n  return new Promise<void>(resolve => {\n    call();\n    resolve();\n  });\n}\n\n// setPromiseHandled: a reaction that marks the promise handled (Node.js adds one).\nfunction __tsrHandled(promise: Promise<void>): void {\n  promise.then(() => {}, () => {});\n}\n\n// Node.js's internal errors: the compiler gives an error built in a function named\n// `__tsrError_<code>` that code (`TypeError [ERR_INVALID_STATE]: ...` as a string).\nfunction __tsrError_ERR_INVALID_STATE(message: string): TypeError {\n  return new TypeError('Invalid state: ' + message);\n}\n\nfunction __tsrError_ERR_INVALID_ARG_VALUE(name: string, value: number): RangeError {\n  // (`util.inspect` of a number, as Node.js shows it.)\n  const shown = value === 0 && 1 / value < 0 ? '-0' : String(value);\n  return new RangeError(`The ${name} is invalid. Received ${shown}`);\n}\n\nfunction __tsrStateError(message: string): TypeError {\n  return __tsrError_ERR_INVALID_STATE(message);\n}\n\nfunction __tsrHighWaterMark(value: number | undefined, fallback: number): number {\n  if (value === undefined) return fallback;\n  const number = +value;\n  if (Number.isNaN(number) || number < 0) {\n    throw __tsrError_ERR_INVALID_ARG_VALUE(\"property 'strategy.highWaterMark'\", number);\n  }\n  return number;\n}\n\ninterface __TsrQueuingStrategy<T> {\n  highWaterMark?: number;\n  size?: (chunk: T) => number;\n}\n\nclass __TsrQueueEntry<T> {\n  value: T;\n  size: number;\n  close: boolean;\n  constructor(value: T, size: number, close: boolean) {\n    this.value = value;\n    this.size = size;\n    this.close = close;\n  }\n}\n\nfunction __tsrChunkSize(size: number): number {\n  const number = +size;\n  if (Number.isNaN(number) || number < 0 || number === Infinity) {\n    throw __tsrError_ERR_INVALID_ARG_VALUE(\"argument 'size'\", number);\n  }\n  return number;\n}\n\ntype __TsrReadResult<T> = { value: T; done: false } | { value: undefined; done: true };\n\nclass __TsrReadRequest<T> {\n  chunk: (value: T) => void;\n  close: () => void;\n  error: (reason: unknown) => void;\n  constructor(chunk: (value: T) => void, close: () => void, error: (reason: unknown) => void) {\n    this.chunk = chunk;\n    this.close = close;\n    this.error = error;\n  }\n}\n\ninterface __TsrUnderlyingSource<T> {\n  // A byte stream (`type: 'bytes'`) read by default readers: Node.js's ReadableByteStreamController\n  // then runs the default controller's steps (no pull-into descriptors exist without a BYOB reader\n  // or autoAllocateChunkSize), with a high water mark of 0 by default, the queue measured in bytes\n  // (the rewrite passes the byte length as the strategy's size) and its own state errors.\n  bytes?: boolean;\n  startSync?: (controller: __TsrReadableStreamDefaultController<T>) => void;\n  startAsync?: (controller: __TsrReadableStreamDefaultController<T>) => Promise<void>;\n  pullSync?: (controller: __TsrReadableStreamDefaultController<T>) => void;\n  pullAsync?: (controller: __TsrReadableStreamDefaultController<T>) => Promise<void>;\n  cancelSync?: (reason: unknown) => void;\n  cancelAsync?: (reason: unknown) => Promise<void>;\n}\n\ninterface __TsrPipeOptions {\n  preventClose?: boolean;\n  preventAbort?: boolean;\n  preventCancel?: boolean;\n  signal?: AbortSignal;\n}\n\ninterface __TsrReadableWritablePair<T, W> {\n  readable: __TsrReadableStream<T>;\n  writable: __TsrWritableStream<W>;\n}\n\nclass __TsrReadableStream<T> {\n  _state: 'readable' | 'closed' | 'errored' = 'readable';\n  _disturbed = false;\n  _reader: __TsrReadableStreamDefaultReader<T> | undefined = undefined;\n  _storedError: unknown = undefined;\n  _controllerSlot: __TsrReadableStreamDefaultController<T> | undefined = undefined;\n\n  constructor(source: __TsrUnderlyingSource<T> = {}, strategy: __TsrQueuingStrategy<T> = {}) {\n    const size = strategy.size;\n    const bytes = source.bytes === true;\n    const highWaterMark = __tsrHighWaterMark(strategy.highWaterMark, bytes ? 0 : 1);\n    const controller = this._controller;\n    controller._bytes = bytes;\n    controller._highWaterMark = highWaterMark;\n    controller._sizeAlgorithm = size;\n    const pullSync = source.pullSync;\n    const pullAsync = source.pullAsync;\n    const cancelSync = source.cancelSync;\n    const cancelAsync = source.cancelAsync;\n    // createPromiseCallback: an async function calling the callback.\n    if (pullAsync !== undefined) controller._pullAlgorithm = (): Promise<void> => __tsrPromiseCall(() => pullAsync(controller));\n    else if (pullSync !== undefined) controller._pullAlgorithm = (): Promise<void> => __tsrVoidCall(() => pullSync(controller));\n    if (cancelAsync !== undefined) controller._cancelAlgorithm = (reason: unknown): Promise<void> => __tsrPromiseCall(() => cancelAsync(reason));\n    else if (cancelSync !== undefined) controller._cancelAlgorithm = (reason: unknown): Promise<void> => __tsrVoidCall(() => cancelSync(reason));\n    const startAsync = source.startAsync;\n    const startSync = source.startSync;\n    let started: Promise<void>;\n    if (startAsync !== undefined) {\n      const result = startAsync(controller);\n      started = new Promise<void>(resolve => resolve(result));\n    } else {\n      if (startSync !== undefined) startSync(controller);\n      started = new Promise<void>(resolve => resolve());\n    }\n    controller._start(started);\n  }\n\n  get _controller(): __TsrReadableStreamDefaultController<T> {\n    let controller = this._controllerSlot;\n    if (controller === undefined) {\n      controller = new __TsrReadableStreamDefaultController<T>(this);\n      this._controllerSlot = controller;\n    }\n    return controller;\n  }\n\n  get locked(): boolean {\n    return this._reader !== undefined;\n  }\n\n  cancel(reason: unknown = undefined): Promise<void> {\n    if (this._reader !== undefined) return Promise.reject(__tsrStateError('ReadableStream is locked'));\n    return __tsrReadableStreamCancel(this, reason);\n  }\n\n  getReader(): __TsrReadableStreamDefaultReader<T> {\n    return new __TsrReadableStreamDefaultReader<T>(this);\n  }\n\n  _pipeThroughStream<O>(transform: __TsrTransformStream<T, O>, options: __TsrPipeOptions = {}): __TsrReadableStream<O> {\n    return this.pipeThrough<O>({ readable: transform.readable, writable: transform.writable }, options);\n  }\n\n  pipeThrough<O>(transform: __TsrReadableWritablePair<O, T>, options: __TsrPipeOptions = {}): __TsrReadableStream<O> {\n    const readable = transform.readable;\n    const writable = transform.writable;\n    const preventAbort = options.preventAbort;\n    const preventCancel = options.preventCancel;\n    const preventClose = options.preventClose;\n    const signal = options.signal;\n    if (this._reader !== undefined) throw __tsrStateError('The ReadableStream is locked');\n    if (writable._writer !== undefined) throw __tsrStateError('The WritableStream is locked');\n    const promise = __tsrReadableStreamPipeTo<T>(this, writable, preventClose === true, preventAbort === true,\n      preventCancel === true, signal);\n    __tsrHandled(promise);\n    return readable;\n  }\n\n  pipeTo(destination: __TsrWritableStream<T>, options: __TsrPipeOptions = {}): Promise<void> {\n    const preventAbort = options.preventAbort;\n    const preventCancel = options.preventCancel;\n    const preventClose = options.preventClose;\n    const signal = options.signal;\n    if (this._reader !== undefined) return Promise.reject(__tsrStateError('The ReadableStream is locked'));\n    if (destination._writer !== undefined) return Promise.reject(__tsrStateError('The WritableStream is locked'));\n    return __tsrReadableStreamPipeTo<T>(this, destination, preventClose === true, preventAbort === true,\n      preventCancel === true, signal);\n  }\n\n  tee(): [__TsrReadableStream<T>, __TsrReadableStream<T>] {\n    return __tsrReadableStreamTee<T>(this);\n  }\n\n  values(options: { preventCancel?: boolean } = {}): __TsrReadableStreamAsyncIterator<T> {\n    const preventCancel = options.preventCancel === true;\n    return new __TsrReadableStreamAsyncIterator<T>(new __TsrReadableStreamDefaultReader<T>(this), preventCancel);\n  }\n\n  [Symbol.asyncIterator](): __TsrReadableStreamAsyncIterator<T> {\n    return this.values();\n  }\n}\n\n// createReadableStream: a stream of algorithms rather than a source (tee, transform).\nfunction __tsrCreateReadableStream<T>(start: () => Promise<void> | undefined, pull: () => Promise<void>,\n    cancel: (reason: unknown) => Promise<void>, highWaterMark: number,\n    size: ((chunk: T) => number) | undefined): __TsrReadableStream<T> {\n  const stream = new __TsrReadableStream<T>({ startSync: (controller: __TsrReadableStreamDefaultController<T>) => {\n    controller._pullAlgorithm = pull;\n    controller._cancelAlgorithm = cancel;\n    controller._startResult = start();\n  } }, size === undefined ? { highWaterMark } : { highWaterMark, size });\n  return stream;\n}\n\n// ReadableStream.from(asyncGenerator) (readableStreamFromIterable): a stream pulling the\n// generator. Cancelling returns it with undefined rather than the reason, which a generator\n// cannot observe (but for a reason that is a promise, which Node.js's generator awaits).\nfunction __tsrReadableStreamFrom<T>(iterator: AsyncGenerator<T, unknown, undefined>): __TsrReadableStream<T> {\n  const streams: __TsrReadableStream<T>[] = [];\n  const stream = __tsrCreateReadableStream<T>(() => undefined,\n    (): Promise<void> => __tsrPromiseCall(() => iterator.next().then((result: IteratorResult<T, unknown>) => {\n      const controller = streams[0]!._controller;\n      if (result.done) __tsrReadableStreamDefaultControllerClose<T>(controller);\n      else __tsrReadableStreamDefaultControllerEnqueue<T>(controller, result.value);\n    })),\n    (reason: unknown): Promise<void> => __tsrPromiseCall(() => iterator.return(undefined).then(() => {})), 0, undefined);\n  streams.push(stream);\n  return stream;\n}\n\nclass __TsrReadableStreamDefaultReader<T> {\n  _stream: __TsrReadableStream<T> | undefined = undefined;\n  _readRequests: __TsrReadRequest<T>[] = [];\n  _close: __TsrVoidDeferred = new __TsrVoidDeferred(true);\n\n  constructor(stream: __TsrReadableStream<T>) {\n    if (stream._reader !== undefined) throw __tsrStateError('ReadableStream is locked');\n    this._stream = stream;\n    stream._reader = this;\n    if (stream._state === 'readable') this._close = new __TsrVoidDeferred();\n    else if (stream._state === 'closed') this._close = new __TsrVoidDeferred(true);\n    else {\n      this._close = new __TsrVoidDeferred(true, stream._storedError, true);\n      __tsrHandled(this._close.promise);\n    }\n  }\n\n  read(): Promise<__TsrReadResult<T>> {\n    if (this._stream === undefined) return Promise.reject(__tsrStateError('The reader is not attached to a stream'));\n    const deferred = new __TsrDeferred<__TsrReadResult<T>>();\n    __tsrReadableStreamDefaultReaderRead<T>(this, new __TsrReadRequest<T>(\n      (value: T) => deferred.resolve({ value: value, done: false }),\n      () => deferred.resolve({ value: undefined, done: true }),\n      (reason: unknown) => deferred.reject(reason)));\n    return deferred.promise;\n  }\n\n  releaseLock(): void {\n    if (this._stream === undefined) return;\n    __tsrReadableStreamDefaultReaderRelease<T>(this);\n  }\n\n  get closed(): Promise<void> {\n    return this._close.promise;\n  }\n\n  cancel(reason: unknown = undefined): Promise<void> {\n    const stream = this._stream;\n    if (stream === undefined) return Promise.reject(__tsrStateError('The reader is not attached to a stream'));\n    return __tsrReadableStreamCancel<T>(stream, reason);\n  }\n}\n\nclass __TsrReadableStreamAsyncIterator<T> {\n  _reader: __TsrReadableStreamDefaultReader<T>;\n  _preventCancel: boolean;\n  _done = false;\n  _current: Promise<IteratorResult<T, undefined>> | undefined = undefined;\n  _started = false;\n\n  constructor(reader: __TsrReadableStreamDefaultReader<T>, preventCancel: boolean) {\n    this._reader = reader;\n    this._preventCancel = preventCancel;\n  }\n\n  _nextSteps(): Promise<IteratorResult<T, undefined>> {\n    if (this._done) return Promise.resolve<IteratorResult<T, undefined>>({ done: true, value: undefined });\n    if (this._reader._stream === undefined) {\n      return Promise.reject(__tsrStateError('The reader is not bound to a ReadableStream'));\n    }\n    const deferred = new __TsrDeferred<IteratorResult<T, undefined>>();\n    const self: __TsrReadableStreamAsyncIterator<T> = this;\n    __tsrReadableStreamDefaultReaderRead<T>(this._reader, new __TsrReadRequest<T>(\n      (value: T) => {\n        self._current = undefined;\n        deferred.resolve({ value: value, done: false });\n      },\n      () => {\n        self._current = undefined;\n        self._done = true;\n        __tsrReadableStreamReaderGenericRelease<T>(self._reader);\n        deferred.resolve({ done: true, value: undefined });\n      },\n      (reason: unknown) => {\n        self._current = undefined;\n        self._done = true;\n        __tsrReadableStreamReaderGenericRelease<T>(self._reader);\n        deferred.reject(reason);\n      }));\n    return deferred.promise;\n  }\n\n  async _returnSteps(): Promise<IteratorResult<T, undefined>> {\n    if (this._done) return { done: true, value: undefined };\n    this._done = true;\n    const reader = this._reader;\n    if (reader._stream === undefined) throw __tsrStateError('The reader is not bound to a ReadableStream');\n    if (!this._preventCancel) {\n      const result = __tsrReadableStreamCancel<T>(reader._stream, undefined);\n      __tsrReadableStreamReaderGenericRelease<T>(reader);\n      await result;\n      return { done: true, value: undefined };\n    }\n    __tsrReadableStreamReaderGenericRelease<T>(reader);\n    return { done: true, value: undefined };\n  }\n\n  next(): Promise<IteratorResult<T, undefined>> {\n    // Node.js delays the first read by a job.\n    if (!this._started) {\n      this._current = Promise.resolve<IteratorResult<T, undefined>>({ done: true, value: undefined });\n      this._started = true;\n    }\n    const current = this._current;\n    const next = current !== undefined\n      ? current.then(() => this._nextSteps(), () => this._nextSteps())\n      : this._nextSteps();\n    this._current = next;\n    return next;\n  }\n\n  return(): Promise<IteratorResult<T, undefined>> {\n    this._started = true;\n    const current = this._current;\n    const next = current !== undefined\n      ? current.then(() => this._returnSteps(), () => this._returnSteps())\n      : this._returnSteps();\n    this._current = next;\n    return next;\n  }\n\n  [Symbol.asyncIterator](): __TsrReadableStreamAsyncIterator<T> {\n    return this;\n  }\n}\n\nclass __TsrReadableStreamDefaultController<T> {\n  _stream: __TsrReadableStream<T>;\n  _queue: __TsrQueueEntry<T>[] = [];\n  _queueTotalSize = 0;\n  _started = false;\n  _closeRequested = false;\n  _pullAgain = false;\n  _pulling = false;\n  _highWaterMark = 1;\n  _sizeAlgorithm: ((chunk: T) => number) | undefined = undefined;\n  _pullAlgorithm: (() => Promise<void>) | undefined = undefined;\n  _cancelAlgorithm: ((reason: unknown) => Promise<void>) | undefined = undefined;\n  // A byte stream's controller (ReadableByteStreamController).\n  _bytes = false;\n  // The start result of a stream made of algorithms (`__tsrCreateReadableStream`).\n  _startResult: Promise<void> | undefined = undefined;\n\n  constructor(stream: __TsrReadableStream<T>) {\n    this._stream = stream;\n  }\n\n  _start(started: Promise<void>): void {\n    const result = this._startResult;\n    const promise = result !== undefined ? new Promise<void>(resolve => resolve(result)) : started;\n    promise.then(() => {\n      this._started = true;\n      __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(this);\n    }, (error: unknown) => __tsrReadableStreamDefaultControllerError<T>(this, error));\n  }\n\n  get desiredSize(): number | null {\n    return __tsrReadableStreamDefaultControllerGetDesiredSize<T>(this);\n  }\n\n  close(): void {\n    if (this._bytes) __tsrReadableByteStreamControllerCheck<T>(this);\n    if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(this)) {\n      throw __tsrStateError('Controller is already closed');\n    }\n    __tsrReadableStreamDefaultControllerClose<T>(this);\n  }\n\n  enqueue(chunk: T): void {\n    if (this._bytes) {\n      // The size is the chunk's byte length.\n      const size = this._sizeAlgorithm;\n      if (size !== undefined && size(chunk) === 0) throw __tsrStateError('chunk ArrayBuffer is zero-length or detached');\n      __tsrReadableByteStreamControllerCheck<T>(this);\n    }\n    if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(this)) {\n      throw __tsrStateError('Controller is already closed');\n    }\n    __tsrReadableStreamDefaultControllerEnqueue<T>(this, chunk);\n  }\n\n  error(error: unknown = undefined): void {\n    __tsrReadableStreamDefaultControllerError<T>(this, error);\n  }\n}\n\n// ReadableByteStreamController's close and enqueue: their state errors.\nfunction __tsrReadableByteStreamControllerCheck<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  if (controller._closeRequested) throw __tsrStateError('Controller is already closed');\n  if (controller._stream._state !== 'readable') throw __tsrStateError('ReadableStream is already closed');\n}\n\n// The type the rewrite gives ReadableByteStreamController.\ntype __TsrReadableByteStreamController = __TsrReadableStreamDefaultController<Uint8Array>;\n\nfunction __tsrReadableStreamCancel<T>(stream: __TsrReadableStream<T>, reason: unknown): Promise<void> {\n  stream._disturbed = true;\n  if (stream._state === 'closed') return Promise.resolve();\n  if (stream._state === 'errored') return Promise.reject(stream._storedError);\n  __tsrReadableStreamClose<T>(stream);\n  const controller = stream._controller;\n  controller._queue = [];\n  controller._queueTotalSize = 0;\n  const cancel = controller._cancelAlgorithm;\n  const result = cancel !== undefined ? cancel(reason) : Promise.resolve();\n  __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n  return result.then(() => {});\n}\n\nfunction __tsrReadableStreamClose<T>(stream: __TsrReadableStream<T>): void {\n  stream._state = 'closed';\n  const reader = stream._reader;\n  if (reader === undefined) return;\n  reader._close.resolve();\n  const requests = reader._readRequests.slice();\n  reader._readRequests = [];\n  for (const request of requests) request.close();\n}\n\nfunction __tsrReadableStreamError<T>(stream: __TsrReadableStream<T>, error: unknown): void {\n  stream._state = 'errored';\n  stream._storedError = error;\n  const reader = stream._reader;\n  if (reader === undefined) return;\n  __tsrHandled(reader._close.promise);\n  reader._close.reject(error);\n  const requests = reader._readRequests.slice();\n  reader._readRequests = [];\n  for (const request of requests) request.error(error);\n}\n\nfunction __tsrReadableStreamDefaultReaderRelease<T>(reader: __TsrReadableStreamDefaultReader<T>): void {\n  __tsrReadableStreamReaderGenericRelease<T>(reader);\n  const error = __tsrStateError('Releasing reader');\n  const requests = reader._readRequests.slice();\n  reader._readRequests = [];\n  for (const request of requests) request.error(error);\n}\n\nfunction __tsrReadableStreamReaderGenericRelease<T>(reader: __TsrReadableStreamDefaultReader<T>): void {\n  const stream = reader._stream;\n  if (stream === undefined) return;\n  const released = __tsrStateError('Reader released');\n  if (stream._state === 'readable') reader._close.reject(released);\n  else reader._close = new __TsrVoidDeferred(true, released, true);\n  __tsrHandled(reader._close.promise);\n  stream._reader = undefined;\n  reader._stream = undefined;\n}\n\nfunction __tsrReadableStreamDefaultReaderRead<T>(reader: __TsrReadableStreamDefaultReader<T>,\n    request: __TsrReadRequest<T>): void {\n  const stream = reader._stream;\n  if (stream === undefined) return;\n  stream._disturbed = true;\n  if (stream._state === 'closed') request.close();\n  else if (stream._state === 'errored') request.error(stream._storedError);\n  else __tsrReadableStreamDefaultControllerPullSteps<T>(stream._controller, request);\n}\n\nfunction __tsrReadableStreamDefaultControllerClose<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller)) return;\n  // (A byte stream's controller closes an empty queue without marking the close requested.)\n  if (!controller._bytes || controller._queue.length) controller._closeRequested = true;\n  if (!controller._queue.length) {\n    __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n    __tsrReadableStreamClose<T>(controller._stream);\n  }\n}\n\nfunction __tsrReadableStreamDefaultControllerEnqueue<T>(controller: __TsrReadableStreamDefaultController<T>,\n    chunk: T): void {\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller)) return;\n  const stream = controller._stream;\n  const reader = stream._reader;\n  if (reader !== undefined && reader._readRequests.length) {\n    const request = reader._readRequests.shift();\n    if (request !== undefined) request.chunk(chunk);\n  } else {\n    try {\n      const size = controller._sizeAlgorithm;\n      const chunkSize = __tsrChunkSize(size !== undefined ? size(chunk) : 1);\n      controller._queue.push(new __TsrQueueEntry<T>(chunk, chunkSize, false));\n      controller._queueTotalSize += chunkSize;\n    } catch (error) {\n      __tsrReadableStreamDefaultControllerError<T>(controller, error);\n      throw error;\n    }\n  }\n  __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n}\n\nfunction __tsrReadableStreamDefaultControllerHasBackpressure<T>(controller: __TsrReadableStreamDefaultController<T>): boolean {\n  return !__tsrReadableStreamDefaultControllerShouldCallPull<T>(controller);\n}\n\nfunction __tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller: __TsrReadableStreamDefaultController<T>): boolean {\n  return !controller._closeRequested && controller._stream._state === 'readable';\n}\n\nfunction __tsrReadableStreamDefaultControllerGetDesiredSize<T>(controller: __TsrReadableStreamDefaultController<T>): number | null {\n  const state = controller._stream._state;\n  if (state === 'errored') return null;\n  if (state === 'closed') return 0;\n  return controller._highWaterMark - controller._queueTotalSize;\n}\n\nfunction __tsrReadableStreamDefaultControllerShouldCallPull<T>(controller: __TsrReadableStreamDefaultController<T>): boolean {\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<T>(controller) || !controller._started) return false;\n  const reader = controller._stream._reader;\n  if (reader !== undefined && reader._readRequests.length) return true;\n  return controller._highWaterMark - controller._queueTotalSize > 0;\n}\n\nfunction __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  if (!__tsrReadableStreamDefaultControllerShouldCallPull<T>(controller)) return;\n  if (controller._pulling) {\n    controller._pullAgain = true;\n    return;\n  }\n  controller._pulling = true;\n  const pull = controller._pullAlgorithm;\n  const result = pull !== undefined ? pull() : Promise.resolve();\n  result.then(() => {\n    controller._pulling = false;\n    if (controller._pullAgain) {\n      controller._pullAgain = false;\n      __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n    }\n  }, (error: unknown) => __tsrReadableStreamDefaultControllerError<T>(controller, error));\n}\n\nfunction __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller: __TsrReadableStreamDefaultController<T>): void {\n  controller._pullAlgorithm = undefined;\n  controller._cancelAlgorithm = undefined;\n  controller._sizeAlgorithm = undefined;\n}\n\nfunction __tsrReadableStreamDefaultControllerError<T>(controller: __TsrReadableStreamDefaultController<T>,\n    error: unknown): void {\n  const stream = controller._stream;\n  if (stream._state === 'readable') {\n    controller._queue = [];\n    controller._queueTotalSize = 0;\n    __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n    __tsrReadableStreamError<T>(stream, error);\n  }\n}\n\nfunction __tsrReadableStreamDefaultControllerPullSteps<T>(controller: __TsrReadableStreamDefaultController<T>,\n    request: __TsrReadRequest<T>): void {\n  const stream = controller._stream;\n  const entry = controller._queue.shift();\n  if (entry !== undefined) {\n    controller._queueTotalSize = Math.max(0, controller._queueTotalSize - entry.size);\n    if (controller._closeRequested && !controller._queue.length) {\n      __tsrReadableStreamDefaultControllerClearAlgorithms<T>(controller);\n      __tsrReadableStreamClose<T>(stream);\n    } else {\n      __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n    }\n    request.chunk(entry.value);\n    return;\n  }\n  const reader = stream._reader;\n  if (reader !== undefined) reader._readRequests.push(request);\n  __tsrReadableStreamDefaultControllerCallPullIfNeeded<T>(controller);\n}\n\nfunction __tsrReadableStreamTee<T>(stream: __TsrReadableStream<T>): [__TsrReadableStream<T>, __TsrReadableStream<T>] {\n  const tee = new __TsrTee<T>(stream, new __TsrReadableStreamDefaultReader<T>(stream));\n  const branch1 = __tsrCreateReadableStream<T>(() => undefined, () => tee.pull(), (reason: unknown) => tee.cancel1(reason), 1, undefined);\n  const branch2 = __tsrCreateReadableStream<T>(() => undefined, () => tee.pull(), (reason: unknown) => tee.cancel2(reason), 1, undefined);\n  tee.branch1 = branch1;\n  tee.branch2 = branch2;\n  tee.reader._close.promise.then(undefined, (error: unknown) => tee.errored(error));\n  return [branch1, branch2];\n}\n\nclass __TsrTee<T> {\n  stream: __TsrReadableStream<T>;\n  reader: __TsrReadableStreamDefaultReader<T>;\n  reading = false;\n  canceled1 = false;\n  canceled2 = false;\n  reason1: unknown = undefined;\n  reason2: unknown = undefined;\n  branch1: __TsrReadableStream<T> | undefined = undefined;\n  branch2: __TsrReadableStream<T> | undefined = undefined;\n  cancelPromise = new __TsrVoidDeferred();\n\n  constructor(stream: __TsrReadableStream<T>, reader: __TsrReadableStreamDefaultReader<T>) {\n    this.stream = stream;\n    this.reader = reader;\n  }\n\n  pull(): Promise<void> {\n    if (this.reading) return Promise.resolve();\n    this.reading = true;\n    const tee: __TsrTee<T> = this;\n    __tsrReadableStreamDefaultReaderRead<T>(this.reader, new __TsrReadRequest<T>(\n      (value: T) => queueMicrotask(() => tee.chunk(value)),\n      // The process.nextTick is Node.js's (nodejs/node#39758), not the specification's.\n      () => process.nextTick(() => tee.close()),\n      () => {\n        tee.reading = false;\n      }));\n    return Promise.resolve();\n  }\n\n  chunk(value: T): void {\n    this.reading = false;\n    const branch1 = this.branch1;\n    const branch2 = this.branch2;\n    if (!this.canceled1 && branch1 !== undefined) __tsrReadableStreamDefaultControllerEnqueue<T>(branch1._controller, value);\n    if (!this.canceled2 && branch2 !== undefined) __tsrReadableStreamDefaultControllerEnqueue<T>(branch2._controller, value);\n  }\n\n  close(): void {\n    this.reading = false;\n    const branch1 = this.branch1;\n    const branch2 = this.branch2;\n    if (!this.canceled1 && branch1 !== undefined) __tsrReadableStreamDefaultControllerClose<T>(branch1._controller);\n    if (!this.canceled2 && branch2 !== undefined) __tsrReadableStreamDefaultControllerClose<T>(branch2._controller);\n    if (!this.canceled1 || !this.canceled2) this.cancelPromise.resolve();\n  }\n\n  errored(error: unknown): void {\n    const branch1 = this.branch1;\n    const branch2 = this.branch2;\n    if (branch1 !== undefined) __tsrReadableStreamDefaultControllerError<T>(branch1._controller, error);\n    if (branch2 !== undefined) __tsrReadableStreamDefaultControllerError<T>(branch2._controller, error);\n    if (!this.canceled1 || !this.canceled2) this.cancelPromise.resolve();\n  }\n\n  cancelBoth(): void {\n    const composite: unknown[] = [this.reason1, this.reason2];\n    this.cancelPromise.resolveWith(__tsrReadableStreamCancel<T>(this.stream, composite));\n  }\n\n  cancel1(reason: unknown): Promise<void> {\n    this.canceled1 = true;\n    this.reason1 = reason;\n    if (this.canceled2) this.cancelBoth();\n    return this.cancelPromise.promise;\n  }\n\n  cancel2(reason: unknown): Promise<void> {\n    this.canceled2 = true;\n    this.reason2 = reason;\n    if (this.canceled1) this.cancelBoth();\n    return this.cancelPromise.promise;\n  }\n}\n\n// ---- WritableStream\n\ninterface __TsrUnderlyingSink<W> {\n  startSync?: (controller: __TsrWritableStreamDefaultController<W>) => void;\n  startAsync?: (controller: __TsrWritableStreamDefaultController<W>) => Promise<void>;\n  writeSync?: (chunk: W, controller: __TsrWritableStreamDefaultController<W>) => void;\n  writeAsync?: (chunk: W, controller: __TsrWritableStreamDefaultController<W>) => Promise<void>;\n  closeSync?: () => void;\n  closeAsync?: () => Promise<void>;\n  abortSync?: (reason: unknown) => void;\n  abortAsync?: (reason: unknown) => Promise<void>;\n}\n\n// A queued write (its processing, with the chunk) or the close sentinel.\nclass __TsrWriteEntry {\n  size: number;\n  close: boolean;\n  process: () => void;\n  constructor(size: number, close: boolean, process: () => void) {\n    this.size = size;\n    this.close = close;\n    this.process = process;\n  }\n}\n\nclass __TsrPendingAbort {\n  abort: __TsrVoidDeferred;\n  reason: unknown;\n  wasAlreadyErroring: boolean;\n  constructor(abort: __TsrVoidDeferred, reason: unknown, wasAlreadyErroring: boolean) {\n    this.abort = abort;\n    this.reason = reason;\n    this.wasAlreadyErroring = wasAlreadyErroring;\n  }\n}\n\nclass __TsrWritableStream<W> {\n  _state: 'writable' | 'erroring' | 'errored' | 'closed' = 'writable';\n  _storedError: unknown = undefined;\n  _writer: __TsrWritableStreamDefaultWriter<W> | undefined = undefined;\n  _backpressure = false;\n  _closeRequest: __TsrVoidDeferred | undefined = undefined;\n  _inFlightWriteRequest: __TsrVoidDeferred | undefined = undefined;\n  _inFlightCloseRequest: __TsrVoidDeferred | undefined = undefined;\n  _pendingAbortRequest: __TsrPendingAbort | undefined = undefined;\n  _writeRequests: __TsrVoidDeferred[] = [];\n  _controllerSlot: __TsrWritableStreamDefaultController<W> | undefined = undefined;\n\n  constructor(sink: __TsrUnderlyingSink<W> = {}, strategy: __TsrQueuingStrategy<W> = {}) {\n    const size = strategy.size;\n    const highWaterMark = __tsrHighWaterMark(strategy.highWaterMark, 1);\n    const controller = this._controller;\n    controller._highWaterMark = highWaterMark;\n    controller._sizeAlgorithm = size;\n    const writeSync = sink.writeSync;\n    const writeAsync = sink.writeAsync;\n    const closeSync = sink.closeSync;\n    const closeAsync = sink.closeAsync;\n    const abortSync = sink.abortSync;\n    const abortAsync = sink.abortAsync;\n    if (writeAsync !== undefined) controller._writeAlgorithm = (chunk: W): Promise<void> => __tsrPromiseCall(() => writeAsync(chunk, controller));\n    else if (writeSync !== undefined) controller._writeAlgorithm = (chunk: W): Promise<void> => __tsrVoidCall(() => writeSync(chunk, controller));\n    if (closeAsync !== undefined) controller._closeAlgorithm = (): Promise<void> => __tsrPromiseCall(() => closeAsync());\n    else if (closeSync !== undefined) controller._closeAlgorithm = (): Promise<void> => __tsrVoidCall(() => closeSync());\n    if (abortAsync !== undefined) controller._abortAlgorithm = (reason: unknown): Promise<void> => __tsrPromiseCall(() => abortAsync(reason));\n    else if (abortSync !== undefined) controller._abortAlgorithm = (reason: unknown): Promise<void> => __tsrVoidCall(() => abortSync(reason));\n    __tsrWritableStreamUpdateBackpressure<W>(this, __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller));\n    const startAsync = sink.startAsync;\n    const startSync = sink.startSync;\n    let started: Promise<void>;\n    if (startAsync !== undefined) {\n      const result = startAsync(controller);\n      started = new Promise<void>(resolve => resolve(result));\n    } else {\n      if (startSync !== undefined) startSync(controller);\n      started = new Promise<void>(resolve => resolve());\n    }\n    controller._start(started);\n  }\n\n  get _controller(): __TsrWritableStreamDefaultController<W> {\n    let controller = this._controllerSlot;\n    if (controller === undefined) {\n      controller = new __TsrWritableStreamDefaultController<W>(this);\n      this._controllerSlot = controller;\n    }\n    return controller;\n  }\n\n  get locked(): boolean {\n    return this._writer !== undefined;\n  }\n\n  abort(reason: unknown = undefined): Promise<void> {\n    if (this._writer !== undefined) return Promise.reject(__tsrStateError('WritableStream is locked'));\n    return __tsrWritableStreamAbort<W>(this, reason);\n  }\n\n  close(): Promise<void> {\n    if (this._writer !== undefined) return Promise.reject(__tsrStateError('WritableStream is locked'));\n    if (__tsrWritableStreamCloseQueuedOrInFlight<W>(this)) {\n      return Promise.reject(__tsrStateError('Failure closing WritableStream'));\n    }\n    return __tsrWritableStreamClose<W>(this);\n  }\n\n  getWriter(): __TsrWritableStreamDefaultWriter<W> {\n    return new __TsrWritableStreamDefaultWriter<W>(this);\n  }\n}\n\n// createWritableStream: a stream of algorithms (transform streams).\nfunction __tsrCreateWritableStream<W>(start: () => Promise<void>, write: (chunk: W) => Promise<void>,\n    close: () => Promise<void>, abort: (reason: unknown) => Promise<void>, highWaterMark: number,\n    size: ((chunk: W) => number) | undefined): __TsrWritableStream<W> {\n  return new __TsrWritableStream<W>({ startSync: (controller: __TsrWritableStreamDefaultController<W>) => {\n    controller._writeAlgorithm = write;\n    controller._closeAlgorithm = close;\n    controller._abortAlgorithm = abort;\n    controller._startResult = start();\n  } }, size === undefined ? { highWaterMark } : { highWaterMark, size });\n}\n\nclass __TsrWritableStreamDefaultWriter<W> {\n  _stream: __TsrWritableStream<W> | undefined = undefined;\n  _close: __TsrVoidDeferred = new __TsrVoidDeferred(true);\n  _ready: __TsrVoidDeferred = new __TsrVoidDeferred(true);\n\n  constructor(stream: __TsrWritableStream<W>) {\n    if (stream._writer !== undefined) throw __tsrStateError('WritableStream is locked');\n    this._stream = stream;\n    stream._writer = this;\n    const state = stream._state;\n    if (state === 'writable') {\n      if (!__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) && stream._backpressure) this._ready = new __TsrVoidDeferred();\n      else this._ready = new __TsrVoidDeferred(true);\n      this._close = new __TsrVoidDeferred();\n    } else if (state === 'erroring') {\n      this._ready = new __TsrVoidDeferred(true, stream._storedError, true);\n      __tsrHandled(this._ready.promise);\n      this._close = new __TsrVoidDeferred();\n    } else if (state === 'closed') {\n      this._ready = new __TsrVoidDeferred(true);\n      this._close = new __TsrVoidDeferred(true);\n    } else {\n      this._ready = new __TsrVoidDeferred(true, stream._storedError, true);\n      this._close = new __TsrVoidDeferred(true, stream._storedError, true);\n      __tsrHandled(this._ready.promise);\n      __tsrHandled(this._close.promise);\n    }\n  }\n\n  get closed(): Promise<void> {\n    return this._close.promise;\n  }\n\n  get desiredSize(): number | null {\n    const stream = this._stream;\n    if (stream === undefined) throw __tsrStateError('Writer is not bound to a WritableStream');\n    if (stream._state === 'errored' || stream._state === 'erroring') return null;\n    if (stream._state === 'closed') return 0;\n    return __tsrWritableStreamDefaultControllerGetDesiredSize<W>(stream._controller);\n  }\n\n  get ready(): Promise<void> {\n    return this._ready.promise;\n  }\n\n  abort(reason: unknown = undefined): Promise<void> {\n    const stream = this._stream;\n    if (stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n    return __tsrWritableStreamAbort<W>(stream, reason);\n  }\n\n  close(): Promise<void> {\n    const stream = this._stream;\n    if (stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n    if (__tsrWritableStreamCloseQueuedOrInFlight<W>(stream)) {\n      return Promise.reject(__tsrStateError('Failure to close WritableStream'));\n    }\n    return __tsrWritableStreamClose<W>(stream);\n  }\n\n  releaseLock(): void {\n    if (this._stream === undefined) return;\n    __tsrWritableStreamDefaultWriterRelease<W>(this);\n  }\n\n  write(chunk: W): Promise<void> {\n    if (this._stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n    return __tsrWritableStreamDefaultWriterWrite<W>(this, chunk);\n  }\n}\n\nclass __TsrWritableStreamDefaultController<W> {\n  _stream: __TsrWritableStream<W>;\n  _queue: __TsrWriteEntry[] = [];\n  _queueTotalSize = 0;\n  _started = false;\n  _highWaterMark = 1;\n  _sizeAlgorithm: ((chunk: W) => number) | undefined = undefined;\n  _writeAlgorithm: ((chunk: W) => Promise<void>) | undefined = undefined;\n  _closeAlgorithm: (() => Promise<void>) | undefined = undefined;\n  _abortAlgorithm: ((reason: unknown) => Promise<void>) | undefined = undefined;\n  _startResult: Promise<void> | undefined = undefined;\n  // Node.js's controller has an AbortController the stream's abort aborts; it is made when its\n  // signal is first read (aborted then with the first reason, if the stream was aborted).\n  _abortController: AbortController | undefined = undefined;\n  _aborted = false;\n  _abortReason: unknown = undefined;\n\n  constructor(stream: __TsrWritableStream<W>) {\n    this._stream = stream;\n  }\n\n  get signal(): AbortSignal {\n    let controller = this._abortController;\n    if (controller === undefined) {\n      controller = new AbortController();\n      this._abortController = controller;\n      if (this._aborted) controller.abort(this._abortReason);\n    }\n    return controller.signal;\n  }\n\n  _abort(reason: unknown): void {\n    if (!this._aborted) {\n      this._aborted = true;\n      this._abortReason = reason;\n    }\n    const controller = this._abortController;\n    if (controller !== undefined) controller.abort(reason);\n  }\n\n  _start(started: Promise<void>): void {\n    const result = this._startResult;\n    const promise = result !== undefined ? new Promise<void>(resolve => resolve(result)) : started;\n    const stream = this._stream;\n    promise.then(() => {\n      this._started = true;\n      __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(this);\n    }, (error: unknown) => {\n      this._started = true;\n      __tsrWritableStreamDealWithRejection<W>(stream, error);\n    });\n  }\n\n  error(error: unknown = undefined): void {\n    if (this._stream._state !== 'writable') return;\n    __tsrWritableStreamDefaultControllerError<W>(this, error);\n  }\n}\n\nfunction __tsrWritableStreamAbort<W>(stream: __TsrWritableStream<W>, reason: unknown): Promise<void> {\n  const state = stream._state;\n  if (state === 'closed' || state === 'errored') return Promise.resolve();\n  stream._controller._abort(reason);\n  const pending = stream._pendingAbortRequest;\n  if (pending !== undefined) return pending.abort.promise;\n  let wasAlreadyErroring = false;\n  let abortReason = reason;\n  if (state === 'erroring') {\n    wasAlreadyErroring = true;\n    abortReason = undefined;\n  }\n  const abort = new __TsrVoidDeferred();\n  stream._pendingAbortRequest = new __TsrPendingAbort(abort, abortReason, wasAlreadyErroring);\n  if (!wasAlreadyErroring) __tsrWritableStreamStartErroring<W>(stream, abortReason);\n  return abort.promise;\n}\n\nfunction __tsrWritableStreamClose<W>(stream: __TsrWritableStream<W>): Promise<void> {\n  const state = stream._state;\n  if (state === 'closed' || state === 'errored') return Promise.reject(__tsrStateError('WritableStream is closed'));\n  const request = new __TsrVoidDeferred();\n  stream._closeRequest = request;\n  const writer = stream._writer;\n  if (writer !== undefined && stream._backpressure && state === 'writable') writer._ready.resolve();\n  const controller = stream._controller;\n  controller._queue.push(new __TsrWriteEntry(0, true, () => {}));\n  __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller);\n  return request.promise;\n}\n\nfunction __tsrWritableStreamUpdateBackpressure<W>(stream: __TsrWritableStream<W>, backpressure: boolean): void {\n  const writer = stream._writer;\n  if (writer !== undefined && stream._backpressure !== backpressure) {\n    if (backpressure) writer._ready = new __TsrVoidDeferred();\n    else writer._ready.resolve();\n  }\n  stream._backpressure = backpressure;\n}\n\nfunction __tsrWritableStreamStartErroring<W>(stream: __TsrWritableStream<W>, reason: unknown): void {\n  const controller = stream._controller;\n  stream._state = 'erroring';\n  stream._storedError = reason;\n  const writer = stream._writer;\n  if (writer !== undefined) __tsrWritableStreamDefaultWriterEnsureReadyPromiseRejected<W>(writer, reason);\n  if (!__tsrWritableStreamHasOperationMarkedInFlight<W>(stream) && controller._started) {\n    __tsrWritableStreamFinishErroring<W>(stream);\n  }\n}\n\nfunction __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream: __TsrWritableStream<W>): void {\n  const closeRequest = stream._closeRequest;\n  if (closeRequest !== undefined) {\n    closeRequest.reject(stream._storedError);\n    stream._closeRequest = undefined;\n  }\n  const writer = stream._writer;\n  if (writer !== undefined) {\n    __tsrHandled(writer._close.promise);\n    writer._close.reject(stream._storedError);\n  }\n}\n\nfunction __tsrWritableStreamHasOperationMarkedInFlight<W>(stream: __TsrWritableStream<W>): boolean {\n  return stream._inFlightWriteRequest !== undefined || stream._inFlightCloseRequest !== undefined;\n}\n\nfunction __tsrWritableStreamFinishInFlightWriteWithError<W>(stream: __TsrWritableStream<W>, error: unknown): void {\n  const request = stream._inFlightWriteRequest;\n  if (request !== undefined) request.reject(error);\n  stream._inFlightWriteRequest = undefined;\n  __tsrWritableStreamDealWithRejection<W>(stream, error);\n}\n\nfunction __tsrWritableStreamFinishInFlightWrite<W>(stream: __TsrWritableStream<W>): void {\n  const request = stream._inFlightWriteRequest;\n  if (request !== undefined) request.resolve();\n  stream._inFlightWriteRequest = undefined;\n}\n\nfunction __tsrWritableStreamFinishInFlightCloseWithError<W>(stream: __TsrWritableStream<W>, error: unknown): void {\n  const request = stream._inFlightCloseRequest;\n  if (request !== undefined) request.reject(error);\n  stream._inFlightCloseRequest = undefined;\n  const pending = stream._pendingAbortRequest;\n  if (pending !== undefined) {\n    pending.abort.reject(error);\n    stream._pendingAbortRequest = undefined;\n  }\n  __tsrWritableStreamDealWithRejection<W>(stream, error);\n}\n\nfunction __tsrWritableStreamFinishInFlightClose<W>(stream: __TsrWritableStream<W>): void {\n  const request = stream._inFlightCloseRequest;\n  if (request !== undefined) request.resolve();\n  stream._inFlightCloseRequest = undefined;\n  if (stream._state === 'erroring') {\n    stream._storedError = undefined;\n    const pending = stream._pendingAbortRequest;\n    if (pending !== undefined) {\n      pending.abort.resolve();\n      stream._pendingAbortRequest = undefined;\n    }\n  }\n  stream._state = 'closed';\n  const writer = stream._writer;\n  if (writer !== undefined) writer._close.resolve();\n}\n\nfunction __tsrWritableStreamFinishErroring<W>(stream: __TsrWritableStream<W>): void {\n  stream._state = 'errored';\n  const controller = stream._controller;\n  controller._queue = [];\n  controller._queueTotalSize = 0;\n  const storedError = stream._storedError;\n  const requests = stream._writeRequests.slice();\n  stream._writeRequests = [];\n  for (const request of requests) request.reject(storedError);\n  const abortRequest = stream._pendingAbortRequest;\n  if (abortRequest === undefined) {\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n    return;\n  }\n  stream._pendingAbortRequest = undefined;\n  if (abortRequest.wasAlreadyErroring) {\n    abortRequest.abort.reject(storedError);\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n    return;\n  }\n  const abort = controller._abortAlgorithm;\n  const result = abort !== undefined ? abort(abortRequest.reason) : Promise.resolve();\n  __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n  result.then(() => {\n    abortRequest.abort.resolve();\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n  }, (error: unknown) => {\n    abortRequest.abort.reject(error);\n    __tsrWritableStreamRejectCloseAndClosedPromiseIfNeeded<W>(stream);\n  });\n}\n\nfunction __tsrWritableStreamDealWithRejection<W>(stream: __TsrWritableStream<W>, error: unknown): void {\n  if (stream._state === 'writable') {\n    __tsrWritableStreamStartErroring<W>(stream, error);\n    return;\n  }\n  __tsrWritableStreamFinishErroring<W>(stream);\n}\n\nfunction __tsrWritableStreamCloseQueuedOrInFlight<W>(stream: __TsrWritableStream<W>): boolean {\n  return stream._closeRequest !== undefined || stream._inFlightCloseRequest !== undefined;\n}\n\nfunction __tsrWritableStreamDefaultWriterWrite<W>(writer: __TsrWritableStreamDefaultWriter<W>, chunk: W): Promise<void> {\n  const stream = writer._stream;\n  if (stream === undefined) return Promise.reject(__tsrStateError('Writer is not bound to a WritableStream'));\n  const controller = stream._controller;\n  const chunkSize = __tsrWritableStreamDefaultControllerGetChunkSize<W>(controller, chunk);\n  if (stream !== writer._stream) return Promise.reject(__tsrStateError('Mismatched WritableStreams'));\n  const state = stream._state;\n  if (state === 'errored') return Promise.reject(stream._storedError);\n  if (__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) || state === 'closed') {\n    return Promise.reject(__tsrStateError('WritableStream is closed'));\n  }\n  if (state === 'erroring') return Promise.reject(stream._storedError);\n  const request = new __TsrVoidDeferred();\n  stream._writeRequests.push(request);\n  __tsrWritableStreamDefaultControllerWrite<W>(controller, chunk, chunkSize);\n  return request.promise;\n}\n\nfunction __tsrWritableStreamDefaultWriterRelease<W>(writer: __TsrWritableStreamDefaultWriter<W>): void {\n  const stream = writer._stream;\n  if (stream === undefined) return;\n  const released = __tsrStateError('Writer has been released');\n  __tsrWritableStreamDefaultWriterEnsureReadyPromiseRejected<W>(writer, released);\n  __tsrWritableStreamDefaultWriterEnsureClosedPromiseRejected<W>(writer, released);\n  stream._writer = undefined;\n  writer._stream = undefined;\n}\n\nfunction __tsrWritableStreamDefaultWriterEnsureReadyPromiseRejected<W>(writer: __TsrWritableStreamDefaultWriter<W>,\n    error: unknown): void {\n  if (writer._ready.pending) writer._ready.reject(error);\n  else writer._ready = new __TsrVoidDeferred(true, error, true);\n  __tsrHandled(writer._ready.promise);\n}\n\nfunction __tsrWritableStreamDefaultWriterEnsureClosedPromiseRejected<W>(writer: __TsrWritableStreamDefaultWriter<W>,\n    error: unknown): void {\n  if (writer._close.pending) writer._close.reject(error);\n  else writer._close = new __TsrVoidDeferred(true, error, true);\n  __tsrHandled(writer._close.promise);\n}\n\nfunction __tsrWritableStreamDefaultWriterCloseWithErrorPropagation<W>(writer: __TsrWritableStreamDefaultWriter<W>): Promise<void> {\n  const stream = writer._stream;\n  if (stream === undefined) return Promise.resolve();\n  const state = stream._state;\n  if (__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) || state === 'closed') return Promise.resolve();\n  if (state === 'errored') return Promise.reject(stream._storedError);\n  return __tsrWritableStreamClose<W>(stream);\n}\n\nfunction __tsrWritableStreamDefaultControllerWrite<W>(controller: __TsrWritableStreamDefaultController<W>, chunk: W,\n    chunkSize: number): void {\n  try {\n    const size = __tsrChunkSize(chunkSize);\n    controller._queue.push(new __TsrWriteEntry(size, false,\n      () => __tsrWritableStreamDefaultControllerProcessWrite<W>(controller, chunk)));\n    controller._queueTotalSize += size;\n  } catch (error) {\n    __tsrWritableStreamDefaultControllerErrorIfNeeded<W>(controller, error);\n    return;\n  }\n  const stream = controller._stream;\n  if (!__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) && stream._state === 'writable') {\n    __tsrWritableStreamUpdateBackpressure<W>(stream, __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller));\n  }\n  __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller);\n}\n\nfunction __tsrWritableStreamDefaultControllerProcessWrite<W>(controller: __TsrWritableStreamDefaultController<W>,\n    chunk: W): void {\n  const stream = controller._stream;\n  stream._inFlightWriteRequest = stream._writeRequests.shift();\n  const write = controller._writeAlgorithm;\n  const result = write !== undefined ? write(chunk) : Promise.resolve();\n  result.then(() => {\n    __tsrWritableStreamFinishInFlightWrite<W>(stream);\n    const state = stream._state;\n    const entry = controller._queue.shift();\n    if (entry !== undefined) controller._queueTotalSize = Math.max(0, controller._queueTotalSize - entry.size);\n    if (!__tsrWritableStreamCloseQueuedOrInFlight<W>(stream) && state === 'writable') {\n      __tsrWritableStreamUpdateBackpressure<W>(stream, __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller));\n    }\n    __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller);\n  }, (error: unknown) => {\n    if (stream._state === 'writable') __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n    __tsrWritableStreamFinishInFlightWriteWithError<W>(stream, error);\n  });\n}\n\nfunction __tsrWritableStreamDefaultControllerProcessClose<W>(controller: __TsrWritableStreamDefaultController<W>): void {\n  const stream = controller._stream;\n  stream._inFlightCloseRequest = stream._closeRequest;\n  stream._closeRequest = undefined;\n  const entry = controller._queue.shift();\n  if (entry !== undefined) controller._queueTotalSize = Math.max(0, controller._queueTotalSize - entry.size);\n  const close = controller._closeAlgorithm;\n  const sinkClosePromise = close !== undefined ? close() : Promise.resolve();\n  __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n  sinkClosePromise.then(() => __tsrWritableStreamFinishInFlightClose<W>(stream),\n    (error: unknown) => __tsrWritableStreamFinishInFlightCloseWithError<W>(stream, error));\n}\n\nfunction __tsrWritableStreamDefaultControllerGetDesiredSize<W>(controller: __TsrWritableStreamDefaultController<W>): number {\n  return controller._highWaterMark - controller._queueTotalSize;\n}\n\nfunction __tsrWritableStreamDefaultControllerGetChunkSize<W>(controller: __TsrWritableStreamDefaultController<W>,\n    chunk: W): number {\n  const size = controller._sizeAlgorithm;\n  if (size === undefined) return 1;\n  try {\n    return size(chunk);\n  } catch (error) {\n    __tsrWritableStreamDefaultControllerErrorIfNeeded<W>(controller, error);\n    return 1;\n  }\n}\n\nfunction __tsrWritableStreamDefaultControllerErrorIfNeeded<W>(controller: __TsrWritableStreamDefaultController<W>,\n    error: unknown): void {\n  if (controller._stream._state === 'writable') __tsrWritableStreamDefaultControllerError<W>(controller, error);\n}\n\nfunction __tsrWritableStreamDefaultControllerError<W>(controller: __TsrWritableStreamDefaultController<W>,\n    error: unknown): void {\n  __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller);\n  __tsrWritableStreamStartErroring<W>(controller._stream, error);\n}\n\nfunction __tsrWritableStreamDefaultControllerClearAlgorithms<W>(controller: __TsrWritableStreamDefaultController<W>): void {\n  controller._writeAlgorithm = undefined;\n  controller._closeAlgorithm = undefined;\n  controller._abortAlgorithm = undefined;\n  controller._sizeAlgorithm = undefined;\n}\n\nfunction __tsrWritableStreamDefaultControllerGetBackpressure<W>(controller: __TsrWritableStreamDefaultController<W>): boolean {\n  return __tsrWritableStreamDefaultControllerGetDesiredSize<W>(controller) <= 0;\n}\n\nfunction __tsrWritableStreamDefaultControllerAdvanceQueueIfNeeded<W>(controller: __TsrWritableStreamDefaultController<W>): void {\n  const stream = controller._stream;\n  if (!controller._started || stream._inFlightWriteRequest !== undefined) return;\n  if (stream._state === 'erroring') {\n    __tsrWritableStreamFinishErroring<W>(stream);\n    return;\n  }\n  const entry = controller._queue[0];\n  if (entry === undefined) return;\n  if (entry.close) __tsrWritableStreamDefaultControllerProcessClose<W>(controller);\n  else entry.process();\n}\n\n// ---- pipeTo\n\n// The actions a pipe shuts down with.\nconst __TSR_ABORT_DEST = 0;\nconst __TSR_CANCEL_SOURCE = 1;\nconst __TSR_CLOSE_DEST = 2;\n// The pipe's signal aborted: abort the destination and cancel the source, as not prevented.\nconst __TSR_SIGNAL_ACTIONS = 3;\n\nclass __TsrPipeState {\n  currentWrite: Promise<void> = Promise.resolve();\n  shuttingDown = false;\n}\n\nclass __TsrPipe<T> {\n  source: __TsrReadableStream<T>;\n  dest: __TsrWritableStream<T>;\n  reader: __TsrReadableStreamDefaultReader<T>;\n  writer: __TsrWritableStreamDefaultWriter<T>;\n  preventClose: boolean;\n  preventAbort: boolean;\n  preventCancel: boolean;\n  state = new __TsrPipeState();\n  promise = new __TsrVoidDeferred();\n  signal: AbortSignal | undefined = undefined;\n  abortListener: () => void = () => {};\n\n  constructor(source: __TsrReadableStream<T>, dest: __TsrWritableStream<T>, reader: __TsrReadableStreamDefaultReader<T>,\n      writer: __TsrWritableStreamDefaultWriter<T>, preventClose: boolean, preventAbort: boolean, preventCancel: boolean) {\n    this.source = source;\n    this.dest = dest;\n    this.reader = reader;\n    this.writer = writer;\n    this.preventClose = preventClose;\n    this.preventAbort = preventAbort;\n    this.preventCancel = preventCancel;\n  }\n\n  finalize(rejected: boolean, error: unknown): void {\n    __tsrWritableStreamDefaultWriterRelease<T>(this.writer);\n    __tsrReadableStreamReaderGenericRelease<T>(this.reader);\n    const signal = this.signal;\n    if (signal !== undefined) signal.removeEventListener('abort', this.abortListener);\n    if (rejected) this.promise.reject(error);\n    else this.promise.resolve();\n  }\n\n  action(kind: number, error: unknown): Promise<void> {\n    if (kind === __TSR_SIGNAL_ACTIONS) {\n      const promises: Promise<void>[] = [];\n      if (!this.preventAbort) {\n        promises.push(this.dest._state === 'writable' ? __tsrWritableStreamAbort<T>(this.dest, error) : Promise.resolve());\n      }\n      if (!this.preventCancel) {\n        promises.push(this.source._state === 'readable' ? __tsrReadableStreamCancel<T>(this.source, error) : Promise.resolve());\n      }\n      return __tsrSafePromiseAll(promises);\n    }\n    if (kind === __TSR_ABORT_DEST) return __tsrWritableStreamAbort<T>(this.dest, error);\n    if (kind === __TSR_CANCEL_SOURCE) return __tsrReadableStreamCancel<T>(this.source, error);\n    return __tsrWritableStreamDefaultWriterCloseWithErrorPropagation<T>(this.writer);\n  }\n\n  complete(kind: number, actionError: unknown, rejected: boolean, originalError: unknown): void {\n    this.action(kind, actionError).then(() => this.finalize(rejected, originalError),\n      (error: unknown) => this.finalize(true, error));\n  }\n\n  shutdownWithAnAction(kind: number, actionError: unknown, rejected: boolean, originalError: unknown): void {\n    if (this.state.shuttingDown) return;\n    this.state.shuttingDown = true;\n    if (this.dest._state === 'writable' && !__tsrWritableStreamCloseQueuedOrInFlight<T>(this.dest)) {\n      __tsrPipeWaitForCurrentWrite(this.state).then(() => this.complete(kind, actionError, rejected, originalError),\n        (error: unknown) => this.finalize(true, error));\n      return;\n    }\n    this.complete(kind, actionError, rejected, originalError);\n  }\n\n  shutdown(rejected: boolean, error: unknown): void {\n    if (this.state.shuttingDown) return;\n    this.state.shuttingDown = true;\n    if (this.dest._state === 'writable' && !__tsrWritableStreamCloseQueuedOrInFlight<T>(this.dest)) {\n      __tsrPipeWaitForCurrentWrite(this.state).then(() => this.finalize(rejected, error),\n        (failure: unknown) => this.finalize(true, failure));\n      return;\n    }\n    this.finalize(rejected, error);\n  }\n\n  sourceErrored(error: unknown): void {\n    if (!this.preventAbort) this.shutdownWithAnAction(__TSR_ABORT_DEST, error, true, error);\n    else this.shutdown(true, error);\n  }\n\n  destErrored(error: unknown): void {\n    if (!this.preventCancel) this.shutdownWithAnAction(__TSR_CANCEL_SOURCE, error, true, error);\n    else this.shutdown(true, error);\n  }\n\n  // abortAlgorithm: the signal's reason (a DOMException or the program's value) is the error.\n  aborted(reason: unknown): void {\n    this.shutdownWithAnAction(__TSR_SIGNAL_ACTIONS, reason, true, reason);\n  }\n\n  sourceClosed(): void {\n    if (!this.preventClose) this.shutdownWithAnAction(__TSR_CLOSE_DEST, undefined, false, undefined);\n    else this.shutdown(false, undefined);\n  }\n}\n\nclass __TsrPipeCount {\n  value = 1;\n}\n\n// SafePromiseAll: each promise followed by a promise of Node.js's SafePromise, all of them by\n// SafePromise.all (as Promise.all settles), and that by the result.\nfunction __tsrSafePromiseAll(promises: Promise<void>[]): Promise<void> {\n  return new Promise<void>((resolve, reject) => {\n    const all = new __TsrVoidDeferred();\n    const remaining = new __TsrPipeCount();\n    for (const promise of promises) {\n      const wrapped = new Promise<void>((done, fail) => { promise.then(() => done(), (error: unknown) => fail(error)); });\n      remaining.value++;\n      wrapped.then(() => {\n        remaining.value--;\n        if (remaining.value === 0) all.resolve();\n      }, (error: unknown) => all.reject(error));\n    }\n    remaining.value--;\n    if (remaining.value === 0) all.resolve();\n    all.promise.then(() => resolve(), (error: unknown) => reject(error));\n  });\n}\n\nfunction __tsrReadableStreamPipeTo<T>(source: __TsrReadableStream<T>, dest: __TsrWritableStream<T>,\n    preventClose: boolean, preventAbort: boolean, preventCancel: boolean,\n    signal: AbortSignal | undefined): Promise<void> {\n  // The reader and writer throw (and the pipe rejects) only when the stream is locked.\n  if (source._reader !== undefined) return Promise.reject(__tsrStateError('ReadableStream is locked'));\n  if (dest._writer !== undefined) return Promise.reject(__tsrStateError('WritableStream is locked'));\n  const reader = new __TsrReadableStreamDefaultReader<T>(source);\n  const writer = new __TsrWritableStreamDefaultWriter<T>(dest);\n  source._disturbed = true;\n  const pipe = new __TsrPipe<T>(source, dest, reader, writer, preventClose, preventAbort, preventCancel);\n  if (signal !== undefined) {\n    if (signal.aborted) {\n      pipe.aborted(signal.reason);\n      return pipe.promise.promise;\n    }\n    // addAbortListener: a listener run once.\n    pipe.signal = signal;\n    pipe.abortListener = () => pipe.aborted(signal.reason);\n    signal.addEventListener('abort', pipe.abortListener, { once: true });\n  }\n  __tsrHandled(__tsrPipeRun<T>(pipe.state, reader, writer));\n  // watchErrored(source), watchErrored(dest), watchClosed(source)\n  if (source._state === 'errored') pipe.sourceErrored(source._storedError);\n  else reader._close.promise.then(undefined, (error: unknown) => pipe.sourceErrored(error));\n  if (dest._state === 'errored') pipe.destErrored(dest._storedError);\n  else writer._close.promise.then(undefined, (error: unknown) => pipe.destErrored(error));\n  if (source._state === 'closed') pipe.sourceClosed();\n  else reader._close.promise.then(() => pipe.sourceClosed(), () => {});\n  if (__tsrWritableStreamCloseQueuedOrInFlight<T>(dest) || dest._state === 'closed') {\n    const error = __tsrStateError('Destination WritableStream is closed');\n    if (!preventCancel) pipe.shutdownWithAnAction(__TSR_CANCEL_SOURCE, error, true, error);\n    else pipe.shutdown(true, error);\n  }\n  return pipe.promise.promise;\n}\n\nasync function __tsrPipeWaitForCurrentWrite(state: __TsrPipeState): Promise<void> {\n  const write = state.currentWrite;\n  await write;\n  if (write !== state.currentWrite) await __tsrPipeWaitForCurrentWrite(state);\n}\n\nasync function __tsrPipeStep<T>(state: __TsrPipeState, reader: __TsrReadableStreamDefaultReader<T>,\n    writer: __TsrWritableStreamDefaultWriter<T>): Promise<boolean> {\n  if (state.shuttingDown) return true;\n  await writer._ready.promise;\n  const done = new __TsrDeferred<boolean>();\n  __tsrReadableStreamDefaultReaderRead<T>(reader, new __TsrReadRequest<T>(\n    (chunk: T) => {\n      state.currentWrite = __tsrWritableStreamDefaultWriterWrite<T>(writer, chunk);\n      __tsrHandled(state.currentWrite);\n      done.resolve(false);\n    },\n    () => done.resolve(true),\n    (error: unknown) => done.reject(error)));\n  return done.promise;\n}\n\nasync function __tsrPipeRun<T>(state: __TsrPipeState, reader: __TsrReadableStreamDefaultReader<T>,\n    writer: __TsrWritableStreamDefaultWriter<T>): Promise<void> {\n  while (!await __tsrPipeStep<T>(state, reader, writer));\n}\n\n// ---- TransformStream\n\ninterface __TsrTransformer<I, O> {\n  startSync?: (controller: __TsrTransformStreamDefaultController<O>) => void;\n  startAsync?: (controller: __TsrTransformStreamDefaultController<O>) => Promise<void>;\n  transformSync?: (chunk: I, controller: __TsrTransformStreamDefaultController<O>) => void;\n  transformAsync?: (chunk: I, controller: __TsrTransformStreamDefaultController<O>) => Promise<void>;\n  flushSync?: (controller: __TsrTransformStreamDefaultController<O>) => void;\n  flushAsync?: (controller: __TsrTransformStreamDefaultController<O>) => Promise<void>;\n  cancelSync?: (reason: unknown) => void;\n  cancelAsync?: (reason: unknown) => Promise<void>;\n}\n\n// A transform stream's state; the stream's sides reach it through their algorithms.\nclass __TsrTransformState<I, O> {\n  readable: __TsrReadableStream<O> | undefined = undefined;\n  writable: __TsrWritableStream<I> | undefined = undefined;\n  backpressure = false;\n  backpressureChange: __TsrVoidDeferred | undefined = undefined;\n  transformAlgorithm: ((chunk: I) => Promise<void>) | undefined = undefined;\n  flushAlgorithm: (() => Promise<void>) | undefined = undefined;\n  cancelAlgorithm: ((reason: unknown) => Promise<void>) | undefined = undefined;\n  finishPromise: Promise<void> | undefined = undefined;\n}\n\nclass __TsrTransformStream<I, O> {\n  _state: __TsrTransformState<I, O>;\n  _controller: __TsrTransformStreamDefaultController<O>;\n\n  constructor(transformer: __TsrTransformer<I, O> = {}, writableStrategy: __TsrQueuingStrategy<I> = {},\n      readableStrategy: __TsrQueuingStrategy<O> = {}) {\n    const readableHighWaterMark = __tsrHighWaterMark(readableStrategy.highWaterMark, 0);\n    const readableSize = readableStrategy.size;\n    const writableHighWaterMark = __tsrHighWaterMark(writableStrategy.highWaterMark, 1);\n    const writableSize = writableStrategy.size;\n    const startPromise = new __TsrVoidDeferred();\n    const state = new __TsrTransformState<I, O>();\n    state.writable = __tsrCreateWritableStream<I>((): Promise<void> => startPromise.promise,\n      (chunk: I) => __tsrTransformStreamDefaultSinkWriteAlgorithm<I, O>(state, chunk),\n      () => __tsrTransformStreamDefaultSinkCloseAlgorithm<I, O>(state),\n      (reason: unknown) => __tsrTransformStreamDefaultSinkAbortAlgorithm<I, O>(state, reason),\n      writableHighWaterMark, writableSize);\n    const readable = __tsrCreateReadableStream<O>((): Promise<void> => startPromise.promise,\n      () => __tsrTransformStreamDefaultSourcePullAlgorithm<I, O>(state),\n      (reason: unknown) => __tsrTransformStreamDefaultSourceCancelAlgorithm<I, O>(state, reason),\n      readableHighWaterMark, readableSize);\n    state.readable = readable;\n    __tsrTransformStreamSetBackpressure<I, O>(state, true);\n    const controller = new __TsrTransformStreamDefaultController<O>(readable,\n      (error: unknown) => __tsrTransformStreamError<I, O>(state, error),\n      () => __tsrTransformStreamDefaultControllerTerminate<I, O>(state),\n      (chunk: O) => __tsrTransformStreamDefaultControllerEnqueue<I, O>(state, chunk));\n    this._state = state;\n    this._controller = controller;\n    const transformSync = transformer.transformSync;\n    const transformAsync = transformer.transformAsync;\n    const flushSync = transformer.flushSync;\n    const flushAsync = transformer.flushAsync;\n    const cancelSync = transformer.cancelSync;\n    const cancelAsync = transformer.cancelAsync;\n    if (transformAsync !== undefined) state.transformAlgorithm = (chunk: I): Promise<void> => __tsrPromiseCall(() => transformAsync(chunk, controller));\n    else if (transformSync !== undefined) state.transformAlgorithm = (chunk: I): Promise<void> => __tsrVoidCall(() => transformSync(chunk, controller));\n    if (flushAsync !== undefined) state.flushAlgorithm = (): Promise<void> => __tsrPromiseCall(() => flushAsync(controller));\n    else if (flushSync !== undefined) state.flushAlgorithm = (): Promise<void> => __tsrVoidCall(() => flushSync(controller));\n    else state.flushAlgorithm = (): Promise<void> => __tsrVoidCall(() => {});\n    if (cancelAsync !== undefined) state.cancelAlgorithm = (reason: unknown): Promise<void> => __tsrPromiseCall(() => cancelAsync(reason));\n    else if (cancelSync !== undefined) state.cancelAlgorithm = (reason: unknown): Promise<void> => __tsrVoidCall(() => cancelSync(reason));\n    else state.cancelAlgorithm = (): Promise<void> => __tsrVoidCall(() => {});\n    const startAsync = transformer.startAsync;\n    const startSync = transformer.startSync;\n    if (startAsync !== undefined) {\n      startPromise.resolveWith(startAsync(controller));\n    } else {\n      if (startSync !== undefined) startSync(controller);\n      startPromise.resolve();\n    }\n  }\n\n  get readable(): __TsrReadableStream<O> {\n    return this._state.readable!;\n  }\n\n  get writable(): __TsrWritableStream<I> {\n    return this._state.writable!;\n  }\n}\n\nclass __TsrTransformStreamDefaultController<O> {\n  _readable: __TsrReadableStream<O>;\n  _error: (error: unknown) => void;\n  _terminate: () => void;\n  _enqueue: (chunk: O) => void;\n  constructor(readable: __TsrReadableStream<O>, error: (error: unknown) => void, terminate: () => void,\n      enqueue: (chunk: O) => void) {\n    this._readable = readable;\n    this._error = error;\n    this._terminate = terminate;\n    this._enqueue = enqueue;\n  }\n\n  get desiredSize(): number | null {\n    return __tsrReadableStreamDefaultControllerGetDesiredSize<O>(this._readable._controller);\n  }\n\n  enqueue(chunk: O): void {\n    this._enqueue(chunk);\n  }\n\n  error(reason: unknown = undefined): void {\n    this._error(reason);\n  }\n\n  terminate(): void {\n    this._terminate();\n  }\n}\n\nfunction __tsrTransformStreamError<I, O>(stream: __TsrTransformState<I, O>, error: unknown): void {\n  __tsrReadableStreamDefaultControllerError<O>(stream.readable!._controller, error);\n  __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream, error);\n}\n\nfunction __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream: __TsrTransformState<I, O>, error: unknown): void {\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  __tsrWritableStreamDefaultControllerErrorIfNeeded<I>(stream.writable!._controller, error);\n  __tsrTransformStreamUnblockWrite<I, O>(stream);\n}\n\nfunction __tsrTransformStreamUnblockWrite<I, O>(stream: __TsrTransformState<I, O>): void {\n  if (stream.backpressure) __tsrTransformStreamSetBackpressure<I, O>(stream, false);\n}\n\nfunction __tsrTransformStreamSetBackpressure<I, O>(stream: __TsrTransformState<I, O>, backpressure: boolean): void {\n  const change = stream.backpressureChange;\n  if (change !== undefined) change.resolve();\n  stream.backpressureChange = new __TsrVoidDeferred();\n  stream.backpressure = backpressure;\n}\n\nfunction __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream: __TsrTransformState<I, O>): void {\n  stream.transformAlgorithm = undefined;\n  stream.flushAlgorithm = undefined;\n  stream.cancelAlgorithm = undefined;\n}\n\nfunction __tsrTransformStreamDefaultControllerEnqueue<I, O>(stream: __TsrTransformState<I, O>, chunk: O): void {\n  const readable = stream.readable!;\n  const readableController = readable._controller;\n  if (!__tsrReadableStreamDefaultControllerCanCloseOrEnqueue<O>(readableController)) {\n    throw __tsrStateError('Unable to enqueue');\n  }\n  try {\n    __tsrReadableStreamDefaultControllerEnqueue<O>(readableController, chunk);\n  } catch (error) {\n    __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream, error);\n    throw readable._storedError;\n  }\n  const backpressure = __tsrReadableStreamDefaultControllerHasBackpressure<O>(readableController);\n  if (backpressure !== stream.backpressure) __tsrTransformStreamSetBackpressure<I, O>(stream, true);\n}\n\nfunction __tsrTransformStreamDefaultControllerError<I, O>(stream: __TsrTransformState<I, O>, error: unknown): void {\n  __tsrTransformStreamError<I, O>(stream, error);\n}\n\nasync function __tsrTransformStreamDefaultControllerPerformTransform<I, O>(stream: __TsrTransformState<I, O>,\n    chunk: I): Promise<void> {\n  try {\n    const transform = stream.transformAlgorithm;\n    if (transform !== undefined) return await transform(chunk);\n  } catch (error) {\n    __tsrTransformStreamError<I, O>(stream, error);\n    throw error;\n  }\n}\n\nfunction __tsrTransformStreamDefaultControllerTerminate<I, O>(stream: __TsrTransformState<I, O>): void {\n  __tsrReadableStreamDefaultControllerClose<O>(stream.readable!._controller);\n  __tsrTransformStreamErrorWritableAndUnblockWrite<I, O>(stream, __tsrStateError('TransformStream has been terminated'));\n}\n\nfunction __tsrTransformStreamDefaultSinkWriteAlgorithm<I, O>(stream: __TsrTransformState<I, O>, chunk: I): Promise<void> {\n  const change = stream.backpressureChange;\n  if (stream.backpressure && change !== undefined) {\n    return change.promise.then(() => {\n      const writable = stream.writable!;\n      if (writable._state === 'erroring') throw writable._storedError;\n      return __tsrTransformStreamDefaultControllerPerformTransform<I, O>(stream, chunk);\n    });\n  }\n  return __tsrTransformStreamDefaultControllerPerformTransform<I, O>(stream, chunk);\n}\n\nasync function __tsrTransformStreamDefaultSinkAbortAlgorithm<I, O>(stream: __TsrTransformState<I, O>,\n    reason: unknown): Promise<void> {\n  const finish = stream.finishPromise;\n  if (finish !== undefined) return finish;\n  const readable = stream.readable!;\n  const deferred = new __TsrVoidDeferred();\n  stream.finishPromise = deferred.promise;\n  const cancel = stream.cancelAlgorithm;\n  const cancelPromise = cancel !== undefined ? cancel(reason) : Promise.resolve();\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  cancelPromise.then(() => {\n    if (readable._state === 'errored') deferred.reject(readable._storedError);\n    else {\n      __tsrReadableStreamDefaultControllerError<O>(readable._controller, reason);\n      deferred.resolve();\n    }\n  }, (error: unknown) => {\n    __tsrReadableStreamDefaultControllerError<O>(readable._controller, error);\n    deferred.reject(error);\n  });\n  return deferred.promise;\n}\n\nfunction __tsrTransformStreamDefaultSinkCloseAlgorithm<I, O>(stream: __TsrTransformState<I, O>): Promise<void> {\n  const finish = stream.finishPromise;\n  if (finish !== undefined) return finish;\n  const readable = stream.readable!;\n  const deferred = new __TsrVoidDeferred();\n  stream.finishPromise = deferred.promise;\n  const flush = stream.flushAlgorithm;\n  const flushPromise = flush !== undefined ? flush() : Promise.resolve();\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  flushPromise.then(() => {\n    if (readable._state === 'errored') deferred.reject(readable._storedError);\n    else {\n      __tsrReadableStreamDefaultControllerClose<O>(readable._controller);\n      deferred.resolve();\n    }\n  }, (error: unknown) => {\n    __tsrReadableStreamDefaultControllerError<O>(readable._controller, error);\n    deferred.reject(error);\n  });\n  return deferred.promise;\n}\n\nfunction __tsrTransformStreamDefaultSourcePullAlgorithm<I, O>(stream: __TsrTransformState<I, O>): Promise<void> {\n  __tsrTransformStreamSetBackpressure<I, O>(stream, false);\n  const change = stream.backpressureChange;\n  return change !== undefined ? change.promise : Promise.resolve();\n}\n\nfunction __tsrTransformStreamDefaultSourceCancelAlgorithm<I, O>(stream: __TsrTransformState<I, O>,\n    reason: unknown): Promise<void> {\n  const finish = stream.finishPromise;\n  if (finish !== undefined) return finish;\n  const writable = stream.writable!;\n  const deferred = new __TsrVoidDeferred();\n  stream.finishPromise = deferred.promise;\n  const cancel = stream.cancelAlgorithm;\n  const cancelPromise = cancel !== undefined ? cancel(reason) : Promise.resolve();\n  __tsrTransformStreamDefaultControllerClearAlgorithms<I, O>(stream);\n  cancelPromise.then(() => {\n    if (writable._state === 'errored') deferred.reject(writable._storedError);\n    else {\n      __tsrWritableStreamDefaultControllerErrorIfNeeded<I>(writable._controller, reason);\n      __tsrTransformStreamUnblockWrite<I, O>(stream);\n      deferred.resolve();\n    }\n  }, (error: unknown) => {\n    __tsrWritableStreamDefaultControllerErrorIfNeeded<I>(writable._controller, error);\n    __tsrTransformStreamUnblockWrite<I, O>(stream);\n    deferred.reject(error);\n  });\n  return deferred.promise;\n}\n\n// `DecompressionStream`: Node.js's zlib stream behind a readable and a writable side. The\n// inflater (native/src/host/zlib.rs) decodes each write in Node.js's passes, so the chunks are\n// Node.js's; a write is decoded in a later turn of the event loop, as Node.js's thread pool does.\ndeclare function __tsrInflaterOpen(format: number): number;\ndeclare function __tsrInflaterWrite(inflater: number, chunk: Uint8Array): number;\ndeclare function __tsrInflaterFinish(inflater: number): number;\ndeclare function __tsrInflaterChunk(inflater: number): Uint8Array;\ndeclare function __tsrInflaterClose(inflater: number): void;\n\nfunction __tsrInflaterTurn(): Promise<void> {\n  return new Promise<void>((resolve) => { setImmediate(() => resolve()); });\n}\n\nasync function __tsrInflaterWriteChunk(inflater: number, chunk: Uint8Array,\n    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {\n  await __tsrInflaterTurn();\n  // Node.js's zlib stream reports an error from the data by erroring both sides; the write\n  // itself succeeds.\n  let count = 0;\n  try {\n    count = __tsrInflaterWrite(inflater, chunk);\n  } catch (error) {\n    // The passes before the error still pushed their chunks.\n    for (;;) {\n      const chunk = __tsrInflaterChunk(inflater);\n      if (!chunk.length) break;\n      controller.enqueue(chunk);\n    }\n    __tsrInflaterClose(inflater);\n    controller.error(error);\n    return;\n  }\n  for (let i = 0; i < count; i++) controller.enqueue(__tsrInflaterChunk(inflater));\n}\n\nasync function __tsrInflaterFlush(inflater: number,\n    controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> {\n  await __tsrInflaterTurn();\n  let count = 0;\n  try {\n    count = __tsrInflaterFinish(inflater);\n  } finally {\n    // (An error ends the stream: its inflater is no longer needed.)\n    for (let i = 0; i < count; i++) controller.enqueue(__tsrInflaterChunk(inflater));\n    __tsrInflaterClose(inflater);\n  }\n}\n\n// A format computed at run time (of a union of the formats): the inflater's mode.\nfunction __tsrDecompressionFormat(format: string): number {\n  return format === 'deflate' ? 0 : format === 'deflate-raw' ? 1 : 2;\n}\n\nclass __TsrDecompressionStream {\n  _transform: __TsrTransformStream<Uint8Array, Uint8Array>;\n  constructor(format: number) {\n    const inflater = __tsrInflaterOpen(format);\n    // Node.js's adapters: the writable side counts chunks up to the zlib stream's 16 KiB\n    // high water mark, the readable side counts bytes up to it.\n    this._transform = new __TsrTransformStream<Uint8Array, Uint8Array>({\n      transformAsync: (chunk: Uint8Array, controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>\n        __tsrInflaterWriteChunk(inflater, chunk.slice(), controller),\n      flushAsync: (controller: __TsrTransformStreamDefaultController<Uint8Array>): Promise<void> =>\n        __tsrInflaterFlush(inflater, controller),\n      cancelSync: (reason: unknown): void => { __tsrInflaterClose(inflater); },\n    }, { highWaterMark: 16384 }, { highWaterMark: 16384, size: (chunk: Uint8Array): number => chunk.byteLength });\n  }\n\n  get readable(): __TsrReadableStream<Uint8Array> {\n    return this._transform.readable;\n  }\n\n  get writable(): __TsrWritableStream<Uint8Array> {\n    return this._transform.writable;\n  }\n}\n".replace(/^(?:\/\/[^\n]*\n)+/u, "");
 var NAMES = /* @__PURE__ */ new Map([
   ["ReadableStream", "__TsrReadableStream"],
   ["ReadableStreamDefaultReader", "__TsrReadableStreamDefaultReader"],
   ["ReadableStreamDefaultController", "__TsrReadableStreamDefaultController"],
+  ["ReadableByteStreamController", "__TsrReadableByteStreamController"],
   ["ReadableStreamReadResult", "__TsrReadResult"],
   ["WritableStream", "__TsrWritableStream"],
   ["WritableStreamDefaultWriter", "__TsrWritableStreamDefaultWriter"],
@@ -26923,12 +26982,11 @@ var NAMES = /* @__PURE__ */ new Map([
   ["DecompressionStream", "__TsrDecompressionStream"]
 ]);
 var UNSUPPORTED = /* @__PURE__ */ new Map([
-  ["ReadableStreamBYOBReader", "BYOB readers are unsupported"],
-  ["ReadableStreamBYOBRequest", "byte streams are unsupported"],
-  ["ReadableByteStreamController", "byte streams are unsupported"],
+  ["ReadableStreamBYOBReader", "BYOB readers and requests are unsupported: they read into the reader's own buffer, whose views would need shared ArrayBuffers (see docs/language/host-apis.md#streams)"],
+  ["ReadableStreamBYOBRequest", "BYOB readers and requests are unsupported: they read into the reader's own buffer, whose views would need shared ArrayBuffers (see docs/language/host-apis.md#streams)"],
   ["UnderlyingSource", "the standard library's UnderlyingSource type does not say which callbacks return promises; give the source its own type (a class or an object type) or write it in the ReadableStream constructor call"],
   ["UnderlyingDefaultSource", "the standard library's UnderlyingDefaultSource type does not say which callbacks return promises; give the source its own type (a class or an object type) or write it in the ReadableStream constructor call"],
-  ["UnderlyingByteSource", "byte streams are unsupported"],
+  ["UnderlyingByteSource", "the standard library's UnderlyingByteSource type does not say which callbacks return promises; write the byte source in the ReadableStream constructor call"],
   ["UnderlyingSink", "the standard library's UnderlyingSink type does not say which callbacks return promises; give the sink its own type (a class or an object type) or write it in the WritableStream constructor call"],
   ["Transformer", "the standard library's Transformer type does not say which callbacks return promises; give the transformer its own type (a class or an object type) or write it in the TransformStream constructor call"],
   ["CompressionStream", "CompressionStream is unsupported: Node.js compresses with its own zlib build, whose output no Rust crate reproduces (see the Compression section of docs/language/host-apis.md)"]
@@ -26937,6 +26995,7 @@ var MEMBERS2 = {
   ReadableStream: ["locked", "cancel", "getReader", "pipeThrough", "pipeTo", "tee", "values"],
   ReadableStreamDefaultReader: ["read", "releaseLock", "closed", "cancel"],
   ReadableStreamDefaultController: ["desiredSize", "close", "enqueue", "error"],
+  ReadableByteStreamController: ["desiredSize", "close", "enqueue", "error"],
   WritableStream: ["locked", "abort", "close", "getWriter"],
   WritableStreamDefaultWriter: ["closed", "desiredSize", "ready", "abort", "close", "releaseLock", "write"],
   WritableStreamDefaultController: ["error", "signal"],
@@ -26995,8 +27054,13 @@ function lowerStreams({ program, checker, files, fail: fail3, edits }) {
     return symbol && /^(Underlying\w*(Source|Sink)|Transformer|QueuingStrategy)$/u.test(symbol.name) && libraryOnly(program, symbol) ? symbol.name : void 0;
   };
   const iterableKind = (type) => {
+    if (type.flags & typescript_default.TypeFlags.StringLike) return "sync";
+    if (type.isUnion()) return void 0;
+    if (checker.isArrayType(type) || checker.isTupleType(type)) return "sync";
     const symbol = type.aliasSymbol ?? type.symbol;
-    return symbol?.name === "AsyncGenerator" && libraryOnly(program, symbol) ? "async" : void 0;
+    if (!symbol || !libraryOnly(program, symbol)) return void 0;
+    if (symbol.name === "AsyncGenerator") return "async";
+    return ["Generator", "Set", "ReadonlySet", "Map", "ReadonlyMap"].includes(symbol.name) ? "sync" : void 0;
   };
   const modeOf = (type, node, name) => {
     const parts = type.isUnion() ? type.types : [type];
@@ -27031,6 +27095,8 @@ function lowerStreams({ program, checker, files, fail: fail3, edits }) {
     })(file);
   }
   if (!constructs) return false;
+  let byteChunk = "Uint8Array";
+  const byteStreams = [...files].some((file) => /\btype\s*:\s*['"]bytes['"]/u.test(file.text));
   for (const file of files) {
     if (users.has(file) || file.isDeclarationFile) continue;
     (function visit(node) {
@@ -27073,7 +27139,7 @@ function lowerStreams({ program, checker, files, fail: fail3, edits }) {
   const runtimeNames = new Set([...RUNTIME.matchAll(/^(?:class|interface|type|function) (__[Tt]sr\w+)/gmu)].map((match) => match[1]));
   const exported = /* @__PURE__ */ new Set();
   for (const file of users) lowerFile(file);
-  let runtime = RUNTIME;
+  let runtime = RUNTIME.replace("__TsrReadableStreamDefaultController<Uint8Array>;", `__TsrReadableStreamDefaultController<${byteChunk}>;`);
   for (const name of exported) runtime = runtime.replace(new RegExp(`^((?:class|interface|type|function) ${name}\\b)`, "mu"), "export $1");
   const homeList = edits.get(home);
   homeList.push({ start: afterImports(home), end: afterImports(home), text: runtime + "\n", order: -1 });
@@ -27092,7 +27158,16 @@ function lowerStreams({ program, checker, files, fail: fail3, edits }) {
       const seen = /* @__PURE__ */ new Set();
       for (const prop of literal.properties) {
         const name = prop.name && (typescript_default.isIdentifier(prop.name) || typescript_default.isStringLiteral(prop.name)) ? prop.name.text : void 0;
-        if (name === "type" && kind === "ReadableStream") fail3(prop, "byte streams (type: 'bytes') are unsupported");
+        if (name === "type" && kind === "ReadableStream") {
+          if (!typescript_default.isPropertyAssignment(prop) || !typescript_default.isStringLiteralLike(prop.initializer) || prop.initializer.text !== "bytes") {
+            fail3(prop, "the type of an underlying source must be the literal 'bytes'");
+          }
+          replace(prop, "bytes: true");
+          continue;
+        }
+        if (name === "autoAllocateChunkSize" && kind === "ReadableStream") {
+          fail3(prop, "autoAllocateChunkSize is unsupported: each read would fill a buffer the source writes through controller.byobRequest, whose views would need shared ArrayBuffers");
+        }
         if (!name || !names2.includes(name) || typescript_default.isSpreadAssignment(prop) || typescript_default.isGetAccessor(prop) || typescript_default.isSetAccessor(prop)) {
           fail3(prop, `${kind} ${KINDS[kind]} members other than ${names2.join(", ")} are unsupported`);
         }
@@ -27168,7 +27243,7 @@ function lowerStreams({ program, checker, files, fail: fail3, edits }) {
       if (sourceType) {
         fail3(node, `the ${KINDS[kind]} of a ${kind} has the standard library's type ${sourceType}, whose callbacks may or may not return promises; give it its own type (a class or an object type) or write it in the call`);
       }
-      if (kind === "ReadableStream" && checker.getPropertyOfType(type, "type")) fail3(node, "byte streams (type: 'bytes') are unsupported");
+      if (kind === "ReadableStream" && checker.getPropertyOfType(type, "type")) fail3(node, "the source of a byte stream (type: 'bytes') must be an object literal written in the ReadableStream constructor call");
       const members = [];
       const reads = [];
       for (const name of CALLBACKS[kind]) {
@@ -27237,6 +27312,45 @@ function lowerStreams({ program, checker, files, fail: fail3, edits }) {
         if (!["preventClose", "preventAbort", "preventCancel", "signal"].includes(name)) fail3(prop, `the pipe option ${name ?? "..."} is unsupported`);
       }
     };
+    const isByteSource = (node) => typescript_default.isObjectLiteralExpression(node) && node.properties.some((prop) => prop.name && (typescript_default.isIdentifier(prop.name) || typescript_default.isStringLiteral(prop.name)) && prop.name.text === "type");
+    const isUint8Array = (type) => {
+      const symbol = type?.symbol;
+      return symbol?.name === "Uint8Array" && libraryOnly(program, symbol);
+    };
+    const freshBytes = (node) => {
+      node = typescript_default.skipOuterExpressions(node);
+      if (!isUint8Array(checker.getTypeAtLocation(node))) return false;
+      if (typescript_default.isNewExpression(node)) {
+        const [first] = node.arguments ?? [];
+        const argType = first && checker.getTypeAtLocation(first);
+        return typescript_default.isIdentifier(node.expression) && node.expression.text === "Uint8Array" && (!first || Boolean(argType.flags & typescript_default.TypeFlags.NumberLike) || checker.isArrayType(argType) || checker.isTupleType(argType) || /^(Big)?(Uint|Int|Float)(8|16|32|64)(Clamped)?Array$/u.test(argType.symbol?.name ?? ""));
+      }
+      if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression)) {
+        const { expression: receiver, name } = node.expression;
+        if (typescript_default.isIdentifier(receiver) && receiver.text === "Uint8Array" && ["of", "from"].includes(name.text)) return true;
+        const receiverType = checker.getTypeAtLocation(receiver);
+        if (name.text === "slice" && isUint8Array(receiverType)) return true;
+        if (name.text === "fill" && freshBytes(receiver)) return true;
+        const symbol = receiverType.symbol;
+        if (name.text === "encode" && symbol?.name === "TextEncoder" && libraryOnly(program, symbol)) return true;
+      }
+      return false;
+    };
+    const enqueuedChunk = (node) => {
+      if (freshBytes(node)) return;
+      const message = "a byte stream's enqueue transfers the chunk's buffer (Node.js detaches it, and the reader sees the whole buffer); enqueue a new Uint8Array (new Uint8Array(...), slice(), Uint8Array.from(...), TextEncoder's encode(...)) or a const local holding one that is used nowhere else";
+      const target = typescript_default.skipOuterExpressions(node);
+      if (!typescript_default.isIdentifier(target)) fail3(node, message);
+      const symbol = checker.getSymbolAtLocation(target);
+      const declaration = symbol?.valueDeclaration;
+      if (!declaration || !typescript_default.isVariableDeclaration(declaration) || !declaration.initializer || !(typescript_default.getCombinedNodeFlags(declaration) & typescript_default.NodeFlags.Const) || !freshBytes(declaration.initializer)) fail3(node, message);
+      let uses = 0;
+      (function count(child) {
+        if (typescript_default.isIdentifier(child) && child !== declaration.name && checker.getSymbolAtLocation(child) === symbol) uses++;
+        typescript_default.forEachChild(child, count);
+      })(declaration.getSourceFile());
+      if (uses !== 1) fail3(node, message);
+    };
     const typeArguments = (node, count) => {
       const type = checker.getTypeAtLocation(node);
       const args = checker.getTypeArguments(type).slice(0, count);
@@ -27270,6 +27384,12 @@ function lowerStreams({ program, checker, files, fail: fail3, edits }) {
       return parameter?.type ? checker.getTypeFromTypeNode(parameter.type) : void 0;
     };
     (function visit(node) {
+      if ((typescript_default.isIdentifier(node) || typescript_default.isPropertyAccessExpression(node)) && !(typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name === node) && !(typescript_default.isPropertyAccessExpression(node.parent) && node.parent.expression === node) && !(node.parent && "name" in node.parent && node.parent.name === node && !typescript_default.isPropertyAccessExpression(node.parent)) && typescript_default.isExpression(node) && interfaceOf(checker.getTypeAtLocation(node)) === "ReadableByteStreamController") {
+        const context = checker.getContextualType(node);
+        if (context && interfaceOf(context) !== "ReadableByteStreamController") {
+          fail3(node, "a byte stream's controller can only be kept where its type is ReadableByteStreamController");
+        }
+      }
       if (typescript_default.isIdentifier(node)) {
         const name = libraryName(node);
         const heritage = node.parent;
@@ -27314,6 +27434,31 @@ function lowerStreams({ program, checker, files, fail: fail3, edits }) {
           end: node.typeArguments ? node.typeArguments.end + 1 : node.expression.end,
           text: `${NAMES.get(name)}<${types.join(", ")}>`
         });
+        if (name === "ReadableStream" && args[0] && isByteSource(args[0])) {
+          const types = typeArguments(node, 1);
+          byteChunk = types[0];
+          constructor(types);
+          for (const prop of args[0].properties) {
+            const fn = typescript_default.isMethodDeclaration(prop) ? prop : typescript_default.isPropertyAssignment(prop) && typescript_default.isFunctionLike(prop.initializer) ? prop.initializer : void 0;
+            const [parameter] = fn?.parameters ?? [];
+            if (parameter && ["start", "pull"].includes(prop.name?.getText(file)) && interfaceOf(checker.getTypeAtLocation(parameter)) !== "ReadableByteStreamController") {
+              fail3(parameter, "the controller of a byte stream must have the type ReadableByteStreamController");
+            }
+          }
+          callbacks(name, args[0], false, types);
+          const size = `size: (chunk: ${types[0]}) => chunk.byteLength`;
+          const [, given] = args;
+          if (!given) insert(args[0].end, `, { ${size} }`);
+          else {
+            if (!typescript_default.isObjectLiteralExpression(given) || given.properties.some((prop) => !typescript_default.isPropertyAssignment(prop) || prop.name.getText(file) !== "highWaterMark")) {
+              fail3(given, "the strategy of a byte stream must be an object literal with highWaterMark only, written in the call");
+            }
+            insert(given.getStart(file) + 1, `${size}${given.properties.length ? "," : ""} `);
+          }
+          if (args.length > 2) fail3(args[2], "ReadableStream takes a source and a strategy");
+          for (const arg of args) typescript_default.forEachChild(arg, visit);
+          return;
+        }
         if (name === "ReadableStream" || name === "WritableStream") {
           const types = typeArguments(node, 1);
           constructor(types);
@@ -27360,7 +27505,7 @@ function lowerStreams({ program, checker, files, fail: fail3, edits }) {
         if (!chunk || anyIn(chunk)) fail3(node, "give ReadableStream.from its chunk type (ReadableStream.from<T>(...)); a stream of any is unsupported");
         const kind = iterableKind(checker.getTypeAtLocation(arg));
         if (!kind) {
-          fail3(arg, "ReadableStream.from takes an async generator (Node.js wraps other iterables in an async generator returning yield* iterable, which compiled async generators cannot write)");
+          fail3(arg, "ReadableStream.from takes an async generator, an array, a string, a Set, a Map or a sync generator (other iterables may run program code when Node.js gets their iterator)");
         }
         const text2 = typeText(chunk, node);
         list.push({
@@ -27368,6 +27513,21 @@ function lowerStreams({ program, checker, files, fail: fail3, edits }) {
           end: node.typeArguments ? node.typeArguments.end + 1 : node.expression.end,
           text: `__tsrReadableStreamFrom<${text2}>`
         });
+        if (kind === "sync") {
+          const helper = `__tsr_stream_from${adapters++}`;
+          const argType = checker.getTypeAtLocation(arg);
+          const returnType = (argType.aliasSymbol ?? argType.symbol)?.name === "Generator" ? checker.getTypeArguments(argType)[1] : void 0;
+          const parts = returnType ? returnType.isUnion() ? returnType.types : [returnType] : [];
+          if (parts.some((part) => part.flags & (typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown) || checker.getPropertyOfType(part, "then"))) {
+            fail3(arg, "ReadableStream.from of a generator that may return a promise or another thenable is unsupported (the stream would wait for it)");
+          }
+          helpers.push(`async function* ${helper}(iterable: ${runtimeText(typeText(argType, node))}): AsyncGenerator<${text2}, void, undefined> {
+  yield* iterable;
+  return undefined;
+}`);
+          insert(arg.getStart(file), `${helper}(`);
+          insert(arg.end, ")", 1);
+        }
         visit(arg);
         return;
       }
@@ -27375,11 +27535,19 @@ function lowerStreams({ program, checker, files, fail: fail3, edits }) {
         const owner = interfaceOf(checker.getTypeAtLocation(node.expression));
         if (owner) {
           const member = node.name.text;
+          if (owner === "ReadableByteStreamController" && member === "byobRequest") fail3(node.name, UNSUPPORTED.get("ReadableStreamBYOBRequest"));
           if (!MEMBERS2[owner].includes(member)) fail3(node.name, `${owner}.${member} is unsupported`);
           const call = node.parent;
           if (typescript_default.isCallExpression(call) && call.expression === node) {
             if (owner === "ReadableStream" && member === "getReader" && call.arguments.length) {
-              fail3(call, "BYOB readers (getReader({ mode: 'byob' })) are unsupported");
+              fail3(call, `getReader({ mode: 'byob' }): ${UNSUPPORTED.get("ReadableStreamBYOBReader")}`);
+            }
+            if (owner === "ReadableByteStreamController" && member === "enqueue" && call.arguments[0]) enqueuedChunk(call.arguments[0]);
+            if (owner === "ReadableStream" && member === "tee" && byteStreams) {
+              const [chunk] = checker.getTypeArguments(checker.getTypeAtLocation(node.expression).getNonNullableType());
+              if (chunk && isUint8Array(chunk)) {
+                fail3(call, "tee of a stream of Uint8Array in a program with byte streams is unsupported (Node.js tees a byte stream with its own algorithm, which clones chunks and reads with BYOB readers)");
+              }
             }
             if (owner === "ReadableStream" && (member === "pipeTo" || member === "pipeThrough")) pipeOptions(call.arguments[1]);
             const pair = call.arguments[0];
@@ -27805,8 +27973,8 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
       return type.isUnion() ? type.types : [type];
     }
     function classify(type, names) {
-      const primitive = typescript_default.TypeFlags.StringLike | typescript_default.TypeFlags.NumberLike | typescript_default.TypeFlags.BooleanLike | typescript_default.TypeFlags.BigIntLike | typescript_default.TypeFlags.ESSymbolLike | typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Void | typescript_default.TypeFlags.Never | typescript_default.TypeFlags.EnumLike;
-      if (type.flags & primitive) return false;
+      const primitive2 = typescript_default.TypeFlags.StringLike | typescript_default.TypeFlags.NumberLike | typescript_default.TypeFlags.BooleanLike | typescript_default.TypeFlags.BigIntLike | typescript_default.TypeFlags.ESSymbolLike | typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Void | typescript_default.TypeFlags.Never | typescript_default.TypeFlags.EnumLike;
+      if (type.flags & primitive2) return false;
       if (!(type.flags & typescript_default.TypeFlags.Object)) return void 0;
       if (checker.isArrayType(type) || checker.isTupleType(type)) return false;
       const seen = /* @__PURE__ */ new Set();
@@ -27834,8 +28002,8 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
 // src/constructor-values.mjs
 import { dirname as dirname12, relative as relative8 } from "node:path";
 var K15 = typescript_default.SyntaxKind;
-var HOLDERS = /* @__PURE__ */ new Set(["Array", "ReadonlyArray", "Map", "ReadonlyMap", "Set", "ReadonlySet", "Record", "Promise", "Partial", "Readonly"]);
-function lowerConstructorValues({ program, checker, files, fail: fail3, edits, fresh }) {
+var HOLDERS = /* @__PURE__ */ new Set(["Array", "ReadonlyArray", "Map", "ReadonlyMap", "Set", "ReadonlySet", "WeakMap", "WeakSet", "Record", "Promise", "Partial", "Readonly"]);
+function lowerConstructorValues({ program, checker, files, entry, fail: fail3, edits, fresh }) {
   if (![...files].some((file) => /\bclass\b/u.test(file.text))) return false;
   const isLibrary = (node) => program.isSourceFileDefaultLibrary(node.getSourceFile()) || node.getSourceFile().isDeclarationFile;
   const aliased = (symbol) => symbol && symbol.flags & typescript_default.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
@@ -27935,36 +28103,78 @@ function lowerConstructorValues({ program, checker, files, fail: fail3, edits, f
   const isExcluded = (node) => Boolean(typescript_default.findAncestor(node, (ancestor) => excluded.has(ancestor)));
   const bases = /* @__PURE__ */ new Map();
   const statics = /* @__PURE__ */ new Map();
-  const signatureOf = (type, node) => {
+  const signaturesOf = (type, node) => {
     const signatures = type.getConstructSignatures();
-    if (signatures.length !== 1) fail3(node, "a constructor type with overloaded construct signatures is unsupported");
-    return signatures[0];
+    const results = new Set(signatures.map((signature2) => checker.typeToString(signature2.getReturnType())));
+    if (results.size !== 1) fail3(node, "overloaded construct signatures making different instance types are unsupported");
+    return signatures;
   };
   const typeText = (type, node) => {
     const text2 = checker.typeToString(type, void 0, typescript_default.TypeFormatFlags.NoTruncation);
     if (/\bimport\(|typeof |\{|=>/u.test(text2)) fail3(node, `unsupported type in a constructor type: ${text2}`);
     return text2;
   };
-  const baseFor = (signature2, node) => {
-    const parameters = signature2.getParameters().map((parameter, index) => {
+  const baseFor = (signatures, node) => {
+    if (signatures.length === 1 && isAnyRest(signatures[0])) {
+      let base2 = bases.get("...any");
+      if (!base2) {
+        base2 = { name: fresh("__tsr_Ctor"), open: true, overloads: [{ method: "__new", parameters: void 0 }] };
+        bases.set("...any", base2);
+      }
+      return base2;
+    }
+    const overloads = signatures.map((signature2, index) => ({ method: index ? `__new_${index}` : "__new", parameters: parametersOf(signature2, node) })).filter((overload) => overload.parameters.every(Boolean));
+    const key = overloads.length + ":" + overloads.map((overload) => overload.parameters.map((p) => (p.rest ? "..." : "") + (p.optional ? "?" : "") + p.type).join(", ")).join(" | ");
+    let base = bases.get(key);
+    if (!base) {
+      base = { name: fresh("__tsr_Ctor"), overloads };
+      bases.set(key, base);
+    }
+    return base;
+  };
+  const isAnyRest = (signature2) => {
+    const parameters = signature2.getParameters();
+    const declaration = parameters.length === 1 ? parameters[0].valueDeclaration : void 0;
+    if (!declaration || !typescript_default.isParameter(declaration) || !declaration.dotDotDotToken) return false;
+    const type = checker.getTypeOfSymbolAtLocation(parameters[0], declaration);
+    return Boolean(type.flags & typescript_default.TypeFlags.Any || checker.isArrayType(type) && checker.getTypeArguments(type)[0]?.flags & typescript_default.TypeFlags.Any);
+  };
+  const parametersOf = (signature2, node) => {
+    const all = signature2.getParameters();
+    return all.map((parameter, index) => {
       const declaration = parameter.valueDeclaration;
-      if (!declaration || !typescript_default.isParameter(declaration)) fail3(node, "unsupported constructor type parameters");
+      if (!declaration || !typescript_default.isParameter(declaration)) {
+        const type2 = checker.getTypeOfSymbol(parameter);
+        if (type2.flags & typescript_default.TypeFlags.Never) return void 0;
+        const rest2 = index === all.length - 1 && Boolean(signature2.flags & 1);
+        const optional2 = !rest2 && index >= (signature2.minArgumentCount ?? all.length);
+        return { rest: rest2, optional: optional2, type: typeText(type2, node), name: `p${index}` };
+      }
       const type = checker.getTypeOfSymbolAtLocation(parameter, declaration);
       if (typeUsesParameters(type)) fail3(declaration, "a constructor type whose parameters use type parameters is unsupported");
       const rest = Boolean(declaration.dotDotDotToken);
       if (rest && type.flags & typescript_default.TypeFlags.Any || rest && checker.isArrayType(type) && checker.getTypeArguments(type)[0]?.flags & typescript_default.TypeFlags.Any) {
-        fail3(declaration, "a constructor type with `...args: any[]` is unsupported (declare the constructor parameters)");
+        fail3(declaration, "a constructor type with `...args: any[]` after other parameters is unsupported (declare the constructor parameters)");
       }
       const optional = !rest && Boolean(declaration.questionToken || declaration.initializer);
       return { rest, optional, type: typeText(type, declaration), name: `p${index}` };
     });
-    const key = parameters.map((p) => (p.rest ? "..." : "") + (p.optional ? "?" : "") + p.type).join(", ");
-    let base = bases.get(key);
-    if (!base) {
-      base = { name: fresh("__tsr_Ctor"), parameters };
-      bases.set(key, base);
+  };
+  const openSite = (base, node) => {
+    const parameters = (node.arguments ?? []).map((argument, index) => {
+      if (typescript_default.isSpreadElement(argument)) fail3(argument, "spreading arguments into a class value of type new (...args: any[]) => T is unsupported");
+      const type = checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(argument));
+      if (type.flags & (typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown)) fail3(argument, "an argument of type any to a class value of type new (...args: any[]) => T is unsupported");
+      return { rest: false, optional: false, type: typeText(type, argument), name: `p${index}`, value: type };
+    });
+    const text2 = (list) => list.map((p) => p.type).join(", ");
+    const overload = base.overloads[0];
+    if (!overload.parameters) {
+      overload.parameters = parameters;
+      overload.site = node;
+    } else if (text2(overload.parameters) !== text2(parameters)) {
+      fail3(node, `class values of type new (...args: any[]) => T are constructed with (${text2(parameters)}) here and with (${text2(overload.parameters)}) elsewhere, which is unsupported (declare the constructor parameters)`);
     }
-    return base;
   };
   const typeUsesParameters = (type) => {
     if (type.flags & typescript_default.TypeFlags.TypeParameter) return true;
@@ -27975,12 +28185,12 @@ function lowerConstructorValues({ program, checker, files, fail: fail3, edits, f
   const staticFor = (info, node) => {
     let family = statics.get(info);
     if (family) return family;
-    if (info.node.typeParameters?.length) fail3(node, `a generic class as a value (typeof ${info.name}) is unsupported`);
+    if (info.node.typeParameters?.length) fail3(node, `a generic class as a value of its own type (typeof ${info.name}) is unsupported: declare a constructor type that names its type arguments (new (...) => ${info.name}<...>)`);
     const type = checker.getTypeOfSymbol(info.symbol);
     family = {
       name: fresh(`__tsr_${info.name}_class`),
       info,
-      base: baseFor(signatureOf(type, node), node),
+      base: baseFor(signaturesOf(type, node), node),
       instance: info.name,
       members: /* @__PURE__ */ new Map(),
       static: true
@@ -27988,29 +28198,35 @@ function lowerConstructorValues({ program, checker, files, fail: fail3, edits, f
     statics.set(info, family);
     return family;
   };
-  const familyOf = (type, node) => {
+  const familyOf = (type, node, probe = false) => {
     if (!type) return void 0;
     if (type.isUnion()) {
       const parts = type.types.filter((part) => !(part.flags & (typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Void)));
-      if (parts.length === type.types.length) {
-        const families = parts.map((part) => familyOf(part, node));
-        if (families.every((family) => !family)) return void 0;
-        fail3(node, "a union of constructor types is unsupported (declare one constructor type)");
-      }
-      if (parts.length !== 1) return void 0;
-      type = parts[0];
+      if (parts.length === 1) return familyOf(parts[0], node);
+      const families = parts.map((part) => familyOf(part, node, true));
+      if (families.every((family) => !family)) return void 0;
+      if (parts.some(isFunctionClass)) fail3(node, "a union of classes including a class declared in a function is unsupported (declare a constructor type)");
+      if (families.some((family) => !family)) fail3(node, "a union of a class value and other values is unsupported");
+      return unionFamily(parts.length === type.types.length ? type : checker.getNonNullableType(type), node);
     }
     if (!(type.flags & typescript_default.TypeFlags.Object) || !type.getConstructSignatures().length || type.getCallSignatures().length) return void 0;
     const info = type.symbol && byStatic.get(type.symbol);
-    if (info) return staticFor(info, node);
+    if (info) return probe || staticFor(info, node);
     if (isFunctionClass(type)) return void 0;
     const declarations2 = type.symbol?.declarations ?? [];
     if (!declarations2.length || declarations2.some(isLibrary)) return void 0;
     if (!declarations2.every((declaration) => typescript_default.isConstructorTypeNode(declaration) || typescript_default.isTypeLiteralNode(declaration))) return void 0;
+    if (probe) return true;
     if (checker.getPropertiesOfType(type).length) fail3(node, "a constructor type with properties is unsupported (use typeof of a class)");
-    const signature2 = signatureOf(type, node);
-    const instance = signature2.getReturnType();
-    return { base: baseFor(signature2, node), instanceType: instance };
+    const signatures = signaturesOf(type, node);
+    return { base: baseFor(signatures, node), instanceType: signatures[0].getReturnType() };
+  };
+  const unionFamily = (type, node) => {
+    const signatures = type.getConstructSignatures();
+    if (!signatures.length) {
+      fail3(node, `the classes of ${checker.typeToString(type)} take different constructor parameters, so a value of the union cannot be one constructor type (declare one constructor type)`);
+    }
+    return { base: baseFor(signaturesOf(type, node), node), instanceType: signatures[0].getReturnType() };
   };
   const familyText = (family, node, inScope) => {
     if (family.static) return family.name;
@@ -28022,24 +28238,34 @@ function lowerConstructorValues({ program, checker, files, fail: fail3, edits, f
   const fits = (from, to) => sameFamily(from, to) || Boolean(from?.static && !to.static && from.base === to.base && checker.typeToString(to.instanceType) === from.instance);
   const objects = /* @__PURE__ */ new Map();
   const objectFor = (info, family, site) => {
-    if (info.node.typeParameters?.length) fail3(site, `a generic class as a value (${info.name}) is unsupported`);
     const instance = family.static ? family.instance : checker.typeToString(family.instanceType, void 0, typescript_default.TypeFormatFlags.NoTruncation);
     if (!family.static && !classInstanceText(family.instanceType)) {
       fail3(site, `the instance type of a constructor type must be a class (here ${instance})`);
     }
-    const expected = family.static ? family.info : classes.get(family.instanceType.symbol) ?? byStatic.get(family.instanceType.symbol);
-    if (expected && !chainOf(info).includes(expected)) fail3(site, `${info.name} is not ${expected.name} or a class extending it`);
+    const expected = family.static ? [family.info] : instanceParts(family.instanceType).map((part) => classes.get(part.symbol) ?? byStatic.get(part.symbol));
+    if (!chainOf(info).some((item) => expected.includes(item))) {
+      fail3(site, `${info.name} is not ${expected.map((item) => item.name).join(" or ")} or a class extending ${expected.length > 1 ? "one of them" : "it"} (TypeScript can type classes that look alike as one another: declare the constructor type)`);
+    }
+    let typeArguments = "";
+    if (info.node.typeParameters?.length) {
+      const part = !family.static && !family.instanceType.isUnion() && family.instanceType;
+      if (!part || classes.get(part.symbol) !== info && byStatic.get(part.symbol) !== info) {
+        fail3(site, family.static ? `a generic class as a value of its own type (typeof ${info.name}) is unsupported (declare a constructor type that names its type arguments)` : `the generic class ${info.name} as a value needs a constructor type whose instance type is ${info.name} with its type arguments`);
+      }
+      typeArguments = `<${checker.getTypeArguments(part).map((argument) => typeText(argument, site)).join(", ")}>`;
+    }
     if (!family.static && typeUsesParameters(family.instanceType)) fail3(site, "a class passed for a constructor type whose instance type uses type parameters of the enclosing code is unsupported");
     if (info.node.members.some((member) => member.name && typescript_default.isIdentifier(member.name) && member.name.text === "name" && member.modifiers?.some((m) => m.kind === K15.StaticKeyword))) fail3(site, `${info.name} as a value: a static member named name is unsupported`);
     const key = `${family.static ? family.name : family.base.name + "<" + instance + ">"}\0${info.name}\0${info.file.fileName}\0${info.node.pos}`;
     let object = objects.get(key);
     if (!object) {
-      object = { info, family, instance, className: fresh(info.ref ?? info.name), name: fresh(`__tsr_${info.ref ?? info.name}`) };
+      object = { info, family, instance, typeArguments, className: fresh(info.ref ?? info.name), name: fresh(`__tsr_${info.ref ?? info.name}`) };
       objects.set(key, object);
     }
     return object;
   };
-  const classInstanceText = (type) => Boolean(type.symbol && classes.get(type.symbol) || byStatic.get(type.symbol));
+  const instanceParts = (type) => type.isUnion() ? type.types : [type];
+  const classInstanceText = (type) => instanceParts(type).every((part) => Boolean(part.symbol && (classes.get(part.symbol) || byStatic.get(part.symbol))));
   const chainOf = (info) => {
     const chain = [];
     for (let current = info; current && !chain.includes(current); ) {
@@ -28085,10 +28311,104 @@ function lowerConstructorValues({ program, checker, files, fail: fail3, edits, f
     }
     if (typescript_default.isVariableDeclaration(parent) && parent.initializer === outer && !parent.type) return "own";
     const contextual = checker.getContextualType(outer);
-    return contextual ? familyOf(contextual, site) ?? "none" : "none";
+    if (contextual) return familyOf(contextual, site) ?? "none";
+    const inferred = inferredType(outer);
+    return inferred ? familyOf(inferred, site) ?? "none" : "none";
+  };
+  const inferredHolders = /* @__PURE__ */ new Map();
+  const inferredType = (expression, nested = false, register = true) => {
+    let outer = expression;
+    while (typescript_default.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    const parent = outer.parent;
+    if (typescript_default.isVariableDeclaration(parent) && parent.initializer === outer && !parent.type && typescript_default.isIdentifier(parent.name) && nested) {
+      const type = checker.getTypeAtLocation(parent.name);
+      if (register) inferredHolders.set(parent, type);
+      return type;
+    }
+    if (typescript_default.isForOfStatement(parent) && parent.expression === outer && nested) {
+      const type = checker.getTypeAtLocation(outer);
+      if (register) inferredHolders.set(outer, type);
+      return type;
+    }
+    if (typescript_default.isArrayLiteralExpression(parent)) {
+      const type = inferredType(parent, true, register);
+      return type && checker.isArrayType(type) ? checker.getTypeArguments(type)[0] : void 0;
+    }
+    if (typescript_default.isConditionalExpression(parent) && parent.condition !== outer || typescript_default.isBinaryExpression(parent) && [K15.QuestionQuestionToken, K15.BarBarToken].includes(parent.operatorToken.kind) && parent.right === outer) {
+      return inferredType(parent, true, register);
+    }
+    if (nested && !typescript_default.isAsExpression(parent) && !typescript_default.isSatisfiesExpression(parent) && !checker.getContextualType(outer)) {
+      const type = checker.getTypeAtLocation(outer);
+      if (register) inferredHolders.set(outer, type);
+      return type;
+    }
+    return void 0;
+  };
+  const holderTypeText = (type, file, node) => {
+    const parts = type.isUnion() ? type.types : [type];
+    const nullish = parts.filter((part) => part.flags & (typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null));
+    const rest = nullish.length ? parts.length - nullish.length === 1 ? parts.find((part) => !nullish.includes(part)) : checker.getNonNullableType(type) : type;
+    let text2;
+    const family = familyOf(rest, node);
+    if (family) {
+      use(file, family.static ? family : family.base);
+      text2 = familyText(family, node);
+    } else if (checker.isArrayType(rest)) {
+      text2 = `(${holderTypeText(checker.getTypeArguments(rest)[0], file, node)})[]`;
+    } else {
+      fail3(node, `class values in a holder TypeScript types as ${checker.typeToString(type)} are unsupported (declare its type)`);
+    }
+    return [text2, ...nullish.map((part) => checker.typeToString(part))].join(" | ");
   };
   const typeNodes = /* @__PURE__ */ new Map();
   const valueSites = /* @__PURE__ */ new Map();
+  const printedSites = /* @__PURE__ */ new Map();
+  const unkeyed = (name, node) => {
+    const symbol = aliased(checker.getSymbolAtLocation(name));
+    const declarations2 = symbol?.declarations ?? [];
+    if (["Map", "ReadonlyMap", "Set", "ReadonlySet"].includes(symbol?.name) && declarations2.length && declarations2.every(isLibrary)) {
+      fail3(node, `classes as ${symbol.name.replace("Readonly", "")} ${symbol.name.endsWith("Map") ? "keys" : "elements"} are unsupported: compiled Maps and Sets key by value, not by object identity (key them by the class's name, or use a WeakMap or WeakSet)`);
+    }
+  };
+  const isGlobal = (node, name) => {
+    if (!typescript_default.isIdentifier(node) || node.text !== name) return false;
+    const declarations2 = checker.getSymbolAtLocation(node)?.declarations ?? [];
+    return declarations2.length > 0 && declarations2.every(isLibrary);
+  };
+  const sourceTextUse = (site) => {
+    let outer = site;
+    while (typescript_default.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    const parent = outer.parent;
+    const name = site.getText();
+    if (typescript_default.isCallExpression(parent) && parent.arguments[0] === outer && isGlobal(parent.expression, "String") || typescript_default.isTemplateSpan(parent) || typescript_default.isBinaryExpression(parent) && [K15.PlusToken, K15.PlusEqualsToken].includes(parent.operatorToken.kind)) {
+      return `converting the class ${name} to a string gives its source text, which depends on how TypeScript is compiled to JavaScript, so it is unsupported (use ${name}.name)`;
+    }
+    return void 0;
+  };
+  const printedClass = (site, info) => {
+    let outer = site;
+    while (typescript_default.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    const call = outer.parent;
+    if (!typescript_default.isCallExpression(call) || !call.arguments.includes(outer) || !typescript_default.isPropertyAccessExpression(call.expression) || !isGlobal(call.expression.expression, "console") || !["log", "info", "warn", "error", "debug"].includes(call.expression.name.text)) return void 0;
+    const name = site.getText();
+    const first = call.arguments[0];
+    if (first !== outer && !(typescript_default.isStringLiteralLike(first) && !first.text.includes("%")) && checker.getTypeAtLocation(first).flags & (typescript_default.TypeFlags.StringLike | typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown)) {
+      fail3(site, `printing the class ${name} after a string that may be a format string is unsupported`);
+    }
+    if (info.node.members.some((member) => typescript_default.isClassStaticBlockDeclaration(member) || typescript_default.isPropertyDeclaration(member) && member.modifiers?.some((m) => m.kind === K15.StaticKeyword))) {
+      fail3(site, `printing the class ${name}, which has static fields, is unsupported`);
+    }
+    const jsName = info.node.name?.text ?? info.name;
+    const heritage = info.node.heritageClauses?.find((clause) => clause.token === K15.ExtendsKeyword)?.types[0]?.expression;
+    let base = "";
+    if (heritage) {
+      const named = classNamed(heritage);
+      if (named) base = named.node.name?.text ?? named.name;
+      else if (typescript_default.isIdentifier(heritage)) base = heritage.text;
+      else fail3(site, `printing the class ${name}, whose base is not a named class, is unsupported`);
+    }
+    return `[class ${jsName || "(anonymous)"}${base ? " extends " + base : ""}]`;
+  };
   const returnedClasses = /* @__PURE__ */ new Map();
   let any = false;
   const isValueTypePosition = (node) => {
@@ -28124,10 +28444,17 @@ function lowerConstructorValues({ program, checker, files, fail: fail3, edits, f
       if ((typescript_default.isConstructorTypeNode(node) || typescript_default.isTypeQueryNode(node) || typescript_default.isTypeReferenceNode(node) || typescript_default.isTypeLiteralNode(node)) && isValueTypePosition(node)) {
         const family = familyOf(checker.getTypeFromTypeNode(node), node);
         if (family) {
+          const holder = node.parent;
+          if (typescript_default.isTypeReferenceNode(holder) && holder.typeArguments?.[0] === node) unkeyed(holder.typeName, node);
           typeNodes.set(node, family);
           any = true;
           return;
         }
+      }
+      if (typescript_default.isNewExpression(node) && (isGlobal(node.expression, "Map") || isGlobal(node.expression, "Set"))) {
+        const type = checker.getTypeAtLocation(node);
+        const key = type.flags & typescript_default.TypeFlags.Object && type.objectFlags & typescript_default.ObjectFlags.Reference ? checker.getTypeArguments(type)[0] : void 0;
+        if (key && familyOf(key, node, true)) unkeyed(node.expression, node);
       }
       if (typescript_default.isClassExpression(node) && !isExcluded(node) && typescript_default.findAncestor(node.parent, typescript_default.isFunctionLike)) {
         let outer = node;
@@ -28156,7 +28483,17 @@ function lowerConstructorValues({ program, checker, files, fail: fail3, edits, f
         if (info) {
           let family = contextFamily(node);
           if (info.local && (family === "own" || family?.static)) family = "skip";
-          if (family === "none") family = "skip";
+          if (family === "none") {
+            const reason = sourceTextUse(node);
+            if (reason) fail3(node, reason);
+            const printed = printedClass(node, info);
+            if (printed !== void 0) {
+              printedSites.set(node, printed);
+              any = true;
+              return;
+            }
+            family = "skip";
+          }
           if (family !== "skip") {
             valueSites.set(node, { info, family });
             any = true;
@@ -28205,6 +28542,11 @@ function lowerConstructorValues({ program, checker, files, fail: fail3, edits, f
   };
   const rewrite = (file, node) => {
     const emit = (child) => emitNode(child, (grand) => rewrite(file, grand));
+    if (inferredHolders.has(node)) {
+      const type = holderTypeText(inferredHolders.get(node), file, node);
+      if (typescript_default.isVariableDeclaration(node)) return `${node.name.getText(file)}: ${type} = ${emit(node.initializer)}`;
+      return `(${emitNode(node, (child) => child === node ? void 0 : rewrite(file, child))} as ${type})`;
+    }
     if (typeNodes.has(node)) {
       const family = typeNodes.get(node);
       use(file, family.static ? family : family.base);
@@ -28215,6 +28557,7 @@ function lowerConstructorValues({ program, checker, files, fail: fail3, edits, f
     }
     if (returnedClasses.has(node)) {
       const { info, family } = returnedClasses.get(node);
+      if (family.base.open) fail3(node, "returning a class expression for a constructor type with `...args: any[]` is unsupported (declare the constructor parameters)");
       const object = objectFor(info, family, info.node);
       object.inline = true;
       let text2 = emitNode(info.node, (child) => child === info.node ? void 0 : rewrite(file, child));
@@ -28224,6 +28567,7 @@ ${objectText(object)}
 return ${object.name};`;
       return typescript_default.isReturnStatement(node) && typescript_default.isBlock(node.parent) ? statements : `{ ${statements} }`;
     }
+    if (printedSites.has(node)) return JSON.stringify(printedSites.get(node));
     if (valueSites.has(node)) {
       const { info, family } = valueSites.get(node);
       let target = family;
@@ -28239,7 +28583,19 @@ return ${object.name};`;
     if (typescript_default.isNewExpression(node)) {
       const family = valueFamily(node.expression);
       if (family) {
-        return `${emit(node.expression)}.__new(${(node.arguments ?? []).map(emit).join(", ")})`;
+        const base = family.base;
+        let method = "__new";
+        if (base.open) {
+          openSite(base, node);
+        } else if (base.overloads.length > 1) {
+          const resolved = checker.getResolvedSignature(node);
+          const signatures = checker.getTypeAtLocation(node.expression).getConstructSignatures();
+          const index = signatures.findIndex((signature2) => signature2 === resolved || signature2.getDeclaration() === resolved?.getDeclaration());
+          if (index < 0) fail3(node, "the construct signature of this new is unknown");
+          method = index ? `__new_${index}` : "__new";
+          if (!base.overloads.some((overload) => overload.method === method)) fail3(node, "the construct signature of this new is unknown");
+        }
+        return `${emit(node.expression)}.${method}(${(node.arguments ?? []).map(emit).join(", ")})`;
       }
     }
     if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K15.InstanceOfKeyword) {
@@ -28248,7 +28604,7 @@ return ${object.name};`;
         if (!stableText(node.right)) fail3(node.right, "instanceof of a class value needs a variable, `this` or a property of them on the right");
         if (!stableText(node.left) && !typescript_default.isNewExpression(node.left) && !typescript_default.isCallExpression(node.left)) fail3(node.left, "unsupported instanceof operand");
         const operand = checker.getTypeAtLocation(node.left);
-        const operandClass = operand.symbol && classes.get(operand.symbol);
+        const operandClass = instanceParts(operand).every((part) => part.symbol && classes.get(part.symbol));
         if (!operandClass && !(operand.flags & typescript_default.TypeFlags.TypeParameter)) {
           fail3(node.left, "instanceof of a class value needs an object of a class on the left");
         }
@@ -28265,7 +28621,7 @@ return ${object.name};`;
         const key = node.name.text;
         if (key === "name") {
           if (isWritten(node)) fail3(node, "a class value's name cannot be assigned");
-          return `${emit(node.expression)}.name`;
+          return `${emit(node.expression)}${node.questionDotToken ? "?." : "."}name`;
         }
         if (!family.static) fail3(node.name, `a class value of a constructor type has no member ${key} (only name, new and instanceof)`);
         const member = memberOf(family, key, node.name);
@@ -28280,7 +28636,7 @@ return ${object.name};`;
         }
         if (isWritten(node)) fail3(node, `unsupported update of the static ${key} through a class value (assign it with =)`);
         member.read = true;
-        return `${receiver}.__get_${key}()`;
+        return `${receiver}${node.questionDotToken ? "?." : "."}__get_${key}()`;
       }
     }
     if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && !classNamed(node.expression)) {
@@ -28288,7 +28644,7 @@ return ${object.name};`;
       if (family?.static) {
         const member = memberOf(family, node.expression.name.text, node.expression.name);
         if (member.method) {
-          return `${emit(node.expression.expression)}.__call_${member.key}(${node.arguments.map(emit).join(", ")})`;
+          return `${emit(node.expression.expression)}${node.expression.questionDotToken ? "?." : "."}__call_${member.key}(${node.arguments.map(emit).join(", ")})`;
         }
       }
     }
@@ -28351,7 +28707,7 @@ return ${object.name};`;
         if (!(typescript_default.isPropertyAccessExpression(parent.expression) && ["push", "unshift", "set", "add", "includes", "indexOf", "has", "delete", "get"].includes(parent.expression.name.text))) fail3(node, "a class value cannot be passed to a built-in function");
       }
     }
-    const contextual = checker.getContextualType(outer);
+    const contextual = checker.getContextualType(outer) ?? inferredType(outer, false, false);
     const target = contextual && familyOf(contextual, node);
     if (target && !fits(family, target)) fail3(node, "converting a class value between different constructor types is unsupported");
   };
@@ -28368,45 +28724,27 @@ return ${object.name};`;
     })(file);
   }
   const placed = /* @__PURE__ */ new Map();
-  const put = (file, text2, at) => {
+  const put = (file, text2, at, order = 0) => {
     if (!placed.has(file)) placed.set(file, []);
-    placed.get(file).push({ text: text2, at });
+    placed.get(file).push({ text: text2, at, order });
   };
   const hosts = new Set([...objects.values()].filter((object) => !object.info.local).map((object) => object.info.file));
   for (const object of objects.values()) if (object.info.local) hosts.add(object.info.file);
   for (const family of statics.values()) hosts.add(family.info.file);
-  const imports = (file) => {
-    const out = /* @__PURE__ */ new Set();
-    for (const statement of file.statements) {
-      const specifier = (typescript_default.isImportDeclaration(statement) || typescript_default.isExportDeclaration(statement)) && statement.moduleSpecifier;
-      const target = specifier && typescript_default.isStringLiteral(specifier) && checker.getSymbolAtLocation(specifier)?.valueDeclaration;
-      if (target && files.has(target)) out.add(target);
-    }
-    return out;
-  };
-  const reaches = (from, to) => {
-    const seen = /* @__PURE__ */ new Set();
-    const stack = [...imports(from)];
-    while (stack.length) {
-      const file = stack.pop();
-      if (file === to) return true;
-      if (seen.has(file)) continue;
-      seen.add(file);
-      stack.push(...imports(file));
-    }
-    return false;
-  };
   const usedFiles = new Set([...typeNodes.keys(), ...valueSites.keys()].map((node) => node.getSourceFile()));
-  const home = hosts.size <= 1 ? [...hosts][0] ?? [...usedFiles][0] : [...hosts].find((file) => [...hosts].every((other) => other === file || !reaches(file, other)));
-  if (!home) {
-    fail3([...valueSites.keys()][0] ?? [...typeNodes.keys()][0], "the modules declaring classes used as constructor values import each other (a cycle), which is unsupported");
+  let home = [...hosts][0] ?? [...usedFiles][0];
+  if (hosts.size > 1) {
+    const order = loadOrder();
+    home = order.find((file) => hosts.has(file)) ?? home;
   }
   for (const base of bases.values()) base.home = home;
   for (const family of statics.values()) family.home = family.info.file;
   for (const object of objects.values()) object.home = object.info.file;
   const exported = (item) => item.home && [...uses].some(([file, set]) => file !== item.home && set.has(item)) ? "export " : "";
+  for (const family of statics.values()) use(family.home, family.base);
+  for (const object of objects.values()) use(object.home, object.family.static ? object.family : object.family.base);
   for (const base of bases.values()) {
-    put(home, `${exported(base)}abstract class ${base.name}<T> { constructor(readonly name: string) {} abstract __new(${parameterList(base)}): T; abstract __test(value: T): boolean; }`);
+    put(home, `${exported(base)}abstract class ${base.name}<T> { constructor(readonly name: string) {}` + base.overloads.map((overload) => ` abstract ${overload.method}(${parameterList(overload)}): T;`).join("") + " abstract __test(value: T): boolean; }");
   }
   for (const family of statics.values()) {
     const members = [];
@@ -28418,11 +28756,9 @@ return ${object.name};`;
         if (member.write) members.push(`abstract __set_${member.key}(value: ${member.type}): ${member.type};`);
       }
     }
-    use(family.home, family.base);
     put(family.home, `${exported(family)}abstract class ${family.name} extends ${family.base.name}<${family.instance}> { ${members.join(" ")} }`);
   }
   for (const object of objects.values()) {
-    use(object.home, object.family.static ? object.family : object.family.base);
     if (object.inline) continue;
     const text2 = objectText(object, object.info.local ? "" : exported(object));
     if (object.info.local) put(object.info.file, "\n" + text2, object.info.statement.end);
@@ -28442,32 +28778,88 @@ return ${object.name};`;
     }
   }
   for (const [file, list] of placed) {
-    const top = list.filter((item) => item.at === void 0).map((item) => item.text);
+    const top = list.filter((item) => item.at === void 0).sort((a, b) => a.order - b.order).map((item) => item.text);
     if (top.length) {
       const at = afterImports(file);
       edits.get(file).push({ start: at, end: at, text: top.join("\n") + "\n", order: -1 });
     }
-    for (const item of list.filter((entry) => entry.at !== void 0)) {
+    for (const item of list.filter((entry2) => entry2.at !== void 0)) {
       edits.get(file).push({ start: item.at, end: item.at, text: item.text, order: 1 });
     }
   }
   return true;
+  function loadOrder() {
+    const order = [];
+    const seen = /* @__PURE__ */ new Set();
+    const visit = (file) => {
+      if (seen.has(file)) return;
+      seen.add(file);
+      for (const target of runtimeImports(file)) visit(target);
+      order.push(file);
+    };
+    visit(entry && files.has(entry) ? entry : [...files][0]);
+    for (const file of files) visit(file);
+    return order;
+  }
+  function runtimeImports(file) {
+    const values = /* @__PURE__ */ new Set();
+    (function visit(node) {
+      if (typescript_default.isTypeNode(node) && !typescript_default.isExpressionWithTypeArguments(node) || typescript_default.isImportDeclaration(node) || typescript_default.isTypeAliasDeclaration(node) || typescript_default.isInterfaceDeclaration(node) || typescript_default.isHeritageClause(node) && node.token === K15.ImplementsKeyword) return;
+      if (typescript_default.isIdentifier(node)) {
+        const symbol = typescript_default.isShorthandPropertyAssignment(node.parent) && node.parent.name === node ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+        if (symbol) values.add(symbol);
+      }
+      typescript_default.forEachChild(node, visit);
+    })(file);
+    const out = [];
+    for (const statement of file.statements) {
+      const specifier = (typescript_default.isImportDeclaration(statement) || typescript_default.isExportDeclaration(statement)) && statement.moduleSpecifier;
+      const target = specifier && typescript_default.isStringLiteral(specifier) && checker.getSymbolAtLocation(specifier)?.valueDeclaration;
+      if (!target || !files.has(target)) continue;
+      if (typescript_default.isExportDeclaration(statement)) {
+        if (!statement.isTypeOnly) out.push(target);
+        continue;
+      }
+      const clause = statement.importClause;
+      if (!clause) {
+        out.push(target);
+        continue;
+      }
+      if (clause.isTypeOnly) continue;
+      const names = [];
+      if (clause.name) names.push(clause.name);
+      if (clause.namedBindings && typescript_default.isNamespaceImport(clause.namedBindings)) names.push(clause.namedBindings.name);
+      if (clause.namedBindings && typescript_default.isNamedImports(clause.namedBindings)) {
+        names.push(...clause.namedBindings.elements.filter((element) => !element.isTypeOnly).map((element) => element.name));
+      }
+      if (names.some((name) => values.has(checker.getSymbolAtLocation(name)))) out.push(target);
+    }
+    return out;
+  }
   function objectText(object, exportText = "") {
     const { info, family, instance } = object;
     const base = family.base;
     const ref = info.ref ?? info.name;
     const heritage = family.static ? family.name : `${base.name}<${instance}>`;
-    const members = [`constructor() { super(${JSON.stringify(info.name)}); }`];
-    const own = (info.returned ? checker.getTypeAtLocation(info.node) : checker.getTypeOfSymbol(info.symbol)).getConstructSignatures()[0];
-    const accepted2 = own ? own.getParameters().length : 0;
-    const restOwn = own?.getDeclaration()?.parameters?.some((p) => p.dotDotDotToken);
-    const args = base.parameters.filter((p, index) => restOwn || index < accepted2).map((p) => (p.rest ? "..." : "") + p.name);
-    if (info.node.modifiers?.some((m) => m.kind === K15.AbstractKeyword)) {
-      members.push(`__new(${parameterList(base)}): ${instance} { throw new TypeError('Cannot construct an abstract class'); }`);
-    } else {
-      members.push(`__new(${parameterList(base)}): ${instance} { return new ${ref}(${args.join(", ")}); }`);
+    const members = [`constructor() { super(${JSON.stringify(info.node.name?.text ?? info.name)}); }`];
+    const owns = (info.returned ? checker.getTypeAtLocation(info.node) : checker.getTypeOfSymbol(info.symbol)).getConstructSignatures();
+    const accepted2 = Math.max(0, ...owns.map((own) => own.getParameters().length));
+    const restOwn = owns.some((own) => own.getDeclaration()?.parameters?.some((p) => p.dotDotDotToken));
+    for (const overload of base.overloads) {
+      const parameters = overload.parameters ?? [];
+      const args = parameters.filter((p, index) => restOwn || index < accepted2).map((p) => (p.rest ? "..." : "") + p.name);
+      if (info.node.modifiers?.some((m) => m.kind === K15.AbstractKeyword)) {
+        members.push(`${overload.method}(${parameterList(overload)}): ${instance} { throw new TypeError('Cannot construct an abstract class'); }`);
+        continue;
+      }
+      if (base.open && !overload.site) {
+        members.push(`${overload.method}(): ${instance} { throw new TypeError('unreachable'); }`);
+        continue;
+      }
+      if (base.open) checkOpen(info, owns, parameters, overload.site);
+      members.push(`${overload.method}(${parameterList(overload)}): ${instance} { return new ${ref}${object.typeArguments ?? ""}(${args.join(", ")}); }`);
     }
-    members.push(`__test(value: ${instance}): boolean { const object: ${rootOf(info).name} = value; return object instanceof ${ref}; }`);
+    members.push(!family.static && family.instanceType.isUnion() ? `__test(value: ${instance}): boolean { return value instanceof ${ref}; }` : `__test(value: ${instance}): boolean { const object: ${rootOf(info).name}${object.typeArguments && rootOf(info) === info ? object.typeArguments : ""} = value; return object instanceof ${ref}; }`);
     if (family.static) {
       for (const member of family.members.values()) {
         if (member.method) {
@@ -28487,8 +28879,24 @@ return ${object.name};`;
     return `class ${object.className} extends ${heritage} { ${members.join(" ")} }
 ${exportText}const ${object.name} = new ${object.className}();`;
   }
+  function checkOpen(info, owns, parameters, site) {
+    if (!site) return;
+    const fits2 = owns.some((own) => {
+      const declared = own.getParameters();
+      const required = own.getDeclaration()?.parameters?.filter((p) => !p.questionToken && !p.initializer && !p.dotDotDotToken).length ?? 0;
+      const rest = own.getDeclaration()?.parameters?.some((p) => p.dotDotDotToken);
+      if (parameters.length < required || !rest && parameters.length > declared.length) return false;
+      return parameters.every((p, index) => {
+        const parameter = declared[Math.min(index, declared.length - 1)];
+        let type = checker.getTypeOfSymbol(parameter);
+        if (rest && index >= declared.length - 1 && checker.isArrayType(type)) type = checker.getTypeArguments(type)[0];
+        return checker.isTypeAssignableTo(p.value, type);
+      });
+    });
+    if (!fits2) fail3(site, `${info.name || "the class"} does not take the arguments (${parameters.map((p) => p.type).join(", ")}) this new passes through a class value of type new (...args: any[]) => T`);
+  }
   function parameterList(base) {
-    return base.parameters.map((p) => `${p.rest ? "..." : ""}${p.name}${p.optional ? "?" : ""}: ${p.type}`).join(", ");
+    return (base.parameters ?? []).map((p) => `${p.rest ? "..." : ""}${p.name}${p.optional ? "?" : ""}: ${p.type}`).join(", ");
   }
   function signatureParameters(signature2, declaration) {
     return declaration.parameters.map((p, index) => {
@@ -28984,6 +29392,30 @@ function forwardingThens(program, files, checker, edits, fail3) {
     }
   }
   if (!classes.size) return false;
+  const thenClasses = [];
+  for (const file of files) {
+    (function visit(node) {
+      if (typescript_default.isClassLike(node)) {
+        const instance = checker.getTypeAtLocation(node);
+        if (checker.getPropertyOfType(instance, "then")) thenClasses.push(instance);
+      }
+      typescript_default.forEachChild(node, visit);
+    })(file);
+  }
+  const likeRoot = (type) => {
+    const symbol = type.getSymbol();
+    if (symbol?.name !== "PromiseLike" || !symbol.declarations?.every((decl) => program.isSourceFileDefaultLibrary(decl.getSourceFile()))) return;
+    const candidates = thenClasses.filter((instance) => checker.isTypeAssignableTo(instance, type));
+    if (!candidates.length || !candidates.every((instance) => forwarding(instance))) return;
+    const descends = (instance, ancestor) => {
+      for (let current = instance; current; current = checker.getBaseTypes(current)[0]) {
+        if (current.getSymbol() === ancestor.getSymbol()) return true;
+        if (!(current.objectFlags & typescript_default.ObjectFlags.ClassOrInterface)) return false;
+      }
+      return false;
+    };
+    return candidates.filter((top) => !candidates.some((other) => other !== top && descends(top, other)));
+  };
   for (const file of files) {
     (function visit(node) {
       if (typescript_default.isClassLike(node) && !classes.has(checker.getTypeAtLocation(node).getSymbol()) && node.members.some((member) => member.name?.getText() === "then")) {
@@ -28997,6 +29429,22 @@ function forwardingThens(program, files, checker, edits, fail3) {
         let type = checker.getNonNullableType(receiver);
         if (type.isTypeParameter()) type = checker.getBaseConstraintOfType(type) ?? type;
         const info = !type.isUnion() && forwarding(checker.getApparentType(type));
+        const roots = !info && !receiver.isUnion() && likeRoot(receiver);
+        if (roots) {
+          const target = typescript_default.skipParentheses(node.expression.expression);
+          if (!typescript_default.isIdentifier(target)) fail3(node.expression.expression, "name the PromiseLike receiver of a then call first");
+          if (!node.arguments.every(effectFree)) fail3(node, "a promise-forwarding then call needs function, name or null arguments");
+          const name = target.text;
+          const call = `.then(${node.arguments.map((arg) => arg.getText()).join(", ")})`;
+          const awaited = checker.typeToString(checker.getAwaitedType(receiver) ?? checker.getAnyType());
+          if (roots.some((root2) => !root2.getSymbol()?.valueDeclaration || root2.getSymbol().valueDeclaration.getSourceFile() !== file || !typescript_default.isSourceFile(root2.getSymbol().valueDeclaration.parent))) {
+            fail3(node, "a then call on a PromiseLike value needs the classes it may hold declared at the top level of its module");
+          }
+          const forwarded = `.${THEN_PROMISE}(${callbackTag(node.arguments[0])}, ${callbackTag(node.arguments[1])})${call}`;
+          const branches = roots.map((root2) => `${name} instanceof ${root2.getSymbol().name} ? ${name}${forwarded} : `).join("");
+          edits.get(file).push({ start: node.getStart(), end: node.end, text: `(${branches}(${name} as Promise<${awaited}>)${call})` });
+          return;
+        }
         if (info) {
           if (!node.arguments.every(effectFree)) fail3(node, "a promise-forwarding then call needs function, name or null arguments");
           if (receiver.isUnion()) fail3(node.expression.expression, "narrow the receiver of a promise-forwarding then call first");
@@ -29089,7 +29537,7 @@ function rewriteClasses(program, entry, host, fail3, originals, instanceHooks = 
     const first = rebuild(program, host, edits, evaluationExtras, sources);
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail3, sources, instanceHooks) ?? first.program;
   }
-  if (classValues && lowerConstructorValues({ program, checker, files, fail: fail3, edits, fresh })) {
+  if (classValues && lowerConstructorValues({ program, checker, files, entry, fail: fail3, edits, fresh })) {
     const sources = new Map(originals ?? [...files].map((file) => [file.fileName, file.text]));
     for (const [file, list] of edits) {
       if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
@@ -29287,7 +29735,7 @@ function inName(node, statement) {
 import { resolve as resolve11 } from "node:path";
 var K17 = typescript_default.SyntaxKind;
 var NOTE = " (in the code as the compiler rewrote it for its var declarations, destructuring assignments or loop heads)";
-var VALUE_PLACES = "a destructuring assignment is supported as a statement, a for-loop update of names, a declaration's initializer, a returned value or an arrow function's body";
+var VALUE_PLACES = "a destructuring assignment is supported as a statement, a for-loop update, a declaration's initializer, a returned value or an arrow function's body, and as a value that can run before its statement";
 var strip3 = (node) => {
   while (typescript_default.isParenthesizedExpression(node)) node = node.expression;
   return node;
@@ -29460,8 +29908,11 @@ function collect(files, checker, fail3, vars) {
       while (file.identifiers?.has(name));
       return name;
     };
-    const context = { file, checker, fail: fail3, fresh, list, text: (node) => node.getText(file) };
-    if (vars) hoistVars(context, vars, places);
+    const context = { file, checker, fail: fail3, fresh, list, text: (node) => node.getText(file), claimed: [] };
+    if (vars) {
+      hoistVars(context, vars, places);
+      moduleVars(context);
+    }
     if (!list.length) (function visit(node) {
       if (rewriteNode(context, node)) return;
       typescript_default.forEachChild(node, visit);
@@ -29495,20 +29946,22 @@ function destructuringAssignment(context, node) {
   const use = outermost(node);
   const parent = use.parent;
   const replace = (target, replacement) => list.push({ start: target.getStart(context.file), end: target.end, text: replacement });
+  const whole = typescript_default.isExpressionStatement(parent) || typescript_default.isReturnStatement(parent) ? parent : typescript_default.isArrowFunction(parent) && parent.body === use ? use : typescript_default.isVariableDeclaration(parent) && parent.initializer === use && typescript_default.isVariableStatement(parent.parent.parent) && statementPlace(parent.parent.parent) && !typescript_default.isSourceFile(parent.parent.parent.parent) ? parent.parent.parent : void 0;
+  if (whole && !claim(context, whole)) return true;
   if (typescript_default.isExpressionStatement(parent)) {
-    const { statements } = lowerDestructuring(context, node, false);
-    replace(parent, `{ ${statements.join(" ")} }`);
+    const { statements: statements2 } = lowerDestructuring(context, node, false);
+    replace(parent, `{ ${statements2.join(" ")} }`);
     return true;
   }
   if (typescript_default.isReturnStatement(parent)) {
-    const { statements, value } = lowerDestructuring(context, node, true);
-    const body = `${statements.join(" ")} return ${value};`;
+    const { statements: statements2, value: value2 } = lowerDestructuring(context, node, true);
+    const body = `${statements2.join(" ")} return ${value2};`;
     replace(parent, statementPlace(parent) ? body : `{ ${body} }`);
     return true;
   }
   if (typescript_default.isArrowFunction(parent) && parent.body === use) {
-    const { statements, value } = lowerDestructuring(context, node, true);
-    replace(use, `{ ${statements.join(" ")} return ${value}; }`);
+    const { statements: statements2, value: value2 } = lowerDestructuring(context, node, true);
+    replace(use, `{ ${statements2.join(" ")} return ${value2}; }`);
     return true;
   }
   if (typescript_default.isVariableDeclaration(parent) && parent.initializer === use && typescript_default.isVariableStatement(parent.parent.parent) && statementPlace(parent.parent.parent) && !typescript_default.isSourceFile(parent.parent.parent.parent)) {
@@ -29516,13 +29969,13 @@ function destructuringAssignment(context, node) {
     const declarations2 = parent.parent.declarations;
     const index = declarations2.indexOf(parent);
     const keyword = parent.parent.flags & typescript_default.NodeFlags.Const ? "const" : "let";
-    const { statements, value } = lowerDestructuring(context, node, true);
+    const { statements: statements2, value: value2 } = lowerDestructuring(context, node, true);
     const before = declarations2.slice(0, index).map((item) => text2(item));
-    const own = `${text2(parent.name)}${parent.type ? ": " + text2(parent.type) : ""} = ${value}`;
+    const own = `${text2(parent.name)}${parent.type ? ": " + text2(parent.type) : ""} = ${value2}`;
     const after = declarations2.slice(index + 1).map((item) => text2(item));
     replace(statement, [
       before.length ? `${keyword} ${before.join(", ")};` : "",
-      ...statements,
+      ...statements2,
       `${keyword} ${[own, ...after].join(", ")};`
     ].filter(Boolean).join(" "));
     return true;
@@ -29533,31 +29986,296 @@ function destructuringAssignment(context, node) {
     loopAssignment(context, node, head.parent, head);
     return true;
   }
-  fail3(node, VALUE_PLACES);
+  const place = hoistPlace(context, use, destructuringEffects(context, node));
+  if (place === CLAIMED) return true;
+  if (typeof place === "string") fail3(node, VALUE_PLACES + ": this one is " + place);
+  const { statements, value } = lowerDestructuring(context, node, true);
+  hoist(context, place, use, statements, value);
+  return true;
+}
+var CLAIMED = /* @__PURE__ */ Symbol("claimed");
+function claim(context, node) {
+  const start = node.getStart(context.file);
+  if (context.claimed.some((range) => range.start < node.end && start < range.end)) return false;
+  context.claimed.push({ start, end: node.end });
+  return true;
+}
+function destructuringEffects(context, node) {
+  const pattern = strip3(node.left);
+  const roots = /* @__PURE__ */ new Set();
+  let fields = false;
+  let runsCode = !inert(node.right, /* @__PURE__ */ new Set()) || !patternExpressions(pattern).every((item) => inert(item, /* @__PURE__ */ new Set()));
+  (function walk2(pattern2, type) {
+    if (typescript_default.isArrayLiteralExpression(pattern2) && type && !(context.checker.isArrayType(type) || context.checker.isTupleType(type))) runsCode = true;
+    for (const part of patternParts(pattern2)) {
+      if (part.omitted || part.unsupported) continue;
+      if (isPattern(part.target)) {
+        walk2(part.target, void 0);
+        continue;
+      }
+      let root2 = strip3(part.target);
+      if (!typescript_default.isIdentifier(root2)) fields = true;
+      if (!pureReference(root2)) runsCode = true;
+      while (typescript_default.isPropertyAccessExpression(root2) || typescript_default.isElementAccessExpression(root2) || typescript_default.isNonNullExpression(root2) || typescript_default.isParenthesizedExpression(root2)) root2 = root2.expression;
+      if (typescript_default.isIdentifier(root2)) roots.add(root2.text);
+      else if (root2.kind === K17.ThisKeyword) roots.add("this");
+      else runsCode = true;
+    }
+  })(pattern, context.checker.getNonNullableType(context.checker.getTypeAtLocation(node.right)));
+  if (patternParts(pattern).some((part) => part.target && isPattern(part.target))) runsCode ||= !typescript_default.isArrayLiteralExpression(strip3(node.right));
+  return { roots, fields, runsCode };
+}
+function hoistPlace(context, use, effects) {
+  let node = use;
+  const before = [];
+  for (; ; ) {
+    const parent = node.parent;
+    if (!parent || typescript_default.isSourceFile(parent)) return "outside a function";
+    if (typescript_default.isArrowFunction(parent) && parent.body === node) {
+      if (!claim(context, node)) return CLAIMED;
+      return checkBefore(context, before, effects) ?? { body: node };
+    }
+    if (isFunctionLike2(parent) || typescript_default.isClassLike(parent) || typescript_default.isParameter(parent) || typescript_default.isPropertyDeclaration(parent) || typescript_default.isDecorator(parent)) return "outside a statement of a function body";
+    let statement;
+    if (typescript_default.isExpressionStatement(parent) || typescript_default.isReturnStatement(parent) || typescript_default.isThrowStatement(parent)) statement = parent;
+    else if ((typescript_default.isIfStatement(parent) || typescript_default.isSwitchStatement(parent)) && parent.expression === node) statement = parent;
+    else if ((typescript_default.isForOfStatement(parent) || typescript_default.isForInStatement(parent)) && parent.expression === node) statement = parent;
+    else if (typescript_default.isForStatement(parent) && parent.initializer === node) statement = parent;
+    else if (typescript_default.isVariableDeclarationList(parent)) {
+      const owner = parent.parent;
+      if (typescript_default.isVariableStatement(owner)) {
+        if (typescript_default.isSourceFile(owner.parent)) return "outside a function";
+        statement = owner;
+      } else if (typescript_default.isForStatement(owner) && owner.initializer === parent) statement = owner;
+      else return "in a loop head";
+      for (const declaration of parent.declarations) if (declaration.end <= node.getStart(context.file)) before.push(declaration);
+    }
+    if (statement) {
+      let outer = statement;
+      while (typescript_default.isLabeledStatement(outer.parent)) outer = outer.parent;
+      const problem = checkBefore(context, before, effects);
+      if (problem) return problem;
+      if (!claim(context, outer)) return CLAIMED;
+      return { statement: outer };
+    }
+    if (typescript_default.isWhileStatement(parent) || typescript_default.isDoStatement(parent) || typescript_default.isForStatement(parent)) return "in a loop condition or update, which runs each step";
+    if (typescript_default.isCaseClause(parent)) return "in a case expression, which runs only when no earlier case matches";
+    if (typescript_default.isBinaryExpression(parent)) {
+      const kind = parent.operatorToken.kind;
+      if (parent.right === node && (kind === K17.AmpersandAmpersandToken || kind === K17.BarBarToken || kind === K17.QuestionQuestionToken || kind === K17.AmpersandAmpersandEqualsToken || kind === K17.BarBarEqualsToken || kind === K17.QuestionQuestionEqualsToken)) {
+        return "in the right operand of &&, || or ??, which runs only when the left operand decides";
+      }
+    } else if (typescript_default.isConditionalExpression(parent)) {
+      if (parent.condition !== node) return "in a branch of ?:, which runs only when the condition chooses it";
+    } else if (typescript_default.isOptionalChain(parent) && parent.expression !== node) {
+      return "after ?., which runs only when the base is present";
+    } else if (!(typescript_default.isCallExpression(parent) || typescript_default.isNewExpression(parent) || typescript_default.isPropertyAccessExpression(parent) || typescript_default.isElementAccessExpression(parent) || typescript_default.isParenthesizedExpression(parent) || typescript_default.isPrefixUnaryExpression(parent) || typescript_default.isTemplateSpan(parent) || typescript_default.isTemplateExpression(parent) || typescript_default.isTaggedTemplateExpression(parent) || typescript_default.isArrayLiteralExpression(parent) || typescript_default.isObjectLiteralExpression(parent) || typescript_default.isPropertyAssignment(parent) || typescript_default.isComputedPropertyName(parent) || typescript_default.isSpreadElement(parent) || typescript_default.isSpreadAssignment(parent) || typescript_default.isAsExpression(parent) || typescript_default.isNonNullExpression(parent) || typescript_default.isSatisfiesExpression(parent) || typescript_default.isTypeAssertionExpression(parent) || typescript_default.isTypeOfExpression(parent) || typescript_default.isVoidExpression(parent) || typescript_default.isAwaitExpression(parent) || typescript_default.isYieldExpression(parent) || typescript_default.isVariableDeclaration(parent) && parent.initializer === node)) {
+      return "in this position";
+    }
+    const assignedName = typescript_default.isBinaryExpression(parent) && parent.operatorToken.kind === K17.EqualsToken && parent.right === node && typescript_default.isIdentifier(strip3(parent.left));
+    typescript_default.forEachChild(parent, (child) => {
+      if (child.end <= node.getStart(context.file) && !typescript_default.isTypeNode(child) && !(assignedName && child === parent.left)) before.push(child);
+    });
+    node = parent;
+  }
+}
+function checkBefore(context, before, effects) {
+  const { checker } = context;
+  for (const item of before) {
+    let problem;
+    (function visit(node) {
+      if (problem || typescript_default.isTypeNode(node)) return;
+      if (pureCall(checker, node)) {
+        node.arguments.forEach(visit);
+        return;
+      }
+      if (typescript_default.isCallExpression(node) || typescript_default.isNewExpression(node) || typescript_default.isTaggedTemplateExpression(node) || isFunctionLike2(node) || typescript_default.isClassExpression(node) || typescript_default.isAwaitExpression(node) || typescript_default.isYieldExpression(node) || typescript_default.isDeleteExpression(node) || typescript_default.isBinaryExpression(node) && typescript_default.isAssignmentOperator(node.operatorToken.kind) || (typescript_default.isPrefixUnaryExpression(node) || typescript_default.isPostfixUnaryExpression(node)) && (node.operator === K17.PlusPlusToken || node.operator === K17.MinusMinusToken)) {
+        problem = "after code that runs before it in its statement";
+        return;
+      }
+      if (typescript_default.isIdentifier(node)) {
+        if (typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name === node || typescript_default.isPropertyAssignment(node.parent) && node.parent.name === node) return;
+        if (effects.roots.has(node.text)) problem = `after a read of ${node.text} in its statement`;
+        else if (effects.runsCode && !stableName(checker, node)) problem = `after a read of ${node.text} in its statement, which the code it runs could change`;
+        return;
+      }
+      if (node.kind === K17.ThisKeyword) {
+        if (effects.roots.has("this")) problem = "after a read of this in its statement";
+        return;
+      }
+      if (typescript_default.isPropertyAccessExpression(node) && (effects.fields || effects.runsCode)) {
+        const symbol = checker.getSymbolAtLocation(node.name);
+        const method = symbol?.declarations?.length && symbol.declarations.every((declaration) => typescript_default.isMethodDeclaration(declaration) || typescript_default.isMethodSignature(declaration));
+        const fixed = symbol?.declarations?.length && symbol.declarations.every((declaration) => declaration.getSourceFile().isDeclarationFile) && typescript_default.getCombinedModifierFlags(symbol.declarations[0]) & typescript_default.ModifierFlags.Readonly;
+        if (!method && !fixed) {
+          problem = "after a property read in its statement";
+          return;
+        }
+        visit(node.expression);
+        return;
+      }
+      if (typescript_default.isElementAccessExpression(node) && (effects.fields || effects.runsCode)) {
+        problem = "after an element read in its statement";
+        return;
+      }
+      typescript_default.forEachChild(node, visit);
+    })(item);
+    if (problem) return problem;
+  }
+  return void 0;
+}
+var PURE_FUNCTIONS = /* @__PURE__ */ new Set(["String", "Number", "Boolean", "parseInt", "parseFloat", "isNaN", "isFinite"]);
+function pureCall(checker, node) {
+  if (!typescript_default.isCallExpression(node) || node.questionDotToken) return false;
+  const callee = strip3(node.expression);
+  const global = typescript_default.isIdentifier(callee) ? PURE_FUNCTIONS.has(callee.text) && callee : typescript_default.isPropertyAccessExpression(callee) && typescript_default.isIdentifier(callee.expression) && callee.expression.text === "Math" && callee.expression;
+  if (!global || !stableName(checker, global) || !checker.getSymbolAtLocation(global)?.declarations?.every((item) => item.getSourceFile().isDeclarationFile)) return false;
+  return node.arguments.every((argument) => !typescript_default.isSpreadElement(argument) && primitive(checker.getTypeAtLocation(argument)));
+}
+var primitive = (type) => (type.isUnion() ? type.types : [type]).every((item) => item.flags & (typescript_default.TypeFlags.NumberLike | typescript_default.TypeFlags.StringLike | typescript_default.TypeFlags.BooleanLike | typescript_default.TypeFlags.BigIntLike | typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null));
+function stableName(checker, node) {
+  if (node.text === "undefined") return true;
+  let symbol = checker.getSymbolAtLocation(node);
+  if (symbol && symbol.flags & typescript_default.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+  if (!declaration) return false;
+  if (declaration.getSourceFile().isDeclarationFile) return true;
+  if (typescript_default.isFunctionDeclaration(declaration) || typescript_default.isClassDeclaration(declaration) || typescript_default.isEnumDeclaration(declaration) || typescript_default.isModuleDeclaration(declaration)) return true;
+  let binding = declaration;
+  while (typescript_default.isBindingElement(binding)) binding = binding.parent.parent;
+  return typescript_default.isVariableDeclaration(binding) && (binding.parent.flags & typescript_default.NodeFlags.BlockScoped) === typescript_default.NodeFlags.Const;
+}
+function hoist(context, place, use, statements, value) {
+  const { list, file } = context;
+  if (place.body) {
+    list.push({ start: place.body.getStart(file), end: place.body.getStart(file), text: `{ ${statements.join(" ")} return ` });
+    list.push({ start: use.getStart(file), end: use.end, text: value });
+    list.push({ start: place.body.end, end: place.body.end, text: "; }" });
+    return;
+  }
+  const statement = place.statement;
+  const block = !statementPlace(statement);
+  list.push({ start: statement.getStart(file), end: statement.getStart(file), text: `${block ? "{ " : ""}${statements.join(" ")} ` });
+  list.push({ start: use.getStart(file), end: use.end, text: value });
+  if (block) list.push({ start: statement.end, end: statement.end, text: " }" });
 }
 function loopAssignment(context, node, loop, head) {
-  const { fail: fail3, text: text2, fresh, list, file } = context;
-  const source = strip3(node.right);
-  const pattern = strip3(node.left);
-  const parts = typescript_default.isArrayLiteralExpression(pattern) ? patternParts(pattern) : [];
-  if (!typescript_default.isArrayLiteralExpression(source) || source.elements.some(typescript_default.isSpreadElement) || !parts.length || parts.some((part) => part.omitted || part.rest || part.initializer || !part.target || !typescript_default.isIdentifier(part.target))) {
-    fail3(node, "a destructuring assignment in a for-loop head assigns names from an array literal ([a, b] = [b, a + b])");
-  }
+  const { fail: fail3, text: text2, fresh, list, file, checker } = context;
   let outer = loop;
   while (typescript_default.isLabeledStatement(outer.parent)) outer = outer.parent;
   if (!statementPlace(outer)) fail3(node, "a destructuring assignment in a for-loop head needs the loop in a block");
-  const temps = source.elements.map((element) => typescript_default.isOmittedExpression(element) ? void 0 : fresh("element"));
-  const typeOf = (target) => {
-    const symbol = context.checker.getSymbolAtLocation(target);
-    const declaration = symbol?.valueDeclaration;
-    if (declaration && loop.initializer && declaration.pos >= loop.initializer.pos && declaration.end <= loop.initializer.end) {
-      return context.checker.typeToString(context.checker.getTypeOfSymbol(symbol), outer, typescript_default.TypeFormatFlags.NoTruncation);
-    }
-    return `typeof ${text2(target)}`;
+  const declarations2 = [];
+  const steps = [];
+  const typeText = (type) => checker.typeToString(type, outer, typescript_default.TypeFormatFlags.NoTruncation);
+  const temp = (type) => {
+    const name = fresh("element");
+    declarations2.push(`let ${name}: ${type};`);
+    return name;
   };
-  const declarations2 = temps.map((temp, index) => temp && (parts[index] ? `let ${temp}: ${typeOf(parts[index].target)};` : `let ${temp}: unknown;`)).filter(Boolean);
-  const steps = temps.map((temp, index) => temp && `${temp} = ${text2(source.elements[index])}`).filter(Boolean);
-  parts.forEach((part, index) => steps.push(`${text2(part.target)} = ${temps[index] ?? "undefined"}`));
+  const typeOf = (target) => {
+    if (typescript_default.isIdentifier(target)) {
+      const symbol = checker.getSymbolAtLocation(target);
+      const declaration = symbol?.valueDeclaration;
+      if (declaration && loop.initializer && declaration.pos >= loop.initializer.pos && declaration.end <= loop.initializer.end) {
+        return typeText(checker.getTypeOfSymbol(symbol));
+      }
+      return `typeof ${text2(target)}`;
+    }
+    return typeText(declaredType(checker, target));
+  };
+  const orUndefined = (type) => /=>/u.test(type) ? `(${type}) | undefined` : `${type} | undefined`;
+  const leaf = (target) => {
+    if (!pureReference(target)) fail3(target, "a destructuring assignment in a for-loop head assigns names, or fields or elements of a name or this");
+    return text2(target);
+  };
+  const put = (part, read, type) => {
+    if (isPattern(part.target)) {
+      if (!type) fail3(part.target, "the type of this destructured part is unknown");
+      let held = read;
+      if (part.initializer) {
+        const raw = temp(orUndefined(typeText(type)));
+        held = temp(typeText(checker.getNonNullableType(type)));
+        steps.push(`${raw} = ${read}`, `${held} = ${raw} === undefined ? (${text2(part.initializer)}) : ${raw}`);
+      }
+      lower(part.target, { temp: held, type: checker.getNonNullableType(type) });
+      return;
+    }
+    if (part.initializer) {
+      const raw = temp(orUndefined(typeOf(part.target)));
+      steps.push(`${raw} = ${read}`, `${leaf(part.target)} = ${raw} === undefined ? (${text2(part.initializer)}) : ${raw}`);
+    } else steps.push(`${leaf(part.target)} = ${read}`);
+  };
+  function lower(pattern, source) {
+    const parts = patternParts(pattern);
+    const unsupported3 = parts.find((part) => part.unsupported);
+    if (unsupported3) fail3(unsupported3.unsupported, "a destructuring assignment pattern takes names, fields, elements and defaults");
+    const array = typescript_default.isArrayLiteralExpression(pattern);
+    const literal = source.node && strip3(source.node);
+    if (array && literal && typescript_default.isArrayLiteralExpression(literal) && !literal.elements.some(typescript_default.isSpreadElement)) {
+      const items = literal.elements.map((element, index) => {
+        if (typescript_default.isOmittedExpression(element)) return void 0;
+        const part = parts[index];
+        const simple = part && !part.omitted && !part.rest && !part.initializer && !isPattern(part.target);
+        const restIndex = parts.findIndex((item) => item.rest);
+        const kept = part && !part.omitted || restIndex >= 0 && index >= restIndex;
+        const held = temp(simple ? typeOf(part.target) : kept ? typeText(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(element))) : "unknown");
+        steps.push(`${held} = ${text2(element)}`);
+        return { temp: held, node: element };
+      });
+      parts.forEach((part, index) => {
+        if (part.omitted) return;
+        if (part.rest) {
+          if (isPattern(part.target)) fail3(part.target, "a rest pattern in a for-loop head is unsupported");
+          steps.push(`${leaf(part.target)} = [${items.slice(index).map((item2) => item2 ? item2.temp : "undefined").join(", ")}]`);
+          return;
+        }
+        const item = items[index];
+        if (!item) {
+          if (isPattern(part.target) && !part.initializer) fail3(part.target, "destructuring a missing element throws a TypeError, which is unsupported here");
+          if (part.initializer) steps.push(`${leaf(part.target)} = (${text2(part.initializer)})`);
+          else steps.push(`${leaf(part.target)} = undefined`);
+          return;
+        }
+        put(part, item.temp, checker.getTypeAtLocation(item.node));
+      });
+      return;
+    }
+    const type = source.type ?? checker.getNonNullableType(checker.getTypeAtLocation(source.node));
+    if (array && !(checker.isArrayType(type) || checker.isTupleType(type))) {
+      fail3(source.node ?? pattern, "a destructuring assignment in a for-loop head takes arrays, tuples and objects (an iterator would run code between its parts)");
+    }
+    let from = source.temp;
+    if (!from) {
+      from = temp(typeText(type));
+      steps.push(`${from} = ${text2(source.node)}`);
+    }
+    parts.forEach((part, index) => {
+      if (part.omitted) return;
+      if (array) {
+        if (part.rest) {
+          if (isPattern(part.target)) fail3(part.target, "a rest pattern in a for-loop head is unsupported");
+          steps.push(`${leaf(part.target)} = ${from}.slice(${index})`);
+          return;
+        }
+        const found2 = checker.isTupleType(type) ? checker.getTypeArguments(type)[index] : checker.getIndexTypeOfType(type, typescript_default.IndexKind.Number);
+        put(part, `${from}[${index}]`, found2);
+        return;
+      }
+      if (part.rest) fail3(part.target, "object rest in a for-loop head is unsupported");
+      let read;
+      let found;
+      if (typescript_default.isComputedPropertyName(part.key)) {
+        const key = temp(typeText(checker.getTypeAtLocation(part.key.expression)));
+        steps.push(`${key} = ${text2(part.key.expression)}`);
+        read = `${from}[${key}]`;
+      } else {
+        read = typescript_default.isIdentifier(part.key) ? `${from}.${part.key.text}` : `${from}[${text2(part.key)}]`;
+        found = checker.getTypeOfPropertyOfType(type, part.key.text);
+      }
+      put(part, read, found);
+    });
+  }
+  lower(strip3(node.left), { node: node.right });
   list.push({ start: outer.getStart(file), end: outer.getStart(file), text: declarations2.join(" ") + " " });
   const use = outermost(node);
   list.push({ start: use.getStart(file), end: use.end, text: use === head ? steps.join(", ") : `(${steps.join(", ")})` });
@@ -29580,7 +30298,10 @@ function assignPattern(context, pattern, source, statements, needValue) {
   }
   const names = leafNames(pattern);
   const leaves = new Set(names ?? []);
-  if (names && patternExpressions(pattern).every((item) => inert(item, leaves))) {
+  const type = source.type ?? checker.getNonNullableType(checker.getTypeAtLocation(source.node));
+  const iterable = array && !(checker.isArrayType(type) || checker.isTupleType(type));
+  if (iterable && !parts.length) fail3(pattern, "an empty pattern closes the iterator without a step, which is unsupported");
+  if (names && !iterable && patternExpressions(pattern).every((item) => inert(item, leaves))) {
     let from2 = source.text;
     if (needValue && !source.temp) {
       from2 = fresh("value");
@@ -29592,17 +30313,14 @@ function assignPattern(context, pattern, source, statements, needValue) {
     for (const [target, temp] of assigned) statements.push(`${target} = ${temp};`);
     return needValue ? from2 : void 0;
   }
-  for (const target of patternTargets(pattern)) {
-    if (!pureReference(target)) fail3(target, "a destructuring assignment target must be a name, or a field or element of a name or this");
-  }
-  const type = source.type ?? checker.getNonNullableType(checker.getTypeAtLocation(source.node));
-  if (array && !(checker.isArrayType(type) || checker.isTupleType(type))) {
-    fail3(source.node, "destructuring an iterable other than an array into fields, elements or defaults that run code is unsupported");
-  }
   let from = source.text;
   if (!source.temp) {
     from = fresh("value");
     statements.push(`const ${from} = ${source.text};`);
+  }
+  if (iterable) {
+    iteratePattern(context, pattern, from, statements);
+    return needValue ? from : void 0;
   }
   const partType = (index, key) => {
     let found;
@@ -29612,21 +30330,27 @@ function assignPattern(context, pattern, source, statements, needValue) {
     return found && checker.getNonNullableType(found);
   };
   const step = (part, read, index, key) => {
-    if (part.initializer || isPattern(part.target)) {
-      const temp = fresh("element");
-      statements.push(`const ${temp} = ${read};`);
-      let held = temp;
+    if (isPattern(part.target)) {
+      let held = fresh("element");
+      statements.push(`const ${held} = ${read};`);
       if (part.initializer) {
+        const temp = held;
         held = fresh("element");
         statements.push(`const ${held} = ${temp} === undefined ? (${text2(part.initializer)}) : ${temp};`);
       }
-      if (isPattern(part.target)) {
-        const inner = partType(index, key);
-        if (!inner) fail3(part.target, "the type of this destructured part is unknown");
-        assignPattern(context, part.target, { text: held, temp: true, type: inner }, statements, false);
-      } else statements.push(`${text2(part.target)} = ${held};`);
-    } else statements.push(`${text2(part.target)} = ${read};`);
+      const inner = partType(index, key);
+      if (!inner) fail3(part.target, "the type of this destructured part is unknown");
+      assignPattern(context, part.target, { text: held, temp: true, type: inner }, statements, false);
+      return;
+    }
+    const target = targetReference(context, part.target, statements);
+    if (part.initializer) {
+      const temp = fresh("element");
+      statements.push(`const ${temp} = ${read};`);
+      statements.push(`${target} = ${temp} === undefined ? (${text2(part.initializer)}) : ${temp};`);
+    } else statements.push(`${target} = ${read};`);
   };
+  const keys = [];
   parts.forEach((part, index) => {
     if (part.omitted) return;
     if (array) {
@@ -29635,24 +30359,156 @@ function assignPattern(context, pattern, source, statements, needValue) {
           const temp = fresh("rest");
           statements.push(`const ${temp} = ${from}.slice(${index});`);
           assignPattern(context, part.target, { text: temp, temp: true, type: checker.getNonNullableType(checker.isTupleType(type) ? checker.getIndexTypeOfType(type, typescript_default.IndexKind.Number) ?? type : type) }, statements, false);
-        } else statements.push(`${text2(part.target)} = ${from}.slice(${index});`);
+        } else statements.push(`${targetReference(context, part.target, statements)} = ${from}.slice(${index});`);
         return;
       }
       step(part, `${from}[${index}]`, index);
       return;
     }
-    if (part.rest) fail3(part.target, "object rest in a destructuring assignment to fields or elements is unsupported");
+    if (part.rest) {
+      if (isPattern(part.target)) fail3(part.target, "object rest into a nested pattern is unsupported");
+      const accessor = checker.getPropertiesOfType(type).find((property2) => property2.declarations?.some((declaration) => typescript_default.isGetAccessorDeclaration(declaration) || typescript_default.isSetAccessorDeclaration(declaration)));
+      if (accessor) fail3(part.target, `object rest from a value with the accessor ${accessor.name} into a field or element is unsupported (the rest would read it again)`);
+      const target = targetReference(context, part.target, statements);
+      const rest = fresh("rest");
+      const skipped = keys.map((key2) => `${key2}: ${fresh("taken")}`);
+      statements.push(`const { ${[...skipped, `...${rest}`].join(", ")} } = ${from};`);
+      statements.push(`${target} = ${rest};`);
+      return;
+    }
     let read;
     const key = typescript_default.isComputedPropertyName(part.key) ? void 0 : typescript_default.isIdentifier(part.key) ? part.key.text : part.key.text;
-    if (typescript_default.isIdentifier(part.key)) read = `${from}.${part.key.text}`;
-    else if (typescript_default.isComputedPropertyName(part.key)) {
+    if (typescript_default.isIdentifier(part.key) || typescript_default.isPrivateIdentifier(part.key)) {
+      read = `${from}.${part.key.text}`;
+      keys.push(part.key.text);
+    } else if (typescript_default.isComputedPropertyName(part.key)) {
       const computed = fresh("key");
       statements.push(`const ${computed} = ${text2(part.key.expression)};`);
       read = `${from}[${computed}]`;
-    } else read = `${from}[${text2(part.key)}]`;
+      keys.push(`[${computed}]`);
+    } else {
+      read = `${from}[${text2(part.key)}]`;
+      keys.push(text2(part.key));
+    }
     step(part, read, void 0, key);
   });
   return needValue ? from : void 0;
+}
+function targetReference(context, target, statements) {
+  const { text: text2, fresh, fail: fail3 } = context;
+  target = strip3(target);
+  if (pureReference(target)) return text2(target);
+  let access = target;
+  while (typescript_default.isNonNullExpression(access) || typescript_default.isParenthesizedExpression(access)) access = access.expression;
+  if (!typescript_default.isPropertyAccessExpression(access) && !typescript_default.isElementAccessExpression(access)) {
+    fail3(target, "a destructuring assignment target must be a name, a field or an element");
+  }
+  const held = (node) => {
+    if (pureReference(node)) return text2(node);
+    const temp = fresh("target");
+    statements.push(`const ${temp} = ${text2(node)};`);
+    return temp;
+  };
+  const receiver = held(access.expression);
+  if (typescript_default.isPropertyAccessExpression(access)) return `${receiver}.${access.name.text}`;
+  return `${receiver}[${held(access.argumentExpression)}]`;
+}
+function iteratePattern(context, pattern, from, statements) {
+  const { fail: fail3, fresh, text: text2, checker } = context;
+  const parts = patternParts(pattern);
+  if (!parts.length) fail3(pattern, "an empty pattern closes the iterator without a step, which is unsupported");
+  for (const target of patternTargets(pattern)) {
+    if (!fixedReference(context, target, pattern)) {
+      fail3(target, "a destructuring target of an iterable other than an array must be a name, or a field or element of a name or this whose reference nothing else changes (the iterator runs code between)");
+    }
+  }
+  const step = fresh("step");
+  const item = fresh("item");
+  const restIndex = parts.findIndex((part) => part.rest);
+  const last = restIndex < 0 ? parts.length - 1 : restIndex;
+  statements.push(`let ${step} = 0;`);
+  let rest;
+  if (restIndex >= 0) {
+    rest = fresh("rest");
+    const restType = checker.typeToString(checker.getTypeAtLocation(parts[restIndex].target), void 0, typescript_default.TypeFormatFlags.NoTruncation);
+    if (isPattern(parts[restIndex].target)) fail3(parts[restIndex].target, "a rest pattern of an iterable other than an array is unsupported");
+    statements.push(`const ${rest}: ${restType} = [];`);
+  }
+  const assign = (part, value) => {
+    if (part.omitted) return "";
+    if (value === "undefined" && !part.initializer && isPattern(part.target)) {
+      fail3(part.target, "the iterator may end before this nested pattern, which JavaScript then fails to destructure (a TypeError): give it a default");
+    }
+    if (value === "undefined" && !part.initializer && !admitsUndefined(declaredType(checker, part.target))) {
+      fail3(part.target, "the iterator may end before this part, which JavaScript then sets to undefined: its type must admit undefined, or the part needs a default");
+    }
+    const held = !part.initializer ? value : value === "undefined" ? `(${text2(part.initializer)})` : `(${value} === undefined ? (${text2(part.initializer)}) : ${value})`;
+    if (isPattern(part.target)) {
+      if (part.initializer && value !== "undefined") {
+        const typed = fresh("element");
+        return `const ${typed}: typeof ${value} = ${held}; (${text2(part.target)} = ${typed});`;
+      }
+      return `(${text2(part.target)} = ${held});`;
+    }
+    return `${text2(part.target)} = ${held};`;
+  };
+  const branches = [];
+  parts.forEach((part, index) => {
+    if (part.rest) return;
+    const done = index === last ? ` ${step}++; break;` : ` ${step}++;`;
+    branches.push(`if (${step} === ${index}) { ${assign(part, item)}${done} }`);
+  });
+  if (rest) branches.push(`{ ${rest}.push(${item}); }`);
+  statements.push(`for (const ${item} of ${from}) { ${branches.join(" else ")} }`);
+  parts.forEach((part, index) => {
+    if (part.rest || part.omitted) return;
+    statements.push(`if (${step} <= ${index}) { ${assign(part, "undefined")} }`);
+  });
+  if (rest) statements.push(`${text2(parts[restIndex].target)} = ${rest};`);
+}
+function declaredType(checker, target) {
+  target = strip3(target);
+  while (typescript_default.isNonNullExpression(target)) target = strip3(target.expression);
+  if (typescript_default.isIdentifier(target) || typescript_default.isPropertyAccessExpression(target)) {
+    const symbol = checker.getSymbolAtLocation(typescript_default.isIdentifier(target) ? target : target.name);
+    if (symbol) return checker.getTypeOfSymbol(symbol);
+  }
+  if (typescript_default.isElementAccessExpression(target)) {
+    const receiver = checker.getTypeAtLocation(target.expression);
+    const index = checker.getIndexTypeOfType(receiver, typescript_default.IndexKind.Number) ?? checker.getIndexTypeOfType(receiver, typescript_default.IndexKind.String);
+    if (index) return index;
+  }
+  return checker.getTypeAtLocation(target);
+}
+var admitsUndefined = (type) => Boolean(type.flags & (typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.Void) || type.isUnion() && type.types.some(admitsUndefined));
+function fixedReference(context, target, within) {
+  target = strip3(target);
+  if (typescript_default.isIdentifier(target)) return true;
+  while (typescript_default.isNonNullExpression(target)) target = strip3(target.expression);
+  const fixed = (node) => {
+    node = strip3(node);
+    while (typescript_default.isNonNullExpression(node)) node = strip3(node.expression);
+    if (node.kind === K17.ThisKeyword || typescript_default.isStringLiteral(node) || typescript_default.isNumericLiteral(node) || typescript_default.isNoSubstitutionTemplateLiteral(node)) return true;
+    return typescript_default.isIdentifier(node) && fixedName(context, node, within);
+  };
+  if (typescript_default.isPropertyAccessExpression(target)) return fixed(target.expression);
+  if (typescript_default.isElementAccessExpression(target)) return fixed(target.expression) && fixed(target.argumentExpression);
+  return false;
+}
+function fixedName(context, node, within) {
+  const { checker, file } = context;
+  if (stableName(checker, node)) return true;
+  const symbol = checker.getSymbolAtLocation(node);
+  const declaration = symbol?.valueDeclaration;
+  if (!declaration || declaration.getSourceFile() !== file) return false;
+  const owner = enclosingFunction(declaration);
+  let fixed = true;
+  (function visit(child) {
+    if (!fixed) return;
+    if (typescript_default.isIdentifier(child) && child.text === node.text && isWrite(child) && checker.getSymbolAtLocation(child) === symbol && (enclosingFunction(child) !== owner || child.pos >= within.pos && child.end <= within.end)) fixed = false;
+    typescript_default.forEachChild(child, visit);
+  })(file);
+  return fixed;
 }
 function literalSources(context, pattern, literal, statements) {
   const { fresh, text: text2 } = context;
@@ -29748,7 +30604,7 @@ function loopHead(context, loop) {
   }
 }
 function symbolUpdate(context, node) {
-  const { checker, text: text2, fresh, list, file } = context;
+  const { checker, text: text2, fresh } = context;
   let access;
   let postfix = false;
   if (typescript_default.isPostfixUnaryExpression(node) || typescript_default.isPrefixUnaryExpression(node)) {
@@ -29768,13 +30624,13 @@ function symbolUpdate(context, node) {
   const use = outermost(node);
   const parent = use.parent;
   if (typescript_default.isExpressionStatement(parent)) return false;
-  let statement;
-  if (typescript_default.isVariableDeclaration(parent) && parent.initializer === use && typescript_default.isVariableStatement(parent.parent.parent) && parent.parent.declarations.length === 1 && statementPlace(parent.parent.parent) && !typescript_default.isSourceFile(parent.parent.parent.parent)) {
-    statement = parent.parent.parent;
-  } else if (typescript_default.isReturnStatement(parent) || typescript_default.isBinaryExpression(parent) && parent.operatorToken.kind === K17.EqualsToken && parent.right === use && typescript_default.isIdentifier(strip3(parent.left)) && typescript_default.isExpressionStatement(outermost(parent).parent)) {
-    statement = typescript_default.isReturnStatement(parent) ? parent : outermost(parent).parent;
-  } else return false;
   if (!pureReference(access.expression) || !pureReference(access.argumentExpression)) return false;
+  let root2 = strip3(access.expression);
+  while (typescript_default.isPropertyAccessExpression(root2) || typescript_default.isElementAccessExpression(root2) || typescript_default.isNonNullExpression(root2) || typescript_default.isParenthesizedExpression(root2)) root2 = strip3(root2.expression);
+  const roots = /* @__PURE__ */ new Set([typescript_default.isIdentifier(root2) ? root2.text : "this"]);
+  const place = hoistPlace(context, use, { roots, fields: true, runsCode: typescript_default.isBinaryExpression(node) && !inert(node.right, /* @__PURE__ */ new Set()) });
+  if (place === CLAIMED) return true;
+  if (typeof place === "string") return false;
   const before = [];
   let value;
   if (postfix) {
@@ -29787,10 +30643,7 @@ function symbolUpdate(context, node) {
     const type = checker.getTypeAtLocation(node);
     value = type.flags & typescript_default.TypeFlags.Undefined || type.isUnion() && type.types.some((item) => item.flags & typescript_default.TypeFlags.Undefined) ? text2(access) : `${text2(access)}!`;
   }
-  const block = !statementPlace(statement);
-  list.push({ start: statement.getStart(file), end: statement.getStart(file), text: `${block ? "{ " : ""}${before.join(" ")} ` });
-  list.push({ start: use.getStart(file), end: use.end, text: value });
-  if (block) list.push({ start: statement.end, end: statement.end, text: " }" });
+  hoist(context, place, use, before, value);
   return true;
 }
 function hoistVars(context, { unassigned, hoisted }, places) {
@@ -29831,7 +30684,7 @@ function hoistVars(context, { unassigned, hoisted }, places) {
     for (const [symbol, { names }] of declared) {
       symbols.add(symbol);
       if (symbol.declarations.some((declaration) => typescript_default.isParameter(declaration))) continue;
-      const mode = !hoisted.has(symbol) && names.length === 1 && symbol.declarations.length === 1 && inPlaceLet(names[0], references.get(symbol), fn);
+      const mode = !hoisted.has(symbol) && names.length === 1 && symbol.declarations.length === 1 && !closureAssigned(checker, symbol, names, references.get(symbol), fn) && inPlaceLet(names[0], references.get(symbol), fn);
       if (mode) inPlace.set(symbol, mode);
     }
     for (const declarationList of lists) {
@@ -29845,8 +30698,17 @@ function hoistVars(context, { unassigned, hoisted }, places) {
       const declaration = symbol.declarations.find((item) => typescript_default.isVariableDeclaration(item) && item.type) ?? symbol.declarations.find((item) => typescript_default.isBindingElement(item) || typescript_default.isVariableDeclaration(item));
       let type = declaration && typescript_default.isVariableDeclaration(declaration) && declaration.type ? text2(declaration.type) : checker.typeToString(checker.getTypeOfSymbol(symbol), fn.body, typescript_default.TypeFormatFlags.NoTruncation);
       const early = unassigned.has(symbol) || closureBefore(references.get(symbol), names, fn);
-      if (early) type = `${/=>/u.test(type) ? `(${type})` : type} | undefined`;
-      hoistedHere.push(`let ${names[0].text}: ${type};`);
+      const assigned = !early && closureAssigned(checker, symbol, names, references.get(symbol), fn);
+      if (early || assigned) type = `${/=>/u.test(type) ? `(${type})` : type} | undefined`;
+      hoistedHere.push(`let ${names[0].text}: ${type}${assigned ? " = undefined" : ""};`);
+      if (assigned) {
+        for (const use of references.get(symbol)) {
+          if (enclosingFunction(use) === fn || isWrite(use)) continue;
+          if (typescript_default.isShorthandPropertyAssignment(use.parent) && use.parent.name === use) {
+            list.push({ start: use.end, end: use.end, text: `: ${use.text}!` });
+          } else list.push({ start: use.end, end: use.end, text: "!" });
+        }
+      }
     }
     for (const declarationList of lists) {
       const all = declarationList.declarations.flatMap((declaration) => bindingNames(declaration.name));
@@ -29878,6 +30740,67 @@ function hoistVars(context, { unassigned, hoisted }, places) {
     }
   }
   places.push({ file, symbols });
+}
+function moduleVars(context) {
+  const { file, checker, fail: fail3, list } = context;
+  const lists = [];
+  (function visit(node) {
+    if (isFunctionLike2(node) || typescript_default.isClassLike(node) || typescript_default.isModuleDeclaration(node)) return;
+    if (typescript_default.isVariableDeclarationList(node) && !(node.flags & typescript_default.NodeFlags.BlockScoped) && !(typescript_default.isVariableStatement(node.parent) && node.parent.modifiers?.some((modifier) => modifier.kind === K17.DeclareKeyword))) lists.push(node);
+    typescript_default.forEachChild(node, visit);
+  })(file);
+  for (const declarationList of lists) {
+    const names = declarationList.declarations.flatMap((declaration) => bindingNames(declaration.name));
+    let top = declarationList;
+    while (!typescript_default.isSourceFile(top.parent)) top = top.parent;
+    const direct = typescript_default.isVariableStatement(declarationList.parent) && declarationList.parent === top;
+    let written2 = false;
+    for (const name of names) {
+      const symbol = checker.getSymbolAtLocation(name);
+      if (symbol.declarations.length !== 1) fail3(name, `a module-level var declared more than once is unsupported (${name.text})`);
+      (function visit(node) {
+        if (typescript_default.isIdentifier(node) && node !== name && node.text === name.text && checker.getSymbolAtLocation(node) === symbol) {
+          if (!direct && !(node.pos >= top.pos && node.end <= top.end)) {
+            fail3(node, `a module-level var declared inside a top-level statement and used outside it is unsupported (${name.text})`);
+          }
+          if (isWrite(node)) written2 = true;
+        }
+        typescript_default.forEachChild(node, visit);
+      })(file);
+    }
+    const constant = direct && !written2 && declarationList.declarations.every((declaration) => declaration.initializer);
+    if (!constant && direct && declarationList.declarations.some((declaration) => !typescript_default.isIdentifier(declaration.name))) {
+      moduleLetPatterns(context, declarationList.parent);
+      continue;
+    }
+    const keyword = declarationList.getFirstToken(file);
+    list.push({ start: keyword.getStart(file), end: keyword.end, text: constant ? "const" : "let" });
+  }
+  for (const statement of file.statements) {
+    if (typescript_default.isVariableStatement(statement) && (statement.declarationList.flags & typescript_default.NodeFlags.BlockScoped) === typescript_default.NodeFlags.Let && statement.declarationList.declarations.some((declaration) => !typescript_default.isIdentifier(declaration.name))) {
+      moduleLetPatterns(context, statement);
+    }
+  }
+}
+function moduleLetPatterns(context, statement) {
+  const { checker, text: text2, list, file, fail: fail3 } = context;
+  if (statement.modifiers?.some((modifier) => modifier.kind === K17.ExportKeyword)) {
+    fail3(statement, "exporting mutable module state (a live binding) is unsupported");
+  }
+  const parts = [];
+  for (const declaration of statement.declarationList.declarations) {
+    if (typescript_default.isIdentifier(declaration.name)) {
+      parts.push(`let ${text2(declaration)};`);
+      continue;
+    }
+    if (!declaration.initializer) fail3(declaration, "a destructuring declaration needs an initializer");
+    for (const name of bindingNames(declaration.name)) {
+      const type = checker.typeToString(checker.getTypeOfSymbol(checker.getSymbolAtLocation(name)), statement, typescript_default.TypeFormatFlags.NoTruncation);
+      parts.push(`let ${name.text}: ${type};`);
+    }
+    parts.push(`(${patternText(text2, declaration.name)} = ${text2(declaration.initializer)});`);
+  }
+  list.push({ start: statement.getStart(file), end: statement.end, text: parts.join(" ") });
 }
 function isWrite(use) {
   let node = use;
@@ -29941,6 +30864,32 @@ function closureBefore(uses, names, fn) {
   }
   const first = Math.min(...assigned);
   return uses.some((use) => use.pos < first && !names.includes(use) && enclosingFunction(use) !== fn);
+}
+function closureAssigned(checker, symbol, names, uses, fn) {
+  if (names.some((name) => typescript_default.findAncestor(name, typescript_default.isVariableDeclaration)?.initializer)) return false;
+  const declared = checker.getTypeOfSymbol(symbol);
+  if (admitsUndefined(declared)) return false;
+  const closures = /* @__PURE__ */ new Set();
+  for (const use of uses) {
+    if (enclosingFunction(use) === fn) continue;
+    let closure2 = enclosingFunction(use);
+    while (enclosingFunction(closure2) !== fn) closure2 = enclosingFunction(closure2);
+    closures.add(closure2);
+  }
+  if (!closures.size) return false;
+  const assignments = uses.filter((use) => enclosingFunction(use) === fn && !names.includes(use) && isWrite(use)).map((use) => {
+    let node = use;
+    while (typescript_default.isParenthesizedExpression(node.parent)) node = node.parent;
+    const assignment2 = node.parent;
+    if (!typescript_default.isBinaryExpression(assignment2) || assignment2.operatorToken.kind !== K17.EqualsToken || assignment2.left !== node) return void 0;
+    return typescript_default.isExpressionStatement(outermost(assignment2).parent) ? outermost(assignment2).parent : void 0;
+  }).filter(Boolean);
+  return [...closures].every((closure2) => assignments.some((statement) => {
+    const block = statement.parent;
+    if (!(typescript_default.isBlock(block) || typescript_default.isSourceFile(block) || typescript_default.isCaseClause(block) || typescript_default.isDefaultClause(block))) return false;
+    const index = block.statements.indexOf(statement);
+    return block.statements.slice(index + 1).some((later) => closure2.pos >= later.pos && closure2.end <= later.end);
+  }));
 }
 function varAssignments(context, declarationList) {
   const { text: text2, list, file } = context;
@@ -30665,6 +31614,7 @@ function createPromiseLowering(ctx) {
   let symbolReason = false;
   function primitiveReason(type, value) {
     if (type === "symbol") symbolReason = true;
+    ctx.notePrimitiveReason();
     return { kind: "primitivereason", value };
   }
   function errorOptionsCause(optNode, locals) {
@@ -30738,6 +31688,7 @@ function createPromiseLowering(ctx) {
   }
   function errorValue(node, locals, operation = "reject") {
     if (!node || ctx.isUndefined(node)) {
+      ctx.notePrimitiveReason();
       return { kind: "primitivereason", value: { kind: "void" }, null: Boolean(node && ctx.stripParens(node).kind === K19.NullKeyword) };
     }
     const bare = ctx.stripParens(node);
@@ -31093,7 +32044,7 @@ function createPromiseLowering(ctx) {
     if (actual !== node && isThenable(ctx.typeAt(actual))) node = actual;
     const method = thenMethod(node);
     const binding = !method && ctx.thenBinding(node);
-    if (!method && !binding) return;
+    if (!method && !binding) return likeValue(node, locals, defer);
     const awaited = checker.getAwaitedType(ctx.typeAt(node));
     let inner = binding?.optionalLookup ? expected ?? ctx.valueType(ctx.typeAt(node)) : awaited && (awaited.flags & (typescript_default.TypeFlags.Void | typescript_default.TypeFlags.Undefined) ? "void" : ctx.valueType(awaited));
     if (binding?.optionalLookup && discarded && !ctx.unionAt(inner)) {
@@ -31324,30 +32275,45 @@ function createPromiseLowering(ctx) {
       }
       const element = settled ? ctx.settledType(ctx.elementOf(result)) : name === "all" ? ctx.elementOf(result) : result;
       if (!element) fail3(node, `unsupported Promise.${name} result`);
+      const promiseOf = name === "all" && element === "unit" ? "promise<void>" : `promise<${element}>`;
       let input;
       if (typescript_default.isArrayLiteralExpression(literal) && !literal.elements.some(typescript_default.isSpreadElement)) {
         const items = literal.elements.map((item) => {
           const never = neverPromise(item);
-          if (never) return newPromise(never, locals, `promise<${element}>`).ir;
+          if (never) return newPromise(never, locals, promiseOf).ir;
           const value = isThenable(ctx.typeAt(item)) ? assimilate(item, locals, true, element) : ctx.expression(item, locals);
           if (!value) fail3(item, "unsupported thenable");
-          if (value.type === `promise<${element}>`) return value.ir;
-          if (value.ir?.kind === "promisereject") return { ...value.ir, type: `promise<${element}>` };
+          if (value.type === promiseOf) return value.ir;
+          if (value.ir?.kind === "promisereject") return { ...value.ir, type: promiseOf };
           if (settled && element === "void" && value.type === "undefined" && !value.null) {
+            return { kind: "promiseof", value: { kind: "void" } };
+          }
+          if (promiseOf === "promise<void>" && value.type === "undefined" && !value.null) {
             return { kind: "promiseof", value: { kind: "void" } };
           }
           return { kind: "promiseof", value: ctx.coerce(ctx.owned(value, item), element, item) };
         });
-        input = { kind: "arrayliteral", type: `array<promise<${element}>>`, items };
+        input = { kind: "arrayliteral", type: `array<${promiseOf}>`, items };
       } else {
         const value = ctx.expression(arg, locals);
         const items = ctx.elementOf(value.type);
         const item = ctx.typeAt(arg).getNumberIndexType?.();
-        if (isThenable(item)) {
+        const like = isThenable(item) && items && ctx.unionAt(items)?.members.some(promisedOf);
+        if (like) {
+          const local = ctx.receiverName();
+          const job = promiseOrThenable(arg, { type: items, ir: { kind: "variable", name: local } }, true, item);
+          if (!job || job.type !== `promise<${element}>`) fail3(arg, "unsupported thenable array");
+          input = {
+            kind: "arraycallback",
+            op: "map",
+            input: value.ir,
+            callback: { element: local, type: job.type, body: [{ kind: "return", value: job.ir }] }
+          };
+        } else if (isThenable(item)) {
           const binding = ctx.thenBinding(arg, item);
           if (!items || !binding) fail3(arg, "unsupported thenable array");
           const local = ctx.receiverName();
-          const job = boundThenable(arg, { kind: "variable", name: local }, binding, `promise<${element}>`, element, true, item);
+          const job = boundThenable(arg, { kind: "variable", name: local }, binding, promiseOf, element, true, item);
           input = {
             kind: "arraycallback",
             op: "map",
@@ -31355,7 +32321,7 @@ function createPromiseLowering(ctx) {
             callback: { element: local, type: job.type, body: [{ kind: "return", value: job.ir }] }
           };
         } else {
-          if (items !== `promise<${element}>` && items !== element) fail3(arg, `Promise.${name} needs an array of promises of ${element}`);
+          if (items !== promiseOf && items !== element) fail3(arg, `Promise.${name} needs an array of promises of ${element}`);
           input = value.ir;
         }
       }
@@ -31494,7 +32460,7 @@ function createPromiseLowering(ctx) {
   function awaitOperand(node, locals, expected) {
     const adopted = assimilate(node, locals, false, expected);
     if (adopted) {
-      assimilated.add(adopted);
+      if (!likeResults.has(adopted)) assimilated.add(adopted);
       return adopted;
     }
     if (!isThenable(ctx.typeAt(node))) return ctx.expression(node, locals);
@@ -31509,28 +32475,46 @@ function createPromiseLowering(ctx) {
     if (!promisedOf(value?.type)) fail3(node, "awaiting a thenable that is not a Promise is unsupported");
     return value;
   }
-  function promiseOrThenable(node, value) {
+  const likeResults = /* @__PURE__ */ new WeakSet();
+  function likeValue(node, locals, defer) {
+    const type = ctx.typeAt(node);
+    const parts = type.isUnion() ? type.types : [type];
+    if (!parts.some((part) => ctx.promiseLikeRoots?.(part)) && !(parts.some(isPromiseType) && parts.length === 2)) return;
+    const value = ctx.expression(node, locals);
+    const either = value && promiseOrThenable(node, value, defer);
+    if (either) likeResults.add(either);
+    return either;
+  }
+  function promiseOrThenable(node, value, defer = false, source = ctx.typeAt(node)) {
     const union2 = ctx.unionAt(value.type);
     const pending = union2?.members.find(promisedOf);
-    const object = union2?.members.find((member) => member.startsWith("class<"));
-    if (!pending || !object || union2.members.length !== 2 || union2.type !== value.type) return;
-    const parts = ctx.typeAt(node).isUnion() ? ctx.typeAt(node).types : [ctx.typeAt(node)];
-    const instance = parts.find((part) => !isPromiseType(part) && isThenable(part)) ?? ctx.typeAt(node);
-    const binding = ctx.thenBinding(node, ctx.promiseLikeClass?.(instance) ?? instance);
-    if (!binding) return;
-    const awaited = checker.getAwaitedType(ctx.typeAt(node));
+    const objects = union2?.members.filter((member) => member.startsWith("class<"));
+    if (!pending || !objects.length || union2.members.length !== objects.length + 1 || union2.type !== value.type) return;
+    const parts = source.isUnion() ? source.types : [source];
+    const thenable = parts.find((part) => !isPromiseType(part) && isThenable(part)) ?? source;
+    const roots = ctx.promiseLikeRoots?.(thenable) ?? [{ type: objects[0], instance: thenable }];
+    if (roots.length !== objects.length || roots.some((root2) => !objects.includes(root2.type))) return;
+    const awaited = checker.getAwaitedType(source);
     const inner = awaited && ctx.valueType(awaited);
     if (!inner || promisedOf(pending) !== inner) fail3(node, "unsupported thenable result");
     const type = `promise<${inner}>`;
     const name = ctx.receiverName();
     const input = { kind: "variable", name };
-    const adopted = boundThenable(node, { kind: "union", op: "get", value: input, type: object }, binding, type, inner, false, instance);
-    return { type, ir: { kind: "bind", name, value: value.ir, then: {
+    const adopted = [];
+    for (const root2 of roots) {
+      const binding = ctx.thenBinding(node, root2.instance);
+      if (!binding) return;
+      adopted.push(boundThenable(node, { kind: "union", op: "get", value: input, type: root2.type }, binding, type, inner, defer, root2.instance).ir);
+    }
+    const tests = [pending, ...roots.slice(0, -1).map((root2) => root2.type)];
+    const branches = [{ kind: "union", op: "get", value: input, type: pending }, ...adopted];
+    const then = tests.reduceRight((no, test, index) => ({
       kind: "conditional",
-      test: { kind: "union", op: "is", value: input, type: pending },
-      yes: { kind: "union", op: "get", value: input, type: pending },
-      no: adopted.ir
-    } } };
+      test: { kind: "union", op: "is", value: input, type: test },
+      yes: branches[index],
+      no
+    }), branches.at(-1));
+    return { type, ir: { kind: "bind", name, value: value.ir, then } };
   }
   function expression(node, locals) {
     if (typescript_default.isAwaitExpression(node)) {
@@ -31782,15 +32766,15 @@ function createDynamic(ctx) {
     node = ctx.stripParens(node);
     if (typescript_default.isIdentifier(node)) {
       const symbol = checker.getSymbolAtLocation(node);
-      return Boolean(symbol && marked.has(symbol)) && !primitive(node);
+      return Boolean(symbol && marked.has(symbol)) && !primitive2(node);
     }
     if (typescript_default.isAsExpression(node) || typescript_default.isNonNullExpression(node) || typescript_default.isSatisfiesExpression(node) || typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) {
       const member = typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node);
-      return isDynamicNode(node.expression) && !primitive(node) && !(member && primitive(node.expression));
+      return isDynamicNode(node.expression) && !primitive2(node) && !(member && primitive2(node.expression));
     }
     return false;
   }
-  function primitive(node) {
+  function primitive2(node) {
     const type = ctx.valueType(ctx.typeAt(node));
     return type !== void 0 && type !== DYN && unboxable(type);
   }
@@ -32786,6 +33770,14 @@ function createGeneratorLowering(ctx) {
     const value = ctx.awaitOperand(node.expression, locals, ctx.definedOf(result) ?? result);
     const inner = promisedOf(value.type);
     const awaited = inner ? { type: inner, ir: { kind: "await", value: value.ir, fresh: true } } : { type: value.type, ir: { kind: "await", value: ctx.owned(value, node.expression).ir, fresh: true } };
+    if (result === "void" && !inner && ["undefined", "unit", "void"].includes(awaited.type)) {
+      const unit = { kind: "literal", type: "unit", value: "undefined" };
+      return [
+        ...awaited.ir.value ? [{ kind: "expr", value: awaited.ir.value }] : [],
+        { kind: "expr", value: { kind: "await", value: unit, fresh: true } },
+        { kind: "return", value: { kind: "void" } }
+      ];
+    }
     return ctx.coerce(awaited, result, node.expression);
   }
   function iterableInput(value, node) {
@@ -33643,10 +34635,27 @@ var READS = /* @__PURE__ */ new Set([
 ]);
 var CHANGES = /* @__PURE__ */ new Set(["push", "pop", "sort"]);
 var SKIPPING = /* @__PURE__ */ new Set(["map", "filter", "some", "every", "reduce", "reduceright", "flatmap", "foreach"]);
+var COMPOUND = /* @__PURE__ */ new Map([
+  [K22.PlusEqualsToken, "+="],
+  [K22.MinusEqualsToken, "-="],
+  [K22.AsteriskEqualsToken, "*="],
+  [K22.SlashEqualsToken, "/="],
+  [K22.PercentEqualsToken, "%="],
+  [K22.AsteriskAsteriskEqualsToken, "**="],
+  [K22.AmpersandEqualsToken, "&="],
+  [K22.BarEqualsToken, "|="],
+  [K22.CaretEqualsToken, "^="],
+  [K22.LessThanLessThanEqualsToken, "<<="],
+  [K22.GreaterThanGreaterThanEqualsToken, ">>="],
+  [K22.GreaterThanGreaterThanGreaterThanEqualsToken, ">>>="]
+]);
 var num = (value) => ({ kind: "literal", type: "f64", value: String(value) });
 var variable = (name) => ({ kind: "variable", name });
 var binary = (op, left, right) => ({ kind: "binary", op, left, right });
 var text = (value) => ({ kind: "textliteral", units: Array.from(value, (c) => c.charCodeAt(0)) });
+var combine = (op, left, right) => op === "**=" ? { kind: "pow", left, right } : binary(op.slice(0, -1), left, right);
+var isStatement = (node) => typescript_default.isExpressionStatement(node.parent);
+var isIncrement = (node) => (typescript_default.isPrefixUnaryExpression(node) || typescript_default.isPostfixUnaryExpression(node)) && (node.operator === K22.PlusPlusToken || node.operator === K22.MinusMinusToken);
 var mentions = (ir, name) => ir === name || Boolean(ir) && typeof ir === "object" && Object.values(ir).some((part) => mentions(part, name));
 function createHoles(ctx) {
   const { checker, fail: fail3, stripParens: stripParens3, elementOf: elementOf2, definedOf: definedOf2, nullishOf: nullishOf2, optionalOf: optionalOf3, arrayOf: arrayOf2 } = ctx;
@@ -33665,6 +34674,7 @@ function createHoles(ctx) {
   };
   const isArrayConstructor = (node) => (typescript_default.isNewExpression(node) || typescript_default.isCallExpression(node)) && typescript_default.isIdentifier(node.expression) && node.expression.text === "Array" && ctx.builtin(node.expression) && node.arguments?.length === 1 && !typescript_default.isSpreadElement(node.arguments[0]) && Boolean(checker.getTypeAtLocation(node.arguments[0]).flags & typescript_default.TypeFlags.NumberLike);
   const builtinCall = (node, owner, name) => typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && typescript_default.isIdentifier(node.expression.expression) && node.expression.expression.text === owner && ctx.builtin(node.expression.expression) && node.expression.name.text === name;
+  const isConsoleOutput = (call) => typescript_default.isPropertyAccessExpression(call.expression) && typescript_default.isIdentifier(call.expression.expression) && call.expression.expression.text === "console" && ctx.builtin(call.expression.expression) && ["log", "info", "debug", "error", "warn", "dir", "dirxml", "group", "groupCollapsed", "assert"].includes(call.expression.name.text) || typescript_default.isIdentifier(call.expression) && call.expression.text === "__tsrUtilInspect";
   const plusLength = (index, symbol) => {
     index = stripParens3(index);
     if (!typescript_default.isBinaryExpression(index) || index.operatorToken.kind !== K22.PlusToken) return false;
@@ -33695,8 +34705,8 @@ function createHoles(ctx) {
     const init = stripParens3(ctx.stripAssertions(decl.initializer));
     const isNew = typescript_default.isArrayLiteralExpression(init) || isArrayConstructor(init) || typescript_default.isCallExpression(init) && typescript_default.isPropertyAccessExpression(init.expression) && init.expression.name.text === "map";
     if (!isNew) return void 0;
-    const declaredType = checker.getTypeAtLocation(decl.name);
-    if (!checker.isArrayType(declaredType)) return void 0;
+    const declaredType2 = checker.getTypeAtLocation(decl.name);
+    if (!checker.isArrayType(declaredType2)) return void 0;
     let reason;
     if (typescript_default.isArrayLiteralExpression(init) && init.elements.some(typescript_default.isOmittedExpression)) reason = "an array literal with holes";
     else if (isArrayConstructor(init) && !ctx.filledArray(init)) reason = "new Array(n) without a fill";
@@ -33726,13 +34736,13 @@ function createHoles(ctx) {
         }
       } else if (typescript_default.isPropertyAccessExpression(parent) && parent.name.text === "length") {
         const access = outermost2(parent);
-        if (typescript_default.isBinaryExpression(access.parent) && access.parent.left === access && access.parent.operatorToken.kind === K22.EqualsToken) {
+        if (typescript_default.isBinaryExpression(access.parent) && access.parent.left === access && [K22.EqualsToken, ...COMPOUND.keys()].includes(access.parent.operatorToken.kind)) {
           reason ??= "a length assignment";
-        }
+        } else if (isIncrement(access.parent)) reason ??= "a length assignment";
       }
     }
     if (!reason) return void 0;
-    const element = elementOf2(ctx.unshared(ctx.valueType(declaredType)));
+    const element = elementOf2(ctx.unshared(ctx.valueType(declaredType2)));
     const base = definedOf2(element) ?? element;
     if (!element || base === "dyn") return void 0;
     if (!base || nullishOf2(base) || definedOf2(base) || base === "undefined" || base === "unit") {
@@ -33760,12 +34770,17 @@ function createHoles(ctx) {
           if (!typescript_default.isExpressionStatement(above.parent)) unsupported3("supports delete only as a statement");
           mutated = true;
         } else if (typescript_default.isBinaryExpression(above) && above.left === access && typescript_default.isAssignmentOperator(above.operatorToken.kind)) {
-          if (above.operatorToken.kind !== K22.EqualsToken) unsupported3("cannot take a compound assignment of an element (a hole reads as undefined)");
-          if (!typescript_default.isExpressionStatement(above.parent)) unsupported3("supports element writes only as statements");
-          if (storesUndefined(above.right)) unsupported3("cannot store undefined (a hole and undefined would be told apart)");
+          const compound = above.operatorToken.kind !== K22.EqualsToken;
+          if (compound && (base !== "f64" || !COMPOUND.has(above.operatorToken.kind) || above.operatorToken.kind === K22.AsteriskAsteriskEqualsToken)) {
+            unsupported3("supports compound element assignments only of numbers, with arithmetic operators other than **= or bitwise operators");
+          }
+          if (!isStatement(above)) unsupported3("supports element writes only as statements");
+          if (!compound && storesUndefined(above.right)) unsupported3("cannot store undefined (a hole and undefined would be told apart)");
           mutated = true;
-        } else if ((typescript_default.isPrefixUnaryExpression(above) || typescript_default.isPostfixUnaryExpression(above)) && (above.operator === K22.PlusPlusToken || above.operator === K22.MinusMinusToken)) {
-          unsupported3("cannot increment or decrement an element (a hole reads as undefined)");
+        } else if (isIncrement(above)) {
+          if (base !== "f64") unsupported3("can increment or decrement only number elements");
+          if (!isStatement(above)) unsupported3("supports element increments only as statements");
+          mutated = true;
         }
         continue;
       }
@@ -33774,11 +34789,13 @@ function createHoles(ctx) {
         const access = outermost2(parent);
         if (name === "length") {
           if (typescript_default.isBinaryExpression(access.parent) && access.parent.left === access && typescript_default.isAssignmentOperator(access.parent.operatorToken.kind)) {
-            if (access.parent.operatorToken.kind !== K22.EqualsToken) unsupported3("supports only `length = n` among length changes");
-            if (!typescript_default.isExpressionStatement(access.parent.parent)) unsupported3("supports length assignments only as statements");
+            const kind = access.parent.operatorToken.kind;
+            if (kind !== K22.EqualsToken && !COMPOUND.has(kind)) unsupported3("supports `length = n` and arithmetic or bitwise compound length changes");
+            if (!isStatement(access.parent)) unsupported3("supports length changes only as statements");
             mutated = true;
-          } else if ((typescript_default.isPrefixUnaryExpression(access.parent) || typescript_default.isPostfixUnaryExpression(access.parent)) && (access.parent.operator === K22.PlusPlusToken || access.parent.operator === K22.MinusMinusToken)) {
-            unsupported3("supports only `length = n` among length changes");
+          } else if (isIncrement(access.parent)) {
+            if (!isStatement(access.parent)) unsupported3("supports length changes only as statements");
+            mutated = true;
           }
           continue;
         }
@@ -33787,7 +34804,6 @@ function createHoles(ctx) {
           if (name === "push" && access.parent.arguments.some(storesUndefined)) unsupported3("cannot store undefined (a hole and undefined would be told apart)");
           if (name === "push" && access.parent.arguments.some(typescript_default.isSpreadElement)) unsupported3("cannot push spread values");
           if (name === "sort" && !typescript_default.isExpressionStatement(access.parent.parent)) unsupported3("can be sorted only as a statement");
-          if (["indexOf", "lastIndexOf"].includes(name) && access.parent.arguments.length !== 1) unsupported3(`supports ${name} without a start index`);
           continue;
         }
         unsupported3(`cannot use ${name} (supported: indexing, length, ${[...READS, ...CHANGES].join(", ")})`);
@@ -33797,6 +34813,7 @@ function createHoles(ctx) {
       if (typescript_default.isForOfStatement(parent) && outermost2(parent.expression) === site && !parent.awaitModifier) continue;
       if (typescript_default.isSpreadElement(parent) && typescript_default.isArrayLiteralExpression(parent.parent)) continue;
       if (typescript_default.isCallExpression(parent) && (builtinCall(parent, "Array", "from") || builtinCall(parent, "JSON", "stringify")) && parent.arguments.length === 1 && outermost2(parent.arguments[0]) === site) continue;
+      if (typescript_default.isCallExpression(parent) && parent.arguments.some((arg) => outermost2(arg) === site) && isConsoleOutput(parent)) continue;
       if (typescript_default.isBinaryExpression(parent) && parent.left === site && typescript_default.isAssignmentOperator(parent.operatorToken.kind)) {
         unsupported3("cannot be assigned again");
       }
@@ -33834,15 +34851,36 @@ function createHoles(ctx) {
     const local = ctx.bindLocal(decl.name, { type, mutable: info.mutated, holes: info.element }, locals);
     return [{ kind: "let", name: local.name, type, mutable: info.mutated, value }];
   }
-  function write(left, right, local, locals) {
+  function write(left, right, local, locals, op = "=") {
     const element = definedOf2(elementOf2(local.type));
     const index = ctx.expression(left.argumentExpression, locals);
     if (index.type !== "f64") fail3(left.argumentExpression, "element writes need a numeric index");
-    const value = ctx.coerce(ctx.owned(ctx.expression(right, locals), right), optionalOf3(element), right);
     const i = fresh("index");
     const v = fresh("value");
+    const before = [{ kind: "let", name: i, type: "f64", mutable: false, value: index.ir }];
+    let value;
+    if (op === "=") value = ctx.coerce(ctx.owned(ctx.expression(right, locals), right), optionalOf3(element), right);
+    else {
+      if (element !== "f64") fail3(left, "compound assignment of an element of an array that may have holes needs numbers");
+      const old = fresh("old");
+      before.push({
+        kind: "let",
+        name: old,
+        type: "optionalnumber",
+        mutable: false,
+        value: { kind: "arrayat", input: variable(local.name), index: variable(i) }
+      });
+      const amount = right ? ctx.coerce(ctx.expression(right, locals), "f64", right) : num(1);
+      const read = {
+        kind: "conditional",
+        test: { kind: "isundefined", value: variable(old), negate: false },
+        yes: { kind: "nonfinite", value: "nan" },
+        no: { kind: "unwrap", value: variable(old) }
+      };
+      value = ctx.coerce({ type: "f64", ir: combine(op, read, amount) }, "optionalnumber", left);
+    }
     return [
-      { kind: "let", name: i, type: "f64", mutable: false, value: index.ir },
+      ...before,
       { kind: "let", name: v, type: optionalOf3(element), mutable: false, value },
       { kind: "if", test: isIndex(variable(i)), yes: [
         {
@@ -33856,7 +34894,8 @@ function createHoles(ctx) {
     ];
   }
   function update(node, locals) {
-    const target = typescript_default.isDeleteExpression(node) ? stripParens3(node.expression) : typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K22.EqualsToken ? stripParens3(node.left) : void 0;
+    const op = typescript_default.isBinaryExpression(node) ? node.operatorToken.kind === K22.EqualsToken ? "=" : COMPOUND.get(node.operatorToken.kind) : isIncrement(node) ? node.operator === K22.PlusPlusToken ? "+=" : "-=" : void 0;
+    const target = typescript_default.isDeleteExpression(node) ? stripParens3(node.expression) : typescript_default.isBinaryExpression(node) && op ? stripParens3(node.left) : op ? stripParens3(node.operand) : void 0;
     if (!target) return void 0;
     const isDelete = typescript_default.isDeleteExpression(node);
     const access = isDelete ? typescript_default.isElementAccessExpression(target) && target : typescript_default.isPropertyAccessExpression(target) && target.name.text === "length" && target;
@@ -33879,9 +34918,13 @@ function createHoles(ctx) {
         }
       ];
     }
-    const value = ctx.coerce(ctx.expression(node.right, locals), "f64", node.right);
+    const current = fresh("current");
+    const before = op === "=" ? [] : [{ kind: "let", name: current, type: "f64", mutable: false, value: length }];
+    const amount = node.right ? ctx.coerce(ctx.expression(node.right, locals), "f64", node.right) : num(1);
+    const value = op === "=" ? amount : combine(op, variable(current), amount);
     const n = fresh("length");
     return [
+      ...before,
       { kind: "let", name: n, type: "f64", mutable: false, value },
       {
         kind: "if",
@@ -33955,7 +34998,7 @@ function createHoles(ctx) {
     const skip = variable(callback.accumulator);
     return { type: resultType, ir: { kind: "arraycallback", op, input: input.ir, callback: skipping(callback, element, skip), initial: initial() } };
   }
-  function search(name, input, needle) {
+  function search(name, input, needle, start) {
     const element = definedOf2(elementOf2(input.type));
     if (!["f64", "text", "bool"].includes(element)) return "unsupported";
     const slot = fresh("slot");
@@ -33965,14 +35008,32 @@ function createHoles(ctx) {
     if (name === "includes" && element === "f64") {
       same = binary("||", same, binary("&&", binary("!==", item, item), binary("!==", variable(wanted), variable(wanted))));
     }
-    const test = binary("&&", { kind: "isundefined", value: variable(slot), negate: true }, same);
+    let test = binary("&&", { kind: "isundefined", value: variable(slot), negate: true }, same);
     const op = name === "includes" ? "some" : name === "indexOf" ? "findindex" : "findlastindex";
-    return { type: name === "includes" ? "bool" : "f64", ir: {
-      kind: "bind",
-      name: wanted,
-      value: needle.ir,
-      then: { kind: "arraycallback", op, input: input.ir, callback: { element: slot, type: "bool", body: [{ kind: "return", value: test }] } }
-    } };
+    const callback = { element: slot, type: "bool", body: [] };
+    let found = { kind: "arraycallback", op, input: input.ir, callback };
+    if (start) {
+      const raw = fresh("start");
+      const from = fresh("from");
+      const bound = fresh("bound");
+      const index = fresh("at");
+      const truncated = { kind: "math", name: "trunc", value: variable(raw) };
+      const integer2 = { kind: "conditional", test: binary("!==", variable(raw), variable(raw)), yes: num(0), no: truncated };
+      const length = { kind: "arraylength", input: input.ir };
+      const last = name === "lastIndexOf";
+      const relative10 = {
+        kind: "conditional",
+        test: binary(last ? ">=" : "<", variable(from), num(0)),
+        yes: last ? variable(from) : binary("+", length, variable(from)),
+        no: last ? binary("+", length, variable(from)) : variable(from)
+      };
+      callback.index = index;
+      test = binary("&&", binary(last ? "<=" : ">=", variable(index), variable(bound)), test);
+      found = { kind: "bind", name: from, value: integer2, then: { kind: "bind", name: bound, value: relative10, then: found } };
+      found = { kind: "bind", name: raw, value: start, then: found };
+    }
+    callback.body.push({ kind: "return", value: test });
+    return { type: name === "includes" ? "bool" : "f64", ir: { kind: "bind", name: wanted, value: needle.ir, then: found } };
   }
   function sort(local, lower, node) {
     const base = definedOf2(elementOf2(local.type));
@@ -36791,7 +37852,7 @@ var callableHandle = (type) => ["date", "regexp", "host<buffer>"].includes(type)
 var unionOf = (type) => {
   if (!type?.startsWith("union<") || !type.endsWith(">")) return void 0;
   const members = splitTypes(type.slice(6, -1));
-  if (members.length === 2 && promisedOf(members[0]) && members[1].startsWith("class<")) return members;
+  if (members.length >= 2 && promisedOf(members[0]) && members.slice(1).every((member) => member.startsWith("class<"))) return members;
   if (members.some((member) => member.startsWith("func<"))) {
     const extra2 = members.filter((member) => !UNION_PRIMITIVES.includes(member));
     if (members.length < 2 || !extra2[0].startsWith("func<") || extra2.slice(1).some((type2) => !/^(class|record)</u.test(type2) && !callableHandle(type2))) return;
@@ -37085,6 +38146,7 @@ function analyzeSource(source, program, project, options = {}) {
   const indexedViews = /* @__PURE__ */ new Set();
   let dataReasons = Boolean(options.interopPackages?.length);
   let instanceReasons = null;
+  let primitiveReasons = false;
   for (; ; ) {
     try {
       return analyzeSharing(
@@ -37096,9 +38158,14 @@ function analyzeSource(source, program, project, options = {}) {
         reasonBindings,
         dataReasons,
         indexedViews,
-        instanceReasons
+        instanceReasons,
+        primitiveReasons
       );
     } catch (error) {
+      if (error === PRIMITIVE_REASONS && !primitiveReasons) {
+        primitiveReasons = true;
+        continue;
+      }
       if (error?.instanceReasons) {
         instanceReasons = /* @__PURE__ */ new Set([...instanceReasons ?? [], ...error.instanceReasons]);
         continue;
@@ -37149,6 +38216,7 @@ var OBJECT_PROTOTYPE_KEYS = /* @__PURE__ */ new Set([
 ]);
 var INSTANCE_READ = "reading properties of a caught value that may be an object of a class not extending Error or a function is unsupported; narrow it with instanceof first";
 var DATA_REASONS = /* @__PURE__ */ Symbol("data reasons");
+var PRIMITIVE_REASONS = /* @__PURE__ */ Symbol("primitive reasons");
 function failShared(node, kind, message) {
   try {
     fail2(node, message);
@@ -37157,7 +38225,13 @@ function failShared(node, kind, message) {
     throw error;
   }
 }
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false } = {}, sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons) {
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false } = {}, sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons) {
+  let primitiveSeen = primitiveReasons;
+  let claimedTextRead = false;
+  const notePrimitiveReason = () => {
+    primitiveSeen = true;
+    if (claimedTextRead && !primitiveReasons) throw PRIMITIVE_REASONS;
+  };
   const checker = units ? units.checker : program.getTypeChecker();
   const isDefaultLibrary = (file) => isDateDeclarationFile(file) || isNodeTypesDeclaration(file) || (units ? units.isDefaultLibrary(file) : program.isSourceFileDefaultLibrary(file));
   const regexUses = /* @__PURE__ */ new Map();
@@ -37192,6 +38266,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     unionOf,
     definedOf,
     expression: (node, locals) => expression(node, locals),
+    // Whether an array expression names a local array that may have holes (src/holes.mjs).
+    holeyArray: (node, locals) => holes.holeyInput(node, locals),
     jsonPayload,
     // `--target browser`: `document`, `window` and the canvas classes exist.
     browser,
@@ -37203,6 +38279,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     errorValue: (node, locals) => promises.errorValue(node, locals, "throw"),
     // Bytes a host function reads: a shared Uint8Array is read from its handle.
     readShared: (value, node) => readShared(value, node),
+    transferClone: (node, locals) => transferClone(node, locals),
     consumeShared: (value) => consumeShared(value),
     rawBytes: (value) => isRawBufferMember(value.type) ? { type: "typed<u8>", ir: rawBufferBytes(value.ir) } : value,
     toText: (value, node) => toText(value, node),
@@ -37362,6 +38439,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const implicitReasons = [];
   const promises = createPromiseLowering({
     ownedType,
+    notePrimitiveReason,
     resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
     unionAt,
     unionType,
@@ -37370,7 +38448,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     funcOf,
     fnFromFunc,
     condition: (node, locals) => condition(node, locals),
-    promiseLikeClass: (type) => promiseLikeClass(type)?.instance,
+    // The roots of the program classes a PromiseLike value may hold, as `{ type, instance }`.
+    promiseLikeRoots: (type) => promiseLikeClass(type)?.roots.map((root2) => ({ type: classType(root2.info), instance: root2.instance })),
     handlerClosure: (node, locals, expected) => closureExpression(node, locals, expected, false, { handler: true }),
     thenBinding(node, element) {
       const owner = element ? classOfType(element, node) : classAtValue(node);
@@ -38169,7 +39248,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (hasRestElement || elementFlags.some((flag) => !(flag & typescript_default.ElementFlags.Required))) return void 0;
     const fields = [];
     for (const [index, element] of checker.getTypeArguments(type).entries()) {
-      const field = ownedType(element);
+      const field = element.flags === typescript_default.TypeFlags.Void ? "unit" : ownedType(element);
       if (!field || field === "bytes" || field === "dataview" || hasFn(field)) return void 0;
       fields.push({ name: "_" + index, type: field });
     }
@@ -38443,6 +39522,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (type.isUnion() && type.types.some((part) => part.flags & F2.ESSymbolLike) && type.types.some((part) => part.flags & (F2.Object | F2.NonPrimitive)) && type.types.every((part) => part.flags & (F2.ESSymbolLike | F2.NonPrimitive | F2.Undefined) || classInstance(part) || recordOf(valueType(part)))) {
       return type.types.some((part) => part.flags & F2.Undefined) ? optionalOf2("weakkey") : "weakkey";
     }
+    if (type.isUnion() && type.types.every((part) => part.flags & F2.Object && part.getCallSignatures().length && !part.getConstructSignatures().length && !checker.getPropertiesOfType(part).length)) {
+      const parts = new Set(type.types.map((part) => valueType(part)));
+      if (parts.size === 1 && [...parts][0] && hasFn([...parts][0])) return [...parts][0];
+    }
     if (dynamic.isDynamic(type)) return DYN;
     const handle = interop.valueType(type) ?? host.valueType(type);
     if (handle) return handle;
@@ -38453,10 +39536,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!like) return void 0;
       const awaited = checker.getAwaitedType(type);
       if (!awaited) return void 0;
-      if (awaited.flags & (F2.Void | F2.Undefined | F2.Never)) return unionType(["promise<void>", classType(like.info)]);
+      const roots = like.roots.map((root2) => classType(root2.info));
+      if (awaited.flags & (F2.Void | F2.Undefined | F2.Never)) return unionType(["promise<void>", ...roots]);
       const inner = ownedType(awaited);
       if (!inner || ["bytes", "dataview", "unit"].includes(inner) || hasFn(inner) || inner.startsWith("mut<") || inner.includes("promise<") || inner.includes("resolver<")) return void 0;
-      return unionType([`promise<${inner}>`, classType(like.info)]);
+      return unionType([`promise<${inner}>`, ...roots]);
     }
     const iterator = generators.valueType(type);
     if (iterator !== void 0) return iterator || void 0;
@@ -38501,7 +39585,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (checker.isArrayType(type) || type.symbol?.name === "ArrayLike" && type.symbol.declarations?.every(
       (decl) => isDefaultLibrary(decl.getSourceFile())
     )) {
-      const element = toFunc(ownedType(checker.getTypeArguments(type)[0]));
+      const argument = checker.getTypeArguments(type)[0];
+      const element = argument && argument.flags === F2.Void ? "unit" : toFunc(ownedType(argument));
       return element && element !== "bytes" && element !== "dataview" ? arrayOf(element) : void 0;
     }
     if (WEAK_TYPES.has(type.symbol?.name) && type.symbol.declarations?.every(
@@ -38718,10 +39803,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return false;
     };
-    const top = candidates.find((candidate) => candidates.every((other) => descends(other, candidate)));
-    const result = top ? { info: top, instance: instanceOf2(top) } : null;
+    const roots = candidates.filter((candidate) => !candidates.some((other) => other !== candidate && descends(candidate, other)));
+    const result = roots.length ? { roots: roots.map((info) => ({ info, instance: instanceOf2(info) })) } : null;
     promiseLikes.set(type, result);
     return result;
+  }
+  function promiseLikeNarrowed(node, value, target) {
+    const union2 = unionAt(value.type);
+    const objects = union2?.members.filter((member) => member.startsWith("class<")) ?? [];
+    if (union2?.type !== value.type || !objects.length || union2.members.length !== objects.length + 1 || !union2.members.includes(target) || !promises.isPromiseType(checker.getTypeAtLocation(node))) return false;
+    const operand = stripParens3(node.expression);
+    if (!typescript_default.isIdentifier(operand)) return false;
+    let at = node;
+    while (typescript_default.isParenthesizedExpression(at.parent) || typescript_default.isPropertyAccessExpression(at.parent) && at.parent.expression === at || typescript_default.isCallExpression(at.parent) && at.parent.expression === at) at = at.parent;
+    const excluded = /* @__PURE__ */ new Set();
+    while (typescript_default.isConditionalExpression(at.parent) && at.parent.whenFalse === at) {
+      const test = stripParens3(at.parent.condition);
+      if (typescript_default.isBinaryExpression(test) && test.operatorToken.kind === K24.InstanceOfKeyword && typescript_default.isIdentifier(stripParens3(test.left)) && referenced(stripParens3(test.left)) === referenced(operand)) {
+        const tested2 = checker.getTypeAtLocation(test.right).getConstructSignatures()[0]?.getReturnType();
+        const info = tested2 && classOfType(tested2);
+        if (info) excluded.add(classType(info));
+      }
+      at = at.parent;
+      while (typescript_default.isParenthesizedExpression(at.parent)) at = at.parent;
+    }
+    return objects.every((object) => excluded.has(object));
   }
   function classInstance(type) {
     if (!(type.flags & typescript_default.TypeFlags.Object) || !type.symbol || !(type.symbol.flags & typescript_default.SymbolFlags.Class) || type.getConstructSignatures().length) return void 0;
@@ -38789,7 +39895,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (target === DYN) return dynamic.box(value, node).ir;
     if (definedOf(target) === DYN && value.type !== "undefined") return { kind: "some", value: coerce(value, DYN, node) };
     if (value.type === DYN && value.instanceRead) {
-      fail2(node, "a property of a caught value that may be an object of a class not extending Error can be undefined whatever its asserted type; keep it unknown where it is stored or passed, or narrow the value with instanceof first");
+      fail2(node, typeof value.instanceRead === "string" ? value.instanceRead : "a property of a caught value that may be an object of a class not extending Error can be undefined whatever its asserted type; keep it unknown where it is stored or passed, or narrow the value with instanceof first");
     }
     if (value.type === DYN) return dynamic.unbox(value, target, node).ir;
     if (value.type === "optionaltext" && target === "text" && node && isJsonText(node)) return { kind: "unwrap", value: value.ir };
@@ -39318,6 +40424,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (declaration && declaration.pos >= statement.pos && declaration.end <= statement.end && declaration.getSourceFile() === statement.getSourceFile()) return "own";
       if (ownerClass && declaration === ownerClass) return "class";
       if (moduleLevel(declaration)) return typescript_default.isFunctionDeclaration(declaration) ? "function" : "constant";
+      if (!ownerClass && declaration && project2.has(declaration.getSourceFile()) && typescript_default.isVariableDeclaration(declaration) && typescript_default.isIdentifier(declaration.name) && typescript_default.isSourceFile(declaration.parent.parent?.parent) && (declaration.parent.flags & typescript_default.NodeFlags.BlockScoped) === typescript_default.NodeFlags.Let) return "state";
       return (builtin(identifier) || host.isGlobalFunction(identifier)) && pure.has(identifier.text) ? "builtin" : "other";
     };
     let ok = true;
@@ -39327,12 +40434,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (kind(node) === "other") ok = false;
       }
       const target = typescript_default.isBinaryExpression(node) && typescript_default.isAssignmentOperator(node.operatorToken.kind) ? node.left : (typescript_default.isPrefixUnaryExpression(node) || typescript_default.isPostfixUnaryExpression(node)) && (node.operator === K24.PlusPlusToken || node.operator === K24.MinusMinusToken) ? node.operand : typescript_default.isDeleteExpression(node) ? node.expression : void 0;
-      if (target) {
-        let root2 = target;
+      const leaves = [];
+      if (target) (function leavesOf(node2) {
+        node2 = stripParens3(node2);
+        if (typescript_default.isArrayLiteralExpression(node2)) node2.elements.forEach((element) => leavesOf(typescript_default.isSpreadElement(element) ? element.expression : typescript_default.isBinaryExpression(element) && element.operatorToken.kind === K24.EqualsToken ? element.left : element));
+        else if (typescript_default.isObjectLiteralExpression(node2)) {
+          for (const property2 of node2.properties) {
+            if (typescript_default.isSpreadAssignment(property2)) leavesOf(property2.expression);
+            else if (typescript_default.isShorthandPropertyAssignment(property2)) leaves.push(property2.name);
+            else if (typescript_default.isPropertyAssignment(property2)) leavesOf(typescript_default.isBinaryExpression(property2.initializer) && property2.initializer.operatorToken.kind === K24.EqualsToken ? property2.initializer.left : property2.initializer);
+            else ok = false;
+          }
+        } else if (!typescript_default.isOmittedExpression(node2)) leaves.push(node2);
+      })(target);
+      for (const leaf of leaves) {
+        let root2 = leaf;
         while (typescript_default.isPropertyAccessExpression(root2) || typescript_default.isElementAccessExpression(root2) || typescript_default.isParenthesizedExpression(root2) || typescript_default.isNonNullExpression(root2)) root2 = root2.expression;
         const ownClass = ownerClass && (root2.kind === K24.ThisKeyword || typescript_default.isIdentifier(root2) && kind(root2) === "class");
-        if (!ownClass && (!typescript_default.isIdentifier(root2) || !["own", "constant"].includes(kind(root2)))) ok = false;
-        if ((ownClass || typescript_default.isIdentifier(root2) && kind(root2) === "constant") && root2 === stripParens3(target)) ok = false;
+        if (!ownClass && (!typescript_default.isIdentifier(root2) || !["own", "constant", "state"].includes(kind(root2)))) ok = false;
+        if ((ownClass || typescript_default.isIdentifier(root2) && kind(root2) === "constant") && root2 === stripParens3(leaf)) ok = false;
       }
       typescript_default.forEachChild(node, scan);
     })(statement);
@@ -39553,7 +40673,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!type || ["bytes", "dataview"].includes(type) || hasFn(type) && !(funcOf(type) || funcOf(definedOf(type)) || funcOf(nullishOf(type))) || typedOf(type) === "view" || isCollection(definedOf(type) ?? type) && !numericTyped(type) && !(constant ? stateCollection(declaration) : !numericTyped(definedOf(type) ?? type) && !["bytes", "dataview"].includes(definedOf(type) ?? type))) {
       fail2(declaration, "unsupported module state type: " + typeName(checker.getTypeAtLocation(declaration.name)));
     }
-    if (!initializer && !definedOf(type)) fail2(declaration, "module state without an initializer must admit undefined");
+    if (!initializer && !definedOf(type) && !assignedAtTopLevel(declaration)) {
+      fail2(declaration, "module state without an initializer must admit undefined, or be assigned by top-level code");
+    }
     const name = moduleBindingName(declaration.name);
     return {
       declaration,
@@ -39566,6 +40688,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       key: name,
       irName: module === source ? name : joinName("__tsr_m" + index, name)
     };
+  }
+  function assignedAtTopLevel(declaration) {
+    const symbol = checker.getSymbolAtLocation(declaration.name);
+    const module = declaration.getSourceFile();
+    let found = false;
+    for (const statement of module.statements) {
+      if (typescript_default.isVariableStatement(statement) || typescript_default.isFunctionDeclaration(statement) || typescript_default.isClassDeclaration(statement) || typescript_default.isImportDeclaration(statement) || typescript_default.isExportDeclaration(statement) || typescript_default.isInterfaceDeclaration(statement) || typescript_default.isTypeAliasDeclaration(statement) || typescript_default.isModuleDeclaration(statement) || typescript_default.isEnumDeclaration(statement)) continue;
+      (function scan(node) {
+        if (found || typescript_default.isFunctionLike(node) || typescript_default.isClassLike(node)) return;
+        if (typescript_default.isIdentifier(node) && (typescript_default.isShorthandPropertyAssignment(node.parent) && node.parent.name === node ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node)) === symbol) {
+          let target = node;
+          for (; ; ) {
+            const parent = target.parent;
+            if (typescript_default.isParenthesizedExpression(parent) || typescript_default.isArrayLiteralExpression(parent) || typescript_default.isSpreadElement(parent) || typescript_default.isObjectLiteralExpression(parent) || typescript_default.isShorthandPropertyAssignment(parent) || typescript_default.isPropertyAssignment(parent) && parent.initializer === target || typescript_default.isSpreadAssignment(parent) || typescript_default.isBinaryExpression(parent) && parent.operatorToken.kind === K24.EqualsToken && parent.left === target && (typescript_default.isArrayLiteralExpression(parent.parent) || typescript_default.isPropertyAssignment(parent.parent))) {
+              target = parent;
+              continue;
+            }
+            if (typescript_default.isBinaryExpression(parent) && parent.operatorToken.kind === K24.EqualsToken && parent.left === target) found = true;
+            break;
+          }
+        }
+        typescript_default.forEachChild(node, scan);
+      })(statement);
+    }
+    return found;
   }
   function stateCollection(declaration) {
     const initializer = declaration.initializer && stripAssertions(declaration.initializer);
@@ -39728,7 +40875,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (dom) return name + dom;
     if (namespaceTypeModules(checker, modules, type)?.mixed) return `${name} (a module namespace and other values in one union)`;
     if (promiseLikeClass(type) === null) {
-      return `${name} (a PromiseLike value holds a promise or an instance of the program's thenable classes, which must all descend from one of them)`;
+      return `${name} (a PromiseLike value holds a promise or an instance of the program's thenable classes, and no class of the program implements it)`;
     }
     const defined = checker.getNonNullableType(type);
     const formatter = intlFormatterType(defined);
@@ -41141,8 +42288,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const check = (symbol) => {
         if (seen.has(symbol)) return;
         seen.add(symbol);
+        const names = namespaceExports(symbol).map((entry) => entry.name);
+        const plain = [...names.filter(indexName).sort((a, b) => Number(a) - Number(b)), ...names.filter((name) => !indexName(name))];
+        const moved = names.find((name, index) => plain[index] !== name);
+        if (moved !== void 0) {
+          fail2(node, "JSON.stringify of a module namespace with the array index export " + (names.find(indexName) ?? moved) + " and indentation is unsupported (a plain object lists such keys first, in numeric order)");
+        }
         for (const entry of namespaceExports(symbol)) {
-          if (indexName(entry.name)) fail2(node, "JSON.stringify of a module namespace with the array index export " + entry.name + " and indentation is unsupported (a plain object lists such keys first)");
           const read = namespaceExportRead(entry, valueNode);
           if (read.module) check(read.module);
         }
@@ -41166,23 +42318,39 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: "text", ir: ir2 };
   }
   function namespaceCompactJson(module, valueNode, locals) {
+    const concat = (parts) => parts.reduce((left, right) => ({ kind: "textconcat", left, right }));
     function write(symbol) {
       const parts = [];
+      let written2 = FALSE;
       for (const entry of namespaceExports(symbol)) {
         const read = namespaceExportRead(entry, valueNode);
         if (read.callable) continue;
-        let json;
-        if (read.module) json = write(read.module);
-        else {
-          const shape = jsonShape(checker.getTypeOfSymbol(canonical(entry)), read.type, valueNode);
-          if (shape.t === "dyn" || shape.t === "opt" && !shape.null) {
-            fail2(valueNode, "JSON.stringify of a module namespace whose export " + entry.name + " may be undefined is unsupported");
-          }
-          json = jsonWriter(read.ir, shape);
+        const key = JSON.stringify(entry.name) + ":";
+        const separator = written2 === TRUE ? textUnits("," + key) : written2 === FALSE ? textUnits(key) : { kind: "conditional", test: written2, yes: textUnits("," + key), no: textUnits(key) };
+        if (read.module) {
+          parts.push(separator, write(read.module));
+          written2 = TRUE;
+          continue;
         }
-        parts.push(textUnits((parts.length ? "," : "") + JSON.stringify(entry.name) + ":"), json);
+        const shape = jsonShape(checker.getTypeOfSymbol(canonical(entry)), read.type, valueNode);
+        if (shape.t === "dyn") {
+          fail2(valueNode, "JSON.stringify of a module namespace whose export " + entry.name + " has a dynamic type is unsupported");
+        }
+        if (shape.t === "opt" && !shape.null) {
+          const present = () => ({ kind: "isundefined", value: namespaceExportRead(entry, valueNode).ir, negate: true });
+          parts.push({
+            kind: "conditional",
+            test: present(),
+            no: textUnits(""),
+            yes: { kind: "textconcat", left: separator, right: jsonWriter({ kind: "unwrap", value: read.ir }, shape.v) }
+          });
+          if (written2 !== TRUE) written2 = written2 === FALSE ? present() : { kind: "binary", op: "||", left: written2, right: present() };
+          continue;
+        }
+        parts.push(separator, jsonWriter(read.ir, shape));
+        written2 = TRUE;
       }
-      return [...parts, textUnits("}")].reduce((left, right) => ({ kind: "textconcat", left, right }), textUnits("{"));
+      return concat([textUnits("{"), ...parts, textUnits("}")]);
     }
     if (!module.choices) return { type: "text", ir: write(module) };
     return { type: "text", ir: selectImport(
@@ -41200,13 +42368,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const pair = tupleOf(element ?? "");
     const value = method === "values" ? element : pair?.[0].type === "text" ? pair[1]?.type : elementOf(element ?? "") === "text" ? "text" : void 0;
     for (const symbol of module.choices?.map((choice) => choice.symbol) ?? [module]) {
-      if (namespaceExports(symbol).some((entry) => canonical(entry).flags & (typescript_default.SymbolFlags.Function | typescript_default.SymbolFlags.Class))) {
-        fail2(node, "Object." + method + " of a module namespace with function or class exports is unsupported: a list mixing functions and other values has no compiled element type");
+      if (namespaceExports(symbol).some((entry) => canonical(entry).flags & typescript_default.SymbolFlags.Class)) {
+        fail2(node, "Object." + method + " of a module namespace with class exports is unsupported: a class has no compiled value of the list's element type");
       }
     }
-    if (!value) fail2(node, "Object." + method + " of this module namespace needs exports of a supported common type");
+    if (!value) {
+      fail2(node, "Object." + method + " of this module namespace needs exports of a supported common type (a list mixing functions of different signatures or with other values may have none)");
+    }
     const list = (symbol) => ({ kind: "arrayliteral", type, items: namespaceExports(symbol).map((entry) => {
-      const read = namespaceExportRead(entry, subject);
+      const fn = funcs.get(canonical(entry));
+      const read = fn ? functionReference(fn, node) : namespaceExportRead(entry, subject);
       if (read.callable) fail2(node, "Object." + method + " of a module namespace with function or class exports is unsupported");
       if (isCollection(read.type)) fail2(node, "Object." + method + " of a module namespace with collection exports is unsupported");
       const item = coerce(read, value, node);
@@ -41265,6 +42436,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (special) return special;
     const instanceRead = caughtInstanceRead(node, locals);
     if (instanceRead) return instanceRead;
+    const claimed = claimedErrorRead(node, locals);
+    if (claimed) return claimed;
     let value = lowerExpression(node, locals);
     if (typescript_default.isCallExpression(node)) liveUnsupported(node);
     const removal = value?.ir?.kind === "mutate" && ["pop", "shift"].includes(value.ir.op);
@@ -41793,12 +42966,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!isUndefined(other) && !dynamic.isDynamicNode(other) && !(classOf(otherType) && classList.some((info) => info.root.name === classOf(otherType))) && !(errorRoot && classOf(otherType) === errorRoot.name) && !["text", "f64", "bool", "bigint", "symbol", DYN].includes(otherType)) {
           fail2(other, "a rejection reason can be compared with a primitive, a compiled Error instance or a dynamic value");
         }
-        const primitive = promises.errorValue(other, locals);
+        const primitive2 = promises.errorValue(other, locals);
         return { type: "bool", ir: {
           kind: "binary",
           op: strictEquality.get(node.operatorToken.kind),
-          left: left ?? primitive,
-          right: right ?? primitive
+          left: left ?? primitive2,
+          right: right ?? primitive2
         } };
       }
     }
@@ -42871,6 +44044,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!proved && insideCaughtBlock(node)) fail2(node, "a non-null assertion inside a try block with a catch clause is unsupported");
         return { type: target, ir: { kind: "unwrap", value: value.ir } };
       }
+      if (promiseLikeNarrowed(node, value, target)) return { type: target, ir: unionNarrowed(value, target, node) };
       return { type: target, ir: coerce(value, target, node) };
     }
     if (typescript_default.isPrefixUnaryExpression(node)) {
@@ -42932,6 +44106,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const negate = node.operatorToken.kind === K24.ExclamationEqualsEqualsToken || node.operatorToken.kind === K24.ExclamationEqualsToken;
       return { type: "bool", ir: { kind: "isundefined", value: value.ir, negate } };
+    }
+    if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K24.CommaToken) {
+      const parts = [];
+      for (let part = node; ; part = stripParens3(part.left)) {
+        parts.unshift(part.right);
+        if (!(typescript_default.isBinaryExpression(stripParens3(part.left)) && stripParens3(part.left).operatorToken.kind === K24.CommaToken)) {
+          parts.unshift(part.left);
+          break;
+        }
+      }
+      const effects = parts.slice(0, -1).map((part) => expression(part, locals).ir);
+      const last = expression(parts.at(-1), locals);
+      return { type: last.type, ir: {
+        kind: "bind",
+        name: "__tsr_sequence" + chainCount++,
+        value: { kind: "literal", type: "bool", value: "true" },
+        effects,
+        then: last.ir
+      } };
     }
     if (typescript_default.isBinaryExpression(node)) {
       const typeofIr = typeofTest(node, locals);
@@ -43091,8 +44284,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (strictEquality.has(operator) && (unionAt(left.type) || unionAt(right.type))) {
         const union2 = unionAt(left.type) ?? unionAt(right.type);
         const optional = [left.type, right.type].some((type2) => definedOf(type2) || type2 === "undefined");
-        const primitive = (type2) => type2 === "undefined" || ["f64", "bool", "text", "date"].includes(definedOf(type2) ?? type2);
-        if ([left.type, right.type].some((type2) => nullishOf(type2) || unionAt(type2) && unionAt(type2).type !== union2.type || !unionAt(type2) && type2 !== "undefined" && !union2.members.includes(definedOf(type2) ?? type2)) || unionArray(union2.type) && !primitive(left.type) && !primitive(right.type)) {
+        const primitive2 = (type2) => type2 === "undefined" || ["f64", "bool", "text", "date"].includes(definedOf(type2) ?? type2);
+        if ([left.type, right.type].some((type2) => nullishOf(type2) || unionAt(type2) && unionAt(type2).type !== union2.type || !unionAt(type2) && type2 !== "undefined" && !union2.members.includes(definedOf(type2) ?? type2)) || unionArray(union2.type) && !primitive2(left.type) && !primitive2(right.type)) {
           fail2(node, "unsupported operand types for " + strictEquality.get(operator));
         }
         const type = optional ? optionalOf2(union2.type) : union2.type;
@@ -43306,6 +44499,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: yes.type, ir: { kind: "conditional", test: test.ir, yes: yes.ir, no: no.ir } };
       }
       if (yes.type === "error" && no.type === "undefined" || yes.type === "undefined" && no.type === "error") {
+        notePrimitiveReason();
         const undef = { kind: "primitivereason", value: { kind: "void" }, null: Boolean((yes.type === "undefined" ? yes : no).null) };
         return { type: "error", ir: {
           kind: "conditional",
@@ -45816,24 +47010,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (holey) {
       const fn = stripParens3(node.arguments[0]);
       const params = typescript_default.isArrowFunction(fn) || typescript_default.isFunctionExpression(fn) ? fn.parameters : [];
-      if (params.length > (reduce ? 3 : 2)) fail2(params[reduce ? 3 : 2], "a callback of an array that may have holes cannot take the array as an argument");
       const first = params[reduce ? 1 : 0];
       const type = first && typescript_default.isIdentifier(first.name) && checker.getTypeAtLocation(first.name);
       if (["find", "findindex", "findlast", "findlastindex"].includes(op) && first && !(type?.isUnion() && type.types.some((part) => part.flags & typescript_default.TypeFlags.Undefined))) {
         fail2(first, `${target.name.text} visits the holes of an array as undefined: type its element parameter \`T | undefined\``);
       }
       const lower = (elementType, resultType) => {
-        const made2 = lowerCallback(node.arguments[0], locals, {
+        return lowerCallback(node.arguments[0], locals, {
           element: elementType,
           result: resultType,
           reduce,
           ownerType: input.type,
+          ownerHoles: holey.holes,
           truthy: resultType === "bool" && op !== "map" && !reduce && op !== "flatmap",
           void: op === "foreach",
           spread: op === "flatmap"
         });
-        if (made2.other) fail2(node.arguments[0], "a callback of an array that may have holes cannot take the array as an argument");
-        return made2;
       };
       const made = holes.callbackMethod(op, holey, input, lower, {
         callType,
@@ -45855,11 +47047,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       source: input.ir,
       // A callback reading a shared array live sees the array itself (its handle) as its third argument.
       ownerType: liveLoops.get(node)?.type ?? (isArrayish(receiverType) && !snapshot ? input.type : void 0),
+      ownerHoles: holey?.holes,
       truthy: result === "bool" && op !== "map" && !reduce && op !== "flatmap",
       void: op === "foreach",
       spread: op === "flatmap"
     });
-    if (holey && callback.other) fail2(node.arguments[0], "a callback of an array that may have holes cannot take the array as an argument");
     const live = liveLoops.get(node);
     if (live) {
       liveLoops.delete(node);
@@ -45922,6 +47114,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     index: indexType = "f64",
     owner = "array",
     ownerType,
+    ownerHoles,
     skipElement = false,
     spread = false,
     source: source2
@@ -46111,9 +47304,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const paramType = checker.getTypeAtLocation(param.name);
       const paramStatic = valueType(paramType);
       const declared = type === DYN && (paramType.flags & typescript_default.TypeFlags.Any || !paramStatic || dynamic.viewable(paramStatic)) ? DYN : paramStatic;
-      const borrows = declared === "bytes" && type === "typed<u8>" || declared === "dataview" && type === "typed<view>" || owner === "FormData" && role === "element" && type === "text";
-      if (declared !== type && !borrows) fail2(param, `callback parameter has type ${declared ?? "unsupported"}, expected ${type}`);
-      const binding = bindLocal(param.name, role === "accumulator" ? { type, mutable: true } : { type, mutable: false, parameter: true, loopBorrow: role === "other" && isCollection(type) }, scope);
+      const borrows = declared === "bytes" && type === "typed<u8>" || declared === "dataview" && type === "typed<view>" || owner === "FormData" && role === "element" && type === "text" || funcOf(type) && fnFromFunc(type) === declared;
+      const holey = role === "other" && ownerHoles && elementOf(declared) && (definedOf(elementOf(declared)) ?? elementOf(declared)) === definedOf(elementOf(type));
+      if (declared !== type && !borrows && !holey) fail2(param, `callback parameter has type ${declared ?? "unsupported"}, expected ${type}`);
+      const binding = bindLocal(param.name, role === "accumulator" ? { type, mutable: true } : { type, mutable: false, parameter: true, loopBorrow: role === "other" && isCollection(type), ...holey ? { holes: ownerHoles } : {} }, scope);
       if (owner !== "array" && owner !== "sort" && owner !== "URLSearchParams" && owner !== "Headers" && role !== "accumulator") loopBorrowed.add(checker.getSymbolAtLocation(param.name));
       callback[role] = binding.name;
     });
@@ -47206,16 +48400,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const values = args();
       if (values.length !== 2) fail2(node, "Object.is requires two values");
       const [left, right] = values;
-      const primitive = (value) => ["f64", "text", "bool", "symbol", "bigint", "undefined", "unit", "nullunit"].includes(value.type);
+      const primitive2 = (value) => ["f64", "text", "bool", "symbol", "bigint", "undefined", "unit", "nullunit"].includes(value.type);
       const kind = (value) => value.type === "undefined" ? value.null ? "nullunit" : "unit" : value.type;
-      if (values.every(primitive) && (left.type !== right.type || ["undefined", "unit", "nullunit"].includes(left.type))) {
+      if (values.every(primitive2) && (left.type !== right.type || ["undefined", "unit", "nullunit"].includes(left.type))) {
         const result = kind(left) === kind(right) ? TRUE : FALSE;
         const effects = values.map((value) => value.ir).filter(Boolean);
         return { type: "bool", ir: effects.length ? constantAfter(result, ...effects) : result };
       }
       if (left.type !== right.type) fail2(node, "Object.is requires compatible types");
       if (left.type === "f64") return { type: "bool", ir: { kind: "samevalue", left: left.ir, right: right.ir } };
-      if (primitive(left) || handleOf(left.type) || sharedCollectionOf(left.type)) {
+      if (primitive2(left) || handleOf(left.type) || sharedCollectionOf(left.type)) {
         return { type: "bool", ir: { kind: "binary", op: "===", left: left.ir, right: right.ir } };
       }
       failShared(node, shareableKind(left.type), "Object.is needs primitives or objects with identity");
@@ -47412,11 +48606,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (elementOf(readType) && searchArray) {
       const input = expression(target.expression, locals);
       if (holes.holeyInput(target.expression, locals)) {
-        if (node.arguments.length !== 1) fail2(node, `${name} of an array that may have holes takes no start index`);
         const element2 = definedOf(elementOf(input.type));
         const needle2 = expression(node.arguments[0], locals);
         if (needle2.type !== element2) fail2(node.arguments[0], `${name} needs a ${element2} argument`);
-        const found = holes.search(name, input, needle2);
+        const found = holes.search(name, input, needle2, searchStart2());
         if (found === "unsupported") fail2(node, name + " of an array that may have holes searches numbers, strings or booleans");
         return found;
       }
@@ -50129,20 +51322,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const hint = conversionHint(node);
       const converted = overThrownClasses(reason, (info, object) => {
         if (!customConversion(info)) return void 0;
-        const primitive2 = objectPrimitive({ type: classType(info), ir: object }, node, hint, info);
-        if (hint === "default" && primitive2.type !== "text") {
+        const primitive3 = objectPrimitive({ type: classType(info), ir: object }, node, hint, info);
+        if (hint === "default" && primitive3.type !== "text") {
           const other = node.parent.left === node ? node.parent.right : node.parent.left;
           if (valueType(typeAt(other)) !== "text") {
             fail2(node, "adding a caught value that may be an object converting itself to a number or boolean is unsupported; narrow it with instanceof first");
           }
         }
-        return { type: "text", ir: toText(primitive2, node) };
+        return { type: "text", ir: toText(primitive3, node) };
       }, conversion);
       return held ? { kind: "bind", name: held.name, value: held.value, then: converted } : converted;
     }
     if (value.ir?.kind === "caughtobject") {
-      const primitive2 = objectPrimitive(value, node, conversionHint(node));
-      if (primitive2) return toText(primitive2, node);
+      const primitive3 = objectPrimitive(value, node, conversionHint(node));
+      if (primitive3) return toText(primitive3, node);
     }
     if (value.type === "f64") return { kind: "numbertext", value: value.ir };
     if (value.type === "regexp") return { kind: "regexpcall", op: "tostring", args: [value.ir] };
@@ -50171,8 +51364,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!base || ["literal", "variable", "undefined"].includes(base.kind)) return literal;
       return constantAfter(literal, value.ir);
     }
-    const primitive = objectPrimitive(value, node, conversionHint(node));
-    if (primitive) return toText(primitive, node);
+    const primitive2 = objectPrimitive(value, node, conversionHint(node));
+    if (primitive2) return toText(primitive2, node);
     if (value.type === "bytes" || numericTyped(value.type) || bigTyped(value.type)) {
       return { kind: "arrayjoin", input: { kind: "typedtoarray", input: value.ir }, separator: { kind: "textliteral", units: [44] } };
     }
@@ -50464,16 +51657,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return primitiveNumber(objectPrimitive(value, node, "number") ?? value, node);
   }
-  function primitiveNumber(primitive, node) {
-    if (primitive.type === "f64") return primitive;
-    if (primitive.type === "text") return { type: "f64", ir: { kind: "textop", op: "tonumber", input: primitive.ir, args: [] } };
-    if (primitive.type === "bool") {
-      return { type: "f64", ir: { kind: "conditional", test: primitive.ir, yes: numberIr("f64", "1"), no: numberIr("f64", "0") } };
+  function primitiveNumber(primitive2, node) {
+    if (primitive2.type === "f64") return primitive2;
+    if (primitive2.type === "text") return { type: "f64", ir: { kind: "textop", op: "tonumber", input: primitive2.ir, args: [] } };
+    if (primitive2.type === "bool") {
+      return { type: "f64", ir: { kind: "conditional", test: primitive2.ir, yes: numberIr("f64", "1"), no: numberIr("f64", "0") } };
     }
-    if (unionOf(primitive.type)?.every((t) => ["f64", "text", "bool", "date"].includes(t))) {
-      return { type: "f64", ir: { kind: "union", op: "number", value: primitive.ir, type: "f64" } };
+    if (unionOf(primitive2.type)?.every((t) => ["f64", "text", "bool", "date"].includes(t))) {
+      return { type: "f64", ir: { kind: "union", op: "number", value: primitive2.ir, type: "f64" } };
     }
-    fail2(node, "unsupported numeric conversion of " + primitive.type);
+    fail2(node, "unsupported numeric conversion of " + primitive2.type);
   }
   const TRUE = { kind: "literal", type: "bool", value: "true" };
   const FALSE = { kind: "literal", type: "bool", value: "false" };
@@ -51347,6 +52540,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const view = viewWrite(node);
     if (view) found.push(viewBacking(view) ?? view);
     if (changesMap(node)) found.push(changedMap(node));
+    if (typescript_default.isCallExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === "structuredClone" && node.arguments.length === 2 && typescript_default.isIdentifier(stripAssertions(node.arguments[0])) && !host.noTransfer(node.arguments[1])) {
+      found.push(stripAssertions(node.arguments[0]));
+    }
     return found.map((item) => checker.getSymbolAtLocation(byteAlias(item) ?? item)).filter(Boolean);
   }
   function byteAlias(node) {
@@ -52685,6 +53881,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (typescript_default.isElementAccessExpression(operand2) && !q(operand2)) {
         const changed2 = elementWrite(operand2, update.operator === K24.PlusPlusToken ? "+=" : "-=", void 0, locals);
         if (changed2) return changed2;
+        const receiver = stripParens3(operand2.expression);
+        const info = sharedCollections.size ? handleAt(receiver, locals) : void 0;
+        if (info && (elementOf(info.sharedCollection) === "f64" || numericTyped(info.sharedCollection))) {
+          return sharedElementCompound(
+            operand2,
+            receiver,
+            info.sharedCollection,
+            update.operator === K24.PlusPlusToken ? "+=" : "-=",
+            { type: "f64", ir: { kind: "literal", type: "f64", value: "1" } },
+            locals
+          );
+        }
+        heldElementWrite(receiver);
       }
       const local2 = typescript_default.isIdentifier(operand2) && locals.get(checker.getSymbolAtLocation(operand2));
       if (local2?.cell && local2.type === "f64") {
@@ -52809,6 +54018,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const binding = typescript_default.isIdentifier(base) && locals.get(checker.getSymbolAtLocation(base));
         const view = nullishOf(binding?.type) ?? definedOf(binding?.type);
         if (numericTyped(view)) failShared(base, shareableKind(view), "writing through an optional typed array needs a shared view");
+        heldElementWrite(base);
       }
     }
     const local = typescript_default.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
@@ -52881,9 +54091,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     changeableLocal(left.expression, "element write", locals);
     if (local.holes) {
-      if (op !== "=" || !right) fail2(left, "an element of an array that may have holes supports only `=` writes (a hole reads as undefined)");
+      if (op !== "=" && definedOf(elementOf(local.type)) !== "f64") fail2(left, "compound assignment of an element of an array that may have holes needs numbers");
       if (insideCaughtBlock(left)) fail2(left, "an array element write inside a try block with a catch clause is unsupported");
-      for (const part of [left.argumentExpression, right]) {
+      for (const part of [left.argumentExpression, right].filter(Boolean)) {
         (function scan(node) {
           if (typescript_default.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && isWriteSite(node, local)) {
             fail2(node, "the array an element write changes cannot also change in its index or value");
@@ -52891,7 +54101,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           typescript_default.forEachChild(node, scan);
         })(part);
       }
-      return holes.write(left, right, local, locals);
+      return holes.write(left, right, local, locals, op);
     }
     if (tupleOf(local.type)) fail2(left, "tuples cannot change");
     const index = expression(left.argumentExpression, locals);
@@ -52913,6 +54123,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const value = right ? coerce(owned(expression(right, locals), right), element, right) : { kind: "literal", type: element === "bigint" ? "bigint" : "f64", value: "1" };
     return [{ kind: typed ? "typedset" : "arrayset", name: local.name, index: index.ir, op, value }];
+  }
+  function heldElementWrite(base) {
+    let bare = stripParens3(base);
+    while (typescript_default.isNonNullExpression(bare)) bare = stripParens3(bare.expression);
+    if (!typescript_default.isElementAccessExpression(bare) && !typescript_default.isCallExpression(bare)) return;
+    const kind = shareableKind(safeValueType(typeAt(bare)));
+    if (kind && numericTyped(kind)) {
+      failShared(bare, kind, "writing an element of a typed array read from another value changes the one it holds; JavaScript shares it");
+    }
   }
   function returnedValue(node) {
     for (let child = node, parent = node.parent; parent; child = parent, parent = parent.parent) {
@@ -52942,7 +54161,120 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return value.ir;
     });
   }
+  function randomFillPlace(update, locals) {
+    const array = host.randomFillTarget(update);
+    if (!array) return void 0;
+    const crypto = () => {
+      const value = expression(update.expression.expression, locals);
+      if (value.type !== "host<crypto>") fail2(update.expression.expression, "expected the crypto object");
+      return value.ir;
+    };
+    let bare = stripParens3(array);
+    while (typescript_default.isNonNullExpression(bare)) bare = stripParens3(bare.expression);
+    const info = sharedCollections.size ? handleAt(bare, locals) : void 0;
+    if (info && numericTyped(info.sharedCollection)) {
+      const given = stripParens3(update.arguments[0]);
+      const object = definedReceiver(expression(given, locals), given);
+      if (definedOf(object.type)) fail2(bare, "changing a collection that may be missing is unsupported here; test it first");
+      const handle = object.ir.kind === "load" && object.ir.target.kind === "field" && object.ir.target.field === "items" ? object.ir.target.object : object.ir;
+      const cryptoIr = crypto();
+      return [{ kind: "expr", value: {
+        kind: "mutate",
+        target: { kind: "field", object: handle, field: "items" },
+        op: "randomfill",
+        args: [cryptoIr]
+      } }];
+    }
+    if (typescript_default.isIdentifier(bare)) {
+      const local = locals.get(checker.getSymbolAtLocation(bare));
+      if (local && !local.mutable && !local.parameter && numericTyped(local.type)) {
+        failShared(bare, shareableKind(local.type), "getRandomValues fills the typed array a value holds; JavaScript shares it");
+      }
+      return void 0;
+    }
+    const member = typescript_default.isPropertyAccessExpression(bare) && !q(bare) && memberAt(bare, true);
+    if (member && (member.kind === "field" || member.kind === "static") && numericTyped(member.type)) {
+      const local = ctorFieldLocal(bare.expression, member);
+      if (local) return [{ kind: "hostupdate", op: "getRandomValues", name: local, args: [crypto()] }];
+      const target = fieldTarget(bare, member, locals);
+      return [{ kind: "expr", value: { kind: "mutate", target, op: "randomfill", args: [crypto()] } }];
+    }
+    const kind = shareableKind(safeValueType(typeAt(bare)));
+    if (kind && numericTyped(kind)) {
+      failShared(bare, kind, "getRandomValues fills the typed array a value holds; JavaScript shares it");
+    }
+    return void 0;
+  }
+  function transferSource(node) {
+    const [sourceNode, options] = node.arguments;
+    const source2 = stripAssertions(sourceNode);
+    const literal = options && stripAssertions(options);
+    const transfer = literal && typescript_default.isObjectLiteralExpression(literal) && literal.properties.length === 1 && typescript_default.isPropertyAssignment(literal.properties[0]) && typescript_default.isIdentifier(literal.properties[0].name) && literal.properties[0].name.text === "transfer" && stripAssertions(literal.properties[0].initializer);
+    const item = transfer && typescript_default.isArrayLiteralExpression(transfer) && transfer.elements.length === 1 && stripAssertions(transfer.elements[0]);
+    const symbol = typescript_default.isIdentifier(source2) && checker.getSymbolAtLocation(source2);
+    if (!symbol || !item || !typescript_default.isPropertyAccessExpression(item) || item.name.text !== "buffer" || q(item) || !typescript_default.isIdentifier(stripAssertions(item.expression)) || checker.getSymbolAtLocation(stripAssertions(item.expression)) !== symbol) {
+      fail2(node, "structuredClone transfers only the buffer of the typed array local it clones: structuredClone(x, { transfer: [x.buffer] })");
+    }
+    return symbol;
+  }
+  function transferClone(node, locals) {
+    const symbol = transferSource(node);
+    const source2 = stripAssertions(node.arguments[0]);
+    const local = locals.get(symbol);
+    const name = source2.text;
+    const why = (reason) => fail2(node, `structuredClone cannot transfer ${name}'s buffer: ${reason}`);
+    if (!local || local.parameter || local.cell || local.liveView || local.window || local.viewOf || !(numericTyped(local.type) || bigTyped(local.type))) {
+      why("it must be a typed array local this function owns (not a parameter, view, captured or shared value)");
+    }
+    const declaration = symbol.valueDeclaration;
+    if (!declaration || !typescript_default.isVariableDeclaration(declaration) || !(typescript_default.getCombinedNodeFlags(declaration) & typescript_default.NodeFlags.Const) || !declaration.initializer || !typescript_default.findAncestor(declaration, (ancestor) => ancestor === currentFunction)) {
+      why("it must be a const declared in this function");
+    }
+    const init = stripAssertions(declaration.initializer);
+    const typedName = typescript_default.isNewExpression(init) && typescript_default.isIdentifier(init.expression) && init.expression.text;
+    const fresh = typedName && TYPED_ARRAYS2.has(typedName) && builtin(init.expression) && !(init.arguments?.length && isArrayBuffer(checker.getTypeAtLocation(init.arguments[0]))) || typescript_default.isCallExpression(init) && typescript_default.isPropertyAccessExpression(init.expression) && !q(init.expression) && (["from", "of"].includes(init.expression.name.text) && typescript_default.isIdentifier(init.expression.expression) && TYPED_ARRAYS2.has(init.expression.expression.text) && builtin(init.expression.expression) || init.expression.name.text === "slice" && TYPED_ARRAYS2.has(checker.getTypeAtLocation(init.expression.expression).symbol?.name));
+    if (!fresh) why("it must be made by this declaration (new, from, of or slice), so no other value holds its buffer");
+    for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
+      if (typescript_default.isIterationStatement(parent, false) && !(declaration.pos >= parent.pos && declaration.end <= parent.end)) {
+        why("the call is in a loop that does not declare it (a second pass would clone a detached array, which Node.js rejects)");
+      }
+    }
+    const MEASURES = ["length", "byteLength", "byteOffset"];
+    const lineOf = (child) => child.getSourceFile().getLineAndCharacterOfPosition(child.getStart()).line + 1;
+    (function scan(child) {
+      if (typescript_default.isIdentifier(child) && child !== declaration.name && child !== source2 && checker.getSymbolAtLocation(child) === symbol && !(child.parent === node.arguments[1] || typescript_default.findAncestor(child, (ancestor) => ancestor === node.arguments[1]))) {
+        if (typescript_default.findAncestor(child, (ancestor) => typescript_default.isFunctionLike(ancestor)) !== currentFunction) {
+          why(`a function captures it at line ${lineOf(child)}`);
+        }
+        let use = child;
+        while (typescript_default.isParenthesizedExpression(use.parent) || typescript_default.isNonNullExpression(use.parent)) use = use.parent;
+        const parent = use.parent;
+        const after = child.pos >= node.end;
+        const statement = (call) => typescript_default.isExpressionStatement(call.parent);
+        let allowed = false;
+        if (typescript_default.isElementAccessExpression(parent) && parent.expression === use) {
+          allowed = true;
+        } else if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === use && !q(parent)) {
+          const member = parent.name.text;
+          if (MEASURES.includes(member)) allowed = true;
+          else if (member === "buffer") allowed = typescript_default.isPropertyAccessExpression(parent.parent) && parent.parent.name.text === "byteLength";
+          else if (!after && member !== "subarray" && typescript_default.isCallExpression(parent.parent) && parent.parent.expression === parent) {
+            allowed = !["fill", "sort", "reverse", "copyWithin"].includes(member) || statement(parent.parent);
+          }
+        } else if (host.randomFillTarget(parent) === child && statement(parent)) {
+          allowed = true;
+        }
+        if (!allowed) {
+          why(after ? `line ${lineOf(child)} uses it after the transfer, where Node.js detached it (only length, byteLength, byteOffset, buffer.byteLength and elements may follow)` : `line ${lineOf(child)} lets another value see it (it may only be measured, indexed or have its methods called)`);
+        }
+      }
+      typescript_default.forEachChild(child, scan);
+    })(currentFunction);
+    return { type: local.type, ir: { kind: "take", name: local.name } };
+  }
   function typedChange(update, locals) {
+    const placed = randomFillPlace(update, locals);
+    if (placed) return placed;
     const hosted = host.update(update, locals, changeableLocal);
     if (hosted) return hosted;
     const method = update.expression.name.text;
@@ -53253,8 +54585,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (settledTypes.has(input.type)) return { kind: "unwrap", value: { kind: "field", name: "reason", input: input.ir } };
   }
   function readReason(node, locals, value) {
-    const primitive = primitivePart(node);
-    if (primitive) return { type: primitive.type, ir: { kind: "errorpart", value, part: primitive.part } };
+    const primitive2 = primitivePart(node);
+    if (primitive2) return { type: primitive2.type, ir: { kind: "errorpart", value, part: primitive2.part } };
     const type = valueType(checker.getTypeAtLocation(node));
     if (classOf(type) && (classOf(type) === errorRoot?.name || classList.some((info) => info.root.name === classOf(type)))) {
       return { type, ir: withReason(value, (name) => ({ kind: "caughtobject", name, type })) };
@@ -53488,6 +54820,45 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function textLiteral(text2) {
     return { kind: "textliteral", units: Array.from(text2, (c) => c.charCodeAt(0)) };
+  }
+  function claimedErrorRead(node, locals) {
+    if (!typescript_default.isPropertyAccessExpression(node) || q(node) || !["name", "message"].includes(node.name.text) || checker.getTypeAtLocation(node.expression).flags & (typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown)) return void 0;
+    let base = node.expression;
+    while (typescript_default.isParenthesizedExpression(base) || typescript_default.isNonNullExpression(base)) base = base.expression;
+    let reason;
+    if (typescript_default.isAsExpression(base) || typescript_default.isTypeAssertionExpression(base)) {
+      const caught = caughtBase(base, locals);
+      if (caught) reason = { kind: "caughterror", name: caught.name };
+    } else if (typescript_default.isIdentifier(base)) {
+      const caught = caughtBase(base, locals);
+      const declaration = checker.getSymbolAtLocation(base)?.valueDeclaration;
+      const declared = declaration && typescript_default.isParameter(declaration) && declaration.type && checker.getTypeFromTypeNode(declaration.type);
+      if (caught && declared && !(declared.flags & (typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown))) {
+        reason = { kind: "caughterror", name: caught.name };
+      }
+    }
+    if (!reason) return void 0;
+    if (!primitiveSeen && !dataReasons) {
+      claimedTextRead = true;
+      return void 0;
+    }
+    const key = node.name.text;
+    let site = node;
+    while (typescript_default.isParenthesizedExpression(site.parent)) site = site.parent;
+    const parent = site.parent;
+    const empty = (other) => isUndefined(other) || stripParens3(other).kind === K24.NullKeyword;
+    const converts = typescript_default.isTemplateSpan(parent) || typescript_default.isCallExpression(parent) && typescript_default.isIdentifier(parent.expression) && parent.expression.text === "String" && builtin(parent.expression) && parent.arguments.length === 1 && parent.arguments[0] === site || typescript_default.isBinaryExpression(parent) && (parent.operatorToken.kind === K24.PlusToken || parent.operatorToken.kind === K24.PlusEqualsToken && parent.right === site || [K24.EqualsEqualsEqualsToken, K24.ExclamationEqualsEqualsToken].includes(parent.operatorToken.kind) && !empty(parent.left === site ? parent.right : parent.left)) || (() => {
+      const contextual = checker.getContextualType(site);
+      return Boolean(contextual && contextual.flags & (typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown));
+    })();
+    if (!converts) {
+      fail2(node, `${key} of a caught value or rejection reason typed Error is undefined when the program throws a primitive (or the property of thrown data), which its string type cannot hold; read it in String(...), a template or a string comparison, keep it unknown, or narrow the value with instanceof Error first`);
+    }
+    const ir2 = dataReasons ? { kind: "dyn", op: "get", args: [
+      { kind: "errorpart", value: reason, part: "data" },
+      { kind: "textliteral", units: Array.from(key, (c) => c.charCodeAt(0)) }
+    ] } : dynamic.box({ type: "optionaltext", ir: { kind: "errorpart", value: reason, part: "maybe" + key } }, node).ir;
+    return { type: DYN, ir: ir2, instanceRead: `${key} of a caught value is undefined when the program throws a primitive (or the property of thrown data), whatever its asserted type; convert it where it is read (String(...), a template) or narrow the value with instanceof Error first` };
   }
   function caughtInstanceRead(node, locals) {
     if (!instanceReasons || instanceReadBypass === node) return void 0;
@@ -53738,8 +55109,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function caughtValue(node, locals) {
     const local = locals.get(checker.getSymbolAtLocation(node));
-    const primitive = primitivePart(node);
-    if (primitive) return { type: primitive.type, ir: { kind: "caught", name: local.name, part: primitive.part } };
+    const primitive2 = primitivePart(node);
+    if (primitive2) return { type: primitive2.type, ir: { kind: "caught", name: local.name, part: primitive2.part } };
     const type = valueType(checker.getTypeAtLocation(node));
     if (objectOf(type)) {
       if (classOf(type) !== errorRoot?.name && !classList.some((info) => info.root.name === classOf(type))) {
@@ -54393,7 +55764,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const projected = promises.getterReturn(node, locals, result);
       if (projected) return projected;
       const awaited = generators.asyncReturn(node, locals, result);
-      if (awaited) return [{ kind: "return", value: awaited }];
+      if (awaited) return Array.isArray(awaited) ? awaited : [{ kind: "return", value: awaited }];
       const returnNode = stripParens3(node.expression);
       const operand = typescript_default.isAwaitExpression(returnNode) ? stripParens3(returnNode.expression) : returnNode;
       const member = typescript_default.isCallExpression(operand) ? stripParens3(operand.expression) : operand;
@@ -54851,6 +56222,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return;
     }
     if (typescript_default.isIdentifier(target) && builtin(target)) {
+      if (target.text === "Promise") {
+        fail2(heritage, "subclassing Promise is unsupported: Node.js constructs the subclass for each then, catch and finally (Symbol.species) and awaiting or resolving with one of its objects takes extra jobs, which compiled promises do not reproduce");
+      }
       if (target.text !== "Error") {
         fail2(heritage, `subclassing the built-in ${target.text} is unsupported (only Error, Array, Map, Set, WeakMap and WeakSet can be extended)`);
       }
@@ -56347,6 +57721,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       else fail2(node, `unsupported member ${node.name?.text ?? node.argumentExpression.getText()} of generic class ${template.tsName}`);
     }
     if (found.size > 1) {
+      const roots = new Set([...found].map((member) => {
+        let root2 = member;
+        while (root2.base) root2 = root2.base;
+        return root2;
+      }));
+      if (roots.size === 1 && found.has([...roots][0])) return [...roots][0];
       if (quiet) return [...found][0];
       fail2(node, "a member read through a union of classes is unsupported");
     }
@@ -56413,6 +57793,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (forcedMember?.node !== node) {
       const union2 = unionDispatch(node, node, locals, () => memberRead(node, locals));
       if (union2) return union2;
+    }
+    if (node.name && node.name.text === "name" && (typescript_default.isIdentifier(node.expression) || typescript_default.isPropertyAccessExpression(node.expression))) {
+      const info = classBySymbol.get(targetSymbol(node.expression));
+      const declaration = checker.getSymbolAtLocation(node.name)?.valueDeclaration;
+      if (info && !info.template && declaration?.getSourceFile().isDeclarationFile && typescript_default.isInterfaceDeclaration(declaration.parent) && declaration.parent.name.text === "Function") {
+        return { type: "text", ir: textLiteral(className_(info, node)) };
+      }
     }
     const member = memberAt(node);
     if (!member) return void 0;
@@ -57045,30 +58432,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const compound = update.operatorToken.kind === K24.AsteriskAsteriskEqualsToken ? "**=" : assignment.get(update.operatorToken.kind);
       if ((elementOf(type) === "f64" || numericTyped(type)) && typescript_default.isElementAccessExpression(left) && compound && compound !== "=") {
-        if (insideCaughtBlock(left) && !numericTyped(type)) fail2(left, "an array element write inside a try block with a catch clause is unsupported");
-        const object = definedReceiver(expression(receiver, locals), receiver);
-        if (definedOf(object.type)) fail2(receiver, "changing a collection that may be missing is unsupported here; test it first");
-        const index = expression(left.argumentExpression, locals);
-        if (index.type !== "f64") fail2(left.argumentExpression, "element writes need a numeric index");
-        const handleName = "__tsr_handle" + chainCount++;
-        const indexName = "__tsr_index" + chainCount++;
-        const target2 = { kind: "field", object: { kind: "variable", name: handleName }, field: "items" };
-        const access = { input: { kind: "load", target: target2 }, index: { kind: "variable", name: indexName } };
-        const old = numericTyped(type) ? { kind: "typedat", ...access, float: floatTyped(type) } : { kind: "arrayat", ...access };
-        const read = { kind: "bytefallback", left: old, right: { kind: "nonfinite", value: "nan" } };
-        const right = expression(update.right, locals);
-        if (right.type !== "f64") fail2(update.right, "compound element assignment requires numbers");
-        const value2 = compound === "**=" ? { kind: "pow", left: read, right: right.ir } : { kind: "binary", op: compound.slice(0, -1), left: read, right: right.ir };
-        return [
-          { kind: "let", name: handleName, type: object.type, mutable: false, value: object.ir },
-          { kind: "let", name: indexName, type: "f64", mutable: false, value: index.ir },
-          { kind: "expr", value: {
-            kind: "mutate",
-            target: target2,
-            op: numericTyped(type) ? "typedset" : "setindex",
-            args: [{ kind: "variable", name: indexName }, value2]
-          } }
-        ];
+        return sharedElementCompound(left, receiver, type, compound, update.right, locals);
       }
       if (!dictOf(type) || update.operatorToken.kind !== K24.EqualsToken) {
         fail2(left, "changing an element of a shared array, Map or Set this way is unsupported");
@@ -57095,6 +58459,32 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return [{ kind: "expr", value: { kind: "mutate", target, op: "dictdelete", args: [key.ir] } }];
     }
     return void 0;
+  }
+  function sharedElementCompound(left, receiver, type, compound, rightNode, locals) {
+    if (insideCaughtBlock(left) && !numericTyped(type)) fail2(left, "an array element write inside a try block with a catch clause is unsupported");
+    const object = definedReceiver(expression(receiver, locals), receiver);
+    if (definedOf(object.type)) fail2(receiver, "changing a collection that may be missing is unsupported here; test it first");
+    const index = expression(left.argumentExpression, locals);
+    if (index.type !== "f64") fail2(left.argumentExpression, "element writes need a numeric index");
+    const handleName = "__tsr_handle" + chainCount++;
+    const indexName = "__tsr_index" + chainCount++;
+    const target = { kind: "field", object: { kind: "variable", name: handleName }, field: "items" };
+    const access = { input: { kind: "load", target }, index: { kind: "variable", name: indexName } };
+    const old = numericTyped(type) ? { kind: "typedat", ...access, float: floatTyped(type) } : { kind: "arrayat", ...access };
+    const read = { kind: "bytefallback", left: old, right: { kind: "nonfinite", value: "nan" } };
+    const right = rightNode.ir ? rightNode : expression(rightNode, locals);
+    if (right.type !== "f64") fail2(rightNode.ir ? left : rightNode, "compound element assignment requires numbers");
+    const value = compound === "**=" ? { kind: "pow", left: read, right: right.ir } : { kind: "binary", op: compound.slice(0, -1), left: read, right: right.ir };
+    return [
+      { kind: "let", name: handleName, type: object.type, mutable: false, value: object.ir },
+      { kind: "let", name: indexName, type: "f64", mutable: false, value: index.ir },
+      { kind: "expr", value: {
+        kind: "mutate",
+        target,
+        op: numericTyped(type) ? "typedset" : "setindex",
+        args: [{ kind: "variable", name: indexName }, value]
+      } }
+    ];
   }
   function orderedArray(node, element, input, locals) {
     const op = node.expression.name.text;
@@ -57387,12 +58777,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return [{ kind: "expr", value: { kind: "call", name: fn.name, args: [object.ir, coerce(value, fn.params[0], valueNode)] } }];
     }
     const type = member.type;
-    const combine = (read) => compoundValue(type, op, read, value, valueNode, asserted);
+    const combine2 = (read) => compoundValue(type, op, read, value, valueNode, asserted);
     const local = ctorFieldLocal(left.expression, member);
     if (local) {
       if (op === "=") return [{ kind: "assign", name: local, op, value: coerce(value, type, valueNode) }];
       if (type === "f64" && value.type === "f64") return [{ kind: "assign", name: local, op, value: value.ir }];
-      return [{ kind: "assign", name: local, op: "=", value: combine({ kind: "variable", name: local }) }];
+      return [{ kind: "assign", name: local, op: "=", value: combine2({ kind: "variable", name: local }) }];
     }
     if (op !== "=" && member.kind === "field") {
       const receiver = stripParens3(left.expression);
@@ -57403,7 +58793,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const target2 = { kind: "field", object: { kind: "variable", name }, field: member.ir };
           return [
             { kind: "let", name, type: object.type, mutable: false, value: object.ir },
-            { kind: "store", target: target2, value: combine({ kind: "load", target: target2 }) }
+            { kind: "store", target: target2, value: combine2({ kind: "load", target: target2 }) }
           ];
         }
         fail2(left, "compound assignment to a field of a computed object is unsupported; store the object in a local first");
@@ -57411,7 +58801,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const target = fieldTarget(left, member, locals, true);
     if (op === "=") return [{ kind: "store", target, value: coerce(value, type, valueNode) }];
-    return [{ kind: "store", target, value: combine({ kind: "load", target }) }];
+    return [{ kind: "store", target, value: combine2({ kind: "load", target }) }];
   }
   function fieldMutation(update, receiver, member, locals) {
     const op = update.expression.name.text;
@@ -58214,13 +59604,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function escapesThis(statement) {
     let escapes = false;
-    (function scan(node) {
+    (function scan(node, nested) {
       if (escapes) return;
       if (node.kind === K24.SuperKeyword) {
-        if (!(typescript_default.isCallExpression(node.parent) && node.parent.expression === node)) escapes = true;
+        if (nested || !(typescript_default.isCallExpression(node.parent) && node.parent.expression === node)) escapes = true;
         return;
       }
       if (node.kind === K24.ThisKeyword) {
+        if (nested) {
+          escapes = true;
+          return;
+        }
         let use = node;
         while (typescript_default.isParenthesizedExpression(use.parent)) use = use.parent;
         const access = use.parent;
@@ -58228,9 +59622,39 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!member || member.kind !== "field") escapes = true;
         return;
       }
-      typescript_default.forEachChild(node, scan);
-    })(statement);
+      if (typescript_default.isFunctionLike(node) && !typescript_default.isArrowFunction(node) || typescript_default.isClassLike(node)) return;
+      const inner = nested || typescript_default.isArrowFunction(node) && !synchronousCallback(node);
+      typescript_default.forEachChild(node, (child) => scan(child, inner));
+    })(statement, false);
     return escapes;
+  }
+  function synchronousCallback(arrow) {
+    let site = arrow;
+    while (typescript_default.isParenthesizedExpression(site.parent)) site = site.parent;
+    const call = site.parent;
+    if (!typescript_default.isCallExpression(call) || !call.arguments.includes(site) || !typescript_default.isPropertyAccessExpression(call.expression) || q(call.expression) || q(call)) return false;
+    const receiver = checker.getNonNullableType(typeAt(call.expression.expression));
+    const name = call.expression.name.text;
+    if (checker.isArrayType(receiver) || checker.isTupleType(receiver)) {
+      return [
+        "forEach",
+        "map",
+        "filter",
+        "reduce",
+        "reduceRight",
+        "some",
+        "every",
+        "find",
+        "findIndex",
+        "findLast",
+        "findLastIndex",
+        "flatMap",
+        "sort",
+        "toSorted"
+      ].includes(name);
+    }
+    const library = receiver.symbol?.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()));
+    return Boolean(library && ["Map", "Set"].includes(receiver.symbol.name) && name === "forEach");
   }
   function constructorStatements(statements, scope, body, leaf) {
     statements.forEach((statement, index) => {
