@@ -5,6 +5,15 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Classes extending Promise: `all`, `allSettled`, `withResolvers` (destructured) and `try` through
+  the class construct it as Node.js does, and the statics and combinators also work through a class
+  whose species is `Promise`. `instanceof Promise` of an object of the class is true. A class can
+  extend a class extending Promise; it is its own species, and inherits the members, constructor
+  and field initializers of the classes above it. `Promise.all` and `Promise.allSettled` gather
+  into a shared array where the program shares arrays of that type (this failed at conversion).
+  Thenable literals can copy methods from a `const` holding what a literal-returning call made, and
+  the remaining thenable conversion failures (getters of mixed signatures, keys computed at run
+  time, methods spread from a parameter, `declare`d thenables) name what fails.
 - `zstdCompressSync`, `zstdCompress`, `zstdDecompressSync` and `zstdDecompress` of `node:zlib`
   compile and give Node.js's bytes, errors and callback timing. They use Node.js's zstd 1.5.7, the C
   library, through the `zstd-safe` and `zstd-sys` crates, so a program that uses them needs a C

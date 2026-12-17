@@ -134,6 +134,27 @@ export async function made_(): Promise<string> {
 `, ['made_']);
 });
 
+// A const holding what such a call made is a source too: the spread reads its fields when it
+// runs, so writes to the const's object before the spread show.
+test('spreads copy methods from a const a literal-returning call made', async t => {
+  await compareAwaited(t, `
+let made = 0;
+function make(start: number) {
+  return { n: start, k: ++made, then(ok: (v: number) => void) { ok(this.n * 3 + this.k); } };
+}
+export async function held(): Promise<string> {
+  const s = make(2);
+  s.k = 10;
+  const a = await { ...s, n: 4 };
+  const copy = { ...s };
+  s.n = 100;
+  copy.n = 1;
+  const b = await copy;
+  return a + '/' + b + '/' + made + '/' + await s + '/' + s.n;
+}
+`, ['held']);
+});
+
 test('thenable literals that cannot be compiled exactly still fail at conversion', async t => {
   await rejects(t, [[
     'method using a parameter of the function that made it',
@@ -153,5 +174,46 @@ export async function main(): Promise<string> { return String(await { ...make(2)
 export async function main(): Promise<string> { return String(await new Box().ready); }
 `,
     /a thenable field initializer using this cannot be called directly in its class/u,
+  ], [
+    'method of a const a call made using a parameter of the function',
+    `function make(step: number) {
+  return { n: 1, then(ok: (v: number) => void) { ok(this.n + step); } };
+}
+export async function main(): Promise<string> { const s = make(2); return String(await { ...s }); }
+`,
+    /a method spread from a call result uses step, a name of the function that made it/u,
+  ], [
+    'methods spread from a parameter',
+    `type T = { n: number; then(ok: (v: number) => void): void };
+async function use(src: T): Promise<number> { return await { ...src, n: 3 }; }
+export async function main(): Promise<string> {
+  return String(await use({ n: 1, then(ok: (v: number) => void) { ok(this.n); } }));
+}
+`,
+    /spreading methods from src into a thenable literal is unsupported/u,
+  ], [
+    'key computed at run time',
+    `export async function main(key: string): Promise<number> {
+  const item = { n: 1, [key]: 2, then(ok: (v: number) => void) { ok(this.n); } };
+  return await item;
+}
+`,
+    /a thenable object literal with a key computed at run time or of several possible names \(\[key\]\) is unsupported/u,
+  ], [
+    'accessor key of several names',
+    `export async function main(flag: boolean): Promise<number> {
+  const k: 'a' | 'b' = flag ? 'a' : 'b';
+  const item = { n: 1, get [k]() { return 3; }, then(ok: (v: number) => void) { ok(this.n); } };
+  return await item;
+}
+`,
+    /a thenable object literal with a key computed at run time or of several possible names \(\[k\]\) is unsupported/u,
+  ], [
+    'thenable declared without an implementation',
+    `interface Thenable { then(resolve: (value: number) => void): void }
+declare const t: Thenable;
+export async function main(): Promise<number> { return await t; }
+`,
+    /t is declared without an implementation \(declare or a .d.ts file\)/u,
   ]]);
 });

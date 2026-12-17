@@ -18,15 +18,19 @@
 //   that registration made (`__tsr_adopt`). So each callback runs in the job it runs in Node.js,
 //   and a callback returning a thenable is adopted through its `then`. `finally` follows the
 //   spec's thenFinally and catchFinally, which construct the class twice more per settlement.
-// - `Tracked.resolve(v)` and `Tracked.reject(r)` construct the class and settle it.
+// - `Tracked.resolve(v)` and `Tracked.reject(r)` construct the class and settle it; the
+//   combinators, `withResolvers` and `try` construct it as NewPromiseCapability does.
 // - `static get [Symbol.species]() { return Promise; }` makes `then`, `catch` and `finally`
 //   make built-in promises, as in JavaScript.
+// - A class extending such a class is written as a class of its own with the members, the
+//   constructor statements and the field initializers of the classes above it (generic methods
+//   cannot be overridden in a compiled class hierarchy, and then constructs the class for any
+//   value type), so `then` constructs it, as its species.
 //
 // The constructor must pass its executor straight to `super(executor)`: the executor the class
 // is constructed with for `then` then only records the resolving functions, which nothing else
 // sees. What cannot be exact fails at conversion: an object of the class where a built-in
-// `Promise` is expected (`instanceof Promise`, a `Promise<T>` parameter or variable), other
-// static members of Promise, classes extending the class, and a constructor or field
+// `Promise` (or an object of a class above it) is expected, and a constructor or field
 // initializer that could see the object before it is a promise.
 import ts from 'typescript';
 import { emitNode, emitParts } from './source-edits.mjs';

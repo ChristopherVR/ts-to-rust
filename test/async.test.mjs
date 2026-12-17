@@ -2103,7 +2103,7 @@ test('mixed then getters reject direct reads of unrepresentable combinations', t
       get then(): One | Two | number { return (ok: (n: bigint, flag: boolean) => void) => ok(1n, true); }
     }
     export function run(): string { return typeof new Source().then; }
-  `, /unsupported result type/);
+  `, /a then getter returning functions of different signatures \(number \| One \| Two\) is unsupported/);
   rejects(t, `
     class Source {
       get then(): ((ok: (n: number) => void) => void) | number[] | WeakSet<object> {
@@ -4042,7 +4042,7 @@ export async function f(): Promise<string> {
 }`, /which changes/u);
   rejects(t, `interface Thenable { then(resolve: (value: number) => void): void }
 declare const t: Thenable;
-export async function f(): Promise<number> { return await t; }`, /thenable|unsupported/u);
+export async function f(): Promise<number> { return await t; }`, /t is declared without an implementation/u);
 });
 
 // An async function owns a copy of a Uint8Array argument; assigning the parameter again
