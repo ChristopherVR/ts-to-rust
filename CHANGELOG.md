@@ -5,6 +5,10 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- `ReadableStream.from` takes arrays, strings, Sets, Maps and sync generators, wrapped as
+  Node.js wraps them (an async generator returning `yield* iterable`), so values arrive in
+  Node.js's job order. Async generators returning nothing may `return undefined;` and
+  `return yield* inner;`, which await the value as in Node.js.
 - Node.js's errors have their own properties: `node:fs` errors their `errno`, `code`, `syscall`,
   `path` and `dest` (`e.code === 'ENOENT'`, also through `NodeJS.ErrnoException`, now declared
   for programs without `@types/node`), `node:zlib` errors their `errno` and `code`, and internal

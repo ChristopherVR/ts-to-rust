@@ -2,11 +2,12 @@
 // writable and transform streams, readers, writers, pipes and tees, whose callbacks and promises
 // must settle in Node.js's job order (each case logs from callbacks and from a chain of
 // microtasks running beside them), and DecompressionStream, whose chunks must be Node.js's.
+import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { matchesNode } from './support/host.mjs';
-import { rejects } from './support/compare.mjs';
+import { rejects, workspace } from './support/compare.mjs';
 
 test('readable streams settle in Node.js job order', async t => {
   await matchesNode(t, `class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
@@ -565,4 +566,97 @@ export async function cancelled(): Promise<string> {
   return log.text();
 }
 `, undefined, { 'tsconfig.json': tsconfig });
+});
+
+test('ReadableStream.from of arrays, strings, Sets, Maps and sync generators settles in Node.js job order', async t => {
+  // Node.js wraps them in an async generator returning `yield* iterable`.
+  const typeRoots = fileURLToPath(new URL('../node_modules/@types', import.meta.url));
+  const tsconfig = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true, exactOptionalPropertyTypes: true,
+    target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', lib: ['ES2022'], types: ['node'], typeRoots: [typeRoots] }, include: ['*.ts'] });
+  await matchesNode(t, `class Log { items: string[] = []; put(s: string): void { this.items.push(s); } text(): string { return this.items.join(','); } }
+function ticker(log: Log, n: number): void {
+  let p: Promise<void> = Promise.resolve();
+  for (let i = 0; i < n; i++) { const k = i; p = p.then(() => { log.put('t' + String(k)); }); }
+}
+function* numbers(log: Log): Generator<number, void, undefined> {
+  try { log.put('g0'); yield 1; log.put('g1'); yield 2; log.put('g2'); } finally { log.put('finally'); }
+}
+export async function array(): Promise<string> {
+  const log = new Log();
+  const stream = ReadableStream.from([1, 2, 3]);
+  ticker(log, 24);
+  for await (const value of stream) log.put('v' + String(value));
+  return log.text();
+}
+export async function reads(): Promise<string> {
+  const log = new Log();
+  const values: string[] = ['a', 'b'];
+  const reader = ReadableStream.from(values).getReader();
+  ticker(log, 20);
+  reader.read().then(r => log.put('r1 ' + String(r.value)));
+  reader.read().then(r => log.put('r2 ' + String(r.value)));
+  reader.read().then(r => log.put('r3 ' + String(r.done)));
+  reader.closed.then(() => log.put('closed'));
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  return log.text();
+}
+export async function generator(): Promise<string> {
+  const log = new Log();
+  const stream = ReadableStream.from(numbers(log));
+  ticker(log, 24);
+  for await (const value of stream) log.put('v' + String(value));
+  return log.text();
+}
+export async function returning(): Promise<string> {
+  const log = new Log();
+  function* g(): Generator<number, string, undefined> { yield 7; return 'r'; }
+  ticker(log, 10);
+  for await (const v of ReadableStream.from(g())) log.put('v' + String(v));
+  return log.text();
+}
+export async function cancelled(): Promise<string> {
+  const log = new Log();
+  const reader = ReadableStream.from(numbers(log)).getReader();
+  ticker(log, 12);
+  await reader.read();
+  await reader.cancel('stop');
+  log.put('after');
+  return log.text();
+}
+export async function cancelledArray(): Promise<string> {
+  const log = new Log();
+  const reader = ReadableStream.from([5, 6]).getReader();
+  ticker(log, 12);
+  await reader.read();
+  await reader.cancel('stop');
+  log.put('after');
+  return log.text();
+}
+export async function others(): Promise<string> {
+  const out: string[] = [];
+  for await (const c of ReadableStream.from('h\\u{1F600}i')) out.push(c);
+  for await (const n of ReadableStream.from(new Set<number>([3, 4]))) out.push(String(n));
+  for await (const [k, v] of ReadableStream.from(new Map<string, number>([['k', 1]]))) out.push(k + v);
+  const empty: number[] = [];
+  for await (const n of ReadableStream.from(empty)) out.push(String(n));
+  return out.join(' ');
+}
+`, undefined, { 'tsconfig.json': tsconfig });
+  // Iterables whose iterator Node.js gets by running program code, and generators returning
+  // promises, fail at conversion.
+  for (const [label, source, expected] of [
+    ['a class iterable', `class Bag { *[Symbol.iterator](): Generator<number> { yield 1; } }
+export async function f(): Promise<number> { let n = 0; for await (const v of ReadableStream.from(new Bag())) n += v; return n; }`, /ReadableStream.from takes an async generator, an array/u],
+    ['a generator returning a promise', `function* g(): Generator<number, Promise<number>, undefined> { yield 1; return Promise.resolve(2); }
+export async function f(): Promise<number> { let n = 0; for await (const v of ReadableStream.from(g())) n += v; return n; }`, /may return a promise/u],
+  ]) {
+    await t.test(label, child => {
+      const { write, compile } = workspace(child);
+      write('tsconfig.json', tsconfig);
+      write('entry.ts', source);
+      const result = compile();
+      assert.notEqual(result.status, 0, 'expected a conversion error');
+      assert.match(result.stderr, expected);
+    });
+  }
 });

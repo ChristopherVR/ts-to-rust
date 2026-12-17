@@ -219,6 +219,13 @@ export function createGeneratorLowering(ctx) {
     const awaited = inner
       ? { type: inner, ir: { kind: 'await', value: value.ir, fresh: true } }
       : { type: value.type, ir: { kind: 'await', value: ctx.owned(value, node.expression).ir, fresh: true } };
+    // `return yield* inner` of an iterator returning nothing (or `return undefined`) in a
+    // generator returning nothing: the value is evaluated, then `undefined` is awaited.
+    if (result === 'void' && !inner && ['undefined', 'unit', 'void'].includes(awaited.type)) {
+      const unit = { kind: 'literal', type: 'unit', value: 'undefined' };
+      return [...awaited.ir.value ? [{ kind: 'expr', value: awaited.ir.value }] : [],
+        { kind: 'expr', value: { kind: 'await', value: unit, fresh: true } }, { kind: 'return', value: { kind: 'void' } }];
+    }
     return ctx.coerce(awaited, result, node.expression);
   }
 

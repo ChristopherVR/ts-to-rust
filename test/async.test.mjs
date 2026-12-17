@@ -3238,7 +3238,7 @@ test('async generators and for await match Node', async t => {
   const source = readFileSync(new URL('./fixtures/async-generators.ts', import.meta.url), 'utf8');
   await compare(t, source, ['forAwaitGenerator', 'forAwaitBreak', 'forAwaitArrays', 'manualAsyncNext', 'awaitInside',
     'errorsPropagate', 'rejectedElement', 'syncIteratorOfPromises', 'sendAndReturn', 'returnBeforeStart', 'localAsyncGenerators', 'delegation', 'delegatedReturn', 'delegatedForAwait', 'throwInLoopBody', 'syncDelegation', 'syncDelegationThrow',
-    'forAwaitReturningGenerator', 'handWrittenAsync', 'literalAsync', 'forAwaitStrings', 'forAwaitEntries', 'delegateVoid']);
+    'forAwaitReturningGenerator', 'handWrittenAsync', 'literalAsync', 'forAwaitStrings', 'forAwaitEntries', 'delegateVoid', 'returnUndefined']);
 });
 
 test('async generator yields and returns assimilate thenables in request order', async t => {

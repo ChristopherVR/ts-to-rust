@@ -527,3 +527,29 @@ export async function delegateVoid(): Promise<string> {
   }
   return log.lines.join('|');
 }
+
+// `return undefined` and `return yield* inner` of an iterator returning nothing await the
+// undefined value (one more job than falling off the end or a bare `return`).
+async function* returnsUndefined(log: Log, mode: number): AsyncGenerator<number, void, undefined> {
+  if (mode === 0) {
+    yield 1;
+    return undefined;
+  }
+  if (mode === 1) return yield* [1, 2];
+  if (mode === 2) {
+    yield 1;
+    return;
+  }
+  log.write('fell');
+  yield 1;
+}
+
+export async function returnUndefined(): Promise<string> {
+  const log = new Log();
+  for (const mode of [0, 1, 2, 3]) {
+    tick(log, 'm' + String(mode), 12);
+    for await (const value of returnsUndefined(log, mode)) log.write('v' + String(value));
+    log.write('end');
+  }
+  return log.lines.join('|');
+}

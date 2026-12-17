@@ -15,9 +15,10 @@
 //
 // Fails at conversion: byte streams and BYOB readers, sources of the standard library's types
 // (`UnderlyingDefaultSource`, which do not say which callbacks return promises), callbacks of
-// object literals that use `this`, ReadableStream.from of anything but an async generator,
-// transferring streams, `CompressionStream`, and a program that also reads fetch bodies as
-// streams (`response.body` is the host's own stream).
+// object literals that use `this`, ReadableStream.from of iterables other than async
+// generators, arrays, strings, Sets, Maps and sync generators, transferring streams,
+// `CompressionStream`, and a program that also reads fetch bodies as streams (`response.body`
+// is the host's own stream).
 import { readFileSync } from 'node:fs';
 import { dirname, relative } from 'node:path';
 import ts from 'typescript';
@@ -124,12 +125,19 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     return symbol && /^(Underlying\w*(Source|Sink)|Transformer|QueuingStrategy)$/u.test(symbol.name) && libraryOnly(program, symbol)
       ? symbol.name : undefined;
   };
-  // Whether ReadableStream.from takes an iterable: an async generator. (Node.js wraps a sync
-  // iterable in an async generator that returns `yield* iterable`, which compiled async
-  // generators cannot write.)
+  // Whether ReadableStream.from takes an iterable: an async generator, or an array, a string, a
+  // Set, a Map or a sync generator, which Node.js wraps in an async generator returning
+  // `yield* iterable` (createAsyncFromSyncIterator in lib/internal/webstreams/util.js). Their
+  // iterators are made without running program code, so making the wrapper's iterator on its
+  // first pull rather than at once (as Node.js does) cannot be seen.
   const iterableKind = type => {
+    if (type.flags & ts.TypeFlags.StringLike) return 'sync';
+    if (type.isUnion()) return undefined;
+    if (checker.isArrayType(type) || checker.isTupleType(type)) return 'sync';
     const symbol = type.aliasSymbol ?? type.symbol;
-    return symbol?.name === 'AsyncGenerator' && libraryOnly(program, symbol) ? 'async' : undefined;
+    if (!symbol || !libraryOnly(program, symbol)) return undefined;
+    if (symbol.name === 'AsyncGenerator') return 'async';
+    return ['Generator', 'Set', 'ReadonlySet', 'Map', 'ReadonlyMap'].includes(symbol.name) ? 'sync' : undefined;
   };
   // Synchronous or returning a promise, by a callback's return type.
   const modeOf = (type, node, name) => {
@@ -545,11 +553,30 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       if (!chunk || anyIn(chunk)) fail(node, 'give ReadableStream.from its chunk type (ReadableStream.from<T>(...)); a stream of any is unsupported');
       const kind = iterableKind(checker.getTypeAtLocation(arg));
       if (!kind) {
-        fail(arg, 'ReadableStream.from takes an async generator (Node.js wraps other iterables in an async generator returning yield* iterable, which compiled async generators cannot write)');
+        fail(arg, 'ReadableStream.from takes an async generator, an array, a string, a Set, a Map or a sync generator (other iterables may run program code when Node.js gets their iterator)');
       }
       const text = typeText(chunk, node);
       list.push({ start: node.expression.getStart(file), end: node.typeArguments ? node.typeArguments.end + 1 : node.expression.end,
         text: `__tsrReadableStreamFrom<${text}>` });
+      if (kind === 'sync') {
+        // Node.js's wrapper: `(async function* () { return yield* syncIterable; }())`.
+        const helper = `__tsr_stream_from${adapters++}`;
+        const argType = checker.getTypeAtLocation(arg);
+        // What `yield*` gives back (a generator's return value) is awaited by the wrapper's
+        // `return`, which takes as many jobs for any value but a thenable as for `undefined`.
+        const returnType = (argType.aliasSymbol ?? argType.symbol)?.name === 'Generator'
+          ? checker.getTypeArguments(argType)[1] : undefined;
+        const parts = returnType ? returnType.isUnion() ? returnType.types : [returnType] : [];
+        if (parts.some(part => part.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || checker.getPropertyOfType(part, 'then'))) {
+          fail(arg, 'ReadableStream.from of a generator that may return a promise or another thenable is unsupported (the stream would wait for it)');
+        }
+        helpers.push(`async function* ${helper}(iterable: ${runtimeText(typeText(argType, node))}): AsyncGenerator<${text}, void, undefined> {
+  yield* iterable;
+  return undefined;
+}`);
+        insert(arg.getStart(file), `${helper}(`);
+        insert(arg.end, ')', 1);
+      }
       visit(arg);
       return;
     }
