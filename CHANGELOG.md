@@ -5,6 +5,12 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- JavaScript packages: a function or constructor that shuffles its arguments in an opening `if`
+  (fflate's `if (typeof opts == 'function') cb = opts, opts = {};` in `Inflate`, `Deflate` and
+  the other streams) types the argument and the parameter after the prologue separately, so
+  `new Inflate(cb)` and `new Inflate()` compile instead of failing with `conflicting types:
+  fn | record`. Calls that pass both a callback and an options object for the same parameter
+  still fail closed, with a diagnostic naming the prologue's test.
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend

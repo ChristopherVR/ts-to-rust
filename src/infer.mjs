@@ -14,7 +14,7 @@ import ts from 'typescript';
 import { argumentReader } from './arguments.mjs';
 import { isNodeDeclarationFile } from './host.mjs';
 import { isTypedArray, JsFunction, JsObject, TYPED_ARRAY_NAMES } from './js-eval.mjs';
-import { jsFail, ownersOf, splitVarDeclaration, strip, SymbolMap, usesThis } from './js-model.mjs';
+import { jsFail, ownersOf, shuffledBinding, shuffledPrologue, splitVarDeclaration, strip, SymbolMap, usesThis } from './js-model.mjs';
 
 // Inference runs to a fixpoint; a package it cannot settle in this time fails closed, naming the
 // function it was walking and where the time went (TSR_INFER_BUDGET_MS overrides the budget;
@@ -562,7 +562,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // `s` is a variant suffix: '' for the shared (monomorphic) copy of a function, '@N' for the
   // copy specialized for one call string (see Specialization below).
   // A `var` declared in several blocks that each become its own `let` is one slot per declaration.
-  const symbolSlot = (symbol, node, s = '') => slot('sym:' + nodeId((node && splitVarDeclaration(checker, symbol, node)) ?? symbol.valueDeclaration ?? node) + s, symbol.name);
+  // A parameter an argument-shuffling prologue retypes is a second binding from the prologue's
+  // write on, keyed by the prologue statement (see shuffledParameters).
+  const symbolSlot = (symbol, node, s = '') => slot('sym:' + nodeId((node && (splitVarDeclaration(checker, symbol, node)
+    ?? shuffledBinding(checker, symbol, node))) ?? symbol.valueDeclaration ?? node) + s, symbol.name);
+  const shuffledSlot = (prologue, s = '') => slot('sym:' + nodeId(prologue.statement) + s, prologue.parameter.name.text);
   const slotParameter = new Map();
   const paramSlot = (parameter, s = '') => {
     const id = slot('sym:' + nodeId(parameter) + s, ts.isIdentifier(parameter.name) ? parameter.name.text : '?');
@@ -2164,6 +2168,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
 
   // `if` statements without `else` whose condition is always true.
   const alwaysTaken = new Set();
+  // The facts an argument-shuffling prologue's argument has when its test fails.
+  const shuffledElse = new Map();
   // Element reads of `undefined` or `null` (see the ElementAccessExpression case): which one.
   const nothingReads = new Map();
   // `a || b` whose `a` is an object or nothing (see binary): lowered as `a ?? b`.
@@ -5843,6 +5849,15 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         if (dead === false && folded === undefined && !statement.elseStatement) alwaysTaken.add(nodeId(statement) + sfx(statement, context));
         if (dead !== false) walkStatement(statement.elseStatement, context);
         else if (statement.elseStatement && folded === undefined) markDead(statement.elseStatement, sfx(statement, context));
+        // An argument-shuffling prologue that does not run leaves the argument in the local.
+        const prologue = shuffledPrologue(checker, statement);
+        if (prologue && dead !== false) {
+          const s = sfx(prologue.parameter, context);
+          const incoming = read(paramSlot(prologue.parameter, s));
+          const left = dead === true ? incoming : narrowBy(statement.expression, false, refOf(prologue.parameter.name), incoming);
+          shuffledElse.set(nodeId(statement) + s, left);
+          add(shuffledSlot(prologue, s), left);
+        }
         return;
       }
       case K.WhileStatement: case K.DoStatement:
@@ -7166,6 +7181,14 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     // `s`: the variant suffix of the copy being lowered ('' for the shared copy).
     parameter: (parameter, classRef, s = '') => keyedParameters.has(parameter) ? { text: 'string' }
       : resultFor(paramSlot(parameter, s), classRef),
+    // The local an argument-shuffling prologue gives its parameter (see shuffledParameters).
+    shuffled: (prologue, classRef, s = '') => resultFor(shuffledSlot(prologue, s), classRef),
+    // The empty value (`undefined` or `null`) the argument always is when the prologue's test
+    // fails, if it is one.
+    shuffledEmpty: (prologue, s = '') => {
+      const left = shuffledElse.get(nodeId(prologue.statement) + s) ?? [];
+      return left.length === 1 && isEmpty(left[0]) ? left[0] : undefined;
+    },
     // The parameters an argument node flows into (in any copy).
     argumentTargets: node => [...new Set(argumentSources.filter(([, source]) => source === node)
       .map(([id]) => slotParameter.get(id)).filter(Boolean))],

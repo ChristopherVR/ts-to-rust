@@ -142,6 +142,106 @@ test('packages with CommonJS and ESM declarations take the program calls as evid
   `, ['--compile-package', 'dual']);
 });
 
+// fflate's overloaded constructors shuffle their arguments in an opening `if`:
+// `if (typeof opts == 'function') cb = opts, opts = {};` retypes `opts` from the callback to an
+// options object. The argument and the local after the prologue are typed separately.
+const shuffle = {
+  shuffle: {
+    'package.json': JSON.stringify({ name: 'shuffle', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `
+      export interface StreamOptions { level?: number }
+      export type Handler = (chunk: number, final: boolean) => void;
+      export declare class Stream {
+        constructor(opts: StreamOptions, cb?: Handler);
+        constructor(cb?: Handler);
+        ondata: Handler;
+        push(n: number, final: boolean): void;
+      }
+      export declare function scale(data: number[], opts?: StreamOptions): number[];
+      export declare function label(name: string, prefix?: string | number): string;
+      export declare function wrapped(): string;
+    `,
+    'index.js': `
+      var Stream = /*#__PURE__*/ (function () {
+        function Stream(opts, cb) {
+          // no StrmOpt here
+          if (typeof opts == 'function')
+            cb = opts, opts = {};
+          this.ondata = cb;
+          this.level = opts ? opts.level || 2 : 1;
+        }
+        Stream.prototype.push = function (n, final) { this.ondata(n * this.level, final); };
+        return Stream;
+      }());
+      exports.Stream = Stream;
+      function scale(data, opts) {
+        if (typeof opts != 'object') { opts = { level: 3 }; }
+        return data.map(function (n) { return n * opts.level; });
+      }
+      exports.scale = scale;
+      function label(name, prefix) {
+        if (typeof prefix === 'number') prefix = '#' + prefix;
+        return (prefix || '') + name;
+      }
+      exports.label = label;
+      // Each call of a module function has its own copy: one passes a callback, one options.
+      function wrap(opts, cb) {
+        if (typeof opts == 'function') {
+          cb = opts;
+          opts = { n: 7 };
+        }
+        return cb(opts.n);
+      }
+      function twice(n) { return n * 2; }
+      exports.wrapped = function () { return wrap(twice) + ',' + wrap({ n: 5 }, twice); };
+    `,
+  },
+};
+
+test('package parameters retyped by an argument-shuffling prologue match JavaScript', async t => {
+  await matchesNode(t, [shuffle], `
+    import { Stream, label, scale, wrapped } from 'shuffle';
+    export function streamed(): string {
+      let out = '';
+      const s = new Stream((chunk, final) => { out += chunk + ':' + final + ' '; });
+      s.push(3, false);
+      s.push(4, true);
+      const t = new Stream();
+      t.ondata = chunk => { out += '[' + chunk + ']'; };
+      t.push(5, true);
+      return out;
+    }
+    export function scaled(): string { return scale([1, 2]).join(',') + '/' + scale([1, 2], { level: 5 }).join(','); }
+    export function labels(): string { return label('a') + label('b', 7) + label('c', 'x:'); }
+    export function wraps(): string { return wrapped(); }
+  `, ['--compile-package', 'shuffle']);
+});
+
+test('argument-shuffling prologues fail closed on arguments of both kinds and outside the pattern', t => {
+  const cases = [
+    // One constructor takes a callback from one call and options from another.
+    ["import { Stream } from 'shuffle';\nexport function g(): number { new Stream(() => {}); new Stream({ level: 2 }); return 1; }\n",
+      undefined, /index\.js:\d+:\d+: cannot infer the type of parameter opts: conflicting types: fn \| record \(the calls pass it values the opening typeof test tells apart/u],
+    // `arguments` aliases the parameters of a sloppy-mode function: no split.
+    ["import { Stream } from 'shuffle';\nexport function g(): number { new Stream(() => {}); return 1; }\n",
+      text => text.replace('this.ondata = cb;', 'this.ondata = cb; this.n = arguments.length;'),
+      /index\.js:\d+:\d+: cannot infer the type of parameter opts: conflicting types: fn \| record$/mu],
+    // A read of the parameter after its write in the prologue: no split.
+    ["import { Stream } from 'shuffle';\nexport function g(): number { new Stream(() => {}); return 1; }\n",
+      text => text.replace('cb = opts, opts = {};', 'cb = opts, opts = {}, cb = opts.f || cb;'),
+      /index\.js:\d+:\d+: cannot infer the type of parameter opts: conflicting types: fn \| record$/mu],
+  ];
+  for (const [entry, change, message] of cases) {
+    const files = { ...shuffle.shuffle };
+    if (change) files['index.js'] = change(files['index.js']);
+    const { write, compile } = workspace(t, [{ shuffle: files }]);
+    write('entry.ts', entry);
+    const result = compile('--compile-package', 'shuffle');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, message);
+  }
+});
+
 test('package inference preserves multiple typed array kinds in fields and returned values', async t => {
   await matchesNode(t, [{ samples: {
     'package.json': JSON.stringify({ name: 'samples', main: 'index.js', types: 'index.d.ts' }),
