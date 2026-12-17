@@ -3240,6 +3240,51 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "zlib.brotliDecoderOpen",
+        ZLIB,
+        "brotli_decoder_open",
+        Some("host_brotli_decoder"),
+        [Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.brotliDecoderWrite",
+        ZLIB,
+        "brotli_decoder_write",
+        Some("host_brotli_decoder"),
+        [Number, Bytes],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "zlib.brotliDecoderFinish",
+        ZLIB,
+        "brotli_decoder_finish",
+        Some("host_brotli_decoder"),
+        [Number],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "zlib.brotliDecoderChunk",
+        ZLIB,
+        "brotli_decoder_chunk",
+        Some("host_brotli_decoder"),
+        [Number],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "zlib.brotliDecoderClose",
+        ZLIB,
+        "brotli_decoder_close",
+        Some("host_brotli_decoder"),
+        [Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
         "zlib.brotliEncoderOpen",
         ZLIB,
         "brotli_encoder_open",
@@ -3337,6 +3382,105 @@ const OPS: &[Op] = &[
         [Pairs, Bytes, Value(zlib_optional_callback)],
         Returns::Type(void),
         true
+    ),
+    op!(
+        "zlib.zlibHandleOpen",
+        ZLIB,
+        "zlib_handle_open",
+        Some("host_zlib_handle"),
+        [Number, Number, Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.zlibHandleWrite",
+        ZLIB,
+        "zlib_handle_write",
+        Some("host_zlib_handle"),
+        [Number, Number, Bytes, Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.zlibHandleOutput",
+        ZLIB,
+        "zlib_handle_output",
+        Some("host_zlib_handle"),
+        [Number],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "zlib.zlibHandleError",
+        ZLIB,
+        "zlib_handle_error",
+        Some("host_zlib_handle"),
+        [Number],
+        Returns::Type(Scalar::error),
+        false
+    ),
+    op!(
+        "zlib.handleTurn",
+        ZLIB,
+        "handle_turn",
+        Some("host_zlib_handle"),
+        [Value(abort_listener)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "zlib.zlibHandleClose",
+        ZLIB,
+        "zlib_handle_close",
+        Some("host_zlib_handle"),
+        [Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "zlib.brotliHandleOpen",
+        ZLIB,
+        "brotli_handle_open",
+        Some("host_brotli_handle"),
+        [Number, Number, Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.brotliHandleWrite",
+        ZLIB,
+        "brotli_handle_write",
+        Some("host_brotli_handle"),
+        [Number, Number, Bytes, Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "zlib.brotliHandleOutput",
+        ZLIB,
+        "brotli_handle_output",
+        Some("host_brotli_handle"),
+        [Number],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "zlib.brotliHandleError",
+        ZLIB,
+        "brotli_handle_error",
+        Some("host_brotli_handle"),
+        [Number],
+        Returns::Type(Scalar::error),
+        false
+    ),
+    op!(
+        "zlib.brotliHandleClose",
+        ZLIB,
+        "brotli_handle_close",
+        Some("host_brotli_handle"),
+        [Number],
+        Returns::Type(void),
+        false
     ),
     op!(
         "zlib.compress",
@@ -6219,6 +6363,13 @@ impl Emitter<'_> {
                 }
                 "host_brotli_encoder" => self.require_helpers(&["host_brotli_encode"]),
                 "host_zstd_callback" => self.require_helpers(&["host_zstd", "host_zlib_callback"]),
+                "host_brotli_decoder" => self.require_helpers(&["host_brotli"]),
+                "host_zlib_handle" => {
+                    self.require_helpers(&["host_zlib_inflate", "host_zlib_deflate"]);
+                }
+                "host_brotli_handle" => {
+                    self.require_helpers(&["host_brotli", "host_brotli_encode"]);
+                }
                 // Entries sort with the runtime of `Array.prototype.sort`.
                 "host_performance_entries" => {
                     self.require_helpers(&["array_timsort"]);

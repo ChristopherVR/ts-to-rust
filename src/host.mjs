@@ -1422,13 +1422,57 @@ export function createHost(ctx) {
     ['__tsrDeflaterClose', ['zlib.deflaterClose', ['f64'], 'void']],
     // The fetch part's key for a response (its `response.body` stream).
     ['__tsrResponseId', ['response.id', ['host<response>'], 'f64']],
+    ['__tsrBrotliDecoderOpen', ['zlib.brotliDecoderOpen', ['f64'], 'f64']],
+    ['__tsrBrotliDecoderWrite', ['zlib.brotliDecoderWrite', ['f64', 'bytes'], 'f64']],
+    ['__tsrBrotliDecoderFinish', ['zlib.brotliDecoderFinish', ['f64'], 'f64']],
+    ['__tsrBrotliDecoderChunk', ['zlib.brotliDecoderChunk', ['f64'], 'typed<u8>']],
+    ['__tsrBrotliDecoderClose', ['zlib.brotliDecoderClose', ['f64'], 'void']],
     ['__tsrBrotliEncoderOpen', ['zlib.brotliEncoderOpen', [], 'f64']],
     ['__tsrBrotliEncoderWrite', ['zlib.brotliEncoderWrite', ['f64', 'bytes'], 'f64']],
     ['__tsrBrotliEncoderFinish', ['zlib.brotliEncoderFinish', ['f64'], 'f64']],
     ['__tsrBrotliEncoderChunk', ['zlib.brotliEncoderChunk', ['f64'], 'typed<u8>']],
     ['__tsrBrotliEncoderClose', ['zlib.brotliEncoderClose', ['f64'], 'void']],
+    // The handles of node:zlib's stream classes (src/node-streams-runtime.ts).
+    ['__tsrZlibHandleWrite', ['zlib.zlibHandleWrite', ['f64', 'f64', 'bytes', 'f64'], 'f64']],
+    ['__tsrZlibHandleOutput', ['zlib.zlibHandleOutput', ['f64'], 'typed<u8>']],
+    ['__tsrZlibHandleError', ['zlib.zlibHandleError', ['f64'], 'error']],
+    ['__tsrZlibHandleClose', ['zlib.zlibHandleClose', ['f64'], 'void']],
+    ['__tsrBrotliHandleWrite', ['zlib.brotliHandleWrite', ['f64', 'f64', 'bytes', 'f64'], 'f64']],
+    ['__tsrBrotliHandleOutput', ['zlib.brotliHandleOutput', ['f64'], 'typed<u8>']],
+    ['__tsrBrotliHandleError', ['zlib.brotliHandleError', ['f64'], 'error']],
+    ['__tsrBrotliHandleClose', ['zlib.brotliHandleClose', ['f64'], 'void']],
   ]);
+  // `__tsrZlibStreamOpen(mode, options)`, which src/node-streams.mjs writes for
+  // `createGzip(options)` and the other stream classes: the handle of Node.js's mode (1 DEFLATE
+  // to 9 BROTLI_ENCODE), with the options packed as the synchronous forms pack them.
+  function zlibStreamOpen(node) {
+    if (!ts.isIdentifier(node.expression) || node.expression.text !== '__tsrZlibStreamOpen') return undefined;
+    const declaration = checker.getResolvedSignature(node)?.declaration;
+    if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body) return undefined;
+    const [modeArg, optionsArg, nameArg] = node.arguments;
+    const mode = Number(strip(modeArg).text);
+    const name = strip(nameArg).text;
+    const options = optionsArg && !ctx.isUndefined(strip(optionsArg)) ? optionsArg : undefined;
+    if (mode >= 8) {
+      if (mode === 8 && options) fail(options, `the options of ${name} are unsupported`);
+      const [packed, sizeHint] = mode === 9 ? brotliOptions(options, name) : [0, 0];
+      return host('zlib.brotliHandleOpen', [bits(mode), bits(packed), bits(sizeHint)], 'f64');
+    }
+    const compressing = mode === 1 || mode === 3 || mode === 5;
+    if (!compressing && options) fail(options, `the options of ${name} are unsupported`);
+    const packed = compressing ? zlibOptions(options, { 1: 0, 3: 2, 5: 1 }[mode], name) : 0;
+    return host('zlib.zlibHandleOpen', [bits(mode), bits(packed), bits(0)], 'f64');
+  }
+
   function inflaterCall(node, locals) {
+    const opened = zlibStreamOpen(node);
+    if (opened) return opened;
+    if (ts.isIdentifier(node.expression) && node.expression.text === '__tsrZlibHandleTurn' && node.arguments.length === 1) {
+      const declaration = checker.getResolvedSignature(node)?.declaration;
+      if (declaration && ts.isFunctionDeclaration(declaration) && !declaration.body) {
+        return host('zlib.handleTurn', [abortListener(node.arguments[0], locals)], 'void');
+      }
+    }
     if (!ts.isIdentifier(node.expression) || !INFLATER_OPS.has(node.expression.text)) return undefined;
     const declaration = checker.getResolvedSignature(node)?.declaration;
     if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body
@@ -1499,11 +1543,6 @@ export function createHost(ctx) {
     if (ZSTD_FUNCTIONS.has(name)) return zstdCall(node, name, locals, data);
     if (name === 'createZstdCompress' || name === 'createZstdDecompress') {
       fail(node, `${name} of node:zlib is not supported: Node.js streams are not compiled; use ${name.slice(6, 7).toLowerCase() + name.slice(7)}Sync or its callback form`);
-    }
-    if (/^create(Deflate|DeflateRaw|Gzip|BrotliCompress)$/u.test(name)) {
-      const sync = name === 'createBrotliCompress' ? 'brotliCompress' : name.slice(6, 7).toLowerCase() + name.slice(7);
-      const stream = name === 'createBrotliCompress' ? "CompressionStream('brotli')" : 'CompressionStream';
-      fail(node, `${name} of node:zlib is not supported: Node.js streams are not compiled; use ${sync}Sync, its callback form or ${stream}`);
     }
     fail(node, `${name} of node:zlib is not supported by the host layer`);
   }
@@ -1699,10 +1738,11 @@ export function createHost(ctx) {
     if (given(4) && raw.get(4) > 1) {
       fail(arg, `the Brotli parameter BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING must be 0 or 1 (Node.js throws ERR_ZLIB_INITIALIZATION_FAILED)`);
     }
-    if (given(6) && raw.get(6) !== 0) fail(arg, `the Brotli parameter BROTLI_PARAM_LARGE_WINDOW is unsupported (large windows are not ported)`);
+    // A large window (any value but 0) lets the window grow to 30 bits.
+    const large = value(6, 0) !== 0 ? 1 : 0;
     // The encoder reads the quality, window and block size as ints.
     const quality = clamp(value(1, 11) | 0, 0, 11);
-    const lgwin = clamp(value(2, 22) | 0, 10, 24);
+    const lgwin = clamp(value(2, 22) | 0, 10, large ? 30 : 24);
     const lgblockValue = value(3, 0) | 0;
     const lgblock = lgblockValue === 0 ? 0 : clamp(lgblockValue, 16, 24);
     // Only the font mode is told apart from the others.
@@ -1715,7 +1755,7 @@ export function createHost(ctx) {
       npostfix = 0;
       ndirect = 0;
     }
-    const options = quality | lgwin << 4 | lgblock << 9 | mode << 14 | value(4, 0) << 16 | npostfix << 17 | ndirect << 19;
+    const options = quality | lgwin << 4 | lgblock << 9 | mode << 14 | value(4, 0) << 16 | npostfix << 17 | ndirect << 19 | large << 26;
     return [options, value(5, 0)];
   }
   // The text of a Brotli parameter's key, as Node.js's `Object.keys` gives it.

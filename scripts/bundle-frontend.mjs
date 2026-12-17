@@ -13,18 +13,23 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 export const bundlePath = fileURLToPath(new URL('../native/frontend/ts-to-rust.mjs', import.meta.url));
 const typescriptShim = fileURLToPath(new URL('bundle/typescript.mjs', import.meta.url));
 
-// The streams runtime (src/streams-runtime.ts) is source text the front end adds to programs:
-// a bundle carries it inline, as neither the installed binary nor the playground has src/.
+// The streams runtimes (src/streams-runtime.ts, and src/node-streams-runtime.ts for node:zlib's
+// stream classes) are source text the front end adds to programs: a bundle carries them inline, as
+// neither the installed binary nor the playground has src/.
+const RUNTIMES = [['streams', 'streams-runtime.ts'], ['node-streams', 'node-streams-runtime.ts']];
+
 export const inlineStreamsRuntime = {
   name: 'inline-streams-runtime',
   setup(builder) {
-    builder.onLoad({ filter: /[\\/]src[\\/]streams\.mjs$/ }, ({ path }) => {
-      const source = readFileSync(path, 'utf8');
-      const load = "readFileSync(new URL('./streams-runtime.ts', import.meta.url), 'utf8')";
-      if (!source.includes(load)) throw new Error('src/streams.mjs no longer loads its runtime as expected');
-      const runtime = readFileSync(new URL('../src/streams-runtime.ts', import.meta.url), 'utf8');
-      return { contents: source.replace(load, JSON.stringify(runtime)), loader: 'js' };
-    });
+    for (const [module, file] of RUNTIMES) {
+      builder.onLoad({ filter: new RegExp(`[\\\\/]src[\\\\/]${module}\\.mjs$`, 'u') }, ({ path }) => {
+        const source = readFileSync(path, 'utf8');
+        const load = `readFileSync(new URL('./${file}', import.meta.url), 'utf8')`;
+        if (!source.includes(load)) throw new Error(`src/${module}.mjs no longer loads its runtime as expected`);
+        const runtime = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
+        return { contents: source.replace(load, JSON.stringify(runtime)), loader: 'js' };
+      });
+    }
   },
 };
 

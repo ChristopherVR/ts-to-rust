@@ -77,6 +77,12 @@ release workflow uses it as the GitHub release notes.
   of `?:`, a loop condition or after a call, which now run in place. Changing a collection
   destructured from a record, and destructuring an existing array there, fail at conversion with a
   message that says why.
+- More of `node:zlib` matches Node.js. `DecompressionStream('brotli')` compiles, with Node.js's chunks
+  and errors, and the `TypeError` a damaged zlib stream gives now carries zlib's `code`. Brotli
+  compression takes `BROTLI_PARAM_LARGE_WINDOW`, with the encoder's large window hashers ported.
+  `util.promisify` takes `deflate`, `deflateRaw`, `gzip` and `brotliCompress`. The stream classes
+  (`createGzip`, `createGunzip`, `createBrotliCompress` and the others) compile, with `write`, `end`,
+  their events, `pipe` between them and `node:stream`'s `pipeline`, in Node.js's order.
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
   streams runtime, made as undici makes it. It can be read, piped into the program's own streams and
   iterated. `bodyUsed`, `clone()` and `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()`
