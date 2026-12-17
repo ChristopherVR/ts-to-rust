@@ -324,3 +324,16 @@ test('arrays with holes outside the exact forms fail at conversion', async t => 
     ['spread into a dense array', `export function g(): string { ${holey} const b: number[] = [...a]; return b.join(); }`, /unsupported/u],
   ]);
 });
+
+// A write that always goes past the end of an array that cannot hold holes fails at conversion
+// (it would otherwise panic where JavaScript leaves holes).
+test('writes past the end of arrays that cannot hold holes fail at conversion', async t => {
+  const message = /a write past the end of an array would leave holes, and this array cannot hold them/u;
+  await rejects(t, [
+    ['a parameter', 'function f(a: number[]): void { a[a.length + 2] = 1; }\nexport function g(): string { const a = [1]; f(a); return a.join(); }', message],
+    ['a field', 'class K { xs: number[] = []; grow(): void { this.xs[this.xs.length + 1] = 2; } }\nexport function g(): string { const k = new K(); k.grow(); return k.xs.join(); }', message],
+    ['module data', 'const M: number[] = [];\nexport function g(): string { M[M.length + 1] = 1; return M.join(); }', message],
+    ['a length increment of a parameter', 'function f(a: string[]): void { a.length++; }\nexport function g(): string { const a = [\'x\']; f(a); return a.join(); }', message],
+    ['a length growth of a call result', 'function h(): number[] { return [1]; }\nexport function g(): string { const a = h(); a.length += 2; return a.join(); }', message],
+  ]);
+});

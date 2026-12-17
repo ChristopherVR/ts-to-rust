@@ -376,6 +376,75 @@ export function createHoles(ctx) {
       for (const parameter of [...given]) parameterInfo(parameter);
     }
     preparing = false;
+    for (const file of ctx.sourceFiles()) {
+      // (Packages compiled from JavaScript keep their own forms.)
+      if (file.isDeclarationFile || /[\\/]node_modules[\\/]/u.test(file.fileName)) continue;
+      (function scan(node) {
+        const target = pastEnd(node);
+        if (target) checkPastEnd(target, node);
+        ts.forEachChild(node, scan);
+      })(file);
+    }
+  }
+
+  // Whether two expressions name the same array: the same local, or the same property of it.
+  const sameReference = (left, right) => {
+    left = stripParens(left);
+    right = stripParens(right);
+    if (ts.isIdentifier(left) && ts.isIdentifier(right)) return Boolean(symbolOf(left)) && symbolOf(left) === symbolOf(right);
+    if (left.kind === K.ThisKeyword && right.kind === K.ThisKeyword) return true;
+    if (ts.isPropertyAccessExpression(left) && ts.isPropertyAccessExpression(right)) {
+      return left.name.text === right.name.text && sameReference(left.expression, right.expression);
+    }
+    return false;
+  };
+  const positiveLiteral = node => ts.isNumericLiteral(stripParens(node)) && Number(stripParens(node).text) >= 1;
+  // `x.length + k` (k a literal of at least 1) of the array `array`.
+  const lengthPlus = (index, array) => {
+    index = stripParens(index);
+    if (!ts.isBinaryExpression(index) || index.operatorToken.kind !== K.PlusToken) return false;
+    const isLength = side => {
+      side = stripParens(side);
+      return ts.isPropertyAccessExpression(side) && side.name.text === 'length' && sameReference(side.expression, array);
+    };
+    return isLength(index.left) && positiveLiteral(index.right) || isLength(index.right) && positiveLiteral(index.left);
+  };
+  // The array a change always writes past the end of, or undefined: an element write of
+  // `a[a.length + k]`, or a length growth (`a.length++`, `a.length += k`, `a.length = a.length + k`).
+  function pastEnd(node) {
+    const assigned = ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) ? stripParens(node.left)
+      : isIncrement(node) ? stripParens(node.operand) : undefined;
+    if (!assigned) return undefined;
+    if (ts.isElementAccessExpression(assigned) && lengthPlus(assigned.argumentExpression, assigned.expression)) return assigned.expression;
+    if (!ts.isPropertyAccessExpression(assigned) || assigned.name.text !== 'length') return undefined;
+    const array = assigned.expression;
+    if (isIncrement(node)) {
+      // `a[a.length++] = v` appends.
+      const access = outermost(node).parent;
+      const appends = ts.isPostfixUnaryExpression(node) && ts.isElementAccessExpression(access) && outermost(access.argumentExpression) === outermost(node)
+        && sameReference(access.expression, array) && ts.isBinaryExpression(outermost(access).parent)
+        && outermost(access).parent.left === outermost(access) && outermost(access).parent.operatorToken.kind === K.EqualsToken;
+      return node.operator === K.PlusPlusToken && !appends ? array : undefined;
+    }
+    const kind = node.operatorToken.kind;
+    if (kind === K.PlusEqualsToken && positiveLiteral(node.right)) return array;
+    if (kind === K.EqualsToken && lengthPlus(node.right, array)) return array;
+    return undefined;
+  }
+  // A write past the end of an ordinary array that cannot have holes would panic: it fails here.
+  function checkPastEnd(array, node) {
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(array));
+    if (!checker.isArrayType(type)) return;
+    // Dynamically typed arrays keep their own holes (src/dynamic.mjs).
+    const element = checker.getTypeArguments(type)[0];
+    if (!element || element.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return;
+    // (Generic code is analyzed for each instance.)
+    for (let at = node; at; at = at.parent) if (at.typeParameters?.length) return;
+    const receiver = stripParens(ctx.stripAssertions(array));
+    const declaration = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver)?.valueDeclaration;
+    if (declaration && ts.isVariableDeclaration(declaration) && declared(declaration)) return;
+    fail(node, 'a write past the end of an array would leave holes, and this array cannot hold them'
+      + ' (only a const or let local of a function made by an array literal, new Array(n) or map can; see docs/language/arrays.md#holes)');
   }
   let preparing = false;
   function parameterInfo(parameter) {
