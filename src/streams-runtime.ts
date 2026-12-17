@@ -372,13 +372,13 @@ class __TsrReadableStreamAsyncIterator<T> {
     return deferred.promise;
   }
 
-  async _returnSteps(): Promise<IteratorResult<T, undefined>> {
+  async _returnSteps(value: unknown): Promise<IteratorResult<T, undefined>> {
     if (this._done) return { done: true, value: undefined };
     this._done = true;
     const reader = this._reader;
     if (reader._stream === undefined) throw __tsrStateError('The reader is not bound to a ReadableStream');
     if (!this._preventCancel) {
-      const result = __tsrReadableStreamCancel<T>(reader._stream, undefined);
+      const result = __tsrReadableStreamCancel<T>(reader._stream, value);
       __tsrReadableStreamReaderGenericRelease<T>(reader);
       await result;
       return { done: true, value: undefined };
@@ -401,12 +401,14 @@ class __TsrReadableStreamAsyncIterator<T> {
     return next;
   }
 
-  return(): Promise<IteratorResult<T, undefined>> {
+  // `value` is the reason the stream is cancelled with (`ReadableStream.from` of this stream
+  // passes its own cancel's).
+  return(value?: unknown): Promise<IteratorResult<T, undefined>> {
     this._started = true;
     const current = this._current;
     const next = current !== undefined
-      ? current.then(() => this._returnSteps(), () => this._returnSteps())
-      : this._returnSteps();
+      ? current.then(() => this._returnSteps(value), () => this._returnSteps(value))
+      : this._returnSteps(value);
     this._current = next;
     return next;
   }

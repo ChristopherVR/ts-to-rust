@@ -2950,6 +2950,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "util.unsupported",
+        ASYNC,
+        "unsupported",
+        None,
+        [Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
         "timerRef",
         ASYNC,
         "timer_ref",

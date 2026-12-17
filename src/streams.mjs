@@ -20,7 +20,7 @@
 // other than new Uint8Arrays, sources of the standard library's types (`UnderlyingDefaultSource`,
 // which do not say which callbacks return promises), callbacks of object literals that use
 // `this`, ReadableStream.from of iterables other than async generators, arrays, strings, Sets,
-// Maps and sync generators, transferring streams, `DecompressionStream('brotli')`, a Brotli `CompressionStream`
+// Maps, sync generators, streams and objects of a class with an iterator method, transferring streams, `DecompressionStream('brotli')`, a Brotli `CompressionStream`
 // whose format is not the literal, and `request.body`.
 //
 // `response.body` in such a program is a byte stream of the runtime (its fetch part, made as
@@ -315,6 +315,103 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
 
   let adapters = 0;
   const helpers = [];
+  // `ReadableStream.from(iterable)` of another iterable: a class instance whose
+  // `[Symbol.asyncIterator]` (or else `[Symbol.iterator]`) method gives an async generator, a
+  // generator or an object of a class with `next` (and maybe `return`), or a stream (whose
+  // iterator is its `values()`). As in Node.js (getIterator), a generated function gets the
+  // iterator at once, by calling the method; the stream then pulls with its `next` and is
+  // cancelled with its `return`, if it has one, given the reason (readableStreamFromIterable).
+  const fromIterator = (node, arg, text) => {
+    const unsupported = why => fail(arg, `ReadableStream.from of this iterable is unsupported: ${why}`);
+    const argType = checker.getTypeAtLocation(arg);
+    if (argType.isUnion() || argType.isIntersection()) unsupported('its type must be one class (a union may hold objects whose iterators differ)');
+    const stream = interfaceOf(argType) === 'ReadableStream';
+    const symbol = argType.symbol;
+    if (!stream && !(symbol && symbol.flags & ts.SymbolFlags.Class && !libraryOnly(program, symbol))) {
+      unsupported('it must be a stream or an object of a class with a [Symbol.asyncIterator] or [Symbol.iterator] method');
+    }
+    const member = key => argType.getProperties().find(property => property.escapedName.startsWith(`__@${key}@`));
+    const async = member('asyncIterator');
+    const method = async ?? member('iterator');
+    if (!method) unsupported('its class has no [Symbol.asyncIterator] or [Symbol.iterator] method');
+    if (method.flags & ts.SymbolFlags.Optional) unsupported('its iterator method is optional');
+    const signatures = checker.getTypeOfSymbolAtLocation(method, arg).getCallSignatures();
+    if (signatures.length !== 1) unsupported('its iterator method must have one signature');
+    const iterator = signatures[0].getReturnType();
+    const library = type => type.symbol && libraryOnly(program, type.aliasSymbol ?? type.symbol) ? (type.aliasSymbol ?? type.symbol).name : undefined;
+    const key = async ? 'Symbol.asyncIterator' : 'Symbol.iterator';
+    const helper = `__tsr_stream_from${adapters++}`;
+    const streamChunk = stream && argType.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(argType)[0] : undefined;
+    if (stream && !streamChunk) unsupported('give the stream its chunk type');
+    const param = `iterable: ${stream ? `__TsrReadableStream<${typeText(streamChunk, node)}>` : runtimeText(typeText(argType, node))}`;
+    const result = `__TsrReadableStream<${text}>`;
+    // readableStreamFromIterable's stream over `iterator`: each pull calls its `next`, enqueuing
+    // the value or closing at the end; `cancel` is the cancel algorithm.
+    const steps = cancel => `function ${helper}(${param}): ${result} {
+  const iterator = iterable[${key}]();
+  const streams: ${result}[] = [];
+  const stream = __tsrCreateReadableStream<${text}>(() => undefined,
+    (): Promise<void> => __tsrPromiseCall(() => iterator.next().then((result) => {
+      const controller = streams[0]!._controller;
+      if (result.done) __tsrReadableStreamDefaultControllerClose<${text}>(controller);
+      else __tsrReadableStreamDefaultControllerEnqueue<${text}>(controller, result.value);
+    })),
+    ${cancel}, 0, undefined);
+  streams.push(stream);
+  return stream;
+}`;
+    if (async && library(iterator) === 'AsyncGenerator') {
+      helpers.push(`function ${helper}(${param}): ${result} {
+  return __tsrReadableStreamFrom<${text}>(iterable[${key}]());
+}`);
+    } else if (!async && library(iterator) === 'Generator') {
+      const returned = checker.getTypeArguments(iterator)[1];
+      const parts = returned ? returned.isUnion() ? returned.types : [returned] : [];
+      if (parts.some(part => part.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || checker.getPropertyOfType(part, 'then'))) {
+        unsupported('its generator may return a promise or another thenable (the stream would wait for it)');
+      }
+      // Node.js's wrapper of a sync iterator: `(async function* () { return yield* syncIterable; }())`.
+      helpers.push(`function ${helper}(${param}): ${result} {
+  return __tsrReadableStreamFrom<${text}>(${helper}_wrap(iterable[${key}]()));
+}
+async function* ${helper}_wrap(iterator: ${runtimeText(typeText(iterator, node))}): AsyncGenerator<${text}, void, undefined> {
+  yield* iterator;
+  return undefined;
+}`);
+    } else if (async && (stream || iterator.symbol && iterator.symbol.flags & ts.SymbolFlags.Class && !libraryOnly(program, iterator.symbol))) {
+      // The iterator's `next` and `return` methods (a stream's are the runtime's).
+      if (stream) {
+        helpers.push(steps('(reason: unknown): Promise<void> => __tsrPromiseCall(() => iterator.return(reason).then(() => {}))'));
+        list.push({ start: node.expression.getStart(file), end: node.typeArguments ? node.typeArguments.end + 1 : node.expression.end, text: helper });
+        return;
+      }
+      const next = checker.getPropertyOfType(iterator, 'next');
+      const ret = checker.getPropertyOfType(iterator, 'return');
+      if (!next || next.flags & ts.SymbolFlags.Optional || ret && ret.flags & ts.SymbolFlags.Optional) {
+        unsupported('its iterator\'s class must have a next method, and a return method that is not optional if any');
+      }
+      const promised = signature => checker.getPromisedTypeOfPromise(signature.getReturnType());
+      const nextSignatures = checker.getTypeOfSymbolAtLocation(next, arg).getCallSignatures();
+      if (nextSignatures.length !== 1 || !promised(nextSignatures[0])) unsupported('its iterator\'s next method must return a promise');
+      let cancel = '(): Promise<void> => __tsrPromiseCall(() => Promise.resolve())';
+      if (ret) {
+        const [signature, ...others] = checker.getTypeOfSymbolAtLocation(ret, arg).getCallSignatures();
+        if (!signature || others.length || !promised(signature)) unsupported('its iterator\'s return method must return a promise');
+        const [first] = signature.getParameters();
+        const firstType = first && checker.getTypeOfSymbolAtLocation(first, arg);
+        if (first && !(firstType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown))) {
+          unsupported('its iterator\'s return method takes a value of a type other than unknown or any (Node.js passes the reason the stream is cancelled with)');
+        }
+        cancel = `(reason: unknown): Promise<void> => __tsrPromiseCall(() => iterator.return(${first ? 'reason' : ''}).then(() => {}))`;
+      }
+      helpers.push(steps(cancel));
+    } else {
+      unsupported(`its ${async ? '[Symbol.asyncIterator]' : '[Symbol.iterator]'} method must give ${async ? 'an async generator or an object of a class with next' : 'a generator'}`);
+    }
+    // `ReadableStream.from(x)` becomes `helper(x)`.
+    list.push({ start: node.expression.getStart(file), end: node.typeArguments ? node.typeArguments.end + 1 : node.expression.end, text: helper });
+  };
+
   // An underlying source, sink or transformer: its callbacks in the canonical shape. One written
   // as an object literal in the call is rewritten in place; another (a variable, a class
   // instance, a function's result) is passed through a generated function whose callbacks call
@@ -409,13 +506,53 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     }
   };
 
-  // A source, sink or transformer not written in the call: its type's callbacks.
+  // A source, sink or transformer not written in the call: its type's callbacks. A union of
+  // classes goes through a function testing which class the object is.
   const adapted = (kind, node, inject, types) => {
     const type = checker.getTypeAtLocation(node);
     if (type.flags & ts.TypeFlags.Undefined) return;
-    if (type.isUnion() || !(type.flags & ts.TypeFlags.Object) || involvesTypeParameter(type)) {
-      fail(node, `the ${KINDS[kind]} of a ${kind} must be an object literal, or an object of one class or object type (not a union or a type parameter)`);
+    const classOf = part => part.symbol && part.symbol.flags & ts.SymbolFlags.Class && !libraryOnly(program, part.symbol)
+      && !involvesTypeParameter(part) ? part.symbol : undefined;
+    const result = { ReadableStream: '__TsrUnderlyingSource', WritableStream: '__TsrUnderlyingSink', TransformStream: '__TsrTransformer' }[kind];
+    let helper;
+    if (type.isUnion() && type.types.every(classOf)) {
+      // Each class's own function, by `instanceof` (classes of one hierarchy would need their
+      // order decided; they fail).
+      const classes = type.types.map(classOf);
+      const related = (a, b) => {
+        for (let base = checker.getDeclaredTypeOfSymbol(a); base;) {
+          const [next] = checker.getBaseTypes(base);
+          if (!next) return false;
+          const target = next.objectFlags & ts.ObjectFlags.Reference ? next.target : next;
+          if (target.symbol === b) return true;
+          base = target;
+        }
+        return false;
+      };
+      if (new Set(classes).size !== classes.length || classes.some(a => classes.some(b => a !== b && related(a, b)))) {
+        fail(node, `the ${KINDS[kind]} of a ${kind} is a union of classes that extend one another, which is unsupported`);
+      }
+      const parts = type.types.map(part => ({ part, name: adaptedHelper(kind, node, part, inject, types, result) }));
+      helper = `__tsr_stream_callbacks${adapters++}`;
+      let body = `${parts.at(-1).name}(source)`;
+      for (let index = parts.length - 2; index >= 0; index--) {
+        body = `source instanceof ${parts[index].part.symbol.name} ? ${parts[index].name}(source) : ${body}`;
+      }
+      helpers.push(`function ${helper}(source: ${runtimeText(typeText(type, node))}): ${result}<${types.join(', ')}> {
+  return ${body};
+}`);
+    } else {
+      if (type.isUnion() || !(type.flags & ts.TypeFlags.Object) || involvesTypeParameter(type)) {
+        fail(node, `the ${KINDS[kind]} of a ${kind} must be an object literal, an object of one class or object type, or a union of classes (not another union or a type parameter)`);
+      }
+      helper = adaptedHelper(kind, node, type, inject, types, result);
     }
+    insert(node.getStart(file), `${helper}(`);
+    insert(node.end, ')', 1);
+  };
+
+  // The generated function giving the runtime's shape for an object of `type`.
+  const adaptedHelper = (kind, node, type, inject, types, result) => {
     const sourceType = libraryType(type);
     if (sourceType) {
       fail(node, `the ${KINDS[kind]} of a ${kind} has the standard library's type ${sourceType}, whose callbacks may or may not return promises; give it its own type (a class or an object type) or write it in the call`);
@@ -423,14 +560,16 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     if (kind === 'ReadableStream' && checker.getPropertyOfType(type, 'type')) fail(node, 'the source of a byte stream (type: \'bytes\') must be an object literal written in the ReadableStream constructor call');
     const members = [];
     const reads = [];
+    // Optional callbacks: each set when the object has it (Node.js uses its no-op otherwise).
+    const optional = [];
+    let optionalTransform = false;
     for (const name of CALLBACKS[kind]) {
       const prop = checker.getPropertyOfType(type, name);
       if (!prop) continue;
-      if (prop.flags & ts.SymbolFlags.Optional) {
-        fail(node, `the ${name} callback of a ${KINDS[kind]} not written in the call must not be optional`);
-      }
+      const isOptional = Boolean(prop.flags & ts.SymbolFlags.Optional);
       if (prop.flags & ts.SymbolFlags.GetAccessor) fail(node, `the ${name} callback of a ${KINDS[kind]} cannot be a getter`);
-      const signatures = checker.getTypeOfSymbolAtLocation(prop, node).getCallSignatures();
+      const propType = checker.getTypeOfSymbolAtLocation(prop, node);
+      const signatures = (isOptional ? checker.getNonNullableType(propType) : propType).getCallSignatures();
       if (signatures.length !== 1) fail(node, `the ${name} member of a ${KINDS[kind]} must be a function of one signature`);
       const [signature] = signatures;
       const mode = modeOf(checker.getReturnTypeOfSignature(signature), node, name);
@@ -443,20 +582,33 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       const params = Array.from({ length: arity }, (_, index) => `__tsr_argument${index}`);
       // A method is called on the object (its `this`); a function-valued property is read once,
       // when the stream is constructed, as Node.js reads each callback.
-      const method = prop.declarations?.length && prop.declarations.every(declaration => ts.isMethodDeclaration(declaration)
-        && ts.isClassLike(declaration.parent));
+      const method = prop.declarations?.length && prop.declarations.every(declaration => (ts.isMethodDeclaration(declaration)
+        || ts.isMethodSignature(declaration)) && (ts.isClassLike(declaration.parent) || isOptional));
+      if (isOptional && method) {
+        fail(node, `the ${name} callback of a ${KINDS[kind]} not written in the call is an optional method, which is unsupported (make it a property holding a function)`);
+      }
       if (!method) reads.push(`const ${name} = source.${name};`);
       const call = `${method ? 'source.' : ''}${name}(${params.slice(0, Math.min(declared.length, arity)).join(', ')})`;
-      members.push(`${name}${mode}: (${params.join(', ')}) => ${mode === 'Async' ? call : `{ ${call}; }`}`);
+      const callback = `(${params.join(', ')}) => ${mode === 'Async' ? call : `{ ${call}; }`}`;
+      if (isOptional) {
+        optional.push(`if (${name} !== undefined) __tsr_callbacks.${name}${mode} = ${callback};`);
+        if (name === 'transform') optionalTransform = true;
+      } else members.push(`${name}${mode}: ${callback}`);
     }
-    if (inject && !checker.getPropertyOfType(type, 'transform')) members.push('transformSync: (chunk, controller) => controller.enqueue(chunk)');
-    const result = { ReadableStream: '__TsrUnderlyingSource', WritableStream: '__TsrUnderlyingSink', TransformStream: '__TsrTransformer' }[kind];
+    const identity = 'transformSync: (chunk, controller) => controller.enqueue(chunk)';
+    if (inject && !checker.getPropertyOfType(type, 'transform')) members.push(identity);
+    if (optionalTransform && inject) {
+      optional[optional.findIndex(line => line.startsWith('if (transform !== undefined)'))] += ` else __tsr_callbacks.${identity.replace(': ', ' = ')};`;
+    }
     const helper = `__tsr_stream_callbacks${adapters++}`;
-    helpers.push(`function ${helper}(source: ${runtimeText(typeText(type, node))}): ${result}<${types.join(', ')}> {
-  ${reads.map(read => read + '\n  ').join('')}return { ${members.join(', ')} };
+    const shape = `${result}<${types.join(', ')}>`;
+    const body = optional.length
+      ? `const __tsr_callbacks: ${shape} = { ${members.join(', ')} };\n  ${optional.join('\n  ')}\n  return __tsr_callbacks;`
+      : `return { ${members.join(', ')} };`;
+    helpers.push(`function ${helper}(source: ${runtimeText(typeText(type, node))}): ${shape} {
+  ${reads.map(read => read + '\n  ').join('')}${body}
 }`);
-    insert(node.getStart(file), `${helper}(`);
-    insert(node.end, ')', 1);
+    return helper;
   };
 
   // A queuing strategy: an object literal, or `new CountQueuingStrategy(...)` written in place.
@@ -742,11 +894,13 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
       if (node.arguments.length !== 1 || ts.isSpreadElement(arg)) fail(node, 'ReadableStream.from takes an iterable');
       const [chunk] = checker.getTypeArguments(checker.getTypeAtLocation(node));
       if (!chunk || anyIn(chunk)) fail(node, 'give ReadableStream.from its chunk type (ReadableStream.from<T>(...)); a stream of any is unsupported');
+      const text = typeText(chunk, node);
       const kind = iterableKind(checker.getTypeAtLocation(arg));
       if (!kind) {
-        fail(arg, 'ReadableStream.from takes an async generator, an array, a string, a Set, a Map or a sync generator (other iterables may run program code when Node.js gets their iterator)');
+        fromIterator(node, arg, text);
+        visit(arg);
+        return;
       }
-      const text = typeText(chunk, node);
       list.push({ start: node.expression.getStart(file), end: node.typeArguments ? node.typeArguments.end + 1 : node.expression.end,
         text: `__tsrReadableStreamFrom<${text}>` });
       if (kind === 'sync') {

@@ -38,6 +38,15 @@ release workflow uses it as the GitHub release notes.
   `yield*` delegate, the values `Promise.all` and `Promise.allSettled` gathered before the other
   inputs settle, the promises of requests waiting in an async generator's queue, the class
   instance a promise was rejected with, and the adapter of an erased generator.
+- More of `node:util` and of streams compile. `util.callbackify` of the program's async functions
+  calls back from `process.nextTick` as Node.js does. `util.inherits(B, A)` of two classes becomes
+  `class B extends A` where nothing can tell them apart. `util.inspect` and console output show
+  unions holding objects (`string | number[]`, `Point | Cat`). `ReadableStream.from` takes objects
+  of classes with a `[Symbol.asyncIterator]` or `[Symbol.iterator]` method, and other streams,
+  getting the iterator at once and cancelling through its `return`, as Node.js does. Sources, sinks
+  and transformers built elsewhere may have optional callbacks and may be a union of classes. The
+  ISO-2022-JP decoder stays unsupported: measured against Node.js, WHATWG's decoder handles escape
+  sequences differently.
 - A program that constructs streams can also read `response.body`. The body is a byte stream of the
   streams runtime, made as undici makes it. It can be read, piped into the program's own streams and
   iterated. `bodyUsed`, `clone()` and `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()`

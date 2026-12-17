@@ -19,8 +19,12 @@
 //   parameters that calls the ambient `__tsrDeprecationWarning` (Node.js's warning emitter, in
 //   the event loop's runtime) and then `f`. Without a code each wrapper warns once, so the call
 //   must run once: it initializes a top-level const.
+// - `callbackify(f)` of an async function the program declares, called at once or bound to a const
+//   that is only called: each call becomes a call of a generated function calling `f` and then
+//   the callback from `process.nextTick` with `(null, result)` or the rejection reason.
+// - `inherits(B, A)` of two classes, where nothing can tell the two apart: `class B extends A`.
 //
-// Everything else fails at conversion (`inherits`, which rewires prototypes, among them).
+// Everything else fails at conversion.
 import ts from 'typescript';
 import { afterImports } from './rewrite-imports.mjs';
 import { emitNode } from './source-edits.mjs';
@@ -67,10 +71,6 @@ const CONCRETE = new Set([...Object.values(TYPE_CHECKS).flatMap(([names]) => nam
   'Function', 'URL', 'URLSearchParams', 'Blob', 'TextEncoder', 'TextDecoder', 'AbortController', 'AbortSignal',
   'ReadableStream', 'WritableStream', 'TransformStream', 'Headers', 'Request', 'Response', 'FormData', 'WeakRef',
   'FinalizationRegistry', 'Iterator', 'BigInt', 'Symbol']);
-const UNSUPPORTED = {
-  inherits: 'util.inherits is unsupported: it rewires prototypes, which compiled classes do not have; use class extends',
-  callbackify: 'util.callbackify is unsupported; call the async function and pass its result to the callback',
-};
 
 export const hasNodeUtil = text => /\bfrom\s*['"](?:node:)?util['"]|require\s*\(\s*['"](?:node:)?util['"]/u.test(text);
 
@@ -80,6 +80,9 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
   let changed = false;
   // The `deprecate` calls of the whole program, numbered for the runtime.
   let deprecations = 0;
+  // The functions callbackified calls make, numbered across the program (a file whose only
+  // import was node:util is a script once it is gone, so the names must not clash).
+  let callbackifies = 0;
   for (const file of files) {
     if (!hasNodeUtil(file.text) || program.isSourceFileDefaultLibrary(file) || file.isDeclarationFile) continue;
     if (lowerFile(file)) changed = true;
@@ -167,6 +170,7 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
     const head = [...fsImports].map(name => `import { ${name} as __tsr_promisified_${name} } from 'node:fs/promises';`);
     if (ambient.has('format')) head.push('declare function __tsrUtilFormat(...args: any[]): string;');
     if (ambient.has('inspect')) head.push('declare function __tsrUtilInspect(value: any, options?: any): string;');
+    if (ambient.has('unsupported')) head.push('declare function __tsrUnsupported(message: string): void;');
     if (ambient.has('deprecate')) {
       head.push('declare function __tsrDeprecationWarning(id: number, hasCode: boolean, message: string, code: string): void;');
     }
@@ -182,7 +186,6 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
     function site(ref, path) {
       const name = path.join('.');
       if (!path.length) fail(ref, 'node:util is not a value in compiled code; call its functions');
-      if (Object.hasOwn(UNSUPPORTED, name)) fail(ref, UNSUPPORTED[name]);
       if (name === 'TextEncoder' || name === 'TextDecoder') {
         const global = checker.resolveName(name, ref, ts.SymbolFlags.Value, false);
         if (!bindings.has(global) && !global?.declarations?.every(decl => decl.getSourceFile().isDeclarationFile)) {
@@ -192,12 +195,14 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
         return;
       }
       const call = calledAt(ref);
-      const known = name === 'promisify' || name === 'format' || name === 'inspect' || name === 'isDeepStrictEqual' || name === 'deprecate'
+      if (name === 'inherits') return inherited(ref);
+      const known = name === 'promisify' || name === 'callbackify' || name === 'format' || name === 'inspect' || name === 'isDeepStrictEqual' || name === 'deprecate'
         || path[0] === 'types' && path.length === 2 && (Object.hasOwn(TYPE_CHECKS, path[1]) || FUNCTION_CHECKS.has(path[1]));
       if (!known) fail(ref, `util.${name} is not supported by the host layer`);
       if (!call) fail(ref, `util.${name} must be called directly`);
       if (call.arguments.some(ts.isSpreadElement)) fail(call, `spread arguments to util.${name} are unsupported`);
       if (name === 'promisify') return promisified(call);
+      if (name === 'callbackify') return callbackified(call);
       if (name === 'format') {
         ambient.add('format');
         overrides.set(call, () => `__tsrUtilFormat(${argsText(call.arguments)})`);
@@ -225,10 +230,17 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
       if (call.arguments.length !== 1) fail(call, 'util.promisify takes a function');
       const target = ts.skipParentheses(call.arguments[0]);
       const kind = promisifyKind(target);
+      wrapperUses(call, target, 'promisified', 'promisify', use => invocation(kind, target, use));
+    }
+
+    // The calls of the function a `promisify` or `callbackify` call makes: called at once
+    // (`promisify(f)(...)`), or bound alone to a const that is only called. Each call is
+    // replaced by `rewrite(use)`.
+    function wrapperUses(call, target, adjective, name, rewrite) {
       const outer = call.parent;
       if (ts.isCallExpression(outer) && outer.expression === call && !outer.questionDotToken) {
-        if (outer.arguments.some(ts.isSpreadElement)) fail(outer, 'spread arguments to a promisified function are unsupported');
-        overrides.set(outer, () => invocation(kind, target, outer));
+        if (outer.arguments.some(ts.isSpreadElement)) fail(outer, `spread arguments to a ${adjective} function are unsupported`);
+        overrides.set(outer, () => rewrite(outer));
         return;
       }
       const declaration = ts.isParenthesizedExpression(outer) ? undefined : outer;
@@ -236,19 +248,19 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
           || !(declaration.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(declaration.parent.parent)
           || declaration.parent.declarations.length !== 1
           || declaration.parent.parent.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) {
-        fail(call, 'a promisified function must be called at once (promisify(f)(...)) or bound alone to a const that is only called');
+        fail(call, `a ${adjective} function must be called at once (${name}(f)(...)) or bound alone to a const that is only called`);
       }
       const symbol = checker.getSymbolAtLocation(declaration.name);
       const targetSymbol = ts.isIdentifier(target) ? checker.getSymbolAtLocation(target) : undefined;
       (function visit(node) {
         if (ts.isIdentifier(node) && node !== declaration.name && checker.getSymbolAtLocation(node) === symbol) {
           const use = calledAt(node);
-          if (!use) fail(node, 'a promisified function must only be called');
-          if (use.arguments.some(ts.isSpreadElement)) fail(use, 'spread arguments to a promisified function are unsupported');
+          if (!use) fail(node, `a ${adjective} function must only be called`);
+          if (use.arguments.some(ts.isSpreadElement)) fail(use, `spread arguments to a ${adjective} function are unsupported`);
           if (targetSymbol && checker.resolveName(target.text, use, ts.SymbolFlags.Value, false) !== targetSymbol) {
-            fail(use, `${target.text} names another declaration here than where it is promisified`);
+            fail(use, `${target.text} names another declaration here than where it is ${adjective}`);
           }
-          overrides.set(use, () => invocation(kind, target, use));
+          overrides.set(use, () => rewrite(use));
         }
         ts.forEachChild(node, visit);
       })(file);
@@ -314,6 +326,168 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
         ? '(__tsr_error, __tsr_value) => { if (__tsr_error) { __tsr_reject(__tsr_error); return; } __tsr_resolve(__tsr_value); }'
         : '(__tsr_error) => { if (__tsr_error) { __tsr_reject(__tsr_error); return; } __tsr_resolve(); }';
       return `new Promise<${result}>((__tsr_resolve, __tsr_reject) => { ${target.text}(${[...args, callback].join(', ')}); })`;
+    }
+
+    // `inherits(B, A)` of two classes of this file: Node.js sets the prototype of
+    // `B.prototype` to `A.prototype` (and `B.super_ = A`), so B's objects get A's methods and
+    // are `instanceof A`. That is `class B extends A` when nothing can see the difference: the
+    // call is a statement at the top level after both classes, and no code runs between B's
+    // declaration and it (so no object of B exists before); B extends nothing; A extends
+    // nothing and has no constructor and no instance fields (B's `super()` then runs no code);
+    // and the program does not read `super_`.
+    function inherited(ref) {
+      const call = calledAt(ref);
+      const fail_ = why => fail(call ?? ref, `util.inherits is unsupported here: ${why}`);
+      if (!call) fail_('it must be called directly');
+      const statement = call.parent;
+      if (!ts.isExpressionStatement(statement) || !ts.isSourceFile(statement.parent)) {
+        fail_('it must be a statement at the top level of the file (Node.js rewires prototypes, which compiled classes do not have, so it becomes class B extends A)');
+      }
+      if (call.arguments.length !== 2 || call.arguments.some(ts.isSpreadElement)) fail_('it takes a class and its new base class');
+      const [ctor, base] = call.arguments.map(arg => {
+        const node = ts.skipParentheses(arg);
+        const symbol = ts.isIdentifier(node) ? checker.getSymbolAtLocation(node) : undefined;
+        const declaration = symbol?.declarations?.length === 1 ? symbol.declarations[0] : undefined;
+        if (!declaration || !ts.isClassDeclaration(declaration) || declaration.parent !== file) {
+          fail(arg, 'util.inherits takes classes declared at the top level of the same file (Node.js rewires prototypes, which compiled classes do not have, so it becomes class B extends A)');
+        }
+        return declaration;
+      });
+      const statements = file.statements;
+      const at = statements.indexOf(statement);
+      if (statements.indexOf(ctor) > at || statements.indexOf(base) > at) fail_('both classes must be declared before the call');
+      if (ctor === base) fail_('a class cannot inherit from itself');
+      for (const decl of [ctor, base]) {
+        if (decl.heritageClauses?.some(clause => clause.token === K.ExtendsKeyword)) fail_(`${decl.name.text} already extends a class`);
+        if (decl.typeParameters?.length) fail_(`${decl.name.text} is generic`);
+      }
+      for (const member of base.members) {
+        if (ts.isConstructorDeclaration(member)) fail_(`${base.name.text} has a constructor, which Node.js does not run for objects of ${ctor.name.text}`);
+        const isStatic = member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword);
+        const declared = member.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword);
+        if (ts.isPropertyDeclaration(member) && !isStatic && !declared) {
+          fail_(`${base.name.text} has instance fields, which Node.js does not give objects of ${ctor.name.text}`);
+        }
+      }
+      // From B's declaration to the call, only declarations that run no code.
+      const quiet = node => ts.isFunctionDeclaration(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)
+        || ts.isImportDeclaration(node) || ts.isEmptyStatement(node)
+        || ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
+          && utilPath(node.expression.expression)?.join('.') === 'inherits'
+        || ts.isClassDeclaration(node) && !ts.getDecorators?.(node)?.length && !node.members.some(member =>
+          member.name && ts.isComputedPropertyName(member.name) || ts.isClassStaticBlockDeclaration(member)
+          || ts.isPropertyDeclaration(member) && member.initializer && member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)
+          || ts.canHaveDecorators(member) && ts.getDecorators(member)?.length)
+          && (node.heritageClauses ?? []).every(clause => clause.types.every(type => ts.isIdentifier(type.expression)));
+      for (const between of statements.slice(statements.indexOf(ctor), at)) {
+        if (!quiet(between)) fail_(`code runs between the declaration of ${ctor.name.text} and the call, which could make objects of ${ctor.name.text} before it`);
+      }
+      for (const other of program.getSourceFiles()) {
+        if (!other.isDeclarationFile && /\bsuper_\b/u.test(other.text)) fail_('the program reads super_, which compiled classes do not have');
+      }
+      overrides.set(statement, () => '');
+      list.push({ start: ctor.name.end, end: ctor.name.end, text: ` extends ${base.name.text}` });
+      const constructor = ctor.members.find(member => ts.isConstructorDeclaration(member) && member.body);
+      if (constructor) {
+        const open = constructor.body.getStart(file) + 1;
+        list.push({ start: open, end: open, text: ' super();' });
+      }
+    }
+
+    // `callbackify(f)` of an async function the program declares: each call of the wrapper
+    // becomes a call of a generated function doing what Node.js's wrapper does
+    // (lib/util.js): it calls `f` with the arguments before the callback, and when the promise
+    // settles calls the callback from `process.nextTick` with `(null, result)` or with the
+    // rejection reason. A falsy reason, which Node.js wraps in an `ERR_FALSY_VALUE_REJECTION`
+    // error compiled code does not make, panics.
+    function callbackified(call) {
+      if (call.arguments.length !== 1) fail(call, 'util.callbackify takes a function');
+      const target = ts.skipParentheses(call.arguments[0]);
+      const fail_ = () => fail(target, 'util.callbackify takes an async function the program declares, by its name');
+      if (!ts.isIdentifier(target)) fail_();
+      const local = checker.getSymbolAtLocation(target);
+      let symbol = local;
+      if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+      const declarations = symbol?.declarations ?? [];
+      const [declaration] = declarations;
+      if (declarations.length !== 1 || declaration.getSourceFile().isDeclarationFile) fail_();
+      const fn = ts.isVariableDeclaration(declaration) ? declaration.initializer && ts.skipParentheses(declaration.initializer) : declaration;
+      if (!fn || !(ts.isFunctionDeclaration(fn) || ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) fail_();
+      if (ts.isVariableDeclaration(declaration) && !(declaration.parent.flags & ts.NodeFlags.Const)) fail_();
+      if (fn.typeParameters?.length) fail(target, 'util.callbackify of a generic function is unsupported');
+      // The generated functions follow the file's statements, where the name must still be `f`.
+      if (checker.resolveName(target.text, file.endOfFileToken, ts.SymbolFlags.Value, false) !== local) {
+        fail(target, 'util.callbackify takes a function declared at the top level of the file or imported');
+      }
+      const signatures = checker.getTypeAtLocation(target).getCallSignatures();
+      if (signatures.length !== 1) fail(target, 'util.callbackify takes a function with one signature');
+      const [signature] = signatures;
+      const parameters = signature.getParameters();
+      for (const parameter of fn.parameters) {
+        if (parameter.dotDotDotToken) fail(parameter, 'util.callbackify of a function with a rest parameter is unsupported');
+        if (ts.isIdentifier(parameter.name) && parameter.name.text === 'this') fail(parameter, 'util.callbackify of a function with a this parameter is unsupported');
+      }
+      const returned = signature.getReturnType();
+      const result = checker.getAwaitedType(returned);
+      if (!result || result === returned) fail(target, 'util.callbackify takes a function that returns a promise');
+      wrapperUses(call, target, 'callbackified', 'callbackify', use => callbackifiedCall(target, parameters, result, use));
+    }
+
+    function callbackifiedCall(target, parameters, result, use) {
+      const library = type => (type.symbol?.declarations ?? []).length > 0
+        && type.symbol.declarations.every(decl => decl.getSourceFile().isDeclarationFile);
+      const typeText = type => checker.typeToString(type, use, TYPE_FLAGS);
+      if (use.arguments.length !== parameters.length + 1) {
+        fail(use, `a callbackified function takes the function's ${parameters.length} argument(s), then the callback`);
+      }
+      const callbackNode = use.arguments[parameters.length];
+      const callbackType = checker.getTypeAtLocation(callbackNode);
+      const callbackSignatures = callbackType.getNonNullableType().getCallSignatures();
+      if (callbackType !== callbackType.getNonNullableType() || callbackSignatures.length !== 1) {
+        fail(callbackNode, 'the callback of a callbackified function must be a function with one signature');
+      }
+      const callbackParameters = callbackSignatures[0].getParameters();
+      const declared = callbackParameters.map(parameter => parameter.valueDeclaration);
+      if (callbackParameters.length > 2 || declared.some(decl => !decl || !ts.isParameter(decl) || decl.dotDotDotToken)) {
+        fail(callbackNode, 'the callback of a callbackified function takes an error and a result (Node.js passes no more)');
+      }
+      const typeOf = parameter => checker.getTypeOfSymbolAtLocation(parameter, callbackNode);
+      const admits = (type, flag) => Boolean(type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | flag)
+        || type.isUnion() && type.types.some(part => part.flags & flag));
+      const [errorParameter, resultParameter] = callbackParameters;
+      if (errorParameter && !admits(typeOf(errorParameter), ts.TypeFlags.Null)) {
+        fail(callbackNode, 'the error parameter of a callbackified function\'s callback must accept null (Node.js passes null on success)');
+      }
+      if (resultParameter && !admits(typeOf(resultParameter), ts.TypeFlags.Undefined)) {
+        fail(callbackNode, 'the result parameter of a callbackified function\'s callback must accept undefined (Node.js passes none when the promise rejects)');
+      }
+      const voidResult = Boolean(result.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined));
+      const name = `__tsr_callbackify_${callbackifies++}`;
+      const params = parameters.map((parameter, index) => `__tsr_arg${index}: ${typeText(checker.getTypeOfSymbolAtLocation(parameter, target))}`);
+      params.push(`__tsr_callback: ${typeText(callbackType)}`);
+      const args = parameters.map((_, index) => `__tsr_arg${index}`);
+      const success = ['null', voidResult ? 'undefined' : '__tsr_value'].slice(0, callbackParameters.length);
+      const lines = [`function ${name}(${params.join(', ')}): void {`,
+        `  ${target.text}(${args.join(', ')}).then((${voidResult ? '' : '__tsr_value'}) => { process.nextTick(() => { __tsr_callback(${success.join(', ')}); }); }, (__tsr_reason: unknown) => {`];
+      if (errorParameter) {
+        ambient.add('unsupported');
+        const errorType = checker.getNonNullableType(typeOf(errorParameter));
+        const errorName = errorType.symbol?.name;
+        if (!(errorName === 'Error' && library(errorType) || errorName === 'ErrnoException' && errorType.symbol.parent?.name === 'NodeJS')) {
+          fail(callbackNode, 'the error parameter of a callbackified function\'s callback must be an Error or NodeJS.ErrnoException (or null)');
+        }
+        const falsy = ['undefined', 'null', 'false', "''", '0'].map(value => `__tsr_reason === ${value}`);
+        falsy.push("typeof __tsr_reason === 'number' && __tsr_reason !== __tsr_reason",
+          "typeof __tsr_reason === 'bigint' && String(__tsr_reason) === '0'");
+        lines.push(`    if (${falsy.join(' || ')}) { __tsrUnsupported('util.callbackify: a promise rejected with a falsy value (which Node.js wraps in an ERR_FALSY_VALUE_REJECTION error) is not supported by compiled code'); return; }`,
+          '    const __tsr_error = __tsr_reason as NodeJS.ErrnoException;',
+          `    process.nextTick(() => { __tsr_callback(__tsr_error${resultParameter ? ', undefined' : ''}); });`);
+      } else {
+        lines.push('    process.nextTick(() => { __tsr_callback(); });');
+      }
+      lines.push('  });', '}');
+      helpers.push(lines.join('\n'));
+      return `${name}(${use.arguments.map(textOf).join(', ')})`;
     }
 
     // `deprecate(f, message, code?)`: a wrapper that warns, then calls `f` with its arguments.

@@ -2,10 +2,11 @@
 // and the program's own callback functions, format and inspect of primitives and objects (with
 // inspect's options), the util.types checks, isDeepStrictEqual of primitives, arrays, records,
 // class instances, maps, sets, dates and typed arrays, the TextEncoder and TextDecoder
-// re-exports, and deprecate's warnings on stderr, each compared with Node.js.
+// re-exports, deprecate's warnings on stderr, callbackify, inherits of classes and inspect of
+// unions holding objects, each compared with Node.js.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { matchesNode, matchesNodeIn } from './support/host.mjs';
+import { dependencies, matchesNode, matchesNodeIn, runRust, success, workspace } from './support/host.mjs';
 import { rejects } from './support/compare.mjs';
 
 test('util.format and util.inspect format primitives as Node.js does', async t => {
@@ -356,15 +357,28 @@ test('node:util forms compiled code cannot reproduce fail at conversion', async 
       /message of util\.deprecate must be a string literal/u],
     ['deprecate of a generic function', "import { deprecate } from 'node:util';\nfunction g<T>(x: T): T { return x; }\nexport const f = deprecate(g, 'old', 'DEP1');",
       /generic function/u],
-    ['inherits', "import util from 'node:util';\nfunction A() {}\nfunction B() {}\nutil.inherits(A, B);", /util\.inherits is unsupported/u],
+    ['inherits of functions', "import util from 'node:util';\nfunction A() {}\nfunction B() {}\nutil.inherits(A, B);", /util\.inherits takes classes declared at the top level/u],
+    ['inherits from a class with fields', "import { inherits } from 'node:util';\nclass A { x = 1; }\nclass B {}\ninherits(B, A);", /A has instance fields/u],
+    ['inherits from a class with a constructor', "import { inherits } from 'node:util';\nclass A { constructor() { console.log('a'); } }\nclass B {}\ninherits(B, A);", /A has a constructor/u],
+    ['inherits after code runs', "import { inherits } from 'node:util';\nclass A { m(): number { return 1; } }\nclass B {}\nexport const b = new B();\ninherits(B, A);", /code runs between the declaration of B and the call/u],
+    ['inherits in a function', "import { inherits } from 'node:util';\nclass A {}\nclass B {}\nexport function f(): void { inherits(B, A); }", /must be a statement at the top level/u],
+    ['inherits of a class that extends another', "import { inherits } from 'node:util';\nclass A {}\nclass C {}\nclass B extends C {}\ninherits(B, A);", /B already extends a class/u],
+    ['callbackify of an inline function', "import { callbackify } from 'node:util';\nexport function f(): void { callbackify(async () => 1)((e: Error | null, r?: number) => {}); }",
+      /util\.callbackify takes an async function the program declares/u],
+    ['callbackify as a value', "import { callbackify } from 'node:util';\nasync function g(): Promise<number> { return 1; }\nexport const f = callbackify(g);",
+      /called at once .* or bound alone to a const/u],
+    ['a callbackified callback whose result cannot be undefined', "import { callbackify } from 'node:util';\nasync function g(): Promise<number> { return 1; }\nexport function f(): void { callbackify(g)((e, r) => { console.log(r + 1); }); }",
+      /result parameter of a callbackified function's callback must accept undefined/u],
+    ['a callbackified callback whose error cannot be null', "import { callbackify } from 'node:util';\nasync function g(): Promise<void> {}\nexport function f(): void { callbackify(g)((e) => { console.log(e.message); }); }",
+      /error parameter of a callbackified function's callback must accept null/u],
     ['inspect colors', "import { inspect } from 'node:util';\nexport function f(): string { return inspect({ a: 1 }, { colors: true }); }",
       /the colors option is unsupported unless false/u],
     ['inspect legacy arguments', "import { inspect } from 'node:util';\nexport function f(): string { return inspect({ a: 1 }, false); }",
       /legacy showHidden argument|TS2345/u],
     ['inspect a sort function', "import { inspect } from 'node:util';\nexport function f(): string { const by = (a: string, b: string): number => a < b ? 1 : -1; return inspect({ a: 1 }, { sorted: by }); }",
       /sort function is unsupported/u],
-    ['inspect a union of objects', "import { inspect } from 'node:util';\nexport function f(v: string | number[]): string { return inspect(v); }",
-      /union of objects are unsupported/u],
+    ['inspect a union holding a function', "import { inspect } from 'node:util';\nexport function f(v: string | (() => number)): string { return inspect(v); }",
+      /util\.inspect of .* are unsupported/u],
     ['a class getter in %j', "import { format } from 'node:util';\nclass A { toJSON(): string { return 'x'; } }\nexport function f(s: string): string { return format(s, new A()); }",
       /may convert it/u],
     ['promisify as a value', "import { promisify } from 'node:util';\nimport { inflate } from 'node:zlib';\nexport const f = promisify(inflate);",
@@ -378,4 +392,99 @@ test('node:util forms compiled code cannot reproduce fail at conversion', async 
     ['deep equality of unrelated classes', "import { isDeepStrictEqual } from 'node:util';\nclass A { x = 1; }\nclass B { x = 1; }\nexport function f(): boolean { return isDeepStrictEqual(new A(), new B()); }",
       /instances of different classes/u],
   ]);
+});
+
+test('util.callbackify calls back from process.nextTick as Node.js does', async t => {
+  await matchesNode(t, `import { callbackify } from 'node:util';
+import * as util from 'util';
+const log: string[] = [];
+async function add(a: number, b: number): Promise<number> { if (a < 0) throw new Error('negative'); if (a > 100) throw 'too big'; return a + b; }
+async function nothing(): Promise<void> { log.push('nothing ran'); }
+async function fails(): Promise<void> { throw new TypeError('bad'); }
+const addCb = callbackify(add);
+function start(): void {
+  addCb(-1, 2, (err: NodeJS.ErrnoException | null, r?: number): void => { log.push(\`\${err === null ? 'null' : err.message} \${String(r)}\`); });
+  addCb(1000, 2, (err: NodeJS.ErrnoException | null, r?: number): void => { log.push(\`\${err === null ? 'null' : String(err)} \${String(r)}\`); });
+  util.callbackify(add)(1, 2, (err: Error | null, r: number | undefined) => { log.push(\`\${err === null} \${String(r)}\`); });
+  callbackify(nothing)((err: Error | null) => { log.push(\`void \${err === null}\`); });
+  callbackify(fails)((err: Error | null) => { log.push(\`fails \${err === null ? '' : err.name + ' ' + err.message}\`); });
+  Promise.resolve().then(() => log.push('micro'));
+  process.nextTick(() => log.push('tick'));
+  log.push('sync');
+}
+export async function run(): Promise<string> {
+  setTimeout(() => { start(); }, 0);
+  await new Promise<void>(resolve => setTimeout(resolve, 20));
+  return log.join('|');
+}
+`);
+});
+
+test('util.inherits of classes is class B extends A', async t => {
+  await matchesNode(t, `import util, { inherits, inspect } from 'node:util';
+class Animal {
+  speak(): string { return \`\${this.describe()} makes a sound\`; }
+  describe(): string { return 'an animal'; }
+}
+class Dog {
+  name: string;
+  constructor(name: string) { this.name = name; }
+  describe(): string { return \`the dog \${this.name}\`; }
+}
+class Plain { tag = 1; }
+inherits(Dog, Animal);
+util.inherits(Plain, Animal);
+function speakOf(x: Dog): string { if (x instanceof Animal) return x.speak(); return 'none'; }
+export function run(): string {
+  const d = new Dog('rex');
+  const p = new Plain();
+  return [String(d instanceof Animal), String(p instanceof Animal), speakOf(d), inspect(d), inspect(p), String(p instanceof Plain)].join('|');
+}
+`);
+});
+
+test('util.inspect and console output of unions holding objects', async t => {
+  await matchesNode(t, `import { inspect } from 'node:util';
+class Point { constructor(public x: number, public y: number) {} }
+class Cat { name = 'tom'; lives = 9; }
+function pick(n: number): string | number[] { return n > 1 ? [n, n + 1] : 'one'; }
+function shape(n: number): Point | Cat { return n > 1 ? new Point(n, 2) : new Cat(); }
+function opt(n: number): Point | string | undefined { return n > 2 ? undefined : n > 1 ? new Point(1, n) : 'str'; }
+function dt(n: number): Date | number { return n > 1 ? new Date(0) : n; }
+function by(n: number): Uint8Array | string { return n > 1 ? new Uint8Array([1, 2, n]) : 'x'; }
+export function inspected(): string {
+  const parts: string[] = [];
+  for (const n of [1, 2, 3]) {
+    parts.push(inspect(pick(n)), inspect(shape(n)), inspect(opt(n)), inspect(dt(n)), inspect(by(n)));
+    const list: (string | number[])[] = [pick(n), pick(n + 1)];
+    parts.push(inspect(list), inspect({ a: pick(n), b: shape(n) }), inspect(list, { compact: false }));
+  }
+  return parts.join('\\n');
+}
+export function logged(): string {
+  for (const n of [1, 2]) { const a = pick(n); const b = shape(n); const c = opt(n); console.log(a, b, 'x', c); }
+  const p2 = pick(2); const p1 = pick(1); console.log('%s and %o', p2, p1);
+  return 'ok';
+}
+`);
+});
+
+test('util.callbackify panics on a falsy rejection, which Node.js wraps in an error compiled code does not make', async t => {
+  for (const [label, reason] of [['zero', '0'], ['a bigint zero', '0n'], ['undefined', 'undefined']]) {
+    await t.test(label, () => {
+      const space = workspace(t);
+      space.write('entry.ts', `import { callbackify } from 'node:util';
+async function fails(): Promise<number> { throw ${reason}; }
+export async function run(): Promise<string> {
+  callbackify(fails)((err: Error | null, result?: number) => { console.log(err === null, result); });
+  await new Promise<void>(resolve => setTimeout(resolve, 5));
+  return 'done';
+}
+`);
+      success(space.compile());
+      const result = runRust(space.read('generated.rs'), dependencies(space), ['run'], space.root);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /util\.callbackify: a promise rejected with a falsy value/u);
+    });
+  }
 });

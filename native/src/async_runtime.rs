@@ -1546,6 +1546,12 @@ pub mod __tsr_async {
         }
     }
 
+    /// Where Node.js would do something compiled code does not reproduce (src/node-util.mjs
+    /// writes the call): a panic naming it, rather than a different result.
+    pub fn unsupported(message: &[u16]) {
+        panic!("{}", String::from_utf16_lossy(message));
+    }
+
     /// Node.js's `insert`: appends a timer to the list of its whole-millisecond duration,
     /// making the list if there is none.
     fn insert(id: u64, timeout: f64, start: f64, background: bool, job: Job) {

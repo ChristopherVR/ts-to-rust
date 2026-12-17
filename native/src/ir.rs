@@ -106,8 +106,12 @@ pub(crate) enum InspectShape {
     Bigint,
     Symbol,
     Date,
-    /// A union of primitives.
-    Union,
+    /// A union: of primitives (no `members`), or holding objects, each member (in the union
+    /// type's order) shown by its own shape.
+    Union {
+        #[serde(default)]
+        members: Vec<InspectShape>,
+    },
     /// A typed array, by its constructor's name.
     Typed {
         name: String,
