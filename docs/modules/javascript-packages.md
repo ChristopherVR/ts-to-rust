@@ -335,7 +335,7 @@ What a function may change (used to prove an index stays in bounds) is the union
 
 ## Step 4: lowering
 
-`src/js-emit.mjs` lowers each reachable declaration to a typed TypeScript module. Declarations are tree-shaken from the names the program imports, and class members by name: a member is kept when the program names it, or reachable package code reads, writes or calls a property of that name on a receiver that may be a package object (receivers inferred to be strings, arrays, records or other values do not count), or uses the name as a string.
+`src/js-emit.mjs` lowers each reachable declaration to a typed TypeScript module. Declarations are tree-shaken from the names the program imports, and class members by name: a member is kept when the program names it, or reachable package code reads, writes or calls a property of that name on a receiver that may be a package object (receivers inferred to be strings, arrays, records or other values do not count), or uses the name as a string. A method that only the program's names keep (a program function or record field that happens to share its name) and that no call of the package or the program passes anything is left out: nothing could type its parameters.
 
 Constructor functions become `class` declarations with typed fields and members; a derived constructor function that never calls its base constructor passes a flag (`super(undefined, ..., true)`) that skips the base body, as JavaScript never runs it; a chain of such constructors skips every base.
 

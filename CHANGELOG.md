@@ -19,6 +19,10 @@ release workflow uses it as the GitHub release notes.
   that may be `undefined` (xpath's `nodeAt(this.nodes, this.iteratorIndex)`, fields a
   constructor sets only for some results) reads `undefined` for the missing index, as an array
   that is always present already did, instead of failing with "no evidence".
+- Compiled JavaScript packages: a class method that only a same-named program function or record
+  field keeps, and that no package or program call reaches (xmldom's
+  `ElementAttributes.getLocalName` in a program with its own `getLocalName`), is left out
+  instead of failing with "cannot infer the type of parameter i: no evidence".
 - Classes extending `Map` and `Set` can be generic (`class DefaultMap<K, V> extends Map<K, V>`),
   narrow `get`'s result (a default map), use the ES2025 Set methods and `forEach`'s thisArg with
   arrow callbacks, and are recognized by `instanceof Map` in other modules. Classes can extend

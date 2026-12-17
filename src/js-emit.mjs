@@ -399,7 +399,13 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   const usedConstructors = new Set();
   const queue = [];
   const names = memberNames === undefined ? undefined : new Set(memberNames);
+  // The member names reachable package code uses (`names` also holds the program's).
+  const packageNames = new Set();
   function liveMember(key, member) {
+    // A method only the program's names keep (a program function or record field of the same
+    // name) that no call passes anything has nothing to type its parameters with: nothing in
+    // the package calls it, and a program call would have given evidence.
+    if (names?.has(key) && !packageNames.has(key) && member?.fn && member.kind === 'method' && types.neverCalled(member.fn)) return false;
     if (!names || names.has(key)) return true;
     if (!member?.fn) return false;
     const copies = types.consumerCopies(member.fn)?.copies ?? types.methodCopies(member.fn);
@@ -436,7 +442,13 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   // A member name is used by a property access whose receiver may be a package object, or by
   // a string literal (a computed key).
   function use(name) {
-    if (!names || names.has(name)) return;
+    if (!names) return;
+    if (!packageNames.has(name)) {
+      packageNames.add(name);
+      // A program name that package code uses too keeps the methods liveMember left out.
+      if (names.has(name)) for (const declaration of reachable) if (declaration.kind === 'class') queue.push(declaration);
+    }
+    if (names.has(name)) return;
     names.add(name);
     // A newly used name makes the members of that name in reachable classes live.
     for (const declaration of reachable) if (declaration.kind === 'class') queue.push(declaration);

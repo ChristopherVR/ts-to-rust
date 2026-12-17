@@ -429,6 +429,34 @@ test('an element read of a maybe-undefined array at a maybe-undefined index matc
   ['--compile-package', 'results']);
 });
 
+// xmldom's ElementAttributes.getLocalName(i), which nothing calls, while the program has a
+// function and a record field named getLocalName: the method is left out.
+test('a method only a program name of the same name keeps, and nothing calls, is left out', async t => {
+  await matchesNode(t, [{ attrs: {
+    'package.json': JSON.stringify({ name: 'attrs', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function names(list: string[]): string;',
+    'index.js': `
+      function Attrs() {}
+      Attrs.prototype = {
+        add: function (q) { this[this.length++] = { qName: q }; },
+        length: 0,
+        getLocalName: function (i) { return this[i].localName; },
+        getQName: function (i) { return this[i].qName; },
+      };
+      exports.names = function (list) {
+        var a = new Attrs();
+        for (var i = 0; i < list.length; i++) a.add(list[i]);
+        var out = '';
+        for (var j = 0; j < a.length; j++) out += a.getQName(j) + ';';
+        return out;
+      };`,
+  } }], `import { names } from 'attrs';
+function getLocalName(name: string): string { return name.slice(name.indexOf(':') + 1); }
+const deps = { getLocalName };
+export function main(): string { return names(['a:x', 'b:y']).split(';').map(name => deps.getLocalName(name)).join(','); }`,
+  ['--compile-package', 'attrs']);
+});
+
 test('package locals can change between instances and primitives and update missing counters', async t => {
   await matchesNode(t, [{ values: {
     'package.json': JSON.stringify({ name: 'values', main: 'index.js', types: 'index.d.ts' }),

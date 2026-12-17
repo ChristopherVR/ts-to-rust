@@ -7190,6 +7190,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const left = shuffledElse.get(nodeId(prologue.statement) + s) ?? [];
       return left.length === 1 && isEmpty(left[0]) ? left[0] : undefined;
     },
+    // Whether no call of the package or the program passes `fn` anything, not even a missing
+    // argument: its parameters have no source and no evidence in any copy.
+    neverCalled: fn => fn.parameters.length > 0 && fn.parameters.every(parameter => {
+      const prefix = 'sym:' + nodeId(parameter);
+      const ids = new Set([...slotOf].filter(([key]) => key === prefix || key.startsWith(prefix + '@')).map(([, id]) => find(id)));
+      return [...ids].every(id => !read(id).length) && !argumentSources.some(([id]) => ids.has(find(id)));
+    }),
     // The parameters an argument node flows into (in any copy).
     argumentTargets: node => [...new Set(argumentSources.filter(([, source]) => source === node)
       .map(([id]) => slotParameter.get(id)).filter(Boolean))],
