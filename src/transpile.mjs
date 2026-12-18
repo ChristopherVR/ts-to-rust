@@ -943,6 +943,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Async functions and promises (see src/promises.mjs).
   const implicitReasons = [];
   const promises = createPromiseLowering({
+    boxCopy: (value, type, node) => boxCopy(value, type, node), dynamicPrimitive: type => dynamic.unboxable(type),
     ownedType, notePrimitiveReason, optionalOf,
     resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
     unionAt, unionType, unionPrimitives: UNION_PRIMITIVES, fnOf, funcOf, fnFromFunc, condition: (node, locals) => condition(node, locals),
@@ -2968,6 +2969,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const bind = value.ir?.kind !== 'variable';
     const name = bind ? '__tsr_rec' + chainCount++ : undefined;
     const held = name ? { kind: 'variable', name } : value.ir;
+    // The new record lists its properties in the order of the one it stands for.
+    orderFacts(recordOf(dst)).includes.add(recordOf(value.type));
     const present = new Set();
     const fields = dstFields.map(field => {
       const match = srcFields.find(candidate => candidate.name === field.name);
@@ -9620,13 +9623,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     visit(type);
     return nested;
   }
-  function boxRecords(value, node) {
-    const table = indexedRecords.get(recordOf(value.type));
-    const bare = stripAssertions(node);
-    if (nestedSymbolIndex(value.type, node)) shareIndexedLiteral(bare, true);
-    if (table && sharedRecordOf(value.type)) shareIndexedLiteral(bare);
-    if (!holdsRecords(value.type)) return undefined;
-    const shape = jsonShape(checker.getTypeAtLocation(node), value.type, node);
+  // The shape of a record (or an array of records) that becomes a dynamic value.
+  function boxedShape(irType, type, node, table) {
+    const shape = jsonShape(type, irType, node);
     const seen = new Set();
     (function check(part) {
       if (['number', 'bool', 'text', 'union', 'dyn'].includes(part.t)) return;
@@ -9642,6 +9641,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       fail(node, `a record holding ${part.t === 'tuple' ? 'a tuple' : part.t === 'dict' ? 'a dictionary' : 'this value'} cannot become a dynamically typed value`);
     })(shape);
+    return shape;
+  }
+  // A dynamic copy of a value of the checked type `type`, which stays in use: the caller has
+  // proved that the program cannot tell the copy from the value (src/any-callbacks.mjs).
+  function boxCopy(value, type, node) {
+    if (isCollection(value.type) && value.ir.kind === 'variable') value = { type: value.type, ir: { kind: 'move', name: value.ir.name } };
+    if (!holdsRecords(value.type)) {
+      if (!dynamic.boxable(value.type)) return undefined;
+      const part = flag => (type.isUnion() ? type.types : [type]).some(member => member.flags & flag);
+      const empty = value.type === 'nullunit' || definedOf(value.type) && part(ts.TypeFlags.Null) && !part(ts.TypeFlags.Undefined | ts.TypeFlags.Void);
+      return { kind: 'dyn', op: 'box', args: [value.ir], ...(empty ? { null: true } : {}) };
+    }
+    const shape = boxedShape(value.type, type, node);
+    return { kind: 'dyn', op: 'box', args: [value.ir], shape, ...(shape.null ? { null: true } : {}) };
+  }
+  function boxRecords(value, node) {
+    const table = indexedRecords.get(recordOf(value.type));
+    const bare = stripAssertions(node);
+    if (nestedSymbolIndex(value.type, node)) shareIndexedLiteral(bare, true);
+    if (table && sharedRecordOf(value.type)) shareIndexedLiteral(bare);
+    if (!holdsRecords(value.type)) return undefined;
+    const shape = boxedShape(value.type, checker.getTypeAtLocation(node), node, table);
     if (elementOf(value.type)) value = owned(value, node);
     else if (value.ir.kind === 'variable') movedRecord(bare, node, table);
     else if (!ts.isObjectLiteralExpression(bare) && !ts.isCallExpression(bare) && !ts.isNewExpression(bare)) {
@@ -9681,7 +9702,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: DYN, ir: { kind: 'bind', name, value: value.ir,
         then: { kind: 'dyn', op: 'box', args: [input.ir, copySymbolMap(table, input)], shape, null: nullable } } };
     }
-    return { type: DYN, ir: { kind: 'dyn', op: 'box', args: [value.ir], shape } };
+    return { type: DYN, ir: { kind: 'dyn', op: 'box', args: [value.ir], shape, ...(shape.null ? { null: true } : {}) } };
   }
   // A record local at its last use, declared in this function outside any loop around the use.
   function movedRecord(identifier, node, table) {

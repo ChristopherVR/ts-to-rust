@@ -7,6 +7,7 @@
 // of what they capture, which is exact only when nothing changes those locals, so captures of
 // locals that change anywhere in the enclosing function fail closed.
 import ts from 'typescript';
+import { createAnyCallbacks } from './any-callbacks.mjs';
 
 const K = ts.SyntaxKind;
 const promisedOf = type => /^promise<(.*)>$/u.exec(type ?? '')?.[1];
@@ -43,6 +44,8 @@ export function createPromiseLowering(ctx) {
     const symbol = type?.getSymbol?.() ?? type?.symbol;
     return symbol?.name === 'Promise' && libraryDeclared(symbol);
   }
+
+  const anyCallbacks = createAnyCallbacks({ checker, builtin: ctx.builtin, isPromiseType });
 
   // A non-callable data field named "then" is an ordinary value.
   function isThenable(type) {
@@ -588,6 +591,32 @@ export function createPromiseLowering(ctx) {
     return signature && checker.getReturnTypeOfSignature(signature);
   }
 
+  // The dynamic value a callback's parameter typed `any` holds.
+  function anyValue(fnNode, param, value, what) {
+    const received = anyCallbacks.receivedType(fnNode);
+    const refuse = reason => fail(param, `${what} parameter typed any cannot hold this value`
+      + `${received ? ' (' + checker.typeToString(received.type) + ')' : ''}: ${reason}; annotate the parameter with the value's type`);
+    if (!received) {
+      if (!ctx.dynamicPrimitive(value.type) || ctx.definedOf(value.type)) refuse('only strings, numbers and booleans can be read as any here');
+      return ctx.coerce(value, 'dyn', param);
+    }
+    let boxed;
+    try {
+      boxed = ctx.boxCopy(value, received.type, param);
+    } catch (error) {
+      // An error with details of its own asks for another lowering.
+      if (Object.keys(error).length) throw error;
+    }
+    if (!boxed) {
+      refuse('only strings, numbers, booleans, and records and arrays of them that the program does not share and change can be read as any');
+    }
+    if (!ctx.dynamicPrimitive(value.type)) {
+      const problem = anyCallbacks.copyProblem(fnNode, param, received);
+      if (problem) refuse(`the callback ${problem}, and JavaScript would share the object`);
+    }
+    return boxed;
+  }
+
   // A callback that runs later: `{ kind: 'detached', params, result, body }`. `params` are the
   // value types it receives ('error' for a rejection reason); `result` what it returns, or
   // `adoptAs` (a promise type) when it returns promises.
@@ -638,7 +667,7 @@ export function createPromiseLowering(ctx) {
         const name = `__tsr_plain_${index}`;
         const bound = ctx.bindLocal(param.name, { type: 'dyn', mutable: false }, scope).name;
         wrapped.push({ kind: 'let', name: bound, type: 'dyn', mutable: false,
-          value: ctx.coerce({ type, ir: { kind: 'variable', name } }, 'dyn', param) });
+          value: anyValue(fnNode, param, { type, ir: { kind: 'variable', name } }, what) });
         return { name, type };
       }
       if (actual !== type) fail(param, `${what} parameter has type ${actual ?? 'unsupported'}, expected ${type}`);
