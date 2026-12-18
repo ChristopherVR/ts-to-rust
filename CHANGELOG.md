@@ -21,6 +21,10 @@ release workflow uses it as the GitHub release notes.
   inside `try`, in one file and through import cycles, and fails at conversion where nothing catches it.
 - Class registries take writes (`registry.M = Other`), keys that vary (`new registry[k]()`) and generic
   classes.
+- Module-level collections can be changed by a function they are passed to, through `for...of` and
+  destructuring, and through a namespace value that may be one of several modules.
+- A collection read from a record, element or entry and stored elsewhere is shared when something
+  changes it, and a module initializer reads other collections as they are when the modules load.
 - `CompressionStream` and `DecompressionStream` report Node.js's queue sizes on Linux and macOS
   (`desiredSize` counts from 64 KiB there, from 16 KiB on Windows).
 - More small forms compile: `this.items.shift()`, `pop()`, `unshift(...)` and `splice(...)` of an

@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 // Record destructuring, nested optional reads narrowed by a type predicate, and Math.min/max
 // over a spread array (a fold with JavaScript's NaN and signed-zero rules).
@@ -38,11 +38,4 @@ export function run(): string {
 
 test('record destructuring and Math extrema over spreads match JavaScript', async t => {
   await compareStrings(t, SOURCE, ['run']);
-});
-
-test('destructuring a collection field fails closed', async t => {
-  await rejects(t, [
-    ['changing a destructured array', 'interface R { xs: number[] }\n'
-      + 'export function f(r: R): number { const { xs } = r; xs.push(1); return xs.length; }', /array read from a record cannot change/u],
-  ]);
 });

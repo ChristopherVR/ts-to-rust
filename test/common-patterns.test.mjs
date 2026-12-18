@@ -275,13 +275,6 @@ export function whileCondition(): string {
 
 test('the patterns above outside their exact subset fail at conversion', async t => {
   await rejects(t, [
-    ['a collection of a temporary record changed', `interface Bag { items: number[] }
-function make(): Bag { return { items: [1] }; }
-export function f(): number {
-  const { items } = make();
-  items.push(2);
-  return items.length;
-}`, /a collection destructured from a record cannot change/],
     ['an existing array destructured as a conditional value', `export function f(xs: number[], flag: boolean): number {
   let a: number | undefined = 0, b: number | undefined = 0;
   const n = flag && ([a, b] = xs).length;

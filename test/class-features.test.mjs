@@ -514,7 +514,6 @@ test('class features fail closed where they would differ from JavaScript', t => 
     ['export function f(k: number): number { let t = 0; for (let j = 0; j < k; j++) { const C = class { x(): number { return j; } }; j++; t += new C().x(); } return t; }', /class expressions are unsupported/u],
     ['let C = class { x = 1; };\nexport function f(): number { C = class { x = 2; }; return new C().x; }', /unsupported module state type/u],
     ['class C { static #v = 1; static get n(): number { return C.#v; } static set n(x: number) { C.#v = x; } }\nexport function f(): number { C.n += 2; return C.n; }', /compound assignment through an accessor is unsupported/u],
-    ['type Bump = (xs: number[]) => void;\nclass B { bump: Bump | undefined; }\nexport function f(): number { const b = new B(); b.bump = xs => { xs.push(1); }; const a: number[] = []; b.bump?.(a); return a.length; }', /array parameters are borrowed read-only/u],
     ['class E { t = 1; }\ntype N = E | string;\nfunction g(n: N): string { return String(n); }\nexport function f(): string { return g(new E()); }', /converting a union with an object member to a string is unsupported/u],
   ]) {
     write('entry.ts', source);

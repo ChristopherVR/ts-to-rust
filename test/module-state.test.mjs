@@ -310,18 +310,8 @@ test('mutable module state fails closed where sharing or timing would differ', a
       + 'export function f(): Uint8Array { T[0]!++; return T; }', /can only be read by element or length/u],
     ['an initializer reaching state', 'let n = 0;\nfunction next(): number { n += 1; return n; }\n'
       + 'const A = [next()];\nexport function f(): number { return A[0]! + n; }', /module initializer that uses mutable module state/u],
-    ['iterating a collection a call changes', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
-      + 'export function f(): number { log("a"); for (const e of events) log(e); return events.length; }', /surrounding statement may change/u],
-    ['iterating across a sort', 'const events = ["b", "a"];\nfunction reorder(): void { events.sort(); }\n'
-      + 'export function f(): string { let s = ""; for (const e of events) { s += e; reorder(); } return s; }', /surrounding statement may change/u],
     ['an array write that might create holes in a caught block', 'const xs = [1];\n'
       + 'export function f(i: number): void { try { xs[i] = 2; } catch {} }', /array element write inside a try|an element write whose index may be past the end|needs an element write whose index is an integer from 0/u],
-    ['iterating across a postfix update', 'const xs = [1, 2];\nfunction g(): void { xs[1]!++; }\n'
-      + 'export function f(): number { let n = 0; for (const x of xs) { n += x; g(); } return n; }', /surrounding statement may change/u],
-    ['iterating across a compound update', 'const xs = [1, 2];\nfunction g(): void { xs[1]! **= 2; }\n'
-      + 'export function f(): number { let n = 0; for (const x of xs) { n += x; g(); } return n; }', /surrounding statement may change/u],
-    ['iterating a module collection across await', 'const events: string[] = [];\nfunction log(e: string): void { events.push(e); }\n'
-      + 'export async function f(): Promise<number> { log("a"); let n = 0; for (const e of events) { n += e.length; await 0; } return n; }', /surrounding statement awaits/u],
     ['reassigning a typed array', 'let T = new Uint32Array(2);\nexport function f(): number { T = new Uint32Array(1); return T.length; }',
       /a typed array constant cannot be reassigned/u],
   ]);

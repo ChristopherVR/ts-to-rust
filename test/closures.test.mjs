@@ -234,7 +234,6 @@ test('function values fail closed where Rust would differ from JavaScript', t =>
     [apply + 'export function entry(): number { let n = 0; return apply(n, () => n++); }', /another argument that uses it/u],
     ['function run(f: (x?: number) => number): number { return f(); }\nexport function entry(): number { return run((...xs) => xs.length); }', /cannot gather an optional parameter/u],
     ['function id<T>(x: T): T { return x; }\nfunction run(f: (x: number) => number): number { return f(1); }\nexport function entry(): number { return run(id); }', /generic function cannot be used as a value/u],
-    ['function run(f: (xs: number[]) => void): void { f([1]); }\nexport function entry(): number { run(xs => { xs.push(2); }); return 1; }', /borrowed read-only/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

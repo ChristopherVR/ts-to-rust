@@ -1,7 +1,7 @@
 // Module-level collections changed through another name: JavaScript has one collection, so the
 // change must reach the module's own (a copy would silently keep the old contents).
 import test from 'node:test';
-import { compareAwaited, compareStrings, rejects } from './support/compare.mjs';
+import { compareAwaited, compareStrings } from './support/compare.mjs';
 
 const modules = {
   'a.ts': `
@@ -92,10 +92,3 @@ export function f(): string {
 }
 `, ['f'], modules);
 });
-
-test('module collections a function changes as its parameter fail at conversion', t => rejects(t, [
-  ['a parameter', `const list = ['a'];
-function add(v: string[]): void { v.push('p'); }
-export function f(): string { add(list); return list.join(); }
-`, /needs a local \(or a parameter it may change\)/u],
-]));
