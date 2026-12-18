@@ -28329,7 +28329,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           : { kind: 'variable', name: entry.name } });
     });
     for (const { pattern, entry } of unpacked) rebound.push(...destructure(pattern, entry, undefined, locals));
-    if (implementation.name?.text.startsWith('__tsr_deep_equal_')) {
+    if (implementation.name?.text?.startsWith('__tsr_deep_equal_')) {
       for (const param of params) {
         const type = definedOf(param.type) ?? nullishOf(param.type) ?? param.type;
         if (recordOf(type) && !sharedRecordOf(type)) comparedRecords.set(type, implementation);
