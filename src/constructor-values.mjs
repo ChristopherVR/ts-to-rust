@@ -325,6 +325,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
       object = { info, family, instance, typeArguments, className: fresh(info.ref ?? info.name), name: fresh(`__tsr_${info.ref ?? info.name}`) };
       objects.set(key, object);
     }
+    if (ts.findAncestor(site, ancestor => ancestor === info.node)) object.usedInside = true;
     return object;
   };
   const instanceParts = type => type.isUnion() ? type.types : [type];
@@ -760,9 +761,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
       use(file, object);
       let name = object.name;
       if (family === 'registry') {
-        if (!info.local && info.file === file && runsStaticCode(info.node) && ts.findAncestor(node, ts.isFunctionLike)) {
-          fail(node, `an object literal holding the class ${info.name} in a function, where ${info.name} has static initializers that run code, is unsupported (make the object in a module-level const)`);
-        }
+        (object.literals ??= []).push(node);
         use(file, target);
         name += ` as ${target.name}`;
       }
@@ -973,14 +972,27 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     if (object.inline) continue;
     const text = objectText(object, object.info.local ? '' : exported(object));
     if (object.info.local) put(object.info.file, '\n' + text, object.info.statement.end, 0, object.info.node);
-    else if (runsStaticCode(object.info.node)) put(object.home, text, undefined, 0, object.info.node);
     else {
+      const { name, node, file } = object.info;
+      const early = object.usedInside && runsStaticCode(node);
+      // The static code of a class may call a function making such a literal before the class
+      // is initialized for code outside it, which JavaScript answers with a ReferenceError.
+      const literal = runsStaticCode(node) && object.literals?.find(site => ts.findAncestor(site, ts.isFunctionLike)
+        && !ts.findAncestor(site, ancestor => ancestor === node) && (early ? loads(file, site.getSourceFile()) : site.getSourceFile() === file));
+      if (literal) fail(literal, `an object literal holding the class ${name} in a function, where ${name} has static initializers that run code, is unsupported (make the object in a module-level const)`);
+      if (early) {
+        // The class's own static code uses the object.
+        put(object.home, text, undefined, 0, node);
+        continue;
+      }
       // The object is made once the class declaration has run, so code running before it (a
-      // function called earlier in the module) finds neither, as in JavaScript.
+      // function called earlier in the module) finds neither, as in JavaScript. Exported by a
+      // list, it stays a local of the module the compile-time load runs, with its TDZ.
       const split = text.lastIndexOf('\n');
-      put(object.home, text.slice(0, split), undefined, 0, object.info.node);
-      put(object.home, text.slice(split), moduleStatement(object.info.node).end, 0, object.info.node);
-      made.set(object.home, (made.get(object.home) ?? '') + text.slice(split));
+      const constant = text.slice(split).replace('\nexport const', '\nconst') + (exported(object) && ` export { ${object.name} };`);
+      put(object.home, text.slice(0, split), undefined, 0, node);
+      put(object.home, constant, moduleStatement(node).end, 0, node);
+      made.set(object.home, (made.get(object.home) ?? '') + constant);
     }
   }
   // Imports of the generated names other modules use.
@@ -1028,6 +1040,12 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     visit(entry && files.has(entry) ? entry : [...files][0]);
     for (const file of files) visit(file);
     return order;
+  }
+  // Whether running module `file` first runs `target` (or is running it).
+  function loads(file, target, seen = new Set()) {
+    if (file === target) return true;
+    seen.add(file);
+    return runtimeImports(file).some(next => !seen.has(next) && loads(next, target, seen));
   }
   function runtimeImports(file) {
     const values = new Set();
@@ -1178,7 +1196,8 @@ function moduleStatement(node) {
 }
 
 // Whether declaring class `node` runs code that may use the class itself (static initializers
-// other than literals, static blocks, decorators).
+// other than literals, static blocks, decorators). Code outside the class sees the class only
+// after that, as in JavaScript, where the outer binding is initialized last.
 function runsStaticCode(node) {
   const plain = value => ts.isLiteralExpression(value) || ts.isArrayLiteralExpression(value) && value.elements.every(plain)
     || ts.isNewExpression(value) && ts.isIdentifier(value.expression) && ['Map', 'Set', 'WeakMap', 'WeakSet'].includes(value.expression.text) && !value.arguments?.length

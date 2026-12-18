@@ -523,7 +523,21 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       }
       return symbol;
     };
-    const tdz = (node, from) => fail(node, `module initialization reads ${node.text} from ${from}, which is part of an import cycle and may not be initialized yet (a TDZ ReferenceError in JavaScript: Node.js evaluates it after this module); cyclic imports are supported when only functions use them or the module read is evaluated first`);
+    // The object standing for a class used as a value (src/constructor-values.mjs): named as the class.
+    const shown = node => node.text.replace(/^__tsr_(.+)_\d+$/u, '$1');
+    const isClassValue = declaration => ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)
+      && /^__tsr_.+_\d+$/u.test(declaration.name.text) && Boolean(declaration.initializer && ts.isNewExpression(declaration.initializer));
+    // The module's own class values, reached while it loads through functions (of other modules
+    // of the cycle) before their class is declared. The class's own code may use it earlier.
+    let current;
+    const early = (node, declaration) => {
+      if (!isClassValue(declaration)) return;
+      const declared = module.statements.find(statement => ts.isClassDeclaration(statement) && statement.name?.text === shown(node)) ?? declaration;
+      if (declared.pos >= current.pos && !ts.findAncestor(node, ancestor => ancestor === declared)) {
+        fail(node, `module initialization may use the class ${shown(node)} as a value before its declaration in ${name(module)} has run (a TDZ ReferenceError in JavaScript), through modules that import each other; declare the class before the code that runs while the module loads`);
+      }
+    };
+    const tdz = (node, from) => fail(node, `module initialization reads ${shown(node)} from ${from}, which is part of an import cycle and may not be initialized yet (a TDZ ReferenceError in JavaScript: Node.js evaluates it after this module); cyclic imports are supported when only functions use them or the module read is evaluated first`);
     const follow = declaration => {
       if (seen.has(declaration)) return;
       if (ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration)
@@ -536,7 +550,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     function read(node, declaration) {
       const owner = declaration.getSourceFile();
       if (owner === module || !numbers.has(owner)) {
-        if (owner === module) follow(declaration);
+        if (owner === module) {
+          early(node, declaration);
+          follow(declaration);
+        }
         return;
       }
       if (ts.isFunctionDeclaration(declaration)) follow(declaration);
@@ -562,8 +579,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
           const owner = declaration.getSourceFile();
           // The module's own functions and classes run (or are defined) with this code; in
           // another module's function this load runs, its module bindings must be initialized.
-          if (owner === module) follow(declaration);
-          else if (position && numbers.has(owner) && isModuleBinding(declaration)) read(node, declaration);
+          if (owner === module) {
+            early(node, declaration);
+            follow(declaration);
+          } else if (position && numbers.has(owner) && isModuleBinding(declaration)) read(node, declaration);
         }
         return;
       }
@@ -572,10 +591,12 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     for (const statement of module.statements) {
       if (ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement) || ts.isExportDeclaration(statement)
           || ts.isFunctionDeclaration(statement) || typeOnlyStatement(statement)) continue;
+      current = statement;
       if (ts.isVariableStatement(statement)) {
         for (const declaration of statement.declarationList.declarations) {
           const init = declaration.initializer;
-          if (init && !(ts.isArrowFunction(init) || ts.isFunctionExpression(init))) scan(init);
+          // Making the object standing for a class runs none of the class's code.
+          if (init && !(ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && !isClassValue(declaration)) scan(init);
         }
         continue;
       }

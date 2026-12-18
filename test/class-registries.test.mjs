@@ -1,7 +1,9 @@
 // Classes constructed through a property of an object literal (`const registry = { M }`,
 // `new registry.M()`) whose type TypeScript infers, each compared with Node.js.
+import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { build } from 'esbuild';
+import { compareStrings, rejects, success, workspace } from './support/compare.mjs';
 
 const CLASSES = `
 class M {
@@ -150,3 +152,68 @@ function make() { return { Late }; }
 class Late { static all: Late[] = [new Late()]; hi(): string { return 'late'; } }
 export function f(): string { return new registry.Late().hi(); }`, /static initializers that run code, is unsupported/u],
 ], CLASSES));
+
+// Modules importing each other, which Node.js runs as ES modules: a bundle's scopes differ there.
+// entry.ts exports `f(): string`. `rejected`: the conversion error expected, where Node.js
+// throws a ReferenceError (`expected` is what it prints).
+async function inCycle(t, files, expected, rejected) {
+  const { root, run, write, compile } = workspace(t);
+  for (const [path, text] of Object.entries(files)) write(path, text);
+  await build({ absWorkingDir: root, entryPoints: Object.keys(files), outdir: 'esm', format: 'esm', logLevel: 'silent' });
+  write('esm/package.json', '{"type":"module"}');
+  write('esm/run.js', "try { const m = await import('./entry.js'); console.log(m.f()); } catch (e) { console.log('threw ' + e.name); }");
+  assert.equal(success(run(process.execPath, ['esm/run.js'])), expected);
+  const result = compile();
+  if (rejected) {
+    assert.notEqual(result.status, 0, 'expected a conversion error');
+    assert.match(result.stderr, rejected);
+    return;
+  }
+  success(result);
+  write('main.rs', `#[allow(dead_code, unused_imports)]
+mod generated;
+trait Show { fn show(self) -> String; }
+impl Show for Vec<u16> { fn show(self) -> String { String::from_utf16_lossy(&self) } }
+impl<E> Show for Result<Vec<u16>, E> { fn show(self) -> String { match self { Ok(units) => units.show(), Err(_) => String::from("<error>") } } }
+fn main() { println!("{}", generated::f().show()); }
+`);
+  const executable = process.platform === 'win32' ? 'main.exe' : './main';
+  success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
+  assert.equal(success(run(process.platform === 'win32' ? `${root}/main.exe` : executable, [])), expected);
+}
+
+const CYCLE_ENTRY = "import { out } from './a.js';\nexport function f(): string { return out(); }\n";
+const EARLY = /module initialization may use the class M as a value before its declaration in a\.ts has run/u;
+const CYCLIC = /module initialization reads M from a\.ts, which is part of an import cycle/u;
+// The class, without code in its static initializers and with it.
+for (const [kind, member] of [['without static code', ''], ['with static code', 'static all: M[] = [new M()]; ']]) {
+  const M = `export class M { ${member}hi(): string { return 'a'; } }\n`;
+  const OUT = 'export function out(): string { return early + attempt(); }\n';
+  // Inferred (a registry) and with an explicit constructor type.
+  for (const [form, type] of [['registry', ''], ['explicit type', ': { M: new () => M }']]) {
+    const ATTEMPT = `import { M } from './a.js';
+export function attempt(): string {
+  let s = '';
+  try { const r${type} = { M: M }; s = new r.M().hi(); } catch (e) { s = (e as Error).name; }
+  return s;
+}
+`;
+    test(`import cycles: ${form} of a class ${kind}`, t => Promise.all([
+      t.test('a literal made by a function called before the class', child => inCycle(child, { 'entry.ts': CYCLE_ENTRY,
+        'a.ts': `import { attempt } from './b.js';\nconst early = attempt();\n${M}${OUT}`, 'b.ts': ATTEMPT }, 'ReferenceErrora', EARLY)),
+      t.test('a literal kept from before the class', child => inCycle(child, { 'entry.ts': CYCLE_ENTRY,
+        'a.ts': `import { make } from './b.js';\nconst r = make();\n${M}export function out(): string { return new r.M().hi(); }\n`,
+        'b.ts': `import { M } from './a.js';\nexport function make()${type} { return { M: M }; }\n` }, 'threw ReferenceError', EARLY)),
+      t.test('a registry of a module running before the class', child => inCycle(child, { 'entry.ts': CYCLE_ENTRY,
+        'a.ts': `import { g } from './b.js';\n${M}export function out(): string { return g(); }\n`,
+        'b.ts': `import { M } from './a.js';\nconst registry${type} = { M: M };\nexport function g(): string { return new registry.M().hi(); }\n` },
+      'threw ReferenceError', CYCLIC)),
+      t.test('a literal made after the class', child => inCycle(child, { 'entry.ts': CYCLE_ENTRY,
+        'a.ts': `import { attempt } from './b.js';\n${M}const early = attempt();\n${OUT}`, 'b.ts': ATTEMPT }, 'aa')),
+      t.test('a registry of a module running after the class', child => inCycle(child, {
+        'entry.ts': "import { g } from './b.js';\nimport { useA } from './a.js';\nexport function f(): string { return useA() + g(); }\n",
+        'a.ts': `import { g } from './b.js';\n${M}export function useA(): string { return g(); }\n`,
+        'b.ts': `import { M } from './a.js';\nconst registry${type} = { M: M };\nexport function g(): string { return new registry.M().hi(); }\n` }, 'aa')),
+    ]));
+  }
+}

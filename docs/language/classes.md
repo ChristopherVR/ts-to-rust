@@ -314,6 +314,7 @@ Fail at conversion:
 - A class not extending the instance type. TypeScript can type classes that look alike as one another: `[Dog, Cat]` is `(typeof Dog)[]` when `Cat` has exactly `Dog`'s members, and then `Cat` is not a `Dog`. Declare the constructor type then.
 - Static members read through a union of classes, and assigning a static through a value that may be a class inheriting it (JavaScript would give that class a property of its own).
 - Changing such an object literal where a module-level `const` holds it (`registry.M = Sub`, also through an alias or a function given the object, or `Object.assign`), choosing a class from it by a key that varies (`new registry[key]()`; declare a `Record` type), extending one of its classes (`extends registry.M`), and `InstanceType<typeof registry.M>`. An object literal in a function, holding a class of the same module whose static initializers run code.
+- Modules that import each other, where code that runs before a class's declaration may reach a function using the class as a value (JavaScript throws a `ReferenceError` there). Declare the class before that code.
 - Converting a value between two different constructor types (`typeof Dog` to `new (name: string) => Animal`), since each is a different object standing for the class.
 
 ### Decorators on local classes
