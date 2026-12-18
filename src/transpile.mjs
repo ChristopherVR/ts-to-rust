@@ -622,9 +622,34 @@ function failShared(node, kind, message) {
 // unions come from the checker of the operands' types: a package unit has a checker of its own
 // (src/package-units.mjs).
 const rememberingCheckers = new WeakMap();
+//
+// It also reads `void` in a union as `undefined`: `load().catch(() => {})` is a promise of
+// `T | void`, and a function falling off its end returns `undefined`. The one value typed `void`
+// that can be something else, the result of calling a function typed `() => void`, has no
+// conversion to such a union (`undefinedOnly` in src/promises.mjs).
+const voidless = new WeakMap();
+function withoutVoid(type) {
+  const { Void, Undefined } = ts.TypeFlags;
+  // (`void | undefined` is the result of `callback?.()`, which may be anything, as `void` is.)
+  if (!type?.isUnion?.() || !type.checker || !type.types.some(part => part.flags & Void)
+    || type.types.every(part => part.flags & (Void | Undefined))) return type;
+  if (!voidless.has(type)) {
+    const parts = type.types.map(part => part.flags & Void ? type.checker.getUndefinedType() : part);
+    voidless.set(type, type.checker.getUnionType(parts, 1 /* UnionReduction.Literal */));
+  }
+  return voidless.get(type);
+}
 function rememberTypes(checker) {
   if (rememberingCheckers.has(checker)) return rememberingCheckers.get(checker);
-  const typeAtLocation = node => checker.getTypeAtLocation(node);
+  // A variable or property of type `T | void` narrowed to `void` holds `undefined`.
+  const narrowedVoid = (node, type) => type?.flags & ts.TypeFlags.Void
+    && (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
+    && type.checker && withoutVoid(declaredAt(node)) !== declaredAt(node) ? type.checker.getUndefinedType() : type;
+  const declaredAt = node => {
+    const symbol = checker.getSymbolAtLocation(node);
+    return symbol && checker.getTypeOfSymbol(symbol);
+  };
+  const typeAtLocation = node => narrowedVoid(node, withoutVoid(checker.getTypeAtLocation(node)));
   const types = new WeakMap();
   const comparisons = new Set([K.LessThanToken, K.GreaterThanToken, K.LessThanEqualsToken, K.GreaterThanEqualsToken,
     K.EqualsEqualsToken, K.ExclamationEqualsToken, K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken,
@@ -680,10 +705,18 @@ function rememberTypes(checker) {
     return type;
   };
   const getTypeAtLocation = node => node ? typeOf(node) : typeAtLocation(node);
-  // The checker as it is, but for this one question. Its methods do not use `this`; the
+  // The checker as it is, but for these questions. Its methods do not use `this`; the
   // checker of package units (src/package-units.mjs) is a proxy too.
+  const answers = { getTypeAtLocation, getTypeArguments: type => {
+    const types = checker.getTypeArguments(type);
+    return types?.some(part => withoutVoid(part) !== part) ? types.map(withoutVoid) : types;
+  } };
+  for (const name of ['getTypeOfSymbol', 'getTypeOfSymbolAtLocation', 'getContextualType', 'getAwaitedType', 'getReturnTypeOfSignature',
+    'getTypeFromTypeNode', 'getIndexTypeOfType', 'getTypeOfPropertyOfType', 'getPromisedTypeOfPromise']) {
+    answers[name] = (...args) => withoutVoid(checker[name](...args));
+  }
   const remembering = new Proxy(checker, {
-    get: (target, property) => property === 'getTypeAtLocation' ? getTypeAtLocation : target[property],
+    get: (target, property) => Object.hasOwn(answers, property) ? answers[property] : target[property],
   });
   rememberingCheckers.set(checker, remembering);
   return remembering;
@@ -942,7 +975,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   let currentThis;
   // Async functions and promises (see src/promises.mjs).
   const implicitReasons = [];
+  // The members of the program's classes named `name`.
+  const classMembers = name => {
+    const found = [];
+    for (const module of modules.keys()) {
+      (function scan(node) {
+        if (ts.isClassLike(node)) found.push(...node.members.filter(member => member.name?.text === name));
+        ts.forEachChild(node, scan);
+      })(module);
+    }
+    return found;
+  };
   const promises = createPromiseLowering({
+    classMembers,
     boxCopy: (value, type, node) => boxCopy(value, type, node), dynamicPrimitive: type => dynamic.unboxable(type),
     ownedType, notePrimitiveReason, optionalOf,
     resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
@@ -2879,7 +2924,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const collection = elementOf(member) || typedOf(member);
       if (collection && node) value = owned(value, node);
       const name = '__tsr_chain' + chainCount++;
-      value = { type: optionalOf(union.type), ir: { kind: 'optionalchain', input: value.ir, name,
+      value = { type: optionalOf(union.type), checked: value.checked, ir: { kind: 'optionalchain', input: value.ir, name,
         then: { kind: 'union', op: unionWrapOp(member), value: { kind: collection ? 'move' : 'variable', name }, type: union.type } } };
       if (value.type === target) return value.ir;
     }
@@ -2900,7 +2945,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           no: { kind: 'some', value: coerce(inner, optionalOf(union.type), node) } } };
       }
       const type = definedOf(value.type) ? optionalOf(union.type) : union.type;
-      return toNullish({ type, ir: coerce(value, type, node) }, target, node);
+      return toNullish({ type, ir: coerce(value, type, node), checked: value.checked }, target, node);
     }
     if (union && from && !nullishOf(value.type) && !nullishOf(target) && from.type !== union.type
         && (definedOf(target) || !definedOf(value.type))) {
@@ -2933,6 +2978,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A call or void expression can produce undefined after running effects.
     // Keep its evaluation when changing the representation to an empty option.
     if (value.type === 'unit' && value.ir && value.ir !== UNIT && definedOf(target)) {
+      return constantAfter({ kind: 'undefined', type: target, annotated: true }, value.ir);
+    }
+    // `return done()` where a `T | void` is expected, of a function that returns nothing.
+    if (value.type === 'void' && node && (definedOf(target) || nullishOf(target))) {
+      if (!value.ir || value.ir.kind === 'void') return coerce({ type: 'undefined', ir: null }, target, node);
+      if (!ts.isExpression(node) || !promises.undefinedOnly(node)) fail(node, promises.voidValue);
       return constantAfter({ kind: 'undefined', type: target, annotated: true }, value.ir);
     }
     if (value.type === 'unit') value = { type: 'undefined', ir: null };
@@ -3245,7 +3296,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   const UNIT = { kind: 'literal', type: 'unit', value: 'undefined' };
   // A value flowing into `T | null | undefined`. An optional `T | null` or `T | undefined`
-  // keeps the empty value its checked type names.
+  // keeps the empty value its checked type names (`value.checked`, else the type of `node`).
   function toNullish(value, target, node) {
     const inner = nullishOf(target);
     if (value.type === 'undefined') {
@@ -3253,7 +3304,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (value.type === inner) return { kind: 'some', value: { kind: 'some', value: value.ir } };
     if (value.type === optionalOf(inner)) {
-      const declared = checker.getTypeAtLocation(node);
+      const declared = value.checked ?? checker.getTypeAtLocation(node);
       const parts = declared.isUnion() ? declared.types : [declared];
       if (parts.some(part => part.flags & ts.TypeFlags.Null) && !parts.some(part => part.flags & ts.TypeFlags.Undefined)) {
         return { kind: 'some', value: value.ir };
@@ -4119,6 +4170,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const fn = functionType(type);
     if (fn && !toFunc(fn)) return ' (an owned function value cannot change a parameter in place)';
     return '';
+  }
+
+  // Whether a value of type `target` can be `value` as it is.
+  function holdsValue(target, value) {
+    if (!target) return false;
+    return !value.ir || value.type === 'undefined' || value.type === target || definedOf(target) === value.type || nullishOf(target) === value.type
+      || Boolean(definedOf(target)) && definedOf(target) === definedOf(value.type)
+      || Boolean(unionAt(target)?.members.includes(definedOf(value.type) ?? value.type));
+  }
+
+  // The type expected of the value `node` makes. Where an async function returns it or a `then`
+  // callback does, TypeScript expects `T | PromiseLike<T>`: a literal without a `then` is a `T`.
+  function valueContext(node) {
+    const type = checker.getContextualType(node);
+    if (!type?.isUnion()) return type;
+    const like = type.types.filter(part => part.symbol?.name === 'PromiseLike'
+      && part.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile())));
+    if (like.length !== 1 || checker.getPropertyOfType(checker.getTypeAtLocation(node), 'then')) return type;
+    const [value] = checker.getTypeArguments(like[0]);
+    const parts = value?.isUnion() ? value.types : [value];
+    const rest = type.types.filter(part => part !== like[0]);
+    return value && rest.every(part => part === value || parts.includes(part)) ? value : type;
   }
 
   // Whether a checked type admits `undefined` or `null`.
@@ -7233,7 +7306,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: 'optionalnumber', ir: { kind: 'byteat', input: input.ir, index: index.ir } };
     }
     if (ts.isArrayLiteralExpression(node)) {
-      const contextual = checker.getContextualType(node);
+      const contextual = valueContext(node);
       // A literal is a new array; where a shared handle is expected, `coerce` makes one for it.
       let type = contextual && unshared(valueType(contextual));
       if (definedOf(type)) type = definedOf(type);
@@ -7394,7 +7467,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     if (ts.isObjectLiteralExpression(node)) {
-      const contextual = checker.getContextualType(node);
+      const contextual = valueContext(node);
       // A literal of a shared kind is a plain dictionary that `coerce` puts in a handle.
       let type = contextual && unshared(valueType(contextual));
       if (definedOf(type)) type = definedOf(type);
@@ -8746,8 +8819,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (holey && holes.holeyValue(node)) type = holey;
       if (!type) {
         // `t ? 'one' : []` is typed `"one" | never[]`; the contextual type names the array.
-        const contextual = checker.getContextualType(node);
+        const contextual = valueContext(node);
         type = contextual && valueType(contextual);
+      }
+      // `c ? null : { a: 1, b: null }`: the literal was lowered as the type expected of the
+      // conditional (a field `string | null`), which its own type (`b: null`) does not name.
+      if (type && !(holdsValue(type, yes) && holdsValue(type, no))) {
+        const contextual = valueContext(node);
+        const expected = contextual && valueType(contextual);
+        if (holdsValue(expected, yes) && holdsValue(expected, no)) type = expected;
       }
       // A dynamic JSON value can make the entire conditional `any`, even
       // when the other arm is a typed primitive such as context?.source.

@@ -689,6 +689,8 @@ impl Emitter<'_> {
         shape: Option<&JsonShape>,
     ) -> Result<String> {
         let module = MODULE;
+        // The checked type says which empty value a nested optional holds.
+        let null = null || matches!(shape, Some(JsonShape::Opt { null: true, .. }));
         let empty = if null { "Null" } else { "Undefined" };
         if depth > 16 {
             return invalid("dynamic box nests too deeply");
