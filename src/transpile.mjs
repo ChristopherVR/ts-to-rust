@@ -2539,14 +2539,33 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // An entry read without an assertion where TypeScript holds it present: `row[key].f` of a
-  // missing symbol entry, or `push` and `pop` of any missing entry, throws a TypeError a catch
-  // clause sees.
+  // missing entry throws a TypeError a catch clause sees.
   function presentEntry(ir, node) {
+    // (`d[key]!.f` where the checker already holds `d[key]` present.)
+    while (ts.isParenthesizedExpression(node.parent) || ts.isNonNullExpression(node.parent)) node = node.parent;
     const read = insideCaughtBlock(node) ? readProperty(node) : undefined;
-    if (read === undefined || !symbolIndexed(node) && !(['push', 'pop'].includes(read) && keyedEntry(node))
-        || assignedValue(node)) return { kind: 'unwrap', value: ir };
-    return expectProperty(ir, node, read, 'undefined');
+    if (read === undefined || !keyedEntry(node)) return { kind: 'unwrap', value: ir };
+    const held = entryTypes(node);
+    if (!held.length && !['push', 'pop'].includes(read)) return { kind: 'unwrap', value: ir };
+    // (An entry that may hold null gives another error text, and the read does not say which.)
+    if (held.some(type => (type.isUnion() ? type.types : [type]).some(part => part.flags & ts.TypeFlags.Null))) {
+      return { kind: 'unwrap', value: ir };
+    }
+    const value = assignedValue(node);
+    return expectProperty(ir, node, read, 'undefined', value && (writeLocals.get(value)
+      ?? fail(node, 'writing a property of an entry that may be missing is unsupported here; store the entry in a local first')));
   }
+
+  // The declared types of the entries `x[key]` reads through an index signature or an array.
+  function entryTypes(node) {
+    let access = stripAssertions(node);
+    while (ts.isNonNullExpression(access)) access = stripAssertions(access.expression);
+    if (ts.isCallExpression(access)) return [];
+    return checker.getIndexInfosOfType(checker.getNonNullableType(typeAt(access.expression))).map(info => info.type);
+  }
+
+  // The locals an assignment's value is lowered with, by the value's node (see `presentEntry`).
+  const writeLocals = new WeakMap();
 
   // The value assigned in `x.f = value`, where `node` is `x`, unless it is plainly free of effects.
   function assignedValue(node) {
@@ -7994,6 +8013,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isParenthesizedExpression(node)) return expression(node.expression, locals);
     if (ts.isBinaryExpression(node) && (assignment.has(node.operatorToken.kind) || node.operatorToken.kind === K.AsteriskAsteriskEqualsToken)) {
+      if (node.operatorToken.kind === K.EqualsToken) writeLocals.set(node.right, locals);
       const changed = stateElementUpdate(node, locals) ?? stateValueUpdate(node, locals);
       if (changed) return changed;
       const target = stripParens(node.left);
@@ -8005,21 +8025,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: local.type, ir: { kind: 'assignvalue', name: local.name, value, cell: !!local.cell } };
       }
     }
-    if (ts.isBinaryExpression(node) && assignment.has(node.operatorToken.kind)) {
+    const logicalValue = logicalFieldValue(node, locals);
+    if (logicalValue) return logicalValue;
+    if (ts.isBinaryExpression(node) && (assignment.has(node.operatorToken.kind) || node.operatorToken.kind === K.AsteriskAsteriskEqualsToken)) {
       const left = stripParens(node.left);
       const member = ts.isPropertyAccessExpression(left) && !q(left) && memberAt(left, true);
-      if (member?.kind === 'field' && ['f64', 'text', 'bool'].includes(member.type)
+      if (member?.kind === 'field' && ['f64', 'text', 'bool', 'bigint'].includes(member.type)
           && !ctorFieldLocal(left.expression, member)) {
         // Save the receiver before reading the old value or evaluating the RHS.
         const target = fieldTarget(left, member, locals, true);
         const name = '__tsr_assigned_receiver' + chainCount++;
         const bound = { ...target, object: { kind: 'variable', name } };
-        const op = assignment.get(node.operatorToken.kind);
+        const op = assignment.get(node.operatorToken.kind) ?? '**=';
         const value = expression(node.right, locals);
         const stored = op === '=' ? coerce(value, member.type, node.right)
           : compoundValue(member.type, op, { kind: 'load', target: bound }, value, node.right);
         return { type: member.type, ir: { kind: 'bind', name, value: target.object,
-          then: { kind: 'mutate', target: bound, op: 'assign', args: [stored] } } };
+          then: { kind: 'mutate', target: bound, op: member.type === 'bigint' ? 'setfield' : 'assign', args: [stored] } } };
       }
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken) {
@@ -19701,7 +19723,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const stored = stripParens(decl.initializer);
       if (ts.isIdentifier(decl.name) && ts.isBinaryExpression(stored) && stored.operatorToken.kind === K.EqualsToken
           && ts.isPropertyAccessExpression(stored.left) && !q(stored.left) && memberAt(stored.left, true)?.kind === 'field'
-          && (ts.isIdentifier(stripParens(stored.left.expression)) || stripParens(stored.left.expression).kind === K.ThisKeyword)) {
+          && (ts.isIdentifier(stripParens(stored.left.expression)) || stripParens(stored.left.expression).kind === K.ThisKeyword)
+          && keepsReceiver(stored.left, stored.right, locals)) {
         // `const a = (o.f = v)`: the value of an assignment is the value assigned. The receiver
         // is a name, so evaluating it after `v` changes nothing.
         const value = owned(expression(stored.right, locals), stored.right);
@@ -20209,6 +20232,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function updateIr(update, locals, statement = update) {
     while (ts.isParenthesizedExpression(update)) update = update.expression;
+    if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.EqualsToken) writeLocals.set(update.right, locals);
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.CommaToken) {
       return [...updateIr(update.left, locals, statement), ...updateIr(update.right, locals, statement)];
     }
@@ -20244,11 +20268,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && ts.isBinaryExpression(stripParens(update.right)) && stripParens(update.right).operatorToken.kind === K.EqualsToken) {
       // `a = b = value;`: the value is evaluated once and is the value of every assignment
       // (JavaScript does not read `b` back). The targets are locals or properties of names, so
-      // evaluating their receivers after the value changes nothing.
+      // evaluating their receivers after the value changes nothing. (A name the chain or
+      // code it runs can assign is read first: `tail.next = tail = node`.)
       const chain = [update];
       for (let next = stripParens(update.right); ts.isBinaryExpression(next) && next.operatorToken.kind === K.EqualsToken;
         next = stripParens(next.right)) chain.push(next);
-      if (chain.every(link => simpleTarget(link.left, locals)) || keyedChain(chain, locals)) {
+      const setter = chain.some(link => ts.isPropertyAccessExpression(stripParens(link.left)) && !runsNoCode(link.left));
+      const replaced = chain.filter(link => !keepsReceiver(link.left, update.right, locals, setter))
+        .map(link => stripParens(link.left).expression);
+      if (chain.every(link => simpleTarget(link.left, locals)) && replaced.every(node => ts.isIdentifier(stripAssertions(node)))
+          || keyedChain(chain, locals)) {
+        if (replaced.length) {
+          const objects = replaced.map(node => [node, definedReceiver(expression(node, locals), node)]);
+          const statements = objects.map(([node, object]) => holdReceiver(node, object, locals));
+          try {
+            statements.push(...updateIr(update, locals, statement));
+          } finally {
+            for (const node of replaced) chainValues.delete(node);
+          }
+          return ts.isExpressionStatement(statement) ? statements : [{ kind: 'if', test: TRUE, yes: statements }];
+        }
         const valueNode = chain.at(-1).right;
         const value = owned(expression(valueNode, locals), valueNode);
         // `null` and `undefined` are used as they are; other values once, from a temporary.
@@ -20277,7 +20316,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // local runs first, and its value is the local's new value. (Loop updates stay standalone.)
       const inner = stripParens(update.right);
       if (ts.isBinaryExpression(inner) && assignment.has(inner.operatorToken.kind) && inner.operatorToken.kind !== K.EqualsToken
-          && ts.isIdentifier(stripParens(inner.left)) && simpleTarget(inner.left, locals)) {
+          && ts.isIdentifier(stripParens(inner.left)) && simpleTarget(inner.left, locals)
+          // (The outer target is read first: nothing the inner assignment does may change it.)
+          && runsNoCode(update.left) && runsNoCode(inner.right) && !assignedIn(checker.getSymbolAtLocation(stripParens(inner.left)), inner.right)
+          && !mentions(update.left, checker.getSymbolAtLocation(stripParens(inner.left)))) {
         const statements = updateIr(inner, locals, statement);
         chainValues.set(update.right, expression(inner.left, locals));
         try {
@@ -20288,6 +20330,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return statements;
       }
     }
+    const held = heldFieldUpdate(update, locals, statement);
+    if (held) return held;
     const changed = holes.update(update, locals) ?? interop.update(update, locals) ?? symbolDictionaryUpdate(update, locals)
       ?? symbolEntryCompound(update, locals, statement)
       ?? sharedUpdate(update, locals) ?? classUpdate(update, locals)
@@ -20474,6 +20518,98 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail(right, 'assignment requires a matching scalar type; arithmetic assignment requires numbers');
     }
     return [{ kind: 'assign', name: local.name, op, value: expr.ir }];
+  }
+
+  // `f().n += v`, `m.get(k)!.n++`, `a.b.n ??= v`: the object is evaluated once, before the field
+  // is read and the value runs, and the change is then made on the object held by a name. So is
+  // `o.n = v` of a local that `v` assigns: JavaScript changes the object `o` held before.
+  function heldFieldUpdate(update, locals, statement) {
+    const binary = ts.isBinaryExpression(update);
+    if (binary ? !ts.isAssignmentOperator(update.operatorToken.kind)
+      : !(ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update))
+        || update.operator !== K.PlusPlusToken && update.operator !== K.MinusMinusToken) return undefined;
+    const plain = binary && update.operatorToken.kind === K.EqualsToken;
+    let access = stripParens(binary ? update.left : update.operand);
+    while (!plain && ts.isNonNullExpression(access)) access = stripParens(access.expression);
+    if (!namedAccess(access) || q(access)) return undefined;
+    const receiver = access.expression;
+    if (chainValues.has(receiver) || ts.isOptionalChain(receiver)) return undefined;
+    const bare = stripAssertions(receiver);
+    if (bare.kind === K.ThisKeyword || bare.kind === K.SuperKeyword) return undefined;
+    const name = ts.isIdentifier(bare);
+    const replaced = name && binary && assignedIn(checker.getSymbolAtLocation(bare), update.right);
+    if (plain || name && bare === stripParens(receiver) ? !replaced : false) return undefined;
+    const logicalOp = binary && !plain && !assignment.has(update.operatorToken.kind)
+      && update.operatorToken.kind !== K.AsteriskAsteriskEqualsToken;
+    // Reading the path twice with nothing between gives the same object.
+    if (logicalOp && runsNoCode(update.right) && fieldPath(receiver)) return undefined;
+    if (!unionMember(access) && memberAt(access, true)?.kind !== 'field') return undefined;
+    const object = definedReceiver(expression(receiver, locals), receiver);
+    if (definedOf(object.type) || nullishOf(object.type)) {
+      fail(receiver, 'changing a field of an object that may be missing is unsupported here; test it first');
+    }
+    if (!classOf(object.type) && !sharedRecordOf(object.type)) return undefined;
+    const statements = [holdReceiver(receiver, object, locals)];
+    try {
+      statements.push(...updateIr(update, locals, statement));
+    } finally {
+      chainValues.delete(receiver);
+    }
+    return ts.isExpressionStatement(statement) ? statements : [{ kind: 'if', test: TRUE, yes: statements }];
+  }
+
+  // The statement naming the `object` the expression `receiver` gives, which reads of the
+  // expression then use (until it is removed from `chainValues`).
+  function holdReceiver(receiver, object, locals) {
+    const name = '__tsr_object_' + (++assignedCount);
+    locals.set(Symbol(name), { name, type: object.type, mutable: false });
+    chainValues.set(receiver, { type: object.type, ir: { kind: 'variable', name } });
+    return { kind: 'let', name, type: object.type, mutable: false, value: object.ir };
+  }
+
+  // A name, `this`, or fields of one: reading it runs no code.
+  function fieldPath(node) {
+    const bare = stripAssertions(node);
+    if (ts.isIdentifier(bare) || bare.kind === K.ThisKeyword) return true;
+    if (ts.isNonNullExpression(bare)) return fieldPath(bare.expression);
+    return ts.isPropertyAccessExpression(bare) && !q(bare) && memberAt(bare, true)?.kind === 'field' && fieldPath(bare.expression);
+  }
+
+  // Whether evaluating an expression runs no code of the program and changes nothing.
+  function runsNoCode(node) {
+    const bare = stripAssertions(node);
+    if (ts.isIdentifier(bare) || ts.isLiteralExpression(bare) || bare.kind === K.ThisKeyword || bare.kind === K.TrueKeyword
+        || bare.kind === K.FalseKeyword || bare.kind === K.NullKeyword || ts.isFunctionExpression(bare) || ts.isArrowFunction(bare)) return true;
+    if (ts.isNonNullExpression(bare)) return runsNoCode(bare.expression);
+    if (ts.isPropertyAccessExpression(bare)) {
+      const declarations = checker.getSymbolAtLocation(bare.name)?.declarations ?? [];
+      return !declarations.some(decl => ts.isAccessor(decl)) && runsNoCode(bare.expression);
+    }
+    if (ts.isElementAccessExpression(bare)) return runsNoCode(bare.expression) && runsNoCode(bare.argumentExpression);
+    if (ts.isPrefixUnaryExpression(bare)) {
+      return bare.operator !== K.PlusPlusToken && bare.operator !== K.MinusMinusToken && runsNoCode(bare.operand);
+    }
+    if (ts.isConditionalExpression(bare)) return [bare.condition, bare.whenTrue, bare.whenFalse].every(runsNoCode);
+    return ts.isBinaryExpression(bare) && !ts.isAssignmentOperator(bare.operatorToken.kind) && runsNoCode(bare.left) && runsNoCode(bare.right);
+  }
+
+  // Whether the receiver `o` of the target `o.f` is the same object after `value` has run:
+  // `value` does not assign `o`, and where it runs code, no other function can assign it.
+  function keepsReceiver(target, value, locals, setter = false) {
+    target = stripParens(target);
+    if (!ts.isPropertyAccessExpression(target) || chainValues.has(target.expression)) return true;
+    let receiver = stripAssertions(target.expression);
+    while (ts.isNonNullExpression(receiver)) receiver = stripAssertions(receiver.expression);
+    if (!ts.isIdentifier(receiver)) return true;
+    const symbol = checker.getSymbolAtLocation(receiver);
+    if (assignedIn(symbol, value)) return false;
+    const local = locals.get(symbol);
+    return !(local ? local.cell : symbols.get(targetSymbol(receiver))?.state) || !setter && runsNoCode(value);
+  }
+
+  function mentions(root, symbol) {
+    return ts.isIdentifier(root) && checker.getSymbolAtLocation(root) === symbol
+      || Boolean(ts.forEachChild(root, child => mentions(child, symbol)));
   }
 
   // The local (or changed parameter) an in-place change targets, checked for ownership.
@@ -24103,6 +24239,33 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const assign = assignMember(left, member, '=', value, node.right, locals);
     return { statements: constantOf(test) === true ? assign : [{ kind: 'if', test, yes: assign }], node };
   }
+  // `f().n ??= v` (`||=`, `&&=`) of a field as a value: the object and the field are read once,
+  // and the result is the value read or the one assigned.
+  function logicalFieldValue(node, locals) {
+    const op = ts.isBinaryExpression(node) && node.operatorToken.kind;
+    if (![K.QuestionQuestionEqualsToken, K.BarBarEqualsToken, K.AmpersandAmpersandEqualsToken].includes(op)) return undefined;
+    const left = stripParens(node.left);
+    const member = ts.isPropertyAccessExpression(left) && !q(left) && !unionMember(left) && memberAt(left, true);
+    if (member?.kind !== 'field' || isCollection(definedOf(member.type) ?? nullishOf(member.type) ?? member.type) || hasFn(member.type)
+        || ctorFieldLocal(left.expression, member)) return undefined;
+    const target = fieldTarget(left, member, locals, true);
+    const receiver = '__tsr_assigned_receiver' + chainCount++;
+    const bound = { ...target, object: { kind: 'variable', name: receiver } };
+    const name = '__tsr_previous' + chainCount++;
+    const read = { type: member.type, ir: { kind: 'variable', name } };
+    const test = logicalCondition(op, read, left);
+    const value = coerce(owned(expression(node.right, locals), node.right), member.type, node.right);
+    const assigned = { kind: 'mutate', target: bound, op: 'setfield', args: [value] };
+    const then = constantOf(test) === false ? read.ir : constantOf(test) === true ? assigned
+      : { kind: 'conditional', test, yes: assigned, no: read.ir };
+    const result = valueType(checker.getTypeAtLocation(node));
+    const ir = { kind: 'bind', name: receiver, value: target.object,
+      then: { kind: 'bind', name, value: { kind: 'load', target: bound }, then } };
+    if (result === member.type) return { type: result, ir };
+    if (definedOf(member.type) === result) return { type: result, ir: { kind: 'unwrap', value: ir } };
+    fail(node, 'a logical assignment of this field as a value is unsupported; assign it in a statement first');
+  }
+
   // The statements of every settled `??=` an expression starts from (`(o.f ??= v)[k]`).
   function settleLogical(node, locals) {
     const found = logicalAssignment(node, locals);
@@ -25559,8 +25722,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (handleOf(member.type)) return undefined;
       return fieldMutation(update, receiver, member, locals);
     }
-    if (!ts.isBinaryExpression(update) || !assignment.has(update.operatorToken.kind)) return undefined;
-    const left = stripParens(update.left);
+    if (!ts.isBinaryExpression(update)) return undefined;
+    let left = stripParens(update.left);
+    // `o.count! += v`, as `o.count!++` above.
+    const assertedLeft = ts.isNonNullExpression(left) && update.operatorToken.kind !== K.EqualsToken;
+    if (assertedLeft && ts.isPropertyAccessExpression(stripParens(left.expression))) left = stripParens(left.expression);
+    const power = update.operatorToken.kind === K.AsteriskAsteriskEqualsToken && ts.isPropertyAccessExpression(left) && !q(left)
+      && (unionMember(left) || memberAt(left, true)?.kind === 'field');
+    if (!power && !assignment.has(update.operatorToken.kind)) return undefined;
     const keyed = sharedKeyedWrite(left, assignment.get(update.operatorToken.kind), update.right, locals);
     if (keyed) return keyed;
     if ((ts.isElementAccessExpression(left) || ts.isPropertyAccessExpression(left)) && !q(left)) {
@@ -25615,14 +25784,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return [{ kind: 'expr', value: { kind: 'call', name: set.name, args: [set.receiver,
           coerce(owned(expression(update.right, locals), update.right), set.params[0], update.right)] } }];
       }
-      const op = assignment.get(update.operatorToken.kind);
+      const op = power ? '**=' : assignment.get(update.operatorToken.kind);
       let value;
+      const asserts = member => {
+        const asserted = op !== '=' && member?.type === 'optionalnumber'
+          && (assertedLeft || valueType(checker.getTypeAtLocation(left)) === 'f64');
+        if (asserted && insideCaughtBlock(update)) fail(update, 'a non-null assertion inside a try block with a catch clause is unsupported');
+        return asserted;
+      };
       const union = unionDispatch(update, left, locals, () => assignMember(left, memberAt(left), op,
-        value ??= owned(expression(update.right, locals), update.right), update.right, locals));
+        value ??= owned(expression(update.right, locals), update.right), update.right, locals, asserts(memberAt(left))));
       if (union) return union;
       const member = memberAt(left);
       if (!member) return undefined;
-      return assignMember(left, member, op, owned(expression(update.right, locals), update.right), update.right, locals);
+      return assignMember(left, member, op, owned(expression(update.right, locals), update.right), update.right, locals, asserts(member));
     }
     if (ts.isElementAccessExpression(left) && !q(left) && objectOf(valueType(typeAt(left.expression)))
         && !sharedCollectionAt(left.expression)) {
@@ -26181,8 +26356,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function compoundValue(type, op, read, value, valueNode, asserted = false) {
     if (asserted && type === 'optionalnumber' && value.type === 'f64') {
-      return coerce({ type: 'f64', ir: { kind: 'binary', op: op.slice(0, -1), left: { kind: 'unwrap', value: read }, right: value.ir } },
-        type, valueNode);
+      return coerce({ type: 'f64', ir: compoundValue('f64', op, { kind: 'unwrap', value: read }, value, valueNode) }, type, valueNode);
     }
     if (op === '+=' && type === 'text') return { kind: 'textconcat', left: read, right: toText(value, valueNode) };
     if (type === 'bigint' && value.type === 'bigint' && op !== '>>>=') return bigintOperation(op.slice(0, -1), read, value.ir);
@@ -26210,10 +26384,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const local = ctorFieldLocal(left.expression, member);
     if (local) {
       if (op === '=') return [{ kind: 'assign', name: local, op, value: coerce(value, type, valueNode) }];
-      if (type === 'f64' && value.type === 'f64') return [{ kind: 'assign', name: local, op, value: value.ir }];
+      if (type === 'f64' && value.type === 'f64' && op !== '**=') return [{ kind: 'assign', name: local, op, value: value.ir }];
       return [{ kind: 'assign', name: local, op: '=', value: combine({ kind: 'variable', name: local }) }];
     }
-    if (op !== '=' && member.kind === 'field') {
+    if (op !== '=' && member.kind === 'field' && !chainValues.has(left.expression)) {
       const receiver = stripParens(left.expression);
       if (receiver.kind !== K.ThisKeyword && !ts.isIdentifier(receiver)) {
         if (ts.isPropertyAccessExpression(receiver) && receiver.name.text === 'reason'
