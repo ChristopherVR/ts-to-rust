@@ -228,9 +228,13 @@ export function createPromiseLowering(ctx) {
     const inner = ctx.ownedType(argument);
     // A type parameter instantiated with `undefined` or `void` (`X<undefined>` of a generic class).
     if (inner === 'unit' || inner === 'void') return 'promise<void>';
-    if (!inner || ['bytes', 'dataview', 'unit'].includes(inner) || ctx.hasFn(inner) || inner.startsWith('mut<')
-        || inner.includes('promise<') || inner.includes('resolver<')) return '';
-    return `promise<${inner}>`;
+    return inner && holdable(inner) ? `promise<${inner}>` : '';
+  }
+
+  // Whether a promise can hold a value of the compiler type.
+  function holdable(inner) {
+    return !(['bytes', 'dataview', 'unit'].includes(inner) || ctx.hasFn(inner) || inner.startsWith('mut<')
+      || inner.includes('promise<') || inner.includes('resolver<'));
   }
 
   // A plain value where a promise is expected (an async body that also returns promises): a
@@ -1046,6 +1050,36 @@ export function createPromiseLowering(ctx) {
     return { type: 'void', ir: { kind: 'settle', name: local.name, reject: false, value: ir } };
   }
 
+  // Whether nothing can read what the promise `node` makes fulfills with: a statement (also
+  // awaited or under `void`), or the receiver of a `then` whose callback takes no value.
+  // `catch`, `finally` and `then(undefined, f)` pass the value on to their own promise.
+  function valueDropped(node) {
+    let { parent } = node;
+    while (ts.isParenthesizedExpression(parent)) [node, parent] = [parent, parent.parent];
+    if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) return true;
+    if (ts.isAwaitExpression(parent)) return valueDropped(parent);
+    const call = parent.parent;
+    if (!ts.isPropertyAccessExpression(parent) || parent.expression !== node || !ts.isCallExpression(call)
+        || call.expression !== parent) return false;
+    const method = parent.name.text;
+    if (method === 'catch' || method === 'finally') return valueDropped(call);
+    const handler = method === 'then' && call.arguments[0] && ctx.stripParens(call.arguments[0]);
+    if (!handler) return false;
+    if (ctx.isUndefined(handler)) return valueDropped(call);
+    return ts.isArrowFunction(handler) && !handler.parameters.length;
+  }
+
+  // `load().catch(() => {})` is a `Promise<T | void>`, which holds `undefined` where the handler
+  // returned nothing. Only a dropped value has a type here: code that reads one tells `null`,
+  // `undefined` and a narrowed value apart by the checker's type, where `void` is neither.
+  function droppedVoidType(node) {
+    const [argument] = checker.getTypeArguments(ctx.typeAt(node)) ?? [];
+    if (!argument?.isUnion() || !argument.types.some(part => part.flags & ts.TypeFlags.Void) || !valueDropped(node)) return undefined;
+    const inner = ctx.ownedType(checker.getUnionType(argument.types.map(part =>
+      part.flags & ts.TypeFlags.Void ? checker.getUndefinedType() : part)));
+    return inner && holdable(inner) ? `promise<${inner}>` : undefined;
+  }
+
   // `promise.then(..)`, `.catch(..)`, `.finally(..)`.
   function promiseMethod(node, locals) {
     const access = node.expression;
@@ -1077,7 +1111,8 @@ export function createPromiseLowering(ctx) {
     }
     // `then` of a PromiseLike value that can only be a promise makes a PromiseLike (a promise).
     const made = ctx.typeAt(node);
-    const type = linked ? input.type : valueType(made) ?? (ctx.promiseOnly?.(made) ? ctx.valueType(made) : undefined);
+    const type = linked ? input.type : (valueType(made) ?? (ctx.promiseOnly?.(made) ? ctx.valueType(made) : undefined))
+      || isPromiseType(made) && droppedVoidType(node);
     if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
     const result = promisedOf(type);
     const [first, second, ...rest] = node.arguments;
