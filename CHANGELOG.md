@@ -3,6 +3,25 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.127
+
+- Compare array forms that now convert with Node.js instead of expecting refusals (83fb749)
+- Regenerate the front-end bundle (4898938)
+- Merge branch 'worktree-agent-a08d1923e1e31a129' (6dbe64d)
+- Share module collections changed through parameters, loops, patterns and namespaces (f3fd8a3)
+- Compare function names only where they are plain (87deb3b)
+- Merge branch 'worktree-agent-ab09c2bb394ac0283' (06636b2)
+- Throw for classes used before their declaration, and extend class registries (83a4c43)
+- Drop a fixed case from the limitations (ccff785)
+- Merge branch 'worktree-agent-a20900c5cc9f48189' (d79c13f)
+- Read promises of T | void and return conditionals with null fields from async functions (af5b7d8)
+- Document two differences found while fixing field updates (66c0265)
+- Merge branch 'worktree-agent-a6c115aec44e161e7' (34d4149)
+- Keep properties an object has beyond its declared type where the program can see them (f085749)
+- Update fields of computed objects, and throw for writes through missing entries (31e26a4)
+
+Built from main commit 83fb7499357d9f69e84c12639bcf6543e1b59ad3.
+
 ## Unreleased
 
 - Properties an object has beyond the type it is used as (`const x = { a: 1, z: 2 }; return x;` as
