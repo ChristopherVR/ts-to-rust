@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.125
+
+- Fix CI on Linux and Windows, and compile more of the listed limitations (e221df3)
+
+Built from main commit e221df3e28a3e3b3136e626da06b020f963a3538.
+
 ## Unreleased
 
 - `CompressionStream` and `DecompressionStream` report Node.js's queue sizes on Linux and macOS
