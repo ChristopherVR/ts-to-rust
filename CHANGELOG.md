@@ -12,6 +12,19 @@ release workflow uses it as the GitHub release notes.
   `null` and `undefined` (`a ? x : b ? null : undefined`), the `length` of an array export read
   through a namespace value, `then` callbacks with a parameter typed `any` (of a primitive), and
   records and tuples holding `Intl` formatters.
+- Arrays held in entries change in place: `row[sym]!.push(x)` on a symbol index, `dict[key]!.push(x)`,
+  `map.get(key)!.push(x)` and `pop`, also where nothing else in the program shares the array.
+- `new registry.M()` compiles for an object literal holding classes (`const registry = { M }`)
+  without a constructor type. Using a class as a value before its declaration has run, through
+  modules that import each other, now fails at conversion instead of giving another result.
+- `fetch(x).catch(() => {})`, and `catch(() => {})` of any promise, compiles where nothing reads the
+  value. `then` callbacks with a parameter typed `any` take records and arrays where a copy cannot
+  be told from the object.
+- Assigning a property of a missing object inside `try` (`map.get(key)!.x = v`) throws Node.js's
+  `Cannot set properties of undefined (setting 'x')`, after evaluating the assigned value.
+- A `null` record or string that becomes a dynamic value stays `null` (it became `undefined`), and
+  `JSON.stringify` of a record with optional fields that an async function returned lists its
+  properties in Node.js's order, or fails at conversion where the order cannot be known.
 - Generated code passes Clippy's `redundant_comparisons`, `impossible_comparisons` and
   `vec_init_then_push`, and a string concatenation of more than 256 parts no longer nests a call
   per part, which overflowed rustc's stack.
