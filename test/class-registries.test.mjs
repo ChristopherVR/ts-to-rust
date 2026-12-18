@@ -47,6 +47,112 @@ export function values(): string {
 }
 `, ['shorthand', 'bare', 'renaming', 'many', 'asConst', 'nesting', 'elements', 'others', 'values']));
 
+const BOX = `class Box<T> {
+  items: T[] = [];
+  constructor(readonly v: T) {}
+  add(v: T): this { this.items.push(v); return this; }
+}
+`;
+
+test('assigning a class to a property of a module-level object', t => compareStrings(t, `${CLASSES}
+import { shared, make } from './shared';
+import { Second } from './classes';
+class P2 extends P { show(): string { return 'p2' + super.show(); } }
+const registry = { M };
+const nested = { count: 1, animals: { M, deep: { P } }, label: 'q' };
+export function swapped(): string {
+  const before = new registry.M().hi();
+  const Held = registry.M;
+  const value = (registry.M = Sub);
+  return [before, new registry.M().hi(), new Held().hi(), value.name, String(registry.M === Held), String(registry.M === Sub)].join();
+}
+export function kept(): string { return new registry.M().hi(); }
+export function statics(): string { registry.M = M; registry.M.make(); return String(M.made); }
+export function inner(): string {
+  const before = new nested.animals.deep.P(1).show();
+  nested.animals.deep.P = P2;
+  nested.animals.M = Sub;
+  nested.count++;
+  nested.label += 'z';
+  return [before, new nested.animals.deep.P(2).show(), new nested.animals.M().hi(), nested.count, nested.label].join();
+}
+export function acrossModules(): string {
+  const before = make();
+  shared.First = Second;
+  return before + make() + new shared.First().hi();
+}
+`, ['swapped', 'kept', 'statics', 'inner', 'acrossModules'], {
+  'classes.ts': `export class First { hi(): string { return 'first'; } }
+export class Second extends First { hi(): string { return 'second'; } }
+`,
+  'shared.ts': `import { First } from './classes';
+export const shared = { First };
+export function make(): string { return new shared.First().hi(); }
+`,
+}));
+
+test('a class chosen by a varying key', t => compareStrings(t, `${CLASSES}
+const registry = { M, Sub, Other };
+const order = ['Sub', 'M'] as const;
+interface Item { kind: keyof typeof registry }
+let log = '';
+function arg(n: number): number { log += n; return n; }
+export function parameter(): string {
+  const make = (key: keyof typeof registry): string => { const made = new registry[key](); return made.hi(); };
+  return (Object.keys(registry) as (keyof typeof registry)[]).map(make).join();
+}
+export function fields(): string {
+  const items: Item[] = [{ kind: 'Other' }, { kind: 'M' }];
+  return items.map(item => { const made = new registry[item.kind](); return made.hi(); }).join();
+}
+export function elements(): string {
+  let out = '';
+  for (let i = 0; i < order.length; i++) out += new registry[order[i]!]().hi();
+  return out;
+}
+function generic<Key extends 'M' | 'Sub'>(key: Key): string { return new registry[key]().hi(); }
+export function typeParameter(): string { return generic('Sub') + generic('M'); }
+const pair = { P, Q: P };
+class P3 extends P { show(): string { return 'p3' + super.show(); } }
+function replacing(n: number): number { pair.P = P3; pair.Q = P3; return n; }
+// The class is read before the arguments run.
+export function order2(): string {
+  let out = '';
+  for (const key of ['P', 'Q', 'P'] as const) out += new pair[key](replacing(1)).show();
+  return out;
+}
+// A key that is no name of the object: the arguments run, then the TypeError.
+function unchecked(name: string): string {
+  try { return new pair[name as keyof typeof pair](arg(7)).show(); } catch (error) { return (error as Error).name + ': ' + (error as Error).message; }
+}
+function uncheckedField(item: { kind: string }): string {
+  try { const made = new registry[item.kind as keyof typeof registry](); return made.hi(); } catch (error) { return String(error); }
+}
+export function missing(): string { log = ''; return [unchecked('P'), unchecked('nope'), unchecked('toString'), log, uncheckedField({ kind: 'Cat' })].join(); }
+`, ['parameter', 'fields', 'elements', 'typeParameter', 'order2', 'missing']));
+
+test('generic classes in an object', t => compareStrings(t, `${CLASSES}${BOX}
+import { crates } from './crates';
+const registry = { Box, M, inner: { Box } };
+const frozen = Object.freeze({ Box });
+export function inferred(): string {
+  const box = new registry.Box(4);
+  const text = new registry.Box<string>('s').add('q');
+  return [box.v + 1, text.v, text.items.join(), new registry.inner.Box(true).v, new registry['Box']('k').v, new registry.M().hi()].join();
+}
+function wrap<T>(v: T): Box<T> { return new registry.Box(v); }
+export function inGenericFunction(): string { return wrap(1).add(2).items.join() + wrap('a').v; }
+export function tested(): string {
+  const box = new Box(1);
+  return String(box instanceof registry.Box) + registry.Box.name + new frozen.Box(3).v + Object.keys(frozen).join();
+}
+export function fromModule(): string { return new crates.Crate([1, 2]).size() + new crates.Crate(['a']).first(); }
+`, ['inferred', 'inGenericFunction', 'tested', 'fromModule'], {
+  'crates.ts': `class Crate<T> { constructor(readonly all: T[]) {} size(): number { return this.all.length; } first(): string { return String(this.all[0]); } }
+export const crates = { Crate };
+`,
+}));
+
 test('effects and errors of constructors and arguments, in order', t => compareStrings(t, `
 let log = '';
 class E { constructor(s: string) { log += s; if (s === 'bad') throw new Error('thrown'); } }
@@ -122,14 +228,20 @@ export function after(): string { return attempt(); }
 `, ['before', 'after']));
 
 test('registries that stay conversion errors', t => rejects(t, [
-  ['a property of a module constant assigned', `const registry = { M };
-export function f(): string { registry.M = Sub; return new registry.M().hi(); }`, /module data registry holds an object whose fields change/u],
   ['a property assigned an unrelated class', `class Like { x = 4; static made = 0; static make(): M { return new M(); } hi(): string { return 'like'; } }
 const registry = { M };
 export function f(): string { registry.M = Like; return new registry.M().hi(); }`, /Like is not M or a class extending it/u],
   ['an alias assigned', `const registry = { M };
 const other = registry;
 export function f(): string { other.M = Sub; return new registry.M().hi(); }`, /holds an object whose fields change/u],
+  ['an inner object replaced', `const registry = { inner: { M } };
+export function f(): string { registry.inner = { M: Sub }; return new registry.inner.M().hi(); }`, /holds an object whose fields change/u],
+  ['a written registry whose keys are listed', `const registry = { M };
+export function f(): string { registry.M = Sub; return Object.keys(registry).join() + new registry.M().hi(); }`, /holds an object whose fields change/u],
+  ['written while the modules load, through a function', `const registry = { M };
+function install(): number { registry.M = Sub; return 1; }
+const done = install();
+export function f(): string { return new registry.M().hi() + done; }`, /uses mutable module state/u],
   ['Object.assign', `const registry = { M };
 export function f(): string { Object.assign(registry, { M: Sub }); return new registry.M().hi(); }`, /unsupported call.*Object\.assign/u],
   ['passed to a function assigning it', `const registry = { M };
@@ -140,17 +252,31 @@ function swap(r: any): void { r.M = Sub; }
 export function f(): string { swap(registry); return new registry.M().hi(); }`, /unsupported parameter type: any/u],
   ['JSON.stringify', `const registry = { M };
 export function f(): string { return new registry.M().hi() + JSON.stringify(registry); }`, /JSON\.stringify of an object/u],
-  ['a generic class', `class Box<T> { constructor(readonly v: T) {} }
+  ['a generic class the program may replace', `${BOX}class Other2<T> extends Box<T> {}
 const registry = { Box };
-export function f(): string { return String(new registry.Box(4).v); }`, /a generic class as a value of its own type \(typeof Box\) is unsupported/u],
+export function f(): string { registry.Box = Other2; return String(new registry.Box(4).v); }`, /generic class/u],
+  ['a generic class in an object passed on', `${BOX}const registry = { Box };
+function g(r: typeof registry): void {}
+export function f(): string { g(registry); return String(new registry.Box(4).v); }`, /needs a module-level const object literal/u],
+  ['a generic class in an object of a function', `${BOX}export function f(): string { const registry = { Box }; return String(new registry.Box(4).v); }`,
+    /needs a module-level const object literal/u],
+  ['a generic class kept', `${BOX}const registry = { Box };
+export function f(): string { const B = registry.Box; return String(new B(4).v) + new registry.Box(1).v; }`,
+    /a generic class as a value of its own type \(typeof Box\) is unsupported/u],
+  ['a generic class a key may choose', `${BOX}const registry = { Box, B: Box };
+export function f(): string { let s = ''; for (const k of ['Box', 'B'] as const) s += new registry[k]<number>(4).v; return s; }`,
+    /where it may be the generic class Box/u],
+  ['a key a call makes', `const registry = { M, Sub };
+function pick(): 'M' | 'Sub' { return 'M'; }
+export function f(): string { return new registry[pick()]().hi(); }`, /hold the key in a const/u],
   ['a literal made by the module before its class', `const registry = make();
 function make() { return { Late }; }
 class Late { hi(): string { return 'late'; } }
-export function f(): string { return new registry.Late().hi(); }`, /module data initializers only support/u],
-  ['a literal in a function, of a class whose static initializers run code', `const registry = make();
+export function f(): string { return new registry.Late().hi(); }`, /ReferenceError \(Cannot access 'Late' before initialization\)/u],
+  ['a literal made before its class, which has static initializers', `const registry = make();
 function make() { return { Late }; }
 class Late { static all: Late[] = [new Late()]; hi(): string { return 'late'; } }
-export function f(): string { return new registry.Late().hi(); }`, /static initializers that run code, is unsupported/u],
+export function f(): string { return new registry.Late().hi(); }`, /ReferenceError \(Cannot access 'Late' before initialization\)/u],
 ], CLASSES));
 
 // Modules importing each other, which Node.js runs as ES modules: a bundle's scopes differ there.
@@ -183,7 +309,7 @@ fn main() { println!("{}", generated::f().show()); }
 }
 
 const CYCLE_ENTRY = "import { out } from './a.js';\nexport function f(): string { return out(); }\n";
-const EARLY = /module initialization may use the class M as a value before its declaration in a\.ts has run/u;
+const EARLY = /Node\.js throws a ReferenceError \(Cannot access 'M' before initialization\) while the modules load/u;
 const CYCLIC = /module initialization reads M from a\.ts, which is part of an import cycle/u;
 // The class, without code in its static initializers and with it.
 for (const [kind, member] of [['without static code', ''], ['with static code', 'static all: M[] = [new M()]; ']]) {
@@ -200,7 +326,7 @@ export function attempt(): string {
 `;
     test(`import cycles: ${form} of a class ${kind}`, t => Promise.all([
       t.test('a literal made by a function called before the class', child => inCycle(child, { 'entry.ts': CYCLE_ENTRY,
-        'a.ts': `import { attempt } from './b.js';\nconst early = attempt();\n${M}${OUT}`, 'b.ts': ATTEMPT }, 'ReferenceErrora', EARLY)),
+        'a.ts': `import { attempt } from './b.js';\nconst early = attempt();\n${M}${OUT}`, 'b.ts': ATTEMPT }, 'ReferenceErrora')),
       t.test('a literal kept from before the class', child => inCycle(child, { 'entry.ts': CYCLE_ENTRY,
         'a.ts': `import { make } from './b.js';\nconst r = make();\n${M}export function out(): string { return new r.M().hi(); }\n`,
         'b.ts': `import { M } from './a.js';\nexport function make()${type} { return { M: M }; }\n` }, 'threw ReferenceError', EARLY)),

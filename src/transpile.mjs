@@ -13,6 +13,7 @@ import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './ho
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
+import { findEarlyUses } from './early-uses.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteMethodValues } from './method-values.mjs';
@@ -864,7 +865,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     comparator: (call, locals) => type => lowerCallback(call.arguments[0], locals, { element: type, result: 'f64', owner: 'sort' }) });
   const selectedMembers = new Map();
   const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups,
-    importGroupReads, staticModules, asyncStatements, valueImports } = discoverModules(source,
+    importGroupReads, staticModules, asyncStatements, valueImports, position } = discoverModules(source,
     program, project, allowPackages, fail, compilePackages, units, interop, isHostModule);
   const namespaceAliases = new Map();
   // Namespaces passed to functions (src/namespace-values.mjs): parameters holding a module number.
@@ -5669,6 +5670,37 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (loaded.error) {
       fail(topLevelCode[0], 'unsupported top-level syntax or module side effect: the modules cannot load at compile time: ' + loaded.error);
     }
+  }
+  // Initializers that may use a binding before its declaration has run (src/early-uses.mjs). When
+  // the program goes on after such a use, module data takes the values the loading leaves.
+  let loadsEarly = false;
+  const earlyUses = findEarlyUses({ modules: modules.keys(), checker, position });
+  if (earlyUses.size) {
+    evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
+    const loaded = evaluateModules.earlyUses();
+    if (/^Cannot access '.*' before initialization$/u.test(loaded.error ?? '')) {
+      const [{ node }] = earlyUses.values();
+      fail(node, `Node.js throws a ReferenceError (${loaded.error}) while the modules load: code that runs then uses a binding before its declaration has run; declare it before that code`);
+    }
+    loadsEarly = loaded.error ? undefined : loaded.early !== 0;
+  }
+  // The compile-time load cannot tell what happens there (it uses node:fs, the time...).
+  function checkEarlyUses() {
+    if (loadsEarly !== undefined) return;
+    for (const { node, direct } of earlyUses.values()) if (direct) failEarly(node, evaluateModules.earlyUses().error);
+  }
+  function failEarly(node, error) {
+    fail(node, `code that runs while the modules load may use ${node.text.replace(/^__tsr_(.+)_\d+$/u, '$1')} before its declaration or initializer has run`
+      + ` (a ReferenceError or undefined in JavaScript), and what it leaves could not be computed at compile time${error ? ': ' + error : ''}; declare it before the code that runs`);
+  }
+  // The value of module data when the program went on after an early use (undefined: lowered from
+  // its initializer, which no early use reaches).
+  function loadedValue(declaration, type, read) {
+    if (!loadsEarly) return undefined;
+    const result = read();
+    const value = !result.error && materialize(result.value, type, declaration);
+    if (!value && earlyUses.has(declaration)) failEarly(earlyUses.get(declaration).node, result.error);
+    return value || undefined;
   }
   for (const binding of constants.values()) if (!binding.data && !binding.regex) checkedConstant(binding);
 
@@ -27927,6 +27959,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     } else if (!initializer) {
       if (!definedOf(field.type)) fail(field.decl, 'a static field needs an initializer');
       value = { kind: 'undefined', type: field.type };
+    } else if ((value = loadedValue(field.decl, field.type, () => evaluateModules.left(field.class.node.getSourceFile(), ts.isPrivateIdentifier(field.decl.name)
+      ? `${field.class.tsName}.${PRIVATE_STATIC_READER}(${JSON.stringify(field.decl.name.text)})`
+      : `${field.class.tsName}.${field.key}`)))) {
+      // What the field holds once the modules have loaded.
     } else {
       currentFunction = field.decl;
       const before = new Set(usedData);
@@ -28477,6 +28513,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const literal = !result.error && materialize(result.value, binding.type, initializer);
       if (literal) return literal;
     }
+    const left = loadedValue(binding.declaration, binding.type, () => evaluateModules.left(binding.module, constantName(binding), binding.declaration.defaultExport));
+    if (left) return left;
     const before = new Set(usedData);
     try {
       validateData(initializer);
@@ -28739,6 +28777,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       emitted.push({ kind: 'constant', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
     }
   }
+  checkEarlyUses();
   // A module that only declares and exports types has no run-time part: TypeScript erases it,
   // so it compiles to an empty Rust module. Any other module must export something supported.
   if (!exposed.size && !typeOnlyModule(source, checker)) fail(source, 'input must contain at least one supported export; refusing empty output');

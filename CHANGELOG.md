@@ -17,6 +17,10 @@ release workflow uses it as the GitHub release notes.
 - `return cond ? null : { a: 1, b: null }` compiles in async functions, and the value of
   `fetch(x).catch(() => {})` can be read and stored. More `then` callbacks with an `any` parameter compile.
 - A `null` field is kept when a record becomes `unknown` or `any`.
+- Using a class, `let` or `const` before its declaration has run throws Node.js's `ReferenceError`
+  inside `try`, in one file and through import cycles, and fails at conversion where nothing catches it.
+- Class registries take writes (`registry.M = Other`), keys that vary (`new registry[k]()`) and generic
+  classes.
 - `CompressionStream` and `DecompressionStream` report Node.js's queue sizes on Linux and macOS
   (`desiredSize` counts from 64 KiB there, from 16 KiB on Windows).
 - More small forms compile: `this.items.shift()`, `pop()`, `unshift(...)` and `splice(...)` of an
