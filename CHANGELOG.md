@@ -3,6 +3,27 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.126
+
+- Update the limitations and changelog, and regenerate the front-end bundle (3960135)
+- Merge branch 'worktree-agent-a40f627b8ec39f35b' (28f03a0)
+- Share module collections changed under another name (21abb9a)
+- Merge branch 'worktree-agent-a40f627b8ec39f35b' (63f9bec)
+- Read collection exports through a namespace that may be several modules (42df6b9)
+- Update the limitations and changelog, and regenerate the front-end bundle (e83563a)
+- Merge branch 'worktree-agent-aa955fd60d53d6026' (8f46b58)
+- Merge branch 'worktree-agent-a24dfc9488a64f9e7' (75e39d8)
+- Merge branch 'worktree-agent-add6f1063df4ba1e7' (5a92d24)
+- Merge branch 'worktree-agent-ac5a0f4d05565de86' (1a4733d)
+- Change arrays held in dictionary and Map entries, and match write errors (7757b74)
+- Compile catch(() => {}) of a promise whose value is dropped (09527c4)
+- Reject class values used before their class in import cycles (c4ce1d4)
+- Compile then callbacks typed any of records and arrays (c46a279)
+- Construct classes through the properties of object literals (7013f3e)
+- Change arrays held in symbol index entries in place (4953639)
+
+Built from main commit 3960135d3c0c7ad2a4b0a12f6722645a186af60b.
+
 ## Unreleased
 
 - `CompressionStream` and `DecompressionStream` report Node.js's queue sizes on Linux and macOS
