@@ -98,7 +98,8 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
   const classNamed = node => {
     while (ts.isParenthesizedExpression(node)) node = node.expression;
     if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node)) return undefined;
-    const symbol = checker.getSymbolAtLocation(ts.isIdentifier(node) ? node : node.name);
+    const symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+      ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(ts.isIdentifier(node) ? node : node.name);
     return classOfSymbol(symbol);
   };
   const isFunctionClass = type => {
@@ -451,6 +452,43 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     return [text, ...nullish.map(part => checker.typeToString(part))].join(' | ');
   };
 
+  // ---- Class registries: object literals whose properties hold classes and whose type
+  // TypeScript infers, constructed through a property (`const registry = { M }`,
+  // `new registry.M()`). Every class in such a literal is a value of its own `typeof` type.
+  const registries = new Set();
+  const outerLiteral = property => {
+    let literal = property.parent;
+    for (;;) {
+      let outer = literal;
+      while (ts.isParenthesizedExpression(outer.parent) || ts.isAsExpression(outer.parent) && ts.isConstTypeReference(outer.parent.type)) outer = outer.parent;
+      if (!ts.isPropertyAssignment(outer.parent) || outer.parent.initializer !== outer) return literal;
+      literal = outer.parent.parent;
+    }
+  };
+  // The property of an object literal holding the class `node` directly.
+  const registryProperty = node => {
+    let outer = node;
+    while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    const parent = outer.parent;
+    return ts.isShorthandPropertyAssignment(parent) && parent.name === outer
+      || ts.isPropertyAssignment(parent) && parent.initializer === outer ? parent : undefined;
+  };
+  for (const file of files) {
+    (function visit(node) {
+      if (ts.isNewExpression(node)) {
+        const callee = ts.skipParentheses(node.expression);
+        const symbol = ts.isPropertyAccessExpression(callee) ? checker.getSymbolAtLocation(callee.name)
+          : ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)
+            ? checker.getPropertyOfType(checker.getTypeAtLocation(callee.expression), callee.argumentExpression.text) : undefined;
+        for (const declaration of symbol?.declarations ?? []) {
+          if ((ts.isPropertyAssignment(declaration) || ts.isShorthandPropertyAssignment(declaration))
+              && ts.isObjectLiteralExpression(declaration.parent)) registries.add(outerLiteral(declaration));
+        }
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
+
   // ---- Scan: constructor type nodes and class values.
   const typeNodes = new Map();
   const valueSites = new Map();
@@ -596,9 +634,10 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
           return;
         }
         if (info) {
-          let family = contextFamily(node);
+          const property = registries.size ? registryProperty(node) : undefined;
+          let family = property && registries.has(outerLiteral(property)) ? 'registry' : contextFamily(node);
           // A class in a function as its own value (`typeof Dog`) stays with src/local-classes.mjs.
-          if (info.local && (family === 'own' || family?.static)) family = 'skip';
+          if (info.local && (family === 'own' || family === 'registry' || family?.static)) family = 'skip';
           // Where no constructor type is expected (`'abx'.search(Pattern)`, a species getter), the
           // class stays as written: the lowering compiles or rejects that use as before.
           if (family === 'none') {
@@ -713,13 +752,20 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     if (valueSites.has(node)) {
       const { info, family } = valueSites.get(node);
       let target = family;
-      if (target === 'own') target = staticFor(info, node);
+      if (target === 'own' || target === 'registry') target = staticFor(info, node);
       if (target === 'none' || !target) {
         fail(node, `a class used as a value needs a constructor type where it goes (new (...) => T or typeof ${info.name}): annotate the parameter, variable or field`);
       }
       const object = objectFor(info, target, node);
       use(file, object);
-      const name = object.name;
+      let name = object.name;
+      if (family === 'registry') {
+        if (!info.local && info.file === file && runsStaticCode(info.node) && ts.findAncestor(node, ts.isFunctionLike)) {
+          fail(node, `an object literal holding the class ${info.name} in a function, where ${info.name} has static initializers that run code, is unsupported (make the object in a module-level const)`);
+        }
+        use(file, target);
+        name += ` as ${target.name}`;
+      }
       return ts.isShorthandPropertyAssignment(node.parent) ? `${node.getText(file)}: ${name}` : name;
     }
     if (ts.isNewExpression(node)) {
@@ -922,11 +968,20 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     const exportText = statement?.modifiers?.some(m => m.kind === K.ExportKeyword) ? 'export ' : '';
     put(file, `${exportText}type ${name} = InstanceType<typeof ${name}>;`, undefined, 0, node);
   }
+  const made = new Map();
   for (const object of objects.values()) {
     if (object.inline) continue;
     const text = objectText(object, object.info.local ? '' : exported(object));
     if (object.info.local) put(object.info.file, '\n' + text, object.info.statement.end, 0, object.info.node);
-    else put(object.home, text, undefined, 0, object.info.node);
+    else if (runsStaticCode(object.info.node)) put(object.home, text, undefined, 0, object.info.node);
+    else {
+      // The object is made once the class declaration has run, so code running before it (a
+      // function called earlier in the module) finds neither, as in JavaScript.
+      const split = text.lastIndexOf('\n');
+      put(object.home, text.slice(0, split), undefined, 0, object.info.node);
+      put(object.home, text.slice(split), moduleStatement(object.info.node).end, 0, object.info.node);
+      made.set(object.home, (made.get(object.home) ?? '') + text.slice(split));
+    }
   }
   // Imports of the generated names other modules use.
   for (const [file, set] of uses) {
@@ -947,7 +1002,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     const top = list.filter(item => item.at === undefined).sort((a, b) => a.order - b.order)
       .map(item => ({ text: item.text + '\n', origin: item.origin }));
     if (top.length) {
-      moduleTexts?.set(file, top);
+      moduleTexts?.set(file, made.has(file) ? [...top, { text: made.get(file) }] : top);
       const at = afterImports(file);
       // Module-level declarations, which the modules loading at compile time define too.
       edits.get(file).push({ start: at, end: at, text: top.map(part => part.text).join(''), parts: top, order: -1, declarations: true });
@@ -1115,6 +1170,23 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     if (ts.isCallExpression(holder) && holder.expression === outer) return false;
     return true;
   }
+}
+
+function moduleStatement(node) {
+  while (!ts.isSourceFile(node.parent)) node = node.parent;
+  return node;
+}
+
+// Whether declaring class `node` runs code that may use the class itself (static initializers
+// other than literals, static blocks, decorators).
+function runsStaticCode(node) {
+  const plain = value => ts.isLiteralExpression(value) || ts.isArrayLiteralExpression(value) && value.elements.every(plain)
+    || ts.isNewExpression(value) && ts.isIdentifier(value.expression) && ['Map', 'Set', 'WeakMap', 'WeakSet'].includes(value.expression.text) && !value.arguments?.length
+    || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(value.kind)
+    || ts.isPrefixUnaryExpression(value) && plain(value.operand);
+  return Boolean(ts.getDecorators(node)?.length) || node.members.some(member => ts.isClassStaticBlockDeclaration(member)
+    || ts.canHaveDecorators(member) && ts.getDecorators(member)?.length
+    || ts.isPropertyDeclaration(member) && member.modifiers?.some(m => m.kind === K.StaticKeyword) && member.initializer && !plain(member.initializer));
 }
 
 function isTypeName(node) {
