@@ -222,6 +222,32 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     }
   }
 
+  const resolved = symbol => symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+  // The exports a member read of a module namespace may be (`ns.list`, `ns[key]`, where `ns` is
+  // one module or a union of several), or nothing for a read of any other object.
+  function namespaceMembers(node) {
+    const type = typeAt(node.expression);
+    const parts = type?.isUnion() ? type.types : type ? [type] : [];
+    if (!parts.length || !parts.every(part => part.symbol?.flags & ts.SymbolFlags.ValueModule)) return undefined;
+    const key = ts.isPropertyAccessExpression(node) ? undefined : typeAt(node.argumentExpression);
+    const keys = !key ? [node.name.text] : (key.isUnion() ? key.types : [key]).map(part => part.isStringLiteral() ? part.value : undefined);
+    return parts.flatMap(part => checker.getExportsOfModule(part.symbol))
+      .filter(item => keys.includes(undefined) || keys.includes(item.name)).map(resolved);
+  }
+  // A namespace object may also be read through a structural type or a binding pattern, so its
+  // exports are fields of their names as well.
+  const namespaces = new Set();
+  function namespaceFields(specifier) {
+    const module = specifier && checker.getSymbolAtLocation(specifier);
+    if (!module || namespaces.has(module)) return;
+    namespaces.add(module);
+    for (const item of checker.getExportsOfModule(module)) {
+      const declaration = resolved(item).valueDeclaration;
+      if (declaration && ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)
+          && trackedAt(declaration.name)) flow(symbolNode(resolved(item)), fieldNode(item.name));
+    }
+  }
+
   // The node of a collection-valued expression's memories.
   function expr(node) {
     node = strip(node);
@@ -249,6 +275,8 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     }
     if (ts.isAwaitExpression(node)) return [expr(node.expression)];
     if (ts.isYieldExpression(node)) return [heap];
+    const members = (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && namespaceMembers(node);
+    if (members) return members.map(symbolNode);
     if (ts.isPropertyAccessExpression(node)) {
       const name = node.name.text;
       if (name === 'buffer' && bytesAt(node.expression)) return [expr(node.expression)];
@@ -521,10 +549,14 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   const IDENTITY = new Set([K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken, K.ExclamationEqualsToken]);
   function visit(node) {
     if (skipped?.has(node)) return;
+    if (ts.isNamespaceImport(node)) namespaceFields(node.parent.parent.moduleSpecifier);
+    else if (ts.isNamespaceExport(node)) namespaceFields(node.parent.moduleSpecifier);
     if (ts.isPropertyAccessExpression(node) && (node.name.text === 'byteOffset' || node.name.text === 'buffer')
         && bytesAt(node.expression)) backingReads.push(expr(node.expression));
     if (ts.isVariableDeclaration(node) && node.initializer) {
-      if (ts.isIdentifier(node.name) ? trackedAt(node.initializer) : true) bind(node.name, trackedAt(node.initializer) ? expr(node.initializer) : heap);
+      // `const d: Record<string, number> = { a: 1 }`: only the name has the dictionary type.
+      const tracked = trackedAt(node.initializer) || ts.isIdentifier(node.name) && trackedAt(node.name);
+      if (ts.isIdentifier(node.name) ? tracked : true) bind(node.name, tracked ? expr(node.initializer) : heap);
     } else if (ts.isParameter(node)) {
       if (node.initializer && trackedAt(node.initializer)) bind(node.name, expr(node.initializer));
       if (!ts.isIdentifier(node.name)) bind(node.name, heap);
@@ -697,6 +729,14 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
       for (const id of known.pts) if (written.has(id) || observed.has(id) || window && backingObserved.has(id)) return false;
       return true;
     },
+    // Whether no code changes or compares by identity the collection a module constant holds, under
+    // any name: each read of it may then borrow or copy the constant.
+    constant(symbol) {
+      const known = nodes.get(identity(symbol));
+      return Boolean(known?.pts.size) && [...known.pts].every(id => !written.has(id) && !observed.has(id));
+    },
+    // The same for every collection held inside another one, a summary of the whole program.
+    heldConstant: () => [...heap.pts].every(id => !written.has(id) && !observed.has(id)),
     // Why copying is not exact, for diagnostics: the places that made the changed or compared memories.
     describe(node) {
       const known = exprNodes.get(strip(node));

@@ -353,7 +353,8 @@ impl Emitter<'_> {
                         Some(map_value) => (
                             (map_key, map_value),
                             format!(
-                                "{{ let __tsr_map = &{map}; __tsr_map.key_list().into_iter().zip(__tsr_map.value_list()) }}.map(|(__tsr_key, __tsr_value)| {})",
+                                "{{ let __tsr_map = {}; __tsr_map.key_list().into_iter().zip(__tsr_map.value_list()) }}.map(|(__tsr_key, __tsr_value)| {})",
+                                super::lend(&map),
                                 make("__tsr_key", "__tsr_value")
                             ),
                         ),

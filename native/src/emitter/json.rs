@@ -57,6 +57,10 @@ impl Emitter<'_> {
                 format!("let __tsr_json_0: &{} = &{place};", Self::json_view(ty)),
                 ty,
             ),
+            None if let Some((selected, ty)) = self.selected_data(value, scope)? => (
+                format!("let __tsr_json_0: &{} = {selected};", Self::json_view(ty)),
+                ty,
+            ),
             None => {
                 let value = self.render_expression(value, scope, false)?;
                 (

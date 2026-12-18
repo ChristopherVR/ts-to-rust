@@ -3319,8 +3319,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (fieldCopies.has(symbol)) {
       fail(node, 'a collection destructured from an object whose fields change cannot be stored (JavaScript would share it); read the field');
     }
-    // Shared module data never changes, so the emitter copies it instead.
-    if (symbols.get(canonical(symbol))?.data) return value;
+    // Shared module data never changes, so the emitter copies it instead, unless the program
+    // changes or compares it under the name that stores it (`x.v.push(1)` after `{ v: list }`).
+    if (symbols.get(canonical(symbol))?.data) {
+      if (!aliasesOf().constant(canonical(symbol))) {
+        failShared(node, shareableKind(value.type), 'storing or returning a module constant that is changed or compared under another name would share it in JavaScript; copy it explicitly (for example [...x])');
+      }
+      return value;
+    }
     // A value borrowed from a Map or Set being iterated: collections inside collections never
     // change in place, so a copy is indistinguishable from the shared value.
     if (loopBorrowed.has(symbol)) return { type: value.type, ir: { kind: 'copy', name: value.ir.name } };
@@ -5631,6 +5637,45 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return (call ? dynamicImports.get(call) : namespaceOf(receiver))?.choices;
   }
 
+  // A selected export is borrowed, or copied to a new owner, from its module's data: exact only
+  // while no other name for the collection changes or compares it. Otherwise its kind is shared.
+  // TypeScript types a selected `import(path)` as `any`, which the alias analysis cannot follow:
+  // there only a use that reads the collection at once leaves it without another name.
+  function selectedData(member, target, value) {
+    const binding = symbols.get(target);
+    if (!value.ir || !binding?.data || !isCollection(value.type)) return;
+    let use = member;
+    while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+    const reads = (ts.isPropertyAccessExpression(use.parent) || ts.isElementAccessExpression(use.parent) || ts.isForOfStatement(use.parent)
+      || ts.isSpreadElement(use.parent)) && use.parent.expression === use;
+    const untyped = checker.getTypeAtLocation(member).flags & ts.TypeFlags.Any;
+    if (untyped && !binding.state && /array<|map<|set<|dict<|typed</u.test(value.type.slice(value.type.indexOf('<')))) {
+      fail(member, 'a selected import() export holding arrays, dictionaries, Maps or Sets inside another is unsupported: TypeScript types it '
+        + 'as any; give the namespace a type (const ns: typeof a | typeof b = await import(path))');
+    }
+    // A collection inside the export is shared the same way: the innermost kind first, since a
+    // shared outer kind no longer comes here.
+    const held = type => {
+      const inside = elementOf(type) ?? dictOf(type) ?? mapOf(type)?.[1];
+      return definedOf(inside) ?? inside;
+    };
+    let inner = held(value.type);
+    while (inner && held(inner)) inner = held(inner);
+    if (!binding.state && inner && recordOf(inner) && recordList.find(record => record.name === recordOf(inner))?.fields
+      .some(field => /array<|map<|set<|dict<|typed<|record</u.test(field.type))) {
+      fail(member, 'an export of records holding arrays, dictionaries, Maps, Sets or records cannot be read through a namespace whose member is chosen at run time');
+    }
+    inner = value.type;
+    while (isCollection(held(inner) ?? '')) inner = held(inner);
+    if (!binding.state && inner !== value.type && !aliasesOf().heldConstant()) {
+      failShared(member, shareableKind(inner), 'a collection inside an export read through a namespace whose member is chosen at run time cannot be changed or compared by identity');
+    }
+    if (untyped && !reads || !binding.state && !aliasesOf().constant(target)) {
+      failShared(member, shareableKind(value.type), 'an array, dictionary, Map or Set export read through a namespace whose '
+        + 'member is chosen at run time cannot be changed through another name or compared by identity');
+    }
+  }
+
   // Link one member per possible module. Only the selected arm executes, so
   // arguments and state reads stay on the correct side of the await.
   function selectedImport(node, member, locals) {
@@ -5646,6 +5691,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       selectedMembers.set(member, target);
       try {
         const value = lowerExpression(node, locals);
+        if (node === member) selectedData(member, target, value);
         type ??= value.type;
         if (value.type !== type || !value.ir) fail(member, 'dynamic import alternatives must give matching member types');
         return value.ir;
@@ -5732,6 +5778,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!ts.isElementAccessExpression(member) || q(member) || namespaceAccessKey(checker, member) !== undefined) return undefined;
     const module = namespaceOf(member.expression);
     if (!module || commonJsNamespace(module)) return undefined;
+    // `pick()[key()]`: the namespace is evaluated before the key, once.
+    const receiver = stripParens(member.expression);
+    if (module.choices && module.runtime && !chainValues.has(receiver) && !isPure(receiver)) {
+      const name = '__tsr_selection' + chainCount++;
+      const value = namespaceId(receiver, locals);
+      chainValues.set(receiver, { type: 'module', ir: { kind: 'variable', name } });
+      try {
+        const read = namespaceKeyRead(node, member, locals);
+        return { ...read, ir: { kind: 'bind', name, value, then: read.ir } };
+      } finally {
+        chainValues.delete(receiver);
+      }
+    }
     const keyType = checker.getTypeAtLocation(member.argumentExpression);
     const names = (keyType.isUnion() ? keyType.types : [keyType]).map(type => type.isStringLiteral() ? type.value : undefined);
     if (names.includes(undefined)) fail(member, 'a namespace read with a runtime key needs a key typed as a finite union of export names');
@@ -5747,6 +5806,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       try {
         const value = expression(node, locals);
         if (!value.ir) fail(member, 'unsupported export read through a runtime namespace key');
+        if (node === member && !module.choices) selectedData(member, namespaceMember(member, module), value);
         return [name, value];
       } finally {
         runtimeKeys.delete(member);
@@ -6065,7 +6125,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (hasImportChoices && namespaceAccessKey(checker, member) !== undefined
         && !q(member) && !selectedMembers.has(member)) {
       const selected = selectedImport(node, member, locals);
-      if (selected) return selected;
+      if (selected) return node === member && readsCollection(node) ? readShared(selected, node) : selected;
     }
     const special = caughtSpecial(node, locals);
     if (special) return special;
@@ -7614,12 +7674,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: 'f64', ir: { kind: input.type === 'bytes' ? 'bytelength' : 'textlength', input: input.ir } };
       }
       if (elementOf(input.type) || numericTyped(input.type) || bigTyped(input.type)) {
-        // An export read through a namespace value: the length of the selected module's array.
-        const list = stripParens(node.expression);
-        const selected = (ts.isPropertyAccessExpression(list) || ts.isElementAccessExpression(list)) && selectedImportChoices(stripParens(list.expression));
-        const lengthOf = ir => selected && ir.kind === 'bind' ? { ...ir, then: lengthOf(ir.then) }
-          : selected && ir.kind === 'conditional' ? { ...ir, yes: lengthOf(ir.yes), no: lengthOf(ir.no) } : { kind: 'arraylength', input: ir };
-        return { type: 'f64', ir: lengthOf(input.ir) };
+        return { type: 'f64', ir: { kind: 'arraylength', input: input.ir } };
       }
       if (unionOf(input.type)?.every(member => member === 'text' || member === 'host<buffer>'
           || elementOf(member) || numericTyped(member))) {
@@ -26765,7 +26820,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function sharedRead(value) {
     let ir = value.ir;
     while (ir && (ir.kind === 'unwrap' || ir.kind === 'some' || ir.kind === 'group')) ir = ir.value;
-    return ir?.kind === 'load' && isCollection(definedOf(value.type) ?? value.type);
+    // An export selected at run time (see `selectImport`) reads a field where any arm does.
+    const loads = arm => arm?.kind === 'load' || arm?.kind === 'conditional' && (loads(arm.yes) || loads(arm.no))
+      || arm?.kind === 'bind' && arm.name.startsWith('__tsr_selection') && loads(arm.then);
+    return (ir?.kind === 'bind' ? loads(ir) : ir?.kind === 'load') && isCollection(definedOf(value.type) ?? value.type);
   }
 
   // Constructors: `C_new(params)` builds every field of C's chain as a local, running each

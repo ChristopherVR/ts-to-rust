@@ -6576,6 +6576,10 @@ impl<'m> Emitter<'m> {
                     self.owned_value(bare, scope)?
                         .expect(result, "returned array")?
                 }
+                _ if self.selected_data(bare, scope)?.is_some() => {
+                    self.owned_value(bare, scope)?
+                        .expect(result, "returned array")?
+                }
                 _ => {
                     return invalid(
                         "an array result must be a fresh array or an owned local; returning a borrow is unsupported",
@@ -6661,6 +6665,11 @@ impl<'m> Emitter<'m> {
         {
             return Ok(format!("{place}.as_slice()"));
         }
+        if let Some((selected, ty)) = self.selected_data(expression, scope)?
+            && ty.is_sequence()
+        {
+            return Ok(format!("(*{selected}).as_slice()"));
+        }
         let value = self.expression(expression, scope)?;
         if !value.ty.is_sequence() {
             return invalid(format!("expected an array, got {}", value.ty));
@@ -6677,6 +6686,79 @@ impl<'m> Emitter<'m> {
             }
             Expr::Field { input, .. } => self.module_data_read(input, scope),
             _ => false,
+        }
+    }
+
+    /// A collection export read through a namespace value that may be one of several modules (or
+    /// with a key naming one of several exports): a bind of the selecting key around conditionals
+    /// whose every arm is module data. Gives a reference to the selected collection itself.
+    /// Unlike a `place`, the text evaluates the key, so a caller uses it once.
+    fn selected_data(&self, expression: &Expr, scope: &Scopes) -> Result<Option<(String, Scalar)>> {
+        let mut bare = expression;
+        while let Expr::Group { value } = bare {
+            bare = value;
+        }
+        if !matches!(bare, Expr::Bind { .. }) || !self.selects_data(bare, scope) {
+            return Ok(None);
+        }
+        self.selected_arm(bare, scope).map(Some)
+    }
+
+    /// Whether every arm of a selection is a collection held as module data.
+    fn selects_data(&self, expression: &Expr, scope: &Scopes) -> bool {
+        match expression {
+            Expr::Bind { effects, then, .. } => {
+                effects.is_empty() && self.selects_data(then, scope)
+            }
+            Expr::Conditional { yes, no, .. } => {
+                self.selects_data(yes, scope) && self.selects_data(no, scope)
+            }
+            Expr::Variable { name } => {
+                scope.get(name).is_none()
+                    && matches!(self.globals.get(name.as_str()), Some(Global::Constant(ty)) if ty.is_collection())
+            }
+            _ => false,
+        }
+    }
+
+    fn selected_arm(&self, expression: &Expr, scope: &Scopes) -> Result<(String, Scalar)> {
+        match expression {
+            Expr::Bind {
+                name, value, then, ..
+            } => {
+                let value = self.expression(value, scope)?;
+                let mut inner = scope.clone();
+                inner.enter();
+                self.bind_local(
+                    &mut inner,
+                    name,
+                    Local {
+                        ty: value.ty,
+                        mutable: false,
+                        borrowed: false,
+                    },
+                )?;
+                let emitted = self.emitted_name(name, &inner).to_owned();
+                let (then, ty) = self.selected_arm(then, &inner)?;
+                Ok((format!("{{ let {emitted} = {}; {then} }}", value.rust), ty))
+            }
+            Expr::Conditional { test, yes, no } => {
+                let test = self
+                    .expression(test, scope)?
+                    .expect(Scalar::Bool, "conditional test")?;
+                let (yes, ty) = self.selected_arm(yes, scope)?;
+                let (no, other) = self.selected_arm(no, scope)?;
+                if ty != other {
+                    return invalid(format!("conditional branch requires {ty}, got {other}"));
+                }
+                Ok((self.conditional_value(&test, &yes, &no, false), ty))
+            }
+            _ => {
+                let Some((place, ty)) = self.place(expression, scope)? else {
+                    return invalid("expected module data");
+                };
+                Ok((format!("::std::sync::LazyLock::force(&{place})"), ty))
+            }
         }
     }
 
@@ -6760,6 +6842,13 @@ impl<'m> Emitter<'m> {
                 rust: format!("{place}.clone()"),
             });
         }
+        // `(*..)`: a block opening a statement is not a receiver.
+        if let Some((selected, ty)) = self.selected_data(expression, scope)? {
+            return Ok(Rendered {
+                ty,
+                rust: format!("(*{selected}).clone()"),
+            });
+        }
         self.expression(expression, scope)
     }
 
@@ -6780,6 +6869,9 @@ impl<'m> Emitter<'m> {
     fn receiver(&self, expression: &Expr, scope: &Scopes) -> Result<(String, Scalar)> {
         if let Some(place) = self.place(expression, scope)? {
             return Ok(place);
+        }
+        if let Some((selected, ty)) = self.selected_data(expression, scope)? {
+            return Ok((format!("(*{selected})"), ty));
         }
         let value = self.render_expression(expression, scope, true)?;
         Ok((value.rust, value.ty))
@@ -6822,6 +6914,9 @@ impl<'m> Emitter<'m> {
                 return Ok(place);
             }
             return Ok(format!("&{place}"));
+        }
+        if let Some((selected, _)) = self.selected_data(expression, scope)? {
+            return Ok(selected);
         }
         Ok(format!(
             "&{}",
@@ -7045,6 +7140,9 @@ impl<'m> Emitter<'m> {
             && let Some(local) = scope.get(name)
         {
             return Ok(local.ty);
+        }
+        if let Some((_, ty)) = self.selected_data(expression, scope)? {
+            return Ok(ty);
         }
         if let Expr::Binary { op, left, right } = expression
             && let Some(ty) = self.binary_type(*op, left, right, scope)?
@@ -8509,18 +8607,23 @@ impl<'m> Emitter<'m> {
                 self.require_helpers(&["dict_order", "dict_keys", "dict_values"]);
                 let pairs = |dict: &str| {
                     format!(
-                        "{{ let __tsr_dict = &{dict}; ::std::iter::Iterator::collect::<::std::vec::Vec<_>>(::std::iter::Iterator::map(::std::iter::IntoIterator::into_iter(__tsr_dict.keys()).zip(__tsr_dict.values()), |(__tsr_key, __tsr_value)| {pair})) }}"
+                        "{{ let __tsr_dict = {dict}; ::std::iter::Iterator::collect::<::std::vec::Vec<_>>(::std::iter::Iterator::map(::std::iter::IntoIterator::into_iter(__tsr_dict.keys()).zip(__tsr_dict.values()), |(__tsr_key, __tsr_value)| {pair})) }}"
                     )
                 };
                 if let Expr::Load { target } = &**input {
-                    let (_, rust) = self.load_view(target, Vec::new(), pairs, scope)?;
+                    let (_, rust) = self.load_view(
+                        target,
+                        Vec::new(),
+                        |dict| pairs(&format!("&{dict}")),
+                        scope,
+                    )?;
                     (*ty, rust)
                 } else {
                     let (dict, dict_ty) = self.receiver(input, scope)?;
                     if dict_ty.dict_value().is_none() {
                         return invalid("Object.entries requires a dictionary");
                     }
-                    (*ty, pairs(&dict))
+                    (*ty, pairs(&lend(&dict)))
                 }
             }
             Expr::DictKeys { input } | Expr::DictValues { input } => {
@@ -8676,7 +8779,7 @@ impl<'m> Emitter<'m> {
                 }
                 match self.place(input, scope)? {
                     Some((place, _)) => (ty, format!("{place}.clone()")),
-                    None => (ty, self.expression(input, scope)?.rust),
+                    None => (ty, self.owned_value(input, scope)?.rust),
                 }
             }
             Expr::MapGet { input, key, .. } | Expr::MapHas { input, key }
@@ -8767,7 +8870,12 @@ impl<'m> Emitter<'m> {
                     "isDisjointFrom" => ("is_disjoint_from", Scalar::Bool),
                     _ => return invalid(format!("unsupported Set operation {op}")),
                 };
-                (result_ty, format!("{left}.{method}(&({right}))"))
+                let right = if right.starts_with("(*{") {
+                    lend(&right)
+                } else {
+                    format!("&({right})")
+                };
+                (result_ty, format!("{left}.{method}({right})"))
             }
             Expr::ArrayLength { input } | Expr::TextLength { input } | Expr::MapSize { input }
                 if matches!(&**input, Expr::Load { .. }) =>
@@ -12946,6 +13054,15 @@ fn number_of(ty: Scalar, value: &str) -> String {
     } else {
         format!("::core::primitive::f64::from({value})")
     }
+}
+
+/// A reference to a receiver: a selected module collection (`(*{ .. })`, see `selected_data`) is
+/// one already under its dereference.
+fn lend(receiver: &str) -> String {
+    receiver
+        .strip_prefix("(*{")
+        .and_then(|rest| rest.strip_suffix("})"))
+        .map_or_else(|| format!("&{receiver}"), |rest| format!("{{{rest}}}"))
 }
 
 fn is_fresh(value: &Expr) -> bool {
