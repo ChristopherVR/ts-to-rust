@@ -277,6 +277,29 @@ A value of such a class can only be constructed, tested with `instanceof` (both 
 
 A class in a function can also be given where a [constructor type](#constructor-values) is expected (`register(Dog)` for `register(c: new (name: string) => Animal)`, an element of a `(new () => Shape)[]`), and returned from a function declared to return one (`function kennel(): new (name: string) => Animal { return class extends Animal { ... }; }`, also as an arrow's body). The object standing for the class is made next to its declaration, once per run of it, so `named('x') === named('x')` is `false` and `instanceof` through the value is true only for objects of that run's class, as in JavaScript. Its instance type must be a class declared at module level (the class's base). Reading other properties, converting it to a string, extending a class value (other than a [factory](#mixins) used only in `extends` clauses), using a `typeof` value of it in another module, and using it inside a class in a function fail at conversion.
 
+## Classes used before their declaration
+
+Code that runs while the modules load can reach a class before its declaration has run: a static initializer of `M` calls a function outside the class that uses `M`, an earlier constant does, or another module of an import cycle. JavaScript throws a `ReferenceError` for every such use (`new M()`, `M.count`, `x instanceof M`, `M` as a value), and so does the compiled program, with the same message. The same holds for `let` and `const`, and a static field read before its initializer has run is `undefined`.
+
+```ts
+class Config {
+  static early = attempt(); // "Cannot access 'Config' before initialization"
+  size = 1;
+}
+function attempt(): string {
+  try { return String(new Config().size); } catch (error) { return (error as Error).message; }
+}
+```
+
+Where the program goes on after such a use, the constants and static fields hold what the modules' loading leaves, which the compiler computes by [evaluating the modules](module-data.md).
+
+Fail at conversion:
+
+- An error that nothing catches. Node.js throws it as the modules load, so the program never runs.
+- Initializers that may use a binding too early when the compiler cannot evaluate them: they read a file, the time or other state of the machine, or leave a value that module data cannot hold (a function).
+- A class in a function extending a module's class (`class Sub extends M`), where the function may run before `M` is declared, in some programs that also pass classes as values or whose modules import each other.
+- An import cycle where one module names an export in several ways (by its name and through a namespace) and uses it too early, since the message depends on which one it uses.
+
 ## Constructor values
 
 A class can be passed, stored and returned where a constructor type is expected, as in JavaScript, where a class is a value:
@@ -299,6 +322,9 @@ Each class given for a constructor type is an object of a generated class standi
 - `typeof Named` of a class expression a module-level `const` holds (`const Named = class Foo {}`) is a type like `typeof` of a declared class, also as a type argument (`count<typeof Named>(list)`), and `new () => T` given `Named` makes objects of it.
 - `Dog.name` is the class's name, and `console.log(Dog)` prints `[class Dog]` or `[class Dog extends Animal]`, as Node.js does, for a class without static fields. Inside an array, a Map or another value (`console.log([Dog, Cat])`, `console.log([kennel('!'), Dog])` of a class a function returns, `util.inspect(registry)`) a class prints the same way (`[class (anonymous)]` for an anonymous one), and `%j` writes it as JSON does a function.
 - An object literal holding classes needs no constructor type where the program constructs one through its property: with `const registry = { M, Other: N, nested: { P } }` (also `as const`, `Object.freeze` or `satisfies`), `new registry.M()` and `new registry.nested.P(1)` construct the classes, and `registry.M` is a value of type `typeof M`.
+- `registry.M = Sub` changes such an object where a module-level `const` holds it (or an object inside it), when its fields are classes, strings, numbers, booleans or such objects and the program uses it only to reach its properties (`registry.M`, `registry.inner.P`).
+- `new registry[key]()` constructs the class a varying key chooses, where the key's type names the properties (`key: 'M' | 'Other'`, `keyof typeof registry`) and the object and the key are variables or properties of them. A key that names no property (`text as keyof typeof registry`) throws the `TypeError` JavaScript throws.
+- A generic class in a module-level object (`const registry = { Box }`) is constructed through its property as by its name: `new registry.Box(4)` is a `Box<number>`, and `x instanceof registry.Box` and `registry.Box.name` work. The program may use the object only to read its properties, unless `Object.freeze` made it.
 - A generic class can be given for a constructor type naming its type arguments (`Box` for `new (label: string) => Box<number>`): the value constructs `Box<number>`.
 - `new (...args: any[]) => T` takes the arguments the `new` expressions on such values pass. They must all pass the same types, and each class given must accept them.
 - A constructor type with several construct signatures (`{ new (): Shape; new (size: number): Shape }`) constructs through the one TypeScript chose for each `new`.
@@ -313,8 +339,10 @@ Fail at conversion:
 - Constructor type parameters whose types use type parameters, overloads making different instance types, and an instance type other than a class (an interface).
 - A class not extending the instance type. TypeScript can type classes that look alike as one another: `[Dog, Cat]` is `(typeof Dog)[]` when `Cat` has exactly `Dog`'s members, and then `Cat` is not a `Dog`. Declare the constructor type then.
 - Static members read through a union of classes, and assigning a static through a value that may be a class inheriting it (JavaScript would give that class a property of its own).
-- Changing such an object literal where a module-level `const` holds it (`registry.M = Sub`, also through an alias or a function given the object, or `Object.assign`), choosing a class from it by a key that varies (`new registry[key]()`; declare a `Record` type), extending one of its classes (`extends registry.M`), and `InstanceType<typeof registry.M>`. An object literal in a function, holding a class of the same module whose static initializers run code.
-- Modules that import each other, where code that runs before a class's declaration may reach a function using the class as a value (JavaScript throws a `ReferenceError` there). Declare the class before that code.
+- Changing such an object literal where a module-level `const` holds it and the program also uses the object as a whole (an alias, an argument, `Object.keys`, `Object.assign`, destructuring), replacing an object inside it (`registry.inner = { M }`), and changing it from a function that runs while the modules load (a top-level `registry.M = Sub;` works).
+- Choosing a class by a key that a call makes (`new registry[pick()]()`; hold the key in a `const`), from a name that is no identifier in a module-level object (`'my-class'`), or where the key may choose a generic class, a class with an overloaded constructor or a class declared in a function. Keeping the class a varying key chooses (`const C = registry[key]`; declare a `Record` type).
+- A generic class in an object that a function makes, that the program passes on or whose property it assigns. Keeping it (`const B = registry.Box`) or reading its static members through the property.
+- Extending a class of such an object (`extends registry.M`), and `InstanceType<typeof registry.M>`.
 - Converting a value between two different constructor types (`typeof Dog` to `new (name: string) => Animal`), since each is a different object standing for the class.
 
 ### Decorators on local classes

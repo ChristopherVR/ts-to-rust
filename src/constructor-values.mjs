@@ -308,7 +308,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     }
     // A generic class constructs the instantiation the constructor type names (`new () => Box<number>`).
     let typeArguments = '';
-    if (info.node.typeParameters?.length) {
+    if (info.node.typeParameters?.length && !family.generic) {
       const part = !family.static && !family.instanceType.isUnion() && family.instanceType;
       if (!part || classes.get(part.symbol) !== info && byStatic.get(part.symbol) !== info) {
         fail(site, family.static ? `a generic class as a value of its own type (typeof ${info.name}) is unsupported (declare a constructor type that names its type arguments)`
@@ -474,21 +474,194 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     return ts.isShorthandPropertyAssignment(parent) && parent.name === outer
       || ts.isPropertyAssignment(parent) && parent.initializer === outer ? parent : undefined;
   };
+  // The property of a class registry `node` reads (`registry.M`, `registry['M']`): its declaration
+  // in the object literal.
+  const literalProperty = symbol => {
+    const [declaration, ...more] = symbol?.declarations ?? [];
+    return declaration && !more.length && (ts.isPropertyAssignment(declaration) || ts.isShorthandPropertyAssignment(declaration))
+      && ts.isObjectLiteralExpression(declaration.parent) ? declaration : undefined;
+  };
+  const propertyRead = node => {
+    node = ts.skipParentheses(node);
+    return literalProperty(ts.isPropertyAccessExpression(node) ? checker.getSymbolAtLocation(node.name)
+      : ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)
+        ? checker.getPropertyOfType(checker.getTypeAtLocation(node.expression), node.argumentExpression.text) : undefined);
+  };
+  // `new registry[key]()`, where the key varies among names of the literal's properties: the
+  // properties it may construct.
+  const keyedRegistryNews = new Map();
+  const keyedProperties = callee => {
+    if (!ts.isElementAccessExpression(callee) || ts.isStringLiteralLike(callee.argumentExpression)) return undefined;
+    const type = checker.getTypeAtLocation(callee.argumentExpression);
+    const keys = checker.getBaseConstraintOfType(type) ?? type;
+    const parts = keys.isUnion() ? keys.types : [keys];
+    const object = checker.getTypeAtLocation(callee.expression);
+    const properties = parts.map(part => part.isStringLiteral() ? { key: part.value,
+      declaration: literalProperty(checker.getPropertyOfType(object, part.value)) } : undefined);
+    return properties.length && properties.every(property => property?.declaration) ? properties : undefined;
+  };
+  const assigned = new Set();
   for (const file of files) {
     (function visit(node) {
       if (ts.isNewExpression(node)) {
         const callee = ts.skipParentheses(node.expression);
-        const symbol = ts.isPropertyAccessExpression(callee) ? checker.getSymbolAtLocation(callee.name)
-          : ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression)
-            ? checker.getPropertyOfType(checker.getTypeAtLocation(callee.expression), callee.argumentExpression.text) : undefined;
-        for (const declaration of symbol?.declarations ?? []) {
-          if ((ts.isPropertyAssignment(declaration) || ts.isShorthandPropertyAssignment(declaration))
-              && ts.isObjectLiteralExpression(declaration.parent)) registries.add(outerLiteral(declaration));
+        const property = propertyRead(callee);
+        if (property) registries.add(outerLiteral(property));
+        const keyed = !property && keyedProperties(callee);
+        if (keyed) {
+          keyedRegistryNews.set(node, keyed);
+          for (const { declaration } of keyed) registries.add(outerLiteral(declaration));
         }
+      }
+      if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+        const property = isWritten(node) || ts.isDeleteExpression(node.parent) ? propertyRead(node) : undefined;
+        if (property) assigned.add(property);
+        const held = property && classNamed(ts.isPropertyAssignment(property) ? property.initializer : property.name);
+        if (held && !held.node.typeParameters?.length) registries.add(outerLiteral(property));
       }
       ts.forEachChild(node, visit);
     })(file);
   }
+  // The variable a registry literal initializes directly, when the program uses the variable only
+  // to reach its properties: nothing else can then read or change the object.
+  const referencesOf = new Map();
+  const privateHolder = literal => {
+    let holder = literal;
+    while (ts.isParenthesizedExpression(holder.parent) || ts.isAsExpression(holder.parent) && ts.isConstTypeReference(holder.parent.type)) holder = holder.parent;
+    const declaration = holder.parent;
+    if (!ts.isVariableDeclaration(declaration) || declaration.initializer !== holder || declaration.type || !ts.isIdentifier(declaration.name)
+        || !(declaration.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(declaration.parent.parent)
+        || !ts.isSourceFile(declaration.parent.parent.parent)) return undefined;
+    if (!referencesOf.size) {
+      for (const file of files) {
+        (function visit(node) {
+          if (ts.isIdentifier(node)) {
+            const symbol = aliased(ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+              ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node));
+            if (symbol) referencesOf.set(symbol, [...referencesOf.get(symbol) ?? [], node]);
+          }
+          ts.forEachChild(node, visit);
+        })(file);
+      }
+    }
+    const uses = referencesOf.get(checker.getSymbolAtLocation(declaration.name)) ?? [];
+    return uses.every(use => {
+      if (isDeclarationName(use) && !ts.isPropertyAccessExpression(use.parent) || isTypeName(use) || ts.isImportSpecifier(use.parent) || ts.isExportSpecifier(use.parent)) return true;
+      const reference = ts.isPropertyAccessExpression(use.parent) && use.parent.name === use ? use.parent : use;
+      const member = reference.parent;
+      if (!(ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member)) || member.expression !== reference) return false;
+      // An inner literal read as an object of its own could be changed through it.
+      const property = propertyRead(member);
+      return property ? !ts.isPropertyAssignment(property) || !ts.isObjectLiteralExpression(ts.skipParentheses(property.initializer)) || isMemberPath(member)
+        : keyedRegistryNews.has(newOf(member));
+    }) ? declaration : undefined;
+  };
+  const newOf = callee => {
+    let outer = callee;
+    while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+    return ts.isNewExpression(outer.parent) && outer.parent.expression === outer ? outer.parent : undefined;
+  };
+  const isMemberPath = node => (ts.isPropertyAccessExpression(node.parent) || ts.isElementAccessExpression(node.parent)) && node.parent.expression === node
+    && (Boolean(keyedRegistryNews.get(newOf(node.parent))) || Boolean(propertyRead(node.parent))
+      && (!ts.isObjectLiteralExpression(ts.skipParentheses(propertyRead(node.parent).initializer ?? node)) || isMemberPath(node.parent)));
+  // A module-level registry whose properties the program assigns becomes an object of a class of
+  // its own, whose fields change as any object's do: the fields of its literals, or undefined.
+  const registryClasses = new Map();
+  const registryFields = literal => {
+    const fields = literal.properties.map(property => {
+      if (!ts.isShorthandPropertyAssignment(property) && !ts.isPropertyAssignment(property)
+          || !ts.isIdentifier(property.name) || property.name.text === 'constructor') return undefined;
+      const value = ts.isPropertyAssignment(property) ? ts.skipParentheses(property.initializer) : property.name;
+      const inner = ts.isObjectLiteralExpression(value) && value.properties.length ? registryFields(value) : undefined;
+      const info = inner ? undefined : classNamed(value);
+      if (info) return info.local || info.node.typeParameters?.length ? undefined : { property, value, info };
+      if (inner) return { property, value, inner };
+      const type = checker.getTypeOfSymbol(checker.getSymbolAtLocation(property.name));
+      const text = checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation);
+      return /^(?:string|number|boolean)$/u.test(text) ? { property, value, type: text } : undefined;
+    });
+    return fields.every(Boolean) ? fields : undefined;
+  };
+  for (const literal of registries) {
+    if (![...assigned].some(property => outerLiteral(property) === literal) || !privateHolder(literal)) continue;
+    const fields = registryFields(literal);
+    if (fields) {
+      (function add(node, list) {
+        registryClasses.set(node, { name: fresh('__tsr_Registry'), fields: list });
+        for (const field of list) if (field.inner) add(field.value, field.inner);
+      })(literal, fields);
+    }
+  }
+  // Generic classes in a registry: the object standing for one cannot construct it (it has no one
+  // instance type), so the program names the class itself where it constructs it through a
+  // property that always holds it.
+  const generics = new Map();
+  const genericFor = info => {
+    let family = generics.get(info);
+    if (!family) {
+      const base = { name: fresh('__tsr_Ctor'), overloads: [], generic: true };
+      bases.set(`generic ${bases.size}`, base);
+      family = { name: fresh(`__tsr_${info.name}_class`), info, base, instance: 'boolean', members: new Map(), static: true, generic: true };
+      generics.set(info, family);
+    }
+    return family;
+  };
+  // The generic class the registry property `node` reads always holds.
+  const genericRead = node => {
+    const property = propertyRead(node);
+    if (!property || !registries.has(outerLiteral(property))) return undefined;
+    const info = classNamed(ts.isPropertyAssignment(property) ? property.initializer : property.name);
+    if (!info || info.local || !info.node.typeParameters?.length) return undefined;
+    return info;
+  };
+  const genericName = (node, info) => {
+    const property = propertyRead(node);
+    const literal = outerLiteral(property);
+    let outer = literal;
+    while (ts.isParenthesizedExpression(outer.parent) || ts.isAsExpression(outer.parent) || ts.isSatisfiesExpression(outer.parent)) outer = outer.parent;
+    const frozen = ts.isCallExpression(outer.parent) && outer.parent.arguments[0] === outer && ts.isPropertyAccessExpression(outer.parent.expression)
+      && isGlobal(outer.parent.expression.expression, 'Object') && outer.parent.expression.name.text === 'freeze' && property.parent === literal;
+    if (assigned.has(property) || !frozen && !privateHolder(literal)) {
+      fail(node, `constructing the generic class ${info.name} through a property needs a module-level const object literal, which the program uses only to read its properties: ${info.name} could be another class there`);
+    }
+    const file = node.getSourceFile();
+    if (info.file === file) {
+      if (checker.resolveName(info.name, node, ts.SymbolFlags.Value, false) !== info.symbol) fail(node, `another ${info.name} hides the class here`);
+      return info.name;
+    }
+    info.exportedAs ??= { name: fresh(`__tsr_${info.name}_made`), home: info.file, of: info.name };
+    use(file, info.exportedAs);
+    return info.exportedAs.name;
+  };
+  // Expressions read again without a difference: names, properties without accessors, literals.
+  const isPure = node => {
+    node = ts.skipOuterExpressions(node);
+    if (ts.isIdentifier(node) || node.kind === K.ThisKeyword || ts.isLiteralExpression(node)
+        || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(node.kind)) return true;
+    if (ts.isPropertyAccessExpression(node)) {
+      const symbol = checker.getSymbolAtLocation(node.name);
+      return Boolean(symbol) && !(symbol.flags & ts.SymbolFlags.Accessor) && isPure(node.expression);
+    }
+    if (ts.isPrefixUnaryExpression(node)) return [K.MinusToken, K.PlusToken, K.ExclamationToken].includes(node.operator) && isPure(node.operand);
+    return ts.isElementAccessExpression(node) && checker.isArrayLikeType(checker.getTypeAtLocation(node.expression))
+      && isPure(node.expression) && isPure(node.argumentExpression);
+  };
+  // How V8 writes a callee in `... is not a constructor`.
+  const calleeText = node => {
+    node = ts.skipOuterExpressions(node);
+    if (ts.isPropertyAccessExpression(node)) return `${calleeText(node.expression)}.${node.name.text}`;
+    if (ts.isElementAccessExpression(node)) return `${calleeText(node.expression)}[${calleeText(node.argumentExpression)}]`;
+    return ts.isStringLiteralLike(node) ? JSON.stringify(node.text) : node.getText();
+  };
+  const noConstructors = new Map();
+  const noConstructor = (file, count) => {
+    const key = `${file.fileName}\0${count}`;
+    if (!noConstructors.has(key)) noConstructors.set(key, { file, count, name: fresh('__tsr_not_constructor') });
+    return noConstructors.get(key).name;
+  };
+  // `registry.Box` or `registry['Box']`, its object rewritten by `emit`.
+  const memberText = (node, emit) => emit(node.expression)
+    + (ts.isPropertyAccessExpression(node) ? `.${node.name.text}` : `[${node.argumentExpression.getText()}]`);
 
   // ---- Scan: constructor type nodes and class values.
   const typeNodes = new Map();
@@ -638,6 +811,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
           const property = registries.size ? registryProperty(node) : undefined;
           let family = property && registries.has(outerLiteral(property)) ? 'registry' : contextFamily(node);
           // A class in a function as its own value (`typeof Dog`) stays with src/local-classes.mjs.
+          if (info.node.typeParameters?.length && family === 'registry' && !info.local) genericFor(info);
           if (info.local && (family === 'own' || family === 'registry' || family?.static)) family = 'skip';
           // Where no constructor type is expected (`'abx'.search(Pattern)`, a species getter), the
           // class stays as written: the lowering compiles or rejects that use as before.
@@ -753,7 +927,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     if (valueSites.has(node)) {
       const { info, family } = valueSites.get(node);
       let target = family;
-      if (target === 'own' || target === 'registry') target = staticFor(info, node);
+      if (target === 'own' || target === 'registry') target = target === 'registry' && generics.has(info) ? genericFor(info) : staticFor(info, node);
       if (target === 'none' || !target) {
         fail(node, `a class used as a value needs a constructor type where it goes (new (...) => T or typeof ${info.name}): annotate the parameter, variable or field`);
       }
@@ -761,13 +935,52 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
       use(file, object);
       let name = object.name;
       if (family === 'registry') {
-        (object.literals ??= []).push(node);
         use(file, target);
         name += ` as ${target.name}`;
       }
       return ts.isShorthandPropertyAssignment(node.parent) ? `${node.getText(file)}: ${name}` : name;
     }
+    if (registryClasses.has(node)) {
+      const { name, fields } = registryClasses.get(node);
+      return `new ${name}(${fields.map(({ property, value }) => {
+        const text = rewrite(file, value) ?? value.getText(file);
+        return ts.isShorthandPropertyAssignment(property) && text.startsWith(`${value.text}: `) ? text.slice(value.text.length + 2) : text;
+      }).join(', ')})`;
+    }
+    if (keyedRegistryNews.has(node)) {
+      const { expression: receiver, argumentExpression: key } = ts.skipParentheses(node.expression);
+      if (!isPure(receiver) || !isPure(key)) fail(node, 'constructing the class a varying key chooses needs a variable or a property of one for the object and the key (hold the key in a const)');
+      const given = node.arguments ?? [];
+      const args = given.map(emit);
+      const object = emit(receiver);
+      const branches = keyedRegistryNews.get(node).map(({ key: name, declaration }) => {
+        const held = classNamed(ts.isPropertyAssignment(declaration) ? declaration.initializer : declaration.name);
+        if (!held || held.local) fail(node, `constructing the class a varying key chooses needs a module-level class for each key (here ${name})`);
+        if (held.node.typeParameters?.length) fail(node, `constructing the class a varying key chooses is unsupported where it may be the generic class ${held.name}`);
+        const family = staticFor(held, node);
+        if (family.base.overloads.length !== 1) fail(node, `constructing the class a varying key chooses is unsupported where it may be ${held.name}, whose constructor is overloaded`);
+        const { parameters } = family.base.overloads[0];
+        const count = parameters.some(parameter => parameter.rest) ? given.length : parameters.length;
+        if (given.slice(count).some(argument => !isPure(argument))) {
+          fail(node, `${held.name}, which the key may choose, takes fewer arguments than this new passes (pass variables)`);
+        }
+        return { name, text: `${object}${/^[A-Za-z_$][\w$]*$/u.test(name) ? `.${name}` : `[${JSON.stringify(name)}]`}.__new(${args.slice(0, count).join(', ')})` };
+      });
+      // A key TypeScript was told is a name of the object (`key as keyof typeof registry`) may
+      // not be one: JavaScript evaluates the arguments, then finds no constructor.
+      const effects = given.map((argument, index) => isPure(argument) ? undefined : args[index]).filter(Boolean);
+      if (given.some(ts.isSpreadElement)) fail(node, 'spreading arguments into the class a varying key chooses is unsupported');
+      return `(${branches.map(({ name, text }) => `${emit(key)} === ${JSON.stringify(name)} ? ${text} : `).join('')}${noConstructor(file, effects.length)}(${
+        [JSON.stringify(calleeText(node.expression)), ...effects].join(', ')}))`;
+    }
     if (ts.isNewExpression(node)) {
+      const generic = genericRead(node.expression);
+      if (generic) {
+        const callee = ts.skipParentheses(node.expression);
+        const name = genericName(callee, generic);
+        const typeArguments = node.typeArguments ? `<${node.typeArguments.map(emit).join(', ')}>` : '';
+        return `${memberText(callee, emit)}.__made(new ${name}${typeArguments}(${(node.arguments ?? []).map(emit).join(', ')}))`;
+      }
       const family = valueFamily(node.expression);
       if (family) {
         const base = family.base;
@@ -786,6 +999,12 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
       }
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword) {
+      const generic = genericRead(node.right);
+      if (generic) {
+        if (!isPure(node.left)) fail(node.left, 'instanceof of a generic class in an object needs a variable on the left');
+        const right = ts.skipParentheses(node.right);
+        return `${memberText(right, emit)}.__made(${emit(node.left)} instanceof ${genericName(right, generic)})`;
+      }
       const family = valueFamily(node.right);
       if (family) {
         if (!stableText(node.right)) fail(node.right, 'instanceof of a class value needs a variable, `this` or a property of them on the right');
@@ -801,6 +1020,11 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     if (ts.isTypeOfExpression(node) && valueFamily(node.expression)) {
       if (!stableText(node.expression)) fail(node, 'typeof of a class value needs a variable, `this` or a property of them');
       return "'function'";
+    }
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'name' && genericRead(node.expression)) {
+      genericName(ts.skipParentheses(node.expression), genericRead(node.expression));
+      const read = ts.skipParentheses(node.expression);
+      return `${memberText(read, emit)}.name`;
     }
     if (ts.isPropertyAccessExpression(node) && !classNamed(node)) {
       const family = valueFamily(node.expression);
@@ -925,6 +1149,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
   };
   const hosts = new Set([...objects.values()].filter(object => !object.info.local).map(object => object.info.file));
   for (const object of objects.values()) if (object.info.local) hosts.add(object.info.file);
+  for (const family of generics.values()) statics.set(family, family);
   for (const family of statics.values()) hosts.add(family.info.file);
   const usedFiles = new Set([...typeNodes.keys(), ...valueSites.keys()].map(node => node.getSourceFile()));
   let home = [...hosts][0] ?? [...usedFiles][0];
@@ -942,7 +1167,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
   for (const base of bases.values()) {
     put(home, `${exported(base)}abstract class ${base.name}<T> { constructor(readonly name: string) {}`
       + base.overloads.map(overload => ` abstract ${overload.method}(${parameterList(overload)}): T;`).join('')
-      + ' abstract __test(value: T): boolean; }');
+      + (base.generic ? ' __made<V>(value: V): V { return value; } }' : ' abstract __test(value: T): boolean; }'));
   }
   for (const family of statics.values()) {
     const members = [];
@@ -958,6 +1183,25 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
       undefined, 0, family.info?.node);
     if (ts.isClassExpression(family.info.node) && !family.info.local) expressionAliases.add(family.info);
   }
+  for (const [literal, { name, fields }] of registryClasses) {
+    const file = literal.getSourceFile();
+    const typeOf = field => {
+      if (field.inner) return registryClasses.get(field.value).name;
+      if (!field.info) return field.type;
+      const family = staticFor(field.info, field.property);
+      use(file, family);
+      return family.name;
+    };
+    put(file, `class ${name} { constructor(${fields.map(field => `public ${field.property.name.getText(file)}: ${typeOf(field)}`).join(', ')}) {} }`,
+      undefined, 0, literal);
+  }
+  for (const { file, count, name } of noConstructors.values()) {
+    const given = Array.from({ length: count }, (_, index) => index);
+    put(file, `function ${name}${count ? `<${given.map(index => `T${index}`).join(', ')}>` : ''}(${
+      ['callee: string', ...given.map(index => `_p${index}: T${index}`)].join(', ')}): never { throw new TypeError(callee + ' is not a constructor'); }`);
+  }
+  // Generic classes constructed through an object of another module.
+  for (const item of new Set([...uses.values()].flatMap(set => [...set]).filter(entry => entry.of))) put(item.home, `export { ${item.of} as ${item.name} };`);
   // A class expression bound to a constant names no type: its name becomes one too.
   for (const { node, name, file } of expressionAliases) {
     if (file.statements.some(statement => (ts.isTypeAliasDeclaration(statement) || ts.isInterfaceDeclaration(statement)
@@ -975,13 +1219,9 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     else {
       const { name, node, file } = object.info;
       const early = object.usedInside && runsStaticCode(node);
-      // The static code of a class may call a function making such a literal before the class
-      // is initialized for code outside it, which JavaScript answers with a ReferenceError.
-      const literal = runsStaticCode(node) && object.literals?.find(site => ts.findAncestor(site, ts.isFunctionLike)
-        && !ts.findAncestor(site, ancestor => ancestor === node) && (early ? loads(file, site.getSourceFile()) : site.getSourceFile() === file));
-      if (literal) fail(literal, `an object literal holding the class ${name} in a function, where ${name} has static initializers that run code, is unsupported (make the object in a module-level const)`);
       if (early) {
-        // The class's own static code uses the object.
+        // The class's own static code uses the object. Code outside the class that uses it before
+        // the class is declared finds the class uninitialized (src/const-eval.mjs, src/early-uses.mjs).
         put(object.home, text, undefined, 0, node);
         continue;
       }
@@ -1040,12 +1280,6 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     visit(entry && files.has(entry) ? entry : [...files][0]);
     for (const file of files) visit(file);
     return order;
-  }
-  // Whether running module `file` first runs `target` (or is running it).
-  function loads(file, target, seen = new Set()) {
-    if (file === target) return true;
-    seen.add(file);
-    return runtimeImports(file).some(next => !seen.has(next) && loads(next, target, seen));
   }
   function runtimeImports(file) {
     const values = new Set();
@@ -1112,7 +1346,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
       if (base.open) checkOpen(info, owns, parameters, overload.site);
       members.push(`${overload.method}(${parameterList(overload)}): ${instance} { return new ${ref}${object.typeArguments ?? ''}(${args.join(', ')}); }`);
     }
-    members.push(!family.static && family.instanceType.isUnion()
+    if (!family.generic) members.push(!family.static && family.instanceType.isUnion()
       ? `__test(value: ${instance}): boolean { return value instanceof ${ref}; }`
       : `__test(value: ${instance}): boolean { const object: ${rootOf(info).name}${object.typeArguments && rootOf(info) === info ? object.typeArguments : ''} = value; return object instanceof ${ref}; }`);
     if (family.static) {

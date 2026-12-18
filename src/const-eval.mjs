@@ -54,6 +54,113 @@ for (const typed of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint1
 }
 `;
 
+// Uses of a binding before its declaration has run, as ES modules treat them. CommonJS reads
+// such an export of another module (or of its own) as `undefined`; here it throws the
+// ReferenceError Node.js throws. The transpiled modules call these helpers (see
+// `evaluationSyntax` and `lexicalExports`):
+//   - `exports(target, names)` declares the lexical exports of a module, which throw until
+//     `open` allows the declaration to assign them, or until `release` if `hold` kept them;
+//   - `view(target, names)` is what a module of an import cycle sees of another one: an error
+//     names the binding as the importing module does;
+//   - `caught(error)` runs first in every `catch`, and `fields(constructor, names)` watches the
+//     static fields read or written before their initializers have run.
+// `early` counts the early uses the program could go on after.
+const EARLY_USES = `
+{
+  const early = new WeakSet();
+  const open = new WeakMap();
+  const state = { early: 0, failure: undefined };
+  const error = name => {
+    const thrown = new ReferenceError("Cannot access '" + name + "' before initialization");
+    early.add(thrown);
+    return thrown;
+  };
+  Object.defineProperty(globalThis, '__tsr_early', { value: Object.freeze({
+    state,
+    exports(target, names) {
+      open.set(target, new Map());
+      for (const name of names) {
+        let done = false;
+        let held;
+        Object.defineProperty(target, name, { enumerable: true, configurable: true,
+          get() {
+            if (!done) throw error(name);
+            return target[name];
+          },
+          set(value) {
+            const opened = open.get(target).get(name);
+            if (!opened) throw error(name);
+            if (opened === 'held') {
+              held = { value };
+              open.get(target).set(name, { held });
+              return;
+            }
+            if (opened === 'released') value = held.value;
+            done = true;
+            Object.defineProperty(target, name, { value, writable: true, enumerable: true, configurable: true });
+          } });
+      }
+    },
+    open(target, names) {
+      for (const name of names) open.get(target)?.set(name, 'open');
+    },
+    hold(target, names) {
+      for (const name of names) open.get(target)?.set(name, 'held');
+    },
+    // What the module itself reads of an export kept by 'hold'.
+    held(target, name) {
+      const state = open.get(target)?.get(name);
+      return state?.held ? state.held.value : target[name];
+    },
+    release(target, names) {
+      for (const name of names) {
+        open.get(target)?.set(name, 'released');
+        target[name] = undefined;
+      }
+    },
+    view(target, names) {
+      return new Proxy(target, { get(object, key) {
+        try {
+          return object[key];
+        } catch (thrown) {
+          if (!early.has(thrown) || typeof key !== 'string') throw thrown;
+          const name = Object.hasOwn(names, key) ? names[key] : key;
+          if (name === null) {
+            state.failure ??= "an export used before its declaration has run that the module imports under several names";
+          }
+          throw error(name);
+        }
+      } });
+    },
+    caught(thrown) {
+      if (thrown instanceof ReferenceError && /^Cannot access '.*' before initialization$/u.test(thrown.message)) state.early++;
+    },
+    fields(constructor, names) {
+      for (const name of names) {
+        Object.defineProperty(constructor, name, { enumerable: false, configurable: true,
+          get() {
+            state.early++;
+            return Reflect.get(Object.getPrototypeOf(constructor), name, this);
+          },
+          set(value) {
+            state.early++;
+            Object.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true });
+          } });
+      }
+    },
+    // What stands for a module the compile-time load does not have, such as node:fs: using it
+    // fails the load, importing it does not.
+    missing(specifier) {
+      const fail = () => {
+        state.failure ??= 'cannot load ' + specifier + ' at compile time';
+        throw new Error(state.failure);
+      };
+      return new Proxy({}, { get: fail, has: fail, ownKeys: fail });
+    },
+  }) });
+}
+`;
+
 // Timers for top-level await (only a graph with async modules has them): `setTimeout` and
 // `setInterval` on a virtual clock, each timer firing once the promise jobs run out, as Node fires
 // timers after the jobs of the task that set them. Node orders pending timers by expiry: the time
@@ -225,7 +332,7 @@ const TIMERS = `
 `;
 
 const LOADER = `
-(function (sources, links, entry) {
+(function (sources, links, entry, asyncFiles, views, lenient) {
   'use strict';
   const cache = new Map();
   function load(file) {
@@ -237,8 +344,12 @@ const LOADER = `
       + '\\nmodule.__tsr_has = function (__tsr_name) { try { eval(__tsr_name); return true; } catch (e) { return !(e instanceof ReferenceError); } };\\n})');
     const require = specifier => {
       const target = links[file][specifier];
-      if (target === undefined) throw new Error('cannot load ' + specifier + ' at compile time');
-      return load(target);
+      if (target === undefined) {
+        if (lenient) return __tsr_early.missing(specifier);
+        throw new Error('cannot load ' + specifier + ' at compile time');
+      }
+      const exported = load(target);
+      return views[file]?.[specifier] ? __tsr_early.view(exported, views[file][specifier]) : exported;
     };
     factory.call(undefined, module.exports, require, module);
     return module.exports;
@@ -262,7 +373,7 @@ export function evaluatedTextsOf(program) {
 
 // The JavaScript TypeScript emits for a module, as the compile-time context runs it.
 export function transpileForEvaluation(text, fileName, options = {}) {
-  return ts.transpileModule(text, {
+  const output = ts.transpileModule(text, {
     fileName,
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: false,
       importsNotUsedAsValues: undefined, verbatimModuleSyntax: false, isolatedModules: false, sourceMap: false,
@@ -270,11 +381,78 @@ export function transpileForEvaluation(text, fileName, options = {}) {
     reportDiagnostics: false,
     transformers: { before: [evaluationSyntax(fileName)] },
   }).outputText;
+  return declareLexicalExports(output, lexicalExports(ts.createSourceFile(fileName, text, ts.ScriptTarget.ES2022, false)).names);
+}
+
+// The exports of a module that `let`, `const`, `class` and `export default` declarations
+// initialize when they run, and the names each top-level statement initializes.
+function lexicalExports(file) {
+  const names = new Set();
+  const byStatement = new Map();
+  const locals = new Map();
+  const has = (node, kind) => Boolean(node.modifiers?.some(modifier => modifier.kind === kind));
+  const add = (statement, name) => {
+    names.add(name);
+    if (!byStatement.has(statement)) byStatement.set(statement, []);
+    byStatement.get(statement).push(name);
+  };
+  for (const statement of file.statements) {
+    if (has(statement, ts.SyntaxKind.DeclareKeyword)) continue;
+    const declared = [];
+    if (ts.isVariableStatement(statement) && statement.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) {
+      for (const declaration of statement.declarationList.declarations) {
+        (function collect(name) {
+          if (ts.isIdentifier(name)) declared.push(name.text);
+          else for (const element of name.elements) if (ts.isBindingElement(element)) collect(element.name);
+        })(declaration.name);
+      }
+    } else if (ts.isClassDeclaration(statement) && statement.name) declared.push(statement.name.text);
+    else if (ts.isExportAssignment(statement) && !statement.isExportEquals) add(statement, 'default');
+    for (const name of declared) locals.set(name, statement);
+    if (!has(statement, ts.SyntaxKind.ExportKeyword)) continue;
+    if (has(statement, ts.SyntaxKind.DefaultKeyword)) {
+      if (ts.isClassDeclaration(statement)) add(statement, 'default');
+    } else for (const name of declared) add(statement, name);
+  }
+  for (const statement of file.statements) {
+    if (!ts.isExportDeclaration(statement) || statement.moduleSpecifier || statement.isTypeOnly
+        || !statement.exportClause || !ts.isNamedExports(statement.exportClause)) continue;
+    for (const element of statement.exportClause.elements) {
+      const declaration = !element.isTypeOnly && locals.get((element.propertyName ?? element.name).text);
+      if (declaration) add(declaration, element.name.text);
+    }
+  }
+  return { names, byStatement };
+}
+
+// TypeScript starts a module with `exports.a = exports.b = void 0;`: the names of `lexical`
+// throw until their declarations run instead.
+function declareLexicalExports(output, lexical) {
+  if (!lexical.size) return output;
+  const marker = 'Object.defineProperty(exports, "__esModule", { value: true });';
+  const start = output.indexOf(marker);
+  if (start < 0) return output;
+  let at = start + marker.length;
+  const seen = new Set();
+  const others = [];
+  for (;;) {
+    const line = /^\r?\n((?:exports\.[\p{ID_Continue}$]+ = )+)void 0;/u.exec(output.slice(at));
+    const names = line?.[1].match(/(?<=exports\.)[\p{ID_Continue}$]+/gu);
+    if (!names || names.some(name => seen.has(name))) break;
+    for (const name of names) {
+      seen.add(name);
+      if (!lexical.has(name)) others.push(`exports.${name} = void 0;`);
+    }
+    at += line[0].length;
+  }
+  return `${output.slice(0, start + marker.length)} __tsr_early.exports(exports, ${JSON.stringify([...lexical])}); ${others.join(' ')}${output.slice(at)}`;
 }
 
 // Loads CommonJS modules `sources` (file -> text; `links`: file -> specifier -> file) from
-// `entry` in a fresh deterministic context, after `prelude` has run there.
-export function runModules(sources, links, entry, prelude = '', asyncFiles = []) {
+// `entry` in a fresh deterministic context, after `prelude` has run there. `views`: file ->
+// specifier -> the names the file imports (see `importViews`). `lenient`: importing a module
+// that is not there is no error until the program uses it.
+export function runModules(sources, links, entry, prelude = '', asyncFiles = [], views = {}, lenient = false) {
   // With async modules (`asyncFiles`), the context runs its own promise jobs after each evaluation.
   const globals = Object.create(null);
   globals.TextDecoder = globalThis.TextDecoder;
@@ -282,9 +460,9 @@ export function runModules(sources, links, entry, prelude = '', asyncFiles = [])
   const context = vm.createContext(globals, { codeGeneration: { strings: true, wasm: false },
     ...asyncFiles.length ? { microtaskMode: 'afterEvaluate' } : {} });
   // Only the async loader drains the realm's job queue under the VM timeout.
-  const setup = asyncFiles.length ? HARDEN + TIMERS : HARDEN + 'delete globalThis.Promise;\n';
+  const setup = asyncFiles.length ? HARDEN + EARLY_USES + TIMERS : HARDEN + EARLY_USES + 'delete globalThis.Promise;\n';
   vm.runInContext(setup + prelude, context, { timeout: TIME_BUDGET_MS });
-  context.__tsr_args = [sources, links, entry, asyncFiles];
+  context.__tsr_args = [sources, links, entry, asyncFiles, views, lenient];
   if (asyncFiles.length) {
     const started = Date.now();
     const timeout = () => Math.max(1, TIME_BUDGET_MS - (Date.now() - started));
@@ -299,10 +477,82 @@ export function runModules(sources, links, entry, prelude = '', asyncFiles = [])
     if (vm.runInContext('__tsr_timers.pending', context)) {
       throw new Error('a timer is still pending when the modules finish loading: Node fires it among the program\'s calls');
     }
-    return { cache, context };
+    return finished(cache, context);
   }
-  const cache = vm.runInContext(`${LOADER}(...globalThis.__tsr_args)`, context, { timeout: TIME_BUDGET_MS });
-  return { cache, context };
+  return finished(vm.runInContext(`${LOADER}(...globalThis.__tsr_args)`, context, { timeout: TIME_BUDGET_MS }), context);
+}
+
+// A load that met something it cannot reproduce fails, even if the program caught the error.
+function finished(cache, context) {
+  const { early, failure } = vm.runInContext('__tsr_early.state', context);
+  if (failure) throw new Error(failure);
+  return { cache, context, early };
+}
+
+// How `module` names the class `named` of module `target`: as its imports do, when they all use
+// the class's own name, or else null.
+function classNameIn(module, links, target, named) {
+  let found = false;
+  for (const statement of module.statements) {
+    if (!ts.isImportDeclaration(statement) || statement.importClause?.isTypeOnly || links[statement.moduleSpecifier.text] !== target) continue;
+    const clause = statement.importClause;
+    if (clause?.name) return null;
+    if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) found = true;
+    else for (const element of clause?.namedBindings?.elements ?? []) {
+      const exported = (element.propertyName ?? element.name).text;
+      if (exported === named && element.name.text === named) found = true;
+      else if (exported === named || exported === 'default') return null;
+    }
+  }
+  return found ? named : null;
+}
+
+// For each module of `modules` that is part of an import cycle, the names it imports from other
+// modules: specifier -> exported name -> its own name for it (null: several). An error for using
+// one too early names it so, as Node.js does.
+export function importViews(modules, links) {
+  const cyclic = (from, target) => {
+    const seen = new Set();
+    const pending = [target];
+    while (pending.length) {
+      const file = pending.pop();
+      if (file === from) return true;
+      if (seen.has(file)) continue;
+      seen.add(file);
+      pending.push(...Object.values(links[file] ?? {}));
+    }
+    return false;
+  };
+  const views = Object.create(null);
+  for (const module of modules) {
+    const own = links[module.fileName];
+    for (const specifier of Object.keys(own)) {
+      if (!cyclic(module.fileName, own[specifier])) continue;
+      const names = Object.create(null);
+      const add = (exported, local) => { names[exported] = exported in names && names[exported] !== local ? null : local; };
+      const imports = module.statements.filter(statement => ts.isImportDeclaration(statement)
+        && statement.moduleSpecifier.text === specifier && !statement.importClause?.isTypeOnly);
+      for (const { importClause: clause } of imports) {
+        if (clause?.name) add('default', clause.name.text);
+        if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+          for (const element of clause.namedBindings.elements) {
+            if (!element.isTypeOnly) add((element.propertyName ?? element.name).text, element.name.text);
+          }
+        }
+      }
+      // Through a namespace, an export goes by its exported name.
+      if (imports.some(({ importClause: clause }) => clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings))) {
+        for (const exported of Object.keys(names)) add(exported, exported);
+      }
+      // An object standing for a class is used where the module names the class.
+      for (const exported of Object.keys(names)) {
+        const named = /^__tsr_(.+)_\d+$/u.exec(exported)?.[1];
+        if (named) names[exported] = classNameIn(module, own, own[specifier], named);
+      }
+      (views[module.fileName] ??= Object.create(null))[specifier] = names;
+    }
+  }
+  return views;
 }
 
 // The import and export specifiers of `module` naming modules of `modules`: specifier -> file.
@@ -323,7 +573,7 @@ export function moduleLinks(module, checker, modules) {
 // for an async module it imports runs once that finishes, and the others run at once. The
 // context's promise jobs run until loading ends (or fails).
 const ASYNC_LOADER = `
-(function (sources, links, entry, asyncFiles) {
+(function (sources, links, entry, asyncFiles, views, lenient) {
   'use strict';
   const cache = new Map();
   const pending = new Map();
@@ -343,8 +593,12 @@ const ASYNC_LOADER = `
       + '\\nmodule.__tsr_has = function (__tsr_name) { try { eval(__tsr_name); return true; } catch (e) { return !(e instanceof ReferenceError); } };\\n})');
     const require = specifier => {
       const target = links[file][specifier];
-      if (target === undefined) throw new Error('cannot load ' + specifier + ' at compile time');
-      return cache.get(target).exports;
+      if (target === undefined) {
+        if (lenient) return __tsr_early.missing(specifier);
+        throw new Error('cannot load ' + specifier + ' at compile time');
+      }
+      const exported = cache.get(target).exports;
+      return views[file]?.[specifier] ? __tsr_early.view(exported, views[file][specifier]) : exported;
     };
     const run = () => factory.call(undefined, module.exports, require, module);
     const wait = waits.length ? (async () => { for (const each of waits) await each; await run(); })()
@@ -378,6 +632,28 @@ export const PRIVATE_STATIC_READER = '__tsr_private';
 // layer uses so an ESM source containing them remains valid in the evaluator.
 const evaluationSyntax = fileName => context => {
   const f = context.factory;
+  const helper = (name, args) => f.createExpressionStatement(f.createCallExpression(
+    f.createPropertyAccessExpression(f.createIdentifier('__tsr_early'), name), undefined, args));
+  const strings = names => f.createArrayLiteralExpression(names.map(name => f.createStringLiteral(name)));
+  const isStatic = member => Boolean(member.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.StaticKeyword));
+  // The objects standing for classes used as values (src/constructor-values.mjs): their names,
+  // and the class each stands for with its statement.
+  let classObjects;
+  // `catch` clauses tell the early uses they catch (see EARLY_USES).
+  const caught = (clause, rethrow = false) => {
+    const pattern = clause?.variableDeclaration && !ts.isIdentifier(clause.variableDeclaration.name) ? clause.variableDeclaration.name : undefined;
+    const name = clause?.variableDeclaration && !pattern ? clause.variableDeclaration.name : f.createUniqueName('__tsr_error');
+    const value = () => ts.isIdentifier(name) && name.parent ? f.createIdentifier(name.text) : name;
+    return f.createCatchClause(f.createVariableDeclaration(name), f.createBlock([
+      helper('caught', [value()]),
+      ...pattern ? [f.createVariableStatement(undefined, f.createVariableDeclarationList(
+        [f.createVariableDeclaration(pattern, undefined, undefined, value())], ts.NodeFlags.Let))] : [],
+      ...rethrow ? [f.createThrowStatement(value())] : clause.block.statements,
+    ], true));
+  };
+  // The classes of objects made before the class they stand for (its own static code uses them):
+  // they reach that class as it is being defined, under a name of the module's own.
+  let standIns;
   const visit = node => {
     if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword) {
       // `main` is false: the entry module rejects it (src/modules.mjs).
@@ -385,30 +661,134 @@ const evaluationSyntax = fileName => context => {
         f.createPropertyAssignment(name, f.createStringLiteral(moduleLocationValue(fileName, name)))),
       f.createPropertyAssignment('main', f.createFalse())]);
     }
+    const original = node;
+    if (ts.isIdentifier(node) && classObjects.has(node.text)) {
+      // The object standing for a class is used where the program names the class: that throws
+      // until the class is declared (inside its own declaration the class has its name already).
+      const { name, holder, declaration, exported } = classObjects.get(node.text);
+      const parent = node.parent;
+      if (!parent || !ts.isExpression(node) || parent === declaration || ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)
+          || parent.name === node || ts.isShorthandPropertyAssignment(parent)) return node;
+      const value = exported && holder.pos > declaration.pos ? f.createCallExpression(f.createPropertyAccessExpression(
+        f.createIdentifier('__tsr_early'), 'held'), undefined, [f.createIdentifier('exports'), f.createStringLiteral(node.text)]) : node;
+      return ts.findAncestor(node, ancestor => ancestor === holder) ? value : f.createParenthesizedExpression(f.createComma(name, value));
+    }
+    if (ts.isIdentifier(node) && standIns.size && ts.isExpression(node) && !(node.parent?.name === node)) {
+      const standIn = ts.findAncestor(node, ancestor => standIns.has(ancestor));
+      if (standIn && standIns.get(standIn) === node.text) return f.createIdentifier('__tsr_defined_' + node.text);
+    }
     node = ts.visitEachChild(node, visit, context);
+    if (ts.isTryStatement(node)) {
+      if (!node.finallyBlock) return f.updateTryStatement(node, node.tryBlock, caught(node.catchClause), undefined);
+      // An error a `finally` block drops counts as caught.
+      const block = node.catchClause ? f.createBlock([f.createTryStatement(node.tryBlock, caught(node.catchClause), undefined)], true) : node.tryBlock;
+      return f.updateTryStatement(node, block, caught(undefined, true), node.finallyBlock);
+    }
     if (!ts.isClassDeclaration(node) && !ts.isClassExpression(node)) return node;
-    const fields = node.members.filter(member => ts.isPropertyDeclaration(member) && ts.isPrivateIdentifier(member.name)
-      && member.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.StaticKeyword));
-    if (!fields.length) return node;
-    const name = f.createIdentifier('__tsr_field');
-    const cases = fields.map(field => f.createCaseClause(f.createStringLiteral(field.name.text),
-      [f.createReturnStatement(f.createPropertyAccessExpression(f.createThis(), f.createPrivateIdentifier(field.name.text)))]));
-    const reader = f.createMethodDeclaration([f.createModifier(ts.SyntaxKind.StaticKeyword)], undefined, PRIVATE_STATIC_READER,
-      undefined, undefined, [f.createParameterDeclaration(undefined, undefined, name)], undefined,
-      f.createBlock([f.createSwitchStatement(name, f.createCaseBlock(cases))], true));
-    const members = [...node.members, reader];
+    let members = node.members;
+    const fields = members.filter(member => ts.isPropertyDeclaration(member) && ts.isPrivateIdentifier(member.name) && isStatic(member));
+    if (fields.length) {
+      const name = f.createIdentifier('__tsr_field');
+      const cases = fields.map(field => f.createCaseClause(f.createStringLiteral(field.name.text),
+        [f.createReturnStatement(f.createPropertyAccessExpression(f.createThis(), f.createPrivateIdentifier(field.name.text)))]));
+      const reader = f.createMethodDeclaration([f.createModifier(ts.SyntaxKind.StaticKeyword)], undefined, PRIVATE_STATIC_READER,
+        undefined, undefined, [f.createParameterDeclaration(undefined, undefined, name)], undefined,
+        f.createBlock([f.createSwitchStatement(name, f.createCaseBlock(cases))], true));
+      members = [...members, reader];
+    }
+    // Static fields whose initializers run after other code of the class.
+    const watched = [];
+    let ran = false;
+    for (const member of original.members) {
+      if (ts.isClassStaticBlockDeclaration(member)) ran = true;
+      if (!ts.isPropertyDeclaration(member) || !isStatic(member) || ts.isPrivateIdentifier(member.name)) continue;
+      if (ran && (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name)) && !['name', 'length', 'prototype'].includes(member.name.text)) {
+        watched.push(member.name.text);
+      }
+      if (member.initializer && !ts.isLiteralExpression(member.initializer)) ran = true;
+    }
+    const decorated = [original, ...original.members].some(item => ts.canHaveDecorators(item) && ts.getDecorators(item)?.length);
+    if (watched.length && !decorated) {
+      members = [f.createClassStaticBlockDeclaration(f.createBlock([helper('fields', [f.createThis(), strings(watched)])])), ...members];
+    }
+    const defined = [...classObjects.values()].find(item => standIns.has(item.standIn) && item.node === original);
+    if (defined) {
+      members = [f.createClassStaticBlockDeclaration(f.createBlock([f.createExpressionStatement(
+        f.createAssignment(f.createIdentifier('__tsr_defined_' + standIns.get(defined.standIn)), f.createThis()))])), ...members];
+    }
+    if (members === node.members) return node;
     return ts.isClassDeclaration(node)
       ? f.updateClassDeclaration(node, node.modifiers, node.name, node.typeParameters, node.heritageClauses, members)
       : f.updateClassExpression(node, node.modifiers, node.name, node.typeParameters, node.heritageClauses, members);
   };
-  return file => ts.visitNode(file, visit);
+  return file => {
+    classObjects = classObjectsOf(file, f);
+    standIns = new Map([...classObjects.values()].filter(item => item.standIn && item.holder.pos > item.declaration.pos).map(item => [item.standIn, item.named]));
+    const { byStatement } = lexicalExports(file);
+    const statements = [];
+    for (const named of new Set(standIns.values())) {
+      statements.push(f.createVariableStatement(undefined, f.createVariableDeclarationList([f.createVariableDeclaration('__tsr_defined_' + named)], ts.NodeFlags.Let)));
+    }
+    const onExports = (name, names) => statements.push(helper(name, [f.createIdentifier('exports'), strings(names)]));
+    // Objects standing for classes made before their class (its own static code uses them).
+    const held = new Map();
+    for (const statement of file.statements) {
+      const names = byStatement.get(statement);
+      if (names) {
+        const early = [...classObjects.values()].find(item => item.declaration.parent.parent === statement && item.holder.pos > statement.pos);
+        if (early) held.set(early.holder, [...held.get(early.holder) ?? [], ...names]);
+        onExports(early ? 'hold' : 'open', names);
+      }
+      let visited = ts.visitNode(statement, visit);
+      // TypeScript drops an exported `let` without an initializer, which initializes it.
+      if (names && ts.isVariableStatement(visited) && visited.declarationList.flags & ts.NodeFlags.Let) {
+        visited = f.updateVariableStatement(visited, visited.modifiers, f.updateVariableDeclarationList(visited.declarationList,
+          visited.declarationList.declarations.map(declaration => declaration.initializer ? declaration
+            : f.updateVariableDeclaration(declaration, declaration.name, undefined, declaration.type, f.createVoidZero()))));
+      }
+      statements.push(visited);
+      if (held.has(statement)) onExports('release', held.get(statement));
+    }
+    return f.updateSourceFile(file, statements);
+  };
 };
+
+// The constants of `file` holding the objects that stand for its classes: name -> the class's
+// name, how the module reaches it, the class and the statement declaring it, the constant's own
+// declaration and the class of the object.
+function classObjectsOf(file, f) {
+  const objects = new Map();
+  const exported = statement => statement.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword);
+  for (const statement of file.statements) {
+    const declaration = ts.isVariableStatement(statement) && statement.declarationList.declarations.length === 1
+      ? statement.declarationList.declarations[0] : undefined;
+    const named = declaration && ts.isIdentifier(declaration.name) && declaration.initializer && ts.isNewExpression(declaration.initializer)
+      && /^__tsr_(.+)_\d+$/u.exec(declaration.name.text)?.[1];
+    if (!named) continue;
+    const made = declaration.initializer.expression;
+    const standIn = file.statements.find(item => ts.isClassDeclaration(item) && ts.isIdentifier(made) && item.name?.text === made.text);
+    for (const holder of file.statements) {
+      if (ts.isClassDeclaration(holder) && holder.name?.text === named) {
+        objects.set(declaration.name.text, { named, name: f.createIdentifier(named), node: holder, holder, declaration, standIn,
+          exported: exported(statement) });
+      } else if (ts.isVariableStatement(holder)) {
+        const item = holder.declarationList.declarations.find(variable => ts.isIdentifier(variable.name) && variable.name.text === named);
+        if (item) {
+          objects.set(declaration.name.text, { named, name: exported(holder) ? f.createPropertyAccessExpression(f.createIdentifier('exports'), named)
+            : f.createIdentifier(named), node: item.initializer && ts.skipOuterExpressions(item.initializer), holder, declaration, standIn,
+            exported: exported(statement) });
+        }
+      }
+    }
+  }
+  return objects;
+}
 
 export function createModuleEvaluator(program, checker, source, modules) {
   let loaded;
-  function loadAll() {
-    if (loaded) return loaded;
-    loaded = { error: 'not loaded' };
+  function loadAll(lenient = false) {
+    if (loaded && !lenient) return loaded;
+    if (!lenient) loaded = { error: 'not loaded' };
     const sources = Object.create(null);
     const links = Object.create(null);
     const options = program.getCompilerOptions();
@@ -418,17 +798,20 @@ export function createModuleEvaluator(program, checker, source, modules) {
       links[file] = moduleLinks(module, checker, modules);
     }
     const asyncFiles = [...modules].filter(awaitsAtTopLevel).map(module => module.fileName);
+    let result;
     try {
-      loaded = { cache: runModules(sources, links, source.fileName, '', asyncFiles).cache };
+      result = runModules(sources, links, source.fileName, '', asyncFiles, importViews(modules, links), lenient);
+      // Promises may keep an error no `catch` sees.
+      if (asyncFiles.length) result.early = undefined;
     } catch (error) {
-      loaded = { error: String(error?.message ?? error) || 'module evaluation failed' };
+      result = { error: String(error?.message ?? error) || 'module evaluation failed' };
     }
-    return loaded;
+    if (!lenient) loaded = result;
+    return result;
   }
 
   // The final value of module constant `name` declared in `module`, or `{ error }`.
-  return function valueOf(module, name, exported) {
-    const state = loadAll();
+  function valueOf(module, name, exported, state = loadAll()) {
     if (state.error) return { error: state.error };
     const record = state.cache.get(module.fileName);
     if (!record) return { error: 'module not loaded' };
@@ -442,5 +825,19 @@ export function createModuleEvaluator(program, checker, source, modules) {
     } catch (error) {
       return { error: String(error?.message ?? error) };
     }
+  }
+  // How loading the modules uses bindings and static fields before their declarations have run:
+  // `{ early }`, the number of such uses the program goes on after (undefined: not known), or
+  // `{ error }`. Modules the load does not have (node:fs) may be imported.
+  let uses;
+  valueOf.earlyUses = () => {
+    if (!uses) {
+      uses = loadAll();
+      if (uses.error) uses = loadAll(true);
+    }
+    return uses;
   };
+  // `valueOf` as that load leaves it.
+  valueOf.left = (module, name, exported) => valueOf(module, name, exported, valueOf.earlyUses());
+  return valueOf;
 }
