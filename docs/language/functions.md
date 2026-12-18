@@ -39,7 +39,7 @@ A parameter may be an object or array pattern (`function area({ w, h = 1 }: Size
 - a name the body assigns is a mutable local, as parameters are;
 - a parameter as a whole may also have a default (`[a, b]: readonly number[] = [1, 2]`).
 
-Object rest (`{ a, ...rest }`) is a new record of the other fields (a shallow copy, as in JavaScript). Of an object whose fields change it holds the fields' values at that moment, and fails at conversion when one of the rest fields holds an array, object or function (JavaScript would share it with the rest). Changing a destructured collection in place fails at conversion. Closure parameters may also have defaults (`(x = 1) => ...` for a function type whose parameter is optional).
+Object rest (`{ a, ...rest }`) is a new record of the other fields (a shallow copy, as in JavaScript). Of an object whose fields change it holds the fields' values at that moment, and fails at conversion when one of the rest fields holds an array, object or function (JavaScript would share it with the rest). Changing a destructured collection in place makes its kind [shared](sharing.md). Closure parameters may also have defaults (`(x = 1) => ...` for a function type whose parameter is optional).
 
 ## Generics and branded types
 

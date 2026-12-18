@@ -204,7 +204,6 @@ test('arrays, optional element reads and for...of match JavaScript', async t => 
 test('arrays fail closed where JavaScript reference identity would be observable', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
-    ['function add(a: number[]): void { a.push(1); }\nexport function f(): number { add([1]); return 0; }', /needs a local/u],
     ['export function f(): number { const a = [1]; for (const x of a) { a.push(x); } return a.length; }', /cannot change while for\.\.\.of iterates/u],
     ['export function f(a: number[]): number { return a[0] + 1; }', /TS2532|TS18048|unsupported operand/u],
     ['export function f(): number { const a = []; return a.length; }', /annotate it|implicitly has type|TS7034|TS7005/u],

@@ -401,7 +401,9 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   }
   function write(target) {
     if (initializing(strip(target))) return;
-    writes.push(expr(target));
+    const node = expr(target);
+    node.site = target;
+    writes.push(node);
   }
   function observe(target) {
     observes.push(expr(target));
@@ -595,10 +597,12 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
       flow(expr(node.expression), heap);
     } else if (ts.isPropertyAssignment(node) && trackedAt(node.initializer)) {
       const dict = node.parent && trackedAt(node.parent);
+      if (entryOf(node.parent)) flow(expr(node.initializer), heap);
       if (!dict && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))) flow(expr(node.initializer), fieldNode(node.name.text));
       else flow(expr(node.initializer), heap);
     } else if (ts.isShorthandPropertyAssignment(node)) {
       const symbol = checker.getShorthandAssignmentValueSymbol(node);
+      if (symbol && trackedAt(node.name) && entryOf(node.parent)) flow(symbolNode(symbol), heap);
       if (symbol && trackedAt(node.name)) flow(symbolNode(symbol), node.parent && trackedAt(node.parent) ? heap : fieldNode(node.name.text));
     } else if (ts.isArrayLiteralExpression(node)) {
       for (const element of node.elements) if (!ts.isSpreadElement(element) && trackedAt(element)) flow(expr(element), heap);
@@ -620,6 +624,13 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     }
     if (ts.isExpression(node) && trackedAt(node) && !ts.isTypeNode?.(node)) expr(node);
     ts.forEachChild(node, visit);
+  }
+
+  // Whether an object literal makes a dictionary (`const d: Record<string, number[]> = { a: [1] }`):
+  // only its context has that type.
+  function entryOf(literal) {
+    const type = checker.getContextualType(literal);
+    return Boolean(type) && (type.isUnion() ? type.types : [type]).some(dictionary);
   }
 
   function escapeUnresolved(node) {
@@ -707,8 +718,57 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     }
   }
   solve();
+  // The memories module-level code makes or names.
+  let moduleOwned;
+  function moduleMemories() {
+    if (moduleOwned) return moduleOwned;
+    moduleOwned = new Set([...memoryOf].filter(([site]) => !enclosingFunction(site)).map(([, id]) => id));
+    for (const file of files) for (const statement of file.statements) {
+      if (!ts.isVariableStatement(statement)) continue;
+      for (const { name } of statement.declarationList.declarations) {
+        const symbol = ts.isIdentifier(name) && checker.getSymbolAtLocation(name);
+        for (const id of symbol && nodes.get(identity(symbol))?.pts || []) moduleOwned.add(id);
+      }
+    }
+    return moduleOwned;
+  }
+  // Whether a change is made only while the modules load: by a module-level initializer, or by a
+  // module function that only initializers, or functions only they call, name.
+  function loadOnly(site, seen = new Set()) {
+    const fn = enclosingFunction(site);
+    if (!fn) return true;
+    if (seen.has(fn)) return true;
+    seen.add(fn);
+    if (!ts.isFunctionDeclaration(fn) || !fn.name || fn.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)) return false;
+    const symbol = checker.getSymbolAtLocation(fn.name);
+    return (usesOf().get(symbol) ?? []).every(use => loadOnly(use, seen));
+  }
+  let sites;
+  function siteOf(id) {
+    sites ??= new Map([...memoryOf].map(([site, made]) => [made, site]));
+    return sites.get(id);
+  }
+  function within(node, root) {
+    for (let at = node; at; at = at.parent) if (at === root) return true;
+    return false;
+  }
+  let uses;
+  function usesOf() {
+    if (uses) return uses;
+    uses = new Map();
+    for (const file of files) (function scan(node) {
+      if (ts.isIdentifier(node) && !isDeclarationName(node)) {
+        const symbol = symbolAt(node);
+        if (symbol?.flags & ts.SymbolFlags.Function) uses.set(symbol, [...uses.get(symbol) ?? [], node]);
+      }
+      ts.forEachChild(node, scan);
+    })(file);
+    return uses;
+  }
   const written = new Set();
   for (const node of writes) for (const id of node.pts) written.add(id);
+  const writtenLater = new Set();
+  for (const node of writes) if (!loadOnly(node.site)) for (const id of node.pts) writtenLater.add(id);
   const observed = new Set();
   for (const node of observes) for (const id of node.pts) observed.add(id);
   const backingObserved = new Set();
@@ -734,6 +794,32 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     constant(symbol) {
       const known = nodes.get(identity(symbol));
       return Boolean(known?.pts.size) && [...known.pts].every(id => !written.has(id) && !observed.has(id));
+    },
+    // Whether `node` may be a collection of module data that code running after the modules load
+    // changes: one made outside every function, or held by a module-level variable. (One the module
+    // initializer `start` makes cannot change before that initializer has read it.)
+    changedData(node, start) {
+      const known = exprNodes.get(strip(node));
+      if (!known) return true;
+      return [...known.pts].some(id => writtenLater.has(id) && moduleMemories().has(id) && !(siteOf(id) && within(siteOf(id), start)));
+    },
+    // The place where the module initializer `start`, or one of the functions `bodies` it runs,
+    // changes a collection of module data that this run does not make itself.
+    changesOtherData(start, bodies) {
+      const made = site => within(site, start) || [...bodies].some(body => within(site, body));
+      return writes.find(node => made(node.site)
+        && [...node.pts].some(id => moduleMemories().has(id) && siteOf(id) && !made(siteOf(id))))?.site;
+    },
+    // Whether the collections module constant `symbol` is or holds may be ones other module-level
+    // code makes, which code running after the modules load changes.
+    namesOtherData(symbol, initializer) {
+      const ids = new Set([...nodes.get(identity(symbol))?.pts ?? [], ...holdsAt(initializer) && !trackedAt(initializer)
+        || elementsHoldAt(initializer) ? heap.pts : []]);
+      return [...ids].some(id => writtenLater.has(id) && siteOf(id) && !enclosingFunction(siteOf(id)) && !within(siteOf(id), initializer));
+    },
+    // The same for the collections fields of a name hold, whatever the object.
+    fieldConstant(name) {
+      return [...nodes.get('field:' + name)?.pts ?? []].every(id => !written.has(id) && !observed.has(id));
     },
     // The same for every collection held inside another one, a summary of the whole program.
     heldConstant: () => [...heap.pts].every(id => !written.has(id) && !observed.has(id)),

@@ -39,8 +39,6 @@ test('rest parameters gather the remaining arguments', async t => {
 
 test('rest parameters that would share or change arrays fail closed', async t => {
   await rejects(t, [
-    ['changed rest', 'function f(...xs: number[]): number { xs.push(1); return xs.length; }\nexport function g(): number { return f(1); }',
-      /rest parameter|needs a local|cannot change/u],
     ['as a value', 'function f(...xs: number[]): number { return xs.length; }\nfunction call(h: (a: number) => number): number { return h(1); }\nexport function g(): number { return call(f); }',
       /function type with a rest parameter|TS2345/u],
   ]);

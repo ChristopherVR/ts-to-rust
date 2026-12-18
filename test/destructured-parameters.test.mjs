@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 // Destructured parameters (object and array patterns, nested, with defaults) of functions,
 // arrows, closures, methods and constructors unpack a hidden parameter at the start of the body.
@@ -50,11 +50,4 @@ export function classes(): string {
 
 test('destructured parameters unpack records, tuples and arrays with defaults', async t => {
   await compareStrings(t, SOURCE, ['params', 'classes']);
-});
-
-test('destructured parameters that JavaScript would treat differently fail closed', async t => {
-  await rejects(t, [
-    ['changing a destructured array', 'function f({ xs }: { xs: number[] }): number { xs.push(1); return xs.length; }\nexport function g(): number { return f({ xs: [] }); }',
-      /cannot change/u],
-  ]);
 });

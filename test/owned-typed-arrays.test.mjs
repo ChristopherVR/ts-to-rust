@@ -402,7 +402,6 @@ test('typed array changes that JavaScript would share fail closed', async t => {
     ['const x = [1, 2]; try { x[5] = 1; } catch { return 1; } return 0;', /try block/u],
     ['const x = new Uint8Array(4); change2(x, x); return 0;', /cannot also be used in another argument/u],
     ['const x = new Uint8Array(4); x.fill(x[0] ?? 0, x.subarray(1).length); x.set([1], x.subarray(1).length); return 0;', /only be read by copying/u],
-    ['bytes[0] = 1; return 0;', /needs a local/u],
     ['const x = new Int16Array(4); const v = x.subarray(1); const rows = [x]; v[0] = 1; return rows.length;', /./u],
     ['const x = new Int16Array(4); const v = x.subarray(1); const read = (): number => v[0] ?? 0; x[1] = 2; return read();', /./u],
   ]) await t.test(body, child => {

@@ -156,19 +156,3 @@ fn main() { println!("{}", generated::run().show()); }
     assert.equal(success(run(executable, [])), 'a,b,c,!a,b,c,!4');
   });
 });
-
-test('changes through a namespace value that fail at conversion', t => {
-  const { write, compile } = workspace(t);
-  for (const [path, text] of Object.entries(modules)) write(path, text);
-  for (const [body, expected] of [
-    [`pick(true).list.push('!');`, /unsupported call.*list\.push/u],
-    [`pick(true).list[0] = '!';`, /an element write whose index may be past the end of the array is unsupported/u],
-    [`pick(true).dict['t'] = 4;`, /assignment requires a mutable scalar let binding/u],
-    ['const { list } = pick(true); list.join();', /read a selected collection through its namespace to preserve sharing/u],
-  ]) {
-    write('entry.ts', `${prefix}export function run(): void { ${body} }`);
-    const result = compile();
-    assert.notEqual(result.status, 0, body);
-    assert.match(result.stderr, expected);
-  }
-});
