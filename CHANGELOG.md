@@ -20,6 +20,13 @@ release workflow uses it as the GitHub release notes.
 - `fetch(x).catch(() => {})`, and `catch(() => {})` of any promise, compiles where nothing reads the
   value. `then` callbacks with a parameter typed `any` take records and arrays where a copy cannot
   be told from the object.
+- Array, `Map`, `Set` and dictionary exports are read through a namespace value that may be one of
+  several modules (`n.list[1]`, `n.list.join()`, `for (const x of n.list)`), and `pick()[key()]`
+  evaluates the namespace before the key.
+- A module-level array, dictionary, `Map` or `Set` changed under another name changes itself, not a
+  copy: through an object (`const x = { list }; x.list.push(1)`), a function or async function
+  returning it, a constructor or field initializer keeping it, or an element of it
+  (`{ v: nested[0]! }`).
 - Assigning a property of a missing object inside `try` (`map.get(key)!.x = v`) throws Node.js's
   `Cannot set properties of undefined (setting 'x')`, after evaluating the assigned value.
 - A `null` record or string that becomes a dynamic value stays `null` (it became `undefined`), and

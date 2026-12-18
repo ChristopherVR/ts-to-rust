@@ -43449,6 +43449,25 @@ function createAliases({ checker, files, isDefaultLibrary, identity, skipped }) 
       if (trackedAt(arg)) flow(expr(arg), heap);
     }
   }
+  const resolved = (symbol) => symbol.flags & typescript_default.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+  function namespaceMembers(node) {
+    const type = typeAt(node.expression);
+    const parts = type?.isUnion() ? type.types : type ? [type] : [];
+    if (!parts.length || !parts.every((part) => part.symbol?.flags & typescript_default.SymbolFlags.ValueModule)) return void 0;
+    const key = typescript_default.isPropertyAccessExpression(node) ? void 0 : typeAt(node.argumentExpression);
+    const keys = !key ? [node.name.text] : (key.isUnion() ? key.types : [key]).map((part) => part.isStringLiteral() ? part.value : void 0);
+    return parts.flatMap((part) => checker.getExportsOfModule(part.symbol)).filter((item) => keys.includes(void 0) || keys.includes(item.name)).map(resolved);
+  }
+  const namespaces = /* @__PURE__ */ new Set();
+  function namespaceFields(specifier) {
+    const module = specifier && checker.getSymbolAtLocation(specifier);
+    if (!module || namespaces.has(module)) return;
+    namespaces.add(module);
+    for (const item of checker.getExportsOfModule(module)) {
+      const declaration = resolved(item).valueDeclaration;
+      if (declaration && typescript_default.isVariableDeclaration(declaration) && typescript_default.isIdentifier(declaration.name) && trackedAt(declaration.name)) flow(symbolNode(resolved(item)), fieldNode(item.name));
+    }
+  }
   function expr(node) {
     node = strip6(node);
     let result = exprNodes.get(node);
@@ -43474,6 +43493,8 @@ function createAliases({ checker, files, isDefaultLibrary, identity, skipped }) 
     }
     if (typescript_default.isAwaitExpression(node)) return [expr(node.expression)];
     if (typescript_default.isYieldExpression(node)) return [heap];
+    const members = (typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) && namespaceMembers(node);
+    if (members) return members.map(symbolNode);
     if (typescript_default.isPropertyAccessExpression(node)) {
       const name = node.name.text;
       if (name === "buffer" && bytesAt(node.expression)) return [expr(node.expression)];
@@ -43704,9 +43725,12 @@ function createAliases({ checker, files, isDefaultLibrary, identity, skipped }) 
   const IDENTITY = /* @__PURE__ */ new Set([K26.EqualsEqualsEqualsToken, K26.ExclamationEqualsEqualsToken, K26.EqualsEqualsToken, K26.ExclamationEqualsToken]);
   function visit(node) {
     if (skipped?.has(node)) return;
+    if (typescript_default.isNamespaceImport(node)) namespaceFields(node.parent.parent.moduleSpecifier);
+    else if (typescript_default.isNamespaceExport(node)) namespaceFields(node.parent.moduleSpecifier);
     if (typescript_default.isPropertyAccessExpression(node) && (node.name.text === "byteOffset" || node.name.text === "buffer") && bytesAt(node.expression)) backingReads.push(expr(node.expression));
     if (typescript_default.isVariableDeclaration(node) && node.initializer) {
-      if (typescript_default.isIdentifier(node.name) ? trackedAt(node.initializer) : true) bind(node.name, trackedAt(node.initializer) ? expr(node.initializer) : heap);
+      const tracked = trackedAt(node.initializer) || typescript_default.isIdentifier(node.name) && trackedAt(node.name);
+      if (typescript_default.isIdentifier(node.name) ? tracked : true) bind(node.name, tracked ? expr(node.initializer) : heap);
     } else if (typescript_default.isParameter(node)) {
       if (node.initializer && trackedAt(node.initializer)) bind(node.name, expr(node.initializer));
       if (!typescript_default.isIdentifier(node.name)) bind(node.name, heap);
@@ -43866,6 +43890,14 @@ function createAliases({ checker, files, isDefaultLibrary, identity, skipped }) 
       for (const id of known.pts) if (written2.has(id) || observed.has(id) || window && backingObserved.has(id)) return false;
       return true;
     },
+    // Whether no code changes or compares by identity the collection a module constant holds, under
+    // any name: each read of it may then borrow or copy the constant.
+    constant(symbol) {
+      const known = nodes.get(identity(symbol));
+      return Boolean(known?.pts.size) && [...known.pts].every((id) => !written2.has(id) && !observed.has(id));
+    },
+    // The same for every collection held inside another one, a summary of the whole program.
+    heldConstant: () => [...heap.pts].every((id) => !written2.has(id) && !observed.has(id)),
     // Why copying is not exact, for diagnostics: the places that made the changed or compared memories.
     describe(node) {
       const known = exprNodes.get(strip6(node));
@@ -50171,7 +50203,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const then = test({ type: optionalOf2(nullishOf(value.type)), ir: { kind: "variable", name } });
     return { kind: "bytefallback", left: { kind: "optionalchain", input: value.ir, name, then }, right: FALSE };
   }
+  function ownData(value, node) {
+    const type = value.type && (definedOf(value.type) ?? value.type);
+    if (!node || !type || !isCollection(type) || sharedCollections.has(type)) return;
+    (function check(part) {
+      part = stripAssertions(part);
+      if (typescript_default.isConditionalExpression(part)) return [part.whenTrue, part.whenFalse].forEach(check);
+      if (typescript_default.isBinaryExpression(part) && [K28.QuestionQuestionToken, K28.BarBarToken, K28.AmpersandAmpersandToken].includes(part.operatorToken.kind)) {
+        return [part.left, part.right].forEach(check);
+      }
+      if (!dataRoot(part)) return;
+      const reason = "storing or returning module data that is changed or compared under another name would share it in JavaScript; copy it explicitly (for example [...x])";
+      const symbol = dataSymbol(part);
+      const named2 = symbol && symbols.get(symbol)?.data;
+      if (!(named2 ? aliasesOf().constant(symbol) : aliasesOf().copyExact(part))) failShared(part, shareableKind(type), reason);
+      const held = (outer) => {
+        const inside4 = elementOf(outer) ?? dictOf(outer) ?? mapOf(outer)?.[1];
+        return definedOf(inside4) ?? inside4;
+      };
+      let inner = type;
+      while (isCollection(held(inner) ?? "")) inner = held(inner);
+      if (inner !== type && !aliasesOf().heldConstant()) failShared(part, shareableKind(inner), reason);
+    })(node);
+  }
   function owned(value, node, symbol) {
+    ownData(value, node);
     if (sharedRead(value) && exactCopy(value, node)) return value;
     if (sharedRead(value)) {
       failShared(node, shareableKind(value.type), "storing an array, dictionary, Map or Set read from a field into another value would share it in JavaScript; copy it explicitly (for example [...x])");
@@ -52164,6 +52220,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function selectedImportChoices(receiver, call = awaitedImport(receiver)) {
     return (call ? dynamicImports.get(call) : namespaceOf(receiver))?.choices;
   }
+  function selectedData(member, target, value) {
+    const binding = symbols.get(target);
+    if (!value.ir || !binding?.data || !isCollection(value.type)) return;
+    let use = member;
+    while (typescript_default.isParenthesizedExpression(use.parent) || typescript_default.isNonNullExpression(use.parent)) use = use.parent;
+    const reads = (typescript_default.isPropertyAccessExpression(use.parent) || typescript_default.isElementAccessExpression(use.parent) || typescript_default.isForOfStatement(use.parent) || typescript_default.isSpreadElement(use.parent)) && use.parent.expression === use;
+    const untyped = checker.getTypeAtLocation(member).flags & typescript_default.TypeFlags.Any;
+    if (untyped && !binding.state && /array<|map<|set<|dict<|typed</u.test(value.type.slice(value.type.indexOf("<")))) {
+      fail2(member, "a selected import() export holding arrays, dictionaries, Maps or Sets inside another is unsupported: TypeScript types it as any; give the namespace a type (const ns: typeof a | typeof b = await import(path))");
+    }
+    const held = (type) => {
+      const inside4 = elementOf(type) ?? dictOf(type) ?? mapOf(type)?.[1];
+      return definedOf(inside4) ?? inside4;
+    };
+    let inner = held(value.type);
+    while (inner && held(inner)) inner = held(inner);
+    if (!binding.state && inner && recordOf(inner) && recordList.find((record) => record.name === recordOf(inner))?.fields.some((field) => /array<|map<|set<|dict<|typed<|record</u.test(field.type))) {
+      fail2(member, "an export of records holding arrays, dictionaries, Maps, Sets or records cannot be read through a namespace whose member is chosen at run time");
+    }
+    inner = value.type;
+    while (isCollection(held(inner) ?? "")) inner = held(inner);
+    if (!binding.state && inner !== value.type && !aliasesOf().heldConstant()) {
+      failShared(member, shareableKind(inner), "a collection inside an export read through a namespace whose member is chosen at run time cannot be changed or compared by identity");
+    }
+    if (untyped && !reads || !binding.state && !aliasesOf().constant(target)) {
+      failShared(member, shareableKind(value.type), "an array, dictionary, Map or Set export read through a namespace whose member is chosen at run time cannot be changed through another name or compared by identity");
+    }
+  }
   function selectedImport(node, member, locals) {
     const receiver = stripParens3(member.expression);
     const call = awaitedImport(receiver);
@@ -52177,6 +52261,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       selectedMembers.set(member, target);
       try {
         const value = lowerExpression(node, locals);
+        if (node === member) selectedData(member, target, value);
         type ??= value.type;
         if (value.type !== type || !value.ir) fail2(member, "dynamic import alternatives must give matching member types");
         return value.ir;
@@ -52251,6 +52336,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!typescript_default.isElementAccessExpression(member) || q(member) || namespaceAccessKey2(checker, member) !== void 0) return void 0;
     const module = namespaceOf(member.expression);
     if (!module || commonJsNamespace(module)) return void 0;
+    const receiver = stripParens3(member.expression);
+    if (module.choices && module.runtime && !chainValues.has(receiver) && !isPure(receiver)) {
+      const name = "__tsr_selection" + chainCount++;
+      const value = namespaceId(receiver, locals);
+      chainValues.set(receiver, { type: "module", ir: { kind: "variable", name } });
+      try {
+        const read = namespaceKeyRead(node, member, locals);
+        return { ...read, ir: { kind: "bind", name, value, then: read.ir } };
+      } finally {
+        chainValues.delete(receiver);
+      }
+    }
     const keyType = checker.getTypeAtLocation(member.argumentExpression);
     const names = (keyType.isUnion() ? keyType.types : [keyType]).map((type2) => type2.isStringLiteral() ? type2.value : void 0);
     if (names.includes(void 0)) fail2(member, "a namespace read with a runtime key needs a key typed as a finite union of export names");
@@ -52266,6 +52363,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       try {
         const value = expression(node, locals);
         if (!value.ir) fail2(member, "unsupported export read through a runtime namespace key");
+        if (node === member && !module.choices) selectedData(member, namespaceMember(member, module), value);
         return [name, value];
       } finally {
         runtimeKeys.delete(member);
@@ -52553,7 +52651,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (keyed2) return keyed2;
     if (hasImportChoices && namespaceAccessKey2(checker, member) !== void 0 && !q(member) && !selectedMembers.has(member)) {
       const selected = selectedImport(node, member, locals);
-      if (selected) return selected;
+      if (selected) return node === member && readsCollection(node) ? readShared(selected, node) : selected;
     }
     const special = caughtSpecial(node, locals);
     if (special) return special;
@@ -53624,7 +53722,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               } else if (binding?.state) read = owned(stateRead(property2.name, binding), property2.name);
               else if (binding?.data) {
                 usedData.add(binding);
-                read = { type: binding.type, ir: { kind: "variable", name: binding.irName } };
+                read = owned({ type: binding.type, ir: { kind: "variable", name: binding.irName } }, property2.name, symbol2);
               } else if (symbol2 && funcs.get(canonical(symbol2))) read = functionReference(funcs.get(canonical(symbol2)), property2.name);
               else fail2(property2, "shorthand property must name a local, a module function or module data");
               const value2 = coerce(read, valType, property2);
@@ -53688,7 +53786,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             if (binding?.state) return { value: owned(stateRead(property2.name, binding), property2.name), pure: false };
             if (binding?.data) {
               usedData.add(binding);
-              return { value: { type: binding.type, ir: { kind: "variable", name: binding.irName } }, pure: true };
+              return { value: owned({ type: binding.type, ir: { kind: "variable", name: binding.irName } }, property2.name, symbol2), pure: true };
             }
             fail2(property2, "shorthand property must name a local binding, a module function or module data");
           }
@@ -53885,10 +53983,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: "f64", ir: { kind: input.type === "bytes" ? "bytelength" : "textlength", input: input.ir } };
       }
       if (elementOf(input.type) || numericTyped(input.type) || bigTyped(input.type)) {
-        const list = stripParens3(node.expression);
-        const selected = (typescript_default.isPropertyAccessExpression(list) || typescript_default.isElementAccessExpression(list)) && selectedImportChoices(stripParens3(list.expression));
-        const lengthOf = (ir2) => selected && ir2.kind === "bind" ? { ...ir2, then: lengthOf(ir2.then) } : selected && ir2.kind === "conditional" ? { ...ir2, yes: lengthOf(ir2.yes), no: lengthOf(ir2.no) } : { kind: "arraylength", input: ir2 };
-        return { type: "f64", ir: lengthOf(input.ir) };
+        return { type: "f64", ir: { kind: "arraylength", input: input.ir } };
       }
       if (unionOf(input.type)?.every((member) => member === "text" || member === "host<buffer>" || elementOf(member) || numericTyped(member))) {
         return { type: "f64", ir: { kind: "union", op: "length", value: input.ir, type: "f64" } };
@@ -56347,7 +56442,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const argument = stripAssertions(node.arguments[0]);
     const binding = typescript_default.isIdentifier(argument) && symbols.get(canonical(checker.getSymbolAtLocation(argument)));
     const fresh = typescript_default.isArrayLiteralExpression(argument) || typescript_default.isObjectLiteralExpression(argument) || typescript_default.isCallExpression(argument) || typescript_default.isNewExpression(argument);
-    if (fresh || binding?.data && !binding.state || lastUse(argument) || exactCopy(args[0], argument)) return;
+    if (binding?.data && !binding.state) return ownData(args[0], argument);
+    if (fresh || lastUse(argument) || exactCopy(args[0], argument)) return;
     failShared(node.arguments[0], shareableKind(type), "the promise keeps a copy of this array or dictionary, which JavaScript would share; pass a fresh value");
   }
   function lastUse(argument, moving) {
@@ -71226,11 +71322,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (numericTyped(expr.type)) return { kind: "typednew", type: expr.type, source: expr.ir };
     return void 0;
   }
+  function dataSymbol(node) {
+    if (typescript_default.isIdentifier(node) && node.parent && typescript_default.isShorthandPropertyAssignment(node.parent) && node.parent.name === node) {
+      return canonical(checker.getShorthandAssignmentValueSymbol(node.parent));
+    }
+    return (typescript_default.isIdentifier(node) || typescript_default.isPropertyAccessExpression(node)) && targetSymbol(node);
+  }
   function dataRoot(node) {
     node = stripAssertions(node);
     if (typescript_default.isConditionalExpression(node)) return dataRoot(node.whenTrue) && dataRoot(node.whenFalse);
     for (; ; ) {
-      const symbol = (typescript_default.isIdentifier(node) || typescript_default.isPropertyAccessExpression(node)) && targetSymbol(node);
+      const symbol = dataSymbol(node);
       const binding = symbol && symbols.get(symbol);
       if (binding || typescript_default.isIdentifier(node)) return Boolean(binding?.data && !binding.state);
       if (!(typescript_default.isNonNullExpression(node) || typescript_default.isParenthesizedExpression(node) || (typescript_default.isElementAccessExpression(node) || typescript_default.isPropertyAccessExpression(node)) && !q(node))) return false;
@@ -71256,7 +71358,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function sharedRead(value) {
     let ir2 = value.ir;
     while (ir2 && (ir2.kind === "unwrap" || ir2.kind === "some" || ir2.kind === "group")) ir2 = ir2.value;
-    return ir2?.kind === "load" && isCollection(definedOf(value.type) ?? value.type);
+    const loads = (arm) => arm?.kind === "load" || arm?.kind === "conditional" && (loads(arm.yes) || loads(arm.no)) || arm?.kind === "bind" && arm.name.startsWith("__tsr_selection") && loads(arm.then);
+    return (ir2?.kind === "bind" ? loads(ir2) : ir2?.kind === "load") && isCollection(definedOf(value.type) ?? value.type);
   }
   function emitConstructor(info) {
     const saved = typeSubst;
@@ -71796,6 +71899,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return last;
   }
   function returned(value, node) {
+    ownData(value, node);
     if (sharedRead(value) && elementOf(value.type) && (spreadReturn || unsharedFieldReturn(node))) {
       return { type: value.type, ir: { kind: "arrayslice", input: value.ir, start: { kind: "literal", type: "f64", value: "0" } } };
     }
@@ -72419,6 +72523,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let argument = stripAssertions(check.node);
     const binding = typescript_default.isIdentifier(argument) && symbols.get(canonical(checker.getSymbolAtLocation(argument)));
     const data = binding?.data && !binding.state && !returnedParams.get(check.declaration)?.has(check.index);
+    if (data) ownData({ type: binding.type }, argument);
     const view = typescript_default.isCallExpression(argument) && typescript_default.isPropertyAccessExpression(argument.expression) && ["subarray", "fill", "set", "sort", "reverse", "copyWithin"].includes(argument.expression.name.text) && /^(bytes|dataview|typed<)/u.test(valueType(checker.getTypeAtLocation(argument.expression.expression)) ?? "");
     const fresh = typescript_default.isArrayLiteralExpression(argument) || typescript_default.isObjectLiteralExpression(argument) || typescript_default.isCallExpression(argument) && !view || typescript_default.isNewExpression(argument);
     const exact = flatCollection(safeValueType(checker.getTypeAtLocation(check.node)) ?? "") && aliasesOf().copyExact(argument);
