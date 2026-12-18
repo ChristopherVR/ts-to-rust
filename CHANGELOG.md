@@ -5,6 +5,16 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- `CompressionStream` and `DecompressionStream` report Node.js's queue sizes on Linux and macOS
+  (`desiredSize` counts from 64 KiB there, from 16 KiB on Windows).
+- More small forms compile: `this.items.shift()`, `pop()`, `unshift(...)` and `splice(...)` of an
+  array field as statements, `for (const k of this.items.keys())`, nested conditionals that end in
+  `null` and `undefined` (`a ? x : b ? null : undefined`), the `length` of an array export read
+  through a namespace value, `then` callbacks with a parameter typed `any` (of a primitive), and
+  records and tuples holding `Intl` formatters.
+- Generated code passes Clippy's `redundant_comparisons`, `impossible_comparisons` and
+  `vec_init_then_push`, and a string concatenation of more than 256 parts no longer nests a call
+  per part, which overflowed rustc's stack.
 - Module namespaces cross the entry point: an exported function can take or return a namespace
   (`typeof lib`, an optional one, or an array of them as a result), as the generated public
   `Namespace` enum. A namespace can share a union with a Date, a bigint or several classes,

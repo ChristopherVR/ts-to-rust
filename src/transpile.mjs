@@ -853,6 +853,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Optional chains (see below): links read as plain accesses, and `?.` of a link that is not.
   const plainLinks = new Set();
   const chainValues = new Map();
+  // The types of conditionals whose arms are all `null` or `undefined`, from the conditional
+  // around them.
+  const conditionalTypes = new Map();
+  const emptyType = type => (type.isUnion() ? type.types : [type])
+    .every(part => part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined));
   let chainCount = 0;
   // The program's collators and segmenters (native/src/host/icu.rs): their specs, and the data
   // payloads they load by their index in native/src/host/icu_data.bin, in the order of first use.
@@ -7608,7 +7613,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (input.type === 'bytes' || input.type === 'text') {
         return { type: 'f64', ir: { kind: input.type === 'bytes' ? 'bytelength' : 'textlength', input: input.ir } };
       }
-      if (elementOf(input.type) || numericTyped(input.type) || bigTyped(input.type)) return { type: 'f64', ir: { kind: 'arraylength', input: input.ir } };
+      if (elementOf(input.type) || numericTyped(input.type) || bigTyped(input.type)) {
+        // An export read through a namespace value: the length of the selected module's array.
+        const list = stripParens(node.expression);
+        const selected = (ts.isPropertyAccessExpression(list) || ts.isElementAccessExpression(list)) && selectedImportChoices(stripParens(list.expression));
+        const lengthOf = ir => selected && ir.kind === 'bind' ? { ...ir, then: lengthOf(ir.then) }
+          : selected && ir.kind === 'conditional' ? { ...ir, yes: lengthOf(ir.yes), no: lengthOf(ir.no) } : { kind: 'arraylength', input: ir };
+        return { type: 'f64', ir: lengthOf(input.ir) };
+      }
       if (unionOf(input.type)?.every(member => member === 'text' || member === 'host<buffer>'
           || elementOf(member) || numericTyped(member))) {
         return { type: 'f64', ir: { kind: 'union', op: 'length', value: input.ir, type: 'f64' } };
@@ -8547,6 +8559,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!mixedBytes && constantOf(test.ir) !== undefined) {
         return expression(constantOf(test.ir) ? node.whenTrue : node.whenFalse, locals);
       }
+      // `a ? x : b ? null : undefined`: the inner conditional alone has no value type; it takes
+      // the outer one's.
+      for (const arm of [node.whenTrue, node.whenFalse]) {
+        const inner = stripParens(arm);
+        if (!ts.isConditionalExpression(inner) || !emptyType(checker.getTypeAtLocation(inner))) continue;
+        const outer = conditionalTypes.get(node) ?? valueType(checker.getTypeAtLocation(node));
+        if (outer) conditionalTypes.set(inner, outer);
+      }
       const yes = expression(node.whenTrue, locals);
       const no = expression(node.whenFalse, locals);
       if (test.type !== 'bool') fail(node, 'conditional requires a boolean test');
@@ -8580,6 +8600,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A dynamic JSON value can make the entire conditional `any`, even
       // when the other arm is a typed primitive such as context?.source.
       if (!type && (yes.type === DYN || no.type === DYN) && checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any) type = DYN;
+      type ??= conditionalTypes.get(node);
       if (!type) fail(node, 'conditional branches need a common supported type');
       // An owned function value (or capturing closure) in one arm: both arms become owned.
       if ([yes.type, no.type].some(arm => funcOf(definedOf(arm) ?? arm))
@@ -22641,11 +22662,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             }
             if (!elementName) {
               // Only the indices: a counting loop (the body cannot change the array's length).
-              if (!isPure(iteratedNode)) fail(iteratedNode, `for...of over ${arrayMethod}() needs a variable or property read`);
+              // An array that is not a plain read is evaluated once, for its length.
+              let length = { kind: 'arraylength', input: input.ir };
+              const measured = [];
+              if (!isPure(iteratedNode)) {
+                const name = '__tsr_length' + forOfEntries++;
+                measured.push({ kind: 'let', name, type: 'f64', mutable: false, value: length });
+                length = { kind: 'variable', name };
+              }
               body.splice(body.indexOf(prefix.at(-1)), 1);
-              return [{ kind: 'for', init: [start], update: [prefix.at(-1)], body,
-                test: { kind: 'binary', op: '<', left: { kind: 'variable', name: counter },
-                  right: { kind: 'arraylength', input: input.ir } } }];
+              return [...measured, { kind: 'for', init: [start], update: [prefix.at(-1)], body,
+                test: { kind: 'binary', op: '<', left: { kind: 'variable', name: counter }, right: length } }];
             }
             return [start, { kind: 'forof', name, mutable: false, input: input.ir, body }];
           } finally {
@@ -26050,6 +26077,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return items.map(item => ({ kind: 'push', name: local, value: item }));
       }
       return [{ kind: 'expr', value: { kind: 'mutate', target, op: 'push', args: items } }];
+    }
+    if (['pop', 'shift', 'unshift', 'splice'].includes(op) && elementOf(type) && !tupleOf(type) && !local) {
+      // The removed elements (or the new length) are not read.
+      return [{ kind: 'expr', value: arrayChangeAt(update, type, fieldTarget(receiver, member, locals), locals).ir }];
     }
     if (numericTyped(type) && op === 'copyWithin') {
       // An argument can replace the field. Keep the original handle while

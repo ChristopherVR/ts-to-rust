@@ -70,15 +70,20 @@ cd docs && npm ci && npm run docs:build
 
 ## Continuous integration
 
-[`.github/workflows/compiler.yml`](https://github.com/ChristopherVR/ts-to-rust/blob/main/.github/workflows/compiler.yml) runs on pushes to `main`, pull requests and manual dispatch, on `ubuntu-24.04` and `windows-2025`, with Node.js 24.14.1 and a 45-minute timeout:
+[`.github/workflows/compiler.yml`](https://github.com/ChristopherVR/ts-to-rust/blob/main/.github/workflows/compiler.yml) runs on pushes to `main`, pull requests and manual dispatch, on `ubuntu-24.04` and `windows-2025`, with Node.js 24.14.1. The `rust` job runs:
 
 ```sh
 rustup show active-toolchain
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+```
+
+The `test` job runs the Node test files in two shards per system, each with a 45-minute timeout (`--shard 1/2` takes every second file):
+
+```sh
 npm ci --ignore-scripts
-npm test
+npm test -- --shard 1/2
 ```
 
 A `package` job on `ubuntu-24.04` lists the crates.io package (`cargo package --locked --list`) and builds it on its own (`cargo publish --dry-run --locked`), so a file the crate needs but the `include` list in `Cargo.toml` leaves out fails CI rather than the release.

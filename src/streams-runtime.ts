@@ -3000,13 +3000,14 @@ function __tsrZlibWritable(pair: __TsrZlibPair): __TsrWritableStream<Uint8Array>
     const backpressure = pair.backpressure;
     if (backpressure !== undefined) backpressure.resolve();
   }, false);
-  // The zlib stream's writable high water mark (16 KiB), counted in chunks.
+  // The zlib stream's writable high water mark (16 KiB on Windows, 64 KiB elsewhere), counted in
+  // chunks.
   return new __TsrWritableStream<Uint8Array>({
     startSync: (controller: __TsrWritableStreamDefaultController<Uint8Array>): void => { pair.wController = controller; },
     writeMaybe: (chunk: Uint8Array): Promise<void> | undefined => __tsrZlibPairWrite(pair, chunk),
     closeAsync: (): Promise<void> => __tsrZlibPairClose(pair),
     abortSync: (reason: unknown): void => { __tsrNodeDestroyStream(pair.zlib, reason); },
-  }, { highWaterMark: 16384 });
+  }, { highWaterMark: zlib.writableHighWaterMark });
 }
 
 // `newReadableStreamFromStreamReadable(zlib)`.
@@ -3032,7 +3033,8 @@ function __tsrZlibReadable(pair: __TsrZlibPair): __TsrReadableStream<Uint8Array>
     const desired = controller.desiredSize;
     if (desired === null || desired <= 0) zlib.pause();
   }, false);
-  // The zlib stream's readable high water mark (16 KiB), counted in bytes.
+  // The zlib stream's readable high water mark (16 KiB on Windows, 64 KiB elsewhere), counted in
+  // bytes.
   return new __TsrReadableStream<Uint8Array>({
     startSync: (controller: __TsrReadableStreamDefaultController<Uint8Array>): void => {
       pair.rController = controller;
@@ -3044,7 +3046,7 @@ function __tsrZlibReadable(pair: __TsrZlibPair): __TsrReadableStream<Uint8Array>
       pair.wasCanceled = true;
       __tsrNodeDestroyStream(pair.zlib, reason);
     },
-  }, { highWaterMark: 16384, size: (chunk: Uint8Array): number => chunk.byteLength });
+  }, { highWaterMark: zlib.readableHighWaterMark, size: (chunk: Uint8Array): number => chunk.byteLength });
 }
 
 // A format computed at run time (of a union of the formats): the inflater's or deflater's mode.

@@ -398,7 +398,10 @@ export async function callbacks(): Promise<string> {
   e.on('error', (err: Error) => log.put('error e ' + err.message));
   finished(e, (err) => log.put('finished e ' + show(err)));
   stop();
+  // (One at a time: which of two streams Node.js's thread pool finishes first depends on the
+  // machine's load.)
   d.end('not deflate');
+  await settle();
   e.end('not deflate either');
   await settle();
   const f = createGzip();

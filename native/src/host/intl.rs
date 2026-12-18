@@ -19,6 +19,18 @@ pub mod __tsr_host_intl {
     #[derive(Clone)]
     pub struct NumberFormat(Arc<[u16]>);
 
+    impl PartialEq for NumberFormat {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl ::core::fmt::Debug for NumberFormat {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str("NumberFormat")
+        }
+    }
+
     impl NumberFormat {
         pub fn new(spec: &[u16]) -> Self {
             NumberFormat(Arc::from(spec))
@@ -44,6 +56,18 @@ pub mod __tsr_host_intl {
     /// An `Intl.ListFormat` held as a value: its spec.
     #[derive(Clone)]
     pub struct ListFormat(Arc<[u16]>);
+
+    impl PartialEq for ListFormat {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl ::core::fmt::Debug for ListFormat {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str("ListFormat")
+        }
+    }
 
     impl ListFormat {
         pub fn new(spec: &[u16]) -> Self {
@@ -165,6 +189,18 @@ pub mod __tsr_host_intl {
     #[derive(Clone)]
     pub struct PluralRules(Arc<[u16]>);
 
+    impl PartialEq for PluralRules {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl ::core::fmt::Debug for PluralRules {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str("PluralRules")
+        }
+    }
+
     impl PluralRules {
         pub fn new(spec: &[u16]) -> Self {
             PluralRules(Arc::from(spec))
@@ -178,6 +214,18 @@ pub mod __tsr_host_intl {
     /// An `Intl.DisplayNames` held as a value: its table (see `display_of`).
     #[derive(Clone)]
     pub struct DisplayNames(Arc<[u16]>);
+
+    impl PartialEq for DisplayNames {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl ::core::fmt::Debug for DisplayNames {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str("DisplayNames")
+        }
+    }
 
     impl DisplayNames {
         pub fn new(spec: &[u16]) -> Self {
@@ -261,6 +309,18 @@ pub mod __tsr_host_intl {
     /// gives them (each part's type and text separated by U+0001).
     #[derive(Clone)]
     pub struct DateTimeFormat(fn(f64) -> Vec<Vec<u16>>, Option<RangeParts>);
+
+    impl PartialEq for DateTimeFormat {
+        fn eq(&self, other: &Self) -> bool {
+            ::core::ptr::fn_addr_eq(self.0, other.0)
+        }
+    }
+
+    impl ::core::fmt::Debug for DateTimeFormat {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str("DateTimeFormat")
+        }
+    }
 
     /// The parts of the range of two valid times.
     type RangeParts = fn(f64, f64) -> Vec<Vec<u16>>;
@@ -832,6 +892,18 @@ pub mod __tsr_host_intl {
     /// of `relative_unit`), separated by U+000F.
     #[derive(Clone)]
     pub struct RelativeTimeFormat(Arc<[u16]>);
+
+    impl PartialEq for RelativeTimeFormat {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl ::core::fmt::Debug for RelativeTimeFormat {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str("RelativeTimeFormat")
+        }
+    }
 
     impl RelativeTimeFormat {
         pub fn new(spec: &[u16]) -> Self {

@@ -224,6 +224,14 @@ pub(crate) struct Emitter<'m> {
     declared: RefCell<HashSet<String>>,
     /// The current function declares such locals.
     declares: std::cell::Cell<bool>,
+    /// The current function joins two comparisons of one value that decide each other
+    /// (`a > 0 && a > -1`), which Clippy denies.
+    redundant_comparisons: std::cell::Cell<bool>,
+    /// The current function creates an empty array and then pushes a value that cannot be moved
+    /// into its `vec![...]`, which Clippy's `vec_init_then_push` rejects.
+    pushes_at_once: std::cell::Cell<bool>,
+    /// The values of module constants that are numbers.
+    number_constants: HashMap<&'m str, f64>,
     /// The `let` being emitted is never read afterwards (code after it was decided away).
     unread_let: std::cell::Cell<bool>,
     /// The `let` being emitted is assigned again, by a later statement of its list, before
@@ -521,6 +529,18 @@ impl<'m> Emitter<'m> {
             hierarchies: std::cell::OnceCell::new(),
             declared: RefCell::default(),
             declares: std::cell::Cell::new(false),
+            redundant_comparisons: std::cell::Cell::new(false),
+            pushes_at_once: std::cell::Cell::new(false),
+            number_constants: module
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Constant { name, value, .. } => {
+                        Some((name.as_str(), number_literal(value, &HashMap::new())?))
+                    }
+                    _ => None,
+                })
+                .collect(),
             unread_let: std::cell::Cell::new(false),
             overwritten_let: std::cell::Cell::new(false),
             body_names: RefCell::new(HashSet::new()),
@@ -1414,6 +1434,8 @@ impl<'m> Emitter<'m> {
                 let used = crate::effects::used_names(body);
                 let function_uses = crate::effects::function_value_uses(body);
                 self.declares.set(false);
+                self.redundant_comparisons.set(false);
+                self.pushes_at_once.set(false);
                 self.stack_remaining.set(4096);
                 for (index, parameter) in params.iter().enumerate() {
                     let lent = self.lent_text.contains(&(name.as_str(), index));
@@ -1697,6 +1719,17 @@ impl<'m> Emitter<'m> {
                         .borrow_mut()
                         .insert_str(header + 1, "#[allow(clippy::ptr_arg)]\n");
                 }
+                if self.pushes_at_once.get() {
+                    self.output
+                        .borrow_mut()
+                        .insert_str(header + 1, "#[allow(clippy::vec_init_then_push)]\n");
+                }
+                if self.redundant_comparisons.get() {
+                    self.output.borrow_mut().insert_str(
+                        header + 1,
+                        "#[allow(clippy::redundant_comparisons, clippy::impossible_comparisons)]\n",
+                    );
+                }
                 // Fields under construction are declared first and assigned as the constructor
                 // body runs, as JavaScript does.
                 if self.declares.get() {
@@ -1936,6 +1969,11 @@ impl<'m> Emitter<'m> {
                     );
                     index += folded + 1;
                     continue;
+                }
+                if initial.is_empty()
+                    && matches!(items.get(index + 1), Some(Stmt::Push { name: target, .. }) if target == name)
+                {
+                    self.pushes_at_once.set(true);
                 }
             }
             let after = match following {
@@ -10602,6 +10640,9 @@ impl<'m> Emitter<'m> {
                 (Scalar::Bool, self.identity(left, right, negate, scope)?)
             }
             Expr::Binary { op, left, right } => {
+                if *op == Binary::And && decided_comparisons(left, right, &self.number_constants) {
+                    self.redundant_comparisons.set(true);
+                }
                 let left = self.render_expression(left, scope, true)?;
                 if left.ty == Scalar::error() && matches!(op, Binary::Eq | Binary::Ne) {
                     let right = self
@@ -10986,6 +11027,24 @@ impl<'m> Emitter<'m> {
                     .expression(first, scope)?
                     .expect(Scalar::Text, "string concat left")?;
                 let module = self.text_module().to_owned();
+                if rights.len() > LONG_CONCAT {
+                    // rustc recurses once per nested call, and runs out of stack on a chain of
+                    // some thousand: join a long one a statement at a time.
+                    rust = format!("{{ let mut __tsr_joined = {rust};");
+                    for right in rights.into_iter().rev() {
+                        let right = self.text_view(right, scope)?;
+                        write!(
+                            rust,
+                            " __tsr_joined = self::{module}::concat(__tsr_joined, {right});"
+                        )
+                        .expect("writing to a String");
+                    }
+                    rust.push_str(" __tsr_joined }");
+                    return Ok(Rendered {
+                        ty: Scalar::Text,
+                        rust,
+                    });
+                }
                 for right in rights.into_iter().rev() {
                     let right = self.text_view(right, scope)?;
                     rust = format!("self::{module}::concat({rust}, {right})");
@@ -12110,6 +12169,68 @@ fn union_module(output: &str) -> String {
     }
     module.push_str("}\n");
     module
+}
+
+/// The longest string concatenation written as one nested expression.
+const LONG_CONCAT: usize = 256;
+
+/// The value of a number written in the program, or of a module constant that names one.
+fn number_literal(expr: &Expr, constants: &HashMap<&str, f64>) -> Option<f64> {
+    match expr {
+        Expr::Group { value } => number_literal(value, constants),
+        Expr::Literal {
+            ty: Scalar::F64,
+            value,
+        } => value.parse().ok(),
+        Expr::Unary {
+            op: Unary::Neg,
+            value,
+        } => number_literal(value, constants).map(|value| -value),
+        Expr::Variable { name } => constants.get(name.as_str()).copied(),
+        _ => None,
+    }
+}
+
+/// Whether `left && right` compares one value twice and one comparison decides the other, or both
+/// cannot hold (`a > 0 && a > -1`, `a < 1 && a > 4`): what Clippy denies as
+/// `redundant_comparisons` and `impossible_comparisons`.
+fn decided_comparisons(left: &Expr, right: &Expr, constants: &HashMap<&str, f64>) -> bool {
+    // The value compared, whether it is the larger side, and the number it is compared with.
+    fn comparison<'e>(
+        expr: &'e Expr,
+        constants: &HashMap<&str, f64>,
+    ) -> Option<(&'e Expr, bool, f64)> {
+        match expr {
+            Expr::Group { value } => comparison(value, constants),
+            Expr::Binary { op, left, right } => {
+                let above = match op {
+                    Binary::Gt | Binary::Ge => true,
+                    Binary::Lt | Binary::Le => false,
+                    _ => return None,
+                };
+                match (
+                    number_literal(left, constants),
+                    number_literal(right, constants),
+                ) {
+                    (None, Some(limit)) => Some((left, above, limit)),
+                    (Some(limit), None) => Some((right, !above, limit)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    let (Some((first, above, limit)), Some((second, other_above, other_limit))) =
+        (comparison(left, constants), comparison(right, constants))
+    else {
+        return false;
+    };
+    let empty = if above {
+        limit >= other_limit
+    } else {
+        other_limit >= limit
+    };
+    (above == other_above || empty) && format!("{first:?}") == format!("{second:?}")
 }
 
 const UNWRAP_MESSAGE: &str = "\"value is not undefined\"";

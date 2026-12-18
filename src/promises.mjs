@@ -629,6 +629,14 @@ export function createPromiseLowering(ctx) {
           value: ctx.newHandle({ kind: 'variable', name }, actual) });
         return { name, type };
       }
+      // `(value: any) => ...`: the callback reads the value as a dynamic one.
+      if (actual !== type && param.type?.kind === ts.SyntaxKind.AnyKeyword) {
+        const name = `__tsr_plain_${index}`;
+        const bound = ctx.bindLocal(param.name, { type: 'dyn', mutable: false }, scope).name;
+        wrapped.push({ kind: 'let', name: bound, type: 'dyn', mutable: false,
+          value: ctx.coerce({ type, ir: { kind: 'variable', name } }, 'dyn', param) });
+        return { name, type };
+      }
       if (actual !== type) fail(param, `${what} parameter has type ${actual ?? 'unsupported'}, expected ${type}`);
       return { name: ctx.bindLocal(param.name, { type, mutable: false }, scope).name, type };
     });

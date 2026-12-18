@@ -128,6 +128,18 @@ pub mod __tsr_host_icu {
     #[derive(Clone)]
     pub struct Collator(Arc<(::icu_collator::Collator, bool)>);
 
+    impl PartialEq for Collator {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl ::core::fmt::Debug for Collator {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str("Collator")
+        }
+    }
+
     impl Collator {
         /// The collator of spec `index`: `locale|collation|caseFirst|sensitivity|numeric|requests`.
         pub fn new(index: f64) -> Self {
@@ -331,6 +343,18 @@ pub mod __tsr_host_icu {
     /// An `Intl.Segmenter`.
     #[derive(Clone)]
     pub struct Segmenter(Arc<Rules>);
+
+    impl PartialEq for Segmenter {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl ::core::fmt::Debug for Segmenter {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str("Segmenter")
+        }
+    }
 
     impl Segmenter {
         /// The segmenter of spec `index`: `granularity|locale|requests`.

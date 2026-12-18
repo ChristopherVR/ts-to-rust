@@ -6,6 +6,7 @@
 //                                              origin/main), plus files whose name matches a
 //                                              changed source file, plus the core set below
 //   node scripts/test.mjs <name|file>...       the named files (`classes` = test/classes.test.mjs)
+//   node scripts/test.mjs --shard 1/2          every second test file (CI splits the run so)
 //
 // --jobs N sets how many files run at once (default: a third of the CPUs, at least 2; the
 // TS_TO_RUST_TEST_JOBS environment variable also sets it). Each file builds and runs Rust, so
@@ -30,15 +31,19 @@ const CORE = ['translator', 'examples', 'interop', 'interop-runtime', 'async', '
 const args = process.argv.slice(2);
 let jobs = Number(process.env.TS_TO_RUST_TEST_JOBS) || Math.max(2, Math.floor(availableParallelism() / 3));
 let changed;
+let shard;
 const named = [];
 for (let index = 0; index < args.length; index++) {
   const arg = args[index];
   if (arg === '--jobs') jobs = Number(args[++index]);
+  else if (arg === '--shard') shard = args[++index];
   else if (arg === '--changed') changed = args[index + 1] && !args[index + 1].startsWith('-') && !isTestName(args[index + 1])
     ? args[++index] : 'origin/main';
   else named.push(arg);
 }
 if (!Number.isInteger(jobs) || jobs < 1) throw new Error('--jobs needs a positive whole number');
+const [part, parts] = shard === undefined ? [1, 1] : (/^(\d+)\/(\d+)$/u.exec(shard)?.slice(1).map(Number) ?? []);
+if (!(part >= 1 && part <= parts)) throw new Error('--shard needs a part and a count, such as 1/2');
 
 function isTestName(arg) {
   return all.includes(fileOf(arg));
@@ -74,6 +79,7 @@ if (changed !== undefined) {
 } else {
   files = all;
 }
+files = files.filter((_, index) => index % parts === part - 1);
 files = files.filter(name => existsSync(join(testDir, name))).map(name => join('test', name));
 
 // Build the native emitter once, so each conversion runs it directly instead of `cargo run`
