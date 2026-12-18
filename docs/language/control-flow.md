@@ -98,7 +98,7 @@ A union may instead have a `Date` member with primitives (`Date | string | numbe
 
 ### Non-null assertions
 
-A non-null assertion (`xs[i]!`, `bytes[i]!`) unwraps; where JavaScript would continue with `undefined`, the native code panics instead. (In [packages compiled from JavaScript](../modules/javascript-packages.md#step-4-lowering), a property access whose receiver may be empty is lowered with such an assertion, `list.head!.value`: JavaScript throws a `TypeError` there, and the native code panics.) A catch clause could observe that difference. Inside a `try` block with a `catch`, an assertion read at once by a property read (`x!.name`, `x!.f()`, a string or numeric literal key `x![0]`) throws JavaScript's `TypeError` (`Cannot read properties of undefined (reading '0')`); other non-null assertions there fail at conversion.
+A non-null assertion (`xs[i]!`, `bytes[i]!`) unwraps; where JavaScript would continue with `undefined`, the native code panics instead. (In [packages compiled from JavaScript](../modules/javascript-packages.md#step-4-lowering), a property access whose receiver may be empty is lowered with such an assertion, `list.head!.value`: JavaScript throws a `TypeError` there, and the native code panics.) A catch clause could observe that difference. Inside a `try` block with a `catch`, an assertion read at once by a property read (`x!.name`, `x!.f()`, a string or numeric literal key `x![0]`) throws JavaScript's `TypeError` (`Cannot read properties of undefined (reading '0')`). An assignment (`x!.name = v`) evaluates its value and then throws `Cannot set properties of undefined (setting 'name')`, as in JavaScript. Other non-null assertions there fail at conversion.
 
 ## Optional chains
 

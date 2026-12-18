@@ -1395,6 +1395,27 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       && Boolean(symbolSignature(checker.getNonNullableType(typeAt(access.expression))))
       && safeValueType(typeAt(access.argumentExpression)) === 'symbol';
   };
+  // An entry of a collection, with or without `!`: `x[key]`, `dict.key` or `map.get(key)`.
+  const keyedEntry = node => {
+    let access = stripAssertions(node);
+    while (ts.isNonNullExpression(access)) access = stripAssertions(access.expression);
+    if (ts.isElementAccessExpression(access)) return !q(access);
+    const held = object => unshared(safeValueType(checker.getNonNullableType(typeAt(object))) ?? '');
+    if (ts.isPropertyAccessExpression(access)) return !q(access) && Boolean(dictOf(held(access.expression)));
+    return ts.isCallExpression(access) && !q(access) && ts.isPropertyAccessExpression(access.expression) && !q(access.expression)
+      && access.expression.name.text === 'get' && Boolean(mapOf(held(access.expression.expression)));
+  };
+  // The array kind to share so that `push` or `pop` can change an entry (or a local that holds
+  // an optional one) in place, where the value model cannot.
+  const entryArrayKind = (node, locals) => {
+    const target = node.expression;
+    if (!ts.isPropertyAccessExpression(target) || q(target) || q(node) || !['push', 'pop'].includes(target.name.text)) return undefined;
+    const receiver = stripParens(target.expression);
+    const local = ts.isIdentifier(receiver) && locals.get(checker.getSymbolAtLocation(receiver));
+    if (local ? !(definedOf(local.type) ?? nullishOf(local.type)) : !keyedEntry(receiver)) return undefined;
+    const kind = shareableKind(valueType(typeAt(receiver)));
+    return kind && elementOf(kind) ? kind : undefined;
+  };
 
   // Index reads and shallow object copies keep a reference to the contained
   // collection. Retry with a shared handle before materializing a map of values.
@@ -2516,18 +2537,43 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: defined, ir: presentEntry(read.ir, node) };
   }
 
-  // A symbol entry read without an assertion where TypeScript holds it present: `row[key].f` of
-  // a missing one throws a TypeError a catch clause sees. (A write of `f` has another message.)
+  // An entry read without an assertion where TypeScript holds it present: `row[key].f` of a
+  // missing symbol entry, or `push` and `pop` of any missing entry, throws a TypeError a catch
+  // clause sees.
   function presentEntry(ir, node) {
-    const use = ts.walkUpParenthesizedExpressions(node.parent);
-    const read = insideCaughtBlock(node) && symbolIndexed(node) && !ts.isAssignmentTarget(use) ? readProperty(node) : undefined;
-    return read === undefined ? { kind: 'unwrap', value: ir } : expectProperty(ir, read, 'undefined');
+    const read = insideCaughtBlock(node) ? readProperty(node) : undefined;
+    if (read === undefined || !symbolIndexed(node) && !(['push', 'pop'].includes(read) && keyedEntry(node))
+        || assignedValue(node)) return { kind: 'unwrap', value: ir };
+    return expectProperty(ir, node, read, 'undefined');
   }
 
-  // `ir`, where an empty value throws the TypeError of reading the property `name` of it.
-  function expectProperty(ir, name, empty) {
-    return { kind: 'expect', value: ir, error: { kind: 'newerror', name: 'TypeError',
-      message: { kind: 'textliteral', units: Array.from(`Cannot read properties of ${empty} (reading '${name}')`, char => char.charCodeAt(0)) } } };
+  // The value assigned in `x.f = value`, where `node` is `x`, unless it is plainly free of effects.
+  function assignedValue(node) {
+    const target = ts.walkUpParenthesizedExpressions(node.parent);
+    const write = ts.walkUpParenthesizedExpressions(target.parent);
+    if (!ts.isBinaryExpression(write) || write.operatorToken.kind !== K.EqualsToken || stripParens(write.left) !== target) return undefined;
+    const value = stripParens(write.right);
+    return chainValues.has(write.right) || ts.isIdentifier(value) || ts.isLiteralExpression(value) || ts.isFunctionLike(value)
+      || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(value.kind) ? undefined : write.right;
+  }
+
+  // `ir`, the object `node`, where an empty value throws the TypeError of reading its property
+  // `name`, or of setting it where `node.name` is assigned. (A compound assignment reads first.)
+  // JavaScript evaluates an assigned value before that error: `locals` lowers it there.
+  function expectProperty(ir, node, name, empty, locals) {
+    let target = node.parent;
+    while (ts.isParenthesizedExpression(target)) target = target.parent;
+    let write = target.parent;
+    while (ts.isParenthesizedExpression(write)) write = write.parent;
+    const sets = ts.getAssignmentTargetKind(target) === 1
+      && !(ts.isBinaryExpression(write) && stripParens(write.left) === target && write.operatorToken.kind !== K.EqualsToken);
+    const text = sets ? `Cannot set properties of ${empty} (setting '${name}')` : `Cannot read properties of ${empty} (reading '${name}')`;
+    const error = { kind: 'newerror', name: 'TypeError',
+      message: { kind: 'textliteral', units: Array.from(text, char => char.charCodeAt(0)) } };
+    const value = locals && assignedValue(node);
+    const first = value && expression(value, locals).ir;
+    return { kind: 'expect', value: ir,
+      error: first ? { kind: 'bind', name: '__tsr_assigned_' + (++assignedCount), value: first, then: error } : error };
   }
 
   // The compiled class whose instances have this type.
@@ -6997,11 +7043,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     // An in-place change (`shift`, `unshift`, `splice`, `fill`, `copyWithin`) of an array the value model
     // cannot change here is supported on a shared array's handle (see `sharedArrayChange`):
-    // the array's kind becomes shared. So does that of `row[key]!.push(x)` and `.pop()` on an
-    // entry of a symbol index signature.
+    // the array's kind becomes shared. So does that of `push` and `pop` on an entry of a
+    // collection (`dict[key]!.push(x)`), where nothing else lowers them.
     const inPlace = ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression) && !q(node)
-      && (['shift', 'unshift', 'splice', 'fill', 'copyWithin'].includes(node.expression.name.text)
-        || ['push', 'pop'].includes(node.expression.name.text) && symbolIndexed(node.expression.expression))
+      && ['shift', 'unshift', 'splice', 'fill', 'copyWithin'].includes(node.expression.name.text)
       && !(ts.isNewExpression(stripAssertions(node.expression.expression)) || ts.isArrayLiteralExpression(stripAssertions(node.expression.expression))
         || ts.isCallExpression(stripAssertions(node.expression.expression)))
       && shareableKind(valueType(typeAt(node.expression.expression)));
@@ -7011,8 +7056,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         lowered = mapCall(node, locals) ?? regexCall(node, locals) ?? sortCall(node, locals) ?? callbackCall(node, locals)
           ?? builtinCall(node, locals);
       } catch (error) {
-        if (!inPlace || !elementOf(inPlace) || error?.shareKind) throw error;
-        failShared(node, inPlace, `${node.expression.name.text} changes the array in place; supported on shared arrays`);
+        const kind = error?.shareKind ? undefined : inPlace || entryArrayKind(node, locals);
+        if (!kind || !elementOf(kind)) throw error;
+        failShared(node, kind, `${node.expression.name.text} changes the array in place; supported on shared arrays`);
       }
       if (lowered) return lowered;
       if (inPlace && elementOf(inPlace)) {
@@ -7213,9 +7259,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // a TypeError the catch clause sees.
       const read = (definedOf(value.type) || nullishOf(value.type)) && insideCaughtBlock(node) && readProperty(node);
       if (read !== undefined && read !== false) {
-        const expect = (ir, empty) => expectProperty(ir, read, empty);
+        const expect = (ir, empty) => expectProperty(ir, node, read, empty, locals);
         if (nullishOf(value.type)) return { type: nullishOf(value.type), ir: expect(expect(value.ir, 'undefined'), 'null') };
-        return { type: definedOf(value.type), ir: expect(value.ir, 'undefined') };
+        // `T | null` is held as an optional too.
+        const from = checker.getTypeAtLocation(node.expression);
+        const has = flag => (from.isUnion() ? from.types : [from]).some(type => type.flags & flag);
+        const empty = has(ts.TypeFlags.Null) && !has(ts.TypeFlags.Undefined) ? 'null' : 'undefined';
+        return { type: definedOf(value.type), ir: expect(value.ir, empty) };
       }
       if (nullishOf(value.type)) {
         if (insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
@@ -9060,6 +9110,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const fallback = fallbackCall(node, locals);
       if (fallback) return fallback;
       unavailableIntl(node.expression);
+      const entry = entryArrayKind(node, locals);
+      if (entry) failShared(node, entry, `${node.expression.name.text} changes the array in place; supported on shared arrays`);
       fail(node, 'unsupported call; only supported scalar functions and selected built-in Math operations are allowed: ' + node.expression.getText().slice(0, 60));
     }
     fail(node, 'unsupported expression: ' + K[node.kind]);
@@ -25602,7 +25654,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!element) fail(update, 'push requires an array');
         const settled = settleLogical(receiver, locals);
         // `row[key]!.push()` still reads the entry, which may be missing.
-        if (!args.length && !symbolIndexed(receiver)) return settled;
+        if (!args.length && !keyedEntry(receiver)) return settled;
         const target = handle(receiver);
         if (!args.length || args.some(ts.isSpreadElement)) {
           return [...settled, { kind: 'expr', value: { kind: 'mutate', target, op: 'pushspread', args: [arrayElements(args, type, locals)] } }];
