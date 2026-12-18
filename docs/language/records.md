@@ -19,6 +19,19 @@ Interfaces, type aliases, inferred object types and intersections of them (`Entr
 - `record[key]` where the key's type is a union of the record's field names (`TABLE[key]` with `key: keyof typeof TABLE` over an `as const` object) reads the field the key names; the record and the key must be pure reads.
 - Discriminated unions of records are told apart by a string, number or boolean literal property (see [Values and control flow](control-flow.md#locals-and-statements)). A member may be an intersection of object types, as TypeScript distributes `(A | B) & { sourceXml?: string }`. `T | undefined` holds the same record as `T`, and a member that a narrowing predicate gives (`effects.find(e => e.kind === 'alpha')`) is a value of the union's record.
 
+### Properties beyond the declared type
+
+An object keeps the properties it has beyond the type it is used as, and the program sees them through the narrower type where JavaScript shows them: `JSON.stringify`, `Object.keys`, `Object.values` and `Object.entries`, `in` and `Object.hasOwn`, spreads, object rest, console output and conversion to a dynamic value.
+
+```ts
+type Point = { x: number };
+function make(): Point { const p = { x: 1, label: 'a' }; return p; }
+JSON.stringify(make());          // {"x":1,"label":"a"}
+JSON.stringify({ ...make(), y: 2 }); // {"x":1,"label":"a","y":2}
+```
+
+The record of the narrower type then carries the property as a further optional field, which its Rust struct shows. A record whose extra properties nothing observes has its declared fields only. These cases fail at conversion: comparing such objects with `util.isDeepStrictEqual`, `Object.values` where the property's type does not fit the result's element type or may be `null` or `undefined`, a spread that would replace an earlier property with a value of another type, and properties of different types in different objects that no supported union holds.
+
 ### Optional fields and spreads
 
 A spread skips a missing field and copies an explicit `undefined`. The compiler checks how each field is initialized across modules, package units and module constants. If a program needs to distinguish the two states, the generated Rust record carries a boolean alongside the optional value. This also works across packages with different `exactOptionalPropertyTypes` settings.

@@ -536,9 +536,12 @@ export function analyzeSource(source, program, project, options = {}) {
   // shared ArrayBuffers (src/buffer-views.mjs), asked for by earlier lowerings. The streams
   // runtime's BYOB part transfers buffers, so a program with it asks for views from the start.
   const viewKinds = new Set(streamViewKinds(program));
+  // Properties records keep beyond their declared types (see `keepHiddenFields`), by the
+  // record's declared structure: each restart adds some the last lowering found dropped.
+  const hiddenFields = new Map();
   for (;;) {
     try {
-      return analyzeSharing(source, program, project, options, new Set(shared.keys()), reasonBindings, dataReasons, indexedViews,
+      return analyzeSharing(source, program, project, { ...options, hiddenFields }, new Set(shared.keys()), reasonBindings, dataReasons, indexedViews,
         instanceReasons, primitiveReasons, viewKinds);
     } catch (error) {
       const views = error?.viewKinds?.filter(kind => !viewKinds.has(kind));
@@ -561,6 +564,7 @@ export function analyzeSource(source, program, project, options = {}) {
         indexedViews.add(error.indexedView);
         continue;
       }
+      if (error === HIDDEN_FIELDS) continue;
       if (error === DATA_REASONS && !dataReasons) {
         dataReasons = true;
         continue;
@@ -600,6 +604,8 @@ const INSTANCE_READ = 'reading properties of a caught value that may be an objec
   + ' is unsupported; narrow it with instanceof first';
 // A catch binding can precede the throw that determines its representation.
 const DATA_REASONS = Symbol('data reasons');
+// A property dropped from a record that the program can still observe (see `keepHiddenFields`).
+const HIDDEN_FIELDS = Symbol('hidden fields');
 // A primitive reason after a claimed Error read that assumed there were none.
 const PRIMITIVE_REASONS = Symbol('primitive reasons');
 
@@ -689,7 +695,7 @@ function rememberTypes(checker) {
   return remembering;
 }
 
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames } = {},
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map() } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // A primitive (or undefined) thrown or rejected with in this lowering, and whether a claimed
   // Error read was lowered as a plain string before one was (see `claimedErrorRead`).
@@ -1488,12 +1494,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
   }
 
+  // The names of the entry module's constants as the emitter writes them (`const r` is `R`), where
+  // one can be a record's name.
+  let entryConstants;
+  function constantNames() {
+    entryConstants ??= new Set(source.statements.filter(ts.isVariableStatement).flatMap(statement => statement.declarationList.declarations)
+      .filter(declaration => ts.isIdentifier(declaration.name) && /^(?:[a-z0-9]+|[A-Z0-9]+)$/u.test(declaration.name.text))
+      .map(declaration => declaration.name.text.toUpperCase()));
+    return entryConstants;
+  }
   function recordName(type) {
     const source = type.aliasSymbol?.name ?? (type.symbol && !type.symbol.name.startsWith('__') ? type.symbol.name : 'Record');
     let base = source.replace(/[^A-Za-z0-9]/gu, '');
     base = /^[A-Za-z]/u.test(base) ? base[0].toUpperCase() + base.slice(1) : 'Record' + base;
     let name = base;
-    for (let n = 2; recordNames.has(name); n++) name = base + n;
+    for (let n = 2; recordNames.has(name) || constantNames().has(name); n++) name = base + n;
     recordNames.add(name);
     return name;
   }
@@ -1676,8 +1691,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (alias.type !== field || definedOf(field)) fail(key, 'aliases of one Symbol.for key need the same required field type');
         continue;
       }
-      fields.push({ name: symbol || property.name, type: field });
+      const declared = { name: symbol || property.name, type: field };
+      fieldSources.set(declared, [{ type: checker.getTypeOfSymbol(property), subst: typeSubst }]);
+      fields.push(declared);
     }
+    if (!index) fields.push(...hiddenFieldsOf(fields));
     let table;
     if (index) {
       table = symbolTable(indexValue);
@@ -1698,6 +1716,153 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     recordsByType.set(type, result);
     return result;
   }
+
+  // An object keeps the properties it has beyond the type it is used as (`const r: { a: number } =
+  // { a: 1, z: 2 }` through a variable), while a record of that type is a struct of its declared
+  // fields. Where the program can observe such a property through the narrower type (`JSON.stringify`,
+  // enumeration, a spread or object rest, `in`, console output, a dynamic copy), the narrower
+  // record carries it as a hidden optional field. Lowering collects the places that drop
+  // properties (`recordFlows`) and the records observed (`observedFields`: the names, or `true`
+  // for all of them); once it ends, dropped properties that are observed restart the lowering
+  // with those fields. `fieldSources` holds the checked types each field's values come from.
+  const fieldSources = new Map();
+  const recordFlows = [];
+  const observedFields = new Map();
+  const observeRecord = (type, name) => {
+    const record = recordOf(type);
+    if (!record || observedFields.get(record) === true) return;
+    if (name === undefined) observedFields.set(record, true);
+    else if (observedFields.has(record)) observedFields.get(record).add(name);
+    else observedFields.set(record, new Set([name]));
+  };
+  const noteFlow = (from, to, node, excluded = []) => {
+    if (recordOf(from) !== recordOf(to)) recordFlows.push({ from: recordOf(from), to: recordOf(to), node, excluded });
+  };
+  // The declared fields of a record, with the records they hold spelled out: the same in each
+  // lowering, unlike record names.
+  function declaredStructure(fields, seen = []) {
+    return '{' + fields.filter(field => !field.hidden && !/^tsrOwn\d/u.test(field.name)).map(field => field.name + ':'
+      + field.type.replace(/record<([A-Za-z0-9]+)>/gu, (text, name) => {
+        const record = !seen.includes(name) && recordList.find(record => record.name === name);
+        return record ? declaredStructure(record.fields, [...seen, name]) : text;
+      })).sort().join() + '}';
+  }
+  function hiddenFieldsOf(fields) {
+    const hidden = hiddenFields.get(declaredStructure(fields));
+    return [...hidden ?? []].map(([name, { sources, node }]) => {
+      const parts = hiddenParts(sources);
+      const types = [...parts.types.keys()];
+      if (types.some(type => !type) || types.length > 1 && !types.every(type => ['f64', 'text', 'bool'].includes(type))) {
+        fail(node, `the objects used here as a narrower type have a property ${name} of different types, which the program can observe (an object keeps properties its type does not declare)`);
+      }
+      const inner = types.length > 1 ? unionType(types) : types[0] ?? 'f64';
+      const field = { name, type: parts.null ? `nullish<${inner}>` : optionalOf(inner) };
+      // Not a property the emitter reads: kept out of the IR.
+      Object.defineProperty(field, 'hidden', { value: true });
+      fieldSources.set(field, sources);
+      return field;
+    });
+  }
+  // The compiled types of a hidden field's values (with a checked type of each, when there is
+  // one), and whether one is `null`.
+  function hiddenParts(sources) {
+    const parts = { types: new Map(), null: false };
+    for (const source of sources) {
+      if (!source.type) {
+        if (source.ir === 'nullunit') parts.null = true;
+        else if (source.ir !== 'unit') parts.types.set(source.ir, undefined);
+        continue;
+      }
+      const saved = typeSubst;
+      typeSubst = source.subst;
+      try {
+        for (const part of source.type.isUnion() ? source.type.types : [source.type]) {
+          if (part.flags & ts.TypeFlags.Null) parts.null = true;
+        }
+        const defined = checker.getNonNullableType(source.type);
+        if (defined.flags & (ts.TypeFlags.Never | ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) continue;
+        const type = ownedType(defined);
+        for (const member of unionOf(type) ?? [type]) parts.types.set(toFunc(member), unionOf(type) ? undefined : defined);
+      } finally {
+        typeSubst = saved;
+      }
+    }
+    return parts;
+  }
+  const mayHoldUndefined = field => fieldSources.get(field).some(({ type, ir }) => type
+    ? (type.isUnion() ? type.types : [type]).some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) : ir === 'unit');
+  // The shape (`shapeOf`: `jsonShape` or `inspectShape`) of a field the checked type of the record
+  // does not have: a hidden one, or one of an object whose static type is narrower than its record.
+  function undeclaredShape(field, shapeOf, node) {
+    const sources = fieldSources.get(field);
+    if (!sources) return undefined;
+    if (!field.hidden) return shapeOf(sources[0].type, field.type, node);
+    const { types, null: nullable } = hiddenParts(sources);
+    const inner = types.size > 1 ? { t: 'union' } : types.size === 0 ? { t: 'number' }
+      : shapeOf([...types.values()][0], [...types.keys()][0], node);
+    return { t: 'opt', null: false, v: nullable ? { t: 'opt', null: true, v: inner } : inner };
+  }
+  function keepHiddenFields() {
+    // The comparisons src/node-util.mjs writes for isDeepStrictEqual test the declared fields.
+    for (const [type, node] of comparedRecords) {
+      observeRecord(type);
+      if (recordFields(type).some(field => field.hidden)) {
+        fail(node, `util.isDeepStrictEqual compares objects with properties their type (${recordOf(type)}) does not declare; give the type those properties`);
+      }
+    }
+    for (const { shape } of [...jsonRecords.values(), ...inspectRecords.values(), ...enumerations]) observeRecord(`record<${shape.name}>`);
+    // What is observed of a copy is observed of the record it copies.
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const { from, to } of recordFlows) {
+        const names = observedFields.get(to), known = observedFields.get(from);
+        if (!names || known === true) continue;
+        if (names === true) observeRecord(`record<${from}>`);
+        else names.forEach(name => observeRecord(`record<${from}>`, name));
+        const now = observedFields.get(from);
+        changed ||= now === true || now.size > (known?.size ?? 0) || !known;
+      }
+    }
+    const found = new Map();
+    const record = name => recordList.find(record => record.name === name);
+    const fieldsOf = name => [...record(name).fields.filter(field => !/^tsrOwn\d/u.test(field.name))
+      .map(field => [field.name, fieldSources.get(field)]), ...found.get(name) ?? []];
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const { from, to, node, excluded, values } of recordFlows) {
+        const names = observedFields.get(to);
+        if (!names) continue;
+        const declared = record(to).fields;
+        for (const [name, sources] of values ?? fieldsOf(from)) {
+          if (excluded.includes(name) || names !== true && !names.has(name)) continue;
+          const own = declared.find(field => field.name === name);
+          if (own && !own.hidden) continue;
+          if (sharedRecords.has(to) || unionRecordNames.has(to) || indexedRecords.has(to) || tupleRecords.has(to) || !sources) {
+            fail(node, `the object has a property ${name} its type here does not declare, which JavaScript keeps and the program can observe; give the type that property`);
+          }
+          const known = new Set([...own ? fieldSources.get(own) : [], ...found.get(to)?.get(name) ?? []]);
+          const same = source => [...known].some(other => source.type ? other.type === source.type : other.ir === source.ir);
+          const added = sources.filter(source => !same(source));
+          if (own && !added.length || !own && found.get(to)?.has(name) && !added.length) continue;
+          if (!found.has(to)) found.set(to, new Map());
+          const list = found.get(to).get(name) ?? [...own ? fieldSources.get(own) : []];
+          list.push(...added);
+          found.get(to).set(name, list);
+          hiddenNode.set(to + '.' + name, node);
+          changed = true;
+        }
+      }
+    }
+    if (!found.size) return;
+    for (const [name, fields] of found) {
+      const key = declaredStructure(record(name).fields);
+      if (!hiddenFields.has(key)) hiddenFields.set(key, new Map());
+      for (const [field, sources] of fields) hiddenFields.get(key).set(field, { sources, node: hiddenNode.get(name + '.' + field) });
+    }
+    throw HIDDEN_FIELDS;
+  }
+  const hiddenNode = new Map();
+  const comparedRecords = new Map();
 
   const settledTypes = new Map();
   const settledRecords = new Map();
@@ -1829,7 +1994,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let base = source.replace(/[^A-Za-z0-9]/gu, '');
     base = /^[A-Za-z]/u.test(base) ? base[0].toUpperCase() + base.slice(1) : 'Union' + base;
     let name = base;
-    for (let n = 2; recordNames.has(name); n++) name = base + n;
+    for (let n = 2; recordNames.has(name) || constantNames().has(name); n++) name = base + n;
     recordNames.add(name);
     recordList.push({ name, fields: list });
     unionRecordNames.add(name);
@@ -2973,6 +3138,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const dictType = shared?.sharedCollection ?? unwrapped;
       const valType = dictOf(dictType);
       const fields = valType && recordFields(value.type);
+      if (fields) observeRecord(value.type);
       if (fields && fields.every(field => field.type === valType || definedOf(valType) === field.type)) {
         const build = input => {
           const entries = fields.map(field => ({
@@ -2990,6 +3156,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const widenedRec = widenedRecord(value, target, node);
     if (widenedRec) return widenedRec;
+    if (definedOf(value.type) && definedOf(target) && canWidenRecord(definedOf(value.type), definedOf(target))) {
+      const name = '__tsr_chain' + chainCount++;
+      return { kind: 'optionalchain', input: value.ir, name,
+        then: widenedRecord({ type: definedOf(value.type), ir: { kind: 'variable', name } }, definedOf(target), node) };
+    }
     const widened = widenedArray(value, target, node);
     if (widened) return widened;
     // A value set into an optional `T | null | undefined` (`x?: T | null`): it is set.
@@ -3021,11 +3192,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return dstFields.every(field => {
       const match = srcFields.find(candidate => candidate.name === field.name);
       if (!match) return Boolean(definedOf(field.type) || nullishOf(field.type) || field.type === 'unit');
-      if (match.type === field.type || definedOf(field.type) === match.type) return true;
+      if (match.type === field.type || definedOf(field.type) === match.type || field.hidden) return true;
       if (canWidenRecord(match.type, field.type, seen)) return true;
       if (elementOf(match.type) && elementOf(field.type) && canWidenRecord(elementOf(match.type), elementOf(field.type), seen)) return true;
       return false;
     });
+  }
+
+  // Where a copy of `field` of a record of `type` comes from, for the presence facts. A field of
+  // type `undefined` holds an explicit one.
+  function copiedPresence(type, field) {
+    return { facts: field.type === 'unit' ? ['undefined'] : [], edges: mayBeUndefined(field.type) ? [presenceKey(type, field.name)] : [] };
   }
 
   function widenedRecord(value, target, node) {
@@ -3039,12 +3216,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const held = name ? { kind: 'variable', name } : value.ir;
     // The new record lists its properties in the order of the one it stands for.
     orderFacts(recordOf(dst)).includes.add(recordOf(value.type));
-    const present = new Set();
+    noteFlow(value.type, dst, node);
+    const present = new Map();
     const fields = dstFields.map(field => {
       const match = srcFields.find(candidate => candidate.name === field.name);
-      if (!match) return field.type === 'unit' ? UNIT : { kind: 'undefined', type: field.type };
-      present.add(field.name);
+      if (mayBeUndefined(field.type)) {
+        notePresence(presenceKey(dst, field.name), match ? copiedPresence(value.type, match) : { facts: ['missing'], edges: [] });
+      }
+      if (!match) {
+        // The object may have the property all the same, dropped where it took its own type.
+        if (!field.hidden) observeRecord(value.type, field.name);
+        return field.type === 'unit' ? UNIT : { kind: 'undefined', type: field.type };
+      }
+      present.set(field.name, match);
       const read = { type: match.type, ir: recordRead(match, held) };
+      if (field.hidden && match.type !== field.type) return hiddenValue(read, match, field, node);
       if (elementOf(match.type) && elementOf(field.type) && canWidenRecord(elementOf(match.type), elementOf(field.type))) {
         const item = '__tsr_widened' + chainCount++;
         return { kind: 'arraycallback', op: 'map', input: read.ir,
@@ -3053,9 +3239,32 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return coerce(read, field.type, node);
     });
-    const literal = recordLiteral(dst, fields, key => present.has(key) ? TRUE : FALSE);
+    const literal = recordLiteral(dst, fields, key => present.has(key) ? ownField(value.type, present.get(key), held) : FALSE,
+      { names: [], symbols: [], source: { type: value.type, ir: held } });
     const made = name ? { kind: 'bind', name, value: value.ir, then: literal } : literal;
     return optional ? { kind: 'some', value: made } : made;
+  }
+
+  // A property's value as the hidden field that carries it.
+  function hiddenValue(read, match, field, node) {
+    const inner = nullishOf(field.type);
+    const core = nullishOf(read.type) ?? definedOf(read.type) ?? read.type;
+    const target = inner ?? definedOf(field.type);
+    const widen = value => coerce(value, target, node);
+    if (read.type === 'unit') return { kind: 'undefined', type: field.type };
+    if (read.type === 'nullunit') return coerce({ type: 'undefined', ir: null, null: true }, field.type, node);
+    if (!definedOf(read.type) && !nullishOf(read.type)) return { kind: 'some', value: inner ? { kind: 'some', value: widen(read) } : widen(read) };
+    if (nullishOf(read.type)) {
+      fail(node, `the property ${match.name}, which the object's type here does not declare and the program can observe, has several types that may be empty; give the type that property`);
+    }
+    // An optional value as one that may be `null` too: which empty value it stands for.
+    const nullable = hiddenParts(fieldSources.get(match) ?? []).null;
+    if (core !== target) {
+      const name = '__tsr_chain' + chainCount++;
+      read = { type: optionalOf(target), ir: { kind: 'optionalchain', input: read.ir, name, then: widen({ type: core, ir: { kind: 'variable', name } }) } };
+    }
+    if (!inner) return read.ir;
+    return nullable ? { kind: 'some', value: read.ir } : { kind: 'nullish', op: 'fromundefined', value: read.ir };
   }
 
   // An array of `T` where an array of optional `T` (or a wider record) is expected (`readonly
@@ -4631,6 +4840,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // (A Uint8Array is owned bytes in generic code, borrowed or not here.)
       const type = heldMember(valueType(actual));
       if (!type) return;
+      // `wrap<R>(x)` of an object with more properties than `R`: it is passed as an `R`.
+      if (subst.has(declared) && canWidenRecord(type, subst.get(declared))) return;
       if (subst.has(declared) && heldMember(subst.get(declared)) !== type) {
         fail(undefined, 'a type parameter is used with two different types in one call');
       }
@@ -7662,15 +7873,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             fail(spread, 'spreading an object whose fields change is unsupported when a field is an array, dictionary, Map or Set');
           }
           const sourceType = checker.getNonNullableType(checker.getTypeAtLocation(spread));
+          noteFlow(input.type, type, spread);
+          for (const field of fields) {
+            if (!field.hidden && !sourceFields.some(own => own.name === field.name)) observeRecord(input.type, field.name);
+          }
           for (const sourceField of sourceFields) {
             const field = fieldOf(sourceField.name);
             if (!field) continue;
             const read = { type: sourceField.type, ir: recordRead(sourceField, input.ir) };
+            if (field.hidden && sourceField.type !== field.type) read.ir = hiddenValue(read, sourceField, field, spread), read.type = field.type;
+            if (sourceField.hidden && !field.hidden && (definedOf(sourceField.type) !== field.type && sourceField.type !== field.type
+                || !current.has(field.name) && !definedOf(field.type))) {
+              // Overwritten by a later property, or the copied value has another type.
+              if (node.properties.slice(node.properties.indexOf(property) + 1).some(later => !ts.isSpreadAssignment(later) && plainName(later) === field.name)) continue;
+              fail(spread, `the object spread here can have a property ${field.name} its type does not declare, of another type; give the type that property`);
+            }
             const previous = current.get(field.name);
             const key = presenceKey(input.type, sourceField.name);
-            const copied = { facts: [], edges: mayBeUndefined(sourceField.type) ? [key] : [] };
+            const copied = copiedPresence(input.type, sourceField);
             // A required property is always present: the spread copies it, `undefined` or not.
-            const optional = Boolean(recordProperty(sourceType, sourceField.name)?.flags & ts.SymbolFlags.Optional);
+            const optional = sourceField.hidden || Boolean(recordProperty(sourceType, sourceField.name)?.flags & ts.SymbolFlags.Optional);
             const own = () => optional ? ownField(input.type, sourceField, input.ir) : TRUE;
             if (definedOf(sourceField.type) && previous && optional) {
               // An absent optional source field leaves the earlier value in place (decided with
@@ -9389,7 +9611,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const inherited = base?.fields.find(field => field.name === key);
       if (inherited) {
         // The spread object has the key, so it keeps its position there, unless it may be missing.
-        const optional = Boolean(recordProperty(base.type, key)?.flags & ts.SymbolFlags.Optional);
+        const optional = inherited.hidden || Boolean(recordProperty(base.type, key)?.flags & ts.SymbolFlags.Optional);
         if (optional) uncertain(key, property);
         return;
       }
@@ -9462,7 +9684,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (table) return { type: arrayOf('symbol'), ir: { kind: 'mapkeys', input: { kind: 'load', target: symbolTarget(table, input) } } };
     const fields = recordFields(input.type).filter(field => symbolNames.has(field.name) === symbols);
     const source = checker.getNonNullableType(typeAt(node.arguments[0]));
-    const optional = field => Boolean(recordProperty(source, field.name)?.flags & ts.SymbolFlags.Optional);
+    const optional = field => field.hidden || Boolean(recordProperty(source, field.name)?.flags & ts.SymbolFlags.Optional);
     const sparse = fields.some(optional);
     let type = keysOnly ? arrayOf(symbols ? 'symbol' : 'text') : valueType(checker.getTypeAtLocation(node));
     // A direct literal with a symbol key can select the fallback any[] overload.
@@ -9492,7 +9714,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const read = shared
         ? { kind: 'load', target: { kind: 'field', object, field: shared.members.get(field.name).ir } }
         : recordRead(field, object);
-      const itemValue = !keysOnly && coerce({ type: field.type, ir: read }, value, node);
+      // A hidden field is read only where the object has it.
+      const held = field.hidden && !definedOf(value) && !nullishOf(value);
+      if (!keysOnly && held && (nullishOf(field.type) || mayHoldUndefined(field))) {
+        fail(node, `${operation} of an object with a property ${field.name} its type does not declare, which may be null or undefined, is unsupported; give the type that property`);
+      }
+      const itemValue = !keysOnly && coerce(held ? { type: definedOf(field.type), ir: { kind: 'unwrap', value: read } }
+        : { type: field.type, ir: read }, value, node);
       const item = keysOnly ? key : method === 'values' ? itemValue
         : pair ? { kind: 'recordliteral', type: element, fields: [key, itemValue] }
         : { kind: 'arrayliteral', type: element, items: [key, itemValue] };
@@ -10020,9 +10248,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       jsonRecords.set(key, entry);
       for (const field of recordFields(irType)) {
         if (symbolNames.has(field.name)) continue;
+        // JSON.stringify leaves functions out.
+        if (field.hidden && funcOf(definedOf(field.type))) continue;
         if (hasFn(field.type)) fail(node, `JSON.stringify of a record with the function field ${field.name} is unsupported`);
         const property = checker.getPropertyOfType(defined, field.name);
-        if (!property) unsupported('this record');
+        if (!property && /^tsrOwn\d/u.test(field.name)) continue;
+        if (!property || field.hidden) {
+          const v = undeclaredShape(field, jsonShape, node) ?? unsupported('this record');
+          entry.shape.fields.push({ field: field.name, v });
+          continue;
+        }
         const propertyType = checker.getTypeOfSymbolAtLocation(property, node);
         let shape = jsonShape(propertyType, field.type, node);
         // A missing optional property is `undefined`, which JSON.stringify skips.
@@ -10111,9 +10346,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       for (const field of recordFields(irType)) {
         if (symbolNames.has(field.name)) unsupported('a record with symbol keys');
         const property = checker.getPropertyOfType(defined, field.name);
-        if (!property) {
-          if (/^tsrOwn/u.test(field.name)) continue;
-          unsupported('this record');
+        if (!property && /^tsrOwn/u.test(field.name)) continue;
+        if (!property || field.hidden) {
+          if (hasFn(field.type) || funcOf(definedOf(field.type))) unsupported(`a record with the function field ${field.name}`);
+          const v = undeclaredShape(field, inspectShape, node) ?? unsupported('this record');
+          entry.shape.fields.push({ field: field.name, v, ...field.hidden ? { optional: true } : {} });
+          continue;
         }
         if (hasFn(field.type)) unsupported(`a record with the function field ${field.name}`);
         const shape = inspectShape(checker.getTypeOfSymbolAtLocation(property, node), field.type, node);
@@ -10268,6 +10506,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const table = symbol && indexedRecords.get(recordOf(object.type));
     if (table) return { type: 'bool', ir: symbolLookup(table, object, key, 'maphas', inherited) };
     const fields = recordFields(object.type).filter(field => symbolNames.has(field.name) === symbol);
+    if (key.ir.kind !== 'textliteral') observeRecord(object.type);
+    else observeRecord(object.type, String.fromCharCode(...key.ir.units));
     const matchesKey = field => ({ kind: 'binary', op: '===', left: { kind: 'variable', name: keyName },
       right: recordKeyIr(field, locals) });
     const tests = fields.map(field => {
@@ -12548,6 +12788,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function methodRecordOf(info, value, target, node) {
     const fields = recordFields(target).map(field => {
+      if (field.hidden) {
+        notePresence(presenceKey(target, field.name), { facts: ['missing'], edges: [] });
+        return { kind: 'undefined', type: field.type };
+      }
       const owned = funcOf(field.type);
       // A well-known symbol field (`[Symbol.dispose]`) is the class member of that symbol.
       const identity = symbolNames.get(field.name);
@@ -12582,7 +12826,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: 'func', type: field.type, value: { kind: 'closure', type: fnFromFunc(field.type), params, body } };
     });
     orderFacts(recordOf(target)).unknown ??= node;
-    return recordLiteral(target, fields);
+    return recordLiteral(target, fields, key => recordFields(target).find(field => field.name === key)?.hidden ? FALSE : TRUE);
   }
 
   // Types a shared cell can hold: read by copying, written whole.
@@ -19352,7 +19596,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           field.name === table?.key || plain(field.type) || table && sharedCollectionOf(definedOf(field.type) ?? field.type))) {
           fail(item, 'object rest of an object whose fields change is unsupported where a rest field holds an array, object or function (JavaScript shares it)');
         }
+        noteFlow(expr.type, restType, item, pattern.elements.filter(other => other !== item)
+          .map(other => { const key = other.propertyName ?? other.name; return ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : undefined; }));
         const values = restFields.map(target => {
+          if (target.hidden) {
+            const field = fields.find(candidate => candidate.name === target.name);
+            notePresence(presenceKey(restType, target.name), field ? copiedPresence(expr.type, field) : { facts: ['missing'], edges: [] });
+            if (!field) return { kind: 'undefined', type: target.type };
+            const read = { type: field.type, ir: recordRead(field, source) };
+            return field.type === target.type ? read.ir : hiddenValue(read, field, target, item);
+          }
           if (table && target.name === table.key) return copiedSymbols(table, snapshot, excluded);
           const field = fields.find(candidate => candidate.name === target.name) ?? fail(item, 'unknown record field ' + target.name);
           if (mayBeUndefined(target.type)) notePresence(presenceKey(restType, target.name),
@@ -19362,7 +19615,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const changes = mutable ?? assignedIn(checker.getSymbolAtLocation(item.name), currentFunction);
         const local = bindLocal(item.name, { type: restType, mutable: changes }, locals);
         statements.push({ kind: 'let', name: local.name, type: restType, mutable: changes,
-          value: recordLiteral(restType, values, key => ownField(expr.type, fields.find(field => field.name === key), source),
+          value: recordLiteral(restType, values, key => { const field = fields.find(field => field.name === key); return field ? ownField(expr.type, field, source) : FALSE; },
             { names: [], symbols: [], source: { type: expr.type, ir: source } }) });
         continue;
       }
@@ -23260,7 +23513,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     base = /^[A-Z]/u.test(base) ? base : /^[a-z]/u.test(base) ? base[0].toUpperCase() + base.slice(1) : 'Class' + base;
     if (base.endsWith('TsrObject')) base += 'Class';
     let name = base;
-    for (let n = 2; recordNames.has(name); n++) name = base + n;
+    for (let n = 2; recordNames.has(name) || constantNames().has(name); n++) name = base + n;
     recordNames.add(name);
     return name;
   }
@@ -27786,6 +28039,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           : { kind: 'variable', name: entry.name } });
     });
     for (const { pattern, entry } of unpacked) rebound.push(...destructure(pattern, entry, undefined, locals));
+    if (implementation.name?.text.startsWith('__tsr_deep_equal_')) {
+      for (const param of params) {
+        const type = definedOf(param.type) ?? nullishOf(param.type) ?? param.type;
+        if (recordOf(type) && !sharedRecordOf(type)) comparedRecords.set(type, implementation);
+      }
+    }
     const body = implementation.body;
     if (implementation.asteriskToken) {
       emitFunction(fn.name, params, fn.result, [{ kind: 'return', value: generators.body(implementation, locals, fn.result, rebound) }],
@@ -28117,7 +28376,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const values = [];
       if (!tupleOf(type)) {
         const name = recordOf(type);
-        if (Object.keys(value).some(key => !fields.some(field => field.name === key))) orderFacts(name).unknown ??= node;
+        // The value alone gives a primitive property's type; any other one fails where it is observed.
+        const primitives = { number: 'f64', string: 'text', boolean: 'bool', undefined: 'unit' };
+        const extra = Object.keys(value).filter(key => !fields.some(field => field.name === key));
+        if (extra.length) {
+          recordFlows.push({ from: name, to: name, node, excluded: [], values: extra.map(key => {
+            const ir = value[key] === null ? 'nullunit' : primitives[typeof value[key]];
+            return [key, ir && [{ ir }]];
+          }) });
+        }
+        if (extra.length) orderFacts(name).unknown ??= node;
         noteChain(name, Object.keys(value));
       }
       for (const [index, field] of fields.entries()) {
@@ -28274,6 +28542,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       presenceBit(record.name, field.name);
     }
   }
+  keepHiddenFields();
   decideSpreads();
   decideRecordOrders();
   decideBoxedFields();

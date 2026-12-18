@@ -5,6 +5,11 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Properties an object has beyond the type it is used as (`const x = { a: 1, z: 2 }; return x;` as
+  `{ a: number }`) are kept where the program can see them: `JSON.stringify`, `Object.keys`, `values`
+  and `entries`, `in`, `Object.hasOwn`, spreads, object rest, console output and dynamic values. They
+  were dropped without an error.
+- A module constant and a type whose names meet in Rust (`const r: R`) compile together.
 - `CompressionStream` and `DecompressionStream` report Node.js's queue sizes on Linux and macOS
   (`desiredSize` counts from 64 KiB there, from 16 KiB on Windows).
 - More small forms compile: `this.items.shift()`, `pop()`, `unshift(...)` and `splice(...)` of an
