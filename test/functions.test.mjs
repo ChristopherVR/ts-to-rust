@@ -274,7 +274,6 @@ test('changed parameters fail closed where sharing would be lost', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
     ['function both(a: number[], b: number[]): void { a.push(b.length); }\nexport function f(): number { const xs = [1]; both(xs, xs); return xs.length; }', /another argument/u],
-    ['function add(xs: number[]): void { xs.push(1); }\nexport function f(): number { add([1, 2]); return 0; }', /needs a local/u],
     ['function add(xs: number[]): void { xs.push(1); }\nexport function f(): number { const xs = [1]; for (const x of xs) { add(xs); } return xs.length; }', /iterates/u],
   ]) {
     write('entry.ts', source);
@@ -282,6 +281,19 @@ test('changed parameters fail closed where sharing would be lost', t => {
     assert.notEqual(result.status, 0, source);
     assert.match(result.stderr, message, source);
   }
+});
+
+test('a temporary or an aliased array passed to a function that changes it matches Node.js', async t => {
+  await compareStrings(t, `
+    function add(xs: number[]): number[] { xs.push(1); return xs; }
+    export function f(): string {
+      const a = [5];
+      const b = add(a);
+      b.push(9);
+      add([7]);
+      return a.join() + '/' + add([1, 2]).join() + String(a === b);
+    }
+  `, ['f']);
 });
 
 test('fixed-length tuple spreads into function, method, constructor and closure calls', async t => {

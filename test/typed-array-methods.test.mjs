@@ -64,7 +64,17 @@ test('typed array reading and reordering methods match JavaScript', async t => {
 
 test('typed array methods outside the supported forms fail at conversion', async t => {
   await rejects(t, [
-    ['sort result used', 'export function f(): string { const t = new Uint8Array([2, 1]); const u = t.sort(); return u.join(); }\n', /sort/u],
     ['sort with a comparator', 'export function f(): string { const t = new Uint8Array([2, 1]); t.sort((a, b) => b - a); return t.join(); }\n', /typed array sort is unsupported/u],
   ]);
+});
+
+test('the typed array sort returns is the sorted one', async t => {
+  await compareStrings(t, `
+    export function f(): string {
+      const t = new Uint8Array([2, 1]);
+      const u = t.sort();
+      u[0] = 9;
+      return t.join() + '/' + u.join() + String(t === u);
+    }
+  `, ['f']);
 });
