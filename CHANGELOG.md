@@ -10,6 +10,13 @@ release workflow uses it as the GitHub release notes.
   and `entries`, `in`, `Object.hasOwn`, spreads, object rest, console output and dynamic values. They
   were dropped without an error.
 - A module constant and a type whose names meet in Rust (`const r: R`) compile together.
+- Compound, increment and logical assignments update a field of a computed object
+  (`map.get(key)!.n += 1`, `rows[i()].n++`). An assignment whose value replaces the object's variable
+  (`tail.next = tail = node`) changes the object first read, as JavaScript does.
+- `row[sym].x = next()` on a missing entry throws Node.js's `TypeError` inside `try`, after `next()` ran.
+- `return cond ? null : { a: 1, b: null }` compiles in async functions, and the value of
+  `fetch(x).catch(() => {})` can be read and stored. More `then` callbacks with an `any` parameter compile.
+- A `null` field is kept when a record becomes `unknown` or `any`.
 - `CompressionStream` and `DecompressionStream` report Node.js's queue sizes on Linux and macOS
   (`desiredSize` counts from 64 KiB there, from 16 KiB on Windows).
 - More small forms compile: `this.items.shift()`, `pop()`, `unshift(...)` and `splice(...)` of an

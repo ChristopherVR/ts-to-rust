@@ -1,8 +1,7 @@
-// `promise.catch(() => {})`, a `Promise<T | void>`, where nothing reads the value. Each form is
-// compared with Node.js for a fetch that succeeds and one that is refused.
-import assert from 'node:assert/strict';
+// `promise.catch(() => {})`, a `Promise<T | void>`, of fetch. Each form is compared with Node.js
+// for a fetch that succeeds and one that is refused. Other promises: test/async-values.test.mjs.
 import { test } from 'node:test';
-import { httpFixture, matchesNode, workspace } from './support/host.mjs';
+import { httpFixture, matchesNode } from './support/host.mjs';
 
 // (Not a port such as 9, which fetch blocks without connecting.)
 const REFUSED = 'http://127.0.0.1:49151/';
@@ -15,6 +14,10 @@ const forms = {
   passed: `await fetch(url).catch(() => {}).then(undefined, () => {}).catch(() => {}); log.push('done');`,
   effects: `await fetch(url).catch(e => { if (e instanceof TypeError) { log.push(e.message); return; } log.push('other'); });`,
   text: `await fetch(url).then(r => r.text()).then(text => { log.push(text); return text; }).catch(() => {}); log.push('done');`,
+  read: `const r = await fetch(url).catch(() => {}); if (r) log.push(String(r.status), await r.text()); else log.push('none');`,
+  stored: `const p = fetch(url).catch(() => {}); log.push('after'); const r = await p; log.push(typeof r, String(r === undefined));`,
+  reacted: `await fetch(url).catch(async () => {}).then(r => { log.push(r ? String(r.ok) : 'none'); });`,
+  all: `const r = (await Promise.all([fetch(url).catch(() => {})]))[0]; log.push(r ? String(r.status) : 'none');`,
   // A refused connection can take seconds to fail, so wait for the reaction, not for a time.
   discarded: `fetch(url).catch(() => { log.push('caught'); }).finally(() => { log.push('finally'); }); void fetch(url).catch(() => {});
   log.push('after');
@@ -63,23 +66,4 @@ ${[true, false].map(fails => [
     order('nullable' + fails, `await nullable(${fails}).catch(() => {}); log.push('done');`),
   ].join('')).join('')}
 `);
-});
-
-test('a void result that is read or comes from another promise fails at conversion', async t => {
-  const rejected = (body, message) => {
-    const space = workspace(t);
-    space.write('entry.ts', `async function nothing(): Promise<void> {}
-export async function f(): Promise<string> { const url = '${REFUSED}'; ${body} return url; }`);
-    const { status, stderr } = space.compile();
-    assert.equal(status, 1, body);
-    assert.match(stderr, message);
-  };
-  rejected('await fetch(url).catch(async () => {});', /a catch callback result type does not match/u);
-  rejected('await fetch(url).catch(() => nothing());', /Promise<void> used where a promise of a wider type is expected/u);
-  const unsupported = /unsupported promise type: Promise<void \| Response>/u;
-  rejected('const r = await fetch(url).catch(() => {}); if (r) return String(r.status);', unsupported);
-  rejected('const p = fetch(url).catch(() => {}); await p;', unsupported);
-  rejected('return await fetch(url).catch(() => {}).then(r => String(r === undefined));', unsupported);
-  rejected('return await fetch(url).catch(() => {}).then(function () { return String(arguments[0]); });', unsupported);
-  rejected('await Promise.all([fetch(url).catch(() => {})]);', /unsupported promise type: Promise<\[void \| Response\]>/u);
 });

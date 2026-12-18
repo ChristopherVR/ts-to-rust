@@ -23,6 +23,9 @@ const UNSUPPORTED_SCHEDULING = new Set(['requestIdleCallback']);
 const TIMERS = new Set(['setTimeout', 'setInterval', 'setImmediate']);
 
 export { promisedOf };
+// Why a value typed `void` has no conversion to `undefined` (see `undefinedOnly`).
+const VOID_VALUE = 'a value typed void that may not be undefined (a function typed () => void can return anything) is'
+  + ' unsupported where its value is kept; call a function of the program that returns nothing, or return undefined after the call';
 
 export function createPromiseLowering(ctx) {
   const { checker, fail, isDefaultLibrary, scheduler } = ctx;
@@ -45,7 +48,7 @@ export function createPromiseLowering(ctx) {
     return symbol?.name === 'Promise' && libraryDeclared(symbol);
   }
 
-  const anyCallbacks = createAnyCallbacks({ checker, builtin: ctx.builtin, isPromiseType });
+  const anyCallbacks = createAnyCallbacks({ checker, builtin: ctx.builtin, isPromiseType, classMembers: ctx.classMembers });
 
   // A non-callable data field named "then" is an ordinary value.
   function isThenable(type) {
@@ -267,11 +270,43 @@ export function createPromiseLowering(ctx) {
   function promiseView(value, target, node) {
     const from = promisedOf(value.type);
     const to = promisedOf(target);
-    if (!from || !to || from === to || from === 'void' || to === 'void') return undefined;
+    if (!from || !to || from === to || to === 'void') return undefined;
+    if (from === 'void') {
+      // `async () => {}` where a `T | void` is expected: a promise of `undefined`.
+      if (!acceptsUndefined(to)) return undefined;
+      if (!(ts.isFunctionLike(node) ? returnsUndefined(node, new Set()) : fulfillsUndefined(node))) fail(node, VOID_VALUE);
+      return { kind: 'promisethen', type: target, input: value.ir, view: true, fulfilled: { kind: 'detached', params: [], result: to,
+        body: [{ kind: 'return', value: ctx.coerce({ type: 'undefined', ir: null }, to, node) }] } };
+    }
     const name = ctx.receiverName();
-    const converted = ctx.coerce({ type: from, ir: { kind: 'variable', name } }, to, node);
+    const checked = checker.getAwaitedType(ts.isFunctionLike(node) ? returnTypeOf(node) : ctx.typeAt(node));
+    const converted = ctx.coerce({ type: from, ir: { kind: 'variable', name }, checked }, to, node);
     return { kind: 'promisethen', type: target, input: value.ir, view: true,
       fulfilled: { kind: 'detached', params: [{ name, type: from }], result: to, body: [{ kind: 'return', value: converted }] } };
+  }
+
+  // `return c ? load() : { a: 1 }` of a promise in one arm and a value in the other, as
+  // `if (c) return load(); else return { a: 1 };`.
+  function mixedArms(node, locals, result) {
+    node = ctx.stripParens(node);
+    if (!ts.isConditionalExpression(node)) return undefined;
+    const kinds = arm => {
+      arm = ctx.stripParens(arm);
+      return ts.isConditionalExpression(arm) ? [...kinds(arm.whenTrue), ...kinds(arm.whenFalse)] : [isPromiseType(ctx.typeAt(arm))];
+    };
+    const found = kinds(node);
+    if (!found.includes(true) || !found.includes(false)) return undefined;
+    const lower = arm => {
+      const bare = ctx.stripParens(arm);
+      if (ts.isConditionalExpression(bare)) {
+        const test = ctx.condition(bare.condition, locals);
+        if (test.type !== 'bool') fail(bare.condition, 'conditional requires a boolean test');
+        return { kind: 'conditional', test: test.ir, yes: lower(bare.whenTrue), no: lower(bare.whenFalse) };
+      }
+      adoptedReturns.add(arm);
+      return returnedThenable(arm, locals, result) ?? ctx.coerce(ctx.returned(ctx.expression(arm, locals), arm), result, arm);
+    };
+    return lower(node);
   }
 
   // The values a function that adopts what it returns returns (see `adoptedReturns`).
@@ -297,13 +332,13 @@ export function createPromiseLowering(ctx) {
     // on a selected export can be typed as any. A declared primitive handler
     // result is checked by lowering its returns and needs no adoption job.
     if (ctx.importGroups.has(fnNode.parameters[0]) && returnTypeOf(fnNode).flags & ts.TypeFlags.Primitive) return false;
-    if (!ts.isBlock(fnNode.body)) return isPromiseType(ctx.typeAt(fnNode.body)) || isThenable(ctx.typeAt(fnNode.body));
-    for (const statement of returnsOf(fnNode.body)) {
-      if (!statement.expression) continue;
-      const type = ctx.typeAt(statement.expression);
-      if (isPromiseType(type) || isThenable(type)) return true;
-    }
-    return false;
+    const promised = node => {
+      node = ctx.stripParens(node);
+      if (ts.isConditionalExpression(node) && isAsync(fnNode)) return promised(node.whenTrue) || promised(node.whenFalse);
+      return isPromiseType(ctx.typeAt(node)) || isThenable(ctx.typeAt(node));
+    };
+    if (!ts.isBlock(fnNode.body)) return promised(fnNode.body);
+    return returnsOf(fnNode.body).some(statement => statement.expression && promised(statement.expression));
   }
 
   // The statements of a body lowered to return `result`.
@@ -679,7 +714,8 @@ export function createPromiseLowering(ctx) {
       if (!type) fail(fnNode, `unsupported async ${what}`);
       // A handler promising a narrower value than the derived promise holds: a view of its
       // promise.
-      const widened = adoptAs && type !== adoptAs && promisedOf(type) !== 'void' && promisedOf(adoptAs) !== 'void';
+      const widened = adoptAs && type !== adoptAs && promisedOf(adoptAs) !== 'void'
+        && (promisedOf(type) !== 'void' || acceptsUndefined(promisedOf(adoptAs)));
       if (!widened && (adoptAs ? type !== adoptAs : type !== result && result !== 'void')) fail(fnNode, `${what} result type does not match`);
       let ir = ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, type, wrapped, false));
       if (widened) {
@@ -1011,6 +1047,8 @@ export function createPromiseLowering(ctx) {
   }
 
   function returnedThenable(node, locals, result) {
+    const arms = promisedOf(result) && mixedArms(node, locals, result);
+    if (arms) return arms;
     if (!promisedOf(result) || !isThenable(ctx.typeAt(node))) return;
     const adopted = assimilate(node, locals, true, promisedOf(result));
     if (!adopted) fail(node, 'returning an unsupported thenable');
@@ -1079,34 +1117,72 @@ export function createPromiseLowering(ctx) {
     return { type: 'void', ir: { kind: 'settle', name: local.name, reject: false, value: ir } };
   }
 
-  // Whether nothing can read what the promise `node` makes fulfills with: a statement (also
-  // awaited or under `void`), or the receiver of a `then` whose callback takes no value.
-  // `catch`, `finally` and `then(undefined, f)` pass the value on to their own promise.
-  function valueDropped(node) {
-    let { parent } = node;
-    while (ts.isParenthesizedExpression(parent)) [node, parent] = [parent, parent.parent];
-    if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) return true;
-    if (ts.isAwaitExpression(parent)) return valueDropped(parent);
-    const call = parent.parent;
-    if (!ts.isPropertyAccessExpression(parent) || parent.expression !== node || !ts.isCallExpression(call)
-        || call.expression !== parent) return false;
-    const method = parent.name.text;
-    if (method === 'catch' || method === 'finally') return valueDropped(call);
-    const handler = method === 'then' && call.arguments[0] && ctx.stripParens(call.arguments[0]);
-    if (!handler) return false;
-    if (ctx.isUndefined(handler)) return valueDropped(call);
-    return ts.isArrowFunction(handler) && !handler.parameters.length;
+  // Whether the expression `node`, typed `void`, is sure to be `undefined`. A function typed
+  // `() => void` may return anything (`const log: () => void = () => 5`), so a `void` read as
+  // the `undefined` of a `T | void` needs the code that makes it: calls of functions and methods
+  // of the program that return nothing. `seen`: the functions being proved (a recursive call
+  // returns what the rest returns).
+  function undefinedOnly(node, seen = new Set()) {
+    node = ctx.stripParens(node);
+    if (ts.isVoidExpression(node) || ctx.isUndefined(node)) return true;
+    if (checker.getTypeAtLocation(node).flags === ts.TypeFlags.Undefined) return true;
+    if (ts.isConditionalExpression(node)) return undefinedOnly(node.whenTrue, seen) && undefinedOnly(node.whenFalse, seen);
+    if (ts.isAwaitExpression(node)) return fulfillsUndefined(node.expression, seen);
+    return ts.isCallExpression(node) && !node.questionDotToken && calleesReturnUndefined(node, false, seen);
   }
 
-  // `load().catch(() => {})` is a `Promise<T | void>`, which holds `undefined` where the handler
-  // returned nothing. Only a dropped value has a type here: code that reads one tells `null`,
-  // `undefined` and a narrowed value apart by the checker's type, where `void` is neither.
-  function droppedVoidType(node) {
-    const [argument] = checker.getTypeArguments(ctx.typeAt(node)) ?? [];
-    if (!argument?.isUnion() || !argument.types.some(part => part.flags & ts.TypeFlags.Void) || !valueDropped(node)) return undefined;
-    const inner = ctx.ownedType(checker.getUnionType(argument.types.map(part =>
-      part.flags & ts.TypeFlags.Void ? checker.getUndefinedType() : part)));
-    return inner && holdable(inner) ? `promise<${inner}>` : undefined;
+  // The same for what the promise `node` fulfills with.
+  function fulfillsUndefined(node, seen = new Set()) {
+    node = ctx.stripParens(node);
+    if (!ts.isCallExpression(node) || node.questionDotToken) return false;
+    const callee = node.expression;
+    if (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken) {
+      const method = callee.name.text;
+      if (isPromiseGlobal(callee.expression)) {
+        return method === 'reject' || method === 'resolve' && node.arguments.every(arg => undefinedOnly(arg, seen));
+      }
+      if (['then', 'catch', 'finally'].includes(method) && isPromiseType(ctx.typeAt(callee.expression))) {
+        const passes = () => fulfillsUndefined(callee.expression, seen);
+        const handler = arg => arg && !ctx.isUndefined(arg) && ctx.stripParens(arg);
+        const [first, second] = node.arguments;
+        const returns = fn => (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) && returnsUndefined(fn, seen);
+        if (method === 'finally') return passes();
+        const fulfilled = method === 'then' && handler(first);
+        const rejected = handler(method === 'then' ? second : first);
+        return (fulfilled ? returns(fulfilled) : passes()) && (!rejected || returns(rejected));
+      }
+    }
+    return calleesReturnUndefined(node, true, seen);
+  }
+
+  function calleesReturnUndefined(call, async, seen) {
+    const callee = ctx.stripParens(call.expression);
+    if (ts.isIdentifier(callee)) {
+      let symbol = checker.getSymbolAtLocation(callee);
+      if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+      const declaration = symbol?.valueDeclaration;
+      if (!declaration || symbol.declarations.length !== 1) return false;
+      const fn = !ts.isVariableDeclaration(declaration) ? declaration
+        : ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const && declaration.initializer && ctx.stripParens(declaration.initializer);
+      return Boolean(fn) && (ts.isFunctionDeclaration(fn) || ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))
+        && isAsync(fn) === async && returnsUndefined(fn, seen);
+    }
+    if (!ts.isPropertyAccessExpression(callee)) return false;
+    if (!async && ts.isIdentifier(callee.expression) && callee.expression.text === 'console' && ctx.builtin(callee.expression)) return true;
+    const declaration = checker.getResolvedSignature(call)?.declaration;
+    if (!declaration || !ts.isMethodDeclaration(declaration) || !ts.isClassLike(declaration.parent)) return false;
+    // The instance may be of a subclass, whose method may return something.
+    const members = ctx.classMembers(callee.name.text);
+    return members.length > 0 && members.every(member => ts.isMethodDeclaration(member) && isAsync(member) === async && returnsUndefined(member, seen));
+  }
+
+  function returnsUndefined(fn, seen) {
+    if (seen.has(fn)) return true;
+    if (!fn.body || fn.asteriskToken) return false;
+    seen.add(fn);
+    const returned = isAsync(fn) ? node => undefinedOnly(node, seen) || fulfillsUndefined(node, seen) : node => undefinedOnly(node, seen);
+    return ts.isBlock(fn.body) ? returnsOf(fn.body).every(statement => !statement.expression || returned(statement.expression))
+      : returned(fn.body);
   }
 
   // `promise.then(..)`, `.catch(..)`, `.finally(..)`.
@@ -1140,8 +1216,7 @@ export function createPromiseLowering(ctx) {
     }
     // `then` of a PromiseLike value that can only be a promise makes a PromiseLike (a promise).
     const made = ctx.typeAt(node);
-    const type = linked ? input.type : (valueType(made) ?? (ctx.promiseOnly?.(made) ? ctx.valueType(made) : undefined))
-      || isPromiseType(made) && droppedVoidType(node);
+    const type = linked ? input.type : valueType(made) ?? (ctx.promiseOnly?.(made) ? ctx.valueType(made) : undefined);
     if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
     const result = promisedOf(type);
     const [first, second, ...rest] = node.arguments;
@@ -1161,8 +1236,10 @@ export function createPromiseLowering(ctx) {
     // the fulfillment JavaScript passes on (in the same reaction) becomes the wider value.
     if (!ir.fulfilled && value !== result && source === input.ir) {
       const passed = { kind: 'variable', name: '__tsr_passed' };
-      const wider = ctx.coerce({ type: value, ir: passed }, result, node);
-      ir.fulfilled = { kind: 'detached', params: [{ name: '__tsr_passed', type: value }], result: adopt ? type : result,
+      if (value === 'void' && !fulfillsUndefined(access.expression)) fail(access.expression, VOID_VALUE);
+      const wider = value === 'void' ? ctx.coerce({ type: 'undefined', ir: null }, result, node)
+        : ctx.coerce({ type: value, ir: passed, checked: checker.getAwaitedType(ctx.typeAt(access.expression)) }, result, node);
+      ir.fulfilled = { kind: 'detached', params: value === 'void' ? [] : [{ name: '__tsr_passed', type: value }], result: adopt ? type : result,
         body: [{ kind: 'return', value: adopt ? { kind: 'promisevalue', value: wider } : wider }] };
     }
     return { type, ir };
@@ -1702,5 +1779,5 @@ export function createPromiseLowering(ctx) {
 
   return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue, newError,
     getterResult, getterReturn, checkGetterRead, getterTypeof, commonHandler, widenHandler, tupleItem,
-    defineThenable, returnedThenable, awaitOperand, runsLater, withResolvers, isNextTick, hasSymbolReason: () => symbolReason };
+    undefinedOnly, voidValue: VOID_VALUE, defineThenable, returnedThenable, awaitOperand, runsLater, withResolvers, isNextTick, hasSymbolReason: () => symbolReason };
 }
