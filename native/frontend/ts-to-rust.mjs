@@ -48852,6 +48852,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const checker = rememberTypes(units ? units.checker : program.getTypeChecker());
   const isDefaultLibrary = (file) => isDateDeclarationFile(file) || isNodeTypesDeclaration(file) || (units ? units.isDefaultLibrary(file) : program.isSourceFileDefaultLibrary(file));
   const regexUses = /* @__PURE__ */ new Map();
+  const modulePatterns = /* @__PURE__ */ new WeakMap();
+  const mathAliases = /* @__PURE__ */ new Map();
   let identifiersByName;
   const wholeProofs = /* @__PURE__ */ new Map();
   const windowFunctions = /* @__PURE__ */ new Map();
@@ -52884,6 +52886,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
           const publicBinding = exported || root2 && exportedBinding === checker.getSymbolAtLocation(declaration.name);
           if (!state && !hasExport && namespaceAlias(declaration)) continue;
+          if (!state && !hasExport && !publicBinding && declaration.initializer) {
+            const method = mathReference(stripAssertions(declaration.initializer));
+            if (mathMethods.has(method) || binaryMathMethods.has(method) || extrema.has(method) || method === "hypot") {
+              mathAliases.set(checker.getSymbolAtLocation(declaration.name), method);
+              continue;
+            }
+          }
           if (state || declaration.initializer && isClassConstructor(stripAssertions(declaration.initializer)) || changedByFunctions.has(declaration) && declaration.initializer && (isTypedConstructor(stripAssertions(declaration.initializer)) || stateCollection(declaration)) && !sharedCollectionOf(ownedType(checker.getTypeAtLocation(declaration.name)))) {
             const binding2 = stateBinding(declaration, module, index, publicBinding, hasExport);
             declare(declaration.name, binding2, symbols);
@@ -52941,6 +52950,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             binding.regex = true;
           } else if (declaration.initializer && isRegexLiteral(stripAssertions(declaration.initializer))) {
             Object.assign(binding, { data: true, type: "regexp", irName: root2 ? name : joinName("__tsr_m" + index, name) });
+          } else if (declaration.initializer && isRegexConstructor(stripAssertions(declaration.initializer))) {
+            binding.pattern = stripAssertions(declaration.initializer);
+            binding.irName = root2 ? name : joinName("__tsr_m" + index, name);
           } else if (isDataInitializer(declaration.initializer) || isComposite(declaration) || isDataReference(declaration)) {
             const type = ownedType(checker.getTypeAtLocation(declaration.name));
             if (!type || ["f64", "bool", "text", "bytes", "dataview"].includes(type)) {
@@ -53108,7 +53120,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (typescript_default.isIdentifier(node)) {
         const referenced2 = symbols.get(canonical(checker.getSymbolAtLocation(node)));
-        if (!referenced2) fail2(node, "module initializer requires another checked scalar constant");
+        if (!referenced2 || binding.pattern && (referenced2.state || referenced2.data || referenced2.regex || referenced2.pattern)) {
+          fail2(node, "module initializer requires another checked scalar constant");
+        }
         if (referenced2.module === binding.module && referenced2.declaration.pos >= owner.pos) {
           fail2(node, "module initializer reads a constant before its declaration");
         }
@@ -53134,9 +53148,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
         }
       }
-      if (typescript_default.isTemplateExpression(node)) {
-        let text2 = node.head.text;
-        for (const span of node.templateSpans) text2 += textValue(read(span.expression), span.expression) + span.literal.text;
+      if (typescript_default.isTemplateExpression(node) || isStringRaw(node)) {
+        const template = typescript_default.isTemplateExpression(node) ? node : node.template;
+        const part = (literal2) => template === node ? literal2.text : rawText(literal2);
+        if (typescript_default.isNoSubstitutionTemplateLiteral(template)) return textUnits2(part(template));
+        let text2 = part(template.head);
+        for (const span of template.templateSpans) text2 += textValue(read(span.expression), span.expression) + part(span.literal);
         return textUnits2(text2);
       }
       if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K29.PlusToken) {
@@ -53191,6 +53208,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: "f64", value: Object.is(value, -0) ? "-0" : value.toString() };
     }
     if (!owner.initializer) fail2(owner, "const must have an initializer");
+    if (binding.pattern) {
+      const [source2, flags = ""] = binding.pattern.arguments.map((arg) => {
+        const value = read(arg);
+        if (value.type !== "text") fail2(arg, "module RegExp requires a constant string pattern and flags");
+        return textValue(value, arg);
+      });
+      if (!validPattern(source2, flags)) fail2(binding.pattern, "invalid module RegExp pattern or flags");
+      modulePatterns.set(binding.pattern, [source2, flags]);
+      if (regexNeedsValue(owner)) Object.assign(binding, { data: true, type: "regexp" });
+      else binding.regex = true;
+      return binding;
+    }
     let literal;
     if (binding.bindingName) {
       evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
@@ -55681,9 +55710,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return { type: "text", ir: ir2 };
     }
-    if (typescript_default.isTaggedTemplateExpression(node) && typescript_default.isPropertyAccessExpression(node.tag) && !q(node.tag) && typescript_default.isIdentifier(node.tag.expression) && node.tag.expression.text === "String" && builtin(node.tag.expression) && node.tag.name.text === "raw") {
+    if (isStringRaw(node)) {
       const raw = (literal) => {
-        const text2 = literal.rawText.replace(/\r\n?/gu, "\n");
+        const text2 = rawText(literal);
         return { kind: "textliteral", units: Array.from({ length: text2.length }, (_, i) => text2.charCodeAt(i)) };
       };
       const template = node.template;
@@ -56368,7 +56397,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       let fn = funcs.get(targetSymbol(stripParens3(target)));
       const gathers = fn?.rest || fn?.generic && fn.declaration.parameters.at(-1)?.dotDotDotToken;
-      const valueParams = !fn && !isLibrary(checker.getSymbolAtLocation(target)) && restSignature(typeAt(target)) && (() => {
+      const valueParams = !fn && !mathReference(target) && !isLibrary(checker.getSymbolAtLocation(target)) && restSignature(typeAt(target)) && (() => {
         const type = valueType(typeAt(target));
         const signature2 = fnOf(definedOf(type) ?? type ?? "") ?? funcOf(definedOf(type) ?? type ?? "");
         return signature2 && { rest: true, params: signature2.params, optional: signature2.params.map((param) => Boolean(definedOf(param))) };
@@ -56637,17 +56666,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         return { type, ir: { kind: "dictentries", input: args[0].ir, type } };
       }
-      if (typescript_default.isPropertyAccessExpression(target) && !q(target) && typescript_default.isIdentifier(target.expression) && target.expression.text === "Math") {
-        const decls = checker.getSymbolAtLocation(target.expression)?.declarations;
-        const name = target.name.text;
-        if (decls?.length && decls.every((decl) => isDefaultLibrary(decl.getSourceFile()))) {
-          if (mathMethods.has(name) && args.length === 1) {
-            return { type: "f64", ir: numericMathCall(name, [toNumber(args[0], node.arguments[0]).ir]) };
-          }
-          if (extrema.has(name) || name === "hypot" || name === "random" && !args.length || binaryMathMethods.has(name) && args.length === 2) {
-            return mathCall(name, node, args);
-          }
-        }
+      const method = mathReference(target);
+      if (mathMethods.has(method) && args.length === 1 || extrema.has(method) || method === "hypot" || method === "random" && !args.length || binaryMathMethods.has(method) && args.length === 2) {
+        return mathCall(method, node, args);
       }
       const fallback = fallbackCall(node, locals);
       if (fallback) return fallback;
@@ -58861,10 +58882,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
     return closureExpression(fnNode, locals, `fn<text${params.map((param) => ";" + param).join("")}>`).ir;
   }
+  function isStringRaw(node) {
+    return typescript_default.isTaggedTemplateExpression(node) && typescript_default.isPropertyAccessExpression(node.tag) && !q(node.tag) && typescript_default.isIdentifier(node.tag.expression) && node.tag.expression.text === "String" && builtin(node.tag.expression) && node.tag.name.text === "raw";
+  }
+  function rawText(literal) {
+    return literal.rawText.replace(/\r\n?/gu, "\n");
+  }
+  function isRegexConstructor(node) {
+    return typescript_default.isNewExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === "RegExp" && builtin(node.expression) && node.arguments?.length >= 1 && node.arguments.length <= 2;
+  }
   function isRegexLiteral(node) {
-    if (typescript_default.isRegularExpressionLiteral(node)) return true;
+    if (typescript_default.isRegularExpressionLiteral(node) || modulePatterns.has(node)) return true;
     const literal = (arg) => typescript_default.isStringLiteral(arg) || typescript_default.isNoSubstitutionTemplateLiteral(arg);
-    return typescript_default.isNewExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === "RegExp" && builtin(node.expression) && node.arguments?.length >= 1 && node.arguments.length <= 2 && node.arguments.every(literal) && validPattern(node.arguments[0].text, node.arguments[1]?.text ?? "");
+    return isRegexConstructor(node) && node.arguments.every(literal) && validPattern(node.arguments[0].text, node.arguments[1]?.text ?? "");
   }
   function validPattern(pattern, flags) {
     try {
@@ -58875,6 +58905,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
   function regexParts(literal) {
+    if (modulePatterns.has(literal)) return modulePatterns.get(literal);
     const text2 = literal.text;
     const end = typescript_default.isRegularExpressionLiteral(literal) && text2.lastIndexOf("/");
     return typescript_default.isRegularExpressionLiteral(literal) ? [text2.slice(1, end), text2.slice(end + 1)] : [literal.arguments[0].text, literal.arguments[1]?.text ?? ""];
@@ -59195,6 +59226,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: typedMap ?? callType, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), mapped) };
   }
   function mathReference(node) {
+    if (typescript_default.isIdentifier(node)) return mathAliases.get(checker.getSymbolAtLocation(node));
     return typescript_default.isPropertyAccessExpression(node) && !q(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === "Math" && builtin(node.expression) && node.name.text;
   }
   function mathBody(method, names) {
@@ -60485,9 +60517,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function builtinCall(node, locals) {
     const target = node.expression;
-    if (typescript_default.isPropertyAccessExpression(target) && !q(target) && typescript_default.isIdentifier(target.expression) && target.expression.text === "Math" && builtin(target.expression) && (extrema.has(target.name.text) || target.name.text === "hypot") && node.arguments.some(typescript_default.isSpreadElement)) {
-      const name2 = target.name.text;
-      return { type: "f64", ir: spreadMathCall(name2, mathSpread(node.arguments, locals)) };
+    const math = mathReference(target);
+    if ((extrema.has(math) || math === "hypot") && node.arguments.some(typescript_default.isSpreadElement)) {
+      return { type: "f64", ir: spreadMathCall(math, mathSpread(node.arguments, locals)) };
     }
     if (typescript_default.isPropertyAccessExpression(target) && !q(target) && typescript_default.isIdentifier(target.expression) && target.expression.text === "Array" && builtin(target.expression) && target.name.text === "isArray") {
       if (node.arguments.length !== 1 || typescript_default.isSpreadElement(node.arguments[0])) fail2(node, "Array.isArray takes one argument");
@@ -63437,7 +63469,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return void 0;
   }
   function regexFlags(literal) {
-    return typescript_default.isRegularExpressionLiteral(literal) ? literal.text.slice(literal.text.lastIndexOf("/") + 1) : literal.arguments[1]?.text ?? "";
+    return regexParts(literal)[1];
   }
   function indexIdentifiers() {
     if (!identifiersByName) {

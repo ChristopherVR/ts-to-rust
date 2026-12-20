@@ -3,6 +3,25 @@
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
 
+test('private Math aliases keep their method and lexical scope in calls and callbacks', async t => {
+  await compareStrings(t, `
+const trunc = Math.trunc;
+const power = Math.pow;
+const largest = Math.max;
+const cut = trunc;
+function pixels(width: number, digit = 7): number {
+  return trunc(((256 * width + trunc(128 / digit)) / 256) * digit);
+}
+function shadow(trunc: number): number { return trunc + 0.75; }
+function local(Math: number): number { return cut(Math); }
+export function widths(): string {
+  const inputs = [0, -0.5, 8.43, 9.140625, 12.75, NaN, Infinity];
+  return [inputs.map(trunc).join('/'), inputs.map(x => pixels(x)).join('/'),
+    1 / trunc(-0.3), power(2, 10), largest(3, 1, 7), largest(2, ...[3, 9]), shadow(2), local(-2.4)].join('|');
+}
+`, ['widths']);
+});
+
 test('Number constants match Node at module scope and in functions', async t => {
   await compareStrings(t, `
 const nan = Number.NaN;

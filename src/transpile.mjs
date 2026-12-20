@@ -745,6 +745,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     || (units ? units.isDefaultLibrary(file) : program.isSourceFileDefaultLibrary(file));
   // Regex constants that need a RegExp object at run time (see regexNeedsValue).
   const regexUses = new Map();
+  const modulePatterns = new WeakMap();
+  const mathAliases = new Map();
   let identifiersByName;
   // Prefix windows that keep their buffer (see `windowFunction`).
   const wholeProofs = new Map();
@@ -5388,6 +5390,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
           const publicBinding = exported || root && exportedBinding === checker.getSymbolAtLocation(declaration.name);
           if (!state && !hasExport && namespaceAlias(declaration)) continue;
+          // A private const keeps the built-in function even inside a scope that shadows Math.
+          if (!state && !hasExport && !publicBinding && declaration.initializer) {
+            const method = mathReference(stripAssertions(declaration.initializer));
+            if (mathMethods.has(method) || binaryMathMethods.has(method) || extrema.has(method) || method === 'hypot') {
+              mathAliases.set(checker.getSymbolAtLocation(declaration.name), method);
+              continue;
+            }
+          }
           // `const registry = new Registry()`: one object, held like module state. A constant
           // holding a shared handle is data: the handle never changes, and changes of the
           // collection go through it.
@@ -5455,6 +5465,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           } else if (declaration.initializer && isRegexLiteral(stripAssertions(declaration.initializer))) {
             // A shared RegExp object, built when first used.
             Object.assign(binding, { data: true, type: 'regexp', irName: root ? name : joinName('__tsr_m' + index, name) });
+          } else if (declaration.initializer && isRegexConstructor(stripAssertions(declaration.initializer))) {
+            // Resolve pattern fragments with the other scalar constants, after linking imports.
+            binding.pattern = stripAssertions(declaration.initializer);
+            binding.irName = root ? name : joinName('__tsr_m' + index, name);
           } else if (isDataInitializer(declaration.initializer) || isComposite(declaration) || isDataReference(declaration)) {
             const type = ownedType(checker.getTypeAtLocation(declaration.name));
             if (!type || ['f64', 'bool', 'text', 'bytes', 'dataview'].includes(type)) {
@@ -5658,7 +5672,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (ts.isIdentifier(node)) {
         const referenced = symbols.get(canonical(checker.getSymbolAtLocation(node)));
-        if (!referenced) fail(node, 'module initializer requires another checked scalar constant');
+        if (!referenced || binding.pattern && (referenced.state || referenced.data || referenced.regex || referenced.pattern)) {
+          fail(node, 'module initializer requires another checked scalar constant');
+        }
         if (referenced.module === binding.module && referenced.declaration.pos >= owner.pos) {
           fail(node, 'module initializer reads a constant before its declaration');
         }
@@ -5688,9 +5704,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
       // String concatenation and templates fold with JavaScript's own ToString.
-      if (ts.isTemplateExpression(node)) {
-        let text = node.head.text;
-        for (const span of node.templateSpans) text += textValue(read(span.expression), span.expression) + span.literal.text;
+      if (ts.isTemplateExpression(node) || isStringRaw(node)) {
+        const template = ts.isTemplateExpression(node) ? node : node.template;
+        const part = literal => template === node ? literal.text : rawText(literal);
+        if (ts.isNoSubstitutionTemplateLiteral(template)) return textUnits(part(template));
+        let text = part(template.head);
+        for (const span of template.templateSpans) text += textValue(read(span.expression), span.expression) + part(span.literal);
         return textUnits(text);
       }
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.PlusToken) {
@@ -5742,6 +5761,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: 'f64', value: Object.is(value, -0) ? '-0' : value.toString() };
     }
     if (!owner.initializer) fail(owner, 'const must have an initializer');
+    if (binding.pattern) {
+      const [source, flags = ''] = binding.pattern.arguments.map(arg => {
+        const value = read(arg);
+        if (value.type !== 'text') fail(arg, 'module RegExp requires a constant string pattern and flags');
+        return textValue(value, arg);
+      });
+      if (!validPattern(source, flags)) fail(binding.pattern, 'invalid module RegExp pattern or flags');
+      modulePatterns.set(binding.pattern, [source, flags]);
+      if (regexNeedsValue(owner)) Object.assign(binding, { data: true, type: 'regexp' });
+      else binding.regex = true;
+      return binding;
+    }
     let literal;
     if (binding.bindingName) {
       evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
@@ -8617,13 +8648,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return { type: 'text', ir };
     }
-    if (ts.isTaggedTemplateExpression(node) && ts.isPropertyAccessExpression(node.tag) && !q(node.tag)
-        && ts.isIdentifier(node.tag.expression) && node.tag.expression.text === 'String' && builtin(node.tag.expression)
-        && node.tag.name.text === 'raw') {
+    if (isStringRaw(node)) {
       // String.raw: the raw text of the template (line terminators read as \n) and the
       // substitutions as strings (converting the values supported here has no side effects).
       const raw = literal => {
-        const text = literal.rawText.replace(/\r\n?/gu, '\n');
+        const text = rawText(literal);
         return { kind: 'textliteral', units: Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)) };
       };
       const template = node.template;
@@ -9395,7 +9424,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       let fn = funcs.get(targetSymbol(stripParens(target)));
       const gathers = fn?.rest || fn?.generic && fn.declaration.parameters.at(-1)?.dotDotDotToken;
       // A function value whose type ends with a rest parameter gathers its arguments too.
-      const valueParams = !fn && !isLibrary(checker.getSymbolAtLocation(target)) && restSignature(typeAt(target)) && (() => {
+      const valueParams = !fn && !mathReference(target) && !isLibrary(checker.getSymbolAtLocation(target)) && restSignature(typeAt(target)) && (() => {
         const type = valueType(typeAt(target));
         const signature = fnOf(definedOf(type) ?? type ?? '') ?? funcOf(definedOf(type) ?? type ?? '');
         return signature && { rest: true, params: signature.params, optional: signature.params.map(param => Boolean(definedOf(param))) };
@@ -9696,19 +9725,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         return { type, ir: { kind: 'dictentries', input: args[0].ir, type } };
       }
-      if (ts.isPropertyAccessExpression(target) && !q(target)
-          && ts.isIdentifier(target.expression) && target.expression.text === 'Math') {
-        const decls = checker.getSymbolAtLocation(target.expression)?.declarations;
-        const name = target.name.text;
-        if (decls?.length && decls.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
-          if (mathMethods.has(name) && args.length === 1) {
-            return { type: 'f64', ir: numericMathCall(name, [toNumber(args[0], node.arguments[0]).ir]) };
-          }
-          if (extrema.has(name) || name === 'hypot' || name === 'random' && !args.length
-              || binaryMathMethods.has(name) && args.length === 2) {
-            return mathCall(name, node, args);
-          }
-        }
+      const method = mathReference(target);
+      if (mathMethods.has(method) && args.length === 1 || extrema.has(method) || method === 'hypot'
+          || method === 'random' && !args.length || binaryMathMethods.has(method) && args.length === 2) {
+        return mathCall(method, node, args);
       }
       const fallback = fallbackCall(node, locals);
       if (fallback) return fallback;
@@ -12163,13 +12183,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return closureExpression(fnNode, locals, `fn<text${params.map(param => ';' + param).join('')}>`).ir;
   }
 
-  // A regular expression literal, or `new RegExp(pattern, flags?)` of string literals: the
+  function isStringRaw(node) {
+    return ts.isTaggedTemplateExpression(node) && ts.isPropertyAccessExpression(node.tag) && !q(node.tag)
+      && ts.isIdentifier(node.tag.expression) && node.tag.expression.text === 'String' && builtin(node.tag.expression)
+      && node.tag.name.text === 'raw';
+  }
+  function rawText(literal) {
+    return literal.rawText.replace(/\r\n?/gu, '\n');
+  }
+  function isRegexConstructor(node) {
+    return ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'RegExp'
+      && builtin(node.expression) && node.arguments?.length >= 1 && node.arguments.length <= 2;
+  }
+
+  // A regular expression literal, or `new RegExp(pattern, flags?)` of constant strings: the
   // same pattern and flags, a new object at each evaluation like a literal.
   function isRegexLiteral(node) {
-    if (ts.isRegularExpressionLiteral(node)) return true;
+    if (ts.isRegularExpressionLiteral(node) || modulePatterns.has(node)) return true;
     const literal = arg => ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg);
-    return ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'RegExp'
-      && builtin(node.expression) && node.arguments?.length >= 1 && node.arguments.length <= 2 && node.arguments.every(literal)
+    return isRegexConstructor(node) && node.arguments.every(literal)
       // An invalid pattern throws its SyntaxError when evaluated: a RegExp compiled at run time.
       && validPattern(node.arguments[0].text, node.arguments[1]?.text ?? '');
   }
@@ -12182,8 +12214,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
-  // The pattern and flags of a literal (or `new RegExp` of string literals).
+  // The pattern and flags of a literal (or `new RegExp` of constant strings).
   function regexParts(literal) {
+    if (modulePatterns.has(literal)) return modulePatterns.get(literal);
     const text = literal.text;
     const end = ts.isRegularExpressionLiteral(literal) && text.lastIndexOf('/');
     return ts.isRegularExpressionLiteral(literal) ? [text.slice(1, end), text.slice(end + 1)]
@@ -12546,6 +12579,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   function mathReference(node) {
+    if (ts.isIdentifier(node)) return mathAliases.get(checker.getSymbolAtLocation(node));
     return ts.isPropertyAccessExpression(node) && !q(node) && ts.isIdentifier(node.expression)
       && node.expression.text === 'Math' && builtin(node.expression) && node.name.text;
   }
@@ -14076,14 +14110,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function builtinCall(node, locals) {
     const target = node.expression;
-    if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
-        && target.expression.text === 'Math' && builtin(target.expression)
-        && (extrema.has(target.name.text) || target.name.text === 'hypot')
-        && node.arguments.some(ts.isSpreadElement)) {
-      const name = target.name.text;
+    const math = mathReference(target);
+    if ((extrema.has(math) || math === 'hypot') && node.arguments.some(ts.isSpreadElement)) {
       // Expand in source order. In particular, hypot scales and compensates
       // the whole sequence, so folding the spreads separately changes rounding.
-      return { type: 'f64', ir: spreadMathCall(name, mathSpread(node.arguments, locals)) };
+      return { type: 'f64', ir: spreadMathCall(math, mathSpread(node.arguments, locals)) };
     }
     if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
         && target.expression.text === 'Array' && builtin(target.expression) && target.name.text === 'isArray') {
@@ -17035,10 +17066,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return undefined;
   }
 
-  // The flags of a regex literal or of `new RegExp('pattern', 'flags')`.
   function regexFlags(literal) {
-    return ts.isRegularExpressionLiteral(literal) ? literal.text.slice(literal.text.lastIndexOf('/') + 1)
-      : literal.arguments[1]?.text ?? '';
+    return regexParts(literal)[1];
   }
 
   // Shared index for deciding which literal bindings need objects.

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
-import { compareStrings } from './support/compare.mjs';
+import assert from 'node:assert/strict';
+import { compareStrings, workspace } from './support/compare.mjs';
 
 // `new RegExp(pattern, flags)` of string literals is the regular expression literal with that
 // pattern and those flags (the pattern is the string's value, so `/` needs no escape).
@@ -16,6 +17,38 @@ export function constructed(): string {
 
 test('new RegExp of string literals matches JavaScript', async t => {
   await compareStrings(t, SOURCE, ['constructed']);
+});
+
+test('module RegExp folds raw and cooked template fragments and preserves global state', async t => {
+  const source = [
+    "import { spaces, mode } from './fragments';",
+    "const separators = new RegExp(`[^\\\\S${spaces}]+`, mode);",
+    "const joiners = new RegExp(String.raw`[${spaces}\\t]`, 'g' + 'u');",
+    "const word = new RegExp(String.raw`\\w+`, mode);",
+    "export function count(): string {",
+    "  const text = 'A\\u2009B \\u00a0C\\t𝄞';",
+    "  return [[...text.replace(separators, '')].length, text.replace(joiners, '-').replace(/\\u00a0/g, '_'),",
+    "    word.test('one two'), word.lastIndex, word.test('one two'), word.lastIndex,",
+    "    word.test('one two'), word.lastIndex, word.flags].join('/');",
+    "}",
+  ].join('\n');
+  await compareStrings(t, source, ['count'], {
+    'fragments.ts': "export const spaces = String.raw`\\u1680\\u2000-\\u2004\\u2006-\\u200a\\u202f\\u205f`; export const mode = 'gu';",
+  });
+});
+
+test('a bad module pattern and a read before initialization are refused', t => {
+  const { write, compile } = workspace(t);
+  for (const [source, reason] of [
+    ["const p = '('; const re = new RegExp(p);", /invalid module RegExp/],
+    ["const p = 'g'; const re = new RegExp('a', p + p);", /invalid module RegExp/],
+    ["const re = new RegExp(p); const p = 'a';", /before its declaration|before being assigned|before its initialization/],
+  ]) {
+    write('entry.ts', source + " export function check(): boolean { return re.test('abc'); }");
+    const result = compile();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, reason);
+  }
 });
 
 // Computed patterns compile at run time; an invalid one throws V8's SyntaxError.
