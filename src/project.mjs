@@ -97,13 +97,40 @@ export function auditProjects(configPaths, emit, { allowPackages = [], root, inv
     const diagnosticsStart = diagnostics.length;
     for (const error of ts.getPreEmitDiagnostics(program)) addDiagnostic(project, error);
     const invalid = new Set(diagnostics.slice(diagnosticsStart).map(diagnostic => diagnostic.path));
+    // An audit checks all roots together but lowers each as its own entry.
+    // Whole-program scans during lowering must see the entry's dependencies,
+    // including referenced scripts, not every unrelated application beside it.
+    const cachedEdges = new Map();
+    function edgesOf(file) {
+      if (!cachedEdges.has(file)) cachedEdges.set(file, importEdges(program, file));
+      return cachedEdges.get(file);
+    }
+    const ambient = program.getSourceFiles().filter(file => file.isDeclarationFile || !ts.isExternalModule(file));
+    function entryProgram(entry) {
+      let files;
+      const scope = Object.create(program);
+      scope.getSourceFiles = () => {
+        if (files) return files;
+        const reachable = new Set([entry, ...ambient]);
+        for (const file of reachable) {
+          if (file.isDeclarationFile) continue;
+          for (const { target } of edgesOf(file)) {
+            const imported = target && program.getSourceFile(target);
+            if (imported) reachable.add(imported);
+          }
+        }
+        files = program.getSourceFiles().filter(file => reachable.has(file));
+        return files;
+      };
+      return scope;
+    }
     for (const source of program.getSourceFiles()) {
       if (program.isSourceFileDefaultLibrary(source)) continue;
       const path = pathName(source.fileName);
       covered.add(path);
       if (config !== null) configured.add(path);
       const record = { project, path, root: rootFiles.has(path), status: 'converted' };
-      for (const edge of importEdges(program, source)) {
+      for (const edge of edgesOf(source)) {
         const to = edge.target && pathName(edge.target);
         const item = { project, from: path, specifier: edge.specifier, kind: edge.kind, to,
           status: !edge.literal ? 'non-static' : !to ? 'unresolved' : 'resolved' };
@@ -124,7 +151,7 @@ export function auditProjects(configPaths, emit, { allowPackages = [], root, inv
       } else {
         let ir;
         try {
-          ir = analyzeSource(source, program, config, { allowPackages, browser: target === 'browser' });
+          ir = analyzeSource(source, entryProgram(source), config, { allowPackages, browser: target === 'browser' });
         } catch (error) {
           record.status = 'unsupported';
           record.diagnostic = tidy(error.message);

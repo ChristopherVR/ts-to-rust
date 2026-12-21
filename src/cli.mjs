@@ -19,7 +19,7 @@ import { resetUnitCache } from './package-units.mjs';
 import { auditProjects } from './project.mjs';
 
 const projectUsage = 'Usage: ts-to-rust project --project tsconfig.json [--project ...] --report report.json [--root dir --inventory sources.json] [--emitter path] [--allow-package name]... [--entry file.ts]... [--entries-only] [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--builtin-package builtin=package]... [--target node|browser]';
-const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--builtin-package builtin=package]... [--virtual-clock] [--target node|browser] --input file.ts|file.mts|file.cts --output file.rs';
+const usage = 'Usage: ts-to-rust [--project tsconfig.json] [--emitter path] [--allow-package name]... [--compile-package name]... [--package-source name=dir]... [--interop-package name]... [--builtin-package builtin=package]... [--isolated-exports] [--virtual-clock] [--target node|browser] --input file.ts|file.mts|file.cts --output file.rs';
 const inferUsage = 'Usage: ts-to-rust infer --package name [--from dir] [--report report.json] [--builtin-package builtin=package]...';
 
 // The stack, in megabytes, of the thread that converts a program too deeply nested for the
@@ -162,7 +162,7 @@ function runHere(args) {
           emitter: { type: 'string' }, 'allow-package': { type: 'string', multiple: true },
           'compile-package': { type: 'string', multiple: true }, 'package-source': { type: 'string', multiple: true },
           'interop-package': { type: 'string', multiple: true }, 'builtin-package': { type: 'string', multiple: true },
-          'virtual-clock': { type: 'boolean' }, target: { type: 'string' }, help: { type: 'boolean' } },
+          'isolated-exports': { type: 'boolean' }, 'virtual-clock': { type: 'boolean' }, target: { type: 'string' }, help: { type: 'boolean' } },
       });
       if (values.help) stdout += usage + '\n';
       else {
@@ -172,7 +172,8 @@ function runHere(args) {
         convert({ input: values.input, output: values.output, project: values.project, emitter: values.emitter,
           allowPackages: values['allow-package'], compilePackages: values['compile-package'],
           packageSources: values['package-source'], interopPackages: values['interop-package'],
-          builtinPackages: values['builtin-package'], virtualClock: values['virtual-clock'], target: values.target ?? 'node' });
+          builtinPackages: values['builtin-package'], isolatedExports: values['isolated-exports'],
+          virtualClock: values['virtual-clock'], target: values.target ?? 'node' });
       }
     }
   } catch (error) {

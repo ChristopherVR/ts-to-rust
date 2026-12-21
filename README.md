@@ -90,6 +90,8 @@ Each conversion follows imports from one entry point and writes a single Rust mo
 
 The compiler can compile TypeScript packages and supported CommonJS dependencies from source. If a package needs to stay in JavaScript, [interop mode](https://christophervr.github.io/ts-to-rust/modules/interop) lets you opt into an embedded QuickJS engine.
 
+For a library with independent exports, use `--isolated-exports` with an entry such as `export { read } from "./library"`. The compiler checks the original modules, follows the selected declarations and checks the reduced program again. Use this option only when the selected code works without unrelated top-level initialization or side-effect imports.
+
 ## Examples
 
 Each example pairs the TypeScript source with its generated Rust module and a host crate.

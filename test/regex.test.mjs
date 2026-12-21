@@ -46,12 +46,16 @@ const PATTERNS = [
   ['[\\s,]+', ''], ['(?<![\\p{L}\\p{N}_/])\\/[a-z]\\d?(?![\\p{L}\\p{N}_/])', 'gu'], ['é', 'gi'], ['Σ', 'gi'],
   ['[.*+?^${}()|[\\]\\\\]', 'g'], ['(\\d+)(?:px)?', 'y'], ['&', 'g'], ['\\$', 'g'], ['(a)|(b)', 'g'],
   ['(?<=\\$)\\d+(\\.\\d+)?', 'g'], ['(?<!a(b))c', 'g'], ['^.*:', 'u'],
+  ['(.)\\1', 'gi'], ['(?<letter>.)\\k<letter>', 'giu'], ['(?<=\\1(.))x', 'iu'],
+  ['^(\\s*<\\?xml\\b[^>]*?\\bencoding\\s*=\\s*)(["\'])utf-16(?:le|be)?\\2', 'iu'],
   // Searches skip positions whose character cannot start a match: optional prefixes, empty
   // alternatives, assertions before the first character, astral sets and case folding.
   ['\\r?\\n', 'g'], ['[a-z]+(?:\'[a-z]+)*', 'g'], ['(?:x|)y', 'g'], ['b*c', 'g'], ['(?:a{0}|b?)?c', 'g'],
   ['\\b[a-c]{2}', 'gi'], ['(?=\\w)\\d', 'g'], ['[\\u{1F600}-\\u{1F64F}]+x?', 'gu'], ['K', 'gi'],
 ];
 const INPUTS = ['', ' ', 'a', 'abc  def\tghi ', '  lead', 'trail  ', '#A0b1C2', '#a0b1c', '123', '12a', 'aaaab',
+  'aAx kKx ſSx Σςx Ééx \u{10400}\u{10428}x \uD800\uD800', '<?xml encoding="Utf-16BE"?>',
+  "<?xml version='1.0' encoding='UTF-16'?>", "<?xml encoding='utf-16le\"?>",
   'aaaaaaaaaaaaaaaaaaaaaaaaac', 'hello hello world', 'foo Foo fOo food', 'line1\nline2\r\nline3\u2028x', 'x😀y\uD83D',
   'ſtraße KELVIN \u212A sigma ΣσςÉé', '2024-05-17 and 1999-12-31', 'zaacbbbcac', 'a.b*c+d?$e^f{g}h(i)j|k[l]m\\n',
   'abcd abc ac', '$12.50 and $3 and 7', 'abc bc c', 'ns:tag', '12px 3 4px', 'a&b&&c', 'cost $5 $$', 'ab', 'ba',
@@ -136,7 +140,6 @@ test('regular expressions fail closed on state, Annex B and unsupported shapes',
   const { write, compile } = workspace(t);
   for (const [source, message] of [
     ['export function f(s: string): boolean { return /\\q/.test(s); }', /escape/u],
-    ['export function f(s: string): boolean { return /(a)\\1/i.test(s); }', /case-insensitive back references/u],
     ['export function f(s: string): number { return s.split(/(a)?b/).length; }', /may not take part/u],
   ]) {
     write('entry.ts', source);

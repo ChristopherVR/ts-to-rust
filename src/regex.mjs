@@ -565,7 +565,6 @@ export function compileRegex(pattern, flags) {
       delete reference.name;
     }
     if (reference.index > groups) unsupported('back reference to a missing group (an octal escape in Annex B)');
-    if (ignoreCase) unsupported('case-insensitive back references are unsupported');
   }
   return {
     // `source` as V8 escapes it, in UTF-16 code units, and the flags in canonical order.

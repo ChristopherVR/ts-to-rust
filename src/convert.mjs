@@ -43,9 +43,9 @@ export function writeAtomically(output, content) {
 // `ts-to-rust --input ... --output ...` does. Throws an Error whose message is what the command
 // line prints. Nothing is written when the conversion fails.
 export function convert({ input, output, project, emitter, allowPackages, compilePackages, packageSources,
-  interopPackages, builtinPackages, virtualClock = false, target: platform = 'node' }) {
+  interopPackages, builtinPackages, isolatedExports = false, virtualClock = false, target: platform = 'node' }) {
   const ir = analyzeFile(resolve(input), project && resolve(project), { allowPackages, compilePackages, packageSources,
-    interopPackages, builtinPackages, target: platform });
+    interopPackages, builtinPackages, isolatedExports, target: platform });
   // Timers on a virtual clock, for deterministic tests (docs/language/async.md#timers).
   if (virtualClock) ir.virtualclock = true;
   const rust = emitNative(ir, emitter);

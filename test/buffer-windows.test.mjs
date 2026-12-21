@@ -87,6 +87,43 @@ export function run(): string {
 `, ['run']);
 });
 
+test('uninitialized scratch arrays do not alias retained byte windows', async t => {
+  await compareStrings(t, `
+function read(input: Uint8Array): string {
+  const pieces = [input.subarray(1)];
+  let scratch: Uint16Array | undefined = undefined;
+  scratch = new Uint16Array(4);
+  const list = scratch;
+  list[0] = 123;
+  return pieces[0]!.join('.') + ':' + scratch[0];
+}
+export function run(): string {
+  const input = new Uint8Array([1, 2, 3]);
+  return read(input);
+}
+`, ['run']);
+});
+
+test('a callback can clear a captured dense array and append fresh chunks', async t => {
+  await compareStrings(t, `
+class Stream {
+  receive: (chunk: Uint8Array) => void = () => {};
+}
+export function run(): string {
+  const parts: Uint8Array[] = [];
+  const stream = new Stream();
+  stream.receive = chunk => {
+    if (!chunk.length) parts.length = 0;
+    else parts.push(chunk);
+  };
+  stream.receive(new Uint8Array([1, 2, 3]));
+  stream.receive(new Uint8Array(0));
+  stream.receive(new Uint8Array([4, 5]));
+  return parts.length + ':' + parts[0]!.join('.');
+}
+`, ['run']);
+});
+
 test('window ends resolve as subarray does, and other calls copy the window', async t => {
   await compareStrings(t, `
 function window(buf: Uint8Array, end: number, all: boolean): Uint8Array {
@@ -165,4 +202,23 @@ export function f(a: Uint8Array, b: Uint8Array): number { const w = a.subarray(0
 export function f(a: Uint8Array): number { const w = a.subarray(0, 2); a.set(w, 1); return w[1]!; }`,
       /a subarray of a Uint8Array the program shares and writes is unsupported/u],
   ], shared);
+});
+
+test('a DataView field reader sees writes through a second handle', async t => {
+  await compareStrings(t, `
+function word(v: DataView, offset: number): number { return v.getUint16(offset, true); }
+function read(data: Uint8Array, start: number): string {
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const n = word(view, start);
+  const end = start + 2;
+  const slice = new Uint8Array(data.subarray(start, end));
+  return n + ':' + slice.join(',');
+}
+export function run(): string {
+  const x = new Uint8Array([10, 20, 30, 40]);
+  const alias = x;
+  alias[1] = 77;
+  return read(x, 1) + '/' + read(x, 0);
+}
+`, ['run']);
 });

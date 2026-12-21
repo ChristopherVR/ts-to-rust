@@ -39,6 +39,10 @@ const CHANGING_METHODS = new Set(['set', 'fill', 'copyWithin', 'sort', 'reverse'
 // Built-in methods that return their receiver itself (`out.fill(0)`, `map.set(k, v)`), and
 // `subarray`, which views it.
 const SELF_METHODS = new Set(['fill', 'copyWithin', 'sort', 'reverse', 'set', 'add', 'subarray']);
+// Array methods which allocate a result container. Its elements may alias
+// another collection, but the container itself never aliases an element.
+const FRESH_ARRAY_METHODS = new Set(['map', 'flatMap', 'flat', 'concat', 'slice', 'filter', 'splice',
+  'toReversed', 'toSorted', 'toSpliced', 'with']);
 // Built-in methods that read their receiver without changing it or letting anything else see it.
 const READING_METHODS = new Set(['slice', 'indexOf', 'lastIndexOf', 'includes', 'join', 'at', 'every', 'some', 'find',
   'findIndex', 'findLast', 'findLastIndex', 'reduce', 'reduceRight', 'forEach', 'map', 'filter', 'flatMap', 'toString',
@@ -111,7 +115,7 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   function isTracked(type, depth = 0) {
     if (!type || depth > 3) return false;
     if (type.isUnion()) return type.types.some(part => isTracked(part, depth + 1));
-    if (checker.isArrayType(type)) return true;
+    if (checker.isArrayType(type) || checker.isTupleType(type)) return true;
     const name = typeName(type);
     if (name && (BYTE_TYPES.has(name) || COLLECTIONS.has(name))) return builtinType(type);
     if (name === 'Promise' || name === 'PromiseLike') return isTracked(checker.getTypeArguments(type)?.[0], depth + 1);
@@ -260,6 +264,9 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   }
 
   function sources(node) {
+    // A nullable collection can start with no storage. Do not let an absent
+    // initializer alias every collection an unrelated call may have retained.
+    if (nullish(node)) return [];
     if (ts.isIdentifier(node)) {
       const symbol = symbolAt(node);
       if (!symbol || symbol.declarations?.every(builtinDeclaration)) return [heap];
@@ -303,8 +310,10 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
         if (buffer) return [expr(first), fresh(node)];
       }
       if (name && (TYPED.has(name) || name === 'DataView')) return [fresh(node)];
-      // Other built-in constructors may keep their arguments (`new Response(bytes)`); `new Map(entries)`,
-      // `new Set(values)` and `new Array(...)` hold what their argument holds.
+      // Map/Set consume the iterable and keep its entries, never the
+      // iterable itself. Collections inside it already flow through heap.
+      if ((name === 'Map' || name === 'Set') && builtinDeclaration(declaration)) return [fresh(node)];
+      // Other built-in constructors may keep their arguments (`new Response(bytes)`).
       escape(node.arguments ?? []);
       return (node.arguments ?? []).some(arg => elementsHoldAt(arg) || holdsAt(arg) && name === 'Array') ? [heap, fresh(node)] : [fresh(node)];
     }
@@ -320,11 +329,14 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     if (ts.isPropertyAccessExpression(callee)) {
       const receiver = callee.expression;
       const name = callee.name.text;
+      if (name === 'freeze' && ts.isIdentifier(receiver) && receiver.text === 'Object'
+          && builtinDeclaration(declaration) && args.length === 1 && !ts.isSpreadElement(args[0])) return [expr(args[0])];
       if (trackedAt(receiver) && builtinDeclaration(declaration)) {
         // `sort`, `fill`, `set` and `add` return the receiver; `subarray` views it. Other
         // methods make a new collection, holding the receiver's elements when they are
         // collections (`items.at(0)`, `map.get(key)`).
         if (SELF_METHODS.has(name)) return [expr(receiver)];
+        if (FRESH_ARRAY_METHODS.has(name) && checker.isArrayType(typeAt(receiver))) return [fresh(node)];
         return elementsHoldAt(receiver) ? [heap, fresh(node)] : [fresh(node)];
       }
     }
@@ -394,7 +406,8 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     if (ts.isArrayBindingPattern(name)) {
       for (const element of name.elements) {
         if (ts.isOmittedExpression(element)) continue;
-        bind(element.name, heap);
+        // A rest binding copies the tail into a newly allocated array.
+        bind(element.name, element.dotDotDotToken ? fresh(element) : heap);
         if (element.initializer && trackedAt(element.initializer)) bind(element.name, expr(element.initializer));
       }
     }
@@ -718,11 +731,33 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     }
   }
   solve();
+  // An instance field initializer runs at each construction, like a local
+  // declaration in the constructor. It is not a static allocation. Keep the
+  // conservative answer for classes constructed at module level or whose
+  // constructor itself escapes. Direct module aliases are added below too.
+  const instanceOnly = new Map();
+  function moduleAllocation(site) {
+    for (let parent = site.parent; parent; parent = parent.parent) {
+      if (isFunction(parent)) return false;
+      if (ts.isPropertyDeclaration(parent) && !parent.modifiers?.some(m => m.kind === K.StaticKeyword)) {
+        const cls = parent.parent;
+        if (!ts.isClassDeclaration(cls) || !cls.name || cls.modifiers?.some(m => m.kind === K.ExportKeyword)) return true;
+        if (!instanceOnly.has(cls)) {
+          const symbol = checker.getSymbolAtLocation(cls.name);
+          const uses = usesOf().get(symbol) ?? [];
+          instanceOnly.set(cls, uses.length > 0 && uses.every(use => ts.isTypeNode(use.parent)
+            || ts.isNewExpression(use.parent) && use.parent.expression === use && enclosingFunction(use)));
+        }
+        return !instanceOnly.get(cls);
+      }
+    }
+    return true;
+  }
   // The memories module-level code makes or names.
   let moduleOwned;
   function moduleMemories() {
     if (moduleOwned) return moduleOwned;
-    moduleOwned = new Set([...memoryOf].filter(([site]) => !enclosingFunction(site)).map(([, id]) => id));
+    moduleOwned = new Set([...memoryOf].filter(([site]) => moduleAllocation(site)).map(([, id]) => id));
     for (const file of files) for (const statement of file.statements) {
       if (!ts.isVariableStatement(statement)) continue;
       for (const { name } of statement.declarationList.declarations) {
@@ -759,7 +794,10 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     for (const file of files) (function scan(node) {
       if (ts.isIdentifier(node) && !isDeclarationName(node)) {
         const symbol = symbolAt(node);
-        if (symbol?.flags & ts.SymbolFlags.Function) uses.set(symbol, [...uses.get(symbol) ?? [], node]);
+        if (symbol?.flags & (ts.SymbolFlags.Function | ts.SymbolFlags.Class)) {
+          if (!uses.has(symbol)) uses.set(symbol, []);
+          uses.get(symbol).push(node);
+        }
       }
       ts.forEachChild(node, scan);
     })(file);
@@ -767,12 +805,30 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   }
   const written = new Set();
   for (const node of writes) for (const id of node.pts) written.add(id);
+  const later = writes.filter(node => !loadOnly(node.site));
   const writtenLater = new Set();
-  for (const node of writes) if (!loadOnly(node.site)) for (const id of node.pts) writtenLater.add(id);
+  for (const node of later) for (const id of node.pts) writtenLater.add(id);
   const observed = new Set();
   for (const node of observes) for (const id of node.pts) observed.add(id);
   const backingObserved = new Set();
   for (const node of backingReads) for (const id of node.pts) backingObserved.add(id);
+
+  // The heap merges *all* container elements. When reading a number tuple
+  // through it, writes to a Map or an array of strings, for example, cannot
+  // change that tuple. Keep the conservative answer for wide or mixed types.
+  function mayWriteArray(value, target) {
+    const read = typeAt(value);
+    if (!read || !checker.isTupleType(read)) return true;
+    const elements = checker.getTypeArguments(read);
+    if (!elements.length || elements.some(t => !(t.flags & ts.TypeFlags.NumberLike))) return true;
+    const write = typeAt(target);
+    if (!write) return true;
+    if (COLLECTIONS.has(typeName(write)) && builtinType(write) && !checker.isArrayType(write)) return false;
+    if (!checker.isArrayType(write)) return true;
+    const [element] = checker.getTypeArguments(write);
+    return !element || checker.isTypeAssignableTo(element, checker.getNumberType())
+      || checker.isTypeAssignableTo(checker.getNumberType(), element);
+  }
 
   return {
     // Whether copying the collection (or the bytes) `node` is or views is exact: no code changes
@@ -786,7 +842,10 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
       }
       const known = exprNodes.get(bare);
       if (!known) return false;
-      for (const id of known.pts) if (written.has(id) || observed.has(id) || window && backingObserved.has(id)) return false;
+      for (const id of known.pts) {
+        if (observed.has(id) || window && backingObserved.has(id)) return false;
+        if (written.has(id) && writes.some(write => write.pts.has(id) && mayWriteArray(bare, write.site))) return false;
+      }
       return true;
     },
     // Whether no code changes or compares by identity the collection a module constant holds, under
@@ -801,7 +860,9 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     changedData(node, start) {
       const known = exprNodes.get(strip(node));
       if (!known) return true;
-      return [...known.pts].some(id => writtenLater.has(id) && moduleMemories().has(id) && !(siteOf(id) && within(siteOf(id), start)));
+      return [...known.pts].some(id => writtenLater.has(id) && moduleMemories().has(id)
+        && !(siteOf(id) && within(siteOf(id), start))
+        && later.some(write => write.pts.has(id) && mayWriteArray(node, write.site)));
     },
     // The place where the module initializer `start`, or one of the functions `bodies` it runs,
     // changes a collection of module data that this run does not make itself.
@@ -815,7 +876,7 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     namesOtherData(symbol, initializer) {
       const ids = new Set([...nodes.get(identity(symbol))?.pts ?? [], ...holdsAt(initializer) && !trackedAt(initializer)
         || elementsHoldAt(initializer) ? heap.pts : []]);
-      return [...ids].some(id => writtenLater.has(id) && siteOf(id) && !enclosingFunction(siteOf(id)) && !within(siteOf(id), initializer));
+      return [...ids].some(id => writtenLater.has(id) && siteOf(id) && moduleAllocation(siteOf(id)) && !within(siteOf(id), initializer));
     },
     // The same for the collections fields of a name hold, whatever the object.
     fieldConstant(name) {

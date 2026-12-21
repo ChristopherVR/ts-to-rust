@@ -15,6 +15,7 @@ import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOpt
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { findEarlyUses } from './early-uses.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
+import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteMethodValues } from './method-values.mjs';
 import { builtinFieldValues } from './builtin-subclasses.mjs';
@@ -375,7 +376,7 @@ function isCommonJsEntry(source, options) {
 
 // `onChecked(program, errors)`, if given, is called once TypeScript has checked the program as
 // written, before any rewriting or lowering (the playground times the stages with it).
-export function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [], target = 'node', onChecked } = {}) {
+export function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [], isolatedExports = false, target = 'node', onChecked } = {}) {
   if (target !== 'node' && target !== 'browser') throw new Error(`--target ${target}: the target is node or browser`);
   checkInteropPackages(interopPackages);
   const both = interopPackages.find(name => compilePackages.includes(name));
@@ -459,6 +460,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     const note = diagnostic => dom && diagnostic.file && lowered.consumers.has(resolve(diagnostic.file.fileName))
       ? ` (lib.dom's node types name the ${XMLDOM} classes compiled from source, whose members the program must use as they are typed)` : '';
     throw new Error(diagnostics.map(diagnostic => formatDiagnostic(diagnostic) + note(diagnostic)).join('\n'));
+  }
+  if (isolatedExports) {
+    ({ program, host } = isolateExports(program, source, host, fail));
+    source = program.getSourceFile(input);
+    const errors = errorsOf(program);
+    if (errors.length) throw new Error(errors.map(formatDiagnostic).join('\n'));
   }
   const linked = linkConstantImports(program, host, fail);
   if (linked.program !== program) {
@@ -1265,6 +1272,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const recordsByType = new Map();
   const recordsByShape = new Map();
   const recordNames = new Set();
+  // A recursive union may visit the same unsupported branch exponentially
+  // often. Memoize failures only within one outer record query. A later
+  // use can have different type substitutions or newly known classes.
+  const rejectedRecords = new Set();
   // Byte views and whole buffers share storage types. Keep a distinct discriminant
   // when both can reach the same expression.
   let rawBufferName;
@@ -1551,6 +1562,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       .map(declaration => declaration.name.text.toUpperCase()));
     return entryConstants;
   }
+  function scalarConstant(binding) {
+    const value = binding.type === 'text' ? { kind: 'textliteral', units: binding.units }
+      : numberIr(binding.type, binding.value);
+    return { type: binding.type, ir: { kind: 'group', value } };
+  }
   function recordName(type) {
     const source = type.aliasSymbol?.name ?? (type.symbol && !type.symbol.name.startsWith('__') ? type.symbol.name : 'Record');
     let base = source.replace(/[^A-Za-z0-9]/gu, '');
@@ -1592,6 +1608,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // record per instance: it is not cached by the type itself.
     const open = typeSubst.size > 0 && openType(type);
     if (!open && recordsByType.has(type)) return recordsByType.get(type);
+    if (!typeSubst.size && rejectedRecords.has(type)) return undefined;
     // An anonymous member of a discriminated union (the result of a narrowing predicate,
     // `effects.find(e => e.kind === 'alpha')`) is a value of the union's record.
     const variantOf = unionOfMember.get(type.id);
@@ -1620,6 +1637,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     pendingRecords.set(type, pending);
     try {
       const record = buildRecord(type, pending, properties, index);
+      if (!record && !typeSubst.size) rejectedRecords.add(type);
       if (open) recordsByType.delete(type);
       return record;
     } catch (error) {
@@ -1629,6 +1647,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       throw error;
     } finally {
       pendingRecords.delete(type);
+      if (!pendingRecords.size) rejectedRecords.clear();
     }
   }
   // Whether `type` names a type parameter in its type arguments.
@@ -2595,9 +2614,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // Object types of one shape that nothing tells apart (`ns.settings` of several modules) are
         // one record.
         const alike = () => {
-          const types = new Set(defined.map(part => valueType(part)));
-          const [only] = types;
-          return types.size === 1 && recordOf(only ?? '') ? only : undefined;
+          const only = valueType(defined[0]);
+          if (!recordOf(only ?? '')) return undefined;
+          for (let i = 1; i < defined.length; i++) if (valueType(defined[i]) !== only) return undefined;
+          return only;
         };
         const record = unionRecordType(type, defined) ?? alike();
         if (!record) return undefined;
@@ -5593,6 +5613,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A built-in (`new Map(entries)`, `Object.keys(d)`) reads its arguments.
       if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)) {
         const declaration = checker.getResolvedSignature(parent)?.declaration;
+        // Freezing a new literal cannot read a collection changed at run time.
+        if (ts.isCallExpression(parent) && ts.isPropertyAccessExpression(parent.expression)
+            && ts.isIdentifier(parent.expression.expression) && parent.expression.expression.text === 'Object'
+            && parent.expression.name.text === 'freeze' && declaration && isDefaultLibrary(declaration.getSourceFile())
+            && ts.isArrayLiteralExpression(stripAssertions(node))) return false;
         return !declaration || isDefaultLibrary(declaration.getSourceFile());
       }
       return false;
@@ -6108,8 +6133,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return false;
   };
-  const typeAt = node => arrayView(chainValues.size && inChain(node)
-    ? checker.getNonNullableType(checker.getTypeAtLocation(node)) : checker.getTypeAtLocation(node));
+  // Class signatures can trigger the array analysis before body lowering.
+  function typeAt(node) {
+    return arrayView(chainValues.size && inChain(node)
+      ? checker.getNonNullableType(checker.getTypeAtLocation(node)) : checker.getTypeAtLocation(node));
+  }
   namespaceTypeAt = typeAt;
   // The caught local of `e?.method(...)` going on (`e?.method().x`), for an unnarrowed caught
   // value `e`: the method call and the reads after it dispatch on the thrown object's class.
@@ -6862,9 +6890,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ts.forEachChild(child, scan);
     })(loop.statement);
     if (!plain) return undefined;
-    const type = valueType(checker.getTypeAtLocation(declaration.name));
+    const target = valueType(checker.getTypeAtLocation(declaration.name));
+    const type = sharedCollectionOf(target)?.sharedCollection ?? target;
     if (!elementOf(type)) return undefined;
-    return { type, ir: { kind: 'arrayliteral', type, items: [] } };
+    const empty = { type, ir: { kind: 'arrayliteral', type, items: [] } };
+    return target === type ? empty : { type: target, ir: coerce(empty, target, node) };
   }
 
   // A shared collection used as one (an element or method read, iterated, spread or given to a
@@ -8012,7 +8042,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               else if (binding?.data) {
                 usedData.add(binding);
                 read = owned({ type: binding.type, ir: { kind: 'variable', name: binding.irName } }, property.name, symbol);
-              } else if (symbol && funcs.get(canonical(symbol))) read = functionReference(funcs.get(canonical(symbol)), property.name);
+              } else if (binding) read = scalarConstant(binding);
+              else if (symbol && funcs.get(canonical(symbol))) read = functionReference(funcs.get(canonical(symbol)), property.name);
               else fail(property, 'shorthand property must name a local, a module function or module data');
               const value = coerce(read, valType, property);
               entries.push({ key: Array.from({ length: key.length }, (_, i) => key.charCodeAt(i)), value });
@@ -8088,6 +8119,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               usedData.add(binding);
               return { value: owned({ type: binding.type, ir: { kind: 'variable', name: binding.irName } }, property.name, symbol), pure: true };
             }
+            if (binding) return { value: scalarConstant(binding), pure: true };
             fail(property, 'shorthand property must name a local binding, a module function or module data');
           }
           const narrowed = definedOf(local.type) && !mayBeEmpty(checker.getTypeAtLocation(property.name))
@@ -8451,10 +8483,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const useLocalConstant = binding.module === source && node.getSourceFile() === source
         && ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol;
-            const literal = binding.type === 'text' ? { kind: 'textliteral', units: binding.units }
-        : numberIr(binding.type, binding.value);
-      return { type: binding.type, ir: useLocalConstant ? { kind: 'variable', name: binding.name }
-        : { kind: 'group', value: literal } };
+      return useLocalConstant ? { type: binding.type, ir: { kind: 'variable', name: binding.name } } : scalarConstant(binding);
     }
     if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && builtin(node.expression)
         && ['Map', 'Set', 'WeakMap', 'WeakSet'].includes(node.expression.text)) {
@@ -24796,6 +24825,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (![K.QuestionQuestionEqualsToken, K.BarBarEqualsToken, K.AmpersandAmpersandEqualsToken].includes(op)
         || settledLogical.has(node)) return undefined;
     const left = stripParens(node.left);
+    const binding = ts.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
+    if (binding?.mutable && !binding.cell) {
+      const read = { type: binding.type, ir: { kind: 'variable', name: binding.name } };
+      const test = logicalCondition(op, read, left);
+      if (constantOf(test) === false) return { statements: [], node };
+      const assign = isCollection(definedOf(binding.type) ?? binding.type)
+        ? collectionAssignment(left, binding, node.right, locals)
+        : [{ kind: 'assign', name: binding.name, op: '=', value: coerce(expression(node.right, locals), binding.type, node.right) }];
+      return { statements: constantOf(test) === true ? assign : [{ kind: 'if', test, yes: assign }], node };
+    }
     const state = ts.isIdentifier(left) && !locals.has(checker.getSymbolAtLocation(left)) && symbols.get(targetSymbol(left));
     if (state?.state) {
       // `x ??= v` / `x ||= v` / `x &&= v` of module state.
@@ -24817,6 +24856,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (index.type === 'f64') {
           const read = { kind: 'arrayat', input: { kind: 'variable', name: local.name }, index: index.ir };
           const test = { kind: 'isundefined', value: read, negate: false };
+          if (local.holes) return { statements: [{ kind: 'if', test, yes: holes.write(left, node.right, local, locals) }], node };
           const value = coerce(owned(expression(node.right, locals), node.right), element, node.right);
           return { statements: [{ kind: 'if', test, yes: [{ kind: 'arrayset', name: local.name, index: index.ir, op: '=', value }] }], node };
         }
@@ -28701,8 +28741,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const callable = fn.generic ? fn.exportedInstance : fn;
         const args = callable.params.map((_, index) => '__tsr_m_arg' + index);
         const signature = callable.params.map((type, index) => ({ name: args[index], type }));
-        emitFunction(name, signature, callable.result, [{ kind: 'return', value: { kind: 'call', name: callable.name,
-          args: args.map(arg => ({ kind: 'variable', name: arg })) } }], true);
+        const value = { kind: 'call', name: callable.name, args: args.map(arg => ({ kind: 'variable', name: arg })) };
+        emitFunction(name, signature, callable.result, [{ kind: callable.result === 'void' ? 'expr' : 'return', value }], true);
       } else {
         fail(element.declarations?.[0] ?? source, 'value export does not resolve to a supported scalar declaration: ' + name);
       }

@@ -187,7 +187,11 @@ export function createHoles(ctx) {
         const access = outermost(parent);
         if (ts.isBinaryExpression(access.parent) && access.parent.left === access
             && [K.EqualsToken, ...COMPOUND.keys()].includes(access.parent.operatorToken.kind)) {
-          reason ??= 'a length assignment';
+          // Resetting the length cannot create holes. Keep a dense array
+          // dense so a closure can clear the same array its caller reads.
+          const change = access.parent;
+          if (!(change.operatorToken.kind === K.EqualsToken && ts.isExpressionStatement(change.parent)
+              && bounds.shortens(change))) reason ??= 'a length assignment';
         } else if (isIncrement(access.parent)) reason ??= 'a length assignment';
       } else if (ts.isCallExpression(parent) && parent.arguments.some(arg => outermost(arg) === site)) {
         const { fn } = programFunction(parent);
@@ -344,6 +348,11 @@ export function createHoles(ctx) {
           if (!ts.isExpressionStatement(above.parent)) unsupported('supports delete only as a statement');
           change();
         } else if (ts.isBinaryExpression(above) && above.left === access && ts.isAssignmentOperator(above.operatorToken.kind)) {
+          if (above.operatorToken.kind === K.QuestionQuestionEqualsToken && !both && !param && !storesUndefined(above.right)) {
+            if (!bounds.isIndex(parent)) unsupported(INDEX_NEEDED);
+            change();
+            continue;
+          }
           const compound = above.operatorToken.kind !== K.EqualsToken;
           if (compound && (base !== 'f64' || !COMPOUND.has(above.operatorToken.kind) || above.operatorToken.kind === K.AsteriskAsteriskEqualsToken)) {
             unsupported('supports compound element assignments only of numbers, with arithmetic operators other than **= or bitwise operators');
@@ -1188,7 +1197,9 @@ export function createHoles(ctx) {
     const element = definedOf(elementOf(type));
     const init = stripParens(ctx.stripAssertions(decl.initializer));
     let value;
-    if (ts.isArrayLiteralExpression(init)) {
+    // A literal containing spreads but no elisions starts dense. Lower the
+    // spreads normally, then give each element a present slot.
+    if (ts.isArrayLiteralExpression(init) && (!init.elements.some(ts.isSpreadElement) || init.elements.some(ts.isOmittedExpression))) {
       const items = init.elements.map(item => {
         if (ts.isOmittedExpression(item)) return hole(element);
         if (ts.isSpreadElement(item)) fail(item, 'an array literal with holes cannot also spread values');

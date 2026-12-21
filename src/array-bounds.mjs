@@ -204,6 +204,43 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     return result;
   }
   function declarationFacts(declaration) {
+    if (ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)
+        && isConst(declaration) && declaration.initializer && ts.isNewExpression(declaration.initializer)
+        && ts.isIdentifier(declaration.initializer.expression) && declaration.initializer.expression.text === 'Map'
+        && isLibraryName(declaration.initializer.expression) && !declaration.initializer.arguments?.length) {
+      // A local empty map, never aliased or returned: its values are exactly
+      // the arguments of its set calls. They may depend on earlier reads.
+      const values = [];
+      for (const reference of referencesOf(symbolOf(declaration.name), declaration.name)) {
+        const member = outermost(reference).parent;
+        const call = member.parent;
+        if (!ts.isPropertyAccessExpression(member) || !ts.isCallExpression(call) || call.expression !== member
+            || !['get', 'set', 'has', 'delete', 'clear'].includes(member.name.text)) return NO_FACTS;
+        if (member.name.text === 'set') {
+          if (!ts.isExpressionStatement(call.parent) || call.arguments.length !== 2
+              || call.arguments.some(ts.isSpreadElement) || !isNumber(call.arguments[1])) return NO_FACTS;
+          values.push(call.arguments[1]);
+        }
+      }
+      if (!values.length) return NO_FACTS;
+      return { integer: values.every(value => isIntegral(value)), nonNegative: values.every(value => isNonNegative(value)),
+        bits: Infinity };
+    }
+    if (ts.isFunctionDeclaration(declaration)) {
+      // A private helper may return its running index to the next call.
+      // Include the return in the same induction as the parameters and locals.
+      const body = declaration.body;
+      if (!body?.statements.length || !exits(body.statements.at(-1))) return NO_FACTS;
+      const results = [];
+      (function collect(node) {
+        if (isFunction(node)) return;
+        if (ts.isReturnStatement(node)) results.push(node.expression);
+        else ts.forEachChild(node, collect);
+      })(body);
+      if (!results.length || results.some(value => !value || !isNumber(value))) return NO_FACTS;
+      return { integer: results.every(value => isIntegral(value)), nonNegative: results.every(value => isNonNegative(value)),
+        bits: Math.max(...results.map(value => bitsOf(value))) };
+    }
     if (ts.isParameter(declaration)) {
       if (writesOf(declaration).length) return NO_FACTS;
       if (callbackIndex(declaration)) return { integer: true, nonNegative: true, bits: 32 };
@@ -409,8 +446,22 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
   }
 
   // Whether an expression is an integer (or NaN or an infinity).
+  // Only use facts about present entries. A bare get may return undefined.
+  function storedFacts(node) {
+    const access = ts.isBinaryExpression(node) && node.operatorToken.kind === K.QuestionQuestionToken ? strip(node.left) : node;
+    if (!ts.isCallExpression(access) || !ts.isPropertyAccessExpression(access.expression)
+        || access.expression.name.text !== 'get' || !ts.isIdentifier(access.expression.expression)) return NO_FACTS;
+    if (access === node && !ts.isNonNullExpression(access.parent)) return NO_FACTS;
+    const declaration = declarationOf(access.expression.expression);
+    if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
+        || !ts.isNewExpression(declaration.initializer)) return NO_FACTS;
+    const entry = numberFacts(declaration);
+    if (access === node || !isNumber(node.right)) return access === node ? entry : NO_FACTS;
+    return { integer: entry.integer && isIntegral(node.right), nonNegative: entry.nonNegative && isNonNegative(node.right) };
+  }
   function isIntegral(node) {
     node = strip(node);
+    if (storedFacts(node).integer) return true;
     const value = literal(node);
     if (value !== undefined) return isInteger(value);
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'length') return true;
@@ -444,7 +495,7 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
         const receiver = checker.getNonNullableType(checker.getTypeAtLocation(strip(node.expression).expression));
         return checker.isArrayType(receiver) || Boolean(receiver.flags & ts.TypeFlags.StringLike);
       }
-      if (returnedLiteral(node) !== undefined) return true;
+      if (returnedLiteral(node) !== undefined || callFacts(node).integer) return true;
     }
     return false;
   }
@@ -466,6 +517,12 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
   // A call of a function of the program that always returns a non-negative integer literal:
   // the greatest it returns.
   const returned = new Map();
+  function callFacts(call) {
+    if (call.questionDotToken || !ts.isIdentifier(strip(call.expression))) return NO_FACTS;
+    const fn = symbolOf(strip(call.expression))?.valueDeclaration;
+    return fn && ts.isFunctionDeclaration(fn) && fn.body && !fn.asteriskToken && !fn.typeParameters
+      && !fn.modifiers?.some(m => m.kind === K.AsyncKeyword) && !writesOf(fn).length ? numberFacts(fn) : NO_FACTS;
+  }
   function returnedLiteral(call) {
     if (!ts.isCallExpression(call) || !ts.isIdentifier(strip(call.expression))) return undefined;
     const fn = symbolOf(strip(call.expression))?.valueDeclaration;
@@ -491,6 +548,7 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
   // Whether an expression is never negative (it may be NaN where it is also integral).
   function isNonNegative(node) {
     node = strip(node);
+    if (storedFacts(node).nonNegative) return true;
     const value = literal(node);
     if (value !== undefined) return value >= 0;
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'length') return true;
@@ -516,7 +574,7 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     }
     if (ts.isConditionalExpression(node)) return isNonNegative(node.whenTrue) && isNonNegative(node.whenFalse);
     if (ts.isCallExpression(node)) {
-      if (returnedLiteral(node) !== undefined) return true;
+      if (returnedLiteral(node) !== undefined || callFacts(node).nonNegative) return true;
       const method = mathCall(node);
       const args = node.arguments;
       if (method === 'abs') return true;
@@ -566,6 +624,7 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
         && hasLength(strip(node.expression).expression)) return 32;
       const returnedValue = returnedLiteral(node);
       if (returnedValue !== undefined) return Math.ceil(Math.log2(returnedValue + 1));
+      return callFacts(node).bits;
     }
     return Infinity;
   }
@@ -704,13 +763,39 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
   }
   // Whether code may run the program's own code that a region does not show: a call or `new`
   // of it, a getter or setter of it, an `await` or a `yield`.
+  // A standalone arithmetic helper can run inside a counted write without
+  // giving another name access to the destination array.
+  const isolatedCalls = new Map();
+  function arithmeticCall(call) {
+    if (!ts.isCallExpression(call) || !ts.isIdentifier(call.expression) || call.arguments.some(ts.isSpreadElement)) return false;
+    const fn = symbolOf(call.expression)?.valueDeclaration;
+    if (!fn || !ts.isFunctionDeclaration(fn) || !fn.body || !ts.isSourceFile(fn.parent)
+        || fn.asteriskToken || fn.modifiers?.some(m => m.kind === K.AsyncKeyword) || !isNumber(call)) return false;
+    if (isolatedCalls.has(fn)) return isolatedCalls.get(fn);
+    let safe = fn.parameters.every(parameter => ts.isIdentifier(parameter.name) && !parameter.initializer && !parameter.questionToken);
+    (function visit(node) {
+      if (!safe || ts.isTypeNode(node)) return;
+      if (ts.isIdentifier(node)) {
+        const declaration = declarationOf(node);
+        if (!declaration || !contains(fn, declaration)
+            || !(isNumber(node) || ts.isParameter(declaration) && declaration.dotDotDotToken
+              && ts.isForOfStatement(node.parent) && node.parent.expression === node)) safe = false;
+      } else if (ts.isCallExpression(node) || ts.isNewExpression(node) || isFunction(node)
+          || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)
+          || node.kind === K.ThisKeyword || ts.isTaggedTemplateExpression(node)) safe = false;
+      ts.forEachChild(node, visit);
+    })(fn.body);
+    isolatedCalls.set(fn, safe);
+    return safe;
+  }
+
   function runsOtherCode(region) {
     let found = false;
     (function scan(node) {
       if (found) return;
       if (ts.isAwaitExpression(node) || ts.isYieldExpression(node) || ts.isTaggedTemplateExpression(node)) found = true;
       else if (ts.isForOfStatement(node) && node.awaitModifier) found = true;
-      else if ((ts.isCallExpression(node) || ts.isNewExpression(node)) && !libraryCall(node)) found = true;
+      else if ((ts.isCallExpression(node) || ts.isNewExpression(node)) && !libraryCall(node) && !arithmeticCall(node)) found = true;
       else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
         const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression);
         if (symbol && symbol.flags & ts.SymbolFlags.Accessor && !symbol.declarations?.every(d => isLibrary(d.getSourceFile()))) found = true;
@@ -758,6 +843,9 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     if (!owner || ts.isSourceFile(owner) || !owner.body) return false;
     const { exact } = pathUses(owner.body, path);
     return exact.every(use => {
+      // Neither the declaration's own name nor returning the array directly
+      // gives another function access to the array while this function runs.
+      if (use === declaration.name || ts.isReturnStatement(outermost(use).parent) && functionOf(use) === owner) return true;
       const kind = useOf(use);
       if (kind === 'escape') {
         // `a = [...]` gives the local a new array of its own.
@@ -1409,8 +1497,8 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     return false;
   }
 
-  // `for (let i = 0; ...; i++) { ...; out[i] = v; ... }` where `out` is a local made empty just
-  // before the loop: each pass appends.
+  // `for (let i = 0; ...; i++) { ...; out[i] = v; ... }` overwrites an element or
+  // appends on every pass. The initial length need not be known.
   function appendingLoop(access, path, write) {
     const index = strip(access.argumentExpression);
     if (!ts.isIdentifier(index) || path.length !== 1 || path[0] === 'this') return false;
@@ -1428,7 +1516,8 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     const step = loop.incrementor && strip(loop.incrementor);
     const steps = step && ((ts.isPrefixUnaryExpression(step) || ts.isPostfixUnaryExpression(step)) && step.operator === K.PlusPlusToken
       || ts.isBinaryExpression(step) && step.operatorToken.kind === K.PlusEqualsToken && literal(step.right) === 1);
-    if (!steps || writesOf(counter).some(other => other !== step && other !== loop.incrementor)) return false;
+    if (!steps || symbolOf(strip(ts.isBinaryExpression(step) ? step.left : step.operand)) !== symbolOf(index)
+        || writesOf(counter).some(other => other !== step && other !== loop.incrementor)) return false;
     // No `continue` may skip the write.
     let skips = false;
     (function scan(node, inner) {
@@ -1438,11 +1527,13 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       ts.forEachChild(node, child => scan(child, nested));
     })(loop.statement, false);
     if (skips) return false;
-    // The array: a local made `[]` in the block of the loop, unused from there to the loop.
+    // This also covers parameters if nothing can shorten them through another name.
+    if (steady([loop], path)) return true;
+    // Otherwise require a fresh array in the block of the loop, unused until the loop.
     const declaration = path[0].valueDeclaration;
     if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer) return false;
     const init = strip(declaration.initializer);
-    if (!ts.isArrayLiteralExpression(init) || init.elements.length) return false;
+    if (!fresh(init)) return false;
     const holder = declaration.parent.parent;
     if (!ts.isVariableStatement(holder) || holder.parent !== loop.parent || !('statements' in loop.parent)) return false;
     const statements = loop.parent.statements;
