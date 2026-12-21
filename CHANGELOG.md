@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.129
+
+- Compile isolated library exports, preserve collection semantics and speed up binary reads (ba41f77)
+
+Built from main commit ba41f770f9d63cc9e70af14e51d21022887982de.
+
 ## Unreleased
 
 - Properties an object has beyond the type it is used as (`const x = { a: 1, z: 2 }; return x;` as
