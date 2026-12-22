@@ -87,8 +87,14 @@ test('JSON.stringify outside the exact forms fails at conversion', async t => {
   await rejects(t, [
     ['may be undefined', "export function f(x: number | undefined): string { return JSON.stringify(x); }\n", /may be undefined/u],
     ['optional field spread', "interface P { a: number; b?: number }\nexport function f(p: P): string { const q: P = { ...p, b: 1 }; return JSON.stringify(q); }\n", /property order of/u],
-    ['class instance', "class C { a = 1; }\nexport function f(): string { return JSON.stringify(new C()); }\n", /JSON.stringify of/u],
   ]);
+});
+
+test('JSON.stringify of a class instance writes its own fields', async t => {
+  await compareStrings(t, `
+class C { a = 1; #hidden = 2; b = 'x'; get c(): number { return this.#hidden; } m(): number { return this.a; } }
+export function main(): string { return JSON.stringify(new C()) + JSON.stringify([new C()], null, 2) + JSON.stringify(new C().c); }
+`, ['main']);
 });
 
 test('JSON.stringify writes each member of a union holding objects by its own shape', async t => {
