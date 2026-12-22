@@ -131,3 +131,15 @@ test('other uses of the standard streams are refused', t => rejects(t, [
     await sleep(1, 'x', { ref: false });
     `, /options|Expected 0-2 arguments/],
 ]));
+
+test('process.hrtime gives seconds and nanoseconds and their differences', t => matchesNode(t, `
+  export function run(): string {
+    const started = process.hrtime();
+    let sum = 0;
+    for (let i = 0; i < 1000; i++) sum += i;
+    const [seconds, nanos] = process.hrtime(started);
+    const early: [number, number] = [started[0] + 100, 999999999];
+    const [behind, rest] = process.hrtime(early);
+    return [seconds, nanos >= 0 && nanos < 1e9, started.length, sum, behind < 0, rest >= 0 && rest < 1e9].join(' ');
+  }
+`));

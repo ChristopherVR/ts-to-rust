@@ -134,7 +134,7 @@ interface NodeProcess {
   readonly pid: number;
   uptime(): number;
   chdir(directory: string): void;
-  readonly hrtime: { bigint(): bigint };
+  readonly hrtime: { (time?: [number, number]): [number, number]; bigint(): bigint };
   readonly version: string;
   /** Node.js's `process.versions`, read by name. */
   readonly versions: { readonly [name in 'node' | 'acorn' | 'ada' | 'amaro' | 'ares' | 'brotli' | 'cldr' | 'icu' | 'llhttp'
