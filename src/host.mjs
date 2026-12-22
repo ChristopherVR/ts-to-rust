@@ -1465,6 +1465,12 @@ export function createHost(ctx) {
     ['__tsrBrotliEncoderChunk', ['zlib.brotliEncoderChunk', ['f64'], 'typed<u8>']],
     ['__tsrBrotliEncoderClose', ['zlib.brotliEncoderClose', ['f64'], 'void']],
     // The handles of node:zlib's stream classes (src/node-streams-runtime.ts).
+    ['__tsrFsOpenStream', ['fs.openStream', ['text', 'text'], 'f64']],
+    ['__tsrFsReadStream', ['fs.readStream', ['f64', 'f64', 'f64'], 'typed<u8>']],
+    ['__tsrFsWriteStream', ['fs.writeStream', ['f64', 'bytes'], 'bool']],
+    ['__tsrFsStreamFailed', ['fs.streamFailed', [], 'bool']],
+    ['__tsrFsStreamError', ['fs.streamError', [], 'error']],
+    ['__tsrFsCloseStream', ['fs.closeStream', ['f64'], 'void']],
     ['__tsrZlibHandleWrite', ['zlib.zlibHandleWrite', ['f64', 'f64', 'bytes', 'f64'], 'f64']],
     ['__tsrZlibHandleOutput', ['zlib.zlibHandleOutput', ['f64'], 'typed<u8>']],
     ['__tsrZlibHandleError', ['zlib.zlibHandleError', ['f64'], 'error']],

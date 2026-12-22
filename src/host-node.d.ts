@@ -220,6 +220,18 @@ declare namespace NodeJS {
 }
 
 declare module 'node:fs' {
+  interface ReadStreamOptions {
+    flags?: string;
+    start?: number;
+    end?: number;
+    highWaterMark?: number;
+  }
+  export function createReadStream(path: string, encoding: 'utf8' | 'utf-8'): import('node:stream').Readable<string>;
+  export function createReadStream(path: string, options: ReadStreamOptions & { encoding: 'utf8' | 'utf-8' }): import('node:stream').Readable<string>;
+  export function createReadStream(path: string, options?: ReadStreamOptions): import('node:stream').Readable<Buffer>;
+  export function createWriteStream(path: string, options?: 'utf8' | 'utf-8' | { flags?: string; encoding?: 'utf8' | 'utf-8'; start?: number; highWaterMark?: number }): import('node:stream').Writable<Buffer>;
+  export type ReadStream = import('node:stream').Readable<Buffer>;
+  export type WriteStream = import('node:stream').Writable<Buffer>;
   export const promises: typeof import('node:fs/promises');
   export interface Stats {
     isFile(): boolean;

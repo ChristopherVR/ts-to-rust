@@ -13,9 +13,9 @@ export function preferOwnNodeDeclarations(program, input, options, host, errorsO
   const files = program.getSourceFiles();
   if (!files.some(typesNode)) return program;
   const streams = files.some(file => !file.isDeclarationFile && !file.fileName.includes('/node_modules/')
-    && file.statements.some(statement => ts.isImportDeclaration(statement)
+    && (/\bcreate(?:Read|Write)Stream\b/u.test(file.text) || file.statements.some(statement => ts.isImportDeclaration(statement)
       && ts.isStringLiteral(statement.moduleSpecifier) && STREAM_MODULES.has(statement.moduleSpecifier.text)
-      && !statement.importClause?.isTypeOnly));
+      && !statement.importClause?.isTypeOnly)));
   if (!streams) return program;
   const own = ts.createProgram({ rootNames: hostRoots(input, options, true), options, host });
   // A reference to `@types/node` would bring both declarations in.

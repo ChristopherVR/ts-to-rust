@@ -668,6 +668,127 @@ pub mod __tsr_host_fs {
         copy_entry(&path_of(src), &path_of(dest))
     }
 
+    // @helper host_fs_streams
+    /// The files of node:fs's streams by handle (`None`: a directory, which Node.js opens
+    /// and fails to read).
+    type Streams = (u64, Vec<(u64, Option<::std::fs::File>)>);
+
+    static STREAMS: ::std::sync::Mutex<Streams> = ::std::sync::Mutex::new((0, Vec::new()));
+
+    fn streams() -> ::std::sync::MutexGuard<'static, Streams> {
+        STREAMS
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+    }
+
+    fn open_file(path: &[u16], flags: &[u16]) -> Result<f64, Error> {
+        let path = path_of(path);
+        let mut options = ::std::fs::OpenOptions::new();
+        match String::from_utf16_lossy(flags).as_str() {
+            "r" => options.read(true),
+            "r+" => options.read(true).write(true),
+            "w" => options.write(true).create(true).truncate(true),
+            "w+" => options.read(true).write(true).create(true).truncate(true),
+            "wx" => options.write(true).create_new(true),
+            "a" => options.append(true).create(true),
+            "a+" => options.read(true).append(true).create(true),
+            "ax" => options.append(true).create_new(true),
+            other => ::std::panic!("TypeError: unsupported file flags {other}"),
+        };
+        let file = match options.open(&path) {
+            Ok(file) => Some(file),
+            Err(_)
+                if String::from_utf16_lossy(flags) == "r"
+                    && ::std::path::Path::new(&path).is_dir() =>
+            {
+                None
+            }
+            Err(error) => return Err(io_failure(&error, "open", &path)),
+        };
+        let mut state = streams();
+        state.0 += 1;
+        let handle = state.0;
+        state.1.push((handle, file));
+        Ok(handle as f64)
+    }
+
+    fn with_stream<T>(
+        handle: f64,
+        syscall: &'static str,
+        run: impl FnOnce(&mut ::std::fs::File) -> ::std::io::Result<T>,
+    ) -> Result<T, Error> {
+        let mut state = streams();
+        let Some((_, file)) = state.1.iter_mut().find(|(id, _)| *id == handle as u64) else {
+            return Err(failure(("EBADF", "bad file descriptor"), syscall, None));
+        };
+        let Some(file) = file else {
+            let directory = ("EISDIR", "illegal operation on a directory");
+            return Err(failure(directory, syscall, None));
+        };
+        run(file).map_err(|error| failure(code(&error), syscall, None))
+    }
+
+    fn read_file_at(handle: f64, size: f64, position: f64) -> Result<Vec<u8>, Error> {
+        use ::std::io::{Read, Seek};
+        with_stream(handle, "read", |file| {
+            file.seek(::std::io::SeekFrom::Start(position as u64))?;
+            let mut data = ::std::vec![0; size as usize];
+            let count = file.read(&mut data)?;
+            data.truncate(count);
+            Ok(data)
+        })
+    }
+
+    static FAILURE: ::std::sync::Mutex<Option<Error>> = ::std::sync::Mutex::new(None);
+
+    fn failed_stream() -> ::std::sync::MutexGuard<'static, Option<Error>> {
+        FAILURE
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+    }
+
+    fn kept<T>(result: Result<T, Error>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                *failed_stream() = Some(error);
+                None
+            }
+        }
+    }
+
+    /// Whether a stream operation failed since its error was last taken.
+    pub fn stream_failed() -> bool {
+        failed_stream().is_some()
+    }
+
+    /// The error of the failed operation.
+    pub fn stream_error() -> Error {
+        failed_stream()
+            .take()
+            .expect("a failed file stream operation")
+    }
+
+    /// The new stream's handle, or -1.
+    pub fn open_stream(path: &[u16], flags: &[u16]) -> f64 {
+        kept(open_file(path, flags)).unwrap_or(-1.0)
+    }
+
+    /// The bytes at `position`, none at the end or after a failure.
+    pub fn read_stream(handle: f64, size: f64, position: f64) -> Vec<u8> {
+        kept(read_file_at(handle, size, position)).unwrap_or_default()
+    }
+
+    pub fn write_stream(handle: f64, data: &[u8]) -> bool {
+        use ::std::io::Write;
+        kept(with_stream(handle, "write", |file| file.write_all(data))).is_some()
+    }
+
+    pub fn close_stream(handle: f64) {
+        streams().1.retain(|(id, _)| *id != handle as u64);
+    }
+    // @end-helper
+
     // @helper host_fs_promises
     use super::__tsr_async::{Promise, host_thread};
 

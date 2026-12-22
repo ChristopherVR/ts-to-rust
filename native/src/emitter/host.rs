@@ -2964,6 +2964,60 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "fs.openStream",
+        FS,
+        "open_stream",
+        Some("host_fs_streams"),
+        [Text, Text],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "fs.readStream",
+        FS,
+        "read_stream",
+        Some("host_fs_streams"),
+        [Number, Number, Number],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "fs.writeStream",
+        FS,
+        "write_stream",
+        Some("host_fs_streams"),
+        [Number, Bytes],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "fs.streamFailed",
+        FS,
+        "stream_failed",
+        Some("host_fs_streams"),
+        [],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "fs.streamError",
+        FS,
+        "stream_error",
+        Some("host_fs_streams"),
+        [],
+        Returns::Type(Scalar::error),
+        false
+    ),
+    op!(
+        "fs.closeStream",
+        FS,
+        "close_stream",
+        Some("host_fs_streams"),
+        [Number],
+        Returns::Type(void),
+        false
+    ),
+    op!(
         "fs.readFileSync",
         FS,
         "read_file",
