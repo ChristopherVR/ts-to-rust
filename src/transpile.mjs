@@ -30581,6 +30581,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ir?.kind === 'conditional' && ts.isConditionalExpression(node)) {
       return { ...ir, yes: returnedParameters(ir.yes, node.whenTrue), no: returnedParameters(ir.no, node.whenFalse) };
     }
+    // `if (Array.isArray(v)) return v;` of a union: JavaScript returns the array the union holds.
+    const held = ir?.kind === 'some' ? ir.value : ir;
+    if (held?.kind === 'union' && held.op === 'get' && held.value.kind === 'variable' && isCollection(held.type)) {
+      failShared(node, shareableKind(held.type), 'returning the array or collection a union holds shares it in JavaScript; return a copy (for example [...x])');
+    }
     if (ir?.kind !== 'variable' || !ts.isIdentifier(node)) return ir;
     const symbol = checker.getSymbolAtLocation(node);
     const declaration = symbol?.valueDeclaration;
