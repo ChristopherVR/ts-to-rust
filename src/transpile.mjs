@@ -11179,6 +11179,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A shared collection is shown from a copy of what its handle holds.
     const held = sharedCollectionOf(irType);
     if (held) return { t: 'shared', v: inspectShape(type, held.items.type, node) };
+    if (settledTypes.has(irType)) return settledShape(type, irType, node);
     const record = recordOf(irType);
     const shared = record && sharedRecords.get(record);
     if (record && !shared?.unionBase) {
@@ -11273,8 +11274,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return { t: 'ref', id: entry.id };
     }
-    if (irType === DYN) unsupported('a dynamically typed value');
+    if (irType === DYN) return { t: 'dyn', v: errorShaping().errorShape(node) };
     unsupported(sharedRecordOf(irType) ? 'a record whose fields change' : 'this value');
+  }
+
+  // A `Promise.allSettled` result: `status`, then `value` when fulfilled or `reason` when
+  // rejected, each of which is missing in the other.
+  function settledShape(type, irType, node) {
+    const record = recordOf(irType);
+    const key = 'inspect|' + record + '|settled';
+    if (inspectRecords.has(key)) return { t: 'ref', id: inspectRecords.get(key).id };
+    const value = settledTypes.get(irType);
+    const fulfilled = (type.isUnion() ? type.types : [type]).find(part => libraryResult(part, 'PromiseFulfilledResult'));
+    const field = recordFields(irType).find(item => item.name === 'value').type;
+    // A value that may itself be `undefined` or `null` leaves the field empty either way.
+    if (!fulfilled || value === 'void' || field === value) {
+      fail(node, 'console output and util.inspect of this settled result are unsupported');
+    }
+    const entry = { id: inspectTable.length, shape: { t: 'record', name: record, fields: [] }, node, operation: 'util.inspect' };
+    inspectTable.push(entry.shape);
+    inspectRecords.set(key, entry);
+    const shape = inspectShape(checker.getTypeArguments(fulfilled)[0], value, node);
+    entry.shape.fields.push({ field: 'status', v: { t: 'text' } },
+      { field: 'value', v: { t: 'opt', null: false, v: shape }, optional: true },
+      { field: 'reason', v: { t: 'opt', null: false, v: errorShaping().errorShape(node) }, optional: true });
+    return { t: 'ref', id: entry.id };
   }
 
   // What a format string's specifiers can do to a value of an inspect shape that compiled code
@@ -11285,6 +11309,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const found = { json: undefined, string: undefined, number: undefined, hidden: undefined };
     const seen = new Set();
     const convert = (current, top, inArray) => {
+      // A dynamically typed value holds plain data, which `%j` writes as `JSON.stringify` does
+      // (errors it holds are checked at run time).
+      if (current.t === 'dyn') {
+        if (inArray) found.number ??= 'an array holding a dynamically typed value';
+        return;
+      }
       if (current.t === 'bigint') found.json ??= 'a bigint';
       if (current.t === 'typed' && /^Big/u.test(current.name)) found.json ??= 'a BigInt64Array or BigUint64Array';
       if (inArray && (current.t === 'date' || current.t === 'symbol')) found.number ??= `an array holding a ${current.t}`;

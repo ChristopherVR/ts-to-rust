@@ -776,6 +776,20 @@ pub mod __tsr_dyn {
 
         /// `===`: numbers by IEEE equality, strings by code units, arrays, objects and
         /// functions by identity.
+        /// The length of an array, and `None` for one with other properties or for an object
+        /// with symbol keys, which console output does not show.
+        pub fn shown_length(&self) -> Option<usize> {
+            match self {
+                Self::Array(items) => {
+                    let properties = read(&items.properties);
+                    (properties.keys.is_empty() && properties.symbols.is_empty())
+                        .then(|| read(&items.slots).len())
+                }
+                Self::Object(object) => read(object).symbols.is_empty().then_some(0),
+                _ => Some(0),
+            }
+        }
+
         pub fn strict_equals(&self, other: &Self) -> bool {
             match (self, other) {
                 (Self::Undefined, Self::Undefined) | (Self::Null, Self::Null) => true,
@@ -1414,7 +1428,7 @@ pub mod __tsr_dyn {
             Ok(())
         }
 
-        fn identity(&self) -> *const () {
+        pub fn identity(&self) -> *const () {
             match self {
                 Self::Array(items) => Arc::as_ptr(items).cast::<()>(),
                 Self::Object(object) => Arc::as_ptr(object).cast::<()>(),

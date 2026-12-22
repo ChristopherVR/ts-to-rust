@@ -29,7 +29,11 @@ impl Emitter<'_> {
         let borrowed = matches!(value, Expr::Variable { name } if scope.get(name).is_some_and(|local| local.borrowed));
         let (binding, ty) = match self.place(value, scope)? {
             Some((place, ty))
-                if borrowed && (ty.record_name().is_some() || ty.element().is_some())
+                if borrowed
+                    && (ty.record_name().is_some()
+                        || ty.element().is_some()
+                        || ty.map_key().is_some()
+                        || ty.class_name().is_some())
                     // An unwrapped optional is a reference already.
                     || place.contains(".as_ref().expect(") && place.ends_with(')') =>
             {
@@ -292,6 +296,20 @@ impl Emitter<'_> {
                 let name = self.inspect_function(*id, ty)?;
                 format!("self::{name}({var}, __tsr_path)")
             }
+            InspectShape::Dyn { v } => {
+                if ty != Scalar::dynamic() {
+                    return invalid("inspect dynamic shape over a static value");
+                }
+                let error = Scalar::error();
+                let InspectShape::Ref { id } = v.as_ref() else {
+                    return invalid("inspect dynamic shape without its error shape");
+                };
+                let name = self.inspect_function(*id, error)?;
+                self.require_helpers(&["console_dynamic"]);
+                format!(
+                    "{console}::dynamic_value({var}, __tsr_path, &mut |__tsr_error, __tsr_path| self::{name}(__tsr_error, __tsr_path))"
+                )
+            }
             InspectShape::Record { .. }
             | InspectShape::Class { .. }
             | InspectShape::Error { .. } => {
@@ -359,6 +377,10 @@ impl Emitter<'_> {
                 entries(items, seen, list, text);
             }
             InspectShape::Record { fields, .. } => entries(fields, seen, list, text),
+            InspectShape::Dyn { v } => {
+                (*list, *text) = (true, true);
+                self.inspect_scan(v, seen, list, text);
+            }
             InspectShape::Error { classes, instances } => {
                 // Messages and stacks may hold any text.
                 *text = true;

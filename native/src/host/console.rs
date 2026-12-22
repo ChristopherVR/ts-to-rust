@@ -986,6 +986,63 @@ pub mod __tsr_host_console {
         }
     }
 
+    // @helper console_dynamic
+    /// A dynamically typed value as `util.inspect` shows it. `path` holds the addresses of the
+    /// objects open around it; `error` shows an error it holds.
+    pub fn dynamic_value(
+        value: &super::__tsr_dyn::Value,
+        path: &mut Vec<usize>,
+        error: &mut dyn FnMut(&super::__tsr_error::Error, &mut Vec<usize>) -> Value,
+    ) -> Value {
+        use super::__tsr_dyn::Value as Dynamic;
+        match value {
+            Dynamic::Undefined => Value::Undefined,
+            Dynamic::Null => Value::Null,
+            Dynamic::Bool(value) => Value::Bool(*value),
+            Dynamic::Number(value) => Value::Number(*value),
+            Dynamic::Text(value) => Value::Text(value.clone()),
+            Dynamic::Reason(reason) => error(reason, path),
+            Dynamic::Function(_) => panic!("printing a function value is unsupported"),
+            Dynamic::Array(_) | Dynamic::Object(_) => {
+                let id = value.identity() as usize;
+                let is_array = matches!(value, Dynamic::Array(_));
+                if path.contains(&id) {
+                    assert!(!is_array, "printing an array that holds itself is unsupported");
+                    return Value::Circular(id);
+                }
+                let length = value.shown_length().expect(
+                    "printing an array with named properties, or symbol keys, is unsupported",
+                );
+                path.push(id);
+                let entries = value.entries().unwrap_or_default();
+                let shown = if is_array {
+                    let mut items: Vec<Value> = (0..length).map(|_| Value::Hole).collect();
+                    for (key, item) in entries {
+                        let at = ::std::string::String::from_utf16_lossy(&key);
+                        if let Some(slot) = at.parse::<usize>().ok().and_then(|at| items.get_mut(at))
+                        {
+                            *slot = dynamic_value(&item, path, error);
+                        }
+                    }
+                    Value::Array(items)
+                } else {
+                    Value::Object(Object {
+                        id,
+                        class: None,
+                        fields: entries
+                            .into_iter()
+                            .map(|(key, item)| (key.into(), dynamic_value(&item, path, error)))
+                            .collect(),
+                        accessors: &[],
+                    })
+                };
+                path.pop();
+                shown
+            }
+        }
+    }
+    // @end-helper
+
     // @helper console_errors
     /// A primitive rejection reason as the value it is.
     pub fn reason_value(error: &super::__tsr_error::Error) -> Value {

@@ -191,6 +191,10 @@ pub(crate) enum JsonShape {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum InspectShape {
+    /// A dynamically typed value; `v` shows the errors it holds (an `Error` shape).
+    Dyn {
+        v: Box<InspectShape>,
+    },
     Number,
     Bool,
     Text,
