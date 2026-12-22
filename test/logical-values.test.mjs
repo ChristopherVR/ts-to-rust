@@ -4,6 +4,7 @@
 // src/dict-logical.mjs, src/reads-back.mjs). Compared with Node.
 import { test } from 'node:test';
 import { compareAwaited, compareStrings, rejects } from './support/compare.mjs';
+import { matchesNode } from './support/host.mjs';
 
 const GROUPS = `
 class Bus {
@@ -226,3 +227,23 @@ export function numberKeys(): string {
 }
 `, ['recordMemo', 'moduleDict', 'localDict', 'numbers', 'order', 'ands', 'localsAnd', 'thrown', 'numberKeys']);
 });
+
+test('a logical assignment that is the first thing an expression evaluates runs first', t => matchesNode(t, `
+const memo: Record<string, number> = {};
+function f(k: string): string {
+  if (k.length > 2) return String(memo[k] ||= 7);
+  return String(memo[k] ??= k.length);
+}
+const groups: Record<string, string[]> = {};
+for (const w of ['aa', 'b', 'cc']) (groups[w.length] ??= []).push(w);
+const a = f('abc'), b = f('ab');
+console.log(Math.max(1, memo['z'] ??= 5), a, b, groups);
+function g(): void {
+  const m: { v?: number } = {};
+  console.log((m.v ??= 3) + 1, m.v);
+  console.log(String(memo['q'] ||= 9) + '!');
+  console.log(\`\${memo['r'] ??= 2}\`);
+}
+g();
+export function done(): string { return 'ok'; }
+`));

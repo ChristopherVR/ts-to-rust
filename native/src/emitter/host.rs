@@ -1898,6 +1898,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "intl.currencyTableSpec",
+        INTL,
+        "currency_table_spec",
+        None,
+        [Text, Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
         "intl.currencyProblem",
         INTL,
         "currency_problem",

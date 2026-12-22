@@ -234,6 +234,13 @@ pub(crate) enum InspectShape {
         null: bool,
         v: Box<InspectShape>,
     },
+    /// An iterator result: `{ value, done }`, `value` shown as `v` while not done and as `r`
+    /// once done (`undefined` without `r`).
+    Step {
+        v: Box<InspectShape>,
+        #[serde(default)]
+        r: Option<Box<InspectShape>>,
+    },
     /// An element of an array with holes (an `Option`): `None` is a hole.
     Hole {
         v: Box<InspectShape>,
@@ -2420,6 +2427,12 @@ pub(crate) enum Expr {
     /// blocks).
     GenReturn {
         input: Box<Expr>,
+    },
+    /// The first `count` values of an iterator, as an array (`const [a, b] = iterator`), then
+    /// `return()` unless it was done before them.
+    GenTake {
+        input: Box<Expr>,
+        count: usize,
     },
     /// Every value an iterator has left, as an array (spread, `Array.from`).
     GenDrain {

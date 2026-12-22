@@ -94,7 +94,9 @@ The tables are part of the generated source, only in programs that use a run-tim
 
 The digit options (`minimumIntegerDigits`, `minimumFractionDigits`, `maximumFractionDigits`, `minimumSignificantDigits`, `maximumSignificantDigits`) of a number format can be any `number` (or `number | undefined`): the program applies them as ECMA-402 does, with Node.js's `RangeError` for values out of range. A `roundingIncrement` other than 1 then fails at conversion.
 
-`currency` can be any `string` with a literal locale or a finite union of locales: the program carries the format of every currency ICU formats differently from a code it does not know (about 300) and one for the other codes, and throws Node.js's `RangeError: Invalid currency code : ...` for a code that is not three letters. Such a format adds about 40 to 150 KB of source (more for names than symbols), and takes literal digit options. With a `string` or missing locale it fails at conversion.
+`currency` can be any `string` with a literal locale or a finite union of locales: the program carries the format of every currency ICU formats differently from a code it does not know (about 300) and one for the other codes, and throws Node.js's `RangeError: Invalid currency code : ...` for a code that is not three letters. Such a format adds about 40 to 150 KB of source (more for names than symbols), and takes literal digit options. With a `string` or missing locale too, the program carries each locale's symbols and layouts for every currency ICU names, which adds about 1.4 MB of source and one to two minutes to the conversion; currency names (`currencyDisplay: 'name'`) and compact notation then fail at conversion.
+
+A `const` (or a `let` nothing assigns) annotated with an Intl options type, such as `const opts: Intl.DateTimeFormatOptions = { month: 'long' }`, can be passed as options or spread into them: its literal values are read where it is used. Changing it, returning it, or passing it anywhere else fails at conversion.
 
 ```ts
 export function money(amount: number, currency: string, places: number): string {

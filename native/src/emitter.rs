@@ -2869,6 +2869,7 @@ impl<'m> Emitter<'m> {
                             }
                             | Expr::YieldFrom { .. }
                             | Expr::GenNext { .. }
+                            | Expr::GenTake { .. }
                             | Expr::GenResume { .. }
                             | Expr::OptionalChain { .. }
                     )
@@ -7934,6 +7935,7 @@ impl<'m> Emitter<'m> {
             | Expr::SetTimeout { .. } => unreachable!("promise expressions are rendered above"),
             Expr::Generator { .. }
             | Expr::GenNext { .. }
+            | Expr::GenTake { .. }
             | Expr::GenReturn { .. }
             | Expr::GenDrain { .. }
             | Expr::GenIterable { .. }
@@ -10533,10 +10535,14 @@ impl<'m> Emitter<'m> {
                         let Some(ty) = Scalar::optional(ty) else {
                             return invalid("expected a T | undefined value");
                         };
-                        (
-                            ty,
-                            format!("{}.map(::core::option::Option::Some)", value.rust),
-                        )
+                        // A value read out of module data is a dereference, which binds
+                        // looser than the method.
+                        let receiver = if value.rust.starts_with('*') {
+                            format!("({})", value.rust)
+                        } else {
+                            value.rust.clone()
+                        };
+                        (ty, format!("{receiver}.map(::core::option::Option::Some)"))
                     }
                     _ if !nullish => return invalid("expected a T | null | undefined value"),
                     NullishOp::IsNull => (
@@ -10555,7 +10561,11 @@ impl<'m> Emitter<'m> {
                     ),
                     NullishOp::Flatten => (
                         inner.expect("a nullish value"),
-                        format!("{}.flatten()", value.rust),
+                        if value.rust.starts_with('*') {
+                            format!("({}).flatten()", value.rust)
+                        } else {
+                            format!("{}.flatten()", value.rust)
+                        },
                     ),
                 }
             }

@@ -185,6 +185,13 @@ impl Emitter<'_> {
                 };
                 (value, resume(format!("{receiver}.next()"))?)
             }
+            Expr::GenTake { input, count } => {
+                let (receiver, ty) = self.receiver(input, scope)?;
+                let Some(array) = ty.yielded().and_then(Scalar::array) else {
+                    return invalid(format!("destructuring of {ty}"));
+                };
+                (array, resume(format!("{receiver}.take_first({count})"))?)
+            }
             Expr::GenReturn { input } => {
                 let (receiver, ty) = self.receiver(input, scope)?;
                 if let Some((_, _, _, true)) = ty.generator_parts() {

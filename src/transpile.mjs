@@ -31,6 +31,7 @@ import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { liftsIndexRefusal, rewriteIndexWrites } from './index-writes.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
+import { rewriteIntlOptions } from './intl-options-inline.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
 import { createDictLogical } from './dict-logical.mjs';
@@ -579,6 +580,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const receivers = rewriteObjectMethods(program, source, host, errorsOf);
   if (receivers) {
     program = receivers;
+    source = program.getSourceFile(input);
+  }
+  // Intl options held in a variable are written where they are passed (src/intl-options-inline.mjs).
+  const intlOptions = rewriteIntlOptions(program, source, host, errorsOf);
+  if (intlOptions) {
+    program = intlOptions;
     source = program.getSourceFile(input);
   }
   // Methods passed as callbacks without their object, and the `name` and `length` of declared
@@ -1388,7 +1395,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!type) fail(fn, 'unsupported generator function signature');
       return invokeIr({ type, ir: ownedFunction(closure, type, fn) }, args, call, locals);
     },
-    checker, fail, isDefaultLibrary, hasFn, elementOf, definedOf, optionalOf,
+    checker, fail, isDefaultLibrary, hasFn, elementOf, definedOf, optionalOf, isPure: node => isPure(node),
     shareableKind: type => shareableKind(type), failShared: (node, kind, message) => failShared(node, kind, message),
     sharedHandle: type => Boolean(sharedCollectionOf(definedOf(type) ?? type)),
     readsLive: loop => Boolean(liveLoops.get(loop)),
@@ -1494,7 +1501,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const taken = candidate => [...symbols.values(), ...locals.values()].some(other => other.name === candidate)
       || [...funcs.values()].some(other => other.name === candidate && usesFunction(other));
     let name = base;
-    for (let index = 1; taken(name); index++) name = `${base}_${index}`;
+    for (let index = 1; taken(name); index++) name = `${base}${base.endsWith('_') ? '' : '_'}${index}`;
     const binding = { name, ...value };
     locals.set(symbol, binding);
     if (value.type === DYN) dynamic.mark(symbol);
@@ -2045,7 +2052,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       recordList.push(record);
     }
     if (table) indexedRecords.set(record.name, table);
-    if (recursiveRecords.has(record.name)) shareRecord(record.name);
+    // (A recursive record is an object only for its Rust type: whether code changes it is found by
+    // findSharedRecords.)
+    if (recursiveRecords.has(record.name)) shareRecord(record.name, undefined, { mutated: false });
     pending.name = record.name;
     const result = 'record<' + record.name + '>';
     recordsByType.set(type, result);
@@ -5406,7 +5415,33 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // `defaultSymbol`: the module's `default` export, for an anonymous default-exported function
   // (`export default function (...) {}`, `export default (...) => ...`), named `default`.
-  function declareCallable(owner, nameNode, implementation, moduleIndex, exported, defaultSymbol) {
+  // `const handle: Handler = async request => ...`: a module function with the signature its
+  // annotation declares. Its parameters are the annotation's (those it does not name are
+  // ignored), and its returns are converted to the annotation's result.
+  function declaredArrowSignature(declaration, arrow) {
+    const refuse = () => fail(declaration, 'annotate the arrow parameters and return type directly');
+    const signatures = checker.getTypeAtLocation(declaration.name).getCallSignatures();
+    if (signatures.length !== 1 || signatures[0].typeParameters?.length || arrow.typeParameters?.length) refuse();
+    const parameters = signatures[0].getParameters();
+    if (arrow.parameters.length > parameters.length) refuse();
+    const types = parameters.map((parameter, index) => {
+      const written = parameter.valueDeclaration;
+      if (written && ts.isParameter(written) && (written.dotDotDotToken || written.questionToken)) refuse();
+      const type = checker.getTypeOfSymbolAtLocation(parameter, declaration.name);
+      const own = arrow.parameters[index];
+      const compiled = valueType(type);
+      if (!compiled || own && (own.dotDotDotToken || own.questionToken || own.initializer
+          || valueType(checker.getTypeAtLocation(own)) !== compiled)) refuse();
+      // A function is kept as the signature types it: its function parameters are owned values.
+      return fnOf(definedOf(compiled) ?? compiled) ? toFunc(compiled) || refuse() : compiled;
+    });
+    const returned = checker.getReturnTypeOfSignature(signatures[0]);
+    const result = returned.flags & ts.TypeFlags.Void ? 'void' : ownedType(returned);
+    if (!result || hasFn(result)) refuse();
+    return { params: types, extra: types.slice(arrow.parameters.length), result };
+  }
+
+  function declareCallable(owner, nameNode, implementation, moduleIndex, exported, defaultSymbol, declared) {
     if (!nameNode && !defaultSymbol || !implementation.body
         || implementation.modifiers?.some(modifier => modifier.kind !== K.ExportKeyword && modifier.kind !== K.DefaultKeyword
           && modifier.kind !== K.AsyncKeyword)) {
@@ -5430,6 +5465,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const binding = generic ? { ...base, generic: true, instances: new Map() }
       : { ...base, ...signatureOf(implementation) };
+    if (declared) {
+      if (generic) fail(implementation, 'annotate the arrow parameters and return type directly');
+      binding.result = declared.result;
+      binding.extra = declared.extra;
+      binding.declaredParams = true;
+      binding.params = declared.params;
+      binding.defaults = [...binding.defaults, ...declared.extra.map(() => false)];
+      binding.optional = [...binding.optional, ...declared.extra.map(() => false)];
+    }
     if (namespaced) entryNamespaces.push(namespaceEntry(implementation, binding));
     if (nameNode) declare(nameNode, binding, funcs);
     else funcs.set(defaultSymbol, binding);
@@ -5527,10 +5571,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return subst;
   }
 
+  const neverBound = new WeakSet();
   function bindTypes(declared, actual, subst) {
     const F = ts.TypeFlags;
     if (!declared || !actual) return;
     if (declared.flags & F.TypeParameter) {
+      // (A function that only throws: no value of `never` exists, see `instantiate`.)
+      if (actual.flags & F.Never) neverBound.add(declared);
       // (A Uint8Array is owned bytes in generic code, borrowed or not here.)
       const type = heldMember(valueType(actual));
       if (!type) return;
@@ -5651,6 +5698,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
     for (const parameter of implementation.typeParameters ?? []) {
       const type = checker.getTypeAtLocation(parameter);
+      // `T` given only as `never` (`retry(async () => { throw ... })`) is compiled as `void`:
+      // the code after a value of it never runs.
+      if (!subst.has(type) && neverBound.has(type)) subst.set(type, 'void');
       if (!subst.has(type)) fail(node, 'cannot infer a supported type for ' + parameter.name.text);
     }
     return instanceOf(fn, subst, unknownTypes, node);
@@ -6020,8 +6070,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             continue;
           }
           if (declaration.initializer && ts.isArrowFunction(declaration.initializer)) {
-            if (declaration.type) fail(declaration, 'annotate the arrow parameters and return type directly');
-            declareCallable(declaration, declaration.name, declaration.initializer, index, publicBinding);
+            declareCallable(declaration, declaration.name, declaration.initializer, index, publicBinding,
+              undefined, declaration.type && declaredArrowSignature(declaration, declaration.initializer));
             continue;
           }
           // `export const twice = double`: another name for a module function, compiled as a
@@ -11616,6 +11666,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const parts = type.isUnion() ? type.types : [type];
     const defined = checker.getNonNullableType(type);
+    if (stepOf(irType)) return generators.stepShape(type, irType, node, inspectShape);
     const nullish = nullishOf(irType);
     if (nullish) return { t: 'opt', null: false, v: { t: 'opt', null: true, v: inspectShape(defined, nullish, node) } };
     if (definedOf(irType)) {
@@ -12620,7 +12671,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const collectionCall = ts.isCallExpression(sourceNode) && ts.isPropertyAccessExpression(sourceNode.expression)
           && ['keys', 'values', 'entries'].includes(sourceNode.expression.name.text) && collectionType(sourceNode.expression.expression);
         const sourceType = collectionCall ? collectionCall : valueType(typeAt(node.arguments[0]));
-        const type = valueType(checker.getTypeAtLocation(node));
+        const type = unshared(valueType(checker.getTypeAtLocation(node)));
         if (!elementOf(type)) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
         if (classOf(sourceType) || yieldedOf(sourceType) || sourceType === 'host<urlsearchparams>') {
           const input = expression(sourceNode, locals);
@@ -14140,7 +14191,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function checkOwnedCaptures(fnNode, captures, node) {
     for (const symbol of captures.writes) {
       const local = captures.locals?.get(symbol);
-      if (local && !local.cell) {
+      // A change through a handle (an object whose fields change) is seen by every holder.
+      if (local && !local.cell && !sharedRecordOf(local.type)) {
         const kind = shareableKind(local.type);
         if (kind) failShared(node, kind, `the function value changes ${local.name}, which it captures`);
         fail(node, `the function value changes ${local.name}, which it captures; this is unsupported`);
@@ -15124,7 +15176,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         (function scan(child) {
           if (ts.isIdentifier(child)) {
             const symbol = referenced(child);
-            if (captures.writes.has(symbol)) {
+            // (A change through a handle is seen by the other argument, as in JavaScript.)
+            if (captures.writes.has(symbol) && !sharedRecordOf(locals.get(symbol)?.type)) {
               fail(other, 'a closure that changes a local cannot be passed with another argument that uses it');
             }
             if (captures.reads.has(symbol)) {
@@ -17472,7 +17525,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         try {
           const compile = chosen => intlSpec(kind, tag, chosen, Boolean(parts), range || spec && kind === 'NumberFormat' && numberRanges(),
             exact || spec && kind === 'NumberFormat' && exactNumbers()).text;
-          digits = kind === 'NumberFormat' && (intlRuntime.withCurrency(node, tag, options, compile, runtimeLocales)
+          const typed = runtimeLocales && (chosen => intlSpec(kind, tag, chosen, true, range || spec && kind === 'NumberFormat' && numberRanges(),
+            exact || spec && kind === 'NumberFormat' && exactNumbers()).text);
+          digits = kind === 'NumberFormat' && (intlRuntime.withCurrency(node, tag, options, compile, typed)
             || intlRuntime.withDigits(node, options, compile));
           text = digits ? undefined : compile(options);
         } catch (error) {
@@ -21081,11 +21136,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function destructure(pattern, expr, mutable, locals) {
     if (ts.isObjectBindingPattern(pattern)) {
       if (recordOf(expr.type) && !tupleOf(expr.type)) return objectPattern(pattern, expr, mutable, locals);
+      if (stepOf(expr.type)) return generators.stepPattern(pattern, expr, locals, (name, value) => bindTarget(name, value, mutable, locals));
       fail(pattern, 'object destructuring requires a record value');
     }
     if (tupleOf(expr.type)) return tuplePattern(pattern, expr, mutable, locals);
     if (elementOf(expr.type)) return arrayPattern({ name: pattern }, expr, mutable, locals);
     if (expr.type === 'match' && !mutable) return matchPattern(pattern, expr, locals);
+    if (generatorParts(expr.type)?.async === false) return arrayPattern({ name: pattern }, generators.takeValues(pattern, expr), mutable, locals);
     fail(pattern, 'array destructuring requires an array or tuple value');
   }
   // One target of a pattern: a name (a local of its checked type) or a nested pattern.
@@ -21778,11 +21835,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return arrayPattern(decl, expr, mutable, locals);
       }
       if (ts.isArrayBindingPattern(decl.name) && tupleOf(expr.type)) return tuplePattern(decl.name, expr, mutable, locals);
+      if (ts.isArrayBindingPattern(decl.name) && generatorParts(expr.type)?.async === false) return destructure(decl.name, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name) && expr.type === 'match' && !mutable) return matchPattern(decl.name, expr, locals);
       if (ts.isObjectBindingPattern(decl.name) && recordOf(expr.type) && !tupleOf(expr.type)) {
         return objectPattern(decl.name, expr, mutable, locals);
       }
       if (ts.isObjectBindingPattern(decl.name) && expr.type === 'error') return errorPattern(decl.name, expr, mutable, locals);
+      if (ts.isObjectBindingPattern(decl.name) && stepOf(expr.type)) return destructure(decl.name, expr, mutable, locals);
       if (ts.isObjectBindingPattern(decl.name) && expr.type === 'host<readresult>') return readResultPattern(decl.name, expr, mutable, locals);
       if (ts.isObjectBindingPattern(decl.name) && expr.type === 'host<cryptokeypair>') return keyPairPattern(decl.name, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name)) {
@@ -22257,6 +22316,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.EqualsToken) writeLocals.set(update.right, locals);
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.CommaToken) {
       return [...updateIr(update.left, locals, statement), ...updateIr(update.right, locals, statement)];
+    }
+    if (ts.isCallExpression(update)) {
+      // `log(cache[key] ??= value)`: the assignment first, then the call reading the entry.
+      const settled = settleLogical(update, locals);
+      if (settled.length) return [...settled, ...updateIr(update, locals, statement)];
     }
     const chained = optionalChange(update, locals, statement);
     if (chained) return chained;
@@ -23326,7 +23390,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (ts.isNonNullExpression(current)) current = current.expression;
       else if ((ts.isAsExpression(current) || ts.isTypeAssertionExpression(current))
           && valueType(checker.getTypeAtLocation(current)) === 'error') current = current.expression;
-      else return ts.isPropertyAccessExpression(current) && ['cause', 'error', 'suppressed'].includes(current.name.text)
+      else return ts.isPropertyAccessExpression(current) && (['cause', 'error', 'suppressed'].includes(current.name.text)
+          // `(result.reason as Error).message` of an allSettled result.
+          || current.name.text === 'reason' && libraryResult(typeAt(current.expression), 'PromiseRejectedResult'))
         || reasonLocal(current, locals)?.reason ? current : stripParens(node);
     }
   }
@@ -25610,7 +25676,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     // Function-typed parameters spell the parameters they change, known only now.
     for (const { binding, implementation } of implementations) {
-      if (!binding || binding.generic || !binding.params.some(hasFn)) continue;
+      if (!binding || binding.generic || binding.declaredParams || !binding.params.some(hasFn)) continue;
       const params = signatureOf(implementation).params;
       binding.params.forEach((type, index) => {
         if (hasFn(type)) binding.params[index] = params[index];
@@ -26652,11 +26718,48 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: result, ir: constantOf(test) === true ? assigned : { kind: 'conditional', test, yes: assigned, no: view(read) } };
   }
 
+  // The expression `node` evaluates before anything else that could run code or change a value:
+  // operands, receivers and first arguments, past literals and the names of functions.
+  function firstEvaluated(node) {
+    const inert = item => ts.isStringLiteralLike(item) || ts.isNumericLiteral(item)
+      || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(item.kind);
+    // A function no assignment replaces: a declaration or `const`, a built-in, or a method of one.
+    const stable = callee => {
+      while (ts.isPropertyAccessExpression(callee) && !q(callee)) callee = callee.expression;
+      const declaration = ts.isIdentifier(callee) && checker.getSymbolAtLocation(callee)?.valueDeclaration;
+      return Boolean(declaration) && (ts.isFunctionDeclaration(declaration) || builtin(callee)
+        || ts.isVariableDeclaration(declaration) && Boolean(declaration.parent.flags & ts.NodeFlags.Const));
+    };
+    for (;;) {
+      if (ts.isParenthesizedExpression(node) || ts.isAwaitExpression(node) || ts.isNonNullExpression(node)
+          || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression;
+      else if (ts.isBinaryExpression(node) && !ts.isAssignmentOperator(node.operatorToken.kind)) {
+        node = inert(node.left) ? node.right : node.left;
+      } else if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !q(node)) node = node.expression;
+      else if (ts.isPrefixUnaryExpression(node) && node.operator !== K.PlusPlusToken && node.operator !== K.MinusMinusToken) node = node.operand;
+      else if (ts.isTemplateExpression(node)) node = node.templateSpans[0].expression;
+      else if (ts.isCallExpression(node) && !q(node)) {
+        const callee = stripParens(node.expression);
+        const argument = node.arguments.find(item => !inert(item));
+        if (stable(callee)) {
+          if (!argument || ts.isSpreadElement(argument)) return node;
+          node = argument;
+        } else if (ts.isPropertyAccessExpression(callee) && !q(callee)) node = callee.expression;
+        else return node;
+      } else return node;
+    }
+  }
+
   // The statements of every settled `??=` an expression starts from (`(o.f ??= v)[k]`).
   function settleLogical(node, locals) {
     // (`await (x ??= v)` evaluates the assignment first.)
     let inner = node;
     while (ts.isParenthesizedExpression(inner) || ts.isAwaitExpression(inner)) inner = inner.expression;
+    // (So does one of an entry or a field that is the first thing the expression evaluates:
+    // `String(memo[key] ??= 4)`.)
+    const first = firstEvaluated(inner);
+    if (first !== inner && ts.isBinaryExpression(first) && LOGICAL_ASSIGNMENTS.has(first.operatorToken.kind)
+        && !ts.isIdentifier(stripParens(first.left))) inner = first;
     // (An assignment that may write another place than a second read of its target reads is not
     // settled: a field's is then an expression of its own, and others fail. A dictionary key
     // that runs code is read once, into a local.)
@@ -30800,6 +30903,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (changes) changingParams.add(checker.getSymbolAtLocation(param.name));
       return changes ? { name: binding.name, type: binding.type, mutable: true } : { name: binding.name, type: binding.type };
     });
+    // Parameters of the declared signature the function does not name (`__` names are ignored).
+    params.push(...(fn.extra ?? []).map((type, index) => ({ name: `__tsr_unused${index}`, type })));
     if (fn.thisType) params.unshift({ name: 'this', type: fn.thisType });
     // A parameter the body assigns (JavaScript parameters are locals) is copied into a mutable
     // local of the same name.

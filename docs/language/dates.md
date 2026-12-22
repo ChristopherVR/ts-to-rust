@@ -41,6 +41,8 @@ The numeric offset uses the actual instant. For the name only, [V8 maps instants
 
 `toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` accept a locale string or an array of locale strings, or no locale for [the default locale](#the-default-locale). A literal or an expression whose TypeScript type is a finite union of string literals is resolved at conversion; a `string`, `string[]` or missing locale is [resolved at run time](numbers.md#locales-known-only-at-run-time). Node supplies the possible formats at conversion. At run time the program evaluates all locale expressions once, in order, then selects the first available locale.
 
+Options can also be a `const` annotated `Intl.DateTimeFormatOptions` whose values are literals, passed as options or spread into them (see [numbers](numbers.md)).
+
 ```ts
 function display(d: Date, preferred: 'zz-ZZ' | 'de-DE', fallback: 'fr-CA' | 'ja-JP') {
   return d.toLocaleDateString([preferred, fallback], { dateStyle: 'full', timeZone: 'UTC' });

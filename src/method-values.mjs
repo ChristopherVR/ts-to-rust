@@ -549,6 +549,18 @@ function promiseCallback(context, node, symbol, declarations) {
     const value = strip(declarations[0].initializer);
     if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) fn = value;
   }
+  // Or a function value the program holds in a parameter or a const (`then(task)`): the same
+  // value is read when the callback runs, as nothing assigns the name again.
+  if (!fn && !scheduled && declarations.length === 1 && heldFunction(context, node, declarations[0])) {
+    const signatures = context.checker.getTypeAtLocation(node).getCallSignatures();
+    const supplied = contextualCount(context, node);
+    if (signatures.length !== 1 || signatures[0].typeParameters?.length || supplied === undefined
+        || signatures[0].getDeclaration?.()?.parameters.some(parameter => parameter.dotDotDotToken)) return false;
+    const names = signatures[0].parameters.slice(0, supplied).map(() => context.fresh());
+    context.list.push({ start: node.getStart(context.file), end: node.end,
+      text: `(${names.join(', ')}) => ${node.text}(${names.join(', ')})` });
+    return true;
+  }
   if (!fn || fn.asteriskToken || fn.typeParameters?.length || ownParameters(fn).some(parameter => parameter.dotDotDotToken)) return false;
   const supplied = scheduled ? 0 : contextualCount(context, node);
   if (supplied === undefined) return false;
@@ -565,6 +577,14 @@ function promiseCallback(context, node, symbol, declarations) {
   context.list.push({ start: node.getStart(context.file), end: node.end,
     text: scheduled ? `() => { ${node.text}(); }` : `(${typed.join(', ')}) => ${node.text}(${names.join(', ')})` });
   return true;
+}
+
+// A parameter, or a const declared before `node`, of the file being rewritten.
+function heldFunction(context, node, declaration) {
+  if (declaration.getSourceFile() !== context.file) return false;
+  if (ts.isParameter(declaration)) return ts.isIdentifier(declaration.name) && !declaration.questionToken && !declaration.initializer;
+  return ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)
+    && Boolean(declaration.parent.flags & ts.NodeFlags.Const) && declaration.end < node.getStart(context.file);
 }
 
 // A class's method (or a field holding a function expression) passed without its object to a

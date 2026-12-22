@@ -7,6 +7,7 @@
 // of what they capture, which is exact only when nothing changes those locals, so captures of
 // locals that change anywhere in the enclosing function fail closed.
 import ts from 'typescript';
+import { DYN } from './dynamic.mjs';
 import { createAnyCallbacks } from './any-callbacks.mjs';
 
 const K = ts.SyntaxKind;
@@ -521,6 +522,18 @@ export function createPromiseLowering(ctx) {
     return written;
   }
 
+  // Whether the function being lowered assigns a local's name again (`x = ...`, `x++`), rather
+  // than only changing what it holds.
+  function assignedAgain(symbol) {
+    let written = false;
+    (function scan(node) {
+      if (written) return;
+      if (ts.isIdentifier(node) && ctx.referenced(node) === symbol && ts.isAssignmentTarget(node)) written = true;
+      ts.forEachChild(node, scan);
+    })(ctx.currentFunction());
+    return written;
+  }
+
   // A `for (let i = ...; ...; i++)` variable captured in the loop's body: each iteration has
   // its own binding (the update changes the next iteration's), so a copy taken in the body is
   // exact when the body does not change it.
@@ -552,17 +565,20 @@ export function createPromiseLowering(ctx) {
             ctx.failShared(node, ctx.shareableKind(local.type), `${what} cannot capture the borrowed bytes ${node.text}`);
           }
           // Stored closures (including iterator methods) share reassigned locals via cells.
-          const reassigned = !local.cell && local.mutable && changes(symbol, local) && !iterationBinding(symbol, local, fnNode);
-          const shared = ctx.sharedHandle(local.type) || local.type.startsWith('class<') || ctx.sharedRecord(local.type);
-          if (reassigned || ctx.pushedArrays().has(symbol) && !shared) {
-            // A collection changed in place (not assigned again) is shared by every closure as
-            // a handle; a reassigned variable is not.
+          const reassigned = !local.cell && local.mutable && assignedAgain(symbol) && !iterationBinding(symbol, local, fnNode);
+          // A value changed in place (not assigned again) is seen by every closure where it is
+          // held by a handle (a dynamic object or array is one); else its kind must become one.
+          const changed = ctx.pushedArrays().has(symbol) || !local.cell && local.mutable && changes(symbol, local);
+          const shared = ctx.sharedHandle(local.type) || local.type.startsWith('class<') || ctx.sharedRecord(local.type)
+            || (ctx.definedOf(local.type) ?? local.type) === DYN;
+          if (reassigned || changed && !shared && !iterationBinding(symbol, local, fnNode)) {
             const kind = !reassigned ? ctx.shareableKind(local.type) : undefined;
             ctx.failShared(node, kind, `${what} cannot capture ${node.text}, which changes (JavaScript would share the variable)`);
           }
           // (The streams runtime's chunk parameters hold chunks it owns; see `streamsRuntimeCall`.)
-          if (local.parameter && ctx.isComposite(local.type) && !isAsync(ctx.currentFunction()) && !streamsRuntime(fnNode)) {
-            fail(node, `${what} cannot capture the parameter ${node.text}: its caller may change it later`);
+          if (local.parameter && ctx.isComposite(local.type) && !ctx.sharedRecord(local.type) && !isAsync(ctx.currentFunction()) && !streamsRuntime(fnNode)) {
+            // Held by a shared handle, the callback and the caller see the same object.
+            ctx.failShared(node, ctx.shareableKind(local.type), `${what} cannot capture the parameter ${node.text}: its caller may change it later`);
           }
         }
       }
@@ -581,7 +597,8 @@ export function createPromiseLowering(ctx) {
       if (ctx.namespaceArgument(arg)) continue;
       const type = ctx.valueType(ctx.typeAt(arg));
       // An async function owns a copy of its Uint8Array arguments too.
-      if (!type || !ctx.isComposite(type) && type !== 'bytes') continue;
+      // (An object whose fields change is held by a handle: the call shares it.)
+      if (!type || !ctx.isComposite(type) && type !== 'bytes' || ctx.sharedRecord(type)) continue;
       let base = ctx.stripParens(arg);
       while (ts.isNonNullExpression(base) || ts.isAsExpression(base)) base = ctx.stripParens(base.expression);
       if (ts.isPropertyAccessExpression(base) || ts.isElementAccessExpression(base)) {
@@ -1547,7 +1564,12 @@ export function createPromiseLowering(ctx) {
       if (promisedOf(value.type)) return value;
       const settled = settleUnion(value, node, false);
       if (settled) return settled;
-      const type = valueType(ctx.typeAt(node));
+      let type = valueType(ctx.typeAt(node));
+      // Where a promise of a wider value is expected (`Promise<unknown>`, a union), this new
+      // promise holds the wider type: TypeScript infers the argument's own type.
+      const expected = !node.typeArguments && checker.getContextualType(node);
+      const wider = expected && promisedOf(valueType(expected));
+      if (wider && wider !== promisedOf(type) && (wider === 'dyn' || ctx.unionAt(wider))) type = `promise<${wider}>`;
       if (!type) fail(node, 'unsupported promise type');
       if (promisedOf(type) === 'void') return { type, ir: { kind: 'promiseof', value: voidArgument(value) ?? { kind: 'void' } } };
       return { type, ir: { kind: 'promiseof', value: ctx.coerce(ctx.owned(value, arg), promisedOf(type), arg) } };
@@ -1834,7 +1856,9 @@ export function createPromiseLowering(ctx) {
     // A dynamic value is data: it holds no promise, and no thenable where the program defines none.
     if (value?.type === 'dyn' && !definesThen()) return value;
     // Nor does a primitive an `unknown` parameter was given in this copy of the function.
-    if (['f64', 'text', 'bool', 'bigint'].includes(value?.type)) return value;
+    if (['f64', 'text', 'bool', 'bigint', 'symbol'].includes(value?.type)) return value;
+    // (An `unknown` given `null` or `undefined` is still an `unknown`, which holds which it was.)
+    if (value?.type === 'undefined') return { type: 'dyn', ir: ctx.coerce(value, 'dyn', node) };
     if (!promisedOf(value?.type)) fail(node, 'awaiting a thenable that is not a Promise is unsupported');
     return value;
   }

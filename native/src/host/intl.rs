@@ -274,6 +274,35 @@ pub mod __tsr_host_intl {
         out
     }
 
+    /// The spec of a currency in a locale's table: the layouts (separated by U+0012), then after
+    /// U+0013 `code U+0014 layout U+0014 symbol` entries separated by U+0015. A code with no
+    /// entry is its own symbol in the first layout.
+    pub fn currency_table_spec(table: &[u16], code: &[u16]) -> Vec<u16> {
+        let code: Vec<u16> = code.iter().map(|unit| upper_letter(*unit)).collect();
+        let mut sections = table.split(|unit| *unit == 0x13);
+        let layouts = sections.next().unwrap_or_default();
+        let entry = sections
+            .next()
+            .unwrap_or_default()
+            .split(|unit| *unit == 0x15)
+            .find_map(|entry| {
+                let mut fields = entry.split(|unit| *unit == 0x14);
+                (fields.next()? == code.as_slice()).then(|| {
+                    let layout = fields.next().unwrap_or_default().iter().fold(0, |n, unit| {
+                        n * 10 + usize::from(unit.saturating_sub(u16::from(b'0')))
+                    });
+                    (layout, fields.next().unwrap_or_default())
+                })
+            });
+        let (layout, symbol) = entry.unwrap_or((0, &code));
+        let template = layouts.split(|unit| *unit == 0x12).nth(layout);
+        template
+            .unwrap_or_default()
+            .split(|unit| *unit == 0x11)
+            .collect::<Vec<_>>()
+            .join(symbol)
+    }
+
     /// A copy of a program's strings, made where they are passed.
     pub fn copied_texts(texts: Vec<Vec<u16>>) -> Vec<Vec<u16>> {
         texts

@@ -23,7 +23,7 @@ The generator's body is a Rust `async` block, whose state machine is the generat
 
 ## The iteration protocol
 
-- `iterator.next()` and `iterator.next(value)` give an iterator result. Where the iterator returns nothing and its values are defined, the result is an optional value in Rust (`None` once done); otherwise it is a `__tsr_gen::Step<T, R>` (`Yield(value)` or `Done(value)`).
+- `iterator.next()` and `iterator.next(value)` give an iterator result, a `__tsr_gen::Step<T, R>` in Rust (`Yield(value)` or `Done(value)`). It reads through `done` and `value` (also destructured, `const { value, done } = it.next()`), and `console.log` shows it as `{ value, done }`. Printing one fails at conversion in a program that also writes a result literal in another property order than `value`, `done`.
 - `result.done` reads as in JavaScript. `result.value` can hold different yield and return types when the compiler supports their union, such as `number | string`. Reading `it.next().value` advances the iterator once. For other combinations, narrow the result by checking `done` first.
 - `iterator.return(value)` completes a suspended generator through its `finally` blocks (a `finally` block may yield, which leaves it suspended and gives `{ value, done: false }`, or return, which overrides the value); before the generator starts, or once it is done, it gives `{ value, done: true }` without running anything.
 - `iterator.throw(error)` throws `error` at the `yield` the generator is suspended at, where a `catch` may handle it; before the generator starts or once it is done, it throws `error` to the caller.
@@ -57,6 +57,7 @@ For `IterableIterator<T, TReturn, TNext>`, `next()` can take one optional or def
 ## Other uses of iterators
 
 - `[...iterator]`, `Array.from(iterator)` and `new Set(iterator)` run the iterator to its end (they ignore what it returns).
+- `const [a, b] = iterator` takes the values the pattern needs and then calls `return()`, unless the iterator was done first; a rest element takes them all. A default in such a pattern must not call or change anything, since JavaScript evaluates it between two steps.
 - `Array.from(iterator, mapper)` calls the mapper with each yielded value and its zero-based index before requesting the next value. A throwing mapper closes the iterator, including a generator's `finally` blocks. An error thrown by `next()` propagates without calling `return()`.
 - An `Iterable<T>` parameter accepts generators, arrays, Maps, Sets and objects with a `[Symbol.iterator]()` method. Each iteration of it starts from the beginning, as in JavaScript: an array, Map or Set gives a new iterator (over a copy where nothing changes the collection, else reading it live), and an object's `[Symbol.iterator]()` is called each time. A generator or other iterator passed as an `Iterable<T>` is its own iterator.
 - `map[Symbol.iterator]()`, `yield* map` and `for await (const pair of map)` iterate key-value pairs. The same operations on a Set iterate its values.
