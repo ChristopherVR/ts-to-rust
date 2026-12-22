@@ -1290,15 +1290,17 @@ impl<'m> Emitter<'m> {
                 return invalid("module binding conflicts with the function value helper");
             }
             // Without classes no closure captures objects: the environment is empty.
-            let [environment, copy, weak, weaken, upgrade] = if self.class_order.is_empty() {
-                ["()", "()", "()", "()", "*__environment"]
+            let [environment, copy, weak, weaken, pattern, upgrade] = if self.class_order.is_empty()
+            {
+                ["()", "()", "()", "()", "()", "()"]
             } else {
                 [
                     "super::__tsr_object::Env",
                     "self.1.clone()",
                     "super::__tsr_object::WeakEnv",
                     "self.1.downgrade()",
-                    "__environment.upgrade()",
+                    "environment",
+                    "environment.upgrade()",
                 ]
             };
             let default = if self.class_order.is_empty() {
@@ -1316,6 +1318,7 @@ impl<'m> Emitter<'m> {
                 &FUNC_MODULE
                     .replace("__TSR_MODULE_CONSTRUCTOR", constructor)
                     .replace("__TSR_ENV_WEAKEN", weaken)
+                    .replace("__TSR_ENV_PATTERN", pattern)
                     .replace("__TSR_ENV_UPGRADE", upgrade)
                     .replace("__TSR_WEAK_ENV", weak)
                     .replace("__TSR_ENV_CLONE", copy)
@@ -12106,7 +12109,7 @@ __TSR_MODULE_CONSTRUCTOR        /// The slot a closure that refers to itself rea
         /// The function value from its slot, read by its own closure (which runs only while it
         /// is alive), with its environment: the value may be kept past the call.
         pub fn from_slot(slot: &Slot<F>) -> Self {
-            let (function, __environment) = slot.get().expect(\"a slot is filled before its function runs\");
+            let (function, __TSR_ENV_PATTERN) = slot.get().expect(\"a slot is filled before its function runs\");
             let function = function.upgrade().expect(\"a function value runs while it is alive\");
             Self(function, __TSR_ENV_UPGRADE, 0)
         }
