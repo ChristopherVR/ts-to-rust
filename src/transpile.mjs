@@ -3024,8 +3024,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // `undefined` result panics).
     if (value.type === 'optionaltext' && target === 'text' && node && isJsonText(node)) return { kind: 'unwrap', value: value.ir };
     const ownedFn = funcOf(target) ? target : funcOf(definedOf(target)) ? definedOf(target) : undefined;
-    const discarding = discardingResult(value, ownedFn ? fnFromFunc(ownedFn) : definedOf(target) ?? target);
-    if (discarding) return coerce(discarding, target, node);
+    const adapted = adaptedResult(value, ownedFn ? fnFromFunc(ownedFn) : definedOf(target) ?? target);
+    if (adapted) return coerce(adapted, target, node);
     if (funcOf(value.type)) {
       const handler = ownedFn ?? unionAt(target)?.members.find(funcOf);
       if (handler && handler !== value.type) {
@@ -13760,7 +13760,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // async block owning copies of what it captures, as for an async callback.
     // Where the function type returns nothing (`() => void`), the promise is discarded, as
     // the caller of the function discards it.
-    if (async && !fnNode.asteriskToken && !promisedOf(signature.result) && signature.result !== 'void') {
+    if (async && !fnNode.asteriskToken && !promisedOf(definedOf(signature.result) ?? signature.result) && signature.result !== 'void') {
       fail(fnNode, 'async function values are unsupported (async arrows are supported as callbacks)');
     }
     if (fnNode.typeParameters?.length) fail(fnNode, 'generic closures are unsupported');
@@ -25101,15 +25101,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // A module function used where the function type returns nothing (`onDone(save)` of an async
-  // `save`): a function calling it and dropping what it returns. (Each use of a module function
-  // as a value is a new function value.)
-  function discardingResult(value, target) {
+  // `save`), or maybe nothing (`() => void | Promise<void>`): a function calling it and dropping,
+  // or wrapping, what it returns. (Each use of a module function as a value is a new function
+  // value.)
+  function adaptedResult(value, target) {
     const to = fnOf(target), from = value.ir?.kind === 'fnref' && fnOf(value.type);
-    if (!to || !from || to.result !== 'void' || from.result === 'void'
+    if (!to || !from || to.result === from.result
         || to.params.join(';') !== from.params.join(';') || to.params.some(param => param.startsWith('mut<'))) return undefined;
+    const wraps = definedOf(to.result) === from.result;
+    if (!wraps && (to.result !== 'void' || from.result === 'void')) return undefined;
     const names = to.params.map((_, index) => '__tsr_arg' + index);
     const call = { kind: 'call', name: value.ir.name, args: names.map(name => ({ kind: 'variable', name })) };
-    return { type: target, ir: { kind: 'closure', type: target, params: names.map(name => ({ name })), body: [{ kind: 'expr', value: call }] } };
+    const body = wraps ? [{ kind: 'return', value: { kind: 'some', value: call } }] : [{ kind: 'expr', value: call }];
+    return { type: target, ir: { kind: 'closure', type: target, params: names.map(name => ({ name })), body } };
   }
 
   // `throw f` or a rejection with `f`, a function value. The error holds the function: `typeof`

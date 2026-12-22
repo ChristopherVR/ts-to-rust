@@ -1883,6 +1883,12 @@ export function createPromiseLowering(ctx) {
       if (!type) fail(fnNode, 'unsupported async callback result');
       return [{ kind: 'expr', value: ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, type, [], false)) }];
     }
+    // `() => void | Promise<void>`: the function always returns its promise.
+    const optional = ctx.definedOf(result);
+    if (promisedOf(optional)) {
+      const value = ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, optional, [], false));
+      return [{ kind: 'return', value: { kind: 'some', value } }];
+    }
     if (!promisedOf(result)) fail(fnNode, 'an async callback must be used where a Promise is expected');
     return [{ kind: 'return', value: ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, result, [], false)) }];
   }

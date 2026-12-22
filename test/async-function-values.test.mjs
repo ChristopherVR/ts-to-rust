@@ -81,3 +81,30 @@ function* naturals(): Generator<number> { let n = 0; while (true) yield n++; }
 export function taken(): string { return [...take(4, naturals())].join(); }
 `, ['locked', 'taken']);
 });
+
+// `void | Promise<void>` handlers: an async function returns its promise, a synchronous one
+// nothing.
+test('async functions stand where a function returning maybe a promise is expected', async t => {
+  await compareAwaited(t, `
+type Handler = () => void | Promise<void>;
+export async function handlers(): Promise<string> {
+  let out = '';
+  const handlers: Handler[] = [() => { out += 's'; }, async () => { await null; out += 'a'; }];
+  for (const h of handlers) await h();
+  return out;
+}
+type Saver = (s: string) => void | Promise<void>;
+async function save(s: string): Promise<void> { await null; }
+export async function optionalResults(): Promise<string> {
+  let out = '';
+  const handlers: Saver[] = [s => { out += s; }, async s => { await null; out += s + 'a'; }];
+  handlers.push(save);
+  for (const h of handlers) { const r = h('x'); out += r === undefined ? 'u' : 'p'; await r; out += '.'; }
+  let order = '';
+  const p = (async () => { for (const h of handlers) await h('y'); order += 'done'; })();
+  queueMicrotask(() => order += '1');
+  await p;
+  return out + order;
+}
+`, ['handlers', 'optionalResults']);
+});
