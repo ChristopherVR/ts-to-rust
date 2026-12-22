@@ -503,7 +503,11 @@ impl Emitter<'_> {
                 let mut fields = Vec::new();
                 for item in order {
                     let ir = item.ir.as_deref().unwrap_or(&item.field);
-                    let names = [Some((item.field.as_str(), ir)), item.rank.as_deref().map(|rank| (rank, rank)), item.presence.as_deref().map(|bit| (bit, bit))];
+                    let names = [
+                        Some((item.field.as_str(), ir)),
+                        item.rank.as_deref().map(|rank| (rank, rank)),
+                        item.presence.as_deref().map(|bit| (bit, bit)),
+                    ];
                     for (name, member) in names.into_iter().flatten() {
                         if fields.iter().any(|(known, _, _)| known == name) {
                             continue;
@@ -518,7 +522,9 @@ impl Emitter<'_> {
                         } else {
                             format!("o.ref_{rust}().clone()")
                         };
-                        body.push_str(&format!("    let __tsr_own_{rust} = __tsr_record.with(|o| {copy});\n"));
+                        body.push_str(&format!(
+                            "    let __tsr_own_{rust} = __tsr_record.with(|o| {copy});\n"
+                        ));
                         fields.push((name.to_owned(), rust, ty));
                     }
                 }
@@ -526,7 +532,11 @@ impl Emitter<'_> {
             }
         };
         // Where a field of the value being shown is read from.
-        let prefix = if shared.is_some() { "__tsr_own_" } else { "__tsr_record." };
+        let prefix = if shared.is_some() {
+            "__tsr_own_"
+        } else {
+            "__tsr_record."
+        };
         let ranked = order.iter().any(|item| item.rank.is_some());
         for item in order {
             let Some((_, rust, field_ty)) = fields.iter().find(|(name, _, _)| *name == item.field)

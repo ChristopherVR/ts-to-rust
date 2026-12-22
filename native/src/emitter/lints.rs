@@ -70,14 +70,26 @@ fn shapes(item: &str) -> Vec<&'static str> {
     if item.contains("::NAN") {
         lints.push("invalid_nan_comparisons");
     }
-    let boolean = ["return true", "return false", " = true;", " = false;", "{ true }", "{ false }"];
+    let boolean = [
+        "return true",
+        "return false",
+        " = true;",
+        " = false;",
+        "{ true }",
+        "{ false }",
+    ];
     let lines: Vec<&str> = item.lines().map(str::trim).collect();
     let tail = lines.iter().any(|line| matches!(*line, "true" | "false"));
     if item.contains("if ") && (tail || boolean.iter().any(|shape| item.contains(shape))) {
         lints.extend(["clippy::needless_bool", "clippy::needless_bool_assign"]);
     }
     // `!(a < b)` differs from `a >= b` for NaN.
-    if item.contains("!(") && (item.contains(" < ") || item.contains(" > ") || item.contains(" <= ") || item.contains(" >= ")) {
+    if item.contains("!(")
+        && (item.contains(" < ")
+            || item.contains(" > ")
+            || item.contains(" <= ")
+            || item.contains(" >= "))
+    {
         lints.push("clippy::neg_cmp_op_on_partial_ord");
     }
     if (item.contains("loop {") || item.contains("while ") || item.contains("for "))

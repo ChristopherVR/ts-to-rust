@@ -191,9 +191,7 @@ impl Emitter<'_> {
             JsonShape::Opt { v, .. }
             | JsonShape::Array { v }
             | JsonShape::Dict { v }
-            | JsonShape::Shared { v } => {
-                self.json_dynamic(v, seen)?
-            }
+            | JsonShape::Shared { v } => self.json_dynamic(v, seen)?,
             JsonShape::Union { members, .. } => {
                 let mut any = false;
                 for member in members {
@@ -515,10 +513,15 @@ impl Emitter<'_> {
                     let (ty, rust, _) = self.class_field(root, ir)?;
                     Ok((item.field.clone(), rust, ty))
                 })
-                .chain(order.iter().filter_map(|item| item.rank.as_deref()).map(|rank| {
-                    let (ty, rust, _) = self.class_field(root, rank)?;
-                    Ok((rank.to_owned(), rust, ty))
-                }))
+                .chain(
+                    order
+                        .iter()
+                        .filter_map(|item| item.rank.as_deref())
+                        .map(|rank| {
+                            let (ty, rust, _) = self.class_field(root, rank)?;
+                            Ok((rank.to_owned(), rust, ty))
+                        }),
+                )
                 .collect::<Result<Vec<_>>>()?,
             None => self.json_fields(ty)?,
         };

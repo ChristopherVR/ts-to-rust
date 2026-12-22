@@ -753,8 +753,7 @@ impl Emitter<'_> {
                             Some(JsonShape::Union { members, .. }) => members.get(index),
                             _ => None,
                         };
-                        let boxed =
-                            self.boxed(&item, member, false, depth + 1, member_shape)?;
+                        let boxed = self.boxed(&item, member, false, depth + 1, member_shape)?;
                         arms.push(format!(
                             "{}::{variant}({item}) => {boxed}",
                             super::union_path(ty)
