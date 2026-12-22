@@ -43,7 +43,17 @@ export function createClassSerialization({ checker, classes, classOf, classByTyp
     return found.sort((a, b) => b.depth - a.depth);
   }
 
+  // An object standing for a class (src/constructor-values.mjs): JavaScript sees a function.
+  const standsForClass = info => {
+    for (let current = info; current; current = current.base) if (/^__tsr_Ctor/u.test(current.tsName ?? current.name)) return true;
+    return false;
+  };
   function staticClass(tsType, irType, node) {
+    const info = namedClass(tsType, irType, node);
+    if (standsForClass(info)) fail(node, 'JSON.stringify of an object holding class instances is unsupported (a class is a function)');
+    return info;
+  }
+  function namedClass(tsType, irType, node) {
     const present = checker.getNonNullableType(tsType);
     const info = classByType(present, node);
     if (info && info.root.name === classOf(irType)) return info;
@@ -171,7 +181,7 @@ export function createClassSerialization({ checker, classes, classOf, classByTyp
     }
     if (classOf(irType)) return call(viewFunction(staticClass(tsType, irType, node), node, active), [ir]);
     if (holds(irType)) {
-      if (!elementOf(irType)) fail(node, 'JSON.stringify of a record or other value holding class instances is unsupported');
+      if (!elementOf(irType)) fail(node, 'JSON.stringify of an object holding class instances is unsupported');
       return call(listFunction(checker.getNonNullableType(tsType), irType, node, active), [ir]);
     }
     const primitive = type => ['f64', 'text', 'bool'].includes(type);

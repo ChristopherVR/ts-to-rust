@@ -31,8 +31,22 @@ test('class expressions used where they stand', async t => {
   await compareStrings(t, SOURCE, ['getter', 'captures', 'looped', 'moduleLevel']);
 });
 
+const STATICS = `
+const log: string[] = [];
+function note(text: string): string { log.push(text); return text; }
+export function eachRun(): string {
+  const first = new (class { static x = note("s"); y = log.length; })().y;
+  const second = new (class { static x = note("t"); y = log.length; })().y;
+  return [first, second, log.join()].join(" ");
+}
+`;
+
+test('class expressions with statics run their initializers where they are evaluated', async t => {
+  await compareStrings(t, STATICS, ['eachRun']);
+});
+
 test('class expressions that would move observably still fail', async t => {
   await rejects(t, [
-    ['a static member', 'const log: string[] = [];\nexport function f(): number { return new (class { static x = log.push("s"); y = 1; })().y; }', /unsupported/u],
+    ['a static member after a call', 'const log: string[] = [];\nfunction both(a: number, b: number): number { return a + b; }\nexport function f(): number { return both(log.push("a"), new (class { static x = log.push("s"); y = 1; })().y); }', /unsupported/u],
   ]);
 });

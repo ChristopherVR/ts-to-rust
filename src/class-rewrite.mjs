@@ -7,7 +7,7 @@
 // compile time from the source as written (src/const-eval.mjs), so decorators run there.
 import { resolve } from 'node:path';
 import ts from 'typescript';
-import { lowerClassExpressions } from './class-expressions.mjs';
+import { annotateLookalikes, lowerClassExpressions } from './class-expressions.mjs';
 import { setEvaluatedTexts } from './const-eval.mjs';
 import { lowerDecorators, lowerLocalDecorators } from './decorators.mjs';
 import { lowerMixins } from './mixins.mjs';
@@ -787,7 +787,7 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   }
   // Class expressions used where they stand are declared before their statements
   // (src/class-expressions.mjs).
-  if (classValues && lowerClassExpressions({ checker, files, edits, fresh, classNames })) {
+  if (classValues && (lowerClassExpressions({ checker, files, edits, fresh, classNames }) || annotateLookalikes({ checker, files, edits }))) {
     // The modules loading at compile time build the same classes by the same names.
     const sources = new Map(originals ?? [...files].map(file => [file.fileName, file.text]));
     for (const [file, list] of edits) {

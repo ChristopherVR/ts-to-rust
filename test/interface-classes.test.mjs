@@ -1,0 +1,109 @@
+// Interfaces with data members implemented by classes (the values are the instances themselves),
+// classes given for constructor types of interfaces, and class expressions held in constants,
+// arrays and object literals, compared with Node.js.
+import { test } from 'node:test';
+import { compareStrings } from './support/compare.mjs';
+
+const IMPLEMENTED = `
+interface Named { name: string; readonly tag: string; write(values: number[]): string; }
+interface Counted { count: number; }
+class Csv implements Named, Counted {
+  name = "csv";
+  readonly tag = "c";
+  count = 0;
+  write(values: number[]): string { this.count++; return values.join(","); }
+}
+class Pipe implements Named {
+  name = "pipe";
+  readonly tag = "p";
+  write(values: number[]): string { return values.join("|"); }
+}
+class Quoted extends Csv {
+  override write(values: number[]): string { return "'" + super.write(values) + "'"; }
+}
+function rename(item: Named, name: string): void { item.name = name; }
+function describe(item: Named): string {
+  if (item instanceof Quoted) return "quoted " + item.count;
+  return item.tag + " " + item.name;
+}
+export function aliasing(): string {
+  const csv = new Csv();
+  const all: Named[] = [csv, new Pipe(), new Quoted()];
+  const first: Named = all[0]!;
+  rename(first, "renamed");
+  const out = all.map(item => item.name + ":" + item.write([1, 2])).join(" ");
+  return [out, csv.name, csv.count, first === csv, all.findIndex(item => item === csv), all.map(describe).join(";")].join(" / ");
+}
+export function counted(): string {
+  const csv = new Csv();
+  const counter: Counted = csv;
+  counter.count += 5;
+  csv.write([]);
+  return String(csv.count) + " " + counter.count;
+}
+`;
+
+const REGISTRY = `
+const log: string[] = [];
+function note(text: string): string { log.push(text); return text; }
+interface Greeter { greet(): string; }
+interface Serializer { name: string; write(values: number[]): string; }
+class Circle implements Greeter { greet(): string { return "circle"; } }
+class Square implements Greeter { greet(): string { return "square"; } }
+const greeters: Record<string, new () => Greeter> = { circle: Circle, square: Square };
+const serializers: Record<string, new () => Serializer> = {
+  csv: class implements Serializer { name = "csv"; write(values: number[]): string { return values.join(","); } },
+  pipe: class implements Serializer { name = "pipe"; write(values: number[]): string { return values.join("|"); } },
+};
+export function registry(): string {
+  const greeted = ["circle", "square"].map(key => new greeters[key]!().greet());
+  const written = Object.keys(serializers).map(key => {
+    const made = new serializers[key]!();
+    return made.name + ":" + made.write([1, 2, 3]);
+  });
+  return greeted.join() + " " + written.join(" ") + " " + serializers.csv!.name;
+}
+const made = [
+  class { static id = note("first"); greet(): string { return "a"; } },
+  class { static { note("block"); } greet(): string { return "b"; } },
+];
+export function inPlace(): string {
+  const table: Record<string, new () => Greeter> = { x: class implements Greeter { static n = note("table"); greet(): string { return "x"; } } };
+  const direct = new (class { static n = note("direct"); value = 5; })().value;
+  return [made.map(C => new C().greet()).join(), new table.x!().greet(), table.x!.name, direct, log.join()].join(" ");
+}
+export function lookalikes(): string {
+  class Base { kind(): string { return "base"; } }
+  const up = class extends Base { override kind(): string { return "up"; } };
+  return new up().kind() + new Base().kind();
+}
+`;
+
+const UNIONS = `
+class Circle { constructor(readonly r = 1) {} area(): number { return this.r; } get twice(): number { return this.r * 2; } }
+class Square { constructor(readonly r = 2) {} area(): number { return this.r * this.r; } get twice(): number { return this.r; } }
+const log: string[] = [];
+function pick(n: number): Circle | Square { log.push("pick" + n); return n > 0 ? new Circle(n) : new Square(-n); }
+export function computed(): string {
+  return [pick(2).area(), pick(-3).twice, pick(4).area() + pick(-1).area(), log.join()].join(" ");
+}
+export function chosen(): string {
+  const classes: (typeof Circle | typeof Square)[] = [Circle, Square];
+  const inferred = [Circle, Square];
+  const either = (n: number) => { const C = n > 0 ? Circle : Square; return new C(n).area(); };
+  return [classes.map(C => new C(3).area()).join(), inferred.map(C => new C(5).area()).join(), either(3), either(-3),
+    inferred[1] === Square, inferred.map(C => C.name).join()].join(" ");
+}
+`;
+
+test('interfaces with data members implemented by classes hold the instances', async t => {
+  await compareStrings(t, IMPLEMENTED, ['aliasing', 'counted']);
+});
+
+test('classes and class expressions for constructor types of interfaces', async t => {
+  await compareStrings(t, REGISTRY, ['registry', 'inPlace', 'lookalikes']);
+});
+
+test('members of computed unions of classes, and classes that look alike', async t => {
+  await compareStrings(t, UNIONS, ['computed', 'chosen']);
+});

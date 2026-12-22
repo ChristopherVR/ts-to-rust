@@ -228,7 +228,9 @@ export function createUnknownInstances({ checker, sourceFiles, builtin, isDynami
   // it would hold, as a dynamic value.
   const boxed = value => ({ kind: 'errorpart', value: { kind: 'errorobject', value }, part: 'data' });
   // (`class<Root>` of a module class's hierarchy, not an object type with identity.)
-  const compiled = type => classes().some(info => info.root.name === classOfType(type));
+  // Not an object standing for a class (src/constructor-values.mjs), which is a function.
+  const compiled = type => classes().some(info => info.root.name === classOfType(type)
+    && !/^__tsr_Ctor/u.test(info.root.tsName ?? info.root.name));
 
   function box(value, node) {
     const inner = definedOf(value.type);

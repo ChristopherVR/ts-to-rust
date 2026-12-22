@@ -463,7 +463,7 @@ export function f(): string {
 
 test('constructor values fail closed where they would differ', async t => {
   await rejects(t, [
-    ['classes TypeScript types as one another', 'class A {}\nclass B {}\nexport function f(): number { const list = [A, B]; return list.length; }',
+    ['classes TypeScript types as one another', 'class A {}\nclass B {}\nexport function f(): number { const list: (typeof A)[] = [A, B]; return list.length; }',
       /B is not A or a class extending it \(TypeScript can type classes that look alike as one another/u],
     ['class given to a built-in', 'class A {}\nexport function f(): string { return String(A); }',
       /converting the class A to a string gives its source text/u],

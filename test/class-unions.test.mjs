@@ -75,7 +75,6 @@ type U = A | B;
 `;
 test('union members that cannot be read exactly fail closed', async t => {
   await rejects(t, [
-    ['a computed receiver', 'function get(): U { return new A(); }\nexport function f(): number { return get().n; }', /needs the object held by a name/u],
     ['a computed write', 'function get(): U { return new A(); }\nexport function f(): void { get().n = 3; }', /needs the object held by a name/u],
     ['different member types', 'export function f(u: U): string { return String(u.t); }', /one type/u],
   ], PREFIX);

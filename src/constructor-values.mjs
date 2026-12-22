@@ -298,11 +298,16 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
   const objects = new Map();
   const objectFor = (info, family, site) => {
     const instance = family.static ? family.instance : instanceText(family.instanceType);
-    if (!family.static && !classInstanceText(family.instanceType)) {
-      fail(site, `the instance type of a constructor type must be a class (here ${instance})`);
+    // An interface as the instance type (`new () => Shape`) takes any class TypeScript checks
+    // against it; a class named there takes that class and the ones extending it.
+    const implemented = !family.static && instanceParts(family.instanceType).every(part => part.symbol?.declarations?.length
+      && part.symbol.declarations.every(ts.isInterfaceDeclaration) && !info.node.typeParameters?.length
+      && checker.isTypeAssignableTo(checker.getDeclaredTypeOfSymbol(info.symbol), part));
+    if (!family.static && !implemented && !classInstanceText(family.instanceType)) {
+      fail(site, `the instance type of a constructor type must be a class or an interface the class implements (here ${instance})`);
     }
     const expected = family.static ? [family.info] : instanceParts(family.instanceType).map(part => classes.get(part.symbol) ?? byStatic.get(part.symbol));
-    if (!chainOf(info).some(item => expected.includes(item))) {
+    if (!implemented && !chainOf(info).some(item => expected.includes(item))) {
       fail(site, `${info.name} is not ${expected.map(item => item.name).join(' or ')} or a class extending ${expected.length > 1 ? 'one of them' : 'it'}`
         + ' (TypeScript can type classes that look alike as one another: declare the constructor type)');
     }
@@ -329,6 +334,8 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     return object;
   };
   const instanceParts = type => type.isUnion() ? type.types : [type];
+  const interfaceFamily = family => !family.static && instanceParts(family.instanceType)
+    .every(part => Boolean(part.symbol?.declarations?.length && part.symbol.declarations.every(ts.isInterfaceDeclaration)));
   // Module-level class expressions bound to constants (`const Named = class Foo {}`) whose
   // instance type the generated text names: as `Named`, declared as a type below.
   const expressionAliases = new Set();
@@ -1011,6 +1018,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
       if (family) {
         if (!stableText(node.right)) fail(node.right, 'instanceof of a class value needs a variable, `this` or a property of them on the right');
         if (!stableText(node.left) && !ts.isNewExpression(node.left) && !ts.isCallExpression(node.left)) fail(node.left, 'unsupported instanceof operand');
+        if (interfaceFamily(family)) fail(node, 'instanceof of a class value whose instance type is an interface is unsupported');
         const operand = checker.getTypeAtLocation(node.left);
         const operandClass = instanceParts(operand).every(part => part.symbol && classes.get(part.symbol));
         if (!operandClass && !(operand.flags & ts.TypeFlags.TypeParameter)) {
@@ -1348,7 +1356,9 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
       if (base.open) checkOpen(info, owns, parameters, overload.site);
       members.push(`${overload.method}(${parameterList(overload)}): ${instance} { return new ${ref}${object.typeArguments ?? ''}(${args.join(', ')}); }`);
     }
-    if (!family.generic) members.push(!family.static && family.instanceType.isUnion()
+    // An object of an interface type is a record, which holds no class to test.
+    if (!family.generic) members.push(interfaceFamily(family) ? `__test(value: ${instance}): boolean { throw new TypeError('unreachable'); }`
+      : !family.static && family.instanceType.isUnion()
       ? `__test(value: ${instance}): boolean { return value instanceof ${ref}; }`
       : `__test(value: ${instance}): boolean { const object: ${rootOf(info).name}${object.typeArguments && rootOf(info) === info ? object.typeArguments : ''} = value; return object instanceof ${ref}; }`);
     if (family.static) {

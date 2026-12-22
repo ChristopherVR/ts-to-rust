@@ -11,6 +11,7 @@ import { instantiated, rewriteNamespaces } from './namespaces.mjs';
 import { fieldAccessorBindings, fieldAccessorFunctions, implementsAbstract } from './abstract-fields.mjs';
 import { createConstructorReads } from './constructor-reads.mjs';
 import { createUnknownInstances } from './unknown-instances.mjs';
+import { rewriteInterfaceClasses } from './interface-classes.mjs';
 import { rewriteMethodApplications } from './method-applications.mjs';
 import { createClassSerialization } from './class-serialization.mjs';
 import { createEnums, enumDeclarations, enumLiteralType, isAmbientEnum, isConstEnum, isEnumSymbol } from './enums.mjs';
@@ -559,6 +560,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     if (errors.length) {
       throw new Error(errors.map(error => formatDiagnostic(error) + ' (in the class as the compiler rewrote it for its decorators or mixins)').join('\n'));
     }
+  }
+  // An interface with data members passed class instances is their union (src/interface-classes.mjs).
+  const implemented = rewriteInterfaceClasses(program, source, host, errorsOf);
+  if (implemented) {
+    program = implemented;
+    source = program.getSourceFile(input);
   }
   // Computed member names and access of classes are written with their names (src/computed-members.mjs).
   const computed = rewriteComputedMembers(program, source, host, errorsOf);
@@ -7498,6 +7505,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   function expression(node, locals) {
+    // The object of a union member read already evaluated into a temporary (see unionDispatch).
+    if (forcedObject?.node === node) return forcedObject.value;
     if (ts.isIdentifier(node) && isErrorOptions(checker.getTypeAtLocation(node))) errorOptions(node, locals);
     const member_ = enumMember(node);
     if (member_) return member_;
@@ -27112,22 +27121,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // `x instanceof C` (the last needs no test), lowered as if `x` were that class. Every branch
   // must give one type; the receiver is read once per test, so it must be pure.
   let forcedMember;
+  let forcedObject;
   // The `e.message` read whose caught-instance dispatch is lowering its fallback (see caughtInstanceRead).
   let instanceReadBypass;
   function unionDispatch(node, access, locals, lower) {
     const choices = unionMember(access);
     if (!choices) return undefined;
-    if (!isPure(access.expression)) fail(access.expression, 'a member of a union of classes needs the object held by a name');
-    const object = expression(access.expression, locals);
+    // An object the program computes is evaluated once, into a temporary the branches read.
+    let object = expression(access.expression, locals);
+    let bindings;
+    if (!isPure(access.expression)) {
+      const name = '__tsr_union_object' + chainCount++;
+      bindings = [{ kind: 'bind', name, value: object.ir }];
+      object = { type: object.type, ir: { kind: 'variable', name } };
+    }
     const branches = choices.map(({ member }) => {
-      const saved = forcedMember;
+      const saved = [forcedMember, forcedObject];
       forcedMember = { node: access, member };
+      if (bindings) forcedObject = { node: access.expression, value: object };
       try {
         return lower();
       } finally {
-        forcedMember = saved;
+        [forcedMember, forcedObject] = saved;
       }
     });
+    if (bindings && branches.every(Array.isArray)) fail(access.expression, 'a member of a union of classes needs the object held by a name');
     if (branches.every(Array.isArray)) {
       let statements = branches.at(-1);
       for (let index = choices.length - 2; index >= 0; index--) {
@@ -27144,7 +27162,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ir = { kind: 'conditional', test: { kind: 'instanceof', value: object.ir, class: choices[index].info.name },
         yes: branches[index].ir, no: ir };
     }
-    return { type: branches[0].type, ir };
+    return { type: branches[0].type, ir: bindings ? wrapBindings(bindings, ir) : ir };
   }
 
   // `'key' in x` of an object of a union root (classes and shared records): whether its class has

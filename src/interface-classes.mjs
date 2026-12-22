@@ -1,0 +1,127 @@
+// An interface with data members that the program's classes implement, where instances of
+// those classes are passed as it: an object type would copy the fields, so it is declared as
+// the union of the implementing classes (`type Shape = Circle | Square`), whose values are
+// the objects themselves. Only for a program that makes no object literal (or assertion) of the
+// interface, and passes it at least one such instance, which the object type cannot take.
+import ts from 'typescript';
+import { dirname, relative, resolve } from 'node:path';
+import { projectModules } from './class-rewrite.mjs';
+import { rebuild } from './binding-rewrite.mjs';
+import { evaluatedTextsOf } from './const-eval.mjs';
+
+const K = ts.SyntaxKind;
+const has = (node, kind) => Boolean(node.modifiers?.some(modifier => modifier.kind === kind));
+
+export function rewriteInterfaceClasses(program, entry, host, errorsOf) {
+  if (!program.getSourceFiles().some(file => !file.isDeclarationFile && /\bimplements\b/u.test(file.text))) return undefined;
+  const checker = program.getTypeChecker();
+  const files = [...projectModules(program, checker, program.getSourceFile(entry.fileName))];
+  const symbolOf = node => {
+    let symbol = checker.getSymbolAtLocation(node);
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+    return symbol;
+  };
+  // Interfaces with data members, each with the classes declaring that they implement it.
+  const interfaces = new Map();
+  // The type naming a module-level class: `Circle`, or for `const C = class {}`, its instances.
+  function nameOf(node) {
+    if (ts.isClassDeclaration(node)) {
+      return node.name && ts.isSourceFile(node.parent) && !has(node, K.DefaultKeyword) ? { name: node.name.text } : undefined;
+    }
+    const declaration = node.parent;
+    return ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name) && declaration.parent.flags & ts.NodeFlags.Const
+      && ts.isSourceFile(declaration.parent.parent.parent) ? { name: declaration.name.text, value: true } : undefined;
+  }
+  for (const file of files) {
+    for (const statement of file.statements) {
+      if (!ts.isInterfaceDeclaration(statement) || statement.typeParameters || statement.heritageClauses
+          || has(statement, K.DefaultKeyword) || has(statement, K.DeclareKeyword)) continue;
+      const symbol = checker.getSymbolAtLocation(statement.name);
+      const type = checker.getDeclaredTypeOfSymbol(symbol);
+      const data = checker.getPropertiesOfType(type).some(member => member.declarations?.every(ts.isPropertySignature)
+        && !checker.getTypeOfSymbol(member).getCallSignatures().length);
+      if (symbol.declarations.length === 1 && data && !type.getCallSignatures().length && !type.getConstructSignatures().length
+          && !checker.getIndexInfosOfType(type).length) interfaces.set(symbol, { declaration: statement, classes: [] });
+    }
+  }
+  if (!interfaces.size) return undefined;
+  const clauses = [];
+  const dropped = new Set();
+  const visitAll = visit => {
+    for (const file of files) (function walk(node) { visit(node, file); ts.forEachChild(node, walk); })(file);
+  };
+  visitAll((node, file) => {
+    if (ts.isExpressionWithTypeArguments(node) && ts.isHeritageClause(node.parent) && ts.isIdentifier(node.expression)) {
+      const symbol = symbolOf(node.expression);
+      const found = interfaces.get(symbol);
+      if (!found) return;
+      const owner = node.parent.parent;
+      // Only module-level classes can be named where the interface is declared.
+      if (node.parent.token === K.ImplementsKeyword && !owner.typeParameters && nameOf(owner)) {
+        found.classes.push(owner);
+        clauses.push({ clause: node.parent, type: node, symbol, file });
+      } else dropped.add(symbol);
+    }
+  });
+  // Where each interface is expected: instances of its classes, and nothing that makes one.
+  const flows = new Set();
+  const expected = type => (type?.isUnion() ? type.types : type ? [type] : []).map(part => part.symbol)
+    .filter(symbol => interfaces.has(symbol));
+  visitAll(node => {
+    if ((ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) && !ts.isConstTypeReference(node.type)) {
+      for (const symbol of expected(checker.getTypeFromTypeNode(node.type))) dropped.add(symbol);
+    }
+    if (!ts.isExpression(node) || ts.isParenthesizedExpression(node)) return;
+    const wanted = expected(checker.getContextualType(node));
+    if (!wanted.length) return;
+    if (ts.isObjectLiteralExpression(node)) {
+      for (const symbol of wanted) dropped.add(symbol);
+      return;
+    }
+    const actual = checker.getTypeAtLocation(node);
+    const declaration = actual.symbol?.valueDeclaration;
+    if (!declaration || !ts.isClassLike(declaration)) return;
+    for (const symbol of wanted) if (interfaces.get(symbol).classes.includes(declaration)) flows.add(symbol);
+  });
+  const chosen = new Map([...interfaces].filter(([symbol, item]) => !dropped.has(symbol) && item.classes.length && flows.has(symbol)));
+  if (!chosen.size) return undefined;
+
+  const edits = new Map();
+  const edit = (file, start, end, text) => {
+    if (!edits.has(file)) edits.set(file, []);
+    edits.get(file).push({ start, end, text });
+  };
+  for (const { declaration, classes } of chosen.values()) {
+    const file = declaration.getSourceFile();
+    const names = classes.map(item => {
+      const other = item.getSourceFile();
+      const { name, value } = nameOf(item);
+      let from = '';
+      if (other !== file) {
+        const path = relative(dirname(resolve(file.fileName)), resolve(other.fileName)).replace(/\\/gu, '/')
+          .replace(/\.(?:d\.)?[cm]?tsx?$/u, '.js');
+        from = `import('${path.startsWith('.') ? path : './' + path}').`;
+      }
+      return value ? `InstanceType<typeof ${from}${name}>` : from + name;
+    });
+    const exported = has(declaration, K.ExportKeyword) ? 'export ' : '';
+    edit(file, declaration.getStart(file), declaration.end, `${exported}type ${declaration.name.text} = ${names.join(' | ')};`);
+  }
+  // `implements` no longer names an interface.
+  const byClause = new Map();
+  for (const item of clauses) {
+    if (!byClause.has(item.clause)) byClause.set(item.clause, []);
+    byClause.get(item.clause).push(item);
+  }
+  for (const [clause, items] of byClause) {
+    const gone = new Set(items.filter(item => chosen.has(item.symbol)).map(item => item.type));
+    if (!gone.size) continue;
+    const { file } = items[0];
+    const kept = clause.types.filter(type => !gone.has(type)).map(type => type.getText(file));
+    edit(file, clause.getStart(file), clause.end, kept.length ? `implements ${kept.join(', ')}` : '');
+  }
+  const evaluated = new Map(evaluatedTextsOf(program) ?? []);
+  for (const file of edits.keys()) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
+  const next = rebuild(program, host, edits, evaluated);
+  return errorsOf(next).length ? undefined : next;
+}
