@@ -133,7 +133,17 @@ export function rewriteGenericMembers(program, entry, host, errorsOf) {
     signature.parameters.forEach((parameter, index) => resolved.parameters[index]
       && unify(checker.getTypeOfSymbol(parameter), checker.getTypeOfSymbolAtLocation(resolved.parameters[index], call)));
     unify(signature.getReturnType(), resolved.getReturnType());
-    return own.every(parameter => found.has(parameter)) ? own.map(parameter => found.get(parameter)) : undefined;
+    // (A parameter the signature never names, `find<U extends T = T>`, has nothing to stand for.)
+    const unused = index => {
+      const symbol = checker.getSymbolAtLocation(template.typeParameters[index].name);
+      let named = false;
+      for (const part of [...template.parameters, template.type].filter(Boolean)) {
+        walk(part, node => { named ||= ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol; });
+      }
+      return !named;
+    };
+    const list = own.map((parameter, index) => found.get(parameter) ?? (unused(index) ? checker.getNumberType() : undefined));
+    return list.every(Boolean) ? list : undefined;
   }
 
   const open = (type, depth = 0) => depth < 6 && (Boolean(type.flags & ts.TypeFlags.TypeParameter)

@@ -18779,8 +18779,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The elements of an array as the strings its `join()` gives them: the array itself when its
   // elements join as they are, else an array of strings made from elements that are unions of
   // strings, numbers and booleans (`[n, text]`) or arrays of joinable elements (nested), any of
-  // them optional. Undefined when an element cannot convert.
-  function joinTexts(items) {
+  // them optional, or objects of classes converting through their `toString` (with the joined
+  // array's expression as `node`). Undefined when an element cannot convert.
+  function joinTexts(items, node = undefined) {
     const element = elementOf(items.type);
     if (!element) return undefined;
     if (plainJoinable(element)) return items;
@@ -18792,6 +18793,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (elementOf(type)) {
         const inner = joinTexts({ type, ir });
         return inner && { kind: 'arrayjoin', input: inner.ir, separator: comma };
+      }
+      if (node && classOf(type)) {
+        const element = checker.getIndexTypeOfType(checker.getNonNullableType(typeAt(node)), ts.IndexKind.Number);
+        const primitive = element && objectPrimitive({ type, ir }, node, 'string', undefined, checker.getNonNullableType(element));
+        return primitive && toText(primitive, node);
       }
       return undefined;
     };
@@ -18850,7 +18856,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // separator, so converting before it is evaluated cannot be observed).
       const argument = node.arguments[0] && stripParens(node.arguments[0]);
       const joined = (!argument || ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))
-        && joinTexts(items);
+        && joinTexts(items, target.expression);
       if (joined) return joinedArray(joined, node.arguments[0], locals);
     }
     const text = (argument) => {
@@ -27838,6 +27844,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const names = literalNames(substituted(type));
     return names?.length === 1 ? names[0] : undefined;
   }
+  // `item.compareTo` of a type parameter's value in generic code: the property of the type the
+  // instance gives it (a class's own method, not the one its constraint declares).
+  function instanceProperty(node) {
+    if (!typeSubst.size) return undefined;
+    const type = checker.getNonNullableType(typeAt(node.expression));
+    if (!(type.flags & ts.TypeFlags.TypeParameter) || type.isThisType) return undefined;
+    const given = substituted(type);
+    return given === type ? undefined : checker.getPropertyOfType(checker.getNonNullableType(given), node.name.text);
+  }
   function memberAt(node, quiet = false) {
     if (forcedMember?.node === node) return forcedMember.member;
     // (`o[key]` whose key an instance of a generic function knows is `o.name`.)
@@ -27858,7 +27873,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const info = classAtValue(node.expression);
       return info && (info.members.get(key) ?? inheritedMember(info, key));
     }
-    const symbol = node.name ? checker.getSymbolAtLocation(node.name)
+    const symbol = node.name ? instanceProperty(node) ?? checker.getSymbolAtLocation(node.name)
       : recordProperty(checker.getNonNullableType(substituted(typeAt(node.expression))), key);
     const declarations = symbol?.declarations ?? [];
     const found = new Set(declarations.map(decl => memberByDecl.get(decl)).filter(Boolean));
