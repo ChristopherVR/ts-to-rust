@@ -157,3 +157,58 @@ export function lengths(): string {
 `;
 
 test('filled arrays written up to the length they were made with match Node', t => compareStrings(t, LENGTHS, ['lengths']));
+
+// A count that is only decremented after a test that it is not 0 stays an array index.
+const STACKS = `
+class Stack {
+  private data: number[] = [];
+  private top = 0;
+  push(x: number): void { this.data[this.top++] = x; }
+  pop(): number | undefined {
+    if (this.top === 0) return undefined;
+    return this.data[--this.top];
+  }
+  peek(): number | undefined { return this.data[this.top - 1]; }
+  drop(): void { while (this.top > 0) this.top--; }
+  get size(): number { return this.top; }
+}
+// Nothing tests the count here, and the reset between the test and the decrement there.
+class Loose {
+  private data: number[] = [];
+  private top = 0;
+  push(x: number): void { this.data[this.top++] = x; }
+  unpush(): void { this.top--; }
+  show(): string { return this.data.join() + ' ' + this.data.length + ' ' + this.top + ' ' + this.data[this.top]; }
+}
+class Reset {
+  private data: number[] = [];
+  private top = 0;
+  push(x: number): void { this.data[this.top++] = x; }
+  clear(): void { this.top = 0; }
+  shrink(): void {
+    if (this.top === 0) return;
+    this.clear();
+    this.top--;
+  }
+  show(): string { return this.data.join() + ' ' + this.data.length + ' ' + this.top; }
+}
+export function stacks(): string {
+  const s = new Stack();
+  const out: string[] = [String(s.pop()), String(s.peek())];
+  s.push(1); s.push(2); s.push(3);
+  out.push(String(s.pop()));
+  s.push(4);
+  out.push(String(s.peek()), String(s.size));
+  s.drop();
+  out.push(String(s.size), String(s.peek()));
+  const loose = new Loose();
+  loose.unpush(); loose.push(1); loose.push(2); loose.unpush(); loose.unpush();
+  out.push(loose.show());
+  const reset = new Reset();
+  reset.push(5); reset.shrink(); reset.push(6); reset.push(7);
+  out.push(reset.show());
+  return out.join(',');
+}
+`;
+
+test('stacks whose count is decremented match Node', t => compareStrings(t, STACKS, ['stacks']));

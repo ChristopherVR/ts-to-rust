@@ -268,9 +268,15 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     // The largest step a write adds to or takes from the value: repeated, such steps stop
     // changing it long before it could reach an infinity (once it is 2^54 times the step).
     let step = -Infinity;
+    // Whether a guarded decrement is relied on, which needs the value to be an integer.
+    let guarded = false;
     for (const write of writes) {
       if (ts.isPrefixUnaryExpression(write) || ts.isPostfixUnaryExpression(write)) {
-        if (write.operator === K.MinusMinusToken) nonNegative = false;
+        // A decrement after a test that the value is not 0 keeps a count from 0 there.
+        if (write.operator === K.MinusMinusToken) {
+          if (guardedDecrement(write)) guarded = true;
+          else nonNegative = false;
+        }
         step = Math.max(step, 1);
         continue;
       }
@@ -304,7 +310,86 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       } else return NO_FACTS;
     }
     if (step > -Infinity) bits = Math.max(bits, step + 55);
-    return { integer, nonNegative, bits: bits <= ASSUMED_BITS ? bits : Infinity };
+    return { integer, nonNegative: nonNegative && (integer || !guarded), bits: bits <= ASSUMED_BITS ? bits : Infinity };
+  }
+  // Whether `x--` (or `--this.x`) runs only where `x` was tested not to be 0: after
+  // `if (x === 0) return;`, inside `if (x > 0)` or in `while (x > 0)`, with nothing between that
+  // could change `x` (a call, or a write of a variable or property of that name).
+  function guardedDecrement(write) {
+    const operand = strip(write.operand);
+    const property = ts.isPropertyAccessExpression(operand);
+    if (!ts.isIdentifier(operand) && !(property && strip(operand.expression).kind === K.ThisKeyword)) return false;
+    const name = property ? operand.name.text : operand.text;
+    const read = node => {
+      node = strip(node);
+      return property ? ts.isPropertyAccessExpression(node) && node.name.text === name && strip(node.expression).kind === K.ThisKeyword
+        : ts.isIdentifier(node) && symbolOf(node) === symbolOf(operand);
+    };
+    const changes = (node, before = Infinity) => {
+      let found = false;
+      (function scan(each) {
+        if (found || each.pos >= before || isFunction(each)) return;
+        const target = ts.isBinaryExpression(each) && ts.isAssignmentOperator(each.operatorToken.kind) ? each.left
+          : (ts.isPrefixUnaryExpression(each) || ts.isPostfixUnaryExpression(each))
+            && (each.operator === K.PlusPlusToken || each.operator === K.MinusMinusToken) && each !== write ? each.operand : undefined;
+        if (target) {
+          const at = strip(target);
+          if (ts.isPropertyAccessExpression(at) ? at.name.text === name : ts.isIdentifier(at) && at.text === name) found = true;
+          if (ts.isArrayLiteralExpression(at) || ts.isObjectLiteralExpression(at)) found = true;
+        }
+        if (ts.isCallExpression(each) || ts.isNewExpression(each) || ts.isAwaitExpression(each) || ts.isYieldExpression(each)
+            || ts.isPropertyAccessExpression(each) && symbolOf(each.name)?.flags & ts.SymbolFlags.Accessor) found = true;
+        ts.forEachChild(each, scan);
+      })(node);
+      return found;
+    };
+    // What a true test says: `x` is not 0 (`positive`); what a false one says (`zero`).
+    const positive = test => {
+      test = strip(test);
+      if (read(test)) return true;
+      if (!ts.isBinaryExpression(test)) return false;
+      const kind = test.operatorToken.kind;
+      if (kind === K.AmpersandAmpersandToken) return positive(test.left) || positive(test.right);
+      const { left, right } = test;
+      return read(left) && (kind === K.GreaterThanToken && literal(right) >= 0 || kind === K.GreaterThanEqualsToken && literal(right) >= 1
+          || (kind === K.ExclamationEqualsEqualsToken || kind === K.ExclamationEqualsToken) && literal(right) === 0)
+        || read(right) && (kind === K.LessThanToken && literal(left) >= 0 || kind === K.LessThanEqualsToken && literal(left) >= 1);
+    };
+    const zero = test => {
+      test = strip(test);
+      if (ts.isPrefixUnaryExpression(test) && test.operator === K.ExclamationToken) return read(test.operand);
+      if (!ts.isBinaryExpression(test)) return false;
+      const kind = test.operatorToken.kind;
+      if (kind === K.BarBarToken) return zero(test.left) || zero(test.right);
+      const { left, right } = test;
+      return read(left) && ((kind === K.EqualsEqualsEqualsToken || kind === K.EqualsEqualsToken) && literal(right) === 0
+        || kind === K.LessThanEqualsToken && literal(right) === 0 || kind === K.LessThanToken && literal(right) === 1);
+    };
+    let at = write;
+    while (at.parent && !ts.isStatement(at)) at = at.parent;
+    if (changes(at, write.pos)) return false;
+    for (let parent = at.parent; parent; at = parent, parent = at.parent) {
+      if (ts.isBlock(parent)) {
+        for (let index = parent.statements.indexOf(at) - 1; index >= 0; index--) {
+          const earlier = parent.statements[index];
+          if (ts.isIfStatement(earlier) && !earlier.elseStatement && exits(earlier.thenStatement) && zero(earlier.expression)
+              && !changes(earlier.expression)) return true;
+          if (changes(earlier)) return false;
+        }
+        if (isFunction(parent.parent)) return false;
+        continue;
+      }
+      if (ts.isIfStatement(parent)) {
+        if (changes(parent.expression)) return false;
+        if (parent.thenStatement === at && positive(parent.expression)
+            || parent.elseStatement === at && zero(parent.expression)) return true;
+        continue;
+      }
+      return (ts.isWhileStatement(parent) || ts.isForStatement(parent)) && parent.statement === at
+        && Boolean(ts.isForStatement(parent) ? parent.condition && positive(parent.condition) && !changes(parent.condition)
+          : positive(parent.expression) && !changes(parent.expression));
+    }
+    return false;
   }
   // `x + d`, `d + x` or `x - d` of the value `x` being written: the step `d`.
   function steppedBy(node, same) {
@@ -487,6 +572,8 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       if (kind === K.PercentToken) return isIntegral(node.left) && isNumber(node.left) && isInteger(literal(node.right)) && literal(node.right) !== 0;
       return false;
     }
+    // `i++`, `--this.top`: a value the variable holds before or after.
+    if (stepping(node)) return isIntegral(node.operand);
     if (ts.isPrefixUnaryExpression(node)) {
       if (node.operator === K.TildeToken) return true;
       if (node.operator === K.MinusToken || node.operator === K.PlusToken) return isIntegral(node.operand) && isNumber(node.operand);
@@ -552,6 +639,10 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     return result;
   }
   // Whether an expression is never negative (it may be NaN where it is also integral).
+  // `++` or `--` of a variable or of a field of `this`, whose facts cover what it yields.
+  const stepping = node => (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+    && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)
+    && (ts.isIdentifier(strip(node.operand)) || Boolean(fieldOf(strip(node.operand))));
   function isNonNegative(node) {
     node = strip(node);
     if (storedFacts(node).nonNegative) return true;
@@ -578,6 +669,7 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       if (kind === K.GreaterThanGreaterThanToken) return isNonNegative(node.left) && isIntegral(node.left) && isUint31(node.left);
       return false;
     }
+    if (stepping(node)) return isNonNegative(node.operand);
     if (ts.isConditionalExpression(node)) return isNonNegative(node.whenTrue) && isNonNegative(node.whenFalse);
     if (ts.isCallExpression(node)) {
       if (returnedLiteral(node) !== undefined || callFacts(node).nonNegative) return true;
