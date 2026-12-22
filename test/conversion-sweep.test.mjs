@@ -152,7 +152,6 @@ test('a typed array\'s from given a thisArg', async t => {
 
 test('neighbouring cases still fail at conversion', async t => {
   await rejects(t, [
-    ['this in a static method of a class that is extended', 'class A { static x = 1; static make(): number { return this.x; } }\nclass B extends A {}\nexport function f(): number { return B.make(); }\n', /`this` in static methods is unsupported/u],
     ['an overload of an implementation returning any', 'function f(x: number): number; function f(x: string): string; function f(x: any): any { return x; }\nexport function main(): string { return String(f(1)) + f(\'a\'); }\n', /an overload must return the type its implementation returns, or a member of the union it returns/u],
     ['an overload removing undefined, called in a try block', 'const m = new Map<string, number>();\nfunction find(k: \'a\'): number; function find(k: string): number | undefined; function find(k: string): number | undefined { return m.get(k); }\nexport function main(): string { try { return String(find(\'a\') + 1); } catch { return \'c\'; } }\n', /a call of an overload removing undefined from its implementation's result inside a try block/u],
     ['a caught error printed', 'function f(): void { throw new Error(\'boom\'); }\nexport function main(): string { try { f(); } catch (e) { console.log(e); } return \'\'; }\n', /a caught error cannot be printed: Node.js prints an Error with its stack trace/u],

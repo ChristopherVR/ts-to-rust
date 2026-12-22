@@ -4875,11 +4875,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!implementation) return false;
     const result = node => valueType(checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(node)));
     if (declaration.typeParameters?.length || implementation.typeParameters?.length) {
-      fail(declaration, 'overloads of a generic function or method are unsupported');
+      // The types are known at each call, which narrows the instance's result (`overloadResult`).
+      narrowedOverloads.add(declaration);
+      return true;
     }
     const expected = result(implementation);
     const own = result(declaration);
     if (expected && own === expected) return true;
+    // A dynamic result is asserted to the overload's type at its calls, as `as` does.
+    const returned = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(implementation));
+    if (own && returned.flags & ts.TypeFlags.Unknown) {
+      narrowedOverloads.add(declaration);
+      return true;
+    }
     // The members of a compiled type: those of a union, or the type itself; `T | undefined`
     // (an Option) is `undefined` and the members of `T`.
     const members = type => {
@@ -4911,6 +4919,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // As `x!`: a panic no catch clause could see.
       if (insideCaughtBlock(node)) fail(node, 'a call of an overload removing undefined from its implementation\'s result inside a try block with a catch clause is unsupported');
       return { type: target, ir: { kind: 'unwrap', value: value.ir } };
+    }
+    if (value.type === DYN) return { type: target, ir: coerce(value, target, node) };
+    const union = unionAt(definedOf(value.type) ?? value.type);
+    if (!union || !(unionOf(target) ?? [definedOf(target) ?? target]).every(member => union.members.includes(member))) {
+      fail(node, `a call of this overload is typed ${typeName(checker.getTypeAtLocation(node))}, which the implementation's result cannot be narrowed to`);
     }
     return { type: target, ir: unionNarrowed(value, target, node) };
   }
