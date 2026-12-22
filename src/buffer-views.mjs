@@ -713,5 +713,11 @@ export function createBufferViews(ctx) {
     };
   }
 
-  return { valueType, expression, statement, coerce, snapshot, kindOfType, kindAt, request, otherwise, unsupported, forOf };
+  // A copy of the bytes of a view or ArrayBuffer handle, or nothing for another value.
+  function viewBytes(value) {
+    const kind = value.type === BUFFER ? 'buffer' : viewKindOf(value.type);
+    return kind && host(kind === 'buffer' ? 'views.buffer_bytes' : 'views.bytes', [value.ir], 'typed<u8>');
+  }
+
+  return { valueType, expression, statement, coerce, snapshot, viewBytes, kindOfType, kindAt, request, otherwise, unsupported, forOf };
 }

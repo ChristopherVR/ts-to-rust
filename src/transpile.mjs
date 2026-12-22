@@ -823,9 +823,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // Bytes a host function reads: a shared Uint8Array is read from its handle.
     readShared: (value, node) => readShared(value, node),
     // A use of an ArrayBuffer that only views of it can follow (src/buffer-views.mjs).
-    viewsOnly: (node, message) => views.unsupported(node, ['u8'], message),
+    viewsOnly: (node, message, filled) => views.unsupported(node, ['u8', views.kindAt(filled)], message),
     transferClone: (node, locals) => transferClone(node, locals),
     consumeShared: value => consumeShared(value),
+    viewBytes: value => views.viewBytes(value),
     rawBytes: value => isRawBufferMember(value.type) ? { type: 'typed<u8>', ir: rawBufferBytes(value.ir) } : value,
     toText: (value, node) => toText(value, node),
     byteLengthIr, numericTyped, bigTyped, numericUnionElements, elementOf, nullishOf, changeableLocal,
@@ -9723,7 +9724,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
           let input = expression(receiver, locals);
           if (input.type === 'typed<u8>') input = { type: 'bytes', ir: coerce(input, 'bytes', receiver) };
-          if (numericTyped(input.type) && args.length <= 2 && args.every(arg => arg.type === 'f64')) {
+          if ((numericTyped(input.type) || bigTyped(input.type)) && args.length <= 2 && args.every(arg => arg.type === 'f64')) {
             // The source of `set` is read in full before it writes: a copy taken at once is exact.
             const setSource = ts.isCallExpression(node.parent) && ts.isPropertyAccessExpression(node.parent.expression)
               && !q(node.parent.expression) && node.parent.expression.name.text === 'set' && node.parent.arguments[0] === node;

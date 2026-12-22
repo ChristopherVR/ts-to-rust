@@ -175,22 +175,12 @@ test('DataView bounds are checked before Blob options and bytes are read afterwa
   `);
 });
 
-test('DataView windows still reject backing writes before the final Blob snapshot', t => {
-  const space = workspace(t);
-  for (const code of [
-    'data[0] = 42; return new Blob([view]).size;',
-    'const a = new Blob([view]); data[0] = 42; return a.size + new Blob([view]).size;',
-    'let n = 0; for (let i = 0; i < 2; i++) { n += new Blob([view]).size; data[0] = i; } return n;',
-  ]) {
-    space.write('entry.ts', `export function run(): number {
-      const data = new Uint8Array([65, 66]);
-      const view = new DataView(data.buffer, 0, 1);
-      ${code}
-    }`);
-    const result = space.compile();
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /a view of a typed array that changes later/u);
-  }
+test('a DataView Blob part reads the bytes as they are when the Blob is made', async t => {
+  await matchesNode(t, `
+export async function a(): Promise<string> { const data = new Uint8Array([65, 66]); const view = new DataView(data.buffer, 0, 1); data[0] = 42; return (await new Blob([view]).bytes()).join(); }
+export async function b(): Promise<string> { const data = new Uint8Array([65, 66]); const view = new DataView(data.buffer, 0, 1); const x = new Blob([view]); data[0] = 42; const y = new Blob([view]); return (await x.bytes()).join() + ';' + (await y.bytes()).join(); }
+export async function c(): Promise<string> { const data = new Uint8Array([65, 66]); const view = new DataView(data.buffer, 0, 1); let out = ''; for (let i = 0; i < 2; i++) { out += (await new Blob([view]).bytes()).join() + ';'; data[0] = i; } return out + data.join(); }
+`);
 });
 
 test('Blob snapshots follow argument evaluation and promise jobs retain chunk order', async t => {
@@ -220,10 +210,9 @@ test('Blob snapshots follow argument evaluation and promise jobs retain chunk or
   `);
 });
 
-test('Blobs reject BigInt arrays, unsupported streams and mutation of reused promise results', t => {
+test('Blobs reject unsupported streams and mutation of reused promise results', t => {
   const space = workspace(t);
   for (const [code, reason] of [
-    ['const b = new Blob([new BigInt64Array(1)]); await b.text();', /unsupported|BigInt64Array|Blob parts must be/u],
     ["const b = new Blob(['x']); b.stream();", /unsupported|not supported/u],
     ["const b = new Blob(['x']); const p = b.bytes(); const bytes = await p; bytes[0] = 9;", /every await/u],
   ]) {

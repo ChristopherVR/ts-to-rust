@@ -288,3 +288,45 @@ function f(rows: Uint8Array[]): string { rows[0]![1] = 5; return String(rows[0]!
 export function run(): string { const a = new Uint8Array([1, 2, 3]); const rows = [a]; const n = f(rows); return n + ':' + a.join(); }
 `);
 });
+
+test('BigInt typed arrays and views of shared buffers as Blob parts', async t => {
+  await matchesNode(t, `
+export async function parts(): Promise<string> {
+  const a = new BigInt64Array([1n, -1n]);
+  const u = new BigUint64Array([1n << 63n]);
+  const b = new Blob([a, u]);
+  const c = new Blob([a.subarray(1)]);
+  a[0] = 5n;
+  return (await b.bytes()).join() + ';' + (await c.bytes()).join() + ';' + b.size;
+}
+export async function list(): Promise<string> {
+  const xs = [new BigInt64Array([2n]), new BigInt64Array([3n])];
+  const b = new Blob(xs);
+  return (await b.bytes()).join();
+}
+`);
+});
+
+test('views of one buffer as Blob parts', async t => {
+  await matchesNode(t, `
+export async function parts(): Promise<string> {
+  const a = new Float32Array([1, 2]);
+  const x = new Uint32Array(a.buffer);
+  const b = new Blob([a, x]);
+  a[0] = 5;
+  return (await b.bytes()).join() + x.join();
+}
+`);
+});
+
+test('getRandomValues fills a BigInt array held by an array', async t => {
+  await matchesNode(t, `
+export function run(): string { const rows = [new BigInt64Array(4)]; const n = crypto.getRandomValues(rows[0]!).length; return n + ':' + rows[0]!.some(v => v !== 0n); }
+`);
+});
+
+test('a BigInt array alias that changes the array shares it', async t => {
+  await matchesNode(t, `
+export function big(): string { const a = new BigInt64Array(2); const b = a; b[0] = 1n; return a.join(); }
+`);
+});

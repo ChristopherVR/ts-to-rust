@@ -180,7 +180,6 @@ export function show(): string {
 
 test('BigInt64Array and BigUint64Array forms the compiler does not model fail at conversion', async t => {
   await rejects(t, [
-    ['an alias that changes the array', 'export function f(): number { const a = new BigInt64Array(1); const b = a; b[0] = 1n; return a.length; }', /an alias of an array/u],
     ['a number array source', 'export function f(): number { return new BigInt64Array([1, 2] as unknown as bigint[]).length; }', /./u],
     ['a compound write a catch clause could observe', 'export function f(): number { const a = new BigInt64Array(1); try { a[3]! += 1n; } catch { return 1; } return 0; }', /try block/u],
     ['a format string before a typed array', 'export function f(s: string): void { console.log(s, new BigInt64Array(1)); }', /format string/u],

@@ -179,14 +179,14 @@ export async function read(): Promise<string> {
 ```
 
 - `new Blob(parts?, options?)` accepts strings, numeric typed arrays, DataViews, ArrayBuffers, Buffers and other Blobs. A literal list may combine these forms. Arrays and spreads also work where the compiler can represent the element type.
-- Int8, Uint8, Uint8Clamped, Int16, Uint16, Int32, Uint32, Float16, Float32 and Float64 arrays contribute their visible bytes in the target machine's native byte order. Float16 values occupy two bytes each. Include `esnext.float16` in the TypeScript libraries for `Float16Array`.
+- Int8, Uint8, Uint8Clamped, Int16, Uint16, Int32, Uint32, Float16, Float32, Float64, BigInt64 and BigUint64 arrays (also views of a [shared `ArrayBuffer`](bytes.md#shared-arraybuffers)) contribute their visible bytes in the target machine's native byte order. Float16 values occupy two bytes each. Include `esnext.float16` in the TypeScript libraries for `Float16Array`.
 - An inline `subarray(start, end)` or a local `const` window used only as a direct Blob part preserves its element bounds. The constructor sees writes to the underlying array made before the snapshot, including those made by the options expression.
 - A DataView contributes only its visible bytes, starting at its byte offset. The DataView constructor validates its bounds before the following arguments run. The Blob copies the bytes after evaluating those arguments. A local DataView window used only as a direct Blob part permits writes to the backing bytes after its last snapshot, outside loops and closures.
 - Pass options as an object literal. Strings encode as UTF-8 with replacement for lone surrogates. The default `endings: 'transparent'` preserves line endings. `'native'` normalizes LF and CRLF to the platform convention. An invalid endings string throws a catchable TypeError.
 - `size` counts bytes. `type` lowercases printable ASCII and becomes empty for a value containing other characters. `slice(start?, end?, contentType?)` selects bytes, accepts negative offsets from the end and defaults to an empty media type.
 - `text()` decodes UTF-8 with replacement and consumes an initial UTF-8 BOM. `arrayBuffer()` and `bytes()` return promises for independent copies. A direct `await blob.bytes()` gives a mutable copy. Keep a reused promise's result read-only because multiple consumers can observe it.
 
-Blob streams, file-backed sources and BigInt typed arrays are unsupported.
+Blob streams and file-backed sources are unsupported.
 
 ## Node.js Buffer
 
@@ -676,7 +676,6 @@ Text needs fonts, which a native program does not have, so `fillText`, `strokeTe
 Everything not listed above fails at conversion, among them:
 
 - Web Crypto: algorithm names (other than `digest`'s) and key formats computed at run time other than from a union of string literals, algorithm objects that are not literals (or `const` locals used only as `crypto.subtle` arguments), members of `key.algorithm` other than those above, Node.js's experimental algorithms (`Ed448`, `X448`, `AES-OCB`, `ChaCha20-Poly1305`, KMAC, ML-DSA, ML-KEM, Argon2), a `cSHAKE128`/`cSHAKE256` digest with a `length`, and importing or exporting PBKDF2/HKDF keys as JWK;
-- `getRandomValues` as a value of anything but a fresh array (`crypto.getRandomValues(rows[0]!).length`), and of a `BigInt64Array` or `BigUint64Array` held by an array;
 - `structuredClone` transfer lists other than `[x.buffer]` of the typed array local `x` it clones under the rules in [`structuredClone`](#structuredclone), and of the values listed above;
 - `TextDecoder` for Shift_JIS, EUC-JP, Big5, EUC-KR and ISO-2022-JP with a label that is not a literal (see [`TextDecoder`](#textdecoder));
 - `AbortSignal` events other than `abort` listeners and `onabort`, the stream forms listed under [Streams](#streams), workers, other `performance` members (besides `now()`, `timeOrigin` and the [user timing](#timers-and-performance-now) functions), the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:buffer`, `node:crypto`, `node:fs`, `node:os`, `node:path`, `node:url`, `node:util` and `node:zlib` functions above.

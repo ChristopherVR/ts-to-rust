@@ -2774,9 +2774,11 @@ export function createHost(ctx) {
       if (!options) return asBuffer(item, node, 'Buffer.concat');
       if (item.type === buffer) return item.ir;
       if (item.type === 'typed<u8>' || item.type === 'bytes') return bytes(item.ir);
+      const viewed = ctx.viewBytes(item);
+      if (viewed) return host('blob.fromBytes', [viewed.ir], buffer).ir;
       const members = ctx.unionOf(item.type);
       if (item.type === 'text') return host('blob.fromText', [item.ir, native], buffer).ir;
-      if (ctx.numericTyped(item.type)) return host('blob.fromTyped', [item.ir], buffer).ir;
+      if (ctx.numericTyped(item.type) || ctx.bigTyped(item.type)) return host('blob.fromTyped', [item.ir], buffer).ir;
       if (item.type === 'dataview' || item.type === 'typed<view>') {
         return host('blob.fromView', [ctx.coerce(item, 'dataview', node)], buffer).ir;
       }
@@ -3522,7 +3524,7 @@ export function createHost(ctx) {
         const array = strip(node.arguments[0]);
         if (!ts.isNewExpression(array) || !ts.isIdentifier(array.expression) || !TYPED.has(array.expression.text)
             && !FLOAT_TYPED.has(array.expression.text)) {
-          ctx.viewsOnly(node, 'crypto.getRandomValues as a value needs a fresh typed array (new Uint8Array(n)); fill a local as a statement');
+          ctx.viewsOnly(node, 'crypto.getRandomValues as a value needs a fresh typed array (new Uint8Array(n)); fill a local as a statement', array);
         }
         const value = ctx.expression(array, locals);
         return host('getRandomValues', [crypto, value.ir], value.type);
