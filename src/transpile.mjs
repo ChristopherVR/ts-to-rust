@@ -7543,7 +7543,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isPropertyAccessExpression(node) && ['name', 'message'].includes(node.name.text)
         && !primitivePart(node.expression) && !narrowedInstance(node.expression)) {
-      const reason = rejectionReason(node.expression, locals);
+      const reason = rejectionReason(node.expression, locals) ?? errorResult(node.expression, locals);
       if (reason) {
         // An unguarded reason can be a primitive. Its display text isn't a JS property.
         const unknown = checker.getTypeAtLocation(node.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown);
@@ -21944,8 +21944,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (ts.isNonNullExpression(node)) node = node.expression;
       else if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
         const target = checker.getTypeAtLocation(node);
-        const builtinError = target.symbol?.name === 'Error' && target.symbol.declarations?.every(
-          decl => isDefaultLibrary(decl.getSourceFile()));
+        // (The subclasses with no members of their own read as Error does.)
+        const builtinError = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError']
+          .includes(target.symbol?.name) && target.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()));
         if (!(target.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) && !builtinError && !errnoException(target)) return undefined;
         node = node.expression;
       } else break;
@@ -21972,6 +21973,35 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       else return ts.isPropertyAccessExpression(current) && ['cause', 'error', 'suppressed'].includes(current.name.text)
         || reasonLocal(current, locals)?.reason ? current : stripParens(node);
     }
+  }
+
+  // Whether the Error `node` gives is one by construction: made by `new`, or returned by a
+  // function of the program that claims nothing of a value (no assertion, no `any` returned).
+  function makesErrors(node) {
+    node = stripParens(node);
+    if (ts.isAwaitExpression(node)) return makesErrors(node.expression);
+    if (ts.isConditionalExpression(node)) return makesErrors(node.whenTrue) && makesErrors(node.whenFalse);
+    if (ts.isNewExpression(node)) return true;
+    const body = ts.isCallExpression(node) && checker.getResolvedSignature(node)?.declaration?.body;
+    if (!body) return false;
+    let claims = false;
+    (function scan(child) {
+      if (ts.isAsExpression(child) && !ts.isConstTypeReference?.(child.type) || ts.isTypeAssertionExpression(child)
+          || ts.isReturnStatement(child) && child.expression
+            && checker.getTypeAtLocation(child.expression).flags & ts.TypeFlags.Any) claims = true;
+      else ts.forEachChild(child, scan);
+    })(body);
+    return !claims && !(checker.getTypeAtLocation(body).flags & ts.TypeFlags.Any && !ts.isBlock(body));
+  }
+
+  // The Error a call, `await` or conditional gives, for a member read of it.
+  function errorResult(node, locals) {
+    const target = stripParens(node);
+    if (!ts.isCallExpression(target) && !ts.isAwaitExpression(target) && !ts.isConditionalExpression(target)
+        || mayBeEmpty(checker.getTypeAtLocation(target)) || safeValueType(typeAt(target)) !== 'error'
+        || !makesErrors(target)) return undefined;
+    const value = expression(node, locals);
+    return value.type === 'error' ? value.ir : undefined;
   }
 
   // A local declared an Error that keeps a caught value which may be anything.

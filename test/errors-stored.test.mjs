@@ -353,3 +353,38 @@ export function g(): string { const xs = [1]; try { const v = xs[5]!; return 'v'
   ['elements that may be null', `
 export function g(): string { const xs: (number | null)[] = [null]; try { return String(xs[0]! * 2); } catch { return 'c'; } }`, /non-null assertion inside a try/u],
 ]));
+
+test('reads of errors asserted as a built-in subclass, and of the error a call gives', async t => {
+  await compareStrings(t, `
+function toError(v: unknown): Error { return v instanceof Error ? v : new Error(String(v)); }
+async function later(v: unknown): Promise<Error> { return toError(v); }
+export function asserted(): string {
+  let out = '';
+  for (const k of [0, 1, 2]) {
+    try { if (k === 0) throw new Error('p'); if (k === 1) throw new RangeError('r'); throw new SyntaxError('s'); }
+    catch (e) {
+      out += (e as TypeError).name + (e as RangeError).message + String(e as SyntaxError) + (e as URIError).name.length;
+      const r = e as RangeError; out += r.name;
+      if ((e as RangeError).message === 'r') out += 'R';
+    }
+  }
+  return out;
+}
+export async function results(): Promise<string> {
+  let out = '';
+  for (const k of [0, 1]) {
+    try { if (k) throw new RangeError('r'); throw 'plain'; } catch (e) {
+      out += toError(e).message + toError(e).name + (await later(e)).message + (k ? toError(e) : new TypeError('t')).name
+        + toError(e).message.length;
+    }
+  }
+  return out;
+}
+`, ['asserted', 'results'], undefined, ['results']);
+});
+
+test('a member read of a call that only claims an Error fails at conversion', t => rejects(t, [
+  ['a returned assertion', `
+function lie(v: unknown): Error { return v as Error; }
+export function g(): string { try { throw 'c'; } catch (e) { return String(lie(e).message); } }`, /unsupported expression/u],
+]));

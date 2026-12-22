@@ -33,7 +33,7 @@ The catch binding (`unknown` or `any`) supports:
 - `Array.isArray(e)` and `JSON.stringify(e)` for data
 - the same reads of a thrown [class instance](#class-instances-and-functions), without narrowing first
 - `String(e)`, template and `+` conversion (`Error.prototype.toString`);
-- assertions to `Error` such as `(e as Error).message` (see below for programs that throw primitives);
+- assertions to `Error`, or to a built-in subclass with no members of its own (`TypeError`, `RangeError`, `SyntaxError`, ...), such as `(e as Error).message` (see below for programs that throw primitives), and `name` or `message` of the Error a call gives (`toError(e).message`) where the function it calls asserts nothing;
 - `typeof e`, strict equality with a primitive, [loose equality](dynamic-values.md#narrowing) with a dynamic value, string, number, boolean, `null` or `undefined`, and operations on strings, numbers, booleans, bigints or symbols after a `typeof` check;
 - `e instanceof Error` (false for a primitive), `Error.isError(e)`, `e instanceof TypeError` and the other built-in error constructors;
 - `e instanceof C` for classes extending `Error`, narrowing `e` to the thrown object, so its fields and methods can be used;
