@@ -278,11 +278,21 @@ declare module 'fs' {
 }
 
 declare module 'node:process' {
-  export = process;
+  export default process;
+  // Named imports type-check; the compiler asks for the default import instead.
+  export const argv: typeof process.argv;
+  export const env: typeof process.env;
+  export const cwd: typeof process.cwd;
+  export const exit: typeof process.exit;
 }
 
 declare module 'process' {
-  export = process;
+  export default process;
+  // Named imports type-check; the compiler asks for the default import instead.
+  export const argv: typeof process.argv;
+  export const env: typeof process.env;
+  export const cwd: typeof process.cwd;
+  export const exit: typeof process.exit;
 }
 
 declare module 'node:fs/promises' {
