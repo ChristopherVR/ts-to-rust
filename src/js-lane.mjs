@@ -15,7 +15,7 @@ import { builtinPackageMap, loadPackage } from './js-packages.mjs';
 import { buildModel, jsFail } from './js-model.mjs';
 import { callerArguments, coverage, inferTypes } from './infer.mjs';
 import { emitPackage, mapPosition, virtualPath } from './js-emit.mjs';
-import { nullableDestructured } from './js-rewrites.mjs';
+import { refusedDestructured } from './js-rewrites.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { applyEdits } from './source-edits.mjs';
 
@@ -195,8 +195,8 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
     for (const file of files.values()) virtual.set(resolve(file.path), file);
     if (process.env.TS_TO_RUST_DUMP_PACKAGE) for (const file of files.values()) process.stderr.write(`--- ${file.path}\n${file.text}\n`);
     for (const file of files.values()) {
-      const at = nullableDestructured(file.path, file.text);
-      if (at) throw new Error(`--compile-package ${pkg.name}: ${file.path}:${at.line + 1}: destructuring a value that may be undefined or null is unsupported`);
+      const at = refusedDestructured(file.path, file.text);
+      if (at) throw new Error(`--compile-package ${pkg.name}: ${file.path}:${at.line + 1}: ${at.reason}`);
     }
     pkg.virtualEntry = resolve(virtualPath(pkg.entry));
   }

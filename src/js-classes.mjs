@@ -9,6 +9,9 @@
 import ts from 'typescript';
 
 const K = ts.SyntaxKind;
+// The built-in error constructors a class can extend: their instances are the fields the
+// constructor sets (see `errorSuper`).
+const ERRORS = new Set(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError']);
 const has = (node, kind) => Boolean(node.modifiers?.some(item => item.kind === kind));
 
 // The text of a module with its top-level classes rewritten, or undefined when it has none.
@@ -47,9 +50,10 @@ export function rewriteClassDeclarations(file, source, instanceFields) {
       const [type] = heritage.types;
       if (!ts.isIdentifier(type.expression)) failAt(type, 'a class can only extend a class or constructor function by name');
       parent = type.expression.text;
-      if (!bound.has(parent)) failAt(type, `extending ${parent}, which is not a constructor of the package, is unsupported`);
-      parents.set(name, parent);
+      if (!bound.has(parent) && !ERRORS.has(parent)) failAt(type, `extending ${parent}, which is not a constructor of the package, is unsupported`);
+      if (bound.has(parent)) parents.set(name, parent);
     }
+    const builtin = parent && !bound.has(parent) ? parent : undefined;
     const own = new Set();
     statics.set(name, own);
     const fields = [];
@@ -102,10 +106,13 @@ export function rewriteClassDeclarations(file, source, instanceFields) {
     }
     checkClassBody(node, parent, failAt);
     let header = ';';
-    if (parent) header += `${name}.prototype = Object.create(${parent}.prototype);${name}.prototype.constructor = ${name};`;
+    if (builtin) header += `${name}.prototype = Object.create(${parent}.prototype, { constructor: { value: ${name}, writable: true, configurable: true } });`;
+    else if (parent) header += `${name}.prototype = Object.create(${parent}.prototype);${name}.prototype.constructor = ${name};`;
     if (!constructor) {
       let parameters = '';
-      if (parent) {
+      if (builtin) {
+        header += `function ${name}(message) {${errorSuper(['message'])}${fieldText}}`;
+      } else if (parent) {
         const base = names.get(parent);
         const baseConstructor = base ? base.members.find(ts.isConstructorDeclaration)
           : source.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === parent);
@@ -116,7 +123,7 @@ export function rewriteClassDeclarations(file, source, instanceFields) {
         }
         parameters = (found ?? []).map(item => item.name.text).join(', ');
       }
-      header += `function ${name}(${parameters}) {${parent ? `${parent}.call(this${parameters ? ', ' + parameters : ''});` : ''}${fieldText}}`;
+      if (!builtin) header += `function ${name}(${parameters}) {${parent ? `${parent}.call(this${parameters ? ', ' + parameters : ''});` : ''}${fieldText}}`;
     }
     const open = text.indexOf('{', heritage ? heritage.end : node.name.end);
     replace(node.getStart(source), open + 1, header);
@@ -131,8 +138,20 @@ export function rewriteClassDeclarations(file, source, instanceFields) {
           && item.expression.expression.kind === K.SuperKeyword);
         if (!statement) failAt(constructor, 'super() must be a statement of the constructor body');
         const call = statement.expression;
-        const args = call.arguments.map(argument => argument.getText(source)).join(', ');
-        replace(statement.getStart(source), statement.end, `${parent}.call(this${args ? ', ' + args : ''});${fieldText}`);
+        const args = call.arguments.map(argument => argument.getText(source));
+        let parentCall = `${parent}.call(this${args.length ? ', ' + args.join(', ') : ''});`;
+        if (builtin) {
+          const [message, options, ...rest] = call.arguments;
+          const cause = options && ts.isObjectLiteralExpression(options) && options.properties.length === 1
+            ? options.properties[0] : undefined;
+          const causeValue = cause && ts.isShorthandPropertyAssignment(cause) && cause.name.text === 'cause' ? 'cause'
+            : cause && ts.isPropertyAssignment(cause) && cause.name.getText(source) === 'cause' ? cause.initializer.getText(source) : undefined;
+          if (rest.length || call.arguments.some(ts.isSpreadElement) || options && causeValue === undefined) {
+            failAt(call, `super() of ${builtin} takes a message and an options object \`{ cause }\``);
+          }
+          parentCall = errorSuper(message ? [args[0], causeValue] : [undefined, causeValue], message && ts.isStringLiteralLike(message));
+        }
+        replace(statement.getStart(source), statement.end, parentCall + fieldText);
       } else if (fieldText) replace(after, after, fieldText);
       edits.push({ start: constructor.end, end: constructor.end, text: ';' });
     }
@@ -177,6 +196,14 @@ export function rewriteClassDeclarations(file, source, instanceFields) {
     cursor = edit.end;
   }
   return result + text.slice(cursor);
+}
+
+// What `super(message, { cause })` of a built-in error does, as the constructor's own
+// assignments: the message of the instance ('' when none is given, as the prototype's is), and
+// its cause.
+function errorSuper([message, cause], literal = false) {
+  const text = message === undefined ? `''` : literal ? message : `(${message}) === undefined ? '' : (${message})`;
+  return `this.message = ${text};` + (cause === undefined ? '' : `this.cause = ${cause};`);
 }
 
 // `super.member` and `new.target` have no form the lane reads.

@@ -130,6 +130,8 @@ In a reviver or replacer written as `function (key, value) { ... }`, `this` is t
 
 `JSON.stringify` of a dynamic value writes it as V8 does: object keys in property order, `undefined` properties skipped and `undefined` array elements as `null`, non-finite numbers as `null`, `-0` as `0`, with or without a space. A dynamic value inside a static one (an `unknown` field of a record) is written the same way. When TypeScript does not prove the value defined (`unknown`), the result may be `undefined`, as in JavaScript: comparing it with `undefined` works, and using it as a string where it is `undefined` panics.
 
+Console output and `util.inspect` show a dynamic value as Node.js does: its arrays and plain objects, the errors it holds (as [errors print](errors.md#printing-errors)) and a cycle as `<ref *1>`/`[Circular *1]`. A function, an array with named properties, an array holding itself or an object with symbol keys stops the program.
+
 A circular structure throws V8's `TypeError`, with its path from the object that starts the circle:
 
 ```text

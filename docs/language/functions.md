@@ -130,6 +130,7 @@ apply(shape.describe, 3);
 
 JavaScript reads the method once and calls it with `this` undefined. This works for:
 
+- the console's methods, which Node.js binds (`promise.catch(console.error)`, `items.forEach(console.log)`, which prints each element with its index and the array);
 - the bound built-ins `Intl.NumberFormat`'s and `Intl.DateTimeFormat`'s `format` and `Intl.Collator`'s `compare`;
 - global functions (`parseInt`, `parseFloat`, `encodeURIComponent`, ...) and static methods of `Math`, `JSON`, `Number`, `Object`, `Array`, `String`, `Date`, `Reflect`, `BigInt` and `Symbol`;
 - a class's method, static or not, an object literal's method, and an object literal's or class's property holding an arrow function, when it does not use `this`, `super` or `arguments`.

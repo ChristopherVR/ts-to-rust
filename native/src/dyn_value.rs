@@ -783,6 +783,20 @@ pub mod __tsr_dyn {
 
         /// `===`: numbers by IEEE equality, strings by code units, arrays, objects and
         /// functions by identity.
+        /// The length of an array, and `None` for one with other properties or for an object
+        /// with symbol keys, which console output does not show.
+        pub fn shown_length(&self) -> Option<usize> {
+            match self {
+                Self::Array(items) => {
+                    let properties = read(&items.properties);
+                    (properties.keys.is_empty() && properties.symbols.is_empty())
+                        .then(|| read(&items.slots).len())
+                }
+                Self::Object(object) => read(object).symbols.is_empty().then_some(0),
+                _ => Some(0),
+            }
+        }
+
         pub fn strict_equals(&self, other: &Self) -> bool {
             match (self, other) {
                 (Self::Undefined, Self::Undefined) | (Self::Null, Self::Null) => true,
@@ -873,9 +887,9 @@ pub mod __tsr_dyn {
                         if is(key, "code") && reason.is_dom_exception() { return Ok(Self::Number(reason.dom_code())); }
                         if let Some(value) = added_property(reason, key) { return Ok(value); }
                         if let Some(property) = reason.own_property(key) { return Ok(reason_property(property)); }
-                        // Node.js builds the stack from the paths and frames where the program
-                        // runs, which compiled code does not have; an error's constructor is
-                        // only read for its name.
+                        if is(key, "stack") && reason.is_builtin() { return Ok(Self::Text(reason.stack())); }
+                        // An object of a class extending Error keeps its own stack; an error's
+                        // constructor is only read for its name.
                         if is(key, "stack") || is(key, "constructor") { unsupported("reading the property", key); }
                     }
                 }
@@ -1421,7 +1435,7 @@ pub mod __tsr_dyn {
             Ok(())
         }
 
-        fn identity(&self) -> *const () {
+        pub fn identity(&self) -> *const () {
             match self {
                 Self::Array(items) => Arc::as_ptr(items).cast::<()>(),
                 Self::Object(object) => Arc::as_ptr(object).cast::<()>(),

@@ -109,6 +109,25 @@ pub mod __tsr_host_console {
         /// A class without own enumerable properties, as `getClassBase` writes it
         /// (`[class Dog extends Animal]`).
         Class(&'static str),
+        /// An Error (see `formatError`).
+        Error(::std::boxed::Box<Failure>),
+    }
+
+    /// The frame a compiled program shows where Node.js lists the frames of the stack.
+    pub const FRAME: &str = "    at <compiled>";
+
+    /// An Error: its identity, stack, name, constructor and own properties.
+    pub struct Failure {
+        /// Its address, which a circular reference names (0 for none).
+        pub id: usize,
+        /// `error.stack`: the header and frames.
+        pub stack: Vec<u16>,
+        pub name: Vec<u16>,
+        /// The name of its constructor.
+        pub class: ::std::borrow::Cow<'static, str>,
+        /// The own properties `util.inspect` lists, in order: key, value and whether the
+        /// property is not enumerable (shown in brackets).
+        pub fields: Vec<(::std::borrow::Cow<'static, [u16]>, Value, bool)>,
     }
 
     /// Console arguments: the values `util.format` takes.
@@ -390,6 +409,7 @@ pub mod __tsr_host_console {
                 }
                 Value::Symbol(text) => out.extend_from_slice(text),
                 Value::Class(text) => push(&mut out, text),
+                Value::Error(_) => out = self.format_raw(value, recurse, typed_array),
                 Value::Text(text) => out = self.format_string(text),
                 Value::Circular(id) => {
                     let index = match self.circular.iter().position(|known| known == id) {
@@ -446,6 +466,48 @@ pub mod __tsr_host_console {
                 );
             }
             out
+        }
+
+        /// `formatError`: the stack (with the constructor's name where the name does not show
+        /// it, and in brackets where it has no frames), indented like the value it is in.
+        fn format_error(&self, failure: &Failure) -> Vec<u16> {
+            let mut stack = failure.stack.clone();
+            let name = &failure.name;
+            let class = units(&failure.class);
+            let error = units("Error");
+            // `improveStack`.
+            if name.ends_with(&error)
+                && stack.starts_with(name)
+                && matches!(stack.get(name.len()), None | Some(58 | 10))
+                && *name != class
+            {
+                let mut improved = class.clone();
+                let contains = class.windows(name.len()).any(|part| part == name.as_slice());
+                if !contains {
+                    push(&mut improved, " [");
+                    improved.extend_from_slice(name);
+                    improved.push(93);
+                }
+                improved.extend_from_slice(&stack[name.len()..]);
+                stack = improved;
+            }
+            let frames = units("\n    at");
+            if !stack.windows(frames.len()).any(|part| part == frames.as_slice()) {
+                stack.insert(0, 91);
+                stack.push(93);
+            }
+            if self.indentation != 0 {
+                let indentation = spaces(self.indentation);
+                let mut indented = Vec::with_capacity(stack.len());
+                for unit in stack {
+                    indented.push(unit);
+                    if unit == 10 {
+                        indented.extend_from_slice(&indentation);
+                    }
+                }
+                stack = indented;
+            }
+            stack
         }
 
         /// `formatProperty` of an object's own property (`hidden` for one that is not
@@ -542,6 +604,14 @@ pub mod __tsr_host_console {
                 Value::Date(_, iso) => {
                     return iso.clone().unwrap_or_else(|| units("Invalid Date"));
                 }
+                Value::Error(failure) => {
+                    base = self.format_error(failure);
+                    // `formatError`'s text is the whole value when it lists no properties.
+                    if failure.fields.is_empty() {
+                        return base;
+                    }
+                    (units(&failure.class), units("{"), "}", Extras::Object)
+                }
                 _ => return self.format_value(value, recurse, typed_array),
             };
             if !within {
@@ -553,6 +623,7 @@ pub mod __tsr_host_console {
             recurse += 1;
             let id = match value {
                 Value::Object(object) => object.id,
+                Value::Error(failure) => failure.id,
                 _ => 0,
             };
             self.seen.push(id);
@@ -678,6 +749,20 @@ pub mod __tsr_host_console {
                         }
                     }
                 }
+                Value::Error(failure) => {
+                    keys = failure.fields.len();
+                    for (key, item, hidden) in &failure.fields {
+                        self.indentation += if o.compact_all { 3 } else { 2 };
+                        let text = self.format_value(item, recurse, false);
+                        let mut extra = units(" ");
+                        if o.compact_all && o.break_length < width(&text) as f64 {
+                            extra = units("\n");
+                            extra.extend(spaces(self.indentation));
+                        }
+                        self.indentation -= if o.compact_all { 3 } else { 2 };
+                        output.push(self.named(key, *hidden, &extra, text));
+                    }
+                }
                 _ => {}
             }
             if id != 0
@@ -747,7 +832,9 @@ pub mod __tsr_host_console {
             if !self.o.compact_all {
                 if self.o.compact >= 1.0 {
                     let entries = output.len();
-                    if extras == Extras::Array && entries > 6 {
+                    let frame = units(FRAME.trim_start());
+                    let traced = output.iter().any(|entry| entry.windows(frame.len()).any(|part| part == frame.as_slice()));
+                    if extras == Extras::Array && entries > 6 && !traced {
                         output = self.group_array_elements(output, numeric);
                     }
                     if (self.current_depth.saturating_sub(recurse) as f64) < self.o.compact && entries == output.len() {
@@ -899,6 +986,145 @@ pub mod __tsr_host_console {
         }
     }
 
+    // @helper console_dynamic
+    /// A dynamically typed value as `util.inspect` shows it. `path` holds the addresses of the
+    /// objects open around it; `error` shows an error it holds.
+    pub fn dynamic_value(
+        value: &super::__tsr_dyn::Value,
+        path: &mut Vec<usize>,
+        error: &mut dyn FnMut(&super::__tsr_error::Error, &mut Vec<usize>) -> Value,
+    ) -> Value {
+        use super::__tsr_dyn::Value as Dynamic;
+        match value {
+            Dynamic::Undefined => Value::Undefined,
+            Dynamic::Null => Value::Null,
+            Dynamic::Bool(value) => Value::Bool(*value),
+            Dynamic::Number(value) => Value::Number(*value),
+            Dynamic::Text(value) => Value::Text(value.clone()),
+            Dynamic::Reason(reason) => error(reason, path),
+            Dynamic::Function(_) => panic!("printing a function value is unsupported"),
+            Dynamic::Array(_) | Dynamic::Object(_) => {
+                let id = value.identity() as usize;
+                let is_array = matches!(value, Dynamic::Array(_));
+                if path.contains(&id) {
+                    assert!(!is_array, "printing an array that holds itself is unsupported");
+                    return Value::Circular(id);
+                }
+                let length = value.shown_length().expect(
+                    "printing an array with named properties, or symbol keys, is unsupported",
+                );
+                path.push(id);
+                let entries = value.entries().unwrap_or_default();
+                let shown = if is_array {
+                    let mut items: Vec<Value> = (0..length).map(|_| Value::Hole).collect();
+                    for (key, item) in entries {
+                        let at = ::std::string::String::from_utf16_lossy(&key);
+                        if let Some(slot) = at.parse::<usize>().ok().and_then(|at| items.get_mut(at))
+                        {
+                            *slot = dynamic_value(&item, path, error);
+                        }
+                    }
+                    Value::Array(items)
+                } else {
+                    Value::Object(Object {
+                        id,
+                        class: None,
+                        fields: entries
+                            .into_iter()
+                            .map(|(key, item)| (key.into(), dynamic_value(&item, path, error)))
+                            .collect(),
+                        accessors: &[],
+                    })
+                };
+                path.pop();
+                shown
+            }
+        }
+    }
+    // @end-helper
+
+    // @helper console_errors
+    /// A primitive rejection reason as the value it is.
+    pub fn reason_value(error: &super::__tsr_error::Error) -> Value {
+        use super::__tsr_error::Primitive;
+        match error.reason() {
+            Some(Primitive::Undefined) => Value::Undefined,
+            Some(Primitive::Null) => Value::Null,
+            Some(Primitive::Boolean(value)) => Value::Bool(*value),
+            Some(Primitive::Number(value)) => Value::Number(*value),
+            Some(Primitive::BigInt) => Value::BigInt(error.message.clone()),
+            Some(Primitive::Symbol(_)) => Value::Symbol(error.message.clone()),
+            _ => Value::Text(error.message.clone()),
+        }
+    }
+
+    /// An error a built-in constructor or Node.js made, as `util.inspect` shows it: its own
+    /// properties (Node.js's `code`, `errno`, ...), the ones the program added (`added`), then
+    /// `cause` and an AggregateError's `errors`, which `nested` shows.
+    pub fn builtin_error(
+        error: &super::__tsr_error::Error,
+        added: Vec<(Vec<u16>, Value)>,
+        nested: &mut dyn FnMut(&super::__tsr_error::Error) -> Value,
+    ) -> Value {
+        use ::std::borrow::Cow;
+        fn property(value: &super::__tsr_error::Property) -> Value {
+            use super::__tsr_error::Property;
+            match value {
+                Property::Text(text) => Value::Text(text.clone()),
+                Property::Number(number) => Value::Number(*number),
+                Property::Object(entries) => Value::Object(Object {
+                    id: 0,
+                    class: None,
+                    fields: entries.iter().map(|(key, value)| (units(key).into(), property(value))).collect(),
+                    accessors: &[],
+                }),
+            }
+        }
+        let stack = error.stack();
+        let name = error.name();
+        let mut fields: Vec<(Cow<'static, [u16]>, Value, bool)> = error
+            .own_properties()
+            .iter()
+            .map(|(key, value)| (units(key).into(), property(value), false))
+            .collect();
+        for (key, value) in added {
+            // `formatError` leaves out a name or message the stack already shows. The message the
+            // constructor was given is not enumerable.
+            if (key == units("name") || key == units("message"))
+                && match &value {
+                    Value::Text(text) => stack.windows(text.len().max(1)).any(|part| part == text.as_slice()) || text.is_empty(),
+                    _ => false,
+                }
+            {
+                continue;
+            }
+            if key == units("message") && !error.message.is_empty() {
+                continue;
+            }
+            match fields.iter_mut().find(|(name, _, _)| name.as_ref() == key.as_slice()) {
+                Some(field) => field.1 = value,
+                None => fields.push((key.into(), value, false)),
+            }
+        }
+        if let Some(cause) = error.cause.as_deref() {
+            fields.push((units("cause").into(), nested(cause), true));
+        }
+        if error.name == units("AggregateError")
+            && error.is_builtin()
+            && let Some(errors) = error.errors.as_deref()
+        {
+            let items = errors.iter().map(nested).collect();
+            fields.push((units("errors").into(), Value::Array(items), true));
+        }
+        let class = if error.is_dom_exception() {
+            Cow::Borrowed("DOMException")
+        } else {
+            Cow::Owned(::std::string::String::from_utf16_lossy(&error.name))
+        };
+        Value::Error(::std::boxed::Box::new(Failure { id: error.address(), stack, name, class, fields }))
+    }
+    // @end-helper
+
     /// `JSON.stringify(value)` (`%j`): `None` for a circular structure (`[Circular]`), else
     /// the text, or `undefined` when nothing is written.
     fn json(value: &Value) -> Option<Vec<u16>> {
@@ -967,6 +1193,8 @@ pub mod __tsr_host_console {
                 out.push(125);
             }
             Value::Map(_) | Value::Set(_) => push(out, "{}"),
+            // The front end rejects errors where `%j` may write them.
+            Value::Error(_) => push(out, "{}"),
             Value::Circular(_) => return Err(()),
         }
         Ok(true)
@@ -998,6 +1226,8 @@ pub mod __tsr_host_console {
             Value::Object(_) | Value::Circular(_) => units("[object Object]"),
             Value::Map(_) => units("[object Map]"),
             Value::Set(_) => units("[object Set]"),
+            // `Error.prototype.toString`: the stack's first line.
+            Value::Error(failure) => failure.stack.split(|&unit| unit == 10).next().unwrap_or_default().to_vec(),
         })
     }
 
@@ -1074,6 +1304,19 @@ pub mod __tsr_host_console {
         }
     }
 
+    /// Whether `value` is, or holds, an Error.
+    fn holds_error(value: &Value) -> bool {
+        match value {
+            Value::Error(_) => true,
+            Value::Array(items) | Value::Set(items) => items.iter().any(holds_error),
+            Value::Map(entries) => entries
+                .iter()
+                .any(|(key, value)| holds_error(key) || holds_error(value)),
+            Value::Object(object) => object.fields.iter().any(|(_, value)| holds_error(value)),
+            _ => false,
+        }
+    }
+
     /// `util.format(first, ...rest)`.
     fn format(args: &[Arg]) -> Vec<u16> {
         let mut out = Vec::new();
@@ -1099,6 +1342,12 @@ pub mod __tsr_host_console {
                 if used < rest.len() {
                     let mut text = Vec::new();
                     let value = &rest[used];
+                    // The front end refuses these where the format string is a constant;
+                    // otherwise they are refused here.
+                    assert!(
+                        !matches!(next, 106 | 111) || !holds_error(value),
+                        "%j and %o of an Error are unsupported"
+                    );
                     match next {
                         // 's': numbers and bigints as `formatNumber` writes them, objects
                         // inspected to depth 0, other values as `String` converts them.
@@ -1107,6 +1356,7 @@ pub mod __tsr_host_console {
                             // A typed array's `toString` is not a global's (`hasBuiltInToString`).
                             Arg::Typed(..) => text.extend(string_of(value).unwrap_or_default()),
                             Arg::Array(_)
+                            | Arg::Error(_)
                             | Arg::Object(_)
                             | Arg::Map(_)
                             | Arg::Set(_)
@@ -1283,7 +1533,9 @@ pub mod __tsr_host_console {
                 | Arg::Map(_)
                 | Arg::Set(_)
                 | Arg::Date(..)
-                | Arg::Circular(_),
+                | Arg::Circular(_)
+                | Arg::Class(_)
+                | Arg::Error(_),
             ) => true,
             _ => false,
         };

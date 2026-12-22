@@ -1180,6 +1180,7 @@ impl<'a> Effects<'a> {
                 if matches!(
                     part,
                     crate::ir::CaughtPart::MaybeName
+                        | crate::ir::CaughtPart::MaybeStack
                         | crate::ir::CaughtPart::DataText
                         | crate::ir::CaughtPart::MaybeMessage
                         | crate::ir::CaughtPart::ImplicitText

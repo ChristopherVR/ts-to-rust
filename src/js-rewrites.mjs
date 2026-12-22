@@ -36,29 +36,53 @@ export function lowerSource(file, text) {
 }
 
 // Destructuring `undefined` or `null` throws a TypeError whose message names the pattern,
-// which property reads do not reproduce: the position of a value a pattern takes apart whose
-// inferred type in the emitted module `text` admits one, or undefined.
-export function nullableDestructured(file, text) {
-  if (!text.includes('__tsr_s')) return undefined;
+// which property reads do not reproduce; an array pattern iterates its value, which index reads
+// reproduce for an array only (not a string, a Map or a generator). The position and reason of a
+// value a pattern takes apart whose inferred type in the emitted module `text` does not allow
+// the reads, or undefined.
+export function refusedDestructured(file, text) {
+  if (!text.includes('__tsr_s') && !text.includes('__tsr_a')) return undefined;
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
   const empty = type => type.kind === K.UndefinedKeyword || ts.isLiteralTypeNode(type) && type.literal.kind === K.NullKeyword
     || ts.isUnionTypeNode(type) && type.types.some(empty);
+  const array = type => ts.isArrayTypeNode(type) || ts.isTupleTypeNode(type)
+    || ts.isParenthesizedTypeNode(type) && array(type.type)
+    || ts.isTypeOperatorNode(type) && type.operator === K.ReadonlyKeyword && array(type.type)
+    || ts.isUnionTypeNode(type) && type.types.every(array);
   let found;
+  let reason = 'destructuring a value that may be undefined or null is unsupported';
   (function visit(node) {
     if (found) return;
-    if ((ts.isVariableDeclaration(node) || ts.isParameter(node)) && ts.isIdentifier(node.name) && /^__tsr_s\d+$/u.test(node.name.text)
-        && (node.questionToken || node.type && empty(node.type))) found = node;
-    else ts.forEachChild(node, visit);
+    const name = (ts.isVariableDeclaration(node) || ts.isParameter(node)) && ts.isIdentifier(node.name)
+      ? node.name.text : '';
+    if (/^__tsr_[sa]\d+$/u.test(name) && (node.questionToken || node.type && empty(node.type))) found = node;
+    else if (/^__tsr_a\d+$/u.test(name) && !(node.type && array(node.type))) {
+      found = node;
+      reason = 'an array pattern of a value not proved to be an array is unsupported';
+    } else ts.forEachChild(node, visit);
   })(source);
-  return found && source.getLineAndCharacterOfPosition(found.getStart(source));
+  return found && { ...source.getLineAndCharacterOfPosition(found.getStart(source)), reason };
 }
 
-// An object pattern this rewrite reproduces: names and nested object patterns, with plain keys.
+// A pattern this rewrite reproduces: names and nested patterns, with plain keys in an object
+// pattern, and in an array pattern (whose value must prove to be an array, see
+// `refusedDestructured`) a rest element that is a name.
 function plainPattern(pattern) {
+  if (ts.isArrayBindingPattern(pattern)) {
+    return pattern.elements.every(element => ts.isOmittedExpression(element)
+      || (!element.dotDotDotToken || ts.isIdentifier(element.name))
+        && (ts.isIdentifier(element.name) || plainPattern(element.name)));
+  }
   return ts.isObjectBindingPattern(pattern) && pattern.elements.every(element => !element.dotDotDotToken
     && (!element.propertyName || ts.isIdentifier(element.propertyName) || ts.isStringLiteral(element.propertyName)
       || ts.isNumericLiteral(element.propertyName))
     && (ts.isIdentifier(element.name) || element.propertyName && plainPattern(element.name)));
+}
+
+// The names a pattern this rewrite reproduces binds.
+function patternNames(pattern) {
+  return pattern.elements.flatMap(element => ts.isOmittedExpression(element) ? []
+    : ts.isIdentifier(element.name) ? [element.name.text] : patternNames(element.name));
 }
 
 function patternEdits(source, next) {
@@ -73,9 +97,15 @@ function patternEdits(source, next) {
   const written = node => text.slice(node.getStart(source), node.end);
   // `[name, value]` declarators reading `pattern` out of the value `from` names.
   const reads = (pattern, from, declarators) => {
-    for (const element of pattern.elements) {
+    const array = ts.isArrayBindingPattern(pattern);
+    for (const [index, element] of pattern.elements.entries()) {
+      if (ts.isOmittedExpression(element)) continue;
+      if (array && element.dotDotDotToken) {
+        declarators.push([element.name.text, `${from}.slice(${index})`]);
+        continue;
+      }
       const key = element.propertyName ?? element.name;
-      const read = ts.isIdentifier(key) ? `${from}.${key.text}` : `${from}[${written(key)}]`;
+      const read = array ? `${from}[${index}]` : ts.isIdentifier(key) ? `${from}.${key.text}` : `${from}[${written(key)}]`;
       let value = read;
       if (element.initializer) {
         const held = fresh('__tsr_h');
@@ -84,12 +114,14 @@ function patternEdits(source, next) {
       }
       if (ts.isIdentifier(element.name)) declarators.push([element.name.text, value]);
       else {
-        const held = fresh();
+        const held = fresh(holds(element.name));
         declarators.push([held, value]);
         reads(element.name, held, declarators);
       }
     }
   };
+  // The prefix of the name holding a value a pattern takes apart.
+  const holds = pattern => ts.isArrayBindingPattern(pattern) ? '__tsr_a' : '__tsr_s';
   const declare = (keyword, pattern, initializer) => {
     const declarators = [];
     const value = written(initializer);
@@ -97,8 +129,8 @@ function patternEdits(source, next) {
     // A `require` returns its module's one exports object each time, so it can be read once
     // per property. Other values are held, so that `refusedSource` can check their type.
     const direct = ts.isCallExpression(initializer) && ts.isIdentifier(initializer.expression) && initializer.expression.text === 'require';
-    if (!direct) {
-      from = fresh();
+    if (!direct || ts.isArrayBindingPattern(pattern)) {
+      from = fresh(holds(pattern));
       declarators.push([from, value]);
     }
     reads(pattern, from, declarators);
@@ -121,7 +153,7 @@ function patternEdits(source, next) {
       const bound = [];
       const statements = node.parameters.flatMap(parameter => {
         if (ts.isIdentifier(parameter.name)) return [];
-        const name = fresh();
+        const name = fresh(holds(parameter.name));
         bound.push({ parameter, name });
         const declarators = [];
         reads(parameter.name, name, declarators);
@@ -157,9 +189,7 @@ function parameterPatterns(fn) {
   const first = fn.parameters.indexOf(patterns[0]);
   if (patterns.some(parameter => parameter.dotDotDotToken || !plainPattern(parameter.name))) return false;
   if (fn.parameters.slice(first + 1).some(parameter => parameter.initializer)) return false;
-  const names = new Set(patterns.flatMap(function bound(item) {
-    return item.name.elements.flatMap(element => ts.isIdentifier(element.name) ? [element.name.text] : bound({ name: element.name }));
-  }));
+  const names = new Set(patterns.flatMap(parameter => patternNames(parameter.name)));
   return !(ts.isBlock(fn.body) && fn.body.statements.some(statement => ts.isFunctionDeclaration(statement) && names.has(statement.name?.text)));
 }
 

@@ -1998,9 +1998,23 @@ impl<'m> Emitter<'m> {
         let (_, message, _) = self.class_field(&root, "message")?;
         let value = self.expression(value, scope)?.rust;
         let temp = self.fresh_local_name("__tsr_thrown", scope);
-        Ok(format!(
-            "{{ let {temp} = {value}; self::__tsr_error::Error::object({temp}.with(|o| o.ref_{name}().clone()), {temp}.with(|o| o.ref_{message}().clone()), {temp}) }}"
-        ))
+        // An object given a `cause` passes it to the error.
+        let cause = match self.class_field(&root, "tsr_cause") {
+            Ok((_, cause, _)) => {
+                format!("let __tsr_cause = {temp}.with(|o| o.ref_{cause}().clone()); ")
+            }
+            Err(_) => String::new(),
+        };
+        let error = format!(
+            "self::__tsr_error::Error::object({temp}.with(|o| o.ref_{name}().clone()), {temp}.with(|o| o.ref_{message}().clone()), {temp})"
+        );
+        Ok(if cause.is_empty() {
+            format!("{{ let {temp} = {value}; {error} }}")
+        } else {
+            format!(
+                "{{ let {temp} = {value}; {cause}let __tsr_error = {error}; match __tsr_cause {{ ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error }} }}"
+            )
+        })
     }
 }
 

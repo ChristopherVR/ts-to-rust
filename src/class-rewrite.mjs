@@ -19,6 +19,7 @@ import { hasNodeStreams, lowerNodeStreams } from './node-streams.mjs';
 import { lowerConstructorValues } from './constructor-values.mjs';
 import { setRewrittenOrigin } from './js-lane.mjs';
 import { applyEdits, blank } from './source-edits.mjs';
+import { annotateAggregateErrors, hasErrorsRead } from './aggregate-errors.mjs';
 import { afterImports, createImporter } from './rewrite-imports.mjs';
 
 const K = ts.SyntaxKind;
@@ -733,7 +734,8 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   const util = [...files].some(file => hasNodeUtil(file.text));
   const nodeStreams = [...files].some(file => hasNodeStreams(file.text));
   const classValues = [...files].some(file => /\bclass\b/u.test(file.text));
-  if (!found.decorators && !found.mixins && !receivers.size && !builtins && !thens && !streams && !util && !nodeStreams && !classValues) return undefined;
+  const errorsReads = [...files].some(file => hasErrorsRead(file.text));
+  if (!errorsReads && !found.decorators && !found.mixins && !receivers.size && !builtins && !thens && !streams && !util && !nodeStreams && !classValues) return undefined;
   const edits = new Map([...files].map(file => [file, []]));
   const runtimeNodes = [];
   const decoratorNodes = [];
@@ -754,6 +756,15 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   // node:util's functions become plain TypeScript (src/node-util.mjs).
   if (util && lowerNodeUtil({ program, checker, files, fail, edits })) {
     // The modules loading at compile time cannot load node:util: they run the rewritten text.
+    const sources = new Map(originals ?? [...files].map(file => [file.fileName, file.text]));
+    for (const [file, list] of edits) {
+      if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
+    }
+    const first = rebuild(program, host, edits, evaluationExtras, sources);
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
+  }
+  // The elements of a caught AggregateError's errors are typed (src/aggregate-errors.mjs).
+  if (errorsReads && annotateAggregateErrors({ checker, files, edits })) {
     const sources = new Map(originals ?? [...files].map(file => [file.fileName, file.text]));
     for (const [file, list] of edits) {
       if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);

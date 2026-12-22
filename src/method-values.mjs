@@ -323,6 +323,7 @@ function methodArgument(context, node) {
   const label = node.getText(context.file);
   let parameters;
   let once;
+  let consoleMethod = false;
   if (ts.isIdentifier(node)) {
     // A global built-in function (`parseFloat`).
     if (!fromLib || !declarations.every(ts.isFunctionDeclaration)) return false;
@@ -352,7 +353,12 @@ function methodArgument(context, node) {
       const receiverSymbol = ts.isIdentifier(receiver) ? resolveAlias(checker, checker.getSymbolAtLocation(receiver)) : undefined;
       const staticReceiver = receiverSymbol && isLibFile(receiverSymbol.declarations?.[0]?.getSourceFile() ?? context.file)
         && STATIC.has(receiver.text);
-      if (staticReceiver) {
+      // Node.js binds the console's methods: the callback takes what the caller passes.
+      consoleMethod = ownerName === 'Console' && receiverSymbol !== undefined && receiver.text === 'console'
+        && isLibFile(receiverSymbol.declarations?.[0]?.getSourceFile() ?? context.file);
+      if (consoleMethod) {
+        parameters = Infinity;
+      } else if (staticReceiver) {
         if (place.array && (receiver.text === 'Math' || receiver.text === 'Number' && /^is/u.test(node.name.text))) return false;
       } else if (BOUND.get(ownerName) !== node.name.text) {
         const message = place.lib && builtinMessage(ownerName, node.name.text);
@@ -367,8 +373,10 @@ function methodArgument(context, node) {
         fail(node, `${label} is a built-in method passed without its object: JavaScript calls it with \`this\` undefined,`
           + ' and most built-in methods then throw a TypeError; pass an arrow function that calls it on its object');
       }
-      if (methods.some(item => item.parameters.some(parameter => parameter.dotDotDotToken))) return false;
-      parameters = Math.max(...methods.map(item => ownParameters(item).length));
+      if (!consoleMethod) {
+        if (methods.some(item => item.parameters.some(parameter => parameter.dotDotDotToken))) return false;
+        parameters = Math.max(...methods.map(item => ownParameters(item).length));
+      }
     } else {
       const implementation = methods.find(item => item.body) ?? methods[0];
       if (!implementation.body) return false;

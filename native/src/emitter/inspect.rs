@@ -29,7 +29,13 @@ impl Emitter<'_> {
         let borrowed = matches!(value, Expr::Variable { name } if scope.get(name).is_some_and(|local| local.borrowed));
         let (binding, ty) = match self.place(value, scope)? {
             Some((place, ty))
-                if borrowed && (ty.record_name().is_some() || ty.element().is_some()) =>
+                if borrowed
+                    && (ty.record_name().is_some()
+                        || ty.element().is_some()
+                        || ty.map_key().is_some()
+                        || ty.class_name().is_some())
+                    // An unwrapped optional is a reference already.
+                    || place.contains(".as_ref().expect(") && place.ends_with(')') =>
             {
                 (
                     format!(
@@ -68,7 +74,7 @@ impl Emitter<'_> {
     }
 
     /// The type a value of `ty` is borrowed as (a string as its code units).
-    fn inspect_view(ty: Scalar) -> String {
+    pub(super) fn inspect_view(ty: Scalar) -> String {
         if ty == Scalar::Text {
             return String::from("[u16]");
         }
@@ -84,7 +90,7 @@ impl Emitter<'_> {
 
     /// An expression building the `Value` of `var` (a `&inspect_view(ty)`), with the open
     /// objects in `__tsr_path`.
-    fn inspect_build(
+    pub(super) fn inspect_build(
         &self,
         shape: &InspectShape,
         ty: Scalar,
@@ -290,7 +296,23 @@ impl Emitter<'_> {
                 let name = self.inspect_function(*id, ty)?;
                 format!("self::{name}({var}, __tsr_path)")
             }
-            InspectShape::Record { .. } | InspectShape::Class { .. } => {
+            InspectShape::Dyn { v } => {
+                if ty != Scalar::dynamic() {
+                    return invalid("inspect dynamic shape over a static value");
+                }
+                let error = Scalar::error();
+                let InspectShape::Ref { id } = v.as_ref() else {
+                    return invalid("inspect dynamic shape without its error shape");
+                };
+                let name = self.inspect_function(*id, error)?;
+                self.require_helpers(&["console_dynamic"]);
+                format!(
+                    "{console}::dynamic_value({var}, __tsr_path, &mut |__tsr_error, __tsr_path| self::{name}(__tsr_error, __tsr_path))"
+                )
+            }
+            InspectShape::Record { .. }
+            | InspectShape::Class { .. }
+            | InspectShape::Error { .. } => {
                 return invalid("an inspected record or class must be named by the inspect table");
             }
         })
@@ -355,6 +377,20 @@ impl Emitter<'_> {
                 entries(items, seen, list, text);
             }
             InspectShape::Record { fields, .. } => entries(fields, seen, list, text),
+            InspectShape::Dyn { v } => {
+                (*list, *text) = (true, true);
+                self.inspect_scan(v, seen, list, text);
+            }
+            InspectShape::Error { classes, instances } => {
+                // Messages and stacks may hold any text.
+                *text = true;
+                for class in classes {
+                    entries(&class.fields, seen, list, text);
+                }
+                for instance in instances {
+                    self.inspect_scan(&InspectShape::Ref { id: instance.id }, seen, list, text);
+                }
+            }
             InspectShape::Class { classes, .. } => {
                 for class in classes {
                     *text |= !class.label.is_ascii()
@@ -388,8 +424,18 @@ impl Emitter<'_> {
 
     /// The function building the `Value` of a record or class instance of the inspect table's
     /// entry `id` (generated once).
-    fn inspect_function(&self, id: usize, ty: Scalar) -> Result<String> {
-        let name = format!("__tsr_inspect_{id}");
+    pub(super) fn inspect_function(&self, id: usize, ty: Scalar) -> Result<String> {
+        // An Error entry has two functions: one for errors, one for the objects of the classes
+        // extending `Error`.
+        let name = if matches!(
+            self.inspect_shapes.get(id),
+            Some(InspectShape::Error { .. })
+        ) && ty.class_name().is_some()
+        {
+            format!("__tsr_inspect_{id}_object")
+        } else {
+            format!("__tsr_inspect_{id}")
+        };
         if self.inspect_functions.borrow().contains_key(&id) {
             return Ok(name);
         }
@@ -480,6 +526,9 @@ impl Emitter<'_> {
                     "\n#[allow(unused_variables)]\nfn {name}(__tsr_object: &{ty}, __tsr_path: &mut ::std::vec::Vec<usize>) -> {VALUE} {{\n    let __tsr_id = __tsr_object.address();\n    if __tsr_path.contains(&__tsr_id) {{\n        return {VALUE}::Circular(__tsr_id);\n    }}\n    __tsr_path.push(__tsr_id);\n    let __tsr_value = __tsr_object.with(|__tsr_o| match __tsr_o {{ {} }});\n    __tsr_path.pop();\n    __tsr_value\n}}\n",
                     arms.join(", ")
                 )
+            }
+            Some(InspectShape::Error { classes, instances }) => {
+                self.error_inspect_functions(id, classes, instances)?
             }
             _ => return invalid(format!("missing inspect shape {id}")),
         };

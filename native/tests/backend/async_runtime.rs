@@ -25,6 +25,11 @@ mod __tsr_error {
             }
         }
 
+        /// These errors have no stack to leave out.
+        pub fn frameless(self) -> Self {
+            self
+        }
+
         /// Every rejection here has an Error as its reason.
         pub fn rejection_line(&self) -> Option<String> {
             None

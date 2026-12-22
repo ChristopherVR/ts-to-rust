@@ -490,7 +490,11 @@ function literalKeys({ file, checker, list }, files) {
         && receiver.symbol?.flags & ts.SymbolFlags.Class && !(receiver.flags & ts.TypeFlags.Union)
         && receiver.symbol.declarations?.every(declaration => own.has(declaration.getSourceFile()))
         && checker.getPropertyOfType(receiver, key.text);
-      if (member && !checker.getIndexInfosOfType(receiver).length) {
+      // `e['stack']` of a built-in Error is `e.stack`.
+      const errorMember = ts.isStringLiteralLike(key) && ['name', 'message', 'stack'].includes(key.text)
+        && /Error$/u.test(receiver.symbol?.name ?? '')
+        && receiver.symbol.declarations?.every(declaration => declaration.getSourceFile().isDeclarationFile);
+      if (errorMember || member && !checker.getIndexInfosOfType(receiver).length) {
         list.push({ start: node.expression.end, end: node.end, text: `${node.questionDotToken ? '?.' : '.'}${key.text}` });
       }
     }
