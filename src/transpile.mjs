@@ -1137,6 +1137,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     checker, fail, isDefaultLibrary, hasFn, elementOf, definedOf, optionalOf,
     shareableKind: type => shareableKind(type), failShared: (node, kind, message) => failShared(node, kind, message),
     sharedHandle: type => Boolean(sharedCollectionOf(definedOf(type) ?? type)),
+    readsLive: loop => Boolean(liveLoops.get(loop)),
     isComposite: type => isCollection(type) || Boolean(recordOf(type)),
     valueType: type => valueType(type), ownedType: type => ownedType(type),
     coerce: (value, target, node) => coerce(value, target, node), owned: (value, node) => owned(value, node),
@@ -6978,7 +6979,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!target) throw error;
       live = true;
     }
-    if (target && (live || liveLoops.has(target))) liveLoops.set(target, value);
+    // (A generator's loop that yields reads live: code running meanwhile may change it.)
+    if (target && (live || liveLoops.has(target) || generators.suspendsInside(target))) liveLoops.set(target, value);
     return consumeShared(value, info);
   }
 
@@ -12107,11 +12109,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const iterator = generators.collectionInput(input, source, true);
         const pair = bindLocal(binding, { type: yieldedOf(iterator.type), mutable: false }, bodyScope);
         const body = lowerList(statements, bodyScope, result, true);
-        generators.checkSuspendedLoop(node, input.ir);
+        generators.checkSuspendedLoop(node, input);
         return generators.forOf(iterator, { name: pair.name, mutable: false }, body);
       }
       const body = lowerList(statements, bodyScope, result, true);
-      generators.checkSuspendedLoop(node, input.ir);
+      generators.checkSuspendedLoop(node, input);
       const ir = { kind: 'forofmap', input: input.ir, body };
       if (key) ir.key = key;
       if (value) ir.value = value;
@@ -23483,7 +23485,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           ? { kind: 'expr', value: { kind: 'cellset', cell: { kind: 'variable', name: target.name }, value } }
           : { kind: 'assign', name: target.name, op: '=', value });
       }
-      generators.checkSuspendedLoop(node, input.ir);
+      generators.checkSuspendedLoop(node, input);
       const present = { kind: 'dicthas', input: input.ir, key: { kind: 'variable', name: local.name }, inherited: false };
       return [{ kind: 'forof', name: local.name, mutable, input: { kind: 'dictkeys', input: input.ir }, body: [{ kind: 'if', test: present, yes: body }] }];
     }
@@ -23531,7 +23533,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const handle = { kind: 'variable', name: '__tsr_live' + forOfEntries++ };
           const index = { kind: 'variable', name: '__tsr_index' + forOfEntries++ };
           const body = lowerList(ts.isBlock(node.statement) ? node.statement.statements : [node.statement], bodyScope, result, true);
-          generators.checkSuspendedLoop(node, input.ir);
+          generators.checkSuspendedLoop(node, input);
           return [
             { kind: 'let', name: handle.name, type: input.type, mutable: false, value: viewLoop.start },
             { kind: 'let', name: index.name, type: 'f64', mutable: true, value: { kind: 'literal', type: 'f64', value: '0' } },
@@ -23631,7 +23633,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (iterated) iterating.add(iterated);
           try {
             const body = [...prefix, ...lowerList(statements, bodyScope, result, true)];
-            generators.checkSuspendedLoop(node, input.ir);
+            generators.checkSuspendedLoop(node, input);
             const start = { kind: 'let', name: counter, type: 'f64', mutable: true, value: { kind: 'literal', type: 'f64', value: '0' } };
             const live = liveLoops.get(node);
             if (live) {
@@ -23710,7 +23712,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const counter = '__tsr_index' + forOfEntries++;
           const index = { kind: 'variable', name: counter };
           const body = lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true);
-          generators.checkSuspendedLoop(node, input.ir);
+          generators.checkSuspendedLoop(node, input);
           const read = { kind: 'typedat', input: input.ir, index, float: !numericTyped(iteratedLocal.type) || floatTyped(iteratedLocal.type) };
           return [
             { kind: 'let', name: counter, type: 'f64', mutable: true, value: { kind: 'literal', type: 'f64', value: '0' } },
@@ -23725,7 +23727,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         try {
           const body = [...unpacked,
             ...lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true)];
-          generators.checkSuspendedLoop(node, input.ir);
+          generators.checkSuspendedLoop(node, input);
           const live = liveLoops.get(node);
           const marked = liveLoops.delete(node);
           if (live) {

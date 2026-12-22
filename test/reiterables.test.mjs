@@ -46,3 +46,25 @@ export async function explicit(): Promise<string> {
 }
 `, ['methods', 'generators', 'own', 'factory', 'delegated', 'explicit']);
 });
+
+// A generator's loop over a field or module state sees changes made while it is suspended.
+test('a loop that yields reads a field or module state live', async t => {
+  await compareAwaited(t, `
+class Tree { constructor(public value: number, public children: Tree[] = []) {}
+  *walk(): Generator<number> { yield this.value; for (const c of this.children) yield* c.walk(); } }
+export function tree(): string { return [...new Tree(1, [new Tree(2), new Tree(3, [new Tree(4)])]).walk()].join(); }
+class Bag { items: number[] = [1, 2]; *each(): Generator<number> { for (const i of this.items) yield i; } }
+export function live(): string { const b = new Bag(); let out = ''; for (const v of b.each()) { out += v; if (b.items.length < 4) b.items.push(v + 10); } return out; }
+export function removed(): string { const b = new Bag(); b.items = [1, 2, 3, 4]; let out = ''; for (const v of b.each()) { out += v; b.items.pop(); } return out; }
+export function replaced(): string { const b = new Bag(); let out = ''; for (const v of b.each()) { out += v; b.items = [9]; } return out; }
+class Registry { private names = new Set<string>(); private ages = new Map<string, number>();
+  add(n: string, a: number): void { this.names.add(n); this.ages.set(n, a); }
+  *each(): Generator<string> { for (const n of this.names) yield n; for (const [k, v] of this.ages) yield k + v; } }
+export function registry(): string { const r = new Registry(); r.add('a', 1); let out = ''; let added = false; for (const v of r.each()) { out += v; if (!added) { added = true; r.add('b', 2); } } return out; }
+class Q { jobs: string[] = ['x']; async *drain(): AsyncGenerator<string> { for (const j of this.jobs) { await null; yield j; } } }
+export async function queue(): Promise<string> { const q = new Q(); let out = ''; for await (const j of q.drain()) { out += j; if (q.jobs.length < 3) q.jobs.push(j + 'y'); } return out; }
+const table: number[] = [1, 2];
+function* rows(): Generator<number> { for (const x of table) yield x; }
+export function moduleState(): string { let out = ''; for (const v of rows()) { out += v; if (table.length < 4) table.push(v * 10); } return out; }
+`, ['tree', 'live', 'removed', 'replaced', 'registry', 'queue', 'moduleState']);
+});

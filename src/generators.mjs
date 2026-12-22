@@ -410,15 +410,22 @@ export function createGeneratorLowering(ctx) {
     return found;
   }
 
+  // Whether `loop` is a `for...of` of a generator body that yields inside it.
+  function suspendsInside(loop) {
+    return ts.isForOfStatement(loop) && Boolean(enclosingGenerator(loop)) && yieldsIn(loop.statement);
+  }
+
   // A loop over a collection in a generator body: when the collection is a field or module
   // state and the body yields, code running while the generator is suspended could change it,
   // which JavaScript's live iteration would see (the compiled loop reads it once).
   function checkSuspendedLoop(loop, input) {
-    if (!enclosingGenerator(loop)) return;
-    let ir = input;
+    if (!enclosingGenerator(loop) || ctx.readsLive(loop)) return;
+    let ir = input.ir;
     while (ir && ['unwrap', 'group', 'some'].includes(ir.kind)) ir = ir.value;
     if (ir?.kind !== 'load' || !yieldsIn(loop.statement)) return;
-    fail(loop.expression, 'iterating a field or module state across a yield is unsupported (JavaScript would see changes made while the generator is suspended); iterate a copy (for example [...x])');
+    // As a shared handle the collection is read live, as JavaScript reads it.
+    const message = 'iterating a field or module state across a yield is unsupported (JavaScript would see changes made while the generator is suspended); iterate a copy (for example [...x])';
+    ctx.failShared(loop.expression, ctx.shareableKind(input.type), message);
   }
 
   // Whether a value of this compiler type holds an iterator (also inside records).
@@ -1236,7 +1243,7 @@ export function createGeneratorLowering(ctx) {
     ];
   }
 
-  return { valueType, body, statement, expression, fromArray, fromAsyncClass, reiterable, iterate, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
+  return { valueType, body, statement, expression, suspendsInside, fromArray, fromAsyncClass, reiterable, iterate, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
     isGenerator, resultOf, resolvedResult, containsIterator, paramsIterator, collectionInput,
     checkSuspendedLoop };
 }

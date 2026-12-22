@@ -371,8 +371,6 @@ test('generator features outside the supported subset fail at conversion', async
       + 'class C { its: Generator<number>[] = []; add(it: Generator<number>): void { this.its.push(it); } }\n'
       + 'export function f(xs: number[], c: C): void { c.add(over(xs)); }',
       /a generator keeps a copy of the parameter xs, which its caller may still change/u],
-    ['a field iterated across a yield', 'export class C { xs: number[] = []; *g(): Generator<number> { for (const x of this.xs) yield x; } }',
-      /iterating a field or module state across a yield/u],
     ['a local generator capturing a changed array', 'export function f(): number { const xs = [1];\n'
       + 'function* g(): Generator<number> { yield* xs; }\nconst it = g(); xs.push(2); return [...it].length; }',
     /a generator cannot capture xs, which changes/u],
