@@ -97,6 +97,16 @@ class Store {
   named(i: number): void { if (this.items[i] === 'b' || i === 99) { return; } if (this.items[i] != null) this.items[i] = 'n'; }
   show(): string { return this.items.join() + this.scores.join(); }
 }
+class Grid {
+  cells: boolean[][] = [[false, false]];
+  toggle(r: number, c: number): void { const row = this.cells[r]; if (row && row[c] !== undefined) row[c] = !row[c]; }
+  show(): string { return this.cells.map(r => r.map(c => c ? 1 : 0).join('')).join('/'); }
+}
+export function grid(): string {
+  const g = new Grid();
+  g.toggle(0, 1); g.toggle(5, 0); g.toggle(0, 7); g.toggle(0, -1); g.toggle(0, 0.5);
+  return g.show();
+}
 export function tested(): string {
   const s = new Store();
   const r = [s.set(0, 'z'), s.set(5, 'q'), s.set(-1, 'n'), s.set(0.5, 'h')];
@@ -105,7 +115,7 @@ export function tested(): string {
 }
 `.replace("this.items[i] += '!'.length;", "this.items[i] = 'k';");
 
-test('writes after tested reads match Node', t => compareStrings(t, TESTED, ['tested']));
+test('writes after tested reads match Node', t => compareStrings(t, TESTED, ['tested', 'grid']));
 
 const DENSE = 'class C { items: number[] = [1, 2, 3]; ';
 const PAST_END = /an element write whose index may be past the end|a write past the end of an array|a field that may have holes/u;

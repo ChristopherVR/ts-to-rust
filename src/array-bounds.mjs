@@ -707,6 +707,9 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     if (ts.isBinaryExpression(parent) && ![K.EqualsToken, K.QuestionQuestionToken, K.BarBarToken, K.AmpersandAmpersandToken, K.CommaToken].includes(parent.operatorToken.kind)) return 'keep';
     if (ts.isTypeOfExpression(parent) || ts.isTemplateSpan(parent) || ts.isPrefixUnaryExpression(parent) && parent.operator === K.ExclamationToken) return 'keep';
     if (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) return 'keep';
+    // (An array is truthy: `a && x` never yields it.)
+    if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.AmpersandAmpersandToken && parent.left === site
+        || ts.isConditionalExpression(parent) && parent.condition === site) return 'keep';
     if (ts.isCallExpression(parent) && parent.arguments.includes(site) && libraryCall(parent)) {
       const callee = strip(parent.expression);
       const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : ts.isIdentifier(callee) ? callee.text : '';
