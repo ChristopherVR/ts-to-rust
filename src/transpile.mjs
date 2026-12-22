@@ -1138,6 +1138,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     shareableKind: type => shareableKind(type), failShared: (node, kind, message) => failShared(node, kind, message),
     sharedHandle: type => Boolean(sharedCollectionOf(definedOf(type) ?? type)),
     readsLive: loop => Boolean(liveLoops.get(loop)),
+    sharedItems: type => sharedCollectionOf(type)?.items.type,
     isComposite: type => isCollection(type) || Boolean(recordOf(type)),
     valueType: type => valueType(type), ownedType: type => ownedType(type),
     coerce: (value, target, node) => coerce(value, target, node), owned: (value, node) => owned(value, node),

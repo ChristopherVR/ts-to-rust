@@ -341,7 +341,7 @@ export function createGeneratorLowering(ctx) {
   // The iterator (or array) a `yield*` delegates to.
   function delegated(node, locals) {
     const { yields, returns, sent, async } = bodyType(node);
-    let input = iterableInput(ctx.owned(ctx.expression(node.expression, locals), node.expression), node.expression);
+    let input = sharedArrayIterator(iterableInput(ctx.owned(ctx.expression(node.expression, locals), node.expression), node.expression));
     const source = async && ctx.asyncClassIterator(input, node.expression, true);
     if (source) input = source.methods ? asyncAdapter(source.iterator, source.methods) : source.iterator;
     // In an async generator, an array or sync iterator goes through an async-from-sync
@@ -701,6 +701,35 @@ export function createGeneratorLowering(ctx) {
     const iterator = make(value);
     if (iterator?.type !== target) return undefined;
     return ownIterator ? iterator.ir : reiterable(value, make);
+  }
+
+  // An iterator over a shared array, which reads it live as JavaScript's array iterator does
+  // (and like it has no `return()` or `throw()`, and stays done).
+  function sharedArrayIterator(value) {
+    const element = ctx.elementOf(ctx.sharedItems(value.type) ?? '');
+    if (!element || ctx.definedOf(element) || element.startsWith('nullish<')) return value;
+    const id = adapters++;
+    const [handle, index] = [`__tsr_array${id}`, `__tsr_index${id}`];
+    const at = `__tsr_item${id}`;
+    const number = text => ({ kind: 'literal', type: 'f64', value: text });
+    const cell = { kind: 'variable', name: index };
+    const item = { kind: 'variable', name: at };
+    const set = next => ({ kind: 'expr', value: { kind: 'cellset', cell, value: next } });
+    const body = [
+      { kind: 'let', name: at, type: `optional<${element}>`, mutable: false, value: { kind: 'arrayat',
+        input: { kind: 'load', target: { kind: 'field', object: { kind: 'variable', name: handle }, field: 'items' } },
+        index: { kind: 'cellget', cell } } },
+      // (Past the end of any array once it has been done.)
+      { kind: 'if', test: { kind: 'isundefined', value: item, negate: false }, yes: [set(number('1e300'))],
+        no: [set({ kind: 'binary', op: '+', left: { kind: 'cellget', cell }, right: number('1') })] },
+      { kind: 'return', value: item },
+    ];
+    const type = generatorType({ yields: element });
+    const next = { kind: 'func', type: `func<optional<${element}>>`,
+      value: { kind: 'closure', type: `fn<optional<${element}>>`, params: [], body } };
+    return { type, ir: { kind: 'bind', name: handle, value: value.ir, then: {
+      kind: 'bind', name: index, value: { kind: 'cellnew', value: number('0') },
+      then: { kind: 'genmethods', type, next, return: null, throw: null } } } };
   }
 
   // The iterator a loop or a delegation reads (`[Symbol.iterator]()` of the value).

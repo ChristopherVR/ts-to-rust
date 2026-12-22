@@ -76,5 +76,24 @@ export function pushed(): string { const xs = [1]; function* g(): Generator<numb
 function make(xs: number[]): Generator<number> { function* g(): Generator<number> { for (const x of xs) yield x * 10; } return g(); }
 export function parameter(): string { const xs = [1]; const it = make(xs); xs.push(2); return [...it].join(); }
 export function keyed(): string { const m = new Map<string, number>(); function* g() { for (const [k, v] of m) yield k + v; } const it = g(); m.set('a', 1); return [...it].join(); }
-`, ['pushed', 'parameter', 'keyed']);
+export function changedCapture(): string { const xs = [1];
+function* g(): Generator<number> { yield* xs; }
+const it = g(); xs.push(2); return [...it].join(); }
+function over(xs: number[]): Generator<number> { function* g(): Generator<number> { yield* xs; } return g(); }
+export function outlivedParameter(): string { const xs = [1]; const it = over(xs); xs.push(2); return [...it].join(); }
+`, ['pushed', 'parameter', 'keyed', 'changedCapture', 'outlivedParameter']);
+});
+
+// `yield*` over an array the program changes reads it as JavaScript's array iterator does.
+test('delegation to a shared array reads it live', async t => {
+  await compareAwaited(t, `
+class Each { items: number[] = [1, 2]; *each(): Generator<number> { yield* this.items; } }
+export function field(): string { const b = new Each(); let out = ''; for (const v of b.each()) { out += v; if (b.items.length < 4) b.items.push(v + 10); } return out; }
+export function local(): string { const xs = [1, 2]; function* g(): Generator<number> { yield* xs; } let out = ''; for (const v of g()) { out += v; if (xs.length < 4) xs.push(v + 10); } return out; }
+const rowsTable = [1, 2];
+function* overTable(): Generator<number> { yield* rowsTable; }
+export function moduleState(): string { let out = ''; for (const v of overTable()) { out += v; if (rowsTable.length < 4) rowsTable.push(v + 10); } return out; }
+class Stack<T> implements Iterable<T> { private items: T[] = []; push(x: T): this { this.items.push(x); return this; } *[Symbol.iterator](): Iterator<T> { yield* this.items; } }
+export function container(): string { const s = new Stack<number>().push(1).push(2); s.push(3); return [...s].join(); }
+`, ['field', 'local', 'moduleState', 'container']);
 });

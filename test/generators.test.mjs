@@ -371,11 +371,6 @@ test('generator features outside the supported subset fail at conversion', async
       + 'class C { its: Generator<number>[] = []; add(it: Generator<number>): void { this.its.push(it); } }\n'
       + 'export function f(xs: number[], c: C): void { c.add(over(xs)); }',
       /a generator keeps a copy of the parameter xs, which its caller may still change/u],
-    ['a local generator capturing a changed array', 'export function f(): number { const xs = [1];\n'
-      + 'function* g(): Generator<number> { yield* xs; }\nconst it = g(); xs.push(2); return [...it].length; }',
-    /a generator cannot capture xs, which changes/u],
-    ['a local generator capturing a parameter it outlives', 'export function f(xs: number[]): Generator<number> {\n'
-      + 'function* g(): Generator<number> { yield* xs; }\nreturn g(); }', /a generator cannot capture the parameter xs/u],
     ['an iterator return() taking a required parameter', 'class It { next(): IteratorResult<number> { return { value: 1, done: false }; }\n'
       + 'return(v: number): IteratorResult<number> { return { value: v, done: true }; }\n'
       + '[Symbol.iterator](): It { return this; } }\nexport function f(): number { for (const x of new It()) return x; return 0; }',
