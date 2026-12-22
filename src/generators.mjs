@@ -14,6 +14,7 @@
 import ts from 'typescript';
 import { DYN } from './dynamic.mjs';
 import { promisedOf } from './promises.mjs';
+import { constantPerIteration, madeInIteration } from './captures.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -555,7 +556,9 @@ export function createGeneratorLowering(ctx) {
         if (local && !local.cell && !local.caught) {
           if (ctx.hasFn(local.type)) fail(node, `a generator cannot capture the function value ${node.text}`);
           if (local.type === 'bytes' || local.type === 'dataview') fail(node, `a generator cannot capture the borrowed bytes ${node.text}`);
-          if (changes(symbol, local)) fail(node, `a generator cannot capture ${node.text}, which changes (JavaScript would share the variable)`);
+          if (changes(symbol, local) && !(madeInIteration(symbol, fnNode) && constantPerIteration(symbol, ctx.referenced))) {
+            fail(node, `a generator cannot capture ${node.text}, which changes (JavaScript would share the variable)`);
+          }
           const declaration = symbol.valueDeclaration;
           if ((ctx.isComposite(local.type) || ctx.hasFn(local.type)) && declaration && ts.isParameter(declaration)
               && declaration.parent === fn && mayOutlive(fn)) {

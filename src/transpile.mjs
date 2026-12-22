@@ -15,6 +15,7 @@ import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOpt
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { findEarlyUses } from './early-uses.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
+import { assignedWithin, constantPerIteration, iterationCells, madeInIteration } from './captures.mjs';
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteMethodValues } from './method-values.mjs';
@@ -13201,8 +13202,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Types a shared cell can hold: read by copying, written whole.
   function cellable(type) {
     const inner = definedOf(type) ?? nullishOf(type) ?? type;
-    // A record is an immutable value: reading the cell's copy is exact.
-    return ['f64', 'text', 'bool', 'bigint'].includes(inner) || Boolean(classOf(inner)) || Boolean(funcOf(inner))
+    // A record is an immutable value: reading the cell's copy is exact. So are the other
+    // primitives, errors and the values that are handles.
+    return ['f64', 'text', 'bool', 'bigint', 'symbol', 'error', 'date', 'regexp'].includes(inner)
+      || Boolean(classOf(inner)) || Boolean(funcOf(inner)) || Boolean(promisedOf(inner))
       || Boolean(sharedRecordOf(inner)) || Boolean(recordOf(inner));
   }
 
@@ -13256,10 +13259,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             || ts.isCallExpression(outer) && host.storesCallback(outer) || child.pos >= fnNode.pos && child.end <= fnNode.end) {
           owned = true;
         } else {
-          // A closure captured by an escaping closure must itself be owned.
+          // A closure captured by an escaping closure, or by one that runs later (a generator,
+          // an async function, a promise or timer callback), must itself be owned.
           for (let ancestor = child.parent; ancestor && ancestor !== enclosing; ancestor = ancestor.parent) {
             if ((isFunctionValue(ancestor) || ts.isFunctionDeclaration(ancestor)) && ancestor !== fnNode
-                && !seen.has(ancestor) && closureKind(ancestor, enclosing, new Set([...seen, fnNode])) === 'owned') {
+                && !seen.has(ancestor) && (ancestor.asteriskToken || promises.runsLater(ancestor)
+                  || closureKind(ancestor, enclosing, new Set([...seen, fnNode])) === 'owned')) {
               owned = true;
               break;
             }
@@ -13310,7 +13315,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (liftedCache.has(fnNode)) return liftedCache.get(fnNode);
     const lifted = new Set();
     liftedCache.set(fnNode, lifted);
-    if (closureKind(fnNode) !== 'local') return lifted;
+    // (An async function keeps what it captures after the call returns: it shares a cell.)
+    if (closureKind(fnNode) !== 'local' || promises.runsLater(fnNode)) return lifted;
     let node = fnNode;
     while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
     const name = ts.isFunctionDeclaration(fnNode) ? fnNode.name : node.parent.name;
@@ -13412,6 +13418,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (const fnNode of nested) {
       // A generator's body runs later, from next(): it keeps what it captures as an owned
       // closure does.
+      // An async function or promise callback runs later too, sharing the variables it captures
+      // that are assigned anywhere.
+      const later = !fnNode.asteriskToken && promises.runsLater(fnNode);
       let kind = fnNode.asteriskToken ? 'owned' : closureKind(fnNode);
       let stored = false;
       if (kind === 'argument') {
@@ -13435,17 +13444,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
         }
       }
-      if (kind === 'argument') continue;
+      if (kind === 'argument' && !later) continue;
       const captured = capturesOf.get(fnNode);
       const end = kind === 'local' ? closureLifetime(fnNode) : Infinity;
       const lifted = liftedCaptures(fnNode);
       for (const [symbol, { write }] of captured) {
         if (lifted.has(symbol)) continue;
-        // A `for (let i ...)` variable is a binding of each iteration, which one cell would not
-        // be: a stored function value capturing it while the loop changes it stays unsupported.
-        const declaration = symbol.valueDeclaration;
-        if (stored && declaration && ts.isVariableDeclaration(declaration) && ts.isForStatement(declaration.parent.parent)
-            && inside(declaration.parent.parent, fnNode)) continue;
+        // A `for (let i ...)` variable is a binding of each iteration: a callback or generator
+        // made in one keeps a copy where only the incrementor assigns it; other functions share
+        // that iteration's cell (see `iterationCells`).
+        if ((later || fnNode.asteriskToken) && !stored && closureKind(fnNode) !== 'owned'
+            && madeInIteration(symbol, fnNode) && constantPerIteration(symbol, referenced)) continue;
+        if (later) {
+          if (assignedWithin(fn, symbol, referenced)) cells.add(symbol);
+          continue;
+        }
         let usedOutside = false;
         let changedOutside = false;
         const loops = [];
@@ -20300,7 +20313,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return [{ kind: 'let', name: local.name, type, mutable: true, value: placeholder, placeholder: true }];
         }
         if (isCell(checker.getSymbolAtLocation(decl.name))) {
-          if (!definedOf(type) || !cellable(type)) fail(decl, 'a local shared with a closure needs an initial value and a plain type');
+          if (!(definedOf(type) || nullishOf(type)) || !cellable(type)) fail(decl, 'a local shared with a closure needs an initial value and a plain type');
           const local = bindLocal(decl.name, { type, mutable: false, cell: true }, locals);
           return [{ kind: 'let', name: local.name, type: `cell<${type}>`, mutable: false,
             value: { kind: 'cellnew', value: { kind: 'undefined', type } } }];
@@ -20565,6 +20578,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           failShared(decl, shareableKind(expr.type), 'an array, dictionary, Map or Set local must own a fresh literal, new collection or call result; aliasing is unsupported');
         }
         const sharing = sharedCollections.get(expr.type);
+        // Shared with a function that runs later and assigned again: a cell of a shared handle.
+        if (!sharing && ts.isIdentifier(decl.name) && isCell(checker.getSymbolAtLocation(decl.name)) && reassigned(decl.name)) {
+          failShared(decl, shareableKind(expr.type), 'a local shared with a closure that changes it cannot hold this collection');
+        }
         if (sharing) {
           // A new collection of a kind the program shares: the local holds a handle to it.
           const handleType = classType(sharing);
@@ -20614,7 +20631,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (ts.isIdentifier(decl.name) && isCell(checker.getSymbolAtLocation(decl.name))) {
         // Shared with closures that change it, or that read it while it changes: a cell.
-        if (!cellable(type)) fail(decl, 'a local shared with a closure that changes it must hold a number, string, boolean, class instance or optional of one');
+        // A collection assigned again is held as a shared handle, which a cell can hold.
+        if (!cellable(type)) failShared(decl, shareableKind(type), 'a local shared with a closure that changes it must hold a number, string, boolean, class instance or optional of one');
         const local = bindLocal(decl.name, { type, mutable: false, cell: true }, locals);
         return { kind: 'let', name: local.name, type: `cell<${type}>`, mutable: false,
           value: { kind: 'cellnew', value: coerce(expr, type, decl.initializer) } };
@@ -23291,7 +23309,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       test = condition(node.condition, scope);
       if (test.type !== 'bool') fail(node.condition, 'for requires a boolean condition');
     }
-    const update = node.incrementor ? updateIr(node.incrementor, scope) : [];
+    const update = [...iterationCells(init), ...node.incrementor ? updateIr(node.incrementor, scope) : []];
     const bodyScope = new Map(scope);
     const body = lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true);
     return [{ kind: 'for', init, test: test?.ir ?? null, update, body }];
