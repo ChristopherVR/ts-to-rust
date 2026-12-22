@@ -19,7 +19,7 @@ export function createInstanceProperties(ctx) {
     const hierarchy = ctx.classList().filter(info => info.root.name === root && !info.generic);
     if (!hierarchy.length || hierarchy.some(info => info.synthetic)) unsupported('this object');
     // The objects standing for classes (src/constructor-values.mjs) are functions in JavaScript.
-    if (hierarchy.some(info => info.members.has('__test') && info.members.has('__new'))) unsupported('a class value');
+    if (hierarchy.some(info => info.members.has('__test') && info.members.has('__new'))) unsupported('an object standing for a class');
     for (const info of hierarchy) {
       for (let current = info; current; current = current.base) {
         if (current.items) unsupported('an object of a class extending Array, Map or Set');
