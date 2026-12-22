@@ -356,6 +356,14 @@ export function buildModel(program, pkg, { errors } = {}) {
               jsFail(declaration, 'a module variable without an initializer or assigned at load time needs evaluation: '
                 + evaluated(module, statement).reason);
             }
+            // `const f = x => ...` that is never reassigned is a function of the module: its
+            // declared and caller types reach its parameters as a declaration's would.
+            if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init) && !init.name) && !loadTime && !usesThis(init, true)) {
+              const info = { name: declaration.name.text, symbol, decl: init, module };
+              functions.set(symbol, info);
+              module.declarations.push({ kind: 'function', info, node: init });
+              continue;
+            }
             const info = { name: declaration.name.text, symbol, declaration, init: declaration.initializer && unfrozen(declaration.initializer),
               module, loadTime: loadTime || !declaration.initializer,
               ...(mutable ? { mutableState: true, failure: 'mutable module state is unsupported: ' + declaration.name.text } : {}) };
@@ -381,7 +389,9 @@ export function buildModel(program, pkg, { errors } = {}) {
             if (!ts.isObjectLiteralExpression(right)) jsFail(right, 'module.exports must be an object literal of named exports');
             for (const property of right.properties) {
               if (ts.isShorthandPropertyAssignment(property)) {
-                module.exports.set(property.name.text, { name: property.name.text, value: property.name, node: property });
+                // A shorthand name's own symbol is the property; the export is the binding it reads.
+                const symbol = resolve(checker.getShorthandAssignmentValueSymbol(property));
+                module.exports.set(property.name.text, { name: property.name.text, value: property.name, symbol, node: property });
               } else if (ts.isPropertyAssignment(property) && ts.isIdentifier(property.name)) {
                 module.exports.set(property.name.text, { name: property.name.text, value: strip(property.initializer), node: property });
               } else jsFail(property, 'module.exports properties must be plain named values');
