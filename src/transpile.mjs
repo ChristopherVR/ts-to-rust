@@ -20886,6 +20886,38 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ] }];
   }
 
+  // `error.name = value` and `error.message += value` of a value typed as an Error: every
+  // reference to the Error reads the new value.
+  function errorPropertyWrite(update, locals) {
+    if (!ts.isBinaryExpression(update) || ![K.EqualsToken, K.PlusEqualsToken].includes(update.operatorToken.kind)) return undefined;
+    const left = stripParens(update.left);
+    if (!ts.isPropertyAccessExpression(left) || q(left) || !['name', 'message'].includes(left.name.text)) return undefined;
+    const target = stripParens(left.expression);
+    if (safeValueType(typeAt(target)) !== 'error') return undefined;
+    // An assertion to Error of a caught value that was not narrowed: only Errors may reach it.
+    let base = target;
+    while (ts.isParenthesizedExpression(base) || ts.isNonNullExpression(base) || ts.isAsExpression(base)
+        || ts.isTypeAssertionExpression(base)) base = base.expression;
+    if (base !== target && caughtBase(target, locals) && safeValueType(typeAt(base)) !== 'error' && reasonsReaching(base)) {
+      fail(left, `writing the ${left.name.text} of a caught value that may not be an Error is unsupported;`
+        + ' narrow it with instanceof Error first');
+    }
+    let error = rejectionReason(target, locals);
+    if (!error) {
+      const value = expression(target, locals);
+      if (value.type !== 'error') return undefined;
+      error = value.ir;
+    }
+    const name = '__tsr_renamed' + chainCount++;
+    const held = { kind: 'variable', name };
+    const field = left.name.text;
+    const value = expression(update.right, locals);
+    const text = update.operatorToken.kind === K.EqualsToken ? coerce(value, 'text', update.right)
+      : { kind: 'textconcat', left: { kind: 'errorpart', value: held, part: field }, right: toText(value, update.right) };
+    return [{ kind: 'expr', value: { kind: 'bind', name, value: error,
+      then: { kind: 'errorset', error: held, field, value: text } } }];
+  }
+
   function updateIr(update, locals, statement = update) {
     while (ts.isParenthesizedExpression(update)) update = update.expression;
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.EqualsToken) writeLocals.set(update.right, locals);
@@ -20903,6 +20935,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const yielded = generators.statement(update, locals);
     if (yielded) return yielded;
+    const renamed = errorPropertyWrite(update, locals);
+    if (renamed) return renamed;
     const caughtWrite = caughtInstanceWrite(update, locals);
     if (caughtWrite) return [{ kind: 'expr', value: caughtWrite.ir }];
     const dynamicUpdate = dynamic.update(update, locals);
@@ -22197,7 +22231,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const constructorOf = access => {
       access = stripParens(access);
       if (!ts.isPropertyAccessExpression(access) || q(access) || access.name.text !== 'constructor') return undefined;
-      const reason = unnarrowedReason(access.expression, locals);
+      const reason = unnarrowedReason(access.expression, locals) ?? errorTyped(access.expression);
       if (!reason) return undefined;
       if (instanceReasons?.has(FUNCTION_REASONS)) {
         fail(access, 'reading constructor of a caught value that may be a function is unsupported; narrow it with typeof first');
@@ -22208,6 +22242,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return reason;
     };
     const data = reason => ({ kind: 'errorpart', value: reason, part: 'data' });
+    // A value typed as a built-in Error (`new TypeError()`, a narrowed catch binding).
+    function errorTyped(target) {
+      if (safeValueType(typeAt(target)) !== 'error') return undefined;
+      const held = rejectionReason(target, locals);
+      if (held) return held;
+      const value = expression(target, locals);
+      return value.type === 'error' ? value.ir : undefined;
+    }
     if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'name') {
       const reason = constructorOf(node.expression);
       if (reason) {

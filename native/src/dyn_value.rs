@@ -510,6 +510,15 @@ pub mod __tsr_dyn {
         let mut properties: Vec<(Vec<u16>, Value)> =
             reason.own_properties().iter().map(|(key, value)| (units(key), reason_property(value))).collect();
         for (key, value) in added(reason) {
+            // An assigned `message` keeps the enumerability of the one the constructor defined.
+            // Without an argument it defines none, and the assignment makes an enumerable one:
+            // an error made with an empty message does not say which.
+            if is(&key, "message") {
+                if reason.message.is_empty() {
+                    unsupported("enumerating an error made with an empty message, then assigned", &key);
+                }
+                continue;
+            }
             match properties.iter_mut().find(|(name, _)| *name == key) {
                 Some((_, existing)) => *existing = value,
                 None => properties.push((key, value)),
@@ -518,12 +527,19 @@ pub mod __tsr_dyn {
         properties
     }
 
-    /// The properties the program added to a caught error.
+    /// The properties the program added to a caught error, an assigned `name` or `message`
+    /// among them.
     fn added(reason: &Thrown) -> Vec<(Vec<u16>, Value)> {
         reason
             .added()
             .into_iter()
-            .filter_map(|(key, value)| Some((key, value.downcast_ref::<Value>()?.clone())))
+            .filter_map(|(key, value)| {
+                let value = match value.downcast_ref::<super::__tsr_error::Rewritten>() {
+                    Some(rewritten) => Value::Text(rewritten.0.clone()),
+                    None => value.downcast_ref::<Value>()?.clone(),
+                };
+                Some((key, value))
+            })
             .collect()
     }
 
@@ -845,14 +861,15 @@ pub mod __tsr_dyn {
                         return read;
                     }
                     if reason.reason().is_none() {
-                        if is(key, "message") { return Ok(Self::Text(reason.message.clone())); }
-                        if is(key, "name") { return Ok(Self::Text(reason.name.clone())); }
+                        if is(key, "message") { return Ok(Self::Text(reason.message())); }
+                        if is(key, "name") { return Ok(Self::Text(reason.name())); }
                         if is(key, "code") && reason.is_dom_exception() { return Ok(Self::Number(reason.dom_code())); }
                         if let Some(value) = added_property(reason, key) { return Ok(value); }
                         if let Some(property) = reason.own_property(key) { return Ok(reason_property(property)); }
                         // Node.js builds the stack from the paths and frames where the program
-                        // runs, which compiled code does not have.
-                        if is(key, "stack") { unsupported("reading the property", key); }
+                        // runs, which compiled code does not have; an error's constructor is
+                        // only read for its name.
+                        if is(key, "stack") || is(key, "constructor") { unsupported("reading the property", key); }
                     }
                 }
                 Self::Function(row) => {

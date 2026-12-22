@@ -1982,6 +1982,12 @@ pub(crate) enum Expr {
         value: Box<Expr>,
         part: CaughtPart,
     },
+    /// `error.name = value` or `error.message = value` of an Error.
+    ErrorSet {
+        error: Box<Expr>,
+        field: String,
+        value: Box<Expr>,
+    },
     /// `error instanceof X` of the catch binding `name`: a class extending `Error`, or a
     /// built-in error constructor other than `Error` itself.
     CaughtIs {

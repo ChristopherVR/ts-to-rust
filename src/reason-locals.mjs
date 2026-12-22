@@ -59,7 +59,9 @@ export function createReasonLocals({ checker, isError, reasonsReaching }) {
             || parent.operatorToken.kind === K.InstanceOfKeyword && parent.left === site
             || COMPARISONS.has(parent.operatorToken.kind))
           || ts.isCallExpression(parent) && ts.isIdentifier(parent.expression) && parent.expression.text === 'String'
-          || ts.isPropertyAccessExpression(parent) && parent.expression === site && ['message', 'name'].includes(parent.name.text);
+          || ts.isPropertyAccessExpression(parent) && parent.expression === site && ['message', 'name'].includes(parent.name.text)
+            && !(ts.isBinaryExpression(parent.parent) && parent.parent.left === parent
+              && ts.isAssignmentOperator(parent.parent.operatorToken.kind));
       }
       ts.forEachChild(node, scan);
     })(scope);

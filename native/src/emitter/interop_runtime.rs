@@ -1604,7 +1604,7 @@ pub mod __tsr_js {
                     self.program_reasons.borrow_mut().entry(key.clone()).or_insert_with(|| thrown.clone());
                     self.method("programReason", (key, callable))
                 }
-                None => self.method("error", (self.string(thrown.name)?, self.string(thrown.message)?)),
+                None => self.method("error", (self.string(thrown.name())?, self.string(thrown.message())?)),
             }
         }
 

@@ -188,3 +188,53 @@ class Queue { stack: number[] = [1, 2]; }
 export function run(): string { const q = new Queue(); q.stack.push(3); return q.stack.join(); }
 `, ['run']);
 });
+
+test('assigning the name and message of an Error changes it for every reference', async t => {
+  await compareStrings(t, `
+class AppError extends Error {}
+class HttpError extends Error { constructor(m: string) { super(m); this.name = 'HttpError'; } }
+function make(): Error { return new Error('boom'); }
+function load(kind: number): void { if (kind) throw new HttpError('h'); throw new Error('p'); }
+export function builtIn(): string {
+  const e = make();
+  const f = e;
+  const list = [e];
+  e.name = 'AbortError';
+  e.message += ' (again)';
+  let out = f.name + '|' + f.message + '|' + String(list[0]) + (e instanceof TypeError) + JSON.stringify(e);
+  try { throw e; } catch (x) {
+    if (x instanceof Error) { x.message = \`ctx: \${x.message}\`; out += String(x); }
+    out += (x as Error).message + e.message + (x === e);
+  }
+  const t = new TypeError('tt');
+  t.name = 'Custom';
+  return out + String(t) + (t instanceof TypeError) + t.constructor.name + Object.keys(t).join() + Object.hasOwn(t, 'name');
+}
+export function classes(): string {
+  let out = '';
+  for (const k of [0, 1]) {
+    try { load(k); } catch (e) {
+      if (e instanceof Error) { e.message = 'm ' + e.message; e.name = e.name + '!'; out += String(e) + e.message + e.name; }
+    }
+  }
+  return out;
+}
+export function constructors(): string {
+  const t = new TypeError('tt');
+  const errs: Error[] = [new AppError('a'), t];
+  let out = t.constructor.name + errs.map(e => e.constructor.name).join();
+  try { throw new RangeError('r'); } catch (e) {
+    if (e instanceof Error) out += e.constructor.name + String(e.constructor === RangeError);
+  }
+  return out;
+}
+`, ['builtIn', 'classes', 'constructors']);
+});
+
+test('an Error write that may reach a value that is not an Error fails at conversion', t => rejects(t, [
+  ['an asserted caught value', `
+export function g(op: () => number): string {
+  try { op(); } catch (e) { (e as Error).message = 'x'; return String(e); }
+  return '';
+}`, /may not be an Error/u],
+]));

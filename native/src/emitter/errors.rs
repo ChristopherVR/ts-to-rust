@@ -811,12 +811,35 @@ impl Emitter<'_> {
     /// fields may have changed since the throw).
     fn caught_field(&self, caught: &str, field: &str) -> Result<String> {
         let Some(root) = self.error_root() else {
-            return Ok(format!("{caught}.{field}.clone()"));
+            return Ok(format!("{caught}.{field}()"));
         };
         let (_, accessor, _) = self.class_field(&root, field)?;
         Ok(format!(
-            "{}.map_or_else(|| {caught}.{field}.clone(), |object| object.with(|o| o.ref_{accessor}().clone()))",
+            "{}.map_or_else(|| {caught}.{field}(), |object| object.with(|o| o.ref_{accessor}().clone()))",
             Self::caught_object(caught, &root)
+        ))
+    }
+
+    /// `error.name = value`: an object of a class extending `Error` keeps the property as its
+    /// field; a built-in error records it where every copy of the error reads it.
+    fn error_set(&self, error: &str, field: &str, value: &str) -> Result<(Scalar, String)> {
+        if !matches!(field, "name" | "message") {
+            return invalid(format!("an error has no assignable property {field}"));
+        }
+        let assign = format!("__tsr_error.assign(\"{field}\", __tsr_value)");
+        let text = match self.error_root() {
+            Some(root) => {
+                let (_, accessor, _) = self.class_field(&root, field)?;
+                format!(
+                    "match {} {{ ::core::option::Option::Some(object) => object.with_mut(|o| *o.mut_{accessor}() = __tsr_value), ::core::option::Option::None => {assign} }}",
+                    Self::caught_object("__tsr_error", &root)
+                )
+            }
+            None => assign,
+        };
+        Ok((
+            Scalar::Void,
+            format!("{{ let __tsr_error = {error}; let __tsr_value = {value}; {text} }}"),
         ))
     }
 
@@ -950,6 +973,19 @@ impl Emitter<'_> {
                 let reason = self.fresh_local_name("__tsr_reason", scope);
                 let (ty, text) = self.error_part(&reason, *part)?;
                 Ok((ty, format!("{{ let {reason} = {value}; {text} }}")))
+            }
+            Expr::ErrorSet {
+                error,
+                field,
+                value,
+            } => {
+                let error = self
+                    .expression(error, scope)?
+                    .expect(Scalar::error(), "error")?;
+                let value = self
+                    .expression(value, scope)?
+                    .expect(Scalar::Text, "an Error's name or message")?;
+                self.error_set(&error, field, &value)
             }
             Expr::CaughtIs {
                 name,
