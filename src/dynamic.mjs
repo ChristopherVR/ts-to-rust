@@ -555,7 +555,9 @@ export function createDynamic(ctx) {
     };
     const anyDynamic = args.some(arg => !ts.isSpreadElement(arg) && dynamicIn(arg, locals));
     if (builtinName(callee, 'Array', ['isArray']) && anyDynamic) {
-      return { type: 'bool', ir: dyn('isarray', [lower(one(), locals).ir]) };
+      // (A copy of a function compiled for a static argument holds it with its type.)
+      const value = lower(one(), locals);
+      return value.type === DYN ? { type: 'bool', ir: dyn('isarray', [value.ir]) } : undefined;
     }
     if (builtinName(callee, 'Number', ['isFinite', 'isInteger', 'isSafeInteger', 'isNaN']) && anyDynamic) {
       const value = lower(one(), locals);

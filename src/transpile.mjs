@@ -5627,6 +5627,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           unknownTypes[index] = 'error';
           return;
         }
+        // An array literal given where `unknown` goes is a dynamic value from the start.
+        if (!(declared.flags & ts.TypeFlags.Never) && ts.isArrayLiteralExpression(stripParens(argument))) {
+          unknownTypes[index] = DYN;
+          return;
+        }
         // A dynamic value TypeScript types as a record (a view) is passed as the dynamic value.
         unknownTypes[index] = (dynamic.isDynamicNode(argument) ? DYN : undefined) ?? valueType(typeOfNever(argument));
         // A record passed as `unknown` becomes a dynamic object (the function reads it as one).

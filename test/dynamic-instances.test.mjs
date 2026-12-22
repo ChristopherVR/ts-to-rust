@@ -159,3 +159,14 @@ export function f(): string { const x: unknown = new A(); return typeof x; }`, /
   ['instanceof a generic class', `class A<T> { constructor(public v: T) {} }
 export function f(): string { const x: unknown = new A(1); return String(x instanceof A); }`, /instanceof/u],
 ]));
+
+test('array literals and arrays given where unknown goes match Node', t => compareStrings(t, `
+function describe(value: unknown): string {
+  if (Array.isArray(value)) return 'array ' + value.length;
+  return typeof value;
+}
+export function described(): string {
+  const list = [2, 3];
+  return [describe([1]), describe(list), describe('s'), describe([['a']]), describe([])].join();
+}
+`, ['described']));
