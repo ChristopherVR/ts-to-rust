@@ -10220,12 +10220,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'fill' && node.arguments.length === 1) {
         const made = stripParens(target.expression);
-        if (ts.isNewExpression(made) && ts.isIdentifier(made.expression) && made.expression.text === 'Array'
-            && builtin(made.expression) && made.arguments?.length === 1) {
-          // `new Array(length).fill(value)`: every element is the same primitive value.
+        if ((ts.isNewExpression(made) || ts.isCallExpression(made)) && ts.isIdentifier(made.expression) && made.expression.text === 'Array'
+            && builtin(made.expression) && made.arguments?.length === 1 && !ts.isSpreadElement(made.arguments[0])) {
+          // `new Array(length).fill(value)` (or `Array(length)`): every element is the same
+          // primitive value, which may be `null` or `undefined` where the elements admit it.
           const type = unshared(valueType(filledArrayType(node)));
           const element = elementOf(type);
-          if (!['f64', 'bool', 'text'].includes(element)) fail(node, 'new Array(n).fill(value) supports numbers, booleans and strings');
+          if (!['f64', 'bool', 'text'].includes(definedOf(element) ?? element)) fail(node, 'new Array(n).fill(value) supports numbers, booleans and strings');
           const length = expression(made.arguments[0], locals);
           if (length.type !== 'f64') fail(made, 'new Array(n) needs a numeric length');
           const value = coerce(expression(node.arguments[0], locals), element, node.arguments[0]);
@@ -15354,6 +15355,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && !ctorFieldLocal(receiver.expression, member) && !checker.isTupleType(typeAt(receiver))) {
         return { type: elementRead(member.type), ir: { kind: 'mutate',
           target: fieldTarget(receiver, member, locals), op: name, args: [] } };
+      }
+    }
+    // `const n = this.items.push(...more)`: the field form of spread insertion, as a value.
+    if (elementOf(receiverType) && (name === 'push' || name === 'unshift') && node.arguments.some(ts.isSpreadElement)) {
+      const receiver = stripParens(target.expression);
+      const member = namedAccess(receiver) && memberAt(receiver, true);
+      if (member && ['field', 'static'].includes(member.kind) && elementOf(member.type) && !tupleOf(member.type)
+          && !ctorFieldLocal(receiver.expression, member)) {
+        const effects = { direct: new Set(), callees: new Set() };
+        for (const arg of node.arguments) scanEffects(ts.isSpreadElement(arg) ? arg.expression : arg, effects);
+        if ((effects.callees.size || effects.direct.has(ALL_FIELDS)) && keyedUpdates.replaceable(member, receiver, node.arguments)) {
+          fail(node, 'inserted elements that may replace the array are unsupported');
+        }
+        return arrayChangeAt(node, member.type, fieldTarget(receiver, member, locals), locals);
       }
     }
     if (elementOf(receiverType) && name === 'push') {
@@ -28906,8 +28921,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const key = keyOf(type);
     const value = mapOf(type)?.[1];
     const args = update.arguments;
-    if (args.some(ts.isSpreadElement)) fail(update, 'spread arguments are unsupported');
     const local = ctorFieldLocal(receiver.expression, member);
+    // `this.items.push(...more)` and `unshift(...more)`: the inserted elements are collected
+    // (also from the field itself) before the field changes.
+    if (args.some(ts.isSpreadElement)) {
+      if (!['push', 'unshift'].includes(op) || !elementOf(type) || tupleOf(type) || local) fail(update, 'spread arguments are unsupported');
+      const effects = { direct: new Set(), callees: new Set() };
+      for (const arg of args) scanEffects(ts.isSpreadElement(arg) ? arg.expression : arg, effects);
+      if ((effects.callees.size || effects.direct.has(ALL_FIELDS)) && keyedUpdates.replaceable(member, receiver, args)) {
+        fail(update, 'inserted elements that may replace the array are unsupported');
+      }
+      return [{ kind: 'expr', value: arrayChangeAt(update, type, fieldTarget(receiver, member, locals), locals).ir }];
+    }
     if (op === 'push') {
       if (!elementOf(type)) fail(update, 'push requires an array field');
       if (!args.length) return [];
