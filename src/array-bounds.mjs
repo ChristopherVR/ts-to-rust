@@ -268,9 +268,15 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     // The largest step a write adds to or takes from the value: repeated, such steps stop
     // changing it long before it could reach an infinity (once it is 2^54 times the step).
     let step = -Infinity;
+    // Whether a guarded decrement is relied on, which needs the value to be an integer.
+    let guarded = false;
     for (const write of writes) {
       if (ts.isPrefixUnaryExpression(write) || ts.isPostfixUnaryExpression(write)) {
-        if (write.operator === K.MinusMinusToken) nonNegative = false;
+        // A decrement after a test that the value is not 0 keeps a count from 0 there.
+        if (write.operator === K.MinusMinusToken) {
+          if (guardedDecrement(write)) guarded = true;
+          else nonNegative = false;
+        }
         step = Math.max(step, 1);
         continue;
       }
@@ -304,7 +310,86 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       } else return NO_FACTS;
     }
     if (step > -Infinity) bits = Math.max(bits, step + 55);
-    return { integer, nonNegative, bits: bits <= ASSUMED_BITS ? bits : Infinity };
+    return { integer, nonNegative: nonNegative && (integer || !guarded), bits: bits <= ASSUMED_BITS ? bits : Infinity };
+  }
+  // Whether `x--` (or `--this.x`) runs only where `x` was tested not to be 0: after
+  // `if (x === 0) return;`, inside `if (x > 0)` or in `while (x > 0)`, with nothing between that
+  // could change `x` (a call, or a write of a variable or property of that name).
+  function guardedDecrement(write) {
+    const operand = strip(write.operand);
+    const property = ts.isPropertyAccessExpression(operand);
+    if (!ts.isIdentifier(operand) && !(property && strip(operand.expression).kind === K.ThisKeyword)) return false;
+    const name = property ? operand.name.text : operand.text;
+    const read = node => {
+      node = strip(node);
+      return property ? ts.isPropertyAccessExpression(node) && node.name.text === name && strip(node.expression).kind === K.ThisKeyword
+        : ts.isIdentifier(node) && symbolOf(node) === symbolOf(operand);
+    };
+    const changes = (node, before = Infinity) => {
+      let found = false;
+      (function scan(each) {
+        if (found || each.pos >= before || isFunction(each)) return;
+        const target = ts.isBinaryExpression(each) && ts.isAssignmentOperator(each.operatorToken.kind) ? each.left
+          : (ts.isPrefixUnaryExpression(each) || ts.isPostfixUnaryExpression(each))
+            && (each.operator === K.PlusPlusToken || each.operator === K.MinusMinusToken) && each !== write ? each.operand : undefined;
+        if (target) {
+          const at = strip(target);
+          if (ts.isPropertyAccessExpression(at) ? at.name.text === name : ts.isIdentifier(at) && at.text === name) found = true;
+          if (ts.isArrayLiteralExpression(at) || ts.isObjectLiteralExpression(at)) found = true;
+        }
+        if (ts.isCallExpression(each) || ts.isNewExpression(each) || ts.isAwaitExpression(each) || ts.isYieldExpression(each)
+            || ts.isPropertyAccessExpression(each) && symbolOf(each.name)?.flags & ts.SymbolFlags.Accessor) found = true;
+        ts.forEachChild(each, scan);
+      })(node);
+      return found;
+    };
+    // What a true test says: `x` is not 0 (`positive`); what a false one says (`zero`).
+    const positive = test => {
+      test = strip(test);
+      if (read(test)) return true;
+      if (!ts.isBinaryExpression(test)) return false;
+      const kind = test.operatorToken.kind;
+      if (kind === K.AmpersandAmpersandToken) return positive(test.left) || positive(test.right);
+      const { left, right } = test;
+      return read(left) && (kind === K.GreaterThanToken && literal(right) >= 0 || kind === K.GreaterThanEqualsToken && literal(right) >= 1
+          || (kind === K.ExclamationEqualsEqualsToken || kind === K.ExclamationEqualsToken) && literal(right) === 0)
+        || read(right) && (kind === K.LessThanToken && literal(left) >= 0 || kind === K.LessThanEqualsToken && literal(left) >= 1);
+    };
+    const zero = test => {
+      test = strip(test);
+      if (ts.isPrefixUnaryExpression(test) && test.operator === K.ExclamationToken) return read(test.operand);
+      if (!ts.isBinaryExpression(test)) return false;
+      const kind = test.operatorToken.kind;
+      if (kind === K.BarBarToken) return zero(test.left) || zero(test.right);
+      const { left, right } = test;
+      return read(left) && ((kind === K.EqualsEqualsEqualsToken || kind === K.EqualsEqualsToken) && literal(right) === 0
+        || kind === K.LessThanEqualsToken && literal(right) === 0 || kind === K.LessThanToken && literal(right) === 1);
+    };
+    let at = write;
+    while (at.parent && !ts.isStatement(at)) at = at.parent;
+    if (changes(at, write.pos)) return false;
+    for (let parent = at.parent; parent; at = parent, parent = at.parent) {
+      if (ts.isBlock(parent)) {
+        for (let index = parent.statements.indexOf(at) - 1; index >= 0; index--) {
+          const earlier = parent.statements[index];
+          if (ts.isIfStatement(earlier) && !earlier.elseStatement && exits(earlier.thenStatement) && zero(earlier.expression)
+              && !changes(earlier.expression)) return true;
+          if (changes(earlier)) return false;
+        }
+        if (isFunction(parent.parent)) return false;
+        continue;
+      }
+      if (ts.isIfStatement(parent)) {
+        if (changes(parent.expression)) return false;
+        if (parent.thenStatement === at && positive(parent.expression)
+            || parent.elseStatement === at && zero(parent.expression)) return true;
+        continue;
+      }
+      return (ts.isWhileStatement(parent) || ts.isForStatement(parent)) && parent.statement === at
+        && Boolean(ts.isForStatement(parent) ? parent.condition && positive(parent.condition) && !changes(parent.condition)
+          : positive(parent.expression) && !changes(parent.expression));
+    }
+    return false;
   }
   // `x + d`, `d + x` or `x - d` of the value `x` being written: the step `d`.
   function steppedBy(node, same) {
@@ -487,6 +572,8 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       if (kind === K.PercentToken) return isIntegral(node.left) && isNumber(node.left) && isInteger(literal(node.right)) && literal(node.right) !== 0;
       return false;
     }
+    // `i++`, `--this.top`: a value the variable holds before or after.
+    if (stepping(node)) return isIntegral(node.operand);
     if (ts.isPrefixUnaryExpression(node)) {
       if (node.operator === K.TildeToken) return true;
       if (node.operator === K.MinusToken || node.operator === K.PlusToken) return isIntegral(node.operand) && isNumber(node.operand);
@@ -552,6 +639,10 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     return result;
   }
   // Whether an expression is never negative (it may be NaN where it is also integral).
+  // `++` or `--` of a variable or of a field of `this`, whose facts cover what it yields.
+  const stepping = node => (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+    && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)
+    && (ts.isIdentifier(strip(node.operand)) || Boolean(fieldOf(strip(node.operand))));
   function isNonNegative(node) {
     node = strip(node);
     if (storedFacts(node).nonNegative) return true;
@@ -578,6 +669,7 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       if (kind === K.GreaterThanGreaterThanToken) return isNonNegative(node.left) && isIntegral(node.left) && isUint31(node.left);
       return false;
     }
+    if (stepping(node)) return isNonNegative(node.operand);
     if (ts.isConditionalExpression(node)) return isNonNegative(node.whenTrue) && isNonNegative(node.whenFalse);
     if (ts.isCallExpression(node)) {
       if (returnedLiteral(node) !== undefined || callFacts(node).nonNegative) return true;
@@ -594,6 +686,7 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
   // Infinity when it may be a fraction, NaN or an infinity.
   function bitsOf(node) {
     node = strip(node);
+    if (stepping(node)) return bitsOf(node.operand);
     const value = literal(node);
     if (value !== undefined) return Number.isInteger(value) ? Math.ceil(Math.log2(Math.abs(value) + 1)) : Infinity;
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'length' && hasLength(node.expression)) return 32;
@@ -992,12 +1085,132 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     }
     return false;
   }
+  // A number written as a sum of values that never change (constants, parameters never assigned,
+  // `readonly` fields of `this`, the length of such a string) and an integer: what each side of
+  // `j <= b.length` and `new Array(b.length + 1)` come to.
+  function stableSum(node) {
+    node = strip(node);
+    const whole = constantInteger(node);
+    if (whole !== undefined) return { terms: new Map(), constant: whole };
+    const term = key => ({ terms: new Map([[key, 1]]), constant: 0 });
+    const unchanged = declaration => Boolean(declaration) && (isConst(declaration) || !writesOf(declaration).length);
+    if (ts.isIdentifier(node)) {
+      const declaration = declarationOf(node);
+      return unchanged(declaration) ? term(declaration) : undefined;
+    }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
+      const base = strip(node.expression);
+      if (node.name.text === 'length' && ts.isIdentifier(base) && checker.getTypeAtLocation(base).flags & ts.TypeFlags.StringLike) {
+        const declaration = declarationOf(base);
+        return unchanged(declaration) ? term(lengthTerm(declaration)) : undefined;
+      }
+      const field = readonlyField(node);
+      return field ? term(field) : undefined;
+    }
+    if (!ts.isBinaryExpression(node) || ![K.PlusToken, K.MinusToken].includes(node.operatorToken.kind)
+        || !isNumber(node.left) || !isNumber(node.right)) return undefined;
+    const left = stableSum(node.left);
+    const right = stableSum(node.right);
+    if (!left || !right) return undefined;
+    const sign = node.operatorToken.kind === K.PlusToken ? 1 : -1;
+    const terms = new Map(left.terms);
+    for (const [key, count] of right.terms) terms.set(key, (terms.get(key) ?? 0) + sign * count);
+    return { terms, constant: left.constant + sign * right.constant };
+  }
+  const lengthTerms = new Map();
+  const lengthTerm = declaration => lengthTerms.get(declaration) ?? (lengthTerms.set(declaration, { declaration }), lengthTerms.get(declaration));
+  // The `readonly` property of the class that `this.name` reads.
+  function readonlyField(node) {
+    if (strip(node.expression).kind !== K.ThisKeyword) return undefined;
+    const declaration = symbolOf(node.name)?.valueDeclaration;
+    return declaration && (ts.isPropertyDeclaration(declaration) || ts.isParameter(declaration))
+      && declaration.modifiers?.some(m => m.kind === K.ReadonlyKeyword) && !assignedName(declaration.name.text) ? declaration : undefined;
+  }
+  // Whether any statement assigns a property of this name (a constructor assigning the field
+  // again, or a write through another type).
+  let assignedNames;
+  function assignedName(name) {
+    if (!assignedNames) {
+      assignedNames = new Set();
+      const target = node => {
+        node = strip(node);
+        if (ts.isPropertyAccessExpression(node)) assignedNames.add(node.name.text);
+      };
+      for (const file of sourceFiles()) {
+        if (file.isDeclarationFile) continue;
+        (function scan(node) {
+          if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) target(node.left);
+          if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+              && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) target(node.operand);
+          ts.forEachChild(node, scan);
+        })(file);
+      }
+    }
+    return assignedNames.has(name);
+  }
+  // `made - bound` where it is the same whatever the values are.
+  function difference(made, bound) {
+    const left = stableSum(made);
+    const right = left && stableSum(bound);
+    if (!right) return undefined;
+    for (const key of new Set([...left.terms.keys(), ...right.terms.keys()])) {
+      if ((left.terms.get(key) ?? 0) !== (right.terms.get(key) ?? 0)) return undefined;
+    }
+    return left.constant - right.constant;
+  }
+  // The least value of a length such as `n + 1`, `n` never negative.
+  function leastLength(node) {
+    const sum = stableSum(node);
+    if (!sum) return undefined;
+    for (const [key, count] of sum.terms) {
+      if (count < 0) return undefined;
+      const declaration = key.declaration ? undefined : key;
+      if (declaration && !(numberFacts(declaration).integer && numberFacts(declaration).nonNegative)) return undefined;
+    }
+    return sum.constant;
+  }
+  // Whether `bound` never exceeds the array's length while it is not shortened: how much longer
+  // the array is (`slack`), and from where that holds.
+  function boundedBy(bound, path, site) {
+    const match = lengthMatches(bound, path, site);
+    if (match) return { from: match.from, slack: 0 };
+    const made = madeLength(path, site);
+    if (!made) return undefined;
+    if (made.count !== undefined) {
+      const value = constantInteger(bound);
+      return value !== undefined && value <= made.count ? { from: made.from, slack: made.count - value } : undefined;
+    }
+    const slack = made.length && difference(made.length, bound);
+    return slack >= 0 ? { from: made.from, slack } : undefined;
+  }
+
   // The length a local array is made with: a literal count, or the length expression.
+  // Whether every name an expression reads was declared around the grid and is never assigned.
+  function sameForEveryRow(node, grid) {
+    let same = true;
+    (function scan(each) {
+      if (ts.isIdentifier(each) && !(ts.isPropertyAccessExpression(each.parent) && each.parent.name === each)) {
+        const declaration = declarationOf(each);
+        if (!declaration || isLibrary(declaration.getSourceFile())) return;
+        let scope = declaration.parent;
+        while (scope && !ts.isBlock(scope) && !ts.isSourceFile(scope) && !ts.isFunctionLike(scope) && !ts.isForStatement(scope)
+            && !ts.isForOfStatement(scope) && !ts.isForInStatement(scope) && !ts.isModuleBlock(scope) && !ts.isCaseClause(scope)) scope = scope.parent;
+        const around = scope && (scope.getSourceFile() !== grid.getSourceFile() ? ts.isSourceFile(scope) : contains(scope, grid));
+        if (!around || !isConst(declaration) && writesOf(declaration).length) same = false;
+      }
+      ts.forEachChild(each, scan);
+    })(node);
+    return same;
+  }
+
   function madeLength(path, site) {
     // A row of an array of arrays (src/row-lengths.mjs).
     if (path.length === 2 && isIndexPart(path[1]) && path[0] !== 'this') {
       const rows = rowsOf(path[0].valueDeclaration);
-      return rows && { from: undefined, ...rows };
+      if (!rows) return undefined;
+      // Rows made one by one have one length only where it is not computed anew for each.
+      const length = rows.length && sameForEveryRow(rows.length, path[0].valueDeclaration) ? rows.length : undefined;
+      return length || rows.count !== undefined ? { from: undefined, ...rows, length } : undefined;
     }
     if (path.length !== 1 || path[0] === 'this') return undefined;
     const declaration = rootOf(path[0].valueDeclaration);
@@ -1168,16 +1381,23 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       if (literal(left) === 0) return lengthMatches(right, path, site);
       return undefined;
     }
+    // `i + c` under `i < n` or `i <= n` of an array made long enough past `n`.
+    const added = offset(index);
+    if (added && (kind === K.LessThanToken || kind === K.LessThanEqualsToken) && atLeast(left, added.base)) {
+      const match = boundedBy(right, path, site);
+      if (match && match.slack >= added.constant - (kind === K.LessThanToken ? 1 : 0) + (strict ? 1 : 0)) return match;
+    }
     if (kind === K.LessThanToken) {
       // `i < a.length`, or `j < a.length` with j a literal at least the index.
       if (!atLeast(left, index)) return undefined;
-      return lengthMatches(right, path, site);
+      return boundedBy(right, path, site);
     }
     if (kind === K.LessThanEqualsToken) {
-      // `i <= a.length` (inside or at the end), `i <= a.length - c`, or `i + c <= a.length`.
-      if (!strict && atLeast(left, index)) {
-        const match = lengthMatches(right, path, site);
-        if (match) return match;
+      // `i <= a.length` (inside or at the end), `i <= a.length - c`, or `i + c <= a.length`;
+      // `i <= n` of an array made longer than `n`.
+      if (atLeast(left, index)) {
+        const match = boundedBy(right, path, site);
+        if (match && (!strict || match.slack >= 1)) return match;
       }
       right = strip(right);
       if (ts.isBinaryExpression(right) && right.operatorToken.kind === K.MinusToken && literal(right.right) >= 1 && atLeast(left, index)) {
@@ -1190,6 +1410,14 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       return undefined;
     }
     return undefined;
+  }
+  // `i + c` (c a positive integer literal) as `i` and `c`.
+  function offset(index) {
+    index = strip(index);
+    if (!ts.isBinaryExpression(index) || index.operatorToken.kind !== K.PlusToken) return undefined;
+    const constant = literal(index.right);
+    const base = strip(index.left);
+    return constant >= 1 && isInteger(constant) && ts.isIdentifier(base) && isNumber(base) ? { base, constant } : undefined;
   }
   // Whether `bound` is at least `index` (the same variable, or literals).
   function atLeast(bound, index) {
@@ -1299,8 +1527,10 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     index = counted(index);
     const declaration = ts.isIdentifier(index) ? declarationOf(index) : undefined;
     let upper;
-    // An index variable must hold, at the write, what the guard tested.
-    const unchanged = regions => !declaration || isConst(declaration) || !assignedIn(regions, declaration, site);
+    // An index variable must hold, at the write, what the guard tested (also the `i` of `i + c`).
+    const added = offset(index);
+    const moving = declaration ?? (added && declarationOf(added.base));
+    const unchanged = regions => !moving || isConst(moving) || !assignedIn(regions, moving, site);
     let integral = isIntegral(index);
     let lower = integral && isNonNegative(index);
     // An integral value may still be NaN, which only a test read as true (or a finite value)
@@ -1347,10 +1577,14 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       const init = strip(declaration.initializer);
       const falls = writesOf(declaration).every(write => (ts.isPrefixUnaryExpression(write) || ts.isPostfixUnaryExpression(write)) && write.operator === K.MinusMinusToken
         || ts.isBinaryExpression(write) && write.operatorToken.kind === K.MinusEqualsToken && isNonNegative(write.right));
-      if (falls && ts.isBinaryExpression(init) && init.operatorToken.kind === K.MinusToken && literal(init.right) >= 1) {
-        const match = lengthMatches(init.left, path, loop);
-        if (match && !crosses(loop, site)) upper ??= { regions: [loop, ...(match.from ? between(match.from, loop) : [])] };
+      // (Or it starts below the length: `let w = cap` of an array made `cap + 1` long.)
+      let match = falls && ts.isBinaryExpression(init) && init.operatorToken.kind === K.MinusToken && literal(init.right) >= 1
+        ? lengthMatches(init.left, path, loop) : undefined;
+      if (falls && !match) {
+        const below = boundedBy(init, path, loop);
+        if (below && below.slack >= (strict ? 1 : 0)) match = below;
       }
+      if (match && !crosses(loop, site)) upper ??= { regions: [loop, ...(match.from ? between(match.from, loop) : [])] };
     }
     for (const guard of guards(site)) {
       // The variable must not change between the test and the write.
@@ -1546,19 +1780,29 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
   // `for (let i = 0; ...; i++) { ...; out[i] = v; ... }` overwrites an element or
   // appends on every pass. The initial length need not be known.
   function appendingLoop(access, path, write) {
-    const index = strip(access.argumentExpression);
-    if (!ts.isIdentifier(index) || path.length !== 1 || path[0] === 'this') return false;
+    // The counter, or the counter a literal more or less (`sums[i + 1]`, `out[i - 1]`).
+    let index = strip(access.argumentExpression);
+    let shift = 0;
+    if (ts.isBinaryExpression(index) && [K.PlusToken, K.MinusToken].includes(index.operatorToken.kind)
+        && isInteger(literal(index.right)) && ts.isIdentifier(strip(index.left)) && isNumber(index.left)) {
+      shift = index.operatorToken.kind === K.PlusToken ? literal(index.right) : -literal(index.right);
+      index = strip(index.left);
+    }
+    if (!ts.isIdentifier(index) || path[path.length - 1] === 'this') return false;
     if (!ts.isBinaryExpression(write) || write.operatorToken.kind !== K.EqualsToken || write.left !== outermost(access)) return false;
     const statement = outermost(write).parent;
     if (!ts.isExpressionStatement(statement)) return false;
     const body = statement.parent;
     const loop = ts.isBlock(body) ? body.parent : body;
     if (!ts.isForStatement(loop) || loop.statement !== (ts.isBlock(body) ? body : statement)) return false;
-    // The loop's own counter, from 0 up by one, changed only by the loop.
+    // The loop's own counter, up by one, changed only by the loop, writing from an index inside
+    // the array or at its end.
     const list = loop.initializer;
     if (!list || !ts.isVariableDeclarationList(list) || list.declarations.length !== 1) return false;
     const counter = list.declarations[0];
-    if (!ts.isIdentifier(counter.name) || symbolOf(counter.name) !== symbolOf(index) || literal(counter.initializer ?? index) !== 0) return false;
+    const first = ts.isIdentifier(counter.name) && symbolOf(counter.name) === symbolOf(index) && literal(counter.initializer ?? index);
+    const least = isInteger(first) ? first + shift : -1;
+    if (least < 0) return false;
     const step = loop.incrementor && strip(loop.incrementor);
     const steps = step && ((ts.isPrefixUnaryExpression(step) || ts.isPostfixUnaryExpression(step)) && step.operator === K.PlusPlusToken
       || ts.isBinaryExpression(step) && step.operatorToken.kind === K.PlusEqualsToken && literal(step.right) === 1);
@@ -1574,8 +1818,9 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     })(loop.statement, false);
     if (skips) return false;
     // This also covers parameters if nothing can shorten them through another name.
-    if (steady([loop], path)) return true;
-    // Otherwise require a fresh array in the block of the loop, unused until the loop.
+    if (least === 0 && steady([loop], path)) return true;
+    // Otherwise require a fresh array in the block of the loop, only appended to until the loop.
+    if (path.length !== 1 || path[0] === 'this') return false;
     const declaration = path[0].valueDeclaration;
     if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer) return false;
     const init = strip(declaration.initializer);
@@ -1586,13 +1831,44 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     const from = statements.indexOf(holder);
     const to = statements.indexOf(loop);
     if (from < 0 || to <= from) return false;
-    if (statements.slice(from + 1, to).some(other => pathUses(other, path).exact.length)) return false;
+    // The length the array has at least when the loop starts: that of its literal, and what the
+    // statements before the loop append.
+    let length = ts.isArrayLiteralExpression(init) && !init.elements.some(ts.isSpreadElement) ? init.elements.length : 0;
+    for (const other of statements.slice(from + 1, to)) {
+      if (!pathUses(other, path).exact.length) continue;
+      const grown = appended(other, path, length);
+      if (grown === undefined) return false;
+      length = grown;
+    }
+    if (least > length) return false;
     if (holder.declarationList.declarations.some(other => other !== declaration && other.initializer && pathUses(other.initializer, path).exact.length)) return false;
     // In the loop, the array is only read, but for this write.
     const { exact, prefixes } = pathUses(loop, path);
     if (prefixes.length) return false;
     if (!exact.every(use => use === strip(access.expression) || outermost(use) === outermost(access.expression) || useOf(use, true) === 'keep')) return false;
     return isolated(path) || !runsOtherCode(loop);
+  }
+
+  // The length an array of at least `length` elements has at least after a statement that sets an
+  // element inside it or at its end, or pushes to it; undefined for any other use of it.
+  function appended(statement, path, length) {
+    if (!ts.isExpressionStatement(statement)) return undefined;
+    const expression = strip(statement.expression);
+    const own = node => {
+      const other = pathOf(node);
+      return Boolean(other) && samePath(other, path);
+    };
+    const unused = node => !pathUses(node, path).exact.length;
+    if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === K.EqualsToken) {
+      const target = strip(expression.left);
+      if (!ts.isElementAccessExpression(target) || !own(target.expression) || !unused(expression.right)) return undefined;
+      const at = literal(target.argumentExpression);
+      return isInteger(at) && at >= 0 && at <= length ? Math.max(length, at + 1) : undefined;
+    }
+    if (!ts.isCallExpression(expression) || !ts.isPropertyAccessExpression(expression.expression)
+        || expression.expression.name.text !== 'push' || !own(expression.expression.expression)
+        || expression.arguments.some(argument => ts.isSpreadElement(argument) || !unused(argument))) return undefined;
+    return length + expression.arguments.length;
   }
 
   // The write an element access is the target of: the assignment, update or pattern, and what
@@ -1814,6 +2090,10 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       const made = madeLength(path, access);
       // (A permanent array is never shortened, so nothing needs checking.)
       if (made?.count !== undefined && !made.from && constant <= made.count) return true;
+      // `memo[1]` of an array made `n + 1` long with `n` never negative.
+      if (made?.count === undefined && made?.length && !made.from && constant <= leastLength(made.length)) return true;
+      if (made?.count === undefined && made?.length && made.from && constant <= leastLength(made.length)
+          && steady([...between(made.from, access), ...after], path)) return true;
       if (constant <= lengthBefore(access, path) && steady(after, path)) return true;
     }
     const regions = inside(index, path, access);
