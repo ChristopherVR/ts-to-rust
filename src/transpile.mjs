@@ -35,6 +35,7 @@ import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { createDynamic, DYN } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
+import { createKeyedUpdates } from './keyed-updates.mjs';
 import { unionShape } from './json-shapes.mjs';
 import { collectionKeyType } from './collection-keys.mjs';
 import { recordCycle } from './json-records.mjs';
@@ -959,6 +960,27 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (effects.callees.size || effects.direct.has(ALL_FIELDS)) fail(left, 'changes of an array field need operands that cannot replace the array');
     },
     comparator: (call, locals) => type => lowerCallback(call.arguments[0], locals, { element: type, result: 'f64', owner: 'sort' }) });
+  // Compound assignments and increments of dictionary entries and array field elements
+  // (src/keyed-updates.mjs).
+  const keyedUpdate = createKeyedUpdates({ checker, fail, q: node => q(node), stripParens: node => stripParens(node),
+    get assignment() { return assignment; }, get chainValues() { return chainValues; },
+    expression: (node, locals) => expression(node, locals), coerce: (value, target, node) => coerce(value, target, node),
+    owned: (value, node) => owned(value, node), toText: (value, node) => toText(value, node),
+    dictOf: type => dictOf(type), elementOf, definedOf, optionalOf, handleOf: type => handleOf(type),
+    isCollection: type => isCollection(type), isDynamic: node => dynamic.isDynamicNode(node),
+    receiverType: node => unshared(safeValueType(checker.getNonNullableType(typeAt(node)))),
+    symbolSignature: node => symbolSignature(checker.getNonNullableType(typeAt(node))),
+    handleAt: (node, locals) => sharedCollections.size ? handleAt(node, locals) : undefined,
+    definedReceiver: (object, node) => definedReceiver(object, node),
+    stateCollectionAt: node => stateCollectionAt(node), useData: binding => usedData.add(binding),
+    namedAccess: node => namedAccess(node), memberAt: (node, quiet) => memberAt(node, quiet),
+    ctorFieldLocal: (receiver, member) => ctorFieldLocal(receiver, member),
+    fieldTarget: (access, member, locals) => fieldTarget(access, member, locals),
+    insideCaughtBlock: node => insideCaughtBlock(node), isPure: node => isPure(node), sourceFiles: () => [...modules.keys()],
+    assignedIn: (symbol, node) => assignedIn(symbol, node),
+    dictRead: type => dictRead(type), optionalType: type => optionalOf(type),
+    runsNoCode: node => runsNoCode(node),
+    logicalCondition: (op, read, node) => logicalCondition(op, read, node), constantOf: ir => constantOf(ir) });
   const selectedMembers = new Map();
   const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups,
     importGroupReads, staticModules, asyncStatements, valueImports, position } = discoverModules(source,
@@ -7151,6 +7173,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return readsCollection(node) ? readShared(value, node) : value;
   }
 
+  // The type of `new Array(n).fill(v)`, which TypeScript gives `any[]`: where the place it goes
+  // names an array type (`const dp: number[] = ...`), that one.
+  function filledArrayType(node) {
+    const made = checker.getTypeAtLocation(node);
+    const element = checker.isArrayType(made) && checker.getTypeArguments(made)[0];
+    if (!element || !(element.flags & ts.TypeFlags.Any)) return made;
+    const wanted = checker.getContextualType(node);
+    const item = wanted && checker.isArrayType(wanted) && checker.getTypeArguments(wanted)[0];
+    return item && !(item.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) ? wanted : made;
+  }
+
   // `const items: T[] = new Array(n);` followed at once by a loop that writes every element in
   // order (`for (let i = 0; i < n; i++) { ...; items[i] = value; }`, with nothing else using
   // `items`, `i` or what `n` reads): no hole is ever seen, so the array starts empty and each
@@ -9804,7 +9837,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (ts.isNewExpression(made) && ts.isIdentifier(made.expression) && made.expression.text === 'Array'
             && builtin(made.expression) && made.arguments?.length === 1) {
           // `new Array(length).fill(value)`: every element is the same primitive value.
-          const type = unshared(valueType(checker.getTypeAtLocation(node)));
+          const type = unshared(valueType(filledArrayType(node)));
           const element = elementOf(type);
           if (!['f64', 'bool', 'text'].includes(element)) fail(node, 'new Array(n).fill(value) supports numbers, booleans and strings');
           const length = expression(made.arguments[0], locals);
@@ -11024,7 +11057,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { t: 'array', v: jsonShape(element, elementOf(irType), node) };
     }
     if (dictOf(irType)) {
-      const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String);
+      // (`Record<number, T>` has a numeric index: its keys are the same property names.)
+      const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String) ?? checker.getIndexTypeOfType(defined, ts.IndexKind.Number);
       if (!element) unsupported('this dictionary');
       return { t: 'dict', v: jsonShape(element, dictOf(irType), node) };
     }
@@ -21572,7 +21606,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const held = heldFieldUpdate(update, locals, statement);
     if (held) return held;
     const changed = holes.update(update, locals) ?? interop.update(update, locals) ?? symbolDictionaryUpdate(update, locals)
-      ?? symbolEntryCompound(update, locals, statement)
+      ?? symbolEntryCompound(update, locals, statement) ?? keyedUpdate(update, locals, statement)
       ?? sharedUpdate(update, locals) ?? classUpdate(update, locals)
       ?? stateUpdate(update, locals);
     if (changed) return changed;

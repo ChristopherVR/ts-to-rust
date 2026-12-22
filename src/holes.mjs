@@ -609,7 +609,7 @@ export function createHoles(ctx) {
         const write = access.parent;
         if (ts.isDeleteExpression(write)) reason ??= 'delete of an element';
         else if ((ts.isBinaryExpression(write) && write.left === access && ts.isAssignmentOperator(write.operatorToken.kind) || isIncrement(write))
-            && (lengthPlus(parent.argumentExpression, site) || !bounds.within(parent))) reason ??= 'a write at an index that may be past the end';
+            && (lengthPlus(parent.argumentExpression, site) || !bounds.within(parent) && !bounds.assertedElement(parent))) reason ??= 'a write at an index that may be past the end';
       } else if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'length') {
         const access = outermost(parent);
         const change = access.parent;
@@ -967,7 +967,8 @@ export function createHoles(ctx) {
     let array;
     let what;
     if (target && ts.isElementAccessExpression(target)) {
-      if (bounds.within(target)) return;
+      // (`a[i]! += v` of an array that cannot hold holes: a missing element is a failed assertion.)
+      if (bounds.within(target) || bounds.selfAsserted(target)) return;
       array = target.expression;
       what = 'an element write whose index may be past the end of the array';
     } else if (target && ts.isPropertyAccessExpression(target) && target.name.text === 'length') {

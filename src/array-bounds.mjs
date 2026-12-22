@@ -1012,9 +1012,29 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     }
     if (!length) return undefined;
     // A literal or constant count that is an array length; Array.from takes ToLength of it.
-    const value = literal(length);
-    if (value !== undefined) return isInteger(value) && value >= 0 ? { from, count: value, length } : undefined;
-    return { from, length };
+    const value = constantInteger(length);
+    if (value !== undefined) return value >= 0 ? { from, count: value, length } : undefined;
+    return literal(length) === undefined ? { from, length } : undefined;
+  }
+  // The value of a length written as integer literals and constants of them (`n + 1`, `3 * w`).
+  function constantInteger(node, seen = new Set()) {
+    node = strip(node);
+    const value = literal(node);
+    if (value !== undefined) return Number.isSafeInteger(value) ? value : undefined;
+    if (ts.isIdentifier(node)) {
+      const declaration = declarationOf(node);
+      if (!declaration || seen.has(declaration) || !isConst(declaration) || !ts.isVariableDeclaration(declaration)
+          || !ts.isIdentifier(declaration.name) || !declaration.initializer) return undefined;
+      seen.add(declaration);
+      return constantInteger(declaration.initializer, seen);
+    }
+    if (!ts.isBinaryExpression(node)) return undefined;
+    const left = constantInteger(node.left, new Set(seen));
+    const right = constantInteger(node.right, new Set(seen));
+    if (left === undefined || right === undefined) return undefined;
+    const kind = node.operatorToken.kind;
+    const result = kind === K.PlusToken ? left + right : kind === K.MinusToken ? left - right : kind === K.AsteriskToken ? left * right : undefined;
+    return result !== undefined && Number.isSafeInteger(result) ? result : undefined;
   }
   // Whether a constant array keeps at least the length it is made with: no use anywhere in the
   // program can shorten it or hand it to other code.
@@ -1457,6 +1477,10 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
   // to an array with holes needs, wherever it lands.
   function isIndex(access) {
     const path = pathOf(access.expression);
+    return selfAsserted(access) || Boolean(path) && readFirst(access, path) || indexProven(access);
+  }
+  function indexProven(access) {
+    const path = pathOf(access.expression);
     const index = strip(access.argumentExpression);
     if (path && (isLength(index, path) || lengthPlus(index, path))) return true;
     if (indexValued(index, access)) return true;
@@ -1563,8 +1587,154 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     return { write: at, after: [at.parent ?? at] };
   }
 
+  // Reads that a non-null assertion proved present. Compiled code panics at `a[e]!` unless the
+  // array has that element (the documented difference for a failed assertion), so after it a
+  // write at `e`, or at `e + 1`, lands inside the array or at its end.
+  //
+  // An index as a sum of variables and a constant (`i`, `j + 1`, `lo + k - 1`), or undefined.
+  function linear(node) {
+    node = strip(node);
+    const value = literal(node);
+    if (value !== undefined) return isInteger(value) ? { terms: new Map(), constant: value } : undefined;
+    if (ts.isIdentifier(node)) {
+      const declaration = declarationOf(node);
+      return declaration && { terms: new Map([[declaration, 1]]), constant: 0 };
+    }
+    if (!ts.isBinaryExpression(node) || ![K.PlusToken, K.MinusToken].includes(node.operatorToken.kind)
+        || !numeric(node.left) || !numeric(node.right)) return undefined;
+    const left = linear(node.left);
+    const right = linear(node.right);
+    if (!left || !right) return undefined;
+    const sign = node.operatorToken.kind === K.PlusToken ? 1 : -1;
+    const terms = new Map(left.terms);
+    for (const [declaration, count] of right.terms) terms.set(declaration, (terms.get(declaration) ?? 0) + sign * count);
+    return { terms, constant: left.constant + sign * right.constant };
+  }
+  // Whether a write at `written` follows from a read at `read`: the same index, or one past it.
+  const follows = (written, read) => written.terms.size === read.terms.size
+    && [...written.terms].every(([declaration, count]) => read.terms.get(declaration) === count)
+    && (written.constant === read.constant || written.constant === read.constant + 1);
+  // Whether the value an assertion gives is one compiled code must unwrap where it stands: a
+  // test or a conversion of `undefined` to text may continue without it.
+  function unwrapped(node) {
+    let site = node;
+    while (ts.isParenthesizedExpression(site.parent)) site = site.parent;
+    const parent = site.parent;
+    if (ts.isVariableDeclaration(parent)) return parent.initializer === site;
+    if (ts.isArrayLiteralExpression(parent) || ts.isPropertyAssignment(parent) || ts.isReturnStatement(parent)) return true;
+    if (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) return parent.expression === site || numeric(node);
+    if (ts.isCallExpression(parent)) return parent.arguments.includes(site) && numeric(node);
+    if (ts.isPrefixUnaryExpression(parent)) return parent.operator === K.MinusToken || parent.operator === K.TildeToken || parent.operator === K.PlusToken;
+    if (!ts.isBinaryExpression(parent)) return false;
+    const kind = parent.operatorToken.kind;
+    if (kind === K.EqualsToken) return parent.right === site;
+    if ([K.QuestionQuestionToken, K.BarBarToken, K.AmpersandAmpersandToken, K.CommaToken, K.EqualsEqualsEqualsToken,
+      K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken, K.ExclamationEqualsToken].includes(kind)) return false;
+    return numeric(parent.left) && numeric(parent.right);
+  }
+  const numeric = node => {
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
+    return (type.isUnion() ? type.types : [type]).every(part => part.flags & ts.TypeFlags.NumberLike);
+  };
+  const caught = node => {
+    for (let at = node; at.parent && !isFunction(at); at = at.parent) {
+      if (ts.isTryStatement(at.parent) && at.parent.tryBlock === at && at.parent.catchClause) return true;
+    }
+    return false;
+  };
+  // The asserted reads of the array's elements that evaluating `node` certainly makes.
+  function certainReads(node, path, found) {
+    if (!node || ts.isFunctionLike(node) || ts.isClassLike(node) || ts.isOptionalChain(node)) return found;
+    if (ts.isConditionalExpression(node)) return certainReads(node.condition, path, found);
+    if (ts.isBinaryExpression(node) && [K.AmpersandAmpersandToken, K.BarBarToken, K.QuestionQuestionToken,
+      K.AmpersandAmpersandEqualsToken, K.BarBarEqualsToken, K.QuestionQuestionEqualsToken].includes(node.operatorToken.kind)) {
+      return certainReads(node.left, path, found);
+    }
+    if (ts.isNonNullExpression(node)) {
+      let read = node.expression;
+      while (ts.isParenthesizedExpression(read)) read = read.expression;
+      if (ts.isElementAccessExpression(read) && !read.questionDotToken && isPath(read.expression, path)
+          && !isWriteTarget(outermost(read)) && unwrapped(node) && !caught(node)) found.push(read);
+    }
+    ts.forEachChild(node, child => { certainReads(child, path, found); });
+    return found;
+  }
+  // What a statement certainly evaluates when it is reached.
+  function entered(statement) {
+    if (ts.isExpressionStatement(statement) || ts.isReturnStatement(statement) || ts.isThrowStatement(statement)) return [statement.expression];
+    if (ts.isVariableStatement(statement)) return statement.declarationList.declarations.map(declaration => declaration.initializer);
+    if (ts.isIfStatement(statement) || ts.isWhileStatement(statement) || ts.isSwitchStatement(statement)) return [statement.expression];
+    if (ts.isForStatement(statement)) return [statement.initializer && !ts.isVariableDeclarationList(statement.initializer) ? statement.initializer : undefined,
+      ...(statement.initializer && ts.isVariableDeclarationList(statement.initializer) ? statement.initializer.declarations.map(d => d.initializer) : []),
+      statement.condition];
+    return [];
+  }
+  // Whether an asserted read before the write proves it: in the value the write stores, or in a
+  // statement or condition the write cannot be reached without.
+  function readFirst(access, path) {
+    const written = linear(access.argumentExpression);
+    if (!written || !path) return false;
+    const owner = functionOf(access);
+    const proves = (read, regions) => {
+      const index = linear(read.argumentExpression);
+      return index && follows(written, index)
+        && ![...written.terms.keys()].some(declaration => !isConst(declaration)
+          && writesOf(declaration).some(write => regions.some(region => contains(region, write))))
+        && steady(regions, path);
+    };
+    const any = (expressions, regions) => expressions.some(expression =>
+      certainReads(expression, path, []).some(read => proves(read, regions())));
+    const site = outermost(access);
+    const above = site.parent;
+    let statement = access;
+    while (statement.parent && !ts.isStatement(statement)) statement = statement.parent;
+    if (ts.isBinaryExpression(above) && above.left === site && ts.isAssignmentOperator(above.operatorToken.kind)) {
+      if (any([above.right], () => [statement])) return true;
+    } else if (ts.isExpressionStatement(statement) && ts.isBinaryExpression(statement.expression)
+        && statement.expression.operatorToken.kind === K.EqualsToken && contains(statement.expression.left, access)) {
+      // A destructuring target: every value on the right is read before any is stored.
+      if (any([statement.expression.right], () => [statement])) return true;
+    }
+    for (let child = statement, at = statement.parent; at && child !== owner; child = at, at = at.parent) {
+      const test = ts.isIfStatement(at) && (at.thenStatement === child || at.elseStatement === child) ? at.expression
+        : ts.isWhileStatement(at) && at.statement === child ? at.expression
+          : ts.isForStatement(at) && at.statement === child ? at.condition : undefined;
+      if (test && any([test], () => [at])) return true;
+      const statements = ts.isBlock(at) || ts.isSourceFile(at) || ts.isCaseClause(at) || ts.isDefaultClause(at) ? at.statements : undefined;
+      if (!statements) continue;
+      for (let index = statements.indexOf(child) - 1; index >= 0; index--) {
+        const before = statements[index];
+        if (any(entered(before), () => between(before, access))) return true;
+      }
+      if (isFunction(at.parent ?? at)) break;
+    }
+    return false;
+  }
+  // `a[i]! += v` and `a[i]!++`: the assertion is of the element the write stores.
+  function selfAsserted(access) {
+    let at = access;
+    let asserted = false;
+    while (at.parent && (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent))) {
+      asserted ||= ts.isNonNullExpression(at.parent);
+      at = at.parent;
+    }
+    const parent = at.parent;
+    return asserted && !caught(access) && (ts.isBinaryExpression(parent) && parent.left === at
+        && ts.isAssignmentOperator(parent.operatorToken.kind) && parent.operatorToken.kind !== K.EqualsToken
+      || (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+        && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken));
+  }
+
   // Whether an element write `a[i] = v` (the access `a[i]`) lands inside the array or at its end.
   function within(access) {
+    const path = pathOf(access.expression);
+    if (path && readFirst(access, path)) return true;
+    // (Where the write's own assertion is all there is, an array that can hold holes keeps the
+    // exact representation when its index is known to be one.)
+    if (path && selfAsserted(access) && !indexProven(access)) return true;
+    return provenWithin(access);
+  }
+  function provenWithin(access) {
     const path = pathOf(access.expression);
     if (!path) return false;
     const index = strip(access.argumentExpression);
@@ -1732,5 +1902,9 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     return Boolean(end) && steady([...end, access.argumentExpression], path);
   }
 
-  return { within, shortens, isIndex, reads };
+  // `this.counts[d]!++` of an array held in a field: with a computed index, only the write's own
+  // assertion says the element is there, and a field is better kept dense than confined.
+  const assertedElement = access => literal(access.argumentExpression) === undefined && selfAsserted(access);
+
+  return { within, shortens, isIndex, reads, selfAsserted, assertedElement };
 }
