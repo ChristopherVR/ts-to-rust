@@ -419,8 +419,8 @@ function methodArgument(context, node) {
 // fixes its parameters (`xs.map(identity)`, `apply(sum)` for `(a: number, b: number) => number`):
 // the lowering compiles a generic function for the argument types of a call, and gathers a rest
 // parameter's arguments at a call, so the value becomes an arrow function calling it. JavaScript
-// passes it every argument the caller supplies; only a type without optional parameters fixes
-// their number.
+// passes it every argument the caller supplies: the type fixes their number, or the parameters
+// it may leave out are ones the function can leave out too.
 function adaptedFunction(context, node) {
   const { checker } = context;
   if (!ts.isIdentifier(node)) return false;
@@ -444,7 +444,12 @@ function adaptedFunction(context, node) {
   const signatures = contextual && checker.getNonNullableType(contextual).getCallSignatures();
   if (signatures?.length !== 1) return false;
   const declared = signatures[0].getDeclaration?.()?.parameters;
-  if (!declared || declared.some(parameter => parameter.dotDotDotToken || parameter.questionToken || parameter.initializer)) return false;
+  if (!declared || declared.some(parameter => parameter.dotDotDotToken || parameter.initializer)) return false;
+  // An argument the type may leave out arrives as `undefined`, which a parameter with a `?`
+  // or a default takes as it takes its absence (a function reading `arguments` is excluded).
+  const own = ownParameters(fn);
+  if (declared.some((parameter, index) => parameter.questionToken
+      && (rest || own[index] && !own[index].questionToken && !own[index].initializer))) return false;
   const supplied = signatures[0].parameters.length;
   // A generic function declaring no rest parameter ignores the arguments past its own.
   const count = rest ? supplied : Math.min(ownParameters(fn).length, supplied);

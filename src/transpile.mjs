@@ -51,6 +51,7 @@ import { createIntlStatic } from './intl-static.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
 import { createStringMethods } from './string-methods.mjs';
 import { createMixedLogical } from './mixed-logical.mjs';
+import { createHeldCallbacks } from './held-callbacks.mjs';
 import { createReadOnlyUnknown } from './readonly-unknown.mjs';
 import { IntlUnsupported, collatorSpec, defaultExceptions, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
 
@@ -998,6 +999,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Arguments to `unknown` parameters their function only reads (src/readonly-unknown.mjs).
   const readOnlyUnknown = createReadOnlyUnknown({ checker, builtin });
   const chainValues = new Map();
+  // Callbacks that are computed function values (src/held-callbacks.mjs).
+  const heldCallbacks = createHeldCallbacks({ checker, funcOf, chainValues, stripParens,
+    expression: (node, locals) => expression(node, locals), nextName: () => chainCount++ });
   // `||`, `&&` and `??` of operands of different kinds (src/mixed-logical.mjs).
   const mixedLogical = createMixedLogical({ checker, definedOf, nullishOf, chainValues, stripParens,
     valueType: type => valueType(type), unionAt: type => unionAt(type), coerce: (value, type, node) => coerce(value, type, node),
@@ -8106,7 +8110,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isCallExpression(node)) {
       let lowered;
       try {
-        lowered = mapCall(node, locals) ?? regexCall(node, locals) ?? sortCall(node, locals) ?? callbackCall(node, locals)
+        lowered = heldCallbacks.call(node, locals) ?? mapCall(node, locals) ?? regexCall(node, locals)
+          ?? sortCall(node, locals) ?? callbackCall(node, locals)
           ?? builtinCall(node, locals);
       } catch (error) {
         const kind = error?.shareKind ? undefined : inPlace || entryArrayKind(node, locals);
@@ -13315,13 +13320,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       callback.body = [{ kind: 'return', value: referenceResult(value.type, value.ir) }];
       return callback;
     }
-    if (ts.isIdentifier(fnNode)) {
+    const bound = heldCallbacks.local(fnNode);
+    if (ts.isIdentifier(fnNode) || bound) {
       // A named callback can use any prefix of the supplied arguments.
       // arguments.length still counts the full list, even for a zero-argument function.
-      const local = locals.get(checker.getSymbolAtLocation(fnNode));
+      const local = bound ?? locals.get(checker.getSymbolAtLocation(fnNode));
       const localOwned = local && funcOf(local.type);
       const localSig = local && (localOwned ?? fnOf(local.type));
-      let fn = funcs.get(targetSymbol(fnNode));
+      let fn = bound ? undefined : funcs.get(targetSymbol(fnNode));
       const arity = localSig?.params.length ?? (fn?.generic ? fn.declaration.parameters.length : fn?.params?.length);
       if (arity === undefined || arity > roles.length || fn?.rest || fn?.declaration?.parameters.at(-1)?.dotDotDotToken
           || local?.closure?.parameters.at(-1)?.dotDotDotToken
@@ -21772,6 +21778,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return typedChange(update, locals);
     }
     if (ts.isCallExpression(update)) {
+      const bound = heldCallbacks.statement(update, locals, () => sortCall(update, locals, true) ?? callbackCall(update, locals));
+      if (bound) return bound;
       const sorted = sortCall(update, locals, true);
       if (sorted?.statements) return sorted.statements;
       if (sorted) {
@@ -24298,8 +24306,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
           && call.expression.name.text === 'forEach') {
-        const lowered = callbackCall(call, locals);
+        const bound = heldCallbacks.statement(call, locals, () => callbackCall(call, locals));
+        const lowered = bound ? undefined : callbackCall(call, locals);
         liveUnsupported(call);
+        if (bound) return bound;
         if (lowered) return [lowered.ir];
       }
       // `new X();`: the object is made (its constructor runs) and dropped.
