@@ -1060,39 +1060,41 @@ function splitLocale(locale) {
 // scripts/icu-check.mjs).
 const KSHA_TAILORED = new Set(['as', 'kok', 'mr', 'or']);
 
-// The default locales under which a collator or segmenter without a locale cannot be the
-// en-US one the program carries: the tags (matched by any leading part) whose collation is
-// tailored, or whose sentence breaks are. Node.js canonicalizes a host's tag (`tl` is `fil`),
-// so aliases of those languages are listed too.
-const exceptions = new Map();
-export function defaultExceptions(kind) {
-  if (!exceptions.has(kind)) {
-    const requests = entry => entry[''].split(';').map(request => request.split(',')[0] + ',' + request.split(',')[3]).join();
-    const root = requests(COLLATION['en-US']);
-    const tags = new Set(kind === 'Collator'
-      ? Object.keys(COLLATION).filter(tag => requests(COLLATION[tag]) !== root)
-      : Object.keys(SENTENCE_TAILORING));
-    const listed = tag => tag.split('-').some((_, i, parts) => tags.has(parts.slice(0, i + 1).join('-')));
-    const letters = 'abcdefghijklmnopqrstuvwxyz';
-    const alias = code => {
-      let canonical;
-      try {
-        [canonical] = Intl.getCanonicalLocales(code);
-      } catch {
-        return;
-      }
-      if (canonical !== code && listed(canonical)) tags.add(code);
-    };
-    for (const a of letters) {
-      for (const b of letters) {
-        alias(a + b);
-        for (const c of letters) alias(a + b + c);
-      }
-    }
-    // A tag whose leading part is already listed adds nothing.
-    exceptions.set(kind, [...tags].filter(tag => !tag.includes('-') || !listed(tag.slice(0, tag.lastIndexOf('-')))).join(' '));
+// Strings whose order shows a collation's tailoring: letters, digraphs and Han characters.
+let collationProbe;
+function probeStrings() {
+  if (collationProbe) return collationProbe;
+  const out = ['aa', 'ae', 'ch', 'cs', 'dz', 'dzs', 'gy', 'll', 'ly', 'ng', 'nj', 'ny', 'oe', 'rr', 'sz', 'ty', 'ue', 'zs', 'co-op', 'coop'];
+  const range = (from, to, step = 1) => {
+    for (let code = from; code <= to; code += step) out.push(String.fromCodePoint(code));
+  };
+  range(0x20, 0x24f);
+  range(0x370, 0x6ff);
+  range(0x900, 0x11ff);
+  range(0x1780, 0x17ff);
+  range(0x3040, 0x30ff);
+  range(0x3105, 0x312f);
+  range(0x4e00, 0x9fff, 7);
+  range(0xac00, 0xd7a3, 97);
+  return collationProbe = out;
+}
+
+// The locale whose ICU4X data collates as Node.js's collator of `base` does: `base` itself, or
+// for a locale without data of its own (zh-TW, sr-RS), its language (and script) where Node.js
+// orders the probe strings alike.
+const dataLocales = new Map();
+function collationLocale(base, collation) {
+  if (COLLATION[base]?.[collation] !== undefined) return base;
+  const key = base + '|' + collation;
+  if (!dataLocales.has(key)) {
+    const { language, script } = new Intl.Locale(base).maximize();
+    const extension = collation ? `-u-co-${collation}` : '';
+    const order = tag => [...probeStrings()].sort(new Intl.Collator(tag + extension).compare).join('\u0000');
+    const wanted = order(base);
+    dataLocales.set(key, [`${language}-${script}`, language].find(candidate =>
+      COLLATION[candidate]?.[collation] !== undefined && order(candidate) === wanted));
   }
-  return exceptions.get(kind);
+  return dataLocales.get(key);
 }
 
 // `new Intl.Collator(locales, options)` (and `localeCompare(that, locales, options)`).
@@ -1109,11 +1111,14 @@ export function collatorSpec(locales, options) {
     unsupported('ICU4X does not apply this language\'s tailoring of the conjunct ksha (क्ष, ক্ষ, କ୍ଷ), '
       + 'which Node.js\'s ICU sorts after the other consonant clusters; ICU4X leaves it where the root collation puts it');
   }
+  if (keywords.va === 'posix' || resolved.locale.includes('-va-posix')) {
+    unsupported('the POSIX collation of en-US-u-va-posix is not supported: ICU4X has no data for it');
+  }
   const collation = keywords.co ?? '';
   if (collation === 'emoji') unsupported('the emoji collation is not supported: ICU4X orders emoji sequences differently from Node.js\'s ICU');
-  const requests = COLLATION[base]?.[collation];
-  if (requests === undefined) unsupported(`there is no collation data for ${resolved.locale}`);
-  const text = [base, collation, resolved.caseFirst, resolved.sensitivity, resolved.numeric ? 1 : 0, requests].join('|');
+  const data = collationLocale(base, collation);
+  if (data === undefined) unsupported(`there is no collation data for ${resolved.locale}`);
+  const text = [data, collation, resolved.caseFirst, resolved.sensitivity, resolved.numeric ? 1 : 0, COLLATION[data][collation]].join('|');
   return { text, resolved };
 }
 
@@ -1125,9 +1130,10 @@ export function segmenterSpec(locales, options) {
   const { base } = splitLocale(resolved.locale);
   if (resolved.granularity === 'word') {
     const posix = new Intl.Segmenter(resolved.locale, { granularity: 'word' }).segment('a.b').containing(0).segment === 'a';
-    return { text: ['word', base, posix ? 'posix' : ''].join('|'), resolved };
+    // (The locale of a grapheme or word segmenter's spec is not read.)
+    return { text: ['word', 'und', posix ? 'posix' : ''].join('|'), resolved };
   }
-  if (resolved.granularity === 'grapheme') return { text: ['grapheme', base, GRAPHEME].join('|'), resolved };
+  if (resolved.granularity === 'grapheme') return { text: ['grapheme', 'und', GRAPHEME].join('|'), resolved };
   const tailoring = SENTENCE_TAILORING[new Intl.Locale(base).language];
   const requests = tailoring === undefined ? SENTENCE : `${SENTENCE};11,*,,${tailoring}`;
   return { text: ['sentence', base, requests].join('|'), resolved };

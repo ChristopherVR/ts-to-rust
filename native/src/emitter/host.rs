@@ -1858,6 +1858,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "intl.armNumber",
+        LOCALE_TEXTS,
+        "arm_number",
+        None,
+        [Number, Number],
+        Returns::Type(number),
+        false
+    ),
+    op!(
         "intl.armText",
         LOCALE_TEXTS,
         "arm_text",
@@ -6633,6 +6642,10 @@ fn locale_texts((strings, columns): (&[String], &[Vec<u32>])) -> String {
          \x20           .iter()\n\
          \x20           .flat_map(|&piece| PIECES[piece as usize].encode_utf16())\n\
          \x20           .collect()\n\
+         \x20   }\n\n\
+         \x20   /// The number of format number `arm` in column `column`.\n\
+         \x20   pub fn arm_number(arm: f64, column: f64) -> f64 {\n\
+         \x20       f64::from(COLUMNS[column as usize][arm as usize])\n\
          \x20   }\n",
     );
     out.push_str("}\n");

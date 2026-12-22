@@ -541,6 +541,10 @@ pub mod __tsr_host_locale_tags {
             "nu" => aliases::NUMBERING_SYSTEMS.split(' ').any(|v| v == value),
             "ca" => aliases::CALENDARS.split(' ').any(|v| v == value),
             "hc" => matches!(value, "h11" | "h12" | "h23" | "h24"),
+            // (A collation the locale does not have is ignored: see `find`.)
+            "co" => !matches!(value, "" | "standard" | "search"),
+            "kf" => matches!(value, "upper" | "lower" | "false"),
+            "kn" => matches!(value, "" | "true" | "false"),
             _ => false,
         }
     }
@@ -557,34 +561,52 @@ pub mod __tsr_host_locale_tags {
                     .flatten()
                     .filter(|(found, _, _)| found.ends_with("-u-va-posix"))
                     .or_else(|| best(&self.entries, &base))?;
-                let mut extension = String::new();
+                let mut values = Vec::new();
                 let mut defaults = defaults.split('.');
                 for key in &self.keys {
                     let default = defaults.next().unwrap_or_default();
-                    let Some(value) = tag
-                        .keyword(key)
-                        .filter(|value| supported(key, value) && *value != default)
-                    else {
+                    let Some(value) = tag.keyword(key).filter(|value| supported(key, value)) else {
                         continue;
                     };
-                    extension.push('-');
-                    extension.push_str(key);
-                    extension.push('-');
-                    extension.push_str(value);
+                    // (A canonical tag writes a true `kn` as the key alone.)
+                    let value = if *key == "kn" && value != "false" {
+                        ""
+                    } else {
+                        value
+                    };
+                    if value != default {
+                        values.push((*key, value));
+                    }
                 }
-                if extension.is_empty() {
-                    return Some(format);
-                }
-                let extended = ::std::format!("{found}-u{extension}");
-                let index = self
-                    .entries
-                    .binary_search_by(|(tag, _, _)| (*tag).cmp(extended.as_str()));
-                match index {
-                    Ok(index) => Some(self.entries[index].1),
-                    Err(_) => ::std::panic!(
-                        "the locale {:?} names {:?}, which was not compiled in for a locale chosen at run time",
-                        tag.full(),
-                        extension.trim_start_matches('-')
+                let entry = |values: &[(&str, &str)]| -> Option<u16> {
+                    if values.is_empty() {
+                        return Some(format);
+                    }
+                    let mut extended = ::std::format!("{found}-u");
+                    for (key, value) in values {
+                        extended.push('-');
+                        extended.push_str(key);
+                        if !value.is_empty() {
+                            extended.push('-');
+                            extended.push_str(value);
+                        }
+                    }
+                    let index = self
+                        .entries
+                        .binary_search_by(|(tag, _, _)| (*tag).cmp(extended.as_str()));
+                    index.ok().map(|index| self.entries[index].1)
+                };
+                let number = entry(&values).or_else(|| {
+                    // Every collation a locale accepts has its entries: another is ignored.
+                    values.first().is_some_and(|(key, _)| *key == "co").then(|| {
+                        entry(&values[1..])
+                    })?
+                });
+                match number {
+                    Some(number) => Some(number),
+                    None => ::std::panic!(
+                        "the locale {:?} names values which were not compiled in for a locale chosen at run time",
+                        tag.full()
                     ),
                 }
             };

@@ -183,3 +183,51 @@ test('locales argument forms that are not supported fail at conversion', async t
       /locales chosen at run time are a string, an array of strings or undefined/],
   ]);
 });
+
+test('collators and segmenters take locales known only at run time', async t => {
+  await compareStrings(t, `
+const WORDS = ['a', 'A', 'ä', 'z', 'Z', 'ö', 'o', 'oe', 'ae', 'æ', 'ø', 'å', 'aa', 'ch', 'c', 'h', 'i', 'I', 'ı', 'İ', 'ž', 'z2', 'z10',
+  'é', 'e', 'f', 'll', 'ly', 'n', 'ñ', 'š', 's', 'x', 'đ', 'd', 'ng', 'co-op', 'coop', 'co op', '2', '10', 'ά', 'α', 'б', 'я', 'і', 'ь', 'あ', 'ア', '一', '中', '한', 'ก', 'เก'];
+const LOCALES = ['en', 'de', 'de-u-co-phonebk', 'sv', 'da', 'nb', 'fi', 'es', 'es-u-co-trad', 'lt', 'lv', 'et', 'pl', 'cs', 'sk', 'hu', 'ro',
+  'tr', 'az', 'hr', 'sr', 'uk', 'ru', 'bg', 'el', 'he', 'ar', 'fa', 'hi', 'bn', 'ja', 'ko', 'zh', 'zh-Hant', 'zh-u-co-stroke', 'zh-TW', 'vi',
+  'is', 'fo', 'mt', 'cy', 'ga', 'fil', 'haw', 'yo', 'ig', 'ha', 'af', 'sq', 'mk', 'kk', 'ky', 'ta', 'te', 'ml', 'kn', 'gu', 'pa', 'ne', 'si',
+  'ka', 'hy', 'am', 'my', 'km', 'lo', 'de-AT', 'de-XX', 'fr-CA', 'zh-HK', 'nb-NO', 'sr-RS', 'pa-IN', 'he-IL', 'DE-u-kn', 'en-u-kf-upper', 'da-u-kf-false',
+  'de-u-co-nope', 'en-u-co-phonebk', 'sv-u-co-search', 'en-u-kn-false', 'zz', 'x-none'.slice(0, 0) + 'und'];
+function sorted(locale: string): string {
+  return WORDS.slice().sort((a, b) => a.localeCompare(b, locale)).join(' ');
+}
+function shown(run: () => string): string {
+  try {
+    return run();
+  } catch (error) {
+    return (error as RangeError).name + ': ' + (error as RangeError).message;
+  }
+}
+export function compared(): string {
+  return LOCALES.map(sorted).join('|');
+}
+export function options(): string {
+  return LOCALES.filter((_, i) => i % 3 === 0).map(locale => {
+    const base = new Intl.Collator(locale, { sensitivity: 'base' });
+    const numeric = new Intl.Collator([locale, 'en'], { numeric: true, caseFirst: 'lower' });
+    return WORDS.slice().sort(numeric.compare).join(' ') + ' ' + WORDS.filter(word => base.compare(word, 'A') === 0 || word.localeCompare('O', locale, { sensitivity: 'accent' }) === 0).join(' ');
+  }).join('|');
+}
+export function defaults(): string {
+  const collator = new Intl.Collator();
+  return [WORDS.slice().sort((a, b) => a.localeCompare(b)).join(' '), WORDS.slice().sort(collator.compare).join(' '),
+    String('a'.localeCompare('B', undefined, { sensitivity: 'base' })), String('a'.localeCompare('B', []))].join('|');
+}
+export function invalid(): string {
+  return ['e', 'en_US', 'de-', 'de'].map(tag => shown(() => String('a'.localeCompare('b', tag)))).join('|') + ';'
+    + ['', 'x-a'].map(tag => shown(() => String(new Intl.Collator(tag).compare('a', 'b')))).join('|');
+}
+export function segments(): string {
+  const ascii = (part: string): string => part.replace(/[^ -~]/g, c => '#' + c.charCodeAt(0));
+  const text = 'Hello, world! Dr. Smith went to Washington; he said: "No." Γεια σου; τι κάνεις? e.g. a.b 👨‍👩‍👧 é.';
+  return ['en', 'de', 'el', 'ja', 'fi', 'sv', 'fr', 'en-US-u-va-posix', 'zz', 'th', 'zh-Hant'].map((locale: string) =>
+    (['grapheme', 'word', 'sentence'] as const).map(granularity =>
+      Array.from(new Intl.Segmenter(locale, { granularity }).segment(text), part => ascii(part.segment)).join('/')).join(';')).join('|');
+}
+`, ['compared', 'options', 'defaults', 'invalid', 'segments']);
+});

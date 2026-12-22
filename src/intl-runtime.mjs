@@ -18,6 +18,21 @@ const KEYS = {
   DateTimeFormat: { ca: ['gregory'], hc: [], nu: ['latn', 'arab', 'arabext'] },
 };
 
+// A collator's extensions: every collation the locale accepts (Node.js ignores another), with
+// or without `kf` and `kn`, in the order of a canonical tag (`kn` alone is true).
+const COLLATOR_KEYS = 'co kf kn';
+function collatorVariants(tag, caseFirst) {
+  const accepted = Intl.supportedValuesOf('collation').filter(co =>
+    new Intl.Collator(`${tag}-u-co-${co}`).resolvedOptions().collation === co);
+  const variants = [];
+  const cases = ['upper', 'lower', 'false'].filter(value => value !== caseFirst);
+  for (const co of ['', ...accepted]) for (const kf of ['', ...cases]) for (const kn of [false, true]) {
+    const extension = [co && `co-${co}`, kf && `kf-${kf}`, kn && 'kn'].filter(Boolean).join('-');
+    if (extension) variants.push(extension);
+  }
+  return variants;
+}
+
 // The values of a constructor's keys that are a locale's defaults.
 function defaultsOf(kind, tag, keys) {
   const resolved = new Intl[kind](tag, kind === 'DateTimeFormat' ? { hour: 'numeric' } : undefined).resolvedOptions();
@@ -257,7 +272,9 @@ export function createIntlRuntime({ ts, checker, expression, fail, stripAssertio
         // failure for US English fails the conversion.
         if (tag === 'en-US' || tag === 'en') throw error;
         failure ??= error;
-        ir = stop(`formatting for the locale ${tag} is not supported`);
+        // (A collator's reasons are few: one arm serves every locale with each.)
+        ir = stop(kind === 'Collator' ? 'this Intl.Collator is not supported: ' + error.message.split(`for ${tag}: `).pop()
+          : `formatting for the locale ${tag} is not supported`);
       }
       const text = JSON.stringify(ir);
       if (!byText.has(text)) {
@@ -271,6 +288,13 @@ export function createIntlRuntime({ ts, checker, expression, fail, stripAssertio
     const keys = KEYS[kind] ?? {};
     for (const tag of tags) {
       const own = arm(tag);
+      if (kind === 'Collator' && !tag.includes('-u-')) {
+        // (Danish and Maltese sort upper case first by default.)
+        const { caseFirst } = new Intl.Collator(tag).resolvedOptions();
+        entries.push([tag, own, `.${caseFirst}.false`]);
+        for (const variant of collatorVariants(tag, caseFirst)) entries.push([`${tag}-u-${variant}`, arm(`${tag}-u-${variant}`)]);
+        continue;
+      }
       if (tag.includes('-u-') || !Object.keys(keys).length) {
         entries.push([tag, own]);
         continue;
@@ -291,7 +315,10 @@ export function createIntlRuntime({ ts, checker, expression, fail, stripAssertio
       const text = String.fromCharCode(...ir.units);
       return text.isWellFormed() ? text : undefined;
     };
-    const skeleton = ir => JSON.stringify(ir, (key, value) => value?.kind === 'textliteral' && textOf(value) !== undefined ? '"text"' : value);
+    // (Arms of collators and segmenters differ in the numbers of their specs, not in texts.)
+    const spec = node => (kind === 'Collator' || kind === 'Segmenter') && node?.kind === 'literal' && node.type === 'f64';
+    const skeleton = ir => JSON.stringify(ir, (key, value) => value?.kind === 'textliteral' && textOf(value) !== undefined ? '"text"'
+      : spec(value) ? '"spec"' : value);
     const shapes = new Map();
     arms.forEach((ir, arm) => {
       const shape = skeleton(ir);
@@ -311,19 +338,19 @@ export function createIntlRuntime({ ts, checker, expression, fail, stripAssertio
         const [first] = nodes;
         const text = JSON.stringify(first);
         if (nodes.every(node => JSON.stringify(node) === text)) return first;
-        if (first.kind === 'textliteral') {
+        if (first.kind === 'textliteral' || spec(first)) {
           const column = Array(order.length).fill(0);
-          nodes.forEach((node, at) => { column[from + at] = intern(textOf(node)); });
-          const key = column.join();
+          nodes.forEach((node, at) => { column[from + at] = spec(node) ? Number(node.value) : intern(textOf(node)); });
+          const key = first.kind + column.join();
           if (!columnOf.has(key)) columnOf.set(key, columns.push(column) - 1);
-          return host('intl.armText', chosen, numberIr('f64', String(columnOf.get(key))));
+          return host(spec(first) ? 'intl.armNumber' : 'intl.armText', chosen, numberIr('f64', String(columnOf.get(key))));
         }
         if (Array.isArray(first)) return first.map((_, i) => merge(nodes.map(node => node[i])));
         return Object.fromEntries(Object.keys(first).map(key => [key, merge(nodes.map(node => node[key]))]));
       };
       return { from, ir: merge(members) };
     });
-    const header = Object.keys(keys).join(' ');
+    const header = kind === 'Collator' ? COLLATOR_KEYS : Object.keys(keys).join(' ');
     const text = header + '|' + entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
       .map(([tag, arm, defaults]) => `${tag}=${arm}${defaults ? '~' + defaults : ''}`).join(';');
     let table = tables.indexOf(text);

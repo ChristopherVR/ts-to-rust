@@ -51,7 +51,7 @@ import { createIntlStatic } from './intl-static.mjs';
 import { createIntlRuntime } from './intl-runtime.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
 import { createStringMethods } from './string-methods.mjs';
-import { IntlUnsupported, collatorSpec, defaultExceptions, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
+import { IntlUnsupported, collatorSpec, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
 
 // Node.js prints an Error with its stack trace: the absolute path of the `.ts` file where it runs,
 // and frames inside Node.js whose names and line numbers change between versions. A compiled
@@ -16109,8 +16109,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const invalidDate = () => list ? { kind: 'arrayliteral', type: arrayOf('text'), items: [] } : literal('Invalid Date');
     const invalid = () => fail(node, 'Date locale formatting requires a literal locale or a finite union of literal locales, alone or in a nonempty list');
     // No locale (omitted, `undefined` or `[]`) is the host's default locale, read when the
-    // program runs. The program carries the formats of DEFAULT_LOCALES and stops with a
-    // panic for any other default (native/src/host/locale.rs).
+    // program runs.
     // Locales known only when the program runs, and the default locale: every locale's format
     // (src/intl-runtime.mjs).
     const runtimeLocales = intlRuntime.isAbsent(locales) || intlRuntime.isRuntime(locales);
@@ -16816,23 +16815,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       || ts.isArrayLiteralExpression(arg) && !arg.elements.length;
     // Locales known only when the program runs, and the default locale: every locale's format
     // (src/intl-runtime.mjs). Collators and segmenters take these paths elsewhere.
-    const runtimeLocales = !icu && (defaultLocale || intlRuntime.isRuntime(locales));
+    const runtimeLocales = defaultLocale || intlRuntime.isRuntime(locales);
     const requestedName = runtimeLocales && '__tsr_locales_requested' + chainCount++;
     if (runtimeLocales) bindings.push({ name: requestedName, value: intlRuntime.requested(node, locales, locals) });
-    if (defaultLocale && icu) {
-      const name = '__tsr_locale_tag' + chainCount++;
-      bindings.push({ name, value: { kind: 'host', op: 'locale.default', args: [] } });
-      const tag = { kind: 'variable', name };
-      // Collators and segmenters of the en-US default serve every default locale without
-      // rules of its own (see defaultExceptions).
-      const listedTag = { kind: 'host', op: 'locale.listed', args: [tag, literal(defaultExceptions(kind))] };
-      candidates.push({ test: { kind: 'unary', op: '!', value: listedTag }, tag: DEFAULT_LOCALES[0] });
-      candidates.unsupported = { kind: 'host', op: numbered ? 'locale.unsupportedNumber' : listed ? 'locale.unsupportedList' : 'locale.unsupported',
-        args: [tag] };
-    }
     if (!defaultLocale && !requested.length) invalid();
-    let fallback = defaultLocale || runtimeLocales;
-    for (const item of defaultLocale || runtimeLocales ? [] : requested) {
+    let fallback = runtimeLocales;
+    for (const item of runtimeLocales ? [] : requested) {
       if (!item || ts.isSpreadElement(item) || ts.isOmittedExpression(item)) invalid();
       const fixed = ts.isStringLiteralLike(item);
       const type = checker.getTypeAtLocation(item);
@@ -16951,7 +16939,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     let result = runtimeLocales ? intlRuntime.select({ node, kind, requested: requestedName, leaf: tag => selected({ tag }),
       result: numbered ? 'number' : listed ? 'texts' : 'text' })
-      : candidates.unsupported ?? selected(candidates.pop());
+      : selected(candidates.pop());
     for (const candidate of candidates.reverse()) result = choose(candidate.test, selected(candidate), result);
     for (const { test, message } of errors.reverse()) result = choose(test, failure('RangeError', message), result);
     return bindings.reduceRight((then, binding) => ({ kind: 'bind', ...binding, then }), result);
