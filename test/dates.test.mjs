@@ -929,10 +929,9 @@ test('Date operations requiring other locales or options fail at conversion', as
     ['unknown zone', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "Asia/Unknown" }); }', /Invalid Date locale options/u],
     ['invalid offset', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "+24:00" }); }', /Invalid Date locale options/u],
     ['SystemV zone', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "SystemV/PST8" }); }', /SystemV|Invalid Date locale options/u],
-    ['regional name', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "Asia/Tokyo", timeZoneName: "long" }); }', /time zone names require/u],
-    ['numeric zero name', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "+00:00", timeStyle: "full" }); }', /time zone names require/u],
     ['unbounded time zone', 'export function f(d: Date, zone: string): string { return d.toLocaleString("en-GB", { timeZone: zone }); }', /literal values/u],
     ['unbounded record zone', 'export function f(d: Date, opts: {timeZone: string}): string { return d.toLocaleString("en-GB", opts); }', /literal values/u],
+    ['generic zone name', 'export function f(d: Date): string { return d.toLocaleString("en-US", { timeZone: "Europe/Paris", timeZoneName: "shortGeneric" }); }', /time zone names require/u],
     ['local zone name', 'export function f(d: Date): string { return d.toLocaleTimeString("en-US", { timeStyle: "long" }); }', /time zone names require/u],
     ['ISO 8601 calendar', 'export function f(d: Date): string { return d.toLocaleString("ja-JP", { calendar: "iso8601" }); }', /Unsupported Date calendar/u],
     ['invalid month', 'export function f(d: Date): string { return d.toLocaleString("en-US", { month: "bad" as "long" }); }', /Invalid Date locale options/u],
@@ -1139,4 +1138,34 @@ export function local(): string {
   return [d.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }),
     d.toLocaleTimeString('en-GB'), d.getHours() >= 0 ? 'hours' : 'none'].join('|');
 }`, ['local']);
+});
+
+test('short and long time zone names of named zones match Node through history', async t => {
+  await matchesNodeIn(t, `
+export function names(): string {
+  const out: string[] = [];
+  const times = [-7e12, -2.7e12, -1e12, -30000000000, 0, 57722400000, Date.UTC(2024, 0, 1), Date.UTC(2024, 6, 1),
+    Date.UTC(2030, 10, 3, 5, 59, 59, 999), Date.UTC(2030, 10, 3, 6), Date.UTC(2040, 0), Date.UTC(2040, 6),
+    Date.UTC(2087, 4), Date.UTC(2500, 6), NaN];
+  const format = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', timeZoneName: 'short' });
+  for (const t of times) {
+    const d = new Date(t);
+    if (isNaN(t)) {
+      out.push(d.toLocaleString('en-US', { timeZone: 'Asia/Tokyo', timeZoneName: 'long' }));
+      continue;
+    }
+    out.push(format.format(d));
+    out.push(d.toLocaleString('en-US', { timeZone: 'America/New_York', timeZoneName: 'short' }));
+    out.push(d.toLocaleTimeString('en-US', { timeZone: 'America/New_York', timeStyle: 'long' }));
+    out.push(d.toLocaleString('en-GB', { timeZone: 'Europe/London', dateStyle: 'full', timeStyle: 'full' }));
+    out.push(d.toLocaleDateString('en-IE', { timeZone: 'Europe/Dublin', timeZoneName: 'long' }));
+    out.push(d.toLocaleString('de-DE', { timeZone: 'Australia/Lord_Howe', timeZoneName: 'long' }));
+    out.push(d.toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo', timeZoneName: 'long' }));
+    out.push(d.toLocaleString('en-US', { timeZone: 'Africa/Casablanca', timeZoneName: 'long' }));
+    out.push(d.toLocaleString('en-AU', { timeZone: 'Australia/Sydney', timeZoneName: 'short' }));
+    out.push(d.toLocaleString('en-GB', { timeZone: '+00:00', timeStyle: 'full' }));
+  }
+  return out.join('\\n').replaceAll('\\u202f', ' ');
+}
+`, [{ TZ: 'Australia/Brisbane' }]);
 });

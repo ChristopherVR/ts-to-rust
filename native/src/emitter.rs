@@ -6089,6 +6089,24 @@ impl<'m> Emitter<'m> {
                                 P::Weekday { names } => format!("Weekday(&{names:?})"),
                                 P::Period { names } => format!("Period(&{names:?})"),
                                 P::Flexible { names } => format!("Flexible(&{names:?})"),
+                                P::ZoneName {
+                                    labels,
+                                    starts,
+                                    offsets,
+                                    until,
+                                } => {
+                                    if starts.is_empty()
+                                        || starts
+                                            .iter()
+                                            .chain(offsets)
+                                            .any(|entry| entry.1 >= labels.len())
+                                    {
+                                        return invalid("invalid Date time zone names");
+                                    }
+                                    format!(
+                                        "ZoneName(&{labels:?}, &{starts:?}, &{offsets:?}, {until})"
+                                    )
+                                }
                                 P::Offset {
                                     labels,
                                     long,

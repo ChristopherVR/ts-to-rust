@@ -28,6 +28,7 @@ import { createAliases } from './aliases.mjs';
 import { createCatchReach, DATA as DATA_REACHES, INSTANCE as INSTANCE_REACHES, PRIMITIVE as PRIMITIVE_REACHES } from './catch-reach.mjs';
 import { createBufferViews, viewKindOf } from './buffer-views.mjs';
 import { streamViewKinds } from './streams.mjs';
+import { zoneLabels } from './date-zone-labels.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
 import { createStringMethods } from './string-methods.mjs';
 import { IntlUnsupported, collatorSpec, defaultExceptions, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
@@ -16658,7 +16659,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return { kind: 'literal', value: label(requestedZone) };
         }
         if (!numeric) {
-          fail(node, 'Date time zone names require UTC or a nonzero fixed offset; use shortOffset or longOffset for other zones');
+          // A named zone's names over time; the host's zone is not known until the program runs.
+          // Generic names also change for the hours around the transitions of other zones,
+          // which sampling this one does not find.
+          const table = zone.kind !== 'local' && !config.timeZoneName?.endsWith('Generic')
+            && zoneLabels(tags, config, requestedZone, normalize);
+          if (!table) {
+            fail(node, 'Date time zone names require UTC, a nonzero fixed offset, or a short or long name in a literal time zone; use shortOffset or longOffset otherwise');
+          }
+          return { kind: 'zonename', ...table };
         }
         // Probe both signs. Persian puts the name after the offset, Finnish
         // uses a dot and Hebrew may add a direction mark after the minutes.

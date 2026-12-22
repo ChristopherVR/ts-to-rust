@@ -831,6 +831,14 @@ pub(crate) enum DatePart {
     Flexible {
         names: Box<[[String; 4]; 24]>,
     },
+    ZoneName {
+        labels: Vec<String>,
+        /// The label in effect from each instant (ms), up to `until`.
+        starts: Vec<(i64, usize)>,
+        /// The label of each offset (seconds) from `until` on.
+        offsets: Vec<(i64, usize)>,
+        until: i64,
+    },
     Offset {
         labels: [String; 3],
         long: bool,
