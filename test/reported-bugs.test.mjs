@@ -200,12 +200,6 @@ export function f(): string {
   const xs = [1, 2, 3];
   return xs.map((x, i) => { xs[i] = 0; return x; }).join(',');
 }`, /an array cannot change while for...of iterates it/u],
-    ['forEach whose callback changes an array of arrays it iterates', `
-export function f(): string {
-  const xs = [[1], [2]];
-  xs.forEach((x, i) => { xs[i] = [0]; });
-  return String(xs.length);
-}`, /an array cannot change while for...of iterates it/u],
     ['comparing a function value chosen at run time', `
 function f(x: number): number { return x + 1; }
 function g(x: number): number { return x + 2; }

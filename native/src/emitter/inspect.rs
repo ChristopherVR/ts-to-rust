@@ -275,6 +275,17 @@ impl Emitter<'_> {
                     Self::inspect_view(key)
                 )
             }
+            InspectShape::Shared { v } => {
+                let Some(root) = ty.class_name() else {
+                    return invalid("inspect shared shape over a value that is not a handle");
+                };
+                let (items, rust, _) = self.class_field(&root, "items")?;
+                let built = self.inspect_build(v, items, &next, depth + 1)?;
+                format!(
+                    "{{ let __tsr_items_{depth} = {var}.with(|o| o.ref_{rust}().clone()); let {next}: &{} = &__tsr_items_{depth}; {built} }}",
+                    Self::inspect_view(items)
+                )
+            }
             InspectShape::Ref { id } => {
                 let name = self.inspect_function(*id, ty)?;
                 format!("self::{name}({var}, __tsr_path)")
@@ -324,7 +335,7 @@ impl Emitter<'_> {
                     self.inspect_scan(member, seen, list, text);
                 }
             }
-            InspectShape::Opt { v, .. } | InspectShape::Set { v } => {
+            InspectShape::Opt { v, .. } | InspectShape::Set { v } | InspectShape::Shared { v } => {
                 self.inspect_scan(v, seen, list, text);
             }
             InspectShape::Hole { v } | InspectShape::Array { v } => {
@@ -390,10 +401,19 @@ impl Emitter<'_> {
                 name: record,
                 fields,
             }) => {
-                if ty.record_name().as_ref() != Some(record) {
+                // An object with identity is read under its lock, and may hold itself.
+                let shared = ty.class_name().filter(|_| ty.record_name().is_none());
+                if shared.as_ref().or(ty.record_name().as_ref()) != Some(record) {
                     return invalid(format!("inspect record shape {record} over {ty}"));
                 }
-                let body = self.inspect_record_body(ty, fields)?;
+                let body = self.inspect_record_body(ty, shared.as_deref(), fields)?;
+                let body = if shared.is_some() {
+                    format!(
+                        "    let __tsr_id = __tsr_record.address();\n    if __tsr_path.contains(&__tsr_id) {{\n        return {VALUE}::Circular(__tsr_id);\n    }}\n    __tsr_path.push(__tsr_id);\n{body}"
+                    )
+                } else {
+                    body
+                };
                 format!(
                     "\n#[allow(clippy::vec_init_then_push, unused_variables)]\nfn {name}(__tsr_record: &{ty}, __tsr_path: &mut ::std::vec::Vec<usize>) -> {VALUE} {{\n{body}}}\n"
                 )
@@ -469,9 +489,54 @@ impl Emitter<'_> {
 
     /// The statements of a record's function: its own properties in the entry's order (a
     /// missing optional field is no property).
-    fn inspect_record_body(&self, ty: Scalar, order: &[InspectEntry]) -> Result<String> {
-        let fields = self.inspect_fields(ty)?;
+    fn inspect_record_body(
+        &self,
+        ty: Scalar,
+        shared: Option<&str>,
+        order: &[InspectEntry],
+    ) -> Result<String> {
         let mut body = String::from("    let mut __tsr_fields = ::std::vec::Vec::new();\n");
+        let fields = match shared {
+            None => self.inspect_fields(ty)?,
+            // Each field is copied out, so that no lock is held while the values are built.
+            Some(root) => {
+                let mut fields = Vec::new();
+                for item in order {
+                    let ir = item.ir.as_deref().unwrap_or(&item.field);
+                    let names = [
+                        Some((item.field.as_str(), ir)),
+                        item.rank.as_deref().map(|rank| (rank, rank)),
+                        item.presence.as_deref().map(|bit| (bit, bit)),
+                    ];
+                    for (name, member) in names.into_iter().flatten() {
+                        if fields.iter().any(|(known, _, _)| known == name) {
+                            continue;
+                        }
+                        let (ty, rust, _) = self.class_field(root, member)?;
+                        let mut base = ty;
+                        while let Some(inner) = base.defined() {
+                            base = inner;
+                        }
+                        let copy = if matches!(base, Scalar::F64 | Scalar::Bool) {
+                            format!("*o.ref_{rust}()")
+                        } else {
+                            format!("o.ref_{rust}().clone()")
+                        };
+                        body.push_str(&format!(
+                            "    let __tsr_own_{rust} = __tsr_record.with(|o| {copy});\n"
+                        ));
+                        fields.push((name.to_owned(), rust, ty));
+                    }
+                }
+                fields
+            }
+        };
+        // Where a field of the value being shown is read from.
+        let prefix = if shared.is_some() {
+            "__tsr_own_"
+        } else {
+            "__tsr_record."
+        };
         let ranked = order.iter().any(|item| item.rank.is_some());
         for item in order {
             let Some((_, rust, field_ty)) = fields.iter().find(|(name, _, _)| *name == item.field)
@@ -486,7 +551,7 @@ impl Emitter<'_> {
                 else {
                     return invalid(format!("unknown record rank {bit}"));
                 };
-                format!("__tsr_record.{rust}")
+                format!("{prefix}{rust}")
             } else {
                 "-2.0_f64".to_owned()
             };
@@ -504,13 +569,13 @@ impl Emitter<'_> {
                     return invalid(format!("missing presence field {bit}"));
                 };
                 let test = match *flag_ty {
-                    Scalar::F64 => format!("__tsr_record.{flag} >= 0.0"),
-                    Scalar::Bool => format!("__tsr_record.{flag}"),
+                    Scalar::F64 => format!("{prefix}{flag} >= 0.0"),
+                    Scalar::Bool => format!("{prefix}{flag}"),
                     _ => return invalid(format!("invalid presence field {bit}")),
                 };
                 let built = self.inspect_build(&item.v, *field_ty, "__tsr_field", 1)?;
                 body.push_str(&format!(
-                    "    if {test} {{ let __tsr_field: &{view} = &__tsr_record.{rust}; {} }}\n",
+                    "    if {test} {{ let __tsr_field: &{view} = &{prefix}{rust}; {} }}\n",
                     push(built)
                 ));
                 continue;
@@ -522,7 +587,7 @@ impl Emitter<'_> {
                     };
                     let built = self.inspect_build(v, inner, "__tsr_field", 1)?;
                     body.push_str(&format!(
-                        "    if let ::core::option::Option::Some(__tsr_field) = &__tsr_record.{rust} {{ let __tsr_field: &{} = __tsr_field; {} }}\n",
+                        "    if let ::core::option::Option::Some(__tsr_field) = &{prefix}{rust} {{ let __tsr_field: &{} = __tsr_field; {} }}\n",
                         Self::inspect_view(inner),
                         push(built)
                     ));
@@ -530,7 +595,7 @@ impl Emitter<'_> {
                 shape => {
                     let built = self.inspect_build(shape, *field_ty, "__tsr_field", 1)?;
                     body.push_str(&format!(
-                        "    {{ let __tsr_field: &{view} = &__tsr_record.{rust}; {} }}\n",
+                        "    {{ let __tsr_field: &{view} = &{prefix}{rust}; {} }}\n",
                         push(built)
                     ));
                 }
@@ -539,9 +604,15 @@ impl Emitter<'_> {
         if ranked {
             body.push_str("    __tsr_fields.sort_by(|a, b| a.0.total_cmp(&b.0));\n    let __tsr_fields = __tsr_fields.into_iter().map(|(_, entry)| entry).collect();\n");
         }
-        body.push_str(&format!(
-            "    {VALUE}::Object({OBJECT} {{ id: 0, class: ::core::option::Option::None, fields: __tsr_fields, accessors: &[] }})\n"
-        ));
+        let value = format!(
+            "{VALUE}::Object({OBJECT} {{ id: {}, class: ::core::option::Option::None, fields: __tsr_fields, accessors: &[] }})",
+            if shared.is_some() { "__tsr_id" } else { "0" }
+        );
+        body.push_str(&if shared.is_some() {
+            format!("    __tsr_path.pop();\n    {value}\n")
+        } else {
+            format!("    {value}\n")
+        });
         Ok(body)
     }
 }

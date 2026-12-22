@@ -11,6 +11,7 @@ mod inspect;
 mod integers;
 pub(crate) mod interop;
 mod json;
+mod lints;
 mod locks;
 mod moves;
 mod namespaces;
@@ -1037,6 +1038,12 @@ impl<'m> Emitter<'m> {
                     "\nimpl self::__tsr_map::IdentityKey for self::__tsr_symbol::Symbol {}\n",
                 );
             }
+            if emitter.output.borrow().contains("self::__tsr_date::") {
+                emitter
+                    .output
+                    .borrow_mut()
+                    .push_str(include_str!("map_date_keys.rs"));
+            }
             if emitter.output.borrow().contains("self::__tsr_object::") {
                 // Objects (class instances, and the objects standing for classes) are Map keys
                 // and Set elements by identity: a key's address is unique while the map holds it.
@@ -1180,7 +1187,7 @@ impl<'m> Emitter<'m> {
             };
             output.insert_str(header, &line);
         }
-        Ok(output)
+        Ok(lints::allow_source_shapes(&output))
     }
 
     /// The aliases of the owned function value types the output names (`__TsrFnN`), and the
@@ -2643,7 +2650,15 @@ impl<'m> Emitter<'m> {
                     // `x = x op y` is the compound assignment (Clippy's `assign_op_pattern`).
                     self.line(depth, &format!("{name} {operand};"));
                 } else {
-                    self.line(depth, &format!("{name} {op} {expr};"));
+                    // The assigned value needs no parentheses around all of it (a tuple or
+                    // unit does).
+                    let bare = strip_outer_parens(&expr);
+                    let bare = if bare.is_empty() || has_top_level_comma(bare) {
+                        &expr
+                    } else {
+                        bare
+                    };
+                    self.line(depth, &format!("{name} {op} {bare};"));
                 }
             }
             Stmt::Return { value } => {
@@ -13754,7 +13769,7 @@ fn compound_operand(value: &Expr, local: &str, name: &str, expr: &str) -> Option
             _ => {}
         }
     }
-    Some(format!("{symbol}= {operand}"))
+    Some(format!("{symbol}= {}", strip_outer_parens(operand)))
 }
 
 /// An expression without the parentheses around all of it (a `match` scrutinee needs none).
@@ -13775,6 +13790,19 @@ fn strip_outer_parens(text: &str) -> &str {
         }
     }
     if depth == 0 { inner } else { text }
+}
+
+/// Whether `text` is a list: a comma outside its brackets.
+fn has_top_level_comma(text: &str) -> bool {
+    let mut depth = 0_i32;
+    text.bytes().any(|byte| {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        byte == b',' && depth == 0
+    })
 }
 
 /// A comparison of plain operands (a name, field path or literal) rendered as `a op b`.

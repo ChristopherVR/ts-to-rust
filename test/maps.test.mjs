@@ -285,29 +285,18 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
   const { write, compile } = workspace(t);
   const map = 'const m = new Map<string, number>([["a", 1]]);';
   for (const [source, message] of [
-    ['interface P { x: number }\nexport function f(p: P): number { const m = new Map<P, number>(); m.set(p, 1); return m.size; }',
-      /keys must be numbers, strings, booleans, symbols or class instances/u],
     ['export function f(): number { const m = new WeakMap<object, number>(); return m.has({}) ? 1 : 0; }', /a dynamic value \(from unknown, object or JSON.parse\) as a weak key or target is unsupported/u],
-    [`export function f(): number { ${map} for (const k of m.keys()) m.delete(k); return m.size; }`, /cannot change while it is iterated/u],
-    [`export function f(): number { ${map} m.forEach((v, k) => { m.set(k, v + 1); }); return m.size; }`, /cannot change while it is iterated/u],
-    [`function g(x: Map<string, number>): void { x.clear(); }\nexport function f(): number { ${map} for (const [k] of m) { if (k) g(m); } return m.size; }`,
-      /cannot change while it is iterated/u],
     // A module-level Map that functions change is module state (test/module-state.test.mjs); a
     // read in a statement that may change it fails closed (conservatively, even under a spread).
     ['const CACHE = new Map<string, number>();\nexport function f(k: string): number { CACHE.set(k, 1); return [...CACHE.keys()].map(key => { CACHE.delete(key); return 1; }).length; }',
       /surrounding statement may change/u],
     [`export function f(): number { ${map} const r = m.set("b", 2); return r.size; }`, /Map\.set must be a statement/u],
-    [`export function f(): number { ${map} for (const pair of m) m.delete(pair[0]); return m.size; }`, /cannot change while it is iterated/u],
-    [`export function f(): number { ${map} for (const pair of m) { m.forEach(() => {}); m.delete(pair[0]); } return m.size; }`, /cannot change while it is iterated/u],
     [`export function f(): number { ${map} return Array.from(m, pair => m.delete(pair[0])).length; }`, /cannot use the collection it reads/u],
     [`export function f(): number { ${map} const it = m[Symbol.iterator](); m.clear(); return it.next().done ? 0 : 1; }`, /a collection iterator keeps a copy/u],
     [`export function f(): number { ${map} const it = m.keys(); m.set("b", 2); return it.next().done ? 0 : 1; }`,
       /a keys\(\) iterator keeps a copy of m, which changes later/u],
     [`function g(x: ReadonlyMap<string, number>, ok: boolean): number { return ok ? x.size : 0; }\nexport function f(): number { ${map} return g(m, m.delete("a")); }`,
       /use Map\.delete as a statement/u],
-    [`export function f(): number { ${map} m.forEach((v, k, all) => { all.delete(k); }); return m.size; }`, /cannot change|borrowed/u],
-    ['export function f(): number { const s = new Set<string>(["a"]); s.forEach((v, again, all) => { all.add(again); }); return s.size; }',
-      /cannot change|borrowed/u],
     ['export class M<K> extends Promise<number> { k?: K; }\nexport function f(): number { return 1; }', /M must be generic in its value, as class M<T> extends Promise<T>/u],
   ]) {
     write('entry.ts', source);
@@ -315,4 +304,17 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
     assert.notEqual(result.status, 0, source);
     assert.match(result.stderr, message, source);
   }
+});
+
+test('Set and Map delete as an arrow body matches JavaScript', async t => {
+  await compareStrings(t, `
+export function main(): string {
+  const set = new Set<number>([1, 2, 3]);
+  const map = new Map<string, number>([['x', 1], ['y', 2]]);
+  const keep = [1, 1].map(v => set.delete(v));
+  const gone = ['x', 'z', 'x'].filter(k => map.delete(k)).join();
+  const both = set.delete(2) && set.delete(3);
+  return [keep.join(), gone, both, set.size, map.size].join('|');
+}
+`, ['main']);
 });

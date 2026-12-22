@@ -90,3 +90,40 @@ test('JSON.stringify outside the exact forms fails at conversion', async t => {
     ['class instance', "class C { a = 1; }\nexport function f(): string { return JSON.stringify(new C()); }\n", /JSON.stringify of/u],
   ]);
 });
+
+test('JSON.stringify writes each member of a union holding objects by its own shape', async t => {
+  await compareStrings(t, `
+type Cell = { z: number | string | number[]; y?: boolean | number[] | null; w: (string | number)[] | string };
+type Item = { a: number; u?: string };
+export function records(): string {
+  const r: Cell = { z: [1, NaN], y: [-0], w: 'q' };
+  const s: Cell = { z: 3, y: null, w: [1, 'b'] };
+  const t: Cell = { z: '"\\n', w: '' };
+  return JSON.stringify(r) + JSON.stringify(s) + JSON.stringify([t, r]) + JSON.stringify(s, null, 2);
+}
+export function values(): string {
+  const d: Date | string = new Date(0);
+  const o: { at: Date | number; t: Uint8Array | string } = { at: d, t: new Uint8Array([1, 2]) };
+  const rows: (number | string | number[])[] = [1, 'a', [2, Infinity]];
+  return JSON.stringify(o) + JSON.stringify([d]) + JSON.stringify(rows) + JSON.stringify(rows[2] ?? 0);
+}
+export function nested(): string {
+  const list: Item[] = [{ a: 1 }, { a: 2, u: 'k' }];
+  const r: { z: number | Item[]; m: Record<string, number | string[]> } = { z: list, m: { a: 1, b: ['c'] } };
+  const s: typeof r = { z: 4, m: {} };
+  return JSON.stringify([r, s]);
+}
+export function boxed(): string {
+  const r: { z: number | number[] } = { z: [1, 2] };
+  const u: unknown = r;
+  return JSON.stringify(u);
+}
+`, ['records', 'values', 'nested', 'boxed']);
+});
+
+test('JSON.stringify of a union member JSON cannot write fails at conversion', async t => {
+  await rejects(t, [
+    ['bigint', "export function f(): string { const r: { z: number | bigint } = { z: 3 }; return JSON.stringify(r); }\n", /union holding a bigint/u],
+    ['class', "class C { a = 1; }\nexport function f(): string { const r: { z: number | C } = { z: new C() }; return JSON.stringify(r); }\n", /class instance/u],
+  ]);
+});

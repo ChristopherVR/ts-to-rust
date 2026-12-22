@@ -1,11 +1,7 @@
-// In JavaScript, `for...of` over an array that grows visits the new elements too. The Rust the
-// compiler writes iterates a borrowed slice, which cannot change, so it rejects the loop at
-// its position instead of writing code that would behave differently. Collect the new values
-// in another array and the module converts.
+// `eval` runs a text as a program while the program runs, which compiled Rust cannot do, so
+// the compiler rejects the call at its position instead of writing code that would behave
+// differently. Write the arithmetic as code and the module converts.
 
-export function grow(values: number[]): number[] {
-  for (const value of values) {
-    if (value < 10) values.push(value * 2);
-  }
-  return values;
+export function total(expression: string): number {
+  return eval(expression) as number;
 }

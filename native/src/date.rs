@@ -26,6 +26,11 @@ pub mod __tsr_date {
             }))
         }
 
+        /// The object's identity, unique while a handle to it exists.
+        pub fn identity(&self) -> usize {
+            ::std::sync::Arc::as_ptr(&self.0) as usize
+        }
+
         /// `new Date()`: the current time.
         pub fn current() -> Self {
             Self::new(now())

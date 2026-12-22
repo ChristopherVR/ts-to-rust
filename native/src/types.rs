@@ -1106,7 +1106,7 @@ impl Scalar {
 
     fn is_map_key(self) -> bool {
         matches!(self, Self::F64 | Self::Bool | Self::Text)
-            || matches!(self.def(), Def::Symbol | Def::Class(_) | Def::Func(..))
+            || matches!(self.def(), Def::Symbol | Def::Class(_) | Def::Date | Def::Func(..))
     }
 
     /// A `Map` with keys compared using SameValueZero.

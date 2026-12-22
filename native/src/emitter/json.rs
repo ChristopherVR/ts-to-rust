@@ -188,8 +188,16 @@ impl Emitter<'_> {
     fn json_dynamic(&self, shape: &JsonShape, seen: &mut Vec<usize>) -> Result<bool> {
         Ok(match shape {
             JsonShape::Dyn => true,
-            JsonShape::Opt { v, .. } | JsonShape::Array { v } | JsonShape::Dict { v } => {
-                self.json_dynamic(v, seen)?
+            JsonShape::Opt { v, .. }
+            | JsonShape::Array { v }
+            | JsonShape::Dict { v }
+            | JsonShape::Shared { v } => self.json_dynamic(v, seen)?,
+            JsonShape::Union { members, .. } => {
+                let mut any = false;
+                for member in members {
+                    any |= self.json_dynamic(member, seen)?;
+                }
+                any
             }
             JsonShape::Tuple { items: fields } | JsonShape::Record { fields, .. } => {
                 let mut any = false;
@@ -275,15 +283,24 @@ impl Emitter<'_> {
                 let helper = self.namespace_json_helper(helper)?;
                 code.push_str(&format!("out.extend({helper}(*{var})); "));
             }
-            JsonShape::Union { namespace } => {
+            JsonShape::Union { namespace, members: shapes } => {
                 let Some(members) = ty.union_members() else {
                     return invalid("JSON union shape over a non-union");
                 };
+                if !shapes.is_empty() && shapes.len() != members.len() {
+                    return invalid("a JSON union shape needs one shape for each member");
+                }
                 code.push_str(&format!("match {var} {{ "));
-                for member in members {
+                for (index, member) in members.into_iter().enumerate() {
                     let Some(variant) = ty.union_variant(member) else {
                         return invalid("unsupported union member");
                     };
+                    code.push_str(&format!("{}::{variant}({next}) => {{ ", super::union_path(ty)));
+                    if let Some(shape) = shapes.get(index) {
+                        self.json_write(shape, member, &next, depth + 1, code)?;
+                        code.push_str("} ");
+                        continue;
+                    }
                     let inner = match member {
                         Scalar::F64 => JsonShape::Number,
                         Scalar::Bool => JsonShape::Bool,
@@ -295,9 +312,9 @@ impl Emitter<'_> {
                                 helper: helper.clone(),
                             }
                         }
-                        _ => JsonShape::Text,
+                        Scalar::Text => JsonShape::Text,
+                        _ => return invalid("a JSON union member needs its shape"),
                     };
-                    code.push_str(&format!("{}::{variant}({next}) => {{ ", super::union_path(ty)));
                     self.json_write(&inner, member, &next, depth + 1, code)?;
                     code.push_str("} ");
                 }
@@ -379,6 +396,18 @@ impl Emitter<'_> {
                 }
                 // `undefined` in an array is written as null.
                 code.push_str(&format!("if !{var}.json_nested(out) {{ {NULL} }} "));
+            }
+            JsonShape::Shared { v } => {
+                let Some(root) = ty.class_name() else {
+                    return invalid("JSON shared shape over a value that is not a handle");
+                };
+                let (items, rust, _) = self.class_field(&root, "items")?;
+                code.push_str(&format!(
+                    "{{ let __tsr_json_items = {var}.with(|o| o.ref_{rust}().clone()); let {next}: &{} = &__tsr_json_items; ",
+                    Self::json_view(items)
+                ));
+                self.json_write(v, items, &next, depth + 1, code)?;
+                code.push_str("} ");
             }
             JsonShape::Dict { v } => {
                 let Some(value) = ty.dict_value() else {
@@ -465,15 +494,37 @@ impl Emitter<'_> {
         let Some(JsonShape::Record {
             name: record,
             fields: order,
+            cyclic,
         }) = self.json_shapes.get(id)
         else {
             return invalid(format!("missing JSON record shape {id}"));
         };
-        if ty.record_name().as_ref() != Some(record) {
+        // An object with identity: its fields are read by their member names under its lock.
+        let shared = ty.class_name().filter(|_| ty.record_name().is_none());
+        if shared.as_ref().or(ty.record_name().as_ref()) != Some(record) {
             return invalid(format!("JSON record shape {record} over {ty}"));
         }
         self.json_functions.borrow_mut().insert(id, String::new());
-        let fields = self.json_fields(ty)?;
+        let fields = match &shared {
+            Some(root) => order
+                .iter()
+                .map(|item| {
+                    let ir = item.ir.as_deref().unwrap_or(&item.field);
+                    let (ty, rust, _) = self.class_field(root, ir)?;
+                    Ok((item.field.clone(), rust, ty))
+                })
+                .chain(
+                    order
+                        .iter()
+                        .filter_map(|item| item.rank.as_deref())
+                        .map(|rank| {
+                            let (ty, rust, _) = self.class_field(root, rank)?;
+                            Ok((rank.to_owned(), rust, ty))
+                        }),
+                )
+                .collect::<Result<Vec<_>>>()?,
+            None => self.json_fields(ty)?,
+        };
         let mut body = String::new();
         let ranked = order.iter().any(|item| item.rank.is_some());
         if ranked {
@@ -486,7 +537,11 @@ impl Emitter<'_> {
                     else {
                         return invalid(format!("unknown record rank {bit}"));
                     };
-                    format!("__tsr_json_0.{rust}")
+                    if shared.is_some() {
+                        format!("__tsr_json_0.with(|o| *o.ref_{rust}())")
+                    } else {
+                        format!("__tsr_json_0.{rust}")
+                    }
                 } else {
                     "-2.0_f64".to_owned()
                 };
@@ -506,8 +561,22 @@ impl Emitter<'_> {
             json_quote_units(&item.field, &mut units);
             units.push(58);
             let key = format!("out.extend_from_slice(&{units:?}); ");
+            // A shared object's field is copied out, so that no lock is held while a value
+            // holding the object again is written.
+            let mut base = *field_ty;
+            while let Some(inner) = base.defined() {
+                base = inner;
+            }
+            let copy = matches!(base, Scalar::F64 | Scalar::Bool);
+            let read = if shared.is_some() && copy {
+                format!("__tsr_json_0.with(|o| *o.ref_{rust}())")
+            } else if shared.is_some() {
+                format!("__tsr_json_0.with(|o| o.ref_{rust}().clone())")
+            } else {
+                format!("__tsr_json_0.{rust}")
+            };
             body.push_str(&format!(
-                "{{ let __tsr_json_1: &{} = &__tsr_json_0.{rust}; ",
+                "{{ let __tsr_json_1: &{} = &{read}; ",
                 Self::json_view(*field_ty)
             ));
             self.json_member(&item.v, *field_ty, "__tsr_json_1", 1, &key, &mut body)?;
@@ -516,8 +585,13 @@ impl Emitter<'_> {
         if ranked {
             body.push_str("_ => ::core::unreachable!(), } } ");
         }
+        let open = if shared.is_some() && *cyclic {
+            "let __tsr_json_open = self::__tsr_object::JsonOpen::new(__tsr_json_0.address()); "
+        } else {
+            ""
+        };
         let function = format!(
-            "\nfn {name}(out: &mut ::std::vec::Vec<u16>, __tsr_json_0: &{ty}) {{\n    out.push(123); {body}out.push(125);\n}}\n"
+            "\nfn {name}(out: &mut ::std::vec::Vec<u16>, __tsr_json_0: &{ty}) {{\n    {open}out.push(123); {body}out.push(125);\n}}\n"
         );
         self.json_functions.borrow_mut().insert(id, function);
         Ok(name)

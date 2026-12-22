@@ -10,7 +10,7 @@ Arrays, dictionaries, `Map`s and `Set`s are [values](arrays.md#ownership) in com
 
 Sharing is decided for the whole program, per collection kind: the compiler type of the collection, such as `array<f64>` (every `number[]`), `map<text,array<record<Entry>>>`, or `typed<u8>` (every `Uint8Array`).
 
-1. The program is lowered with every collection as a value. Each place where the value model would have to copy a collection JavaScript shares names the kind of that collection: a local that aliases another value (`const aug = onA ? augA : augB`), an array read from a `Map` and then changed (`byEdge.get(i)!.sort(...)`), a collection read from a field and returned or stored, a value read from another collection that changes, and so on.
+1. The program is lowered with every collection as a value. Each place where the value model would have to copy a collection JavaScript shares names the kind of that collection: a local that aliases another value (`const aug = onA ? augA : augB`), an array read from a `Map` and then changed (`byEdge.get(i)!.sort(...)`), a collection read from a field and returned or stored, a value read from another collection that changes, a collection that a loop or callback changes while iterating it, and so on.
 2. Each kind so named becomes shared, and the program is lowered again, until no more kinds are named (at most eight).
 3. A failure that names no kind, or a kind already shared, stands, with its message. When kinds were shared before it, the message also says why each was: often the change to make is at that place.
 
@@ -38,7 +38,7 @@ A shared collection is an object with one field, `items`, holding the collection
   - `map`, `find`, `findIndex`, `findLast` and `findLastIndex` read the length once and each element when its turn comes, without skipping: `map` leaves a hole in its result for each index the array no longer has, so its result must initialize a local that can hold [holes](arrays.md#holes) (otherwise it fails at conversion); the find family passes `undefined` for a removed element, so its callback's element parameter must accept it (`(x: number | undefined) => ...`).
   - A callback that changes the array can take it as its third argument when a `const` local names the array: the argument is the same handle, so reads through it are live too.
 
-  A whole `Map` entry bound to one name (`for (const entry of map)`) and `set.entries()` still fail at conversion when the loop changes the collection. A `const` local holding a new collection that is only read, changed through its own name, returned or passed to parameters that only read it, is checked more precisely: only changes made through that name count.
+  A whole `Map` entry bound to one name (`for (const entry of map)`) and `for (const entry of set.entries())` read live too, each step giving a new pair. A `const` local holding a new collection that is only read, changed through its own name, returned or passed to parameters that only read it, is checked more precisely: only changes made through that name count.
 
 A callback that runs later (`then`, `catch`, `finally`, `setTimeout`, `setInterval`, `queueMicrotask`) captures shared collections by handle, so it sees changes made in the meantime. A `for (let ...)` variable is a new binding on each iteration, so a callback created in the body captures that iteration's value, as in JavaScript.
 

@@ -134,10 +134,13 @@ pub(crate) enum JsonShape {
     /// A `Date`: its ISO string, or `null` for an invalid date (`toJSON`).
     Date,
     /// A union of primitives, and possibly a module namespace: `namespace` names the generated
-    /// function that writes a namespace's JSON from its module's number.
+    /// function that writes a namespace's JSON from its module's number. A union holding
+    /// objects has each member's own shape in `members`, in the union type's order.
     Union {
         #[serde(default)]
         namespace: Option<String>,
+        #[serde(default)]
+        members: Vec<JsonShape>,
     },
     /// A module namespace (its module's number), written by the generated function `helper`.
     Module {
@@ -164,8 +167,15 @@ pub(crate) enum JsonShape {
     Record {
         name: String,
         fields: Vec<JsonField>,
+        /// Whether an object of this record may hold itself.
+        #[serde(default)]
+        cyclic: bool,
     },
     Dict {
+        v: Box<JsonShape>,
+    },
+    /// A collection held by a shared handle.
+    Shared {
         v: Box<JsonShape>,
     },
     /// The record shape at this index of the module's `json` table.
@@ -234,6 +244,10 @@ pub(crate) enum InspectShape {
         root: String,
         classes: Vec<InspectObjectClass>,
     },
+    /// A collection held by a shared handle.
+    Shared {
+        v: Box<InspectShape>,
+    },
     /// The record or class hierarchy at this index of the module's `inspect` table.
     Ref {
         id: usize,
@@ -246,6 +260,9 @@ pub(crate) enum InspectShape {
 #[serde(deny_unknown_fields)]
 pub(crate) struct InspectEntry {
     pub field: String,
+    /// The class member holding the field, for a record that is an object with identity.
+    #[serde(default)]
+    pub ir: Option<String>,
     #[serde(default)]
     pub key: Option<String>,
     pub v: InspectShape,
@@ -283,6 +300,9 @@ pub(crate) struct InspectObjectClass {
 pub(crate) struct JsonField {
     pub field: String,
     pub v: JsonShape,
+    /// The class member holding the field, for a record that is an object with identity.
+    #[serde(default)]
+    pub ir: Option<String>,
     /// An optional field that, unset, is an own property holding `undefined` when the record
     /// becomes a dynamic object (else it is missing). `JSON.stringify` skips it either way.
     #[serde(default)]

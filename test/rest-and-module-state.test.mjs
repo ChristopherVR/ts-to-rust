@@ -209,8 +209,6 @@ test('rest parameters and module state that would behave differently fail closed
       /cannot gather an optional parameter/u],
     ['a rest closure gathering arrays', 'function run(f: (x: number[]) => number): number { return f([1]); }\nexport function entry(): number { return run((...xs) => xs.length); }',
       /gathers only numbers, strings, booleans and bigints/u],
-    ['object rest sharing an array field of a changing object', 'interface Box { n: number; items: number[] }\nfunction grow(b: Box): void { b.n++; }\nexport function f(): number { const b: Box = { n: 1, items: [1] }; grow(b); const { n, ...rest } = b; return n + rest.items.length; }',
-      /object rest of an object whose fields change/u],
     ['returning a changed state collection', 'let xs: number[] | undefined;\nfunction add(): void { xs ??= []; xs.push(1); }\nexport function f(): readonly number[] { add(); xs ??= []; return xs; }',
       /./u],
   ]);

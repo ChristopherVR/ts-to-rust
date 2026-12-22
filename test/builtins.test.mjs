@@ -118,8 +118,6 @@ test('sorts that would share or change arrays JavaScript shares fail closed', as
     // Sorting a local used no more, or a parameter, is exact (test/shared-collections.test.mjs).
     ['comparator reading the array', 'export function f(): string { const xs = [2, 1]; xs.sort((a, b) => a - b + xs.length); return xs.join(); }',
       /comparator cannot use the array/u],
-    ['pop while iterating', 'export function f(): string { const xs = [1, 2]; for (const x of xs) { if (x > 0) xs.pop(); } return xs.join(); }',
-      /cannot change while for...of iterates/u],
     ['default sort of records', 'interface P { x: number }\nexport function f(): string { const ps: P[] = [{ x: 1 }]; return String([...ps].sort().length); }',
       /sort without a comparator/u],
   ]);

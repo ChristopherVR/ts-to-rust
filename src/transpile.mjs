@@ -28,6 +28,9 @@ import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { createDynamic, DYN } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
+import { unionShape } from './json-shapes.mjs';
+import { collectionKeyType } from './collection-keys.mjs';
+import { recordCycle } from './json-records.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
 import { createReasonLocals } from './reason-locals.mjs';
@@ -211,10 +214,10 @@ const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string, boolean or symbol keys.
 // Objects (`class<Root>`: class instances and the objects standing for classes) are keys by
 // identity.
-const mapOf = type => /^map<(f64|bool|text|symbol|module|class<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
-const setOf = type => /^set<(f64|bool|text|symbol|module|class<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
+const mapOf = type => /^map<(f64|bool|text|symbol|module|date|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
+const setOf = type => /^set<(f64|bool|text|symbol|module|date|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
 // A module namespace value (its module's number) compares by identity, as a key must.
-const collectionKeys = new Set(['f64', 'bool', 'text', 'symbol', 'module']);
+const collectionKeys = new Set(['f64', 'bool', 'text', 'symbol', 'module', 'date']);
 const isCollectionKey = key => collectionKeys.has(key) || /^class<[\w$]+>$/u.test(key ?? '') || Boolean(funcOf(key));
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
@@ -2557,7 +2560,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // Keys compare with SameValueZero; object keys (reference identity) are unsupported.
       const [keyType, valueTypeArgument] = checker.getTypeArguments(type);
       const key = keyType && toFunc(valueType(keyType));
-      if (!isCollectionKey(key)) return undefined;
+      // A record used as a key is an object with identity (see findSharedRecords).
+      if (!isCollectionKey(key) && !(recordOf(key) && sharedRecords.has(recordOf(key)))) return undefined;
       if (type.symbol.name.endsWith('Set')) return `set<${key}>`;
       const value = valueTypeArgument && toFunc(ownedType(valueTypeArgument));
       return value && value !== 'bytes' && value !== 'dataview' && !hasFn(value) ? `map<${key},${value}>` : undefined;
@@ -7086,8 +7090,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       live = true;
     }
     // (A generator's loop that yields reads live: code running meanwhile may change it.)
-    if (target && (live || liveLoops.has(target) || generators.suspendsInside(target))) liveLoops.set(target, value);
+    if (target && (live || liveLoops.has(target) || takesCollection(target) || generators.suspendsInside(target))) liveLoops.set(target, value);
     return consumeShared(value, info);
+  }
+
+  // Whether a loop call's callback takes the collection it iterates: the handle, which it
+  // may change, so the collection is read live.
+  function takesCollection(call) {
+    const callback = ts.isCallExpression(call) && call.arguments[0] && stripParens(call.arguments[0]);
+    if (!callback || !(ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) return false;
+    return callback.parameters.length > (call.expression.name.text.startsWith('reduce') ? 3 : 2);
   }
 
   // Whether `items.map(callback)` reads a shared array its callback may change (see readShared),
@@ -7128,7 +7140,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || !ts.isCallExpression(parent.parent) || parent.parent.expression !== parent || q(parent.parent)) return undefined;
     const method = parent.name.text;
     const call = parent.parent;
-    if (['keys', 'values', 'entries'].includes(method) && !call.arguments.length && (array || keyed && !setOf(member.type) || method !== 'entries')) {
+    if (['keys', 'values', 'entries'].includes(method) && !call.arguments.length && (array || keyed)) {
       return loopOf(call);
     }
     if (array && ['forEach', 'filter', 'some', 'every', 'reduce', 'reduceRight', 'flatMap'].includes(method)) return call;
@@ -8381,10 +8393,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (property === node.properties[0]) leadingSpread = input;
           const sourceFields = recordFields(input.type);
           if (!sourceFields) fail(spread, 'only records can be spread into a record');
-          if (sharedRecordOf(input.type) && sourceFields.some(field => isCollection(definedOf(field.type) ?? field.type))) {
-            // JavaScript copies the fields the object has now, sharing its collections and
-            // skipping a missing optional field.
-            fail(spread, 'spreading an object whose fields change is unsupported when a field is an array, dictionary, Map or Set');
+          if (sharedRecordOf(input.type)) {
+            // JavaScript copies the fields the object has now, sharing its collections (which
+            // shared handles do) and skipping a missing optional field.
+            for (const field of sourceFields) {
+              const held = definedOf(field.type) ?? field.type;
+              if (isCollection(held)) failShared(spread, shareableKind(held), 'spreading an object whose fields change is unsupported when a field is an array, dictionary, Map or Set');
+            }
           }
           const sourceType = checker.getNonNullableType(checker.getTypeAtLocation(spread));
           noteFlow(input.type, type, spread);
@@ -10333,10 +10348,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const group = operation === 'Object.getOwnPropertySymbols' ? 'symbols' : 'names';
       const dynamic = order.length !== keys.length || group === 'names' && dynamicNames;
-      if (dynamic) trackRanks(shape.name, group, entry.node, operation);
+      if (dynamic || !entry.items && entry.mutableOrder) trackRanks(shape.name, group, entry.node, operation);
       shape.fields = [...indexed, ...(dynamic ? keys : order)].map(key => shape.fields.find(field => field.field === key));
       if (!entry.items) {
-        if (dynamic) for (const item of shape.fields) {
+        if (dynamic || entry.mutableOrder) for (const item of shape.fields) {
           if (index(item.field) === undefined) item.rank = presenceBit(shape.name, item.field);
         }
         continue;
@@ -10539,7 +10554,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const shape = jsonShape(type, irType, node);
     const seen = new Set();
     (function check(part) {
-      if (['number', 'bool', 'text', 'union', 'dyn'].includes(part.t)) return;
+      if (['number', 'bool', 'text', 'dyn'].includes(part.t)) return;
+      if (part.t === 'union') return (part.members ?? []).forEach(check);
       if (part.t === 'opt' || part.t === 'array') return check(part.v);
       if (part.t === 'ref') {
         if (seen.has(part.id)) return;
@@ -10547,6 +10563,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (indexedRecords.has(jsonTable[part.id].name) && (part !== shape || !table)) {
           fail(node, 'boxing nested records with an open symbol index is unsupported');
         }
+        if (sharedRecords.has(jsonTable[part.id].name)) fail(node, 'an object whose fields change cannot become a dynamically typed value (JavaScript would share it)');
         boxedRecords.add(part.id);
         return jsonTable[part.id].fields.forEach(field => check(field.v));
       }
@@ -10681,7 +10698,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return jsonDynamic(jsonTable[shape.id], seen);
     }
     if (shape.v && jsonDynamic(shape.v, seen)) return true;
-    return [...(shape.items ?? []), ...(shape.fields ?? [])].some(field => jsonDynamic(field.v, seen));
+    return (shape.members ?? []).some(member => jsonDynamic(member, seen))
+      || [...(shape.items ?? []), ...(shape.fields ?? [])].some(field => jsonDynamic(field.v, seen));
   }
 
   // The runtime passes the holder before the key and value. An ordinary
@@ -10743,7 +10761,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return { t: 'union', namespace: namespaceJsonHelper(type, node) };
     }
-    if (unionOf(irType)) return { t: 'union' };
+    if (unionOf(irType)) return unionShape({ ts, checker, unionOf, valueType, heldMember, jsonShape, unsupported }, type, irType, node);
     const parts = type.isUnion() ? type.types : [type];
     const defined = checker.getNonNullableType(type);
     const nullish = nullishOf(irType);
@@ -10772,12 +10790,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (mapOf(irType) || setOf(irType)) return { t: 'empty' };
     if (numericTyped(irType) || irType === 'bytes') return { t: 'typed' };
     const record = recordOf(irType);
-    if (record && !sharedRecordOf(irType)) {
+    const shared = record && sharedRecords.get(record);
+    if (record && !shared?.unionBase) {
       const key = record + '|' + checker.typeToString(defined);
       if (jsonRecords.has(key)) return { t: 'ref', id: jsonRecords.get(key).id };
       const entry = { id: jsonTable.length, shape: { t: 'record', name: record, fields: [] }, node };
       jsonTable.push(entry.shape);
       jsonRecords.set(key, entry);
+      if (shared) {
+        const held = type => type.replace(/class<([\w$]+)>/gu, (match, name) => sharedCollectionByName.get(name)?.items.type ?? match);
+        if (recordCycle(record, recordList, held)) entry.shape.cyclic = true;
+        // A property added later goes last, so optional fields need their positions.
+        entry.mutableOrder = recordFields(irType).length > 1
+          && recordFields(irType).some(field => checker.getPropertyOfType(defined, field.name)?.flags & ts.SymbolFlags.Optional);
+      }
       for (const field of recordFields(irType)) {
         if (symbolNames.has(field.name)) continue;
         // JSON.stringify leaves functions out.
@@ -10785,19 +10811,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (hasFn(field.type)) fail(node, `JSON.stringify of a record with the function field ${field.name} is unsupported`);
         const property = checker.getPropertyOfType(defined, field.name);
         if (!property && /^tsrOwn\d/u.test(field.name)) continue;
+        // A field of an object with identity is read by its member's name.
+        const ir = shared ? { ir: shared.members.get(field.name).ir } : {};
         if (!property || field.hidden) {
           const v = undeclaredShape(field, jsonShape, node) ?? unsupported('this record');
-          entry.shape.fields.push({ field: field.name, v });
+          entry.shape.fields.push({ field: field.name, v, ...ir });
           continue;
         }
         const propertyType = checker.getTypeOfSymbolAtLocation(property, node);
         let shape = jsonShape(propertyType, field.type, node);
         // A missing optional property is `undefined`, which JSON.stringify skips.
         if (shape.t === 'opt' && property.flags & ts.SymbolFlags.Optional) shape = { ...shape, null: false };
-        entry.shape.fields.push({ field: field.name, v: shape });
+        entry.shape.fields.push({ field: field.name, v: shape, ...ir });
       }
       return { t: 'ref', id: entry.id };
     }
+    // A shared collection is written from a copy of what its handle holds.
+    const held = sharedCollectionOf(irType);
+    if (held) return { t: 'shared', v: jsonShape(defined, held.items.type, node) };
     if (classOf(irType) || sharedRecordOf(irType)) unsupported('an object whose fields change (a class instance)');
     unsupported(irType);
   }
@@ -10868,26 +10899,35 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!TYPED_ARRAYS.has(name)) unsupported('this typed array (a Buffer shows as <Buffer ...>)');
       return { t: 'typed', name };
     }
+    // A shared collection is shown from a copy of what its handle holds.
+    const held = sharedCollectionOf(irType);
+    if (held) return { t: 'shared', v: inspectShape(type, held.items.type, node) };
     const record = recordOf(irType);
-    if (record && !sharedRecordOf(irType)) {
+    const shared = record && sharedRecords.get(record);
+    if (record && !shared?.unionBase) {
       const key = 'inspect|' + record + '|' + checker.typeToString(defined);
       if (inspectRecords.has(key)) return { t: 'ref', id: inspectRecords.get(key).id };
       const entry = { id: inspectTable.length, shape: { t: 'record', name: record, fields: [] }, node, operation: 'util.inspect' };
       inspectTable.push(entry.shape);
       inspectRecords.set(key, entry);
+      // A property added later goes last, so optional fields need their positions.
+      if (shared) entry.mutableOrder = recordFields(irType).length > 1
+        && recordFields(irType).some(field => checker.getPropertyOfType(defined, field.name)?.flags & ts.SymbolFlags.Optional);
       for (const field of recordFields(irType)) {
         if (symbolNames.has(field.name)) unsupported('a record with symbol keys');
         const property = checker.getPropertyOfType(defined, field.name);
         if (!property && /^tsrOwn/u.test(field.name)) continue;
+        // A field of an object with identity is read by its member's name.
+        const ir = shared ? { ir: shared.members.get(field.name).ir } : {};
         if (!property || field.hidden) {
           if (hasFn(field.type) || funcOf(definedOf(field.type))) unsupported(`a record with the function field ${field.name}`);
           const v = undeclaredShape(field, inspectShape, node) ?? unsupported('this record');
-          entry.shape.fields.push({ field: field.name, v, ...field.hidden ? { optional: true } : {} });
+          entry.shape.fields.push({ field: field.name, v, ...field.hidden ? { optional: true } : {}, ...ir });
           continue;
         }
         if (hasFn(field.type)) unsupported(`a record with the function field ${field.name}`);
         const shape = inspectShape(checker.getTypeOfSymbolAtLocation(property, node), field.type, node);
-        entry.shape.fields.push({ field: field.name, v: shape, ...property.flags & ts.SymbolFlags.Optional ? { optional: true } : {} });
+        entry.shape.fields.push({ field: field.name, v: shape, ...property.flags & ts.SymbolFlags.Optional ? { optional: true } : {}, ...ir });
       }
       return { t: 'ref', id: entry.id };
     }
@@ -11200,7 +11240,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!local || local.type !== type || (local.parameter && !local.changes) || borrowedElement(local, symbol)) {
       failShared(argument, shareableKind(type), 'a function value that changes this array needs a local (or a parameter it may change)');
     }
-    if (iterating.has(symbol)) fail(argument, 'an array cannot change while for...of iterates it');
+    if (iterating.has(symbol)) failShared(argument, shareableKind(type), 'an array cannot change while for...of iterates it');
     node.arguments.forEach((other, position) => {
       if (position === index) return;
       (function scan(child) {
@@ -11372,7 +11412,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!local || local.type !== type && !narrowed || (local.parameter && !local.changes) || borrowedElement(local, symbol)) {
           failShared(argument, shareableKind(type), 'a function that changes this array or dictionary needs a local (or a parameter it may change)');
         }
-        if (iterating.has(symbol)) fail(argument, keyOf(type) ? 'a Map or Set cannot change while it is iterated'
+        if (iterating.has(symbol)) failShared(argument, shareableKind(type), keyOf(type) ? 'a Map or Set cannot change while it is iterated'
           : 'an array cannot change while for...of iterates it');
         argNodes.forEach(other => {
           if (other === argument) return;
@@ -11577,6 +11617,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function collectionProblem(node, type) {
     const name = type.symbol?.name ?? type.aliasSymbol?.name;
     if (WEAK_TYPES.has(name)) weakProblem(node, type);
+    // An array, dictionary, Map or Set used as a key is compared by identity: share its kind.
+    const [keyType] = type.flags & ts.TypeFlags.Object && type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [];
+    const key = keyType && shareableKind(valueType(keyType));
+    if (key && COLLECTIONS.has(name)) failShared(node, key, 'a Map or Set compares its array, dictionary, Map or Set keys by identity');
     fail(node, 'Map and Set keys must be numbers, strings, booleans, symbols or class instances (other objects compare by identity too, which compiled keys of those types do not), '
       + 'with supported values: ' + unsupportedType(type));
   }
@@ -11931,6 +11975,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!((ts.isIfStatement(parent) || ts.isWhileStatement(parent)) && parent.expression === context
             || ts.isConditionalExpression(parent) && parent.condition === context
             || ts.isReturnStatement(parent) || ts.isExpressionStatement(parent)
+            || ts.isArrowFunction(parent) && parent.body === context
             || ts.isVariableDeclaration(parent) && parent.initializer === context)) {
           fail(node, `use ${kind}.delete as a statement, a condition, a return value or an initializer`);
         }
@@ -12168,7 +12213,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (local.parameter && !local.changes) fail(receiver, `a borrowed ${kind} cannot change; copy it into a local first`);
       if (iterating.has(symbol)) {
-        fail(receiver, `a ${kind} cannot change while it is iterated; iterate a copy such as [...${kind === 'Map' ? 'map.keys()' : 'set'}]`);
+        failShared(receiver, shareableKind(local.type), `a ${kind} cannot change while it is iterated; iterate a copy such as [...${kind === 'Map' ? 'map.keys()' : 'set'}]`);
       }
     }
     const key = keyOf(local.type);
@@ -12207,8 +12252,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (params && part === 'entries' && ts.isVariableDeclarationList(node.initializer)
         && ts.isIdentifier(node.initializer.declarations[0].name)) return undefined;
     if (setOf(type)) {
-      // `set.entries()`: `[value, value]` tuples, through an entries() iterator.
-      if (part === 'entries' && source !== stripParens(node.expression)) return undefined;
+      // `set.entries()`: `[value, value]` tuples, through an entries() iterator, or read live
+      // when the loop may change the set.
+      if (part === 'entries' && source !== stripParens(node.expression)) {
+        const list = node.initializer;
+        if (!ts.isVariableDeclarationList(list) || list.declarations.length !== 1 || !ts.isIdentifier(list.declarations[0].name)
+            || (list.flags & ts.NodeFlags.BlockScoped) !== ts.NodeFlags.Const) return undefined;
+        const input = expression(source, locals);
+        if (!liveLoops.has(node)) {
+          // A set the loop changes is shared, so that it is read live (an owned one is copied).
+          if (changesSet(node.statement, source)) failShared(node.expression, shareableKind(input.type), 'a set the loop changes is read live');
+          return undefined;
+        }
+        const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
+        return [livePairLoop(node, input, type, list.declarations[0].name, statements, new Map(locals), result)];
+      }
       part = 'keys';
     }
     const list = node.initializer;
@@ -12247,6 +12305,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (iterated) iterating.add(iterated);
     try {
       const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
+      if (wholePair && liveLoops.has(node) && !hostPairs) return [livePairLoop(node, input, type, binding, statements, bodyScope, result)];
       if (wholePair) {
         const iterator = generators.collectionInput(input, source, true);
         const pair = bindLocal(binding, { type: yieldedOf(iterator.type), mutable: false }, bodyScope);
@@ -12273,7 +12332,51 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
+  // Whether a statement calls `add`, `delete` or `clear` of the set `source` names.
+  function changesSet(statement, source) {
+    if (!ts.isIdentifier(source)) return false;
+    const symbol = checker.getSymbolAtLocation(source);
+    return (function scan(node) {
+      return ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+        && ['add', 'delete', 'clear'].includes(node.expression.name.text) && ts.isIdentifier(node.expression.expression)
+        && checker.getSymbolAtLocation(node.expression.expression) === symbol || Boolean(ts.forEachChild(node, scan));
+    })(statement);
+  }
+
+  // `for (const pair of map)` (or `set.entries()`) whose body may change the shared collection:
+  // each step reads the next entry through a cursor, and the body gets it as a fresh pair.
+  function livePairLoop(node, input, type, binding, statements, bodyScope, result) {
+    const types = [keyOf(type), mapOf(type)?.[1] ?? keyOf(type)];
+    const pairType = tupleFromFields(types.map((held, index) => ({ name: '_' + index, type: held })));
+    if (!pairType) fail(binding, 'this collection\'s entries cannot be bound to one name');
+    const names = ['__tsr_key' + forOfEntries++, '__tsr_value' + forOfEntries++];
+    const pair = bindLocal(binding, { type: pairType, mutable: false }, bodyScope);
+    const live = liveLoops.get(node);
+    liveLoops.delete(node);
+    const body = lowerList(statements, bodyScope, result, true);
+    generators.checkSuspendedLoop(node, input.ir);
+    const fields = (setOf(type) ? [names[0], names[0]] : names).map(name => ({ kind: 'variable', name }));
+    return { kind: 'forofmap', input: consumeShared(live).ir, live: true, key: names[0], ...(setOf(type) ? {} : { value: names[1] }),
+      body: [{ kind: 'let', name: pair.name, type: pairType, mutable: false, value: { kind: 'recordliteral', type: pairType, fields } }, ...body] };
+  }
+
   // `map.forEach((value, key) => ...)` and `set.forEach(value => ...)`.
+  // The collection argument of a callback reading a shared collection live is the handle the
+  // loop reads, named by a local the callback cannot assign: each step reads it again, as
+  // JavaScript's callback reads its array, Map or Set.
+  function passHandle(callback, call, live, locals, what) {
+    if (!callback.other) return;
+    const receiver = stripParens(call.expression.expression);
+    const owner = ts.isIdentifier(receiver) && locals.get(checker.getSymbolAtLocation(receiver));
+    if (live.ir.kind !== 'variable' || !owner || owner.name !== live.ir.name || owner.reassignable || owner.cell) {
+      fail(call.arguments[0], `a callback that changes the shared ${what} it iterates can take the ${what} as an argument only when a const local names it`);
+    }
+    if (JSON.stringify(callback.body).includes(JSON.stringify(callback.other))) {
+      callback.body.unshift({ kind: 'let', name: callback.other, type: live.type, mutable: false, value: live.ir });
+    }
+    delete callback.other;
+  }
+
   function mapForEach(call, locals) {
     const receiver = call.expression.expression;
     const type = collectionType(receiver, true);
@@ -12290,12 +12393,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     try {
       const callback = lowerCallback(call.arguments[0], locals, { element: mapOf(type)?.[1] ?? keyOf(type),
         result: 'optionalnumber', void: true, index: keyOf(type),
-        owner: setOf(type) ? 'Set' : 'Map', ownerType: type });
+        // The third argument of a shared Map or Set is its handle.
+        owner: setOf(type) ? 'Set' : 'Map', ownerType: liveLoops.get(call)?.type ?? type });
       const live = liveLoops.get(call);
       if (live) {
         // A shared Map or Set the callback may change, read live as `for...of` reads it.
         liveLoops.delete(call);
-        if (callback.other) fail(call.arguments[0], `a callback that changes the shared ${setOf(type) ? 'Set' : 'Map'} it iterates cannot take it as an argument`);
+        passHandle(callback, call, live, locals, `${setOf(type) ? 'Set' : 'Map'}`);
         return [{ kind: 'foreach', input: consumeShared(live).ir, callback, live: true }];
       }
       return [{ kind: 'foreach', input: input.ir, callback }];
@@ -12549,7 +12653,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       // (A parameter that may hold holes is lent by its callers: src/holes.mjs.)
       if ((local.parameter && !(local.holes && local.changes)) || local.loopBorrow) failShared(receiver, shareableKind(local.type), 'only a local array the function owns can be sorted in place');
-      if (iterating.has(symbol)) fail(node, 'an array cannot change while for...of iterates it');
+      if (iterating.has(symbol)) failShared(node, shareableKind(local?.type), 'an array cannot change while for...of iterates it');
       for (const arg of node.arguments) {
         (function scan(child) {
           if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
@@ -12732,19 +12836,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A shared array the callback may change: the length is read once and each element when
       // its turn comes, skipping indices past the current end, as JavaScript's methods do.
       liveLoops.delete(node);
-      if (callback.other) {
-        // The array argument is the handle the loop reads, named by a local the callback
-        // cannot assign: each step reads it again, as JavaScript's callback reads its array.
-        const receiver = stripParens(target.expression);
-        const owner = ts.isIdentifier(receiver) && locals.get(checker.getSymbolAtLocation(receiver));
-        if (live.ir.kind !== 'variable' || !owner || owner.name !== live.ir.name || owner.reassignable || owner.cell) {
-          fail(node.arguments[0], 'a callback that changes the shared array it iterates can take the array as an argument only when a const local names it');
-        }
-        if (JSON.stringify(callback.body).includes(JSON.stringify(callback.other))) {
-          callback.body.unshift({ kind: 'let', name: callback.other, type: live.type, mutable: false, value: live.ir });
-        }
-        delete callback.other;
-      }
+      passHandle(callback, node, live, locals, 'array');
       const ir = { kind: op === 'foreach' ? 'foreach' : 'arraycallback', input: consumeShared(live).ir, callback, live: true };
       if (op === 'foreach') return { type: 'void', ir };
       ir.op = op;
@@ -14494,7 +14586,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
       const local = symbol && locals.get(symbol);
       if (local && elementOf(local.type) && !local.loopBorrow && (!local.parameter || local.changes)) {
-        if (iterating.has(symbol)) fail(node, 'an array cannot change while for...of iterates it');
+        if (iterating.has(symbol)) failShared(node, shareableKind(local?.type), 'an array cannot change while for...of iterates it');
         return { type: 'f64', ir: { kind: 'arraypush', name: local.name, items: arrayElements(node.arguments, local.type, locals) } };
       }
     }
@@ -14502,7 +14594,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // undefined), the holes after it moving down with the elements.
     const holeyShift = name === 'shift' && !node.arguments.length && holes.holeyInput(target.expression, locals);
     if (holeyShift && (!holeyShift.parameter || holeyShift.changes)) {
-      if (iterating.has(checker.getSymbolAtLocation(stripParens(target.expression)))) fail(node, 'an array cannot change while for...of iterates it');
+      if (iterating.has(checker.getSymbolAtLocation(stripParens(target.expression)))) failShared(node, shareableKind(holeyShift.type), 'an array cannot change while for...of iterates it');
       const removed = { kind: 'arraysplice', name: holeyShift.name, start: numberIr('f64', '0'), count: numberIr('f64', '1'), items: [] };
       return { type: elementRead(holeyShift.type), ir: { kind: 'arrayat', input: removed, index: numberIr('f64', '0') } };
     }
@@ -14514,7 +14606,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!local || !elementOf(local.type) || local.loopBorrow || (local.parameter && !local.changes)) {
         failShared(node, changedHeld(node), 'pop requires a local array or an array parameter the function changes');
       }
-      if (iterating.has(symbol)) fail(node, 'an array cannot change while for...of iterates it');
+      if (iterating.has(symbol)) failShared(node, shareableKind(local?.type), 'an array cannot change while for...of iterates it');
       return { type: elementRead(local.type), ir: { kind: 'arraypop', name: local.name } };
     }
     if (elementOf(receiverType) && name === 'splice') {
@@ -14527,7 +14619,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!local || !elementOf(local.type) || local.loopBorrow || (local.parameter && !local.changes)) {
         failShared(node, changedHeld(node), 'splice requires a local array or an array parameter the function changes');
       }
-      if (iterating.has(symbol)) fail(node, 'an array cannot change while for...of iterates it');
+      if (iterating.has(symbol)) failShared(node, shareableKind(local?.type), 'an array cannot change while for...of iterates it');
       if (node.arguments.slice(0, 2).some(ts.isSpreadElement)) fail(node, 'splice requires explicit positions before spread insertions');
       const position = (arg, what) => {
         const value = expression(arg, locals);
@@ -20185,8 +20277,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // would share an array, object or function field with it).
         const plain = type => ['f64', 'text', 'bool', 'bigint'].includes(definedOf(type) ?? nullishOf(type) ?? type);
         if (table) for (const field of restFields) shareSymbolCollection(field.type, item);
+        // A handle (an object, or a shared collection) is shared by the copy, as JavaScript does.
+        const handle = type => { const held = definedOf(type) ?? type; return Boolean(sharedCollectionOf(held) || sharedRecordOf(held) || objectOf(held)); };
+        if (sharedRecordOf(expr.type) || sharedRecordOf(restType)) {
+          for (const field of restFields) {
+            const held = definedOf(field.type) ?? field.type;
+            if (field.name !== table?.key && isCollection(held)) failShared(item, shareableKind(held), 'object rest of an object whose fields change shares its collections');
+          }
+        }
         if ((sharedRecordOf(expr.type) || sharedRecordOf(restType)) && !restFields.every(field =>
-          field.name === table?.key || plain(field.type) || table && sharedCollectionOf(definedOf(field.type) ?? field.type))) {
+          field.name === table?.key || plain(field.type) || handle(field.type))) {
           fail(item, 'object rest of an object whose fields change is unsupported where a rest field holds an array, object or function (JavaScript shares it)');
         }
         noteFlow(expr.type, restType, item, pattern.elements.filter(other => other !== item)
@@ -20233,7 +20333,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const member = sharedRecords.get(sharedRecordOf(expr.type)).members.get(field.name);
         const symbol = checker.getSymbolAtLocation(item.name);
         if (mutable || hasFn(field.type) || !member || pushedArrays.has(symbol) || !stableFieldCopy(item, symbol, member)) {
-          fail(item, 'destructuring a collection field of an object whose fields change is unsupported (JavaScript shares it); read the field');
+          failShared(item, !hasFn(field.type) && shareableKind(definedOf(field.type) ?? field.type), 'destructuring a collection field of an object whose fields change is unsupported (JavaScript shares it); read the field');
         }
         // A const binding that nothing changes, read while nothing can change the field: a copy
         // reads what the shared collection holds. It cannot be stored or returned.
@@ -20918,7 +21018,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (const [other, binding] of locals) {
       if (binding === local && other !== symbol) fail(left, 'an array with an alias cannot be assigned again (the alias would keep the old value in JavaScript)');
     }
-    if (iterating.has(symbol)) fail(left, 'an array cannot be assigned again while for...of iterates it');
+    if (iterating.has(symbol)) failShared(left, shareableKind(local.type), 'an array cannot be assigned again while for...of iterates it');
     (function scan(node) {
       if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol) {
         for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
@@ -21274,7 +21374,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (borrowedElement(local, symbol)) {
           failShared(receiver, shareableKind(local.type), 'push: an array read from another value cannot change (JavaScript would share it)');
         }
-        if (iterating.has(symbol)) fail(update, 'an array cannot change while for...of iterates it');
+        if (iterating.has(symbol)) failShared(update, shareableKind(local.type), 'an array cannot change while for...of iterates it');
         if (update.arguments.length > 1 || update.arguments.some(ts.isSpreadElement)) {
           const items = arrayElements(update.arguments, local.type, locals);
           return [{ kind: 'expr', value: { kind: 'arraypush', name: local.name, items } }];
@@ -21550,7 +21650,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (local.parameter && !local.changes) failShared(receiver, shareableKind(local.type), `${what}: a borrowed parameter cannot change; copy it into a local first`);
     const target = byteAlias(receiver);
     if (iterating.has(symbol) || target && iterating.has(checker.getSymbolAtLocation(target))) {
-      fail(receiver, `${what}: an array cannot change while for...of iterates it`);
+      failShared(receiver, shareableKind(local.type), `${what}: an array cannot change while for...of iterates it`);
     }
     return { local, symbol: target ? checker.getSymbolAtLocation(target) : symbol };
   }
@@ -25128,6 +25228,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             if (arg) weakKeys.push(checker.getTypeAtLocation(arg));
           }
         }
+        // An object type used as a Map key or Set element has identity too (arrays are shared
+        // when a collection needs their identity: see `collectionProblem`).
+        const keyed = collectionKeyType(ts, checker, node, COLLECTIONS);
+        if (keyed) weakKeys.push(keyed);
         // `__tsrSameObject(a, b)` (src/node-util.mjs): the objects isDeepStrictEqual compares by
         // identity once Node.js has met a cycle.
         if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === '__tsrSameObject') {
@@ -27814,7 +27918,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (hasReturn && allFresh) return;
         }
       }
-      const readSym = ts.isIdentifier(read) ? referenced(read) : undefined;
+      // `xs.sort()`, `reverse()`, `fill()` and `copyWithin()` return `xs` itself.
+      let itself = stripAssertions(read);
+      while (ts.isCallExpression(itself) && ts.isPropertyAccessExpression(stripParens(itself.expression))
+          && ['sort', 'reverse', 'fill', 'copyWithin'].includes(stripParens(itself.expression).name.text)) {
+        itself = stripAssertions(stripParens(itself.expression).expression);
+      }
+      const readSym = ts.isIdentifier(itself) ? referenced(itself) : undefined;
       const classTypeName = classType(member.class);
       const hasModuleStateOf = [...symbols.values()].some(binding => binding.state && binding.type === classTypeName);
       const isFreshLocal = sym => {
