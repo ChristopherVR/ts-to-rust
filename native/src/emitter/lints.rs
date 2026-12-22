@@ -102,33 +102,30 @@ fn shapes(item: &str) -> Vec<&'static str> {
 
 /// Whether an `if` has an `else` block with the text of the block before it.
 fn identical_branches(item: &str) -> bool {
-    let bytes = item.as_bytes();
-    let normalized = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Where each closing brace's block opens and each opening brace's block closes, found in
+    // one pass: a long ladder of `else` blocks would otherwise be scanned once per rung.
+    let mut pairs = vec![0_usize; item.len()];
+    let mut open = Vec::new();
+    for (index, byte) in item.bytes().enumerate() {
+        match byte {
+            b'{' => open.push(index),
+            b'}' => {
+                if let Some(start) = open.pop() {
+                    pairs[start] = index;
+                    pairs[index] = start;
+                }
+            }
+            _ => {}
+        }
+    }
     item.match_indices("} else {").any(|(at, marker)| {
-        let mut depth = 0_i32;
-        let Some(open) = (0..=at).rev().find(|&index| {
-            depth += match bytes[index] {
-                b'}' => 1,
-                b'{' => -1,
-                _ => 0,
-            };
-            depth == 0
-        }) else {
-            return false;
-        };
         let start = at + marker.len() - 1;
-        let mut depth = 0_i32;
-        let Some(close) = (start..bytes.len()).find(|&index| {
-            depth += match bytes[index] {
-                b'{' => 1,
-                b'}' => -1,
-                _ => 0,
-            };
-            depth == 0
-        }) else {
-            return false;
-        };
-        normalized(&item[open + 1..at]) == normalized(&item[start + 1..close])
+        let (before, after) = (pairs[at], pairs[start]);
+        before < at
+            && after > start
+            && item[before + 1..at]
+                .split_whitespace()
+                .eq(item[start + 1..after].split_whitespace())
     })
 }
 

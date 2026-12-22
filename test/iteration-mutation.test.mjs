@@ -124,3 +124,15 @@ export function callbacks(): string {
 }
 `, ['reversed', 'sorted', 'filled', 'callbacks']);
 });
+
+test('a function changing an array its caller iterates matches JavaScript', async t => {
+  await compareStrings(t, `
+function add(xs: number[]): void { xs.push(xs.length); }
+export function grown(): string {
+  const xs = [1];
+  let seen = '';
+  for (const x of xs) { seen += x + ','; if (xs.length < 4) add(xs); }
+  return seen + xs.join();
+}
+`, ['grown']);
+});
