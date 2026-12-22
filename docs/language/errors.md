@@ -6,7 +6,7 @@ title: Errors and exceptions
 
 ## `throw`
 
-- `throw new Error(message, { cause })` and the other built-in error constructors (including `AggregateError`) make the function return Rust `Result<T, Error>`, where the error's `Display` matches `Error.prototype.toString`. Callers propagate the error with `?`. `e.cause` returns the attached cause (or `undefined` when absent), and `e.errors` returns an `AggregateError`'s error array.
+- `throw new Error(message, { cause })` and the other built-in error constructors (including `AggregateError`) make the function return Rust `Result<T, Error>`, where the error's `Display` matches `Error.prototype.toString`. Callers propagate the error with `?`. `e.cause` returns the attached cause (or `undefined` when absent), and `e.errors` returns an `AggregateError`'s error array. Its elements can be claimed as Errors (`e.errors as Error[]`, `e.errors.map((x: Error) => x.message)`) where the program lists and rejects with nothing else; elsewhere the claim fails at conversion, as does `return v as Error` of an `unknown` parameter given a caught value that may be something else.
 
 - Classes extending `Error` can be thrown too (see [Classes](classes.md#error-classes)).
 - You can throw plain data objects and arrays. A local literal and its caught value share identity. Mutating a property through either reference changes what the other sees, even after a rethrow. A module-level record cannot be thrown or passed as `unknown` itself (the catch could change it, and here it would change a copy); `throw { ...data }`, a new object, works when its fields are strings, numbers and booleans.

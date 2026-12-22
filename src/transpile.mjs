@@ -3823,7 +3823,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function exactHeld(type, node, spread = false) {
     type = definedOf(type) ?? type;
     const reason = 'storing or returning a collection read from another value that is changed or compared under another name would share it in JavaScript; copy it explicitly (for example [...x])';
-    if (!spread && !aliasesOf().copyExact(stripAssertions(node))) failShared(node, shareableKind(type), reason);
+    // (The streams runtime owns the chunks it passes on, see `keepOnce`.)
+    const owned = streamsRuntimeNode(node) && aliasesOf().unknown(stripAssertions(node));
+    if (!spread && !owned && !aliasesOf().copyExact(stripAssertions(node))) failShared(node, shareableKind(type), reason);
     const inner = heldKinds(type).at(-1);
     if (inner && !aliasesOf().heldConstant()) failShared(node, shareableKind(inner), reason);
   }
@@ -7867,7 +7869,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'errors' && !primitivePart(node.expression)
         && builtinErrorMember(node)) {
       const reason = rejectionReason(node.expression, locals);
-      if (reason) return { type: 'array<error>', ir: { kind: 'errorpart', value: reason, part: 'errors' } };
+      if (reason) {
+        if (claimsErrors(node) && aggregatesOthers()) {
+          fail(node, 'the elements of an AggregateError\'s errors need not be Errors here (the program rejects with or lists other values):'
+            + ' JavaScript would read their own properties; test each with instanceof Error');
+        }
+        return { type: 'array<error>', ir: { kind: 'errorpart', value: reason, part: 'errors' } };
+      }
     }
     // `(error as NodeJS.ErrnoException).code` of an error that is not a catch binding (a
     // callback's `Error | null` proved set): Node.js's own properties, through the dynamic view.
@@ -9108,6 +9116,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const value = expression(node.expression, locals);
       if (ts.isAsExpression(node) && ts.isConstTypeReference(node.type) || ts.isSatisfiesExpression(node)) return value;
       const target = valueType(checker.getTypeAtLocation(node));
+      // An `unknown` parameter holding whatever was thrown, claimed to be an Error where the claim
+      // outlives this expression: reads of the kept Error would give the text of another value.
+      if (target === 'error' && value.type === 'error' && checker.getTypeAtLocation(node.expression).flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any)
+          && reasonLocal(stripParens(node.expression), locals) && keptValue(node)
+          && throwsOthers()) {
+        fail(node, 'this value may not be an Error (the program throws other values), and the assertion keeps it as one;'
+          + ' test it with instanceof Error first');
+      }
       // A dynamic value asserted as a record, class or array type stays dynamic (see
       // `dynamic.view`).
       if (value.type === DYN && (!target || dynamic.viewable(target))) return value;
@@ -22526,6 +22542,79 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || !makesErrors(target)) return undefined;
     const value = expression(node, locals);
     return value.type === 'error' ? value.ir : undefined;
+  }
+
+  // Whether the value of `node` is returned, stored or passed on, not only read where it is.
+  function keptValue(node) {
+    let child = node;
+    while (ts.isParenthesizedExpression(child.parent) || ts.isNonNullExpression(child.parent)
+        || ts.isConditionalExpression(child.parent) && child.parent.condition !== child
+        || ts.isBinaryExpression(child.parent) && [K.QuestionQuestionToken, K.BarBarToken, K.AmpersandAmpersandToken].includes(child.parent.operatorToken.kind)) {
+      child = child.parent;
+    }
+    const parent = child.parent;
+    return !(ts.isPropertyAccessExpression(parent) || ts.isThrowStatement(parent) || ts.isTemplateSpan(parent) || ts.isExpressionStatement(parent)
+      || ts.isBinaryExpression(parent) && !ts.isAssignmentOperator(parent.operatorToken.kind)
+      || ts.isCallExpression(parent) && ts.isIdentifier(parent.expression) && parent.expression.text === 'String' && builtin(parent.expression));
+  }
+
+  // Whether the uses of `e.errors` (an `any[]`) claim that its elements are Errors.
+  function claimsErrors(node) {
+    let child = node;
+    while (ts.isParenthesizedExpression(child.parent) || ts.isNonNullExpression(child.parent)) child = child.parent;
+    const parent = child.parent;
+    const claims = type => Boolean(type) && !(type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+    if (ts.isAsExpression(parent) || ts.isTypeAssertionExpression(parent) || !ts.isPropertyAccessExpression(parent)) {
+      const type = parent.type && !ts.isFunctionLike(parent) ? checker.getTypeFromTypeNode(parent.type) : checker.getContextualType(child);
+      return Boolean(type) && claims(checker.getIndexTypeOfType(type, ts.IndexKind.Number));
+    }
+    const call = parent.parent;
+    return ts.isCallExpression(call) && call.expression === parent && call.arguments.some(argument => {
+      const signature = argument && checker.getSignaturesOfType(checker.getTypeAtLocation(argument), ts.SignatureKind.Call)[0];
+      return signature?.parameters.some(parameter => parameter.valueDeclaration && ts.isParameter(parameter.valueDeclaration)
+        && valueType(checker.getTypeOfSymbol(parameter)) === 'error');
+    });
+  }
+  // Whether every value of a type has an Error's `message` and `name`.
+  function errorsOnly(type) {
+    const parts = !type ? [] : type.isUnion() ? type.types : [type];
+    return parts.length > 0 && parts.every(part => part.flags & ts.TypeFlags.Object
+      && checker.getPropertyOfType(part, 'message') && checker.getPropertyOfType(part, 'name'));
+  }
+  // Whether the program throws or rejects with a value that is not an Error (a rethrow of a catch
+  // binding passes on what another place threw).
+  let othersThrown;
+  function throwsOthers() {
+    if (othersThrown !== undefined) return othersThrown;
+    othersThrown = Boolean(units) || !program?.getSourceFiles || mayThrowPrimitives();
+    const rethrown = node => ts.isIdentifier(node) && ts.isCatchClause(checker.getSymbolAtLocation(node)?.valueDeclaration?.parent ?? node);
+    for (const module of modules.keys()) (function scan(node) {
+      if (othersThrown) return;
+      const value = ts.isThrowStatement(node) ? node.expression : ts.isCallExpression(node)
+        && ['reject', 'throw', 'abort'].includes((ts.isPropertyAccessExpression(node.expression) ? node.expression.name : node.expression).text)
+        ? node.arguments[0] : undefined;
+      if (value && !rethrown(stripParens(value)) && !errorsOnly(checker.getTypeAtLocation(value))) othersThrown = true;
+      ts.forEachChild(node, scan);
+    })(module);
+    return othersThrown;
+  }
+  // Whether an AggregateError may hold a value that is not an Error: one the program lists, or a
+  // reason `Promise.any` collected.
+  let listsOthers;
+  function aggregatesOthers() {
+    if (listsOthers !== undefined) return listsOthers;
+    listsOthers = throwsOthers();
+    for (const module of modules.keys()) (function scan(node) {
+      if (listsOthers) return;
+      if ((ts.isNewExpression(node) || ts.isCallExpression(node)) && ts.isIdentifier(node.expression) && node.expression.text === 'AggregateError') {
+        const type = node.arguments?.[0] && checker.getTypeAtLocation(node.arguments[0]);
+        // (`[]` lists nothing.)
+        if (!errorsOnly(type && checker.getIndexTypeOfType(type, ts.IndexKind.Number))
+            && !(node.arguments?.[0] && ts.isArrayLiteralExpression(node.arguments[0]) && !node.arguments[0].elements.length)) listsOthers = true;
+      }
+      ts.forEachChild(node, scan);
+    })(module);
+    return listsOthers;
   }
 
   // A local declared an Error that keeps a caught value which may be anything.

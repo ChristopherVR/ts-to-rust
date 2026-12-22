@@ -6950,9 +6950,22 @@ export function a(n) { return add(n); }`,
 }], `import { a, b, c } from 'kit';
 export function main(): string { return [a(1), b(1), c(1)].join(); }`, ['--compile-package', 'kit']));
 
+test('an ES module exports its final bindings and any default value', t => matchesNode(t, [esmKit({
+  'index.js': `import text, { x, f } from './text.js';
+import table from './table.js';
+import count from './count.js';
+export function show(n) { return text + x + f() + table.a + table.b.length + count + n; }`,
+  'text.js': "export let x = 'a';\nexport default x + 'b';\nx = 'c';\nexport function f() { return 'first'; }\nf = function () { return 'second'; };",
+  'table.js': 'export default { a: 1, b: [1, 2] };',
+  'count.js': 'export default 42;',
+}, 'export declare function show(n: number): string;')], `import { show } from 'kit';
+export function main(): string { return show(3); }`, ['--compile-package', 'kit']));
+
 test('ES modules that a require() cannot reproduce fail closed', async t => {
   const cases = [
     ['a reassigned export', { 'index.js': 'export let v = 1;\nexport function f(n) { v = n; return v; }' }, /exported binding v is reassigned by a function/u],
+    ['a default export of a variable changed later', { 'index.js': "import d from './d.js';\nexport function f(n) { return d; }",
+      'd.js': 'let x = 1;\nexport default x;\nx = 10;' }, /keeps the value x had before/u],
     ['an import cycle', { 'index.js': "import { g } from './g.js';\nexport function f(n) { return g(n); }",
       'g.js': "import { f } from './index.js';\nexport function g(n) { return n; }" }, /import cycle through an ES module/u],
     ['this at the top level', { 'index.js': 'export function f(n) { return n; }\nconst self = this;' }, /`this` is undefined at the top level/u],
@@ -7050,6 +7063,9 @@ test('classes a constructor function cannot reproduce fail closed', async t => {
     ['extending a built-in', 'class E extends Error {}\nexports.f = function f(n) { return n; };', /extending Error, which is not a constructor of the package/u],
     ['a private member', 'class A { #x = 1; get() { return this.#x; } }\nexports.f = function f(n) { return new A().get(); };',
       /computed and private class members are unsupported/u],
+    ['a field initializer reading a name the constructor declares', 'var limit = 5;\nclass A { v = limit; constructor() { this.w = 1; var limit = 3; this.w = limit; } }\nexports.f = function f(n) { return new A().v; };',
+      /a name the constructor declares/u],
+    ['an export the module changes later', 'var x = 1;\nexports.a = x;\nx = 10;\nexports.f = function f(n) { return n; };', /keeps the value x had before/u],
     ['a generator method', 'class A { *m() { yield 1; } }\nexports.f = function f(n) { return n; };', /generator, accessor and decorated class members/u],
   ];
   for (const [label, source, expected] of cases) {

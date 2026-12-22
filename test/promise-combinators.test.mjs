@@ -377,3 +377,19 @@ export async function any(): Promise<string> {
 }
 `, ['all', 'allRejected', 'allSettled', 'race', 'any']);
 });
+
+test('the AggregateError of Promise.any lists every reason, in the order of the promises', async t => {
+  await compareAwaited(t, `
+const later = (ms: number, m: string): Promise<number> => new Promise((_, no) => { setTimeout(() => { no(new RangeError(m)); }, ms); });
+export async function reasons(): Promise<string> {
+  try { await Promise.any([later(9, 'a'), Promise.reject(new Error('b')), later(1, 'c')]); } catch (e) {
+    if (e instanceof AggregateError) return e.errors.map((x: Error) => x.name + x.message).join() + e.errors.length + String(e);
+  }
+  return 'none';
+}
+export async function empty(): Promise<string> {
+  try { await Promise.any<number>([]); } catch (e) { if (e instanceof AggregateError) return e.errors.length + e.message; }
+  return 'none';
+}
+`, ['reasons', 'empty']);
+});

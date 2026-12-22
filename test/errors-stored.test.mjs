@@ -388,3 +388,21 @@ test('a member read of a call that only claims an Error fails at conversion', t 
 function lie(v: unknown): Error { return v as Error; }
 export function g(): string { try { throw 'c'; } catch (e) { return String(lie(e).message); } }`, /unsupported expression/u],
 ]));
+
+test('a value claimed to be an Error where others are thrown fails at conversion', t => rejects(t, [
+  ['a claim that is returned', `
+function lie(v: unknown): Error { return v as Error; }
+export function g(): string { try { throw 'c'; } catch (e) { const x = lie(e); return String(x.message); } }`, /may not be an Error/u],
+  ['the errors of an AggregateError asserted', `
+export function g(): string { const e = new AggregateError(['s'], 'm'); const xs = e.errors as Error[]; return xs.map(x => String(x.message)).join(); }`, /need not be Errors/u],
+  ['a callback claiming its elements', `
+export function g(): string { const e = new AggregateError(['s'], 'm'); return e.errors.map((x: Error) => String(x.message)).join(); }`, /need not be Errors/u],
+]));
+
+test('the same claims are exact where only Errors are thrown', async t => {
+  await compareStrings(t, `
+function claim(v: unknown): Error { return v as Error; }
+export function kept(): string { try { throw new TypeError('c'); } catch (e) { const x = claim(e); return x.message + x.name; } }
+export function listed(): string { const e = new AggregateError([new Error('p'), new RangeError('q')], 'm'); const xs = e.errors as Error[]; return xs.map(x => x.message + x.name).join(); }
+`, ['kept', 'listed']);
+});

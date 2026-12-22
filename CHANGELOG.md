@@ -5,6 +5,75 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Async functions, callbacks and generators share the variables and collections they capture or are
+  passed when the program changes them, instead of failing at conversion. Each `for` iteration keeps
+  its own variable: a generator made inside a loop saw the last one's.
+- An array, `Set`, `Map` or object with `[Symbol.iterator]()` passed as `Iterable<T>` can be iterated
+  more than once; a second loop saw nothing. A class with `[Symbol.asyncIterator]()` is accepted
+  wherever an `AsyncIterable<T>` is expected, and a generator reads a changing field, module or
+  captured collection live.
+- A promise of a primitive or class instance is accepted where a promise of a wider type is expected,
+  as the same promise. `resolve` and `reject` can be stored and passed on, async functions are
+  accepted for `() => void`, module functions can be passed by name to timers and microtasks, and
+  generic helpers infer from function, promise and iterator arguments.
+- `Promise.any`'s `AggregateError` lists the reasons in `errors`; the list was empty.
+- Closures that are stored or returned can change records, class field and constructor arrows can use
+  `this`, and function values compare by identity, also as `Set` elements and `Map` keys.
+- Generic functions and functions with a rest parameter are values of fixed function types
+  (`xs.map(identity)`). Object literal methods can use `this` where the program only calls them on
+  their object, and can be `async`. The result of a `console` call can be kept.
+- Compound, increment and logical assignments work through getters and setters.
+- A caught value can be kept and passed on (`lastError = e as Error`, `unknown` locals,
+  `Error | undefined`), an Error's `name` and `message` can be assigned, and custom error classes may
+  use `Object.setPrototypeOf`, `Error.captureStackTrace`, `this.constructor.name` and
+  `new.target.name`. Reading a built-in Error's `stack` fails at conversion; it gave `undefined`.
+  `new TypeError().constructor.name` is `TypeError`; it was `Object`. `return v as Error` and
+  `e.errors as Error[]` fail at conversion where the values may be something else; a thrown string
+  read back as its text.
+- Some non-null assertions compile inside `try` with `catch`: elements proved in bounds, `Map` entries
+  found by `has`, and missing values used as numbers or text.
+- A loop or callback method may change the array, `Map` or `Set` it iterates, also through the
+  callback's collection argument. A loop over `xs.reverse()`, `xs.sort()` or `xs.fill()` whose body
+  pushes to `xs` visits the new elements; it iterated a copy.
+- `Map` and `Set` take records, arrays, dictionaries, Maps, Sets and Dates as keys, by identity.
+  `JSON.stringify`, console output, spread, rest and destructuring work on objects whose fields
+  change, and `JSON.stringify` writes unions holding arrays or objects.
+- A collection parameter a function keeps in two places, returns after keeping, captures in a closure
+  or reads after changing the kept one is one object; each place had its own copy. So are a typed
+  array window and the parameter property it was made from, and `byteOffset` of a kept window is its
+  offset; it was `0`.
+- Programs that need JavaScript's sharing of typed array bytes (`DataView` writes through borrowed
+  bytes, live stored windows, identity, aliases) compile. Unsigned `DataView` setters count as writes,
+  a `DataView` over a parameter's `subarray` writes into it, and a partial window of a shared typed
+  array no longer throws a `RangeError`. Typed arrays take a comparator in `sort` and `toSorted`.
+- `fetch` reads `data:` URLs, and body reads of requests, responses and their clones settle in
+  Node.js's job order. `Blob` takes BigInt typed arrays and views of shared buffers.
+- Case mapping, `localeCompare`, default collators and segmenters work with runtime and default
+  locales. Strings support `toString`, `valueOf`, `toLocaleString` and the HTML methods.
+- Date formats take any string as `timeZone`, name literal named zones with short and long names,
+  read the host's zone from `resolvedOptions().timeZone`, and support the `iso8601` calendar.
+  `Intl.supportedValuesOf`, `Intl.getCanonicalLocales` and `supportedLocalesOf` take literal arguments.
+  On Windows the time zone follows the user's region, as Node.js's ICU does.
+- Comparisons, `typeof`, conditions and string conversions see the real value when a call reset a
+  narrowed property or variable.
+- `bind`, methods kept in a `const`, `this` and `super` in static members of hierarchies, computed
+  member names that are known strings, base constructors that call methods or pass `this` on,
+  constructors returning an existing instance, generic overloads, methods changing their collection
+  parameters, and class expressions that are constructed, passed or listed where they stand compile.
+- Changes made while modules load (counters, static fields, registries, arrays an initializer fills)
+  are kept; they were lost. Top-level statements and static blocks can call static methods and change
+  static fields. Where the values cannot be computed at conversion, the program fails to convert.
+- JSON modules load (`import data from './x.json' with { type: 'json' }`), and module constants may
+  hold `undefined`, `null` and optional values. Module state assigned on first use
+  (`if (!x) x = make(); return x;`) may hold a class instance or record.
+- `--compile-package` compiles ES module packages, class declarations, object patterns and functions
+  written inside `module.exports = { ... }`. Parameter defaults apply to an explicit `undefined`;
+  they were dropped. An export of a variable the module changes later fails at conversion; it gave
+  the later value.
+- Interop: a package's intervals count from the start of each run, and out-of-range timer delays emit
+  Node.js's Timeout warnings.
+- Generated functions allow only the lints their source shape triggers, so more programs pass Clippy
+  with `-D warnings`.
 - Properties an object has beyond the type it is used as (`const x = { a: 1, z: 2 }; return x;` as
   `{ a: number }`) are kept where the program can see them: `JSON.stringify`, `Object.keys`, `values`
   and `entries`, `in`, `Object.hasOwn`, spreads, object rest, console output and dynamic values. They

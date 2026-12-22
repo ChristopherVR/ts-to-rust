@@ -83,7 +83,8 @@ export function storesOnce(checker, store, parameter) {
       ? node.left : (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) ? node.operand : undefined;
     if (target && target.end > store.end && !ts.isIdentifier(target)) {
       const property = ts.isPropertyAccessExpression(target) && checker.getSymbolAtLocation(target.name);
-      if (!property || property.flags & ts.SymbolFlags.Accessor || target.name.text === 'length') once = false;
+      if (!property || property.flags & ts.SymbolFlags.Accessor
+          || target.name.text === 'length' && checker.isArrayType(checker.getTypeAtLocation(target.expression))) once = false;
     }
     ts.forEachChild(node, scan);
   })(fn);

@@ -853,8 +853,15 @@ export function buildModel(program, pkg, { errors } = {}) {
       })(module.source);
       for (const exported of module.exports.values()) {
         const value = exported.value;
-        if (exported.symbol || ts.isIdentifier(value) || ts.isPropertyAccessExpression(value)) continue;
         const prop = exportsObject instanceof JsObject && exportsObject.props.get(exported.name);
+        // `exports.a = a` keeps the value `a` had then; the export names the variable instead.
+        if (ts.isIdentifier(value) && value.getSourceFile() === module.source && prop && 'value' in prop) {
+          const held = state.scope.vars.get(value.text);
+          if (held && 'value' in held && !Object.is(held.value, prop.value)) {
+            jsFail(exported.node, `the export ${exported.name} keeps the value ${value.text} had before the module changed it, which is unsupported`);
+          }
+        }
+        if (exported.symbol || ts.isIdentifier(value) || ts.isPropertyAccessExpression(value)) continue;
         if (!prop || !('value' in prop)) continue;
         const left = ts.isBinaryExpression(exported.node) ? strip(exported.node.left) : undefined;
         const symbol = (left && ts.isPropertyAccessExpression(left) ? checker.getSymbolAtLocation(left.name) : undefined)
@@ -879,8 +886,8 @@ export function buildModel(program, pkg, { errors } = {}) {
         }
         const constant = materialize(prop.value, heap);
         let name = exported.name;
-        if (exported.derived && (shadowed.has(name) || checker.resolveName(name, module.source, ts.SymbolFlags.Value, false)
-            || ts.stringToToken(name) !== undefined)) {
+        if (ts.stringToToken(name) !== undefined
+            || exported.derived && (shadowed.has(name) || checker.resolveName(name, module.source, ts.SymbolFlags.Value, false))) {
           name = 'tsrExport_' + name;
           while (module.source.identifiers.has(name) || module.exports.has(name)) name += 'X';
         }

@@ -75,6 +75,9 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     allNodes.push(node);
     return node;
   }
+  // What the program did not make itself (host values, elements of unknown collections): one
+  // memory, which a change through any of them changes.
+  heap.pts.add(memories++);
   function named(key) {
     let node = nodes.get(key);
     if (!node) nodes.set(key, node = makeNode());
@@ -106,6 +109,11 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   const windows = new Set();
   function windowAt(site, start) {
     const node = fresh(site);
+    // `new Uint8Array(v.buffer, v.byteOffset)` starts where `v`, which the view may also be, does.
+    const own = strip(start);
+    const buffer = site.arguments[0] && strip(site.arguments[0]);
+    if (ts.isPropertyAccessExpression(own) && own.name.text === 'byteOffset' && ts.isPropertyAccessExpression(buffer)
+        && buffer.name.text === 'buffer' && buffer.expression.getText() === own.expression.getText()) return node;
     if (!(ts.isNumericLiteral(strip(start)) && Number(strip(start).text) === 0)) for (const id of node.pts) windows.add(id);
     return node;
   }
@@ -307,7 +315,12 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
       if (name === 'buffer' && bytesAt(node.expression)) return [expr(node.expression)];
       // A dictionary's property is one of its values.
       if (trackedAt(node.expression) && !bytesAt(node.expression)) return [heap];
-      return [fieldNode(name)];
+      const field = fieldNode(name);
+      // A library's or host's field holds what it made (an AggregateError's `errors`).
+      if (!field.pts.size && checker.getSymbolAtLocation(node.name)?.declarations?.some(declaration => declaration.getSourceFile().isDeclarationFile)) {
+        field.pts.add(memories++);
+      }
+      return [field];
     }
     if (ts.isElementAccessExpression(node)) {
       const key = strip(node.argumentExpression);
@@ -871,11 +884,24 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   const backingObserved = new Set();
   for (const node of backingReads) for (const id of node.pts) backingObserved.add(id);
 
+  // Which collection every value of a type is: a write of one is never a write of another.
+  function kindOf(type) {
+    const parts = !type ? [] : (type.isUnion() ? type.types : [type]).filter(part => !(part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
+    const kinds = new Set(parts.map(part => {
+      if (checker.isArrayType(part) || checker.isTupleType(part)) return 'array';
+      const name = typeName(part);
+      if (!name || !builtinType(part)) return undefined;
+      return BYTE_TYPES.has(name) ? 'bytes' : /Map$/u.test(name) ? 'map' : /Set$/u.test(name) ? 'set' : undefined;
+    }));
+    return kinds.size === 1 ? [...kinds][0] : undefined;
+  }
   // The heap merges *all* container elements. When reading a number tuple
   // through it, writes to a Map or an array of strings, for example, cannot
   // change that tuple. Keep the conservative answer for wide or mixed types.
   function mayWriteArray(value, target) {
     const read = typeAt(value);
+    const kinds = [kindOf(read), kindOf(typeAt(target))];
+    if (kinds[0] && kinds[1] && kinds[0] !== kinds[1]) return false;
     if (!read || !checker.isTupleType(read)) return true;
     const elements = checker.getTypeArguments(read);
     if (!elements.length || elements.some(t => !(t.flags & ts.TypeFlags.NumberLike))) return true;
@@ -889,6 +915,10 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   }
 
   return {
+    // Whether the analysis saw nothing `node` may be (code it does not follow, or never run).
+    unknown(node) {
+      return !exprNodes.get(strip(node))?.pts.size;
+    },
     // Whether a typed array may be a view that starts after its buffer does.
     mayBeWindow(node) {
       return [...exprNodes.get(strip(node))?.pts ?? []].some(id => windows.has(id));

@@ -87,11 +87,17 @@ export function rewriteClassDeclarations(file, source, instanceFields) {
     }
     const property = key => /^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(key) ? '.' + key : `[${JSON.stringify(key)}]`;
     const fieldText = fields.map(field => `this${property(field.name.text)} = ${field.initializer ? field.initializer.getText(source) : 'undefined'};`).join('');
-    const parameterNames = constructor?.parameters.map(parameter => parameter.name.getText(source)) ?? [];
+    // Every name the constructor declares, which the initializers do not see.
+    const parameterNames = [];
+    (function visit(child) {
+      if (child !== constructor && (ts.isParameter(child) || ts.isVariableDeclaration(child) || ts.isBindingElement(child)
+          || ts.isFunctionLike(child) || ts.isClassLike(child)) && child.name && ts.isIdentifier(child.name)) parameterNames.push(child.name.text);
+      ts.forEachChild(child, visit);
+    })(constructor ?? ts.factory.createEmptyStatement());
     for (const field of fields) {
       if (field.initializer && parameterNames.some(item => new RegExp(`(?<![\\w$.])${item.replace(/\$/gu, '\\$')}(?![\\w$])`, 'u')
         .test(field.initializer.getText(source)))) {
-        failAt(field, 'a field initializer that uses a name the constructor declares as a parameter is unsupported');
+        failAt(field, 'a field initializer that uses a name the constructor declares is unsupported');
       }
     }
     checkClassBody(node, parent, failAt);

@@ -66,7 +66,6 @@ export function esmToCommonJs(file, source, target) {
   };
   const edits = [];
   const hoisted = [];
-  const functions = [];
   const last = [];
   // Local names bound by imports, and the local names exports read.
   const imports = new Map();
@@ -159,7 +158,7 @@ export function esmToCommonJs(file, source, target) {
         blank(keyword.getStart(source), (isDefault ?? keyword).end);
         const name = statement.name.text;
         exportedLocals.add(name);
-        (ts.isFunctionDeclaration(statement) ? functions : last).push(`exports${property(isDefault ? 'default' : name)} = ${name};`);
+        last.push(`exports${property(isDefault ? 'default' : name)} = ${name};`);
       } else if (ts.isVariableStatement(statement)) {
         blank(keyword.getStart(source), keyword.end);
         for (const declaration of statement.declarationList.declarations) {
@@ -173,7 +172,7 @@ export function esmToCommonJs(file, source, target) {
   }
   checkBindings(source, imports, exportedLocals, failAt);
   // Trailing exports are written after the module's code, so that they hold the final values.
-  const header = `'use strict';${functions.join('')}${hoisted.join('')}`;
+  const header = `'use strict';${hoisted.join('')}`;
   edits.sort((a, b) => a.start - b.start);
   let result = header;
   let cursor = 0;
