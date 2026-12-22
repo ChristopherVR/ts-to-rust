@@ -7060,7 +7060,9 @@ test('classes a constructor function cannot reproduce fail closed', async t => {
       /class field x .* has the name of an accessor/u],
     ['for...in', 'class A { m() {} }\nexports.f = function f(n) { var s = 0; for (var k in new A()) s++; return s; };', /for\.\.\.in in .* is unsupported in a package with classes/u],
     ['use before the declaration', 'var a = new A();\nclass A {}\nexports.f = function f(n) { return n; };', /class A is used before its declaration/u],
-    ['extending a built-in', 'class E extends Error {}\nexports.f = function f(n) { return n; };', /extending Error, which is not a constructor of the package/u],
+    ['extending a built-in', 'class E extends Map {}\nexports.f = function f(n) { return n; };', /extending Map, which is not a constructor of the package/u],
+    ['other arguments of an error', 'class E extends Error { constructor(m, o) { super(m, o); } }\nexports.f = function f(n) { return n; };',
+      /super\(\) of Error takes a message and an options object/u],
     ['a private member', 'class A { #x = 1; get() { return this.#x; } }\nexports.f = function f(n) { return new A().get(); };',
       /computed and private class members are unsupported/u],
     ['a field initializer reading a name the constructor declares', 'var limit = 5;\nclass A { v = limit; constructor() { this.w = 1; var limit = 3; this.w = limit; } }\nexports.f = function f(n) { return new A().v; };',
@@ -7159,3 +7161,25 @@ test('an array pattern of a string fails closed', t => {
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /an array pattern of a value not proved to be an array is unsupported/u);
 });
+
+test('classes of a package extending Error match JavaScript', t => matchesNode(t, [classKit(`
+class ParseError extends Error {
+  constructor(message, line) { super(message); this.name = 'ParseError'; this.line = line; }
+}
+class Base extends Error {}
+class Coded extends Base {
+  constructor(code) { super('code ' + code); this.code = code; }
+}
+exports.ParseError = ParseError;
+exports.parse = function parse(s) { if (s === '') throw new ParseError('empty input', 3); return s.length; };
+exports.run = function run(n) {
+  try { if (n === 0) throw new Base(); if (n === 1) throw new Coded(7); throw new Base('plain'); }
+  catch (e) { return e.name + '|' + e.message + '|' + String(e) + '|' + (e instanceof Error) + '|' + (e instanceof Base) + (e instanceof Coded); }
+};`, `export declare class ParseError extends Error { constructor(message: string, line: number); line: number; }
+export declare function parse(s: string): number;
+export declare function run(n: number): string;`)], `import { parse, ParseError, run } from 'kit';
+export function main(): string {
+  let out = run(0) + run(1) + run(2) + parse('abc');
+  try { parse(''); } catch (e) { if (e instanceof ParseError) out += e.name + e.message + e.line + String(e instanceof Error); }
+  return out;
+}`, ['--compile-package', 'kit']));
