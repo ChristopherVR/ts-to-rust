@@ -39,8 +39,9 @@ export function createRowLengths({ checker, sourceFiles, strip, outermost, symbo
   // The shape two rows have in common: the lesser count, or one length expression.
   function shared(left, right) {
     if (!left || !right) return undefined;
-    if (left.count !== undefined && right.count !== undefined) return { count: Math.min(left.count, right.count) };
-    return left.length && right.length && sameValue(left.length, right.length) ? left : undefined;
+    const length = left.length && right.length && sameValue(left.length, right.length) ? left.length : undefined;
+    if (left.count !== undefined && right.count !== undefined) return { count: Math.min(left.count, right.count), length };
+    return length ? { length } : undefined;
   }
 
   // The rows of the array an initializer makes: a list of shapes, empty for `[]`.
@@ -111,10 +112,10 @@ export function createRowLengths({ checker, sourceFiles, strip, outermost, symbo
       if (name === 'join') return true;
       if (!GRID_CALLBACKS.has(name)) return false;
       const callback = call.arguments[0] && strip(call.arguments[0]);
-      if (!callback || !ts.isArrowFunction(callback) && !ts.isFunctionExpression(callback)) return false;
+      if (!callback || !ts.isArrowFunction(callback)) return false;
       const at = name === 'reduce' ? 1 : 0;
       // (The array itself, the next parameter but one, would be another name for the grid.)
-      if (callback.parameters.length > at + 2) return false;
+      if (callback.parameters.length > at + 2 || callback.parameters.some(each => each.dotDotDotToken)) return false;
       const row = callback.parameters[at];
       return !row || ts.isIdentifier(row.name) && references(row).every(each => rowUse(outermost(each), visited));
     }
@@ -151,7 +152,9 @@ export function createRowLengths({ checker, sourceFiles, strip, outermost, symbo
     if (ts.isPropertyAccessExpression(parent) && parent.expression === site) {
       const access = outermost(parent);
       if (parent.name.text === 'length') return !isWriteTarget(access);
-      return ts.isCallExpression(access.parent) && access.parent.expression === access && ROW_METHODS.has(parent.name.text);
+      const call = access.parent;
+      return ts.isCallExpression(call) && call.expression === access && ROW_METHODS.has(parent.name.text)
+        && keepsRow(call, parent.name.text);
     }
     if (ts.isForOfStatement(parent) && parent.expression === site) return true;
     if (ts.isSpreadElement(parent) || ts.isTypeOfExpression(parent) || ts.isTemplateSpan(parent)
@@ -176,6 +179,18 @@ export function createRowLengths({ checker, sourceFiles, strip, outermost, symbo
     if (visited.has(parameter)) return true;
     visited.add(parameter);
     return references(parameter).every(use => rowUse(outermost(use), visited));
+  }
+
+  // A row method's callback is also given the row (its third argument, `reduce`'s fourth): an
+  // arrow that does not name it, or a conversion such as `filter(Boolean)`.
+  function keepsRow(call, name) {
+    const most = name === 'reduce' || name === 'reduceRight' ? 3 : 2;
+    return call.arguments.every(argument => {
+      const value = strip(argument);
+      if (ts.isArrowFunction(value)) return value.parameters.length <= most && !value.parameters.some(each => each.dotDotDotToken);
+      if (ts.isIdentifier(value) && ['Boolean', 'Number', 'String'].includes(value.text) && isLibraryName(value)) return true;
+      return !checker.getTypeAtLocation(value).getCallSignatures().length;
+    });
   }
 
   // The named parameter of a function declaration of the program an argument is passed to.

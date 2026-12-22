@@ -57,6 +57,7 @@ test('writes into rows that may be shorter still fail', t => rejects(t, [
   ['a row is taken out', MADE + 'const rows = g.map(row => row); rows[0]!.pop(); g[0]![1] = 1; return g.length; }', PAST_END],
   ['a function shortens a row it is given', 'function cut(x: number[]): void { x.pop(); }\n' + MADE + 'cut(g[0]!); g[0]![1] = 1; return g.length; }', PAST_END],
   ['a function shortens a row', 'function cut(x: number[][]): void { x[0]!.pop(); }\n' + MADE + 'cut(g); g[0]![1] = 1; return g.length; }', PAST_END],
+  ['a row method hands the row to its callback', MADE + 'g[0]!.forEach((v, i, row) => { row.pop(); }); g[0]![1] = 1; return g.length; }', PAST_END],
   ['an index past the row', MADE + 'g[0]![3] = 1; return g.length; }', PAST_END],
   ['a column from a parameter', MADE + 'g[0]![c] = 1; return g.length; }', PAST_END],
 ]));
