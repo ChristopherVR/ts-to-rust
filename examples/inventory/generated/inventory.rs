@@ -2500,7 +2500,8 @@ pub mod __tsr_date {
     }
 
     /// A part of a range (src/transpile.mjs's `dateRanges`): literal text, or a part of one of
-    /// the range's formats; from both times (0), the start (1) or the end (2).
+    /// the range's formats; from both times (0), the start (1) or the end (2), or from both and
+    /// written as the end writes it (3).
     pub enum RangePart {
         Literal(&'static str, u8),
         Field(usize, usize, u8),
@@ -2509,7 +2510,7 @@ pub mod __tsr_date {
     /// A format a range takes fields from: its parts and their types.
     pub type RangeFormat<'a> = (&'a [Part], &'a [&'a str]);
 
-    const RANGE_SOURCES: [&str; 3] = ["shared", "startRange", "endRange"];
+    const RANGE_SOURCES: [&str; 4] = ["shared", "startRange", "endRange", "shared"];
 
     /// `Intl.DateTimeFormat.prototype.formatRangeToParts` of two valid times: the template of the
     /// largest calendar field in which they differ (era, year, month, day, half of the day, hour,
@@ -2572,7 +2573,7 @@ pub mod __tsr_date {
             .map(|part| match *part {
                 RangePart::Literal(text, source) => encode("literal", text, source),
                 RangePart::Field(format, index, source) => {
-                    let values = if source == 2 { &ends } else { &starts };
+                    let values = if source >= 2 { &ends } else { &starts };
                     let value = values[format].get(index).map_or("", String::as_str);
                     encode(formats[format].1.get(index).copied().unwrap_or("literal"), value, source)
                 }
@@ -2580,12 +2581,23 @@ pub mod __tsr_date {
             .collect()
     }
 
-    /// `formatRange`: the parts' text (which V8 leaves unnormalized).
+    /// `formatRange`: the parts' text, which V8 leaves unnormalized, but for a range of times
+    /// that the format shows as one: that is `format`'s text, its narrow no-break spaces spaces.
     pub fn join_range_parts(parts: &[Vec<u16>]) -> Vec<u16> {
+        let shared: Vec<u16> = "shared".encode_utf16().collect();
+        let single = parts
+            .iter()
+            .all(|part| part.split(|unit| *unit == 1).nth(2) == Some(&shared[..]));
         parts
             .iter()
             .flat_map(|part| part.split(|unit| *unit == 1).nth(1).unwrap_or_default())
-            .copied()
+            .map(|&unit| {
+                if single && unit == 0x202f {
+                    u16::from(b' ')
+                } else {
+                    unit
+                }
+            })
             .collect()
     }
 

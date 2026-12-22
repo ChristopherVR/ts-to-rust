@@ -76,6 +76,24 @@ const CARDINAL_RULES = [
   'one: n % 10 = 1 and n % 100 != 11; few: n % 10 = 2..4 and n % 100 != 12..14; many: n % 10 = 0 or n % 10 = 5..9 or n % 100 = 11..14',
   'one: n = 1; two: n = 2; few: n = 0 or n % 100 = 3..10; many: n % 100 = 11..19',
   'one: n % 10 = 1,2 and n % 100 != 11,12',
+  'zero: n = 0; one: n = 1',
+  'one: v = 0 and i % 100 = 1 or f % 100 = 1; two: v = 0 and i % 100 = 2 or f % 100 = 2; few: v = 0 and i % 100 = 3..4 or f % 100 = 3..4',
+  'one: v = 0 and i % 10 = 1; two: v = 0 and i % 10 = 2; few: v = 0 and i % 100 = 0,20,40,60,80; many: v != 0',
+  'zero: n = 0; one: n = 1; two: n % 100 = 2,22,42,62,82 or n % 1000 = 0 and n % 100000 = 1000..20000,40000,60000,80000 or n != 0 and n % 1000000 = 100000; few: n % 100 = 3,23,43,63,83; many: n != 1 and n % 100 = 1,21,41,61,81',
+  'zero: n = 0; one: i = 0,1 and n != 0',
+  'one: n = 1; two: n = 2',
+  'one: i = 0 or n = 1; few: n = 2..10',
+  'one: n = 0..1 or n = 11..99',
+  'zero: i = 0; one: i = 1; few: i = 2,3,4,5,6',
+  'one: n = 1,11; two: n = 2,12; few: n = 3,13',
+  'one: n = 1,5',
+  'one: i = 1; many: i = 0 or i % 100 = 2..20,40,60,80',
+  'one: n = 1; two: n = 2,3; few: n = 4',
+  'one: n = 1..4 or n % 100 = 1..4,21..24,41..44,61..64,81..84; many: n = 5 or n % 100 = 5',
+  'many: n = 11,8,80..89,800..899',
+  'one: i % 10 = 1 and i % 100 != 11; two: i % 10 = 2 and i % 100 != 12; many: i % 10 = 7,8 and i % 100 != 17,18',
+  'one: n = 1; many: n % 10 = 4 and n % 100 != 14',
+  'few: n % 10 = 6,9 or n = 10',
 ];
 
 // --- Plural rules -------------------------------------------------------------------------------
@@ -128,7 +146,7 @@ function selectPlural(rules, operands) {
 }
 
 // Plural probes: each value with 0 to 3 fraction digits shown.
-const PLURAL_PROBES = (() => {
+export const PLURAL_PROBES = (() => {
   const values = [];
   for (let n = 0; n <= 230; n++) values.push([n, 0]);
   for (const n of [1000, 1001, 1002, 1011, 1100, 10000, 100000, 1000000, 1000001, 2000000, 10000000, 100000000, 1000000000]) {
@@ -394,16 +412,29 @@ export function formatPartsModel(spec, x) {
   if (x === Infinity) return spec.infinity;
   if (x === -Infinity) return spec.negativeInfinity;
   const q = quantity(spec, x);
-  const affixes = q.zero ? q.negative ? spec.negativeZero : spec.zero
-    : spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes.get(pluralKey(spec, q));
-  return affixes && [...affixes[0], ...numberParts(spec, q), ...affixes[1]];
+  return assemble(spec, q);
+}
+
+// A pattern that spells its number out (French `mille`, Arabic `كيلومتران`) is kept under the
+// plural key and the number it stands for, `+one=1`, with this in place of a suffix.
+const OMIT = 'omit';
+const omitsNumber = affixes => affixes[1][0]?.type === OMIT;
+
+function affixesFor(spec, q) {
+  if (q.zero) return q.negative ? spec.negativeZero : spec.zero;
+  const map = spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes;
+  const key = pluralKey(spec, q);
+  return !q.frac && map.get(key + '=' + q.int) || map.get(key);
+}
+
+// The parts around and of a rounded number, or undefined when the spec has no text for its form.
+function assemble(spec, q) {
+  const affixes = affixesFor(spec, q);
+  return affixes && (omitsNumber(affixes) ? [...affixes[0]] : [...affixes[0], ...numberParts(spec, q), ...affixes[1]]);
 }
 
 function formatExactModel(spec, x) {
-  const q = quantity(spec, x);
-  const affixes = q.zero ? q.negative ? spec.negativeZero : spec.zero
-    : spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes.get(pluralKey(spec, q));
-  return affixes && [...affixes[0], ...numberParts(spec, q), ...affixes[1]];
+  return assemble(spec, quantity(spec, x));
 }
 
 // ECMA-402's StringToIntlMathematicalValue as V8 applies it to a string argument of `format`: the
@@ -477,10 +508,17 @@ function affixPool(compact) {
   for (let n = 0; n <= 25; n++) values.push(n);
   for (const n of [100, 101, 102, 103, 105, 111, 112, 121, 1000, 1001, 1e6, 2e6, 1e7, 0.1, 0.2, 0.5, 1.1, 1.2, 1.5, 2.1, 2.5,
     0.01, 0.02, 1.01, 1.25, 21.5, 0.001, 1e21, 2e21, 1.5e22, 1e25, 1e40, 1.7976931348623157e308,
-    123456789012345680000]) values.push(n);
+    123456789012345680000,
+    // Fractions whose last digits select a plural form of their own.
+    0.04, 0.06, 0.09, 0.11, 0.12, 0.13, 1.4, 1.6, 1.9, 2.04, 5.46, 10.11, 1e-25, 5e-324]) values.push(n);
   if (compact) {
     for (let mag = 1; mag <= 24; mag++) {
-      for (const k of [1, 1.1, 1.5, 2, 3, 5, 6, 11, 21, 25, 101]) values.push(k * 10 ** mag);
+      for (const k of [1, 1.1, 1.5, 2, 3, 4, 5, 6, 9.99, 11, 12, 13, 21, 22, 23, 25, 32, 49, 101, 122, 123]) values.push(k * 10 ** mag);
+    }
+    // Above the largest pattern (trillions) the number shown keeps growing: every plural form
+    // of it there.
+    for (let mag = 15; mag <= 22; mag++) {
+      for (const k of [1, 2, 3, 4, 6, 9, 11, 21]) values.push(10 ** mag + k * 1e12);
     }
   }
   return values;
@@ -518,11 +556,11 @@ function rangeEntry(spec, x) {
     return { key: '\u0008' + text(parts), number: parts.filter(p => RANGE_NUMERIC.has(p.type)) };
   }
   const q = quantity(spec, x);
-  const affixes = q.zero ? q.negative ? spec.negativeZero : spec.zero
-    : spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes.get(pluralKey(spec, q));
+  const affixes = affixesFor(spec, q);
   // (A literal inside a scientific exponent is left out, as the run-time formatter does; the
   // check against ICU then fails for such a format.)
-  return { key: text(affixes[0]) + '\u0003' + text(affixes[1]), number: numberParts(spec, q).filter(p => RANGE_NUMERIC.has(p.type)) };
+  return { key: text(affixes[0]) + '\u0003' + text(affixes[1]),
+    number: omitsNumber(affixes) ? [] : numberParts(spec, q).filter(p => RANGE_NUMERIC.has(p.type)) };
 }
 
 // The parts of ICU's formatRangeToParts around the numbers: before the first, between them and
@@ -623,18 +661,24 @@ export function relativeTimeSpec(locales, options, typed = false) {
   const format = {
     format: x => relative.format(x, unit),
     formatToParts: x => relative.formatToParts(x, unit),
-    resolvedOptions: () => ({ ...numbers.resolvedOptions(), roundingMode: 'halfEven' }),
+    // (ICU keeps the six fraction digits of the POSIX locale's pattern here.)
+    resolvedOptions: () => ({ ...numbers.resolvedOptions(), roundingMode: 'halfEven',
+      ...(resolved.locale.endsWith('-va-posix') ? { maximumFractionDigits: 6 } : {}) }),
     relative: true,
   };
   // With `numeric: 'auto'`, ICU's RelativeDateTimeFormatter gives a phrase for an offset whose
   // hundredfold rounds to -200, -100, 0, 100 or 200 (`1.004` is `tomorrow`), when the locale has one.
   const always = new Intl.RelativeTimeFormat(resolved.locale, { ...rest, numeric: 'always' });
-  const specials = [-2, -1, 0, 1, 2].map(k => [k, relative.format(k, unit)]).filter(([k, text]) => text !== always.format(k, unit));
+  // (A phrase can also be what `always` gives for one, as Maltese `il-kwart li għadda` is, and
+  // still take the offsets that round to it.)
+  const differs = x => relative.format(x, unit) !== always.format(x, unit);
+  const specials = [-2, -1, 0, 1, 2].filter(k => differs(k) || differs(k + (k < 0 ? -0.004 : 0.004)))
+    .map(k => [k, relative.format(k, unit)]);
   const special = new Set(specials.map(([k]) => k));
   const skip = x => special.has(autoOffset(x));
   for (const x of [-2.004, -1.996, -1.005, -0.995, -0.004, -0, 0.0049, 0.995, 1.004, 2.0049, 1.9951]) {
     const want = relative.format(x, unit);
-    if (skip(x) !== (want !== always.format(x, unit))) unsupported(`${x} formats as ${JSON.stringify(want)}, unlike the model`);
+    if (want !== always.format(x, unit) && !skip(x)) unsupported(`${x} formats as ${JSON.stringify(want)}, unlike the model`);
     if (skip(x) && want !== specials.find(([k]) => k === autoOffset(x))[1]) unsupported(`${x} formats as ${JSON.stringify(want)}`);
   }
   const spec = formatSpec(format, {}, skip, typed);
@@ -664,15 +708,18 @@ function formatSpec(format, options, skip = () => false, typed = false, exact = 
     && !['notation', 'compactDisplay', 'useGrouping', 'signDisplay'].includes(key)));
   const probe = new Intl.NumberFormat(resolved.locale, { ...probeOptions, numberingSystem: resolved.numberingSystem,
     useGrouping: 'always', minimumFractionDigits: 1, maximumFractionDigits: 1 }).formatToParts(123456789012345.5);
-  const integers = probe.filter(p => p.type === 'integer').map(p => p.value.length);
+  // (Code points: some numbering systems' digits are surrogate pairs.)
+  const integers = probe.filter(p => p.type === 'integer').map(p => [...p.value].length);
   const grouping = { primary: integers.at(-1), secondary: integers.length > 2 ? integers.at(-2) : integers.at(-1), minGrouping: 0 };
   const groupSymbol = probe.find(p => p.type === 'group')?.value ?? '';
   const decimal = probe.find(p => p.type === 'decimal')?.value ?? '.';
   if (resolved.useGrouping !== false && integers.length > 1) {
     const plain = new Intl.NumberFormat(resolved.locale, { ...probeOptions, numberingSystem: resolved.numberingSystem,
       useGrouping: resolved.useGrouping, maximumFractionDigits: 0 });
+    // (A percentage shows a hundred times the value.)
+    const unit = resolved.style === 'percent' ? 100 : 1;
     for (let min = 1; min <= 4; min++) {
-      if (plain.formatToParts(10 ** (grouping.primary + min - 1)).some(p => p.type === 'group')) {
+      if (plain.formatToParts(10 ** (grouping.primary + min - 1) / unit).some(p => p.type === 'group')) {
         grouping.minGrouping = min;
         break;
       }
@@ -702,7 +749,12 @@ function formatSpec(format, options, skip = () => false, typed = false, exact = 
     spec.scientific = { interval: resolved.notation === 'engineering' ? 3 : 1, separator, minus: negative.slice(separator.length) };
   }
   const affixesOf = x => {
-    const parts = split(format.formatToParts(x));
+    const all = format.formatToParts(x);
+    // A pattern without the number is all prefix.
+    if (!spec.scientific && !all.some(p => NUMERIC_PARTS.has(p.type) || p.type === 'nan' || p.type === 'infinity')) {
+      return [plainParts(all), '', [{ type: OMIT, value: '\u0007' }]];
+    }
+    const parts = split(all);
     if (!parts) unsupported(`${x} formats as ${JSON.stringify(format.format(x))}, which is not one run of digits`);
     return parts;
   };
@@ -716,7 +768,9 @@ function formatSpec(format, options, skip = () => false, typed = false, exact = 
   for (let mag = 0; mag < magnitudes; mag++) {
     let divisor = 0;
     if (compact) {
-      const text = affixesOf(10 ** mag)[1];
+      // (Of one thousand French spells the number out: two of them show it.)
+      const sample = format.formatToParts(10 ** mag).some(p => NUMERIC_PARTS.has(p.type)) ? 10 ** mag : 2 * 10 ** mag;
+      const text = affixesOf(sample)[1];
       const shown = [...text].filter(c => digits.includes(c)).length;
       divisor = mag - (shown - 1);
     }
@@ -728,11 +782,16 @@ function formatSpec(format, options, skip = () => false, typed = false, exact = 
     for (const x of affixPool(compact).flatMap(x => [x, -x]).filter(x => !skip(x))) {
       const q = quantity(spec, x);
       if (q.zero) continue;
+      let key = keyed ? pluralKey(spec, q) : q.negative ? '-' : '+';
       const parts = affixesOf(x);
-      const expected = numberText(spec, q);
-      if (parts[1] !== expected) unsupported(`${x} formats as ${JSON.stringify(parts[1])}, but the model gives ${JSON.stringify(expected)}`);
       const entry = [parts[0], parts[2]];
-      const key = keyed ? pluralKey(spec, q) : q.negative ? '-' : '+';
+      if (omitsNumber(entry)) {
+        // For one value, or for a whole plural form.
+        if (!q.frac) key += '=' + q.int;
+      } else {
+        const expected = numberText(spec, q);
+        if (parts[1] !== expected) unsupported(`${x} formats as ${JSON.stringify(parts[1])}, but the model gives ${JSON.stringify(expected)}`);
+      }
       const target = spec.magnitudes[Math.min(q.patternMag, spec.magnitudes.length - 1)].affixes;
       const seen = target.get(key);
       const text = affixes => affixes.map(typed ? JSON.stringify : affixText).join('\u0000');
@@ -861,6 +920,8 @@ export function listPartsModel(spec, items) {
     if (index) literal(listMiddle(index === 1 ? spec.start : index === items.length - 1 ? spec.end : spec.middle, item));
     element(item);
   });
+  // (Tigrinya and Maori end every list with text of its own.)
+  if (items.length > 2) literal(spec.last);
   return parts;
 }
 
@@ -889,12 +950,13 @@ export function listFormatSpec(locales, options) {
     for (const [rule, trigger] of [['e', 'iq'], ['u', 'oq']]) if (at(trigger) !== latin) return [latin, at(trigger), rule];
     return [latin, latin, ''];
   };
-  const [before, , , after] = between(['Aq', 'Bq']);
-  const spec = { two: { before, after, middle: pattern(['Aq', 'Bq'], 1) }, start: pattern(['Aq', 'Bq', 'Cq', 'Dq'], 1),
+  const [before, , after] = between(['Aq', 'Bq']);
+  const spec = { last: between(['Aq', 'Bq', 'Cq']).at(-1), two: { before, after, middle: pattern(['Aq', 'Bq'], 1) },
+    start: pattern(['Aq', 'Bq', 'Cq', 'Dq'], 1),
     middle: pattern(['Aq', 'Bq', 'Cq', 'Dq'], 2), end: pattern(['Aq', 'Bq', 'Cq', 'Dq'], 3) };
   for (const items of [['Aq', 'Bq', 'Cq'], ['Aq', 'Bq', 'Cq', 'Dq']]) {
     const segments = between(items);
-    if (segments[0] || segments.at(-1)) unsupported(`the list ${JSON.stringify(items)} formats as ${JSON.stringify(format.format(items))}`);
+    if (segments[0] || segments.at(-1) !== spec.last) unsupported(`the list ${JSON.stringify(items)} formats as ${JSON.stringify(format.format(items))}`);
   }
   const words = ['', 'i', 'Ignacio', 'hi', 'Hi', 'hielo', 'hia', 'HIx', 'o', 'Oscar', 'hola', 'Ho', '8', '80', '11', '110', 'un',
     '\u05e9\u05dc\u05d5\u05dd', '1', ' x', 'é', 'Íñigo', 'ı', 'İ', 'apple', 'Ñ', '中文', '😀'];
@@ -910,7 +972,8 @@ export function listFormatSpec(locales, options) {
   }
   const middle = ([text, alternative, rule]) => [text, alternative, rule].join('\u0002');
   return { spec, resolved,
-    text: ['L1', spec.two.before, middle(spec.two.middle), spec.two.after, middle(spec.start), middle(spec.middle), middle(spec.end)].join('\u0001') };
+    text: ['L1', spec.two.before, middle(spec.two.middle), spec.two.after, middle(spec.start), middle(spec.middle), middle(spec.end),
+      spec.last].join('\u0001') };
 }
 
 // --- Display names ------------------------------------------------------------------------------
@@ -941,12 +1004,24 @@ export function displayNamesValueSpec(locales, options) {
     script: () => words(4, LETTERS, lower),
     currency: () => words(3, LETTERS, LETTERS),
     dateTimeField: () => DATE_TIME_FIELDS,
+    // (ICU names the calendars of its data, under their BCP 47 identifiers.)
+    calendar: () => [...new Set([...Intl.supportedValuesOf('calendar'), 'ethioaa', 'ethiopic-amete-alem', 'islamic', 'islamicc',
+      'islamic-rgsa'])],
   }[type];
   if (!codes) unsupported(`the names of ${type} codes known only at run time are unbounded; pass a literal code or a finite union of literal codes`);
   const entries = [];
   for (const code of codes()) {
     const name = none.of(code);
     if (name !== undefined) entries.push([code, name]);
+  }
+  // A currency ICU knows but has no name for here: in upper case it has none, and otherwise
+  // ICU's upper-cased code counts as one.
+  const unnamed = new Set();
+  if (type === 'currency') {
+    const named = new Set(entries.map(([code]) => code));
+    for (const code of [...Intl.supportedValuesOf('currency'), 'XXX']) {
+      if (!named.has(code) && none.of(code.toLowerCase()) === code) unnamed.add(code);
+    }
   }
   // The lookup's case rules (see above), checked on variants of the codes.
   const swap = code => [...code].map(c => c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase()).join('');
@@ -958,7 +1033,8 @@ export function displayNamesValueSpec(locales, options) {
       if (got !== want) unsupported(`the name of ${JSON.stringify(variant)} is ${JSON.stringify(got)}, unlike that of ${JSON.stringify(code)}`);
     }
   }
-  const text = ['D1', type, resolved.fallback, ...entries.map(entry => entry.join('\u0002'))].join('\u0001');
+  const text = ['D1', type, resolved.fallback, ...entries.map(entry => entry.join('\u0002')),
+    ...[...unnamed].map(code => code + '\u0002\u0003')].join('\u0001');
   return { text, resolved };
 }
 
@@ -987,39 +1063,41 @@ function splitLocale(locale) {
 // scripts/icu-check.mjs).
 const KSHA_TAILORED = new Set(['as', 'kok', 'mr', 'or']);
 
-// The default locales under which a collator or segmenter without a locale cannot be the
-// en-US one the program carries: the tags (matched by any leading part) whose collation is
-// tailored, or whose sentence breaks are. Node.js canonicalizes a host's tag (`tl` is `fil`),
-// so aliases of those languages are listed too.
-const exceptions = new Map();
-export function defaultExceptions(kind) {
-  if (!exceptions.has(kind)) {
-    const requests = entry => entry[''].split(';').map(request => request.split(',')[0] + ',' + request.split(',')[3]).join();
-    const root = requests(COLLATION['en-US']);
-    const tags = new Set(kind === 'Collator'
-      ? Object.keys(COLLATION).filter(tag => requests(COLLATION[tag]) !== root)
-      : Object.keys(SENTENCE_TAILORING));
-    const listed = tag => tag.split('-').some((_, i, parts) => tags.has(parts.slice(0, i + 1).join('-')));
-    const letters = 'abcdefghijklmnopqrstuvwxyz';
-    const alias = code => {
-      let canonical;
-      try {
-        [canonical] = Intl.getCanonicalLocales(code);
-      } catch {
-        return;
-      }
-      if (canonical !== code && listed(canonical)) tags.add(code);
-    };
-    for (const a of letters) {
-      for (const b of letters) {
-        alias(a + b);
-        for (const c of letters) alias(a + b + c);
-      }
-    }
-    // A tag whose leading part is already listed adds nothing.
-    exceptions.set(kind, [...tags].filter(tag => !tag.includes('-') || !listed(tag.slice(0, tag.lastIndexOf('-')))).join(' '));
+// Strings whose order shows a collation's tailoring: letters, digraphs and Han characters.
+let collationProbe;
+function probeStrings() {
+  if (collationProbe) return collationProbe;
+  const out = ['aa', 'ae', 'ch', 'cs', 'dz', 'dzs', 'gy', 'll', 'ly', 'ng', 'nj', 'ny', 'oe', 'rr', 'sz', 'ty', 'ue', 'zs', 'co-op', 'coop'];
+  const range = (from, to, step = 1) => {
+    for (let code = from; code <= to; code += step) out.push(String.fromCodePoint(code));
+  };
+  range(0x20, 0x24f);
+  range(0x370, 0x6ff);
+  range(0x900, 0x11ff);
+  range(0x1780, 0x17ff);
+  range(0x3040, 0x30ff);
+  range(0x3105, 0x312f);
+  range(0x4e00, 0x9fff, 7);
+  range(0xac00, 0xd7a3, 97);
+  return collationProbe = out;
+}
+
+// The locale whose ICU4X data collates as Node.js's collator of `base` does: `base` itself, or
+// for a locale without data of its own (zh-TW, sr-RS), its language (and script) where Node.js
+// orders the probe strings alike.
+const dataLocales = new Map();
+function collationLocale(base, collation) {
+  if (COLLATION[base]?.[collation] !== undefined) return base;
+  const key = base + '|' + collation;
+  if (!dataLocales.has(key)) {
+    const { language, script } = new Intl.Locale(base).maximize();
+    const extension = collation ? `-u-co-${collation}` : '';
+    const order = tag => [...probeStrings()].sort(new Intl.Collator(tag + extension).compare).join('\u0000');
+    const wanted = order(base);
+    dataLocales.set(key, [`${language}-${script}`, language].find(candidate =>
+      COLLATION[candidate]?.[collation] !== undefined && order(candidate) === wanted));
   }
-  return exceptions.get(kind);
+  return dataLocales.get(key);
 }
 
 // `new Intl.Collator(locales, options)` (and `localeCompare(that, locales, options)`).
@@ -1036,11 +1114,14 @@ export function collatorSpec(locales, options) {
     unsupported('ICU4X does not apply this language\'s tailoring of the conjunct ksha (क्ष, ক্ষ, କ୍ଷ), '
       + 'which Node.js\'s ICU sorts after the other consonant clusters; ICU4X leaves it where the root collation puts it');
   }
+  if (keywords.va === 'posix' || resolved.locale.includes('-va-posix')) {
+    unsupported('the POSIX collation of en-US-u-va-posix is not supported: ICU4X has no data for it');
+  }
   const collation = keywords.co ?? '';
   if (collation === 'emoji') unsupported('the emoji collation is not supported: ICU4X orders emoji sequences differently from Node.js\'s ICU');
-  const requests = COLLATION[base]?.[collation];
-  if (requests === undefined) unsupported(`there is no collation data for ${resolved.locale}`);
-  const text = [base, collation, resolved.caseFirst, resolved.sensitivity, resolved.numeric ? 1 : 0, requests].join('|');
+  const data = collationLocale(base, collation);
+  if (data === undefined) unsupported(`there is no collation data for ${resolved.locale}`);
+  const text = [data, collation, resolved.caseFirst, resolved.sensitivity, resolved.numeric ? 1 : 0, COLLATION[data][collation]].join('|');
   return { text, resolved };
 }
 
@@ -1052,9 +1133,10 @@ export function segmenterSpec(locales, options) {
   const { base } = splitLocale(resolved.locale);
   if (resolved.granularity === 'word') {
     const posix = new Intl.Segmenter(resolved.locale, { granularity: 'word' }).segment('a.b').containing(0).segment === 'a';
-    return { text: ['word', base, posix ? 'posix' : ''].join('|'), resolved };
+    // (The locale of a grapheme or word segmenter's spec is not read.)
+    return { text: ['word', 'und', posix ? 'posix' : ''].join('|'), resolved };
   }
-  if (resolved.granularity === 'grapheme') return { text: ['grapheme', base, GRAPHEME].join('|'), resolved };
+  if (resolved.granularity === 'grapheme') return { text: ['grapheme', 'und', GRAPHEME].join('|'), resolved };
   const tailoring = SENTENCE_TAILORING[new Intl.Locale(base).language];
   const requests = tailoring === undefined ? SENTENCE : `${SENTENCE};11,*,,${tailoring}`;
   return { text: ['sentence', base, requests].join('|'), resolved };

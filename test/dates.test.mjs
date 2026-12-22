@@ -849,9 +849,9 @@ export function run(): string {
 }`, [{ TZ: 'UTC' }]);
 });
 
-// Without a locale (omitted, undefined or []) the methods use the host's default locale. The
-// program is compiled for en-US and stops on another default, which only Unix can show here
-// (Windows reads the user locale, not the environment).
+// Without a locale (omitted, undefined or []) the methods use the host's default locale, one of
+// every locale the program carries. Only Unix can change it here (Windows reads the user
+// locale, not the environment).
 const DEFAULT_LOCALE = `
 export function defaults(): string {
   const out: string[] = [];
@@ -866,14 +866,11 @@ export function defaults(): string {
 }`;
 
 test('Date locale methods without a locale use the default locale', async t => {
-  const space = await matchesNodeIn(t, DEFAULT_LOCALE, [{ TZ: 'UTC', LANG: 'en_US.UTF-8', LC_ALL: undefined, LC_MESSAGES: undefined },
+  await matchesNodeIn(t, DEFAULT_LOCALE, [{ TZ: 'UTC', LANG: 'en_US.UTF-8', LC_ALL: undefined, LC_MESSAGES: undefined },
     { TZ: 'America/New_York', LANG: 'C.UTF-8', LC_ALL: undefined, LC_MESSAGES: undefined },
-    { TZ: 'Asia/Kolkata', LANG: undefined, LC_ALL: 'en', LC_MESSAGES: undefined }]);
-  if (process.platform === 'win32') return;
-  const [run] = runRust(space.read('generated.rs'), dependencies(space), ['defaults'], space.root,
-    [{ TZ: 'UTC', LC_ALL: 'de_DE.UTF-8' }]);
-  assert.notEqual(run.status, 0);
-  assert.match(run.stderr, /compiled for the en-US default locale, but the host's default locale is "de-DE"/u);
+    { TZ: 'Asia/Kolkata', LANG: undefined, LC_ALL: 'en', LC_MESSAGES: undefined },
+    { TZ: 'Europe/Berlin', LANG: undefined, LC_ALL: 'de_DE.UTF-8', LC_MESSAGES: undefined },
+    { TZ: 'Asia/Tokyo', LANG: undefined, LC_ALL: 'ja_JP.UTF-8', LC_MESSAGES: undefined }]);
 });
 
 // Intl.DateTimeFormat's format is the Date locale format of the same arguments, with
@@ -921,9 +918,8 @@ test('Date operations requiring other locales or options fail at conversion', as
   await rejects(t, [
     ['invalid numbering system', 'export function f(d: Date): string { return d.toLocaleDateString("en", { numberingSystem: "bad_tag" }); }', /Invalid Date locale options/u],
     ['unavailable locale', 'export function f(d: Date): string { return d.toLocaleString(["zz-ZZ"]); }', /Unsupported Date locale/u],
-    ['null locale', 'export function f(d: Date): string { return d.toLocaleString(null as unknown as string); }', /literal locale/u],
+    ['null locale', 'export function f(d: Date): string { return d.toLocaleString(null as unknown as string); }', /locales chosen at run time are a string/u],
     ['invalid later tag', 'export function f(d: Date): string { return d.toLocaleString(["en", "bad_tag"]); }', /Invalid Date locale/u],
-    ['dynamic list', 'export function f(d: Date, l: string): string { return d.toLocaleString(["de", l]); }', /literal locale/u],
     ['missing fallback', 'export function f(d: Date, l: "de" | "zz-ZZ"): string { return d.toLocaleString(l); }', /available fallback/u],
     ['unknown zone', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "Asia/Unknown" }); }', /Invalid Date locale options/u],
     ['invalid offset', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "+24:00" }); }', /Invalid Date locale options/u],
