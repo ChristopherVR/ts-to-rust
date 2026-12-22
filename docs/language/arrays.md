@@ -14,7 +14,7 @@ Arrays (`T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`) of supported valu
 - A function that changes a parameter (with `push`, a keyed write, or by passing it on to such a function) takes `&mut`, found by a fixpoint over the call graph; callers must pass a local.
 - Exported functions copy their inputs in.
 
-JavaScript reference identity must never become observable with copies: where a program aliases an array it changes (or compares arrays with `===`), arrays of that kind become [shared handles](sharing.md) instead, and changing an array while `for...of` iterates it fails at conversion. A result `a ?? b` or `t ? a : b` of two fresh arrays (literals, call results, copies) is itself fresh.
+JavaScript reference identity must never become observable with copies: where a program aliases an array it changes (or compares arrays with `===`), arrays of that kind become [shared handles](sharing.md) instead, and so does an array changed while `for...of` or a callback method iterates it, which is then [read live](sharing.md#representation) as JavaScript reads it. A result `a ?? b` or `t ? a : b` of two fresh arrays (literals, call results, copies) is itself fresh.
 
 - A `let` array, typed array, dictionary, `Map` or `Set` assigned again (`chunk = new Uint8Array(n)`) takes the new value whole: a fresh value, or a local at its last use. Assigning one that an alias, a view (`subarray`), a closure or a `for...of` loop still refers to fails at conversion (in JavaScript they would keep the old value).
 - A collection `let` declared without a value (`let co: Uint16Array;`) is assigned before every read, as the checker requires.

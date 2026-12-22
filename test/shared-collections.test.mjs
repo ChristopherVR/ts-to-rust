@@ -1051,7 +1051,5 @@ test('callback methods that cannot read a changing shared array live fail closed
       /map of a shared array its callback may change cannot read it live/u],
     ['find', 'export function f(): string { const a = [1, 2]; const b = a; return String(a.find((x) => { b.pop(); return x > 5; })); }',
       /find of a shared array its callback may change cannot read it live/u],
-    ['whole Map entries', 'export function f(): string { const m = new Map<string, number>([["a", 1]]); const n = m; const log: string[] = []; for (const e of m) { log.push(e[0]); n.set(e[0] + "x", 1); } return log.join(); }',
-      /this form cannot read it live/u],
   ]);
 });

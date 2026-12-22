@@ -6985,7 +6985,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || !ts.isCallExpression(parent.parent) || parent.parent.expression !== parent || q(parent.parent)) return undefined;
     const method = parent.name.text;
     const call = parent.parent;
-    if (['keys', 'values', 'entries'].includes(method) && !call.arguments.length && (array || keyed && !setOf(member.type) || method !== 'entries')) {
+    if (['keys', 'values', 'entries'].includes(method) && !call.arguments.length && (array || keyed)) {
       return loopOf(call);
     }
     if (array && ['forEach', 'filter', 'some', 'every', 'reduce', 'reduceRight', 'flatMap'].includes(method)) return call;
@@ -11021,7 +11021,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!local || local.type !== type || (local.parameter && !local.changes) || borrowedElement(local, symbol)) {
       failShared(argument, shareableKind(type), 'a function value that changes this array needs a local (or a parameter it may change)');
     }
-    if (iterating.has(symbol)) fail(argument, 'an array cannot change while for...of iterates it');
+    if (iterating.has(symbol)) failShared(argument, shareableKind(type), 'an array cannot change while for...of iterates it');
     node.arguments.forEach((other, position) => {
       if (position === index) return;
       (function scan(child) {
@@ -11193,7 +11193,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!local || local.type !== type && !narrowed || (local.parameter && !local.changes) || borrowedElement(local, symbol)) {
           failShared(argument, shareableKind(type), 'a function that changes this array or dictionary needs a local (or a parameter it may change)');
         }
-        if (iterating.has(symbol)) fail(argument, keyOf(type) ? 'a Map or Set cannot change while it is iterated'
+        if (iterating.has(symbol)) failShared(argument, shareableKind(type), keyOf(type) ? 'a Map or Set cannot change while it is iterated'
           : 'an array cannot change while for...of iterates it');
         argNodes.forEach(other => {
           if (other === argument) return;
@@ -11987,7 +11987,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (local.parameter && !local.changes) fail(receiver, `a borrowed ${kind} cannot change; copy it into a local first`);
       if (iterating.has(symbol)) {
-        fail(receiver, `a ${kind} cannot change while it is iterated; iterate a copy such as [...${kind === 'Map' ? 'map.keys()' : 'set'}]`);
+        failShared(receiver, shareableKind(local.type), `a ${kind} cannot change while it is iterated; iterate a copy such as [...${kind === 'Map' ? 'map.keys()' : 'set'}]`);
       }
     }
     const key = keyOf(local.type);
@@ -12026,8 +12026,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (params && part === 'entries' && ts.isVariableDeclarationList(node.initializer)
         && ts.isIdentifier(node.initializer.declarations[0].name)) return undefined;
     if (setOf(type)) {
-      // `set.entries()`: `[value, value]` tuples, through an entries() iterator.
-      if (part === 'entries' && source !== stripParens(node.expression)) return undefined;
+      // `set.entries()`: `[value, value]` tuples, through an entries() iterator, or read live
+      // when the loop may change the set.
+      if (part === 'entries' && source !== stripParens(node.expression)) {
+        const list = node.initializer;
+        if (!ts.isVariableDeclarationList(list) || list.declarations.length !== 1 || !ts.isIdentifier(list.declarations[0].name)
+            || (list.flags & ts.NodeFlags.BlockScoped) !== ts.NodeFlags.Const) return undefined;
+        const input = expression(source, locals);
+        if (!liveLoops.has(node)) {
+          // A set the loop changes is shared, so that it is read live (an owned one is copied).
+          if (changesSet(node.statement, source)) failShared(node.expression, shareableKind(input.type), 'a set the loop changes is read live');
+          return undefined;
+        }
+        const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
+        return [livePairLoop(node, input, type, list.declarations[0].name, statements, new Map(locals), result)];
+      }
       part = 'keys';
     }
     const list = node.initializer;
@@ -12066,6 +12079,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (iterated) iterating.add(iterated);
     try {
       const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
+      if (wholePair && liveLoops.has(node) && !hostPairs) return [livePairLoop(node, input, type, binding, statements, bodyScope, result)];
       if (wholePair) {
         const iterator = generators.collectionInput(input, source, true);
         const pair = bindLocal(binding, { type: yieldedOf(iterator.type), mutable: false }, bodyScope);
@@ -12090,6 +12104,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     } finally {
       if (iterated) iterating.delete(iterated);
     }
+  }
+
+  // Whether a statement calls `add`, `delete` or `clear` of the set `source` names.
+  function changesSet(statement, source) {
+    if (!ts.isIdentifier(source)) return false;
+    const symbol = checker.getSymbolAtLocation(source);
+    return (function scan(node) {
+      return ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+        && ['add', 'delete', 'clear'].includes(node.expression.name.text) && ts.isIdentifier(node.expression.expression)
+        && checker.getSymbolAtLocation(node.expression.expression) === symbol || Boolean(ts.forEachChild(node, scan));
+    })(statement);
+  }
+
+  // `for (const pair of map)` (or `set.entries()`) whose body may change the shared collection:
+  // each step reads the next entry through a cursor, and the body gets it as a fresh pair.
+  function livePairLoop(node, input, type, binding, statements, bodyScope, result) {
+    const types = [keyOf(type), mapOf(type)?.[1] ?? keyOf(type)];
+    const pairType = tupleFromFields(types.map((held, index) => ({ name: '_' + index, type: held })));
+    if (!pairType) fail(binding, 'this collection\'s entries cannot be bound to one name');
+    const names = ['__tsr_key' + forOfEntries++, '__tsr_value' + forOfEntries++];
+    const pair = bindLocal(binding, { type: pairType, mutable: false }, bodyScope);
+    const live = liveLoops.get(node);
+    liveLoops.delete(node);
+    const body = lowerList(statements, bodyScope, result, true);
+    generators.checkSuspendedLoop(node, input.ir);
+    const fields = (setOf(type) ? [names[0], names[0]] : names).map(name => ({ kind: 'variable', name }));
+    return { kind: 'forofmap', input: consumeShared(live).ir, live: true, key: names[0], ...(setOf(type) ? {} : { value: names[1] }),
+      body: [{ kind: 'let', name: pair.name, type: pairType, mutable: false, value: { kind: 'recordliteral', type: pairType, fields } }, ...body] };
   }
 
   // `map.forEach((value, key) => ...)` and `set.forEach(value => ...)`.
@@ -12368,7 +12410,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       // (A parameter that may hold holes is lent by its callers: src/holes.mjs.)
       if ((local.parameter && !(local.holes && local.changes)) || local.loopBorrow) failShared(receiver, shareableKind(local.type), 'only a local array the function owns can be sorted in place');
-      if (iterating.has(symbol)) fail(node, 'an array cannot change while for...of iterates it');
+      if (iterating.has(symbol)) failShared(node, shareableKind(local?.type), 'an array cannot change while for...of iterates it');
       for (const arg of node.arguments) {
         (function scan(child) {
           if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
@@ -14293,7 +14335,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const symbol = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver);
       const local = symbol && locals.get(symbol);
       if (local && elementOf(local.type) && !local.loopBorrow && (!local.parameter || local.changes)) {
-        if (iterating.has(symbol)) fail(node, 'an array cannot change while for...of iterates it');
+        if (iterating.has(symbol)) failShared(node, shareableKind(local?.type), 'an array cannot change while for...of iterates it');
         return { type: 'f64', ir: { kind: 'arraypush', name: local.name, items: arrayElements(node.arguments, local.type, locals) } };
       }
     }
@@ -14301,7 +14343,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // undefined), the holes after it moving down with the elements.
     const holeyShift = name === 'shift' && !node.arguments.length && holes.holeyInput(target.expression, locals);
     if (holeyShift && (!holeyShift.parameter || holeyShift.changes)) {
-      if (iterating.has(checker.getSymbolAtLocation(stripParens(target.expression)))) fail(node, 'an array cannot change while for...of iterates it');
+      if (iterating.has(checker.getSymbolAtLocation(stripParens(target.expression)))) failShared(node, shareableKind(holeyShift.type), 'an array cannot change while for...of iterates it');
       const removed = { kind: 'arraysplice', name: holeyShift.name, start: numberIr('f64', '0'), count: numberIr('f64', '1'), items: [] };
       return { type: elementRead(holeyShift.type), ir: { kind: 'arrayat', input: removed, index: numberIr('f64', '0') } };
     }
@@ -14313,7 +14355,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!local || !elementOf(local.type) || local.loopBorrow || (local.parameter && !local.changes)) {
         failShared(node, changedHeld(node), 'pop requires a local array or an array parameter the function changes');
       }
-      if (iterating.has(symbol)) fail(node, 'an array cannot change while for...of iterates it');
+      if (iterating.has(symbol)) failShared(node, shareableKind(local?.type), 'an array cannot change while for...of iterates it');
       return { type: elementRead(local.type), ir: { kind: 'arraypop', name: local.name } };
     }
     if (elementOf(receiverType) && name === 'splice') {
@@ -14326,7 +14368,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!local || !elementOf(local.type) || local.loopBorrow || (local.parameter && !local.changes)) {
         failShared(node, changedHeld(node), 'splice requires a local array or an array parameter the function changes');
       }
-      if (iterating.has(symbol)) fail(node, 'an array cannot change while for...of iterates it');
+      if (iterating.has(symbol)) failShared(node, shareableKind(local?.type), 'an array cannot change while for...of iterates it');
       if (node.arguments.slice(0, 2).some(ts.isSpreadElement)) fail(node, 'splice requires explicit positions before spread insertions');
       const position = (arg, what) => {
         const value = expression(arg, locals);
@@ -20653,7 +20695,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (const [other, binding] of locals) {
       if (binding === local && other !== symbol) fail(left, 'an array with an alias cannot be assigned again (the alias would keep the old value in JavaScript)');
     }
-    if (iterating.has(symbol)) fail(left, 'an array cannot be assigned again while for...of iterates it');
+    if (iterating.has(symbol)) failShared(left, shareableKind(local.type), 'an array cannot be assigned again while for...of iterates it');
     (function scan(node) {
       if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol) {
         for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
@@ -20973,7 +21015,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (borrowedElement(local, symbol)) {
           failShared(receiver, shareableKind(local.type), 'push: an array read from another value cannot change (JavaScript would share it)');
         }
-        if (iterating.has(symbol)) fail(update, 'an array cannot change while for...of iterates it');
+        if (iterating.has(symbol)) failShared(update, shareableKind(local.type), 'an array cannot change while for...of iterates it');
         if (update.arguments.length > 1 || update.arguments.some(ts.isSpreadElement)) {
           const items = arrayElements(update.arguments, local.type, locals);
           return [{ kind: 'expr', value: { kind: 'arraypush', name: local.name, items } }];
@@ -21243,7 +21285,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (local.parameter && !local.changes) failShared(receiver, shareableKind(local.type), `${what}: a borrowed parameter cannot change; copy it into a local first`);
     const target = byteAlias(receiver);
     if (iterating.has(symbol) || target && iterating.has(checker.getSymbolAtLocation(target))) {
-      fail(receiver, `${what}: an array cannot change while for...of iterates it`);
+      failShared(receiver, shareableKind(local.type), `${what}: an array cannot change while for...of iterates it`);
     }
     return { local, symbol: target ? checker.getSymbolAtLocation(target) : symbol };
   }

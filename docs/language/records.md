@@ -123,7 +123,7 @@ so nothing can observe that JavaScript changed the stored array itself.
 
 ### Not supported
 
-Changing a collection while it is iterated and keys that are records, arrays or other objects without a class fail at conversion. Printing a Map or Set whose keys are classes fails too (Node.js prints `[class Dog]`). Stored [iterators](generators.md) require a collection that stays unchanged. A Map or Set type with an unsupported key or value names it in the error.
+A collection a loop or callback changes while iterating it is a [shared handle](sharing.md#representation), read live as JavaScript reads it. Keys that are records, arrays or other objects without a class fail at conversion. Printing a Map or Set whose keys are classes fails too (Node.js prints `[class Dog]`). Stored [iterators](generators.md) require a collection that stays unchanged. A Map or Set type with an unsupported key or value names it in the error.
 
 ## Weak collections and references
 
