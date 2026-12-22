@@ -51,6 +51,7 @@ import { createIntlStatic } from './intl-static.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
 import { createStringMethods } from './string-methods.mjs';
 import { createMixedLogical } from './mixed-logical.mjs';
+import { createReadOnlyUnknown } from './readonly-unknown.mjs';
 import { IntlUnsupported, collatorSpec, defaultExceptions, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
 
 // Node.js prints an Error with its stack trace: the absolute path of the `.ts` file where it runs,
@@ -989,6 +990,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const mutatedParams = keyed();
   // Optional chains (see below): links read as plain accesses, and `?.` of a link that is not.
   const plainLinks = new Set();
+  // Arguments to `unknown` parameters their function only reads (src/readonly-unknown.mjs).
+  const readOnlyUnknown = createReadOnlyUnknown({ checker, builtin });
   const chainValues = new Map();
   // `||`, `&&` and `??` of operands of different kinds (src/mixed-logical.mjs).
   const mixedLogical = createMixedLogical({ checker, definedOf, nullishOf, chainValues, stripParens,
@@ -5356,7 +5359,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // A dynamic value TypeScript types as a record (a view) is passed as the dynamic value.
         unknownTypes[index] = (dynamic.isDynamicNode(argument) ? DYN : undefined) ?? valueType(checker.getTypeAtLocation(argument));
         // A record passed as `unknown` becomes a dynamic object (the function reads it as one).
-        if (holdsRecords(unknownTypes[index])) unknownTypes[index] = DYN;
+        // (One that only serializes or prints it takes the record itself.)
+        // (Not a literal, which is a dynamic value from the start, nor an array.)
+        if (holdsRecords(unknownTypes[index]) && !(recordOf(unknownTypes[index]) && !ts.isObjectLiteralExpression(stripParens(argument))
+            && readOnlyUnknown.staticParameter(parameter))) unknownTypes[index] = DYN;
         if (!unknownTypes[index]) fail(argument, 'unsupported argument type: ' + typeName(checker.getTypeAtLocation(argument)));
         return;
       }
@@ -10844,6 +10850,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (table && sharedRecordOf(value.type)) shareIndexedLiteral(bare);
     if (!holdsRecords(value.type)) return undefined;
     const shape = boxedShape(value.type, checker.getTypeAtLocation(node), node, table);
+    // A function that only reads what it is given gets a copy while the record stays in use.
+    if (!table && readOnlyUnknown.readOnlyArgumentOf(bare)) {
+      // (A copy of an array, which the dynamic array takes.)
+      const held = elementOf(value.type) && value.ir.kind === 'variable'
+        ? { kind: 'arrayconcat', type: value.type, parts: [value.ir] } : value.ir;
+      return { type: DYN, ir: { kind: 'dyn', op: 'box', args: [held], shape, ...(shape.null ? { null: true } : {}) } };
+    }
     if (elementOf(value.type)) value = owned(value, node);
     else if (value.ir.kind === 'variable') movedRecord(bare, node, table);
     else if (!ts.isObjectLiteralExpression(bare) && !ts.isCallExpression(bare) && !ts.isNewExpression(bare)) {
