@@ -14,6 +14,7 @@ import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { findEarlyUses } from './early-uses.mjs';
+import { checkStackReads } from './error-stack.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
@@ -5882,6 +5883,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail(topLevelCode[0], 'unsupported top-level syntax or module side effect: the modules cannot load at compile time: ' + loaded.error);
     }
   }
+  checkStackReads({ modules: modules.keys(), checker, isDefaultLibrary, fail });
   // Initializers that may use a binding before its declaration has run (src/early-uses.mjs). When
   // the program goes on after such a use, module data takes the values the loading leaves.
   let loadsEarly = false;

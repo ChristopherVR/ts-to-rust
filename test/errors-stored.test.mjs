@@ -168,3 +168,23 @@ export function g(op: () => number): string {
   return text;
 }`, /./u],
 ]));
+
+// Node.js builds a stack from paths, line numbers and its own frames: no read gives another value.
+test('reading an Error stack fails at conversion', t => rejects(t, [
+  ['a property', `export function g(): string { const e = new Error('x'); return e.stack ?? ''; }`, /stack is unsupported/u],
+  ['an element', `export function g(): string { const e = new TypeError('x'); return typeof e['stack']; }`, /stack is unsupported/u],
+  ['a destructuring', `export function g(): string { const { stack } = new Error('x'); return typeof stack; }`, /stack is unsupported/u],
+  ['a narrowed catch binding', `export function g(): string {
+    try { throw new Error('x'); } catch (e) { return e instanceof Error ? typeof e.stack : ''; }
+  }`, /stack is unsupported/u],
+  ['a catch binding typed any', `export function g(): string {
+    try { throw new Error('x'); } catch (e: any) { return typeof e.stack; }
+  }`, /stack is unsupported/u],
+]));
+
+test('a class may declare its own stack property', async t => {
+  await compareStrings(t, `
+class Queue { stack: number[] = [1, 2]; }
+export function run(): string { const q = new Queue(); q.stack.push(3); return q.stack.join(); }
+`, ['run']);
+});

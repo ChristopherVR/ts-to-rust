@@ -607,7 +607,7 @@ test('uses of try/catch that cannot be compiled exactly fail closed', t => {
   const { write, compile } = workspace(t);
   const thrower = 'function f(n: number): number { if (n) throw new Error("x"); return n; }\n';
   for (const [source, message] of [
-    ['export function g(): string { try { f(1); } catch (e) { return (e as Error).stack ?? ""; } return ""; }', /message and name/u],
+    ['export function g(): string { try { f(1); } catch (e) { return (e as Error).stack ?? ""; } return ""; }', /reading an Error's stack is unsupported/u],
     ['export function g(): string { try { f(1); } catch ({ message = "none" }: any) { return String(message); } return ""; }', /destructuring/u],
     ['export function g(xs: number[]): number { try { return f(xs[0]!); } catch { return 0; } }', /non-null assertion/u],
     ['function h(x: unknown[]): number { return x.length; }\nexport function g(): number { try { return f(1); } catch (e) { return h([e]); } }', /caught error can only be used/u],
