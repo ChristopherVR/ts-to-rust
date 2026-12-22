@@ -165,4 +165,4 @@ export function lookup(useTag: boolean): string {
 
 **Symbol lifetime differs from object lifetime.** Compiled code keeps symbol IDs valid for the entire program. A symbol reference continues to return the symbol across jobs. Entries keyed by symbols keep their values until deletion or until the collection is dropped. A registry never schedules cleanup for a symbol target, so its held value remains until unregistration or until the registry is dropped. Node may collect fresh symbols once they become unreachable.
 
-Unsupported cases include a `WeakRef<object>` (`deref()` would have no concrete type), tuples and unions of unrelated object types as keys, held values that are collections, symbol keys built from entries that are not an array literal, and `register` used as a value.
+Unsupported cases include a `WeakRef<object>` (`deref()` would have no concrete type), tuples and unions of unrelated object types as keys, held values that are typed arrays (other collections a registry holds become [shared](sharing.md)), symbol keys built from entries that are not an array literal, and `register` used as a value.

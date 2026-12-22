@@ -120,3 +120,37 @@ test('a spread that would copy a field the type leaves out is refused', t => rej
   ['a private field', `class A { private secret = 1; open = 2; get s() { return this.secret; } }
 export function f(): string { return JSON.stringify({ ...new A() }); }`, /copies the field secret/u],
 ]));
+
+test('assignments used as values keep the object and the type assigned', t => compareStrings(t, `
+function take(v: number) { return v + 1; }
+export function assigned(): string {
+  let x: number | undefined;
+  let s: string | null = null;
+  const a = take(x = 2);
+  const b = (s = 'q').length;
+  const m = new Map<string, Set<string>>();
+  let set = m.get('k');
+  if (!set) m.set('k', set = new Set());
+  set.add('z');
+  return [a, b, x, s, [...m.get('k')!].join()].join();
+}
+`, ['assigned']));
+
+test('a registry can hold an array the program keeps', t => compareStrings(t, `
+class Widget { constructor(public id: number) {} }
+export function registered(): string {
+  const names = ['a'];
+  const registry = new FinalizationRegistry<string[]>(held => { held.push('x'); });
+  const widget = new Widget(1);
+  registry.register(widget, names, widget);
+  names.push('b');
+  const removed = registry.unregister(widget);
+  const silent = new FinalizationRegistry<number[]>(() => {});
+  silent.register(widget, [1]);
+  const maps = new FinalizationRegistry<Map<string, number>>(held => { held.set('k', 1); });
+  const map = new Map<string, number>();
+  maps.register(widget, map);
+  map.set('a', 2);
+  return [names.join(), removed, widget.id, map.size].join();
+}
+`, ['registered']));

@@ -241,10 +241,16 @@ impl Emitter<'_> {
                 }
                 // The cleanup runs as a host task: an exception it throws is uncaught.
                 let cleanup = self.fresh_local_name("__tsr_cleanup", scope);
+                // A handle is lent to the callback.
+                let passed = if held.is_class() || held.record_name().is_some() {
+                    "&held"
+                } else {
+                    "held"
+                };
                 (
                     ty,
                     format!(
-                        "{{ let {cleanup} = {}; {module}::Registry::new(move |held| {{ let {cleanup} = &{cleanup}; if let ::core::result::Result::Err(error) = ({cleanup}.0)(held) {{ ::std::panic!(\"Uncaught {{error}}\") }} }}) }}",
+                        "{{ let {cleanup} = {}; {module}::Registry::new(move |held| {{ let {cleanup} = &{cleanup}; if let ::core::result::Result::Err(error) = ({cleanup}.0)({passed}) {{ ::std::panic!(\"Uncaught {{error}}\") }} }}) }}",
                         callback.rust
                     ),
                 )

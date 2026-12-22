@@ -452,8 +452,6 @@ export function built(): string {
 test('weak collections outside the exact subset fail at conversion', async t => {
   const NODE = 'class Node { name = ""; }\n';
   await rejects(t, [
-    ['a collection held value', 'export function f(n: Node): void { const r = new FinalizationRegistry<number[]>(() => {}); r.register(n, [1]); }',
-      /FinalizationRegistry held values cannot be arrays, Maps, Sets, dictionaries or typed arrays/u],
     ['a WeakRef to object', 'export function f(n: Node): boolean { const r = new WeakRef<object>(n); return r.deref() !== undefined; }',
       /a WeakRef target must be a class instance or an object type, not object/u],
     ['a dynamic value as a key', 'const m = new WeakMap<object, number>();\nfunction g(o: object | undefined): boolean { return o ? m.has(o) : false; }\n'

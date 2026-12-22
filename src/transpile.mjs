@@ -9491,7 +9491,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (local && local.cell && !hasFn(local.type)) {
         // A local shared with closures: the cell takes the value.
         const value = coerce(owned(expression(node.right, locals), node.right), local.type, node.right);
-        return { type: local.type, ir: { kind: 'assignvalue', name: local.name, value, cell: true } };
+        return assignedValue(node, { type: local.type, ir: { kind: 'assignvalue', name: local.name, value, cell: true } });
       }
       // (An operand of a comma expression other than the last, holding a new value: its value
       // is not used, and nothing else holds it.)
@@ -9509,10 +9509,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (local && local.mutable && !local.closure && !hasFn(local.type) && (!collection || discarded || readOnlyUse(node))) {
         const value = coerce(owned(expression(node.right, locals), node.right), local.type, node.right);
-        return { type: local.type, ir: { kind: 'assignvalue', name: local.name, value } };
+        return assignedValue(node, { type: local.type, ir: { kind: 'assignvalue', name: local.name, value } });
       }
       if (collection) {
-        fail(node, 'an array, dictionary, Map or Set assigned as a value is only read in place (its length, an element, a test against undefined): JavaScript keeps one object');
+        // (Passed on or kept, it must be the one object: a shared handle.)
+        failShared(node, shareableKind(definedOf(local.type) ?? local.type), 'an array, dictionary, Map or Set assigned as a value is only read in place (its length, an element, a test against undefined): JavaScript keeps one object');
       }
       fail(node, 'an assignment used as a value needs a mutable local that holds no function');
     }
@@ -15863,6 +15864,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         `unsupported WeakMap value type: ${typeName(value)} (a collection value must be readonly all the way down or one the map can share)`);
     }
     if (value) {
+      // As for WeakMap values: a collection held by the registry is shared with it.
+      const plain = ownedType(value);
+      failShared(node, plain && !hasFn(plain) ? shareableKind(plain) : undefined,
+        `unsupported FinalizationRegistry held type: ${typeName(value)}`);
       fail(node, `FinalizationRegistry held values cannot be arrays, Maps, Sets, dictionaries or typed arrays `
         + `(JavaScript would share them): ${typeName(value)}`);
     }
@@ -27694,6 +27699,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (current.synthetic || current.ctor) return current;
     }
     return undefined;
+  }
+
+  // The value of `x = v` is `v`: present where TypeScript says so, though `x` may be empty.
+  function assignedValue(node, held) {
+    return definedOf(held.type) && !mayBeEmpty(checker.getTypeAtLocation(node))
+      ? { type: definedOf(held.type), ir: { kind: 'unwrap', value: held.ir } } : held;
   }
 
   // The class member a property access names: a field, static field, method or accessor.
