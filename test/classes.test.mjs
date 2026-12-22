@@ -601,7 +601,6 @@ test('classes fail closed where Rust would differ from JavaScript', t => {
     ['class Bag extends Uint8Array {}\nexport function f(): number { return 1; }', /subclassing the built-in Uint8Array is unsupported/u],
     ['class D { [key: string]: number; }\nexport function f(): number { return 1; }', /only numeric index signatures are supported on classes/u],
     ['class D { [i: number]: number; }\nexport function f(): number { return 1; }', /an index signature type must include undefined/u],
-    ['function keep(a: A): number { return 1; }\nclass A { x = 0; constructor() { keep(this); } }\nclass B extends A {}\nexport function f(): number { return new B().x; }', /a base class constructor runs before the object exists/u],
     ['function keep(a: A): number { return 1; }\nclass A { x: number; constructor() { keep(this); this.x = 1; } }\nexport function f(): number { return new A().x; }', /uses `this` before field x is assigned/u],
     [counter + 'export function f(): number { const c = new Counter(); c.add(1); for (const n of c.items) c.add(n); return c.items.length; }', /may change that field in place/u],
     // Returning or storing a collection field shares it (test/shared-collections.test.mjs).

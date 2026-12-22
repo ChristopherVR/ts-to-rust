@@ -22,6 +22,7 @@ import { staleNarrowing } from './stale-narrowing.mjs';
 import { rewriteStaticThis } from './static-this.mjs';
 import { rewriteComputedMembers } from './computed-members.mjs';
 import { placeholderFunction, thisArrow } from './constructor-closures.mjs';
+import { seesNoneOf } from './early-object.mjs';
 import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
@@ -27976,10 +27977,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (!cls.base) {
         initializeFields(cls, body, scope);
-        constructorStatements(statements, scope, body, leaf);
+        constructorStatements(statements, scope, body, leaf, cls);
         return;
       }
-      constructorStatements(statements.slice(0, superIndex), scope, body, false);
+      constructorStatements(statements.slice(0, superIndex), scope, body, false, cls);
       const call = stripParens(statements[superIndex].expression);
       if (call.arguments.some(ts.isSpreadElement)) fail(call, 'spread arguments are unsupported');
       const superArgs = call.arguments.map(arg => expression(arg, scope));
@@ -27987,7 +27988,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       constructLevel(cls.base, superArgs, call.arguments, call, body, scope);
       currentFunction = ctor;
       initializeFields(cls, body, scope);
-      constructorStatements(statements.slice(superIndex + 1), scope, body, leaf);
+      // A base constructor made the object: its placeholders for this class's fields are
+      // replaced before anything can read them.
+      if (ctorState.early) {
+        const pending = cls.fields.filter(field => !definedOf(field.type) && !ctorState.assigned.has(field));
+        if (pending.length) provePending(statements.slice(superIndex + 1), pending, ctor);
+      }
+      constructorStatements(statements.slice(superIndex + 1), scope, body, leaf, cls);
     } finally {
       superArgumentCount = savedCount;
       currentFunction = savedFunction;
@@ -28018,7 +28025,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function initializeFields(cls, body, locals) {
     const assign = (field, value) => {
-      body.push({ kind: 'assign', name: ctorState.fieldLocals.get(field), op: '=', value });
+      // A base class constructor may have made the object already (see src/early-object.mjs).
+      body.push(ctorState.allocated
+        ? { kind: 'store', target: { kind: 'field', object: currentThis.ir, field: field.ir }, value }
+        : { kind: 'assign', name: ctorState.fieldLocals.get(field), op: '=', value });
       ctorState.assigned.add(field);
     };
     const savedFunction = currentFunction;
@@ -28031,6 +28041,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!own) {
           if (decl.initializer) assign(field, coerce(owned(expression(decl.initializer, locals), decl.initializer), field.type, decl.initializer));
         } else if (field.initial) assign(field, field.initial);
+        // JavaScript defines a field without an initializer as `undefined`, over what a
+        // method called from a base constructor wrote.
+        else if (!field.initializer && ctorState.early && definedOf(field.type) && !field.paramProperty
+            && !field.decl.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword)) {
+          assign(field, { kind: 'undefined', type: field.type });
+        }
         else if (field.initializer && deferClosure(field, field.initializer, locals, body, cls)) continue;
         else if (field.initializer) {
           assign(field, coerce(owned(expression(field.initializer, locals), field.initializer), field.type, field.initializer));
@@ -28110,13 +28126,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return member?.kind === 'field' && deferClosure(member, expr.right, scope, body);
   }
 
-  function constructorStatements(statements, scope, body, leaf) {
+  // The fields of the classes below `cls` in the class being constructed.
+  function fieldsBelow(cls) {
+    const later = new Set();
+    for (let current = ctorState.info; current && current !== cls; current = current.base) {
+      for (const field of current.fields) later.add(field);
+    }
+    return later;
+  }
+
+  function constructorStatements(statements, scope, body, leaf, cls) {
     statements.forEach((statement, index) => {
       if (deferredStatement(statement, scope, body)) return;
-      if (!ctorState.allocated && escapesThis(statement)) {
-        if (!leaf) {
-          fail(statement, 'here `this` can only read and assign fields: a base class constructor runs before the object exists');
+      if (!leaf && escapesThis(statement)) {
+        const later = fieldsBelow(cls);
+        const made = ctorState.info;
+        const lookup = name => made.members.get(name) ?? inheritedMember(made, name);
+        if (!seesNoneOf(statement, later, lookup, (node, name) => memberAt(node.parent, true))) {
+          fail(statement, 'here `this` can only read and assign fields: a base class constructor runs before the object exists, and this use could see fields its subclasses have not set yet');
         }
+        ctorState.early = true;
+        if (!ctorState.allocated) allocate(body, statement, false, statements.slice(index), later);
+      } else if (!ctorState.allocated && escapesThis(statement)) {
         allocate(body, statement, false, statements.slice(index));
       }
       body.push(...statementsIr(statement, scope, 'void'));
@@ -28191,14 +28222,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (open.size) fail(node, `this statement uses \`this\` before field ${[...open][0].key} is assigned; assign every field first`);
   }
 
-  function allocate(body, node, atEnd = false, rest = []) {
+  // `later` are fields of subclasses, whose initializers run after this statement.
+  function allocate(body, node, atEnd = false, rest = [], later = new Set()) {
     const pending = [];
     for (const field of ctorState.fields) {
       if (definedOf(field.type) || ctorState.assigned.has(field)) continue;
       if (field.definite) fail(field.decl, `field ${field.key} (declared with !) must be assigned by a top-level constructor statement`);
       if (!atEnd) pending.push(field);
     }
-    if (pending.length) provePending(rest, pending, node);
+    const own = pending.filter(field => !later.has(field));
+    if (own.length) provePending(rest, own, node);
     for (const field of pending) {
       body.push({ kind: 'assign', name: ctorState.fieldLocals.get(field), op: '=', value: placeholder(field, node) });
     }
