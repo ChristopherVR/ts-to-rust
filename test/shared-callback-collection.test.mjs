@@ -47,3 +47,16 @@ export function main(): string { return [mapEntries(), mapAlias(), setGrows(), a
 test('the collection argument of a callback over a shared collection is that collection', async t => {
   await compareStrings(t, SOURCE, ['main']);
 });
+
+test('deleting through the collection argument of an unshared Map matches JavaScript', async t => {
+  await compareStrings(t, `
+export function main(): string {
+  const m = new Map<string, number>([['a', 1], ['b', 2], ['c', 3]]);
+  let seen = '';
+  m.forEach((v, k, all) => { seen += k; all.delete(k === 'a' ? 'b' : k); });
+  const s = new Set<string>(["a"]);
+  s.forEach((v, again, all) => { all.add(again); seen += v; });
+  return seen + m.size + s.size;
+}
+`, ['main']);
+});

@@ -297,9 +297,6 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
       /a keys\(\) iterator keeps a copy of m, which changes later/u],
     [`function g(x: ReadonlyMap<string, number>, ok: boolean): number { return ok ? x.size : 0; }\nexport function f(): number { ${map} return g(m, m.delete("a")); }`,
       /use Map\.delete as a statement/u],
-    [`export function f(): number { ${map} m.forEach((v, k, all) => { all.delete(k); }); return m.size; }`, /cannot change|borrowed/u],
-    ['export function f(): number { const s = new Set<string>(["a"]); s.forEach((v, again, all) => { all.add(again); }); return s.size; }',
-      /cannot change|borrowed/u],
     ['export class M<K> extends Promise<number> { k?: K; }\nexport function f(): number { return 1; }', /M must be generic in its value, as class M<T> extends Promise<T>/u],
   ]) {
     write('entry.ts', source);
@@ -307,4 +304,17 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
     assert.notEqual(result.status, 0, source);
     assert.match(result.stderr, message, source);
   }
+});
+
+test('Set and Map delete as an arrow body matches JavaScript', async t => {
+  await compareStrings(t, `
+export function main(): string {
+  const set = new Set<number>([1, 2, 3]);
+  const map = new Map<string, number>([['x', 1], ['y', 2]]);
+  const keep = [1, 1].map(v => set.delete(v));
+  const gone = ['x', 'z', 'x'].filter(k => map.delete(k)).join();
+  const both = set.delete(2) && set.delete(3);
+  return [keep.join(), gone, both, set.size, map.size].join('|');
+}
+`, ['main']);
 });

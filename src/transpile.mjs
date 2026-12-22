@@ -11791,6 +11791,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!((ts.isIfStatement(parent) || ts.isWhileStatement(parent)) && parent.expression === context
             || ts.isConditionalExpression(parent) && parent.condition === context
             || ts.isReturnStatement(parent) || ts.isExpressionStatement(parent)
+            || ts.isArrowFunction(parent) && parent.body === context
             || ts.isVariableDeclaration(parent) && parent.initializer === context)) {
           fail(node, `use ${kind}.delete as a statement, a condition, a return value or an initializer`);
         }
