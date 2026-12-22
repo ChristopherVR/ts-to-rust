@@ -2041,6 +2041,14 @@ pub mod __tsr_date {
         Weekday(&'static [&'static str; 7]),
         Period(&'static [&'static str; 2]),
         Flexible(&'static [[&'static str; 4]; 24]),
+        /// A named zone's names: the labels, the label from each instant up to the last
+        /// argument, and the label of each offset (seconds) from then on.
+        ZoneName(
+            &'static [&'static str],
+            &'static [(i64, usize)],
+            &'static [(i64, usize)],
+            i64,
+        ),
         Offset(
             &'static [&'static str; 3],
             bool,
@@ -2371,7 +2379,7 @@ pub mod __tsr_date {
 
     pub fn format_locale(
         instant: f64,
-        to_zone: fn(f64) -> f64,
+        to_zone: impl Fn(f64) -> f64 + Copy,
         parts: &[Part],
         digits: &[char; 10],
         calendar: Option<&Calendar>,
@@ -2392,7 +2400,7 @@ pub mod __tsr_date {
     /// formatToParts throws, a single part with no type and the text `format` gives.
     pub fn format_locale_parts(
         instant: f64,
-        to_zone: fn(f64) -> f64,
+        to_zone: impl Fn(f64) -> f64 + Copy,
         parts: &[Part],
         digits: &[char; 10],
         calendar: Option<&Calendar>,
@@ -2439,7 +2447,7 @@ pub mod __tsr_date {
     pub fn format_locale_range_parts(
         start: f64,
         end: f64,
-        to_zone: fn(f64) -> f64,
+        to_zone: impl Fn(f64) -> f64 + Copy,
         formats: &[RangeFormat],
         digits: &[char; 10],
         calendar: Option<&Calendar>,
@@ -2521,7 +2529,7 @@ pub mod __tsr_date {
     /// whole text replaces the parts).
     fn render(
         instant: f64,
-        to_zone: fn(f64) -> f64,
+        to_zone: impl Fn(f64) -> f64 + Copy,
         parts: &[Part],
         digits: &[char; 10],
         calendar: Option<&Calendar>,
@@ -2622,6 +2630,18 @@ pub mod __tsr_date {
                 Part::Flexible(names) => {
                     let index = 2 * usize::from(minute != 0) + usize::from(second != 0);
                     out.push_str(names[hour as usize][index]);
+                }
+                Part::ZoneName(labels, starts, offsets, until) => {
+                    let at = instant as i64;
+                    let after = || {
+                        let offset = (time - instant) as i64 / 1000;
+                        offsets.iter().find(|entry| entry.0 == offset)
+                    };
+                    let entry = (at >= until).then(after).flatten().unwrap_or_else(|| {
+                        let next = starts.partition_point(|entry| entry.0 <= at);
+                        &starts[next.saturating_sub(1)]
+                    });
+                    out.push_str(labels[entry.1]);
                 }
                 Part::Offset([zero, east, west], long, punctuation) => {
                     let offset = (time - instant) as i64 / 1000;
