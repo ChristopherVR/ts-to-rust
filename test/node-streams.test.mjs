@@ -5,6 +5,7 @@
 // pauses, destroys, pipes and pipelines, with hooks completing synchronously, in a tick, in a
 // microtask or in an immediate, and log every event.
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { matchesNode } from './support/host.mjs';
 import { rejects } from './support/compare.mjs';
 
@@ -646,12 +647,261 @@ export async function failing(): Promise<string> {
 `);
 });
 
+test('Readable.from and for await over streams as in Node.js', async t => {
+  await matchesNode(t, `import { Readable, PassThrough, Transform, Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createGzip, createGunzip } from 'node:zlib';
+
+const log: string[] = [];
+async function* numbers(count: number): AsyncGenerator<number, void, unknown> {
+  try {
+    for (let i = 0; i < count; i++) {
+      await new Promise<void>(resolve => setImmediate(() => resolve()));
+      log.push('yield ' + String(i));
+      yield i;
+    }
+  } finally {
+    log.push('generator closed');
+  }
+}
+function* words(): Generator<string, void, unknown> {
+  try {
+    yield 'a';
+    yield 'b';
+    yield 'c';
+  } finally {
+    log.push('words closed');
+  }
+}
+async function tick(name: string): Promise<void> {
+  for (let i = 0; i < 12; i++) {
+    log.push(name + String(i));
+    await null;
+  }
+}
+function done(): string {
+  const text = log.join(' ');
+  log.length = 0;
+  return text;
+}
+
+export async function arrays(): Promise<string> {
+  const source = Readable.from([1, 2, 3]);
+  source.on('end', () => log.push('end'));
+  source.on('close', () => log.push('close'));
+  log.push(String(source.readableObjectMode) + ' ' + String(source.readableHighWaterMark));
+  const ticks = tick('a');
+  for await (const value of source) log.push('got ' + String(value));
+  log.push('loop done ' + String(source.destroyed));
+  await ticks;
+  return done();
+}
+
+export async function generators(): Promise<string> {
+  const source = Readable.from(numbers(4));
+  const ticks = tick('g');
+  for await (const value of source) log.push('got ' + String(value));
+  log.push('loop done');
+  await ticks;
+  for await (const word of Readable.from(words())) log.push(word);
+  for await (const item of Readable.from(new Set(['x', 'y']))) log.push(item);
+  for await (const [key, value] of Readable.from(new Map([['k', 1], ['l', 2]]))) log.push(key + String(value));
+  for await (const text of Readable.from('whole string')) log.push('[' + text + ']');
+  for await (const chunk of Readable.from(Buffer.from('bytes'))) log.push(chunk.toString());
+  return done();
+}
+
+export async function events(): Promise<string> {
+  const source = Readable.from(words(), { highWaterMark: 2 });
+  source.on('data', chunk => log.push('data ' + chunk + ' ' + String(source.readableLength)));
+  await new Promise<void>(resolve => source.on('close', () => resolve()));
+  return done();
+}
+
+export async function leaving(): Promise<string> {
+  const source = Readable.from(numbers(10));
+  source.on('error', error => log.push('error ' + error.name + ' ' + error.message + ' ' + String((error as { code?: unknown }).code)));
+  source.on('close', () => log.push('close'));
+  for await (const value of source) {
+    log.push('got ' + String(value));
+    if (value === 2) break;
+  }
+  log.push('left ' + String(source.destroyed));
+  await new Promise<void>(resolve => setTimeout(resolve, 5));
+  const array = Readable.from([1, 2, 3]);
+  for await (const value of array) {
+    log.push(String(value));
+    break;
+  }
+  log.push(String(array.destroyed));
+  return done();
+}
+
+export async function failing(): Promise<string> {
+  async function* bad(): AsyncGenerator<string, void, unknown> {
+    yield 'one';
+    throw new Error('source failed');
+  }
+  try {
+    for await (const value of Readable.from(bad())) log.push(value);
+  } catch (error) {
+    log.push('caught ' + (error as Error).message);
+  }
+  const body = Readable.from(['q']);
+  body.on('error', () => log.push('error event'));
+  try {
+    for await (const value of body) {
+      log.push(value);
+      throw new TypeError('from the loop body');
+    }
+  } catch (error) {
+    log.push('caught ' + (error as Error).name + ' ' + String(body.destroyed));
+  }
+  const pushed = new PassThrough<number>({ objectMode: true });
+  const gone = new PassThrough<number>({ objectMode: true });
+  setImmediate(() => gone.destroy(new Error('destroyed')));
+  try {
+    for await (const value of gone) log.push(String(value));
+  } catch (error) {
+    log.push('caught ' + (error as Error).message);
+  }
+  pushed.destroy();
+  return done();
+}
+
+export async function iterating(): Promise<string> {
+  let count = 0;
+  const bytes = new Readable({
+    read() {
+      count++;
+      if (count > 4) this.push(null);
+      else this.push('chunk' + String(count) + ';');
+    },
+  });
+  for await (const chunk of bytes) log.push(chunk.toString() + String(chunk.length));
+  const through = new PassThrough();
+  setImmediate(() => through.write('x'));
+  setTimeout(() => through.end('y'), 1);
+  const ticks = tick('p');
+  for await (const chunk of through) log.push(chunk.toString());
+  await ticks;
+  const iterator = Readable.from([5, 6])[Symbol.asyncIterator]();
+  const first = await iterator.next();
+  const second = await iterator.next();
+  const third = await iterator.next();
+  log.push(String(first.done) + String(first.value) + String(second.value) + String(third.done));
+  return done();
+}
+
+interface Item { id: number; name: string }
+export async function records(): Promise<string> {
+  const items: Item[] = [{ id: 1, name: 'a' }, { id: 2, name: 'b' }];
+  const set = new Set([3, 4]);
+  for await (const item of Readable.from(items)) log.push(item.name + String(item.id));
+  for await (const value of Readable.from(set)) log.push(String(value));
+  return done() + String(items.length + set.size);
+}
+
+export async function piping(): Promise<string> {
+  const doubled = new Transform<number, number>({ objectMode: true, transform(chunk, encoding, callback) { callback(null, chunk * 2); } });
+  const sink = new Writable<number>({ objectMode: true, write(chunk, encoding, callback) { log.push('sink ' + String(chunk)); callback(); } });
+  await pipeline(Readable.from([1, 2, 3]), doubled, sink);
+  log.push('piped');
+  return done();
+}
+
+// Strings of an object stream go into byte streams as UTF-8.
+export async function strings(): Promise<string> {
+  const parts: Buffer[] = [];
+  const collect = new Writable({
+    highWaterMark: 4,
+    write(chunk, encoding, callback) { parts.push(chunk); log.push(encoding + ' ' + String(chunk.length)); setImmediate(() => callback()); },
+  });
+  await pipeline(Readable.from(['héllo ', 'wörld', ' 😀']), createGzip(), createGunzip(), collect);
+  log.push(Buffer.concat(parts).toString());
+  const upper = new Transform<string, string>({
+    objectMode: true,
+    transform(chunk, encoding, callback) { callback(null, chunk.toUpperCase()); },
+  });
+  const bytes = new PassThrough();
+  let text = '';
+  bytes.on('data', chunk => { text += chunk.toString(); });
+  Readable.from(['a', 'b', 'c']).pipe(upper).pipe(bytes, { end: false });
+  await new Promise<void>(resolve => upper.on('end', () => setImmediate(() => resolve())));
+  log.push(text + ' ' + String(bytes.writableEnded));
+  return done();
+}
+`);
+});
+
+// A project with @types/node, whose streams give chunks the type any: the program is checked
+// with the compiler's declarations instead (src/node-declarations.mjs).
+test('streams of a project with @types/node as in Node.js', async t => {
+  const typeRoots = fileURLToPath(new URL('../node_modules/@types', import.meta.url));
+  const tsconfig = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true, exactOptionalPropertyTypes: true,
+    target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', types: ['node'], typeRoots: [typeRoots] }, include: ['*.ts'] });
+  await matchesNode(t, `import { Readable, Transform, Writable, PassThrough, type TransformCallback } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createGzip, createGunzip } from 'node:zlib';
+interface Item { id: number; name: string }
+
+export async function run(): Promise<string> {
+  const lines: string[] = [];
+  let i = 0;
+  const source = new Readable({
+    read() {
+      i++;
+      this.push(i > 3 ? null : 'line ' + String(i) + ';');
+    },
+  });
+  const upper = new Transform({
+    transform(chunk: Buffer, encoding: BufferEncoding, callback: TransformCallback) {
+      this.push(chunk.toString().toUpperCase());
+      callback();
+    },
+  });
+  const sink = new Writable({
+    write(chunk: Buffer, _encoding, callback: (error?: Error | null) => void) {
+      lines.push(chunk.toString());
+      callback();
+    },
+  });
+  await pipeline(source, upper, createGzip(), createGunzip(), sink);
+  for await (const piece of Readable.from(['a', 'b'])) lines.push(String(piece));
+  const items: Item[] = [{ id: 1, name: 'a' }, { id: 2, name: 'b' }];
+  const double = new Transform({
+    objectMode: true,
+    transform(item: Item, _encoding: BufferEncoding, callback: TransformCallback) {
+      callback(null, { id: item.id * 2, name: item.name });
+    },
+  });
+  const collect = new Writable({
+    objectMode: true,
+    write(item: Item, _encoding, callback) {
+      lines.push(item.name + String(item.id));
+      callback();
+    },
+  });
+  await pipeline(Readable.from(items), double, collect);
+  const pass = new PassThrough();
+  pass.on('data', (d: Buffer) => lines.push(d.toString()));
+  pass.end('x');
+  await new Promise<void>(resolve => pass.on('end', () => resolve()));
+  const timer: NodeJS.Timeout = setTimeout(() => lines.push('never'), 1000);
+  clearTimeout(timer);
+  return lines.join('|');
+}
+`, undefined, { 'tsconfig.json': tsconfig });
+});
+
 test('node:stream forms that are not compiled fail at conversion', async t => {
   const I = "import { Readable, Writable, Transform, Duplex, PassThrough } from 'node:stream'; ";
   await rejects(t, [
-    ['Readable.from', I + 'export function f(): void { Readable.from([1, 2]); }', /Property 'from' does not exist/u],
-    ['for await', I + 'export async function f(): Promise<void> { const r = new Readable({ read() {} }); for await (const c of r) console.log(c); }',
-      /asyncIterator/u],
+    ['Readable.from of an interface', I + 'export function f(v: Iterable<number>): void { Readable.from(v); }', /Readable.from of Iterable<number> is unsupported|parameter|unsupported/u],
+    ['Readable.from of promises', I + 'export function f(): void { Readable.from([Promise.resolve(1)]); }', /Readable.from of promises is unsupported/u],
+    ['Readable.from of null', I + 'export function f(): void { Readable.from([1, null]); }', /Node.js refuses null/u],
+    ['Duplex.from', I + 'export function f(): void { Duplex.from([1]); }', /Duplex.from is not supported/u],
+    ['numbers piped into bytes', I + 'export function f(): void { Readable.from([1]).pipe(new PassThrough()); }', /piping number chunks into a stream of Buffer chunks is unsupported|not assignable/u],
     ['setEncoding', I + "export function f(): void { new Readable({ read() {} }).setEncoding('utf8'); }", /Property 'setEncoding' does not exist/u],
     ['object mode without a chunk type', I + 'export function f(): void { new Readable({ objectMode: true, read() {} }); }',
       /must name the type of its chunks/u],

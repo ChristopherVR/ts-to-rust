@@ -526,6 +526,29 @@ pub mod __tsr_async {
         }
     }
 
+    /// The `process` events of a program that listens for them (native/src/host/process.rs):
+    /// 'beforeExit' when the loop runs out of work, 'exit' when nothing came of it, and 'exit'
+    /// before an uncaught error is reported (giving the process's status). Once `ended`, the
+    /// program's one run is over.
+    #[derive(Clone, Copy)]
+    pub struct ProcessEvents {
+        pub before_exit: fn() -> Result<(), Error>,
+        pub exit: fn() -> Result<(), Error>,
+        pub fatal: fn() -> i32,
+        pub ended: fn() -> bool,
+    }
+
+    static PROCESS_EVENTS: ::std::sync::OnceLock<ProcessEvents> = ::std::sync::OnceLock::new();
+
+    pub fn listen_process(events: ProcessEvents) {
+        PROCESS_EVENTS.get_or_init(|| events);
+    }
+
+    /// An uncaught error of code the loop does not run (an 'exit' listener in `process.exit`).
+    pub fn report_uncaught(error: &Error) -> ! {
+        uncaught(error)
+    }
+
     fn fatal(line: ::std::string::String) -> ! {
         #[cfg(test)]
         ::std::panic!("{line}");
@@ -538,12 +561,13 @@ pub mod __tsr_async {
         #[cfg(all(not(test), not(target_arch = "wasm32")))]
         {
             flush_warnings();
+            let status = PROCESS_EVENTS.get().map_or(1, |events| (events.fatal)());
             // Node.js ends the lines of a fatal error with CRLF on Windows (an inspected object
             // can have several).
             let end = if ::core::cfg!(windows) { "\r\n" } else { "\n" };
             let text = line.replace('\n', end);
             ::std::eprint!("{text}{end}");
-            ::std::process::exit(1)
+            ::std::process::exit(status)
         }
     }
 
@@ -2110,6 +2134,12 @@ pub mod __tsr_async {
                 break;
             }
         }
+        check_rejections();
+        // @weak-checkpoint
+    }
+
+    /// Ends the program if a promise rejected so far is still unhandled.
+    fn check_rejections() {
         let rejected = with_loop(|state| ::core::mem::take(&mut state.rejected));
         for promise in rejected {
             if let Some(error) = promise.unhandled() {
@@ -2117,7 +2147,6 @@ pub mod __tsr_async {
             }
             promise.released();
         }
-        // @weak-checkpoint
     }
 
     /// The list due first: the least expiry, then the least list id.
@@ -2264,6 +2293,10 @@ pub mod __tsr_async {
 
     /// Starts a run on this thread.
     fn begin() {
+        assert!(
+            !PROCESS_EVENTS.get().is_some_and(|events| (events.ended)()),
+            "a run after the process's 'exit': a program that listens for 'beforeExit' or 'exit' runs one entry export"
+        );
         with_loop(|state| {
             assert!(!state.running, "__tsr_async::run cannot be nested");
             *state = EventLoop {
@@ -2313,18 +2346,41 @@ pub mod __tsr_async {
             }
             if !alive() {
                 // Out of work: Node.js's 'beforeExit', which may queue more, then 'exit'.
-                let Some(external) = with_loop(|state| state.external.clone()) else {
-                    return Step::Exit;
-                };
-                if let Err(error) = external.before_exit() {
+                let external = with_loop(|state| state.external.clone());
+                let events = PROCESS_EVENTS.get();
+                if let Some(external) = &external {
+                    if let Err(error) = external.before_exit() {
+                        uncaught(&error);
+                    }
+                    run_microtasks();
+                    if alive() {
+                        continue;
+                    }
+                }
+                if let Some(events) = events {
+                    if let Err(error) = (events.before_exit)() {
+                        uncaught(&error);
+                    }
+                    run_microtasks();
+                    if alive() {
+                        continue;
+                    }
+                }
+                if let Some(external) = &external
+                    && let Err(error) = external.exit()
+                {
                     uncaught(&error);
                 }
-                run_microtasks();
-                if alive() {
-                    continue;
-                }
-                if let Err(error) = external.exit() {
-                    uncaught(&error);
+                if let Some(events) = events {
+                    if let Err(error) = (events.exit)() {
+                        uncaught(&error);
+                    }
+                    // Once the loop has ended, Node.js still runs the promise jobs the
+                    // 'exit' listeners queued, but no `process.nextTick` callbacks.
+                    while let Some(job) = next_microtask() {
+                        job();
+                    }
+                    check_rejections();
                 }
                 return Step::Exit;
             }

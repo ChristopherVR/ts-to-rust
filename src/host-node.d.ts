@@ -132,6 +132,13 @@ interface NodeProcess {
   /** The code the process ends with when nothing gives one (`process.exit()`). */
   exitCode: number | undefined;
   exit(code?: number): never;
+  on(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
+  once(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
+  addListener(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
+  prependListener(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
+  prependOnceListener(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
+  off(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
+  removeListener(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
   getBuiltinModule(id: 'node:fs' | 'fs'): typeof import('node:fs');
   getBuiltinModule(id: 'node:fs/promises' | 'fs/promises'): typeof import('node:fs/promises');
   getBuiltinModule(id: 'node:path' | 'path'): typeof import('node:path');
@@ -173,7 +180,15 @@ declare namespace setImmediate {
   const __promisify__: <T = void>(value?: T) => Promise<T>;
 }
 
+/** The encodings `Buffer` and streams name. */
+type BufferEncoding =
+  | 'ascii' | 'utf8' | 'utf-8' | 'utf16le' | 'utf-16le' | 'ucs2' | 'ucs-2'
+  | 'base64' | 'base64url' | 'latin1' | 'binary' | 'hex';
+
 declare namespace NodeJS {
+  /** `setTimeout` and `setInterval`'s handle, and `setImmediate`'s. */
+  type Timeout = NodeTimeoutHandle;
+  type Immediate = NodeImmediateHandle;
   /** Node.js's error of a failed system call (`node:fs`): see docs/language/host-apis.md. */
   interface ErrnoException extends Error {
     errno?: number | undefined;
@@ -712,8 +727,11 @@ declare module 'node:stream' {
   export type StreamChunk<T> = 0 extends (1 & T) ? any : [T] extends [Buffer] ? string | Uint8Array : T;
   /** The callback of `_write`, `_final`, `_destroy` and `_construct`. */
   export type StreamCallback = (error?: Error | null) => void;
-  /** The callback of `_transform` and `_flush`: an error, or a chunk to push. */
-  export type TransformCallback<T = Buffer> = (error?: Error | null, data?: StreamChunk<T> | null) => void;
+  /**
+   * The callback of `_transform` and `_flush`: an error, or a chunk to push. (Named without a
+   * type argument, as with `@types/node`, it takes the stream's chunks.)
+   */
+  export type TransformCallback<T = any> = (error?: Error | null, data?: StreamChunk<T> | null) => void;
   /** What can be piped to with chunks of type `T`. */
   export interface WritableSide<T> {
     write(chunk: StreamChunk<T>, callback?: (error: Error | null) => void): boolean;
@@ -755,8 +773,8 @@ declare module 'node:stream' {
     construct?(this: Duplex<R, W>, callback: StreamCallback): void;
   }
   export interface TransformOptions<I = Buffer, O = I> extends DuplexSideOptions {
-    transform?(this: Transform<I, O>, chunk: I, encoding: string, callback: TransformCallback<O>): void;
-    flush?(this: Transform<I, O>, callback: TransformCallback<O>): void;
+    transform?(this: Transform<I, O>, chunk: I, encoding: string, callback: TransformCallback<NoInfer<O>>): void;
+    flush?(this: Transform<I, O>, callback: TransformCallback<NoInfer<O>>): void;
     final?(this: Transform<I, O>, callback: StreamCallback): void;
     destroy?(this: Transform<I, O>, error: Error | null, callback: StreamCallback): void;
     construct?(this: Transform<I, O>, callback: StreamCallback): void;
@@ -764,6 +782,11 @@ declare module 'node:stream' {
   /** A stream giving chunks of type `T`. */
   export class Readable<T = Buffer> {
     constructor(options?: ReadableOptions<T>);
+    /** A stream of an iterable's values (see docs/language/host-apis.md#node-js-streams-nodestream). */
+    static from(iterable: string, options?: ReadableOptions<string>): Readable<string>;
+    static from(iterable: Buffer, options?: ReadableOptions<Buffer>): Readable<Buffer>;
+    static from<T>(iterable: Iterable<T> | AsyncIterable<T>, options?: ReadableOptions<T>): Readable<T>;
+    [Symbol.asyncIterator](): AsyncIterableIterator<T>;
     readonly readable: boolean;
     readonly readableEnded: boolean;
     readonly readableFlowing: boolean | null;

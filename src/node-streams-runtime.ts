@@ -1088,6 +1088,10 @@ class __TsrNodeStream<R, W> extends __TsrNodeCore {
     return __tsrNodePipe(this, dest, true);
   }
 
+  _pipeWith<DW, Y>(dest: __TsrNodeStream<Y, DW>, doEnd: boolean, send: (chunk: R) => boolean): __TsrNodeStream<Y, DW> {
+    return __tsrNodePipeWith<R, W, DW, Y>(this, dest, doEnd, send);
+  }
+
   // `pipe(dest, { end: false })`.
   _pipeNoEnd<Y>(dest: __TsrNodeStream<Y, R>): __TsrNodeStream<Y, R> {
     return __tsrNodePipe(this, dest, false);
@@ -1998,6 +2002,11 @@ function __tsrNodeSeparated(value: number): string {
 function __tsrNodeView(chunk: Uint8Array): Buffer {
   return Buffer.from(chunk);
 }
+function __tsrNodePushTextOrEnd<W>(stream: __TsrNodeStream<Buffer, W>, chunk: string | null): boolean {
+  if (chunk === null) return stream.push(null);
+  return __tsrNodePushText(stream, chunk);
+}
+
 function __tsrNodePushText<W>(stream: __TsrNodeStream<Buffer, W>, chunk: string): boolean {
   return stream.push(Buffer.from(chunk));
 }
@@ -2031,9 +2040,11 @@ function __tsrNodeCbBytes<W>(cb: __TsrNodeCb<Buffer, W>, data: Uint8Array): void
 
 // `src.pipe(dest)`: the state its listeners share (`doEnd`: end the destination when the source
 // ends; pipeline's pipe does that itself).
-class __TsrNodePipe<R, SW, Y> {
+class __TsrNodePipe<R, SW, DW, Y> {
   src: __TsrNodeStream<R, SW>;
-  dest: __TsrNodeStream<Y, R>;
+  dest: __TsrNodeStream<Y, DW>;
+  // `dest.write(chunk)`, converting a string chunk for a byte destination.
+  send: (chunk: R) => boolean;
   doEnd: boolean;
   cleanedUp: boolean = false;
   ondrainSet: boolean = false;
@@ -2045,10 +2056,11 @@ class __TsrNodePipe<R, SW, Y> {
   unpipeId: number = -1;
   dataId: number = -1;
 
-  constructor(src: __TsrNodeStream<R, SW>, dest: __TsrNodeStream<Y, R>, doEnd: boolean) {
+  constructor(src: __TsrNodeStream<R, SW>, dest: __TsrNodeStream<Y, DW>, doEnd: boolean, send: (chunk: R) => boolean) {
     this.src = src;
     this.dest = dest;
     this.doEnd = doEnd;
+    this.send = send;
   }
 
   unpipe(): void {
@@ -2115,7 +2127,8 @@ class __TsrNodePipe<R, SW, Y> {
 
   ondata(chunk: R): void {
     try {
-      const ret = this.dest.write(chunk);
+      const send = this.send;
+      const ret = send(chunk);
       if (ret === false) this.pause();
     } catch (thrown) {
       this.dest._destroyWith(thrown instanceof Error ? thrown : __tsrNodeNotError());
@@ -2145,12 +2158,23 @@ class __TsrNodePipe<R, SW, Y> {
 }
 
 function __tsrNodePipe<R, SW, Y>(src: __TsrNodeStream<R, SW>, dest: __TsrNodeStream<Y, R>, doEnd: boolean): __TsrNodeStream<Y, R> {
+  return __tsrNodePipeWith<R, SW, R, Y>(src, dest, doEnd, (chunk: R): boolean => dest.write(chunk));
+}
+
+// A source of strings (an object stream) piped into a byte stream, which Node.js writes as
+// UTF-8 Buffers.
+function __tsrNodePipeText<SW, Y>(src: __TsrNodeStream<string, SW>, dest: __TsrNodeStream<Y, Buffer>, doEnd: boolean): __TsrNodeStream<Y, Buffer> {
+  return src._pipeWith<Buffer, Y>(dest, doEnd, (chunk: string): boolean => dest.write(Buffer.from(chunk)));
+}
+
+function __tsrNodePipeWith<R, SW, DW, Y>(src: __TsrNodeStream<R, SW>, dest: __TsrNodeStream<Y, DW>, doEnd: boolean,
+  send: (chunk: R) => boolean): __TsrNodeStream<Y, DW> {
   if (src._rPipes.length === 1 && (src._r & __TSR_R_MULTI_AWAIT_DRAIN) === 0) {
     src._r |= __TSR_R_MULTI_AWAIT_DRAIN;
     src._rAwaitDrainSet = true;
   }
   src._rPipes.push(dest);
-  const pipe = new __TsrNodePipe<R, SW, Y>(src, dest, doEnd);
+  const pipe = new __TsrNodePipe<R, SW, DW, Y>(src, dest, doEnd, send);
   if ((src._r & __TSR_R_END_EMITTED) !== 0) process.nextTick(() => pipe.endFn());
   else pipe.endId = src._onEnd.add(() => pipe.endFn(), true, false);
   pipe.unpipeId = dest._onUnpipe.add((readable: __TsrNodeCore) => pipe.onunpipe(readable), false, false);
@@ -2456,6 +2480,15 @@ class __TsrNodePipelineBuilder<R, W> {
       });
     });
   }
+}
+
+// `add` of a byte stream after a stream of strings.
+function __tsrNodePipelineText<W, Y>(builder: __TsrNodePipelineBuilder<string, W>, next: __TsrNodeStream<Y, Buffer>): __TsrNodePipelineBuilder<Y, Buffer> {
+  const src = builder.last;
+  builder.args.pipes.push((): void => {
+    src._pipeWith<Buffer, Y>(next, false, (chunk: string): boolean => next.write(Buffer.from(chunk)));
+  });
+  return new __TsrNodePipelineBuilder<Y, Buffer>(builder.args, next);
 }
 
 function __tsrNodePipelineStart<R, W>(first: __TsrNodeStream<R, W>): __TsrNodePipelineBuilder<R, W> {

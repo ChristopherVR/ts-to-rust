@@ -17,6 +17,7 @@ import { TABLE_ENCODINGS, decodingTable } from './legacy-text.mjs';
 
 const K = ts.SyntaxKind;
 import { BROWSER_GLOBALS, CANVAS_TYPES, createCanvas } from './canvas.mjs';
+import { isProcessListenerMethod, lowerProcessListener } from './process-events.mjs';
 
 // Host objects by their standard library interface, and their members (`typeof` results).
 const HOST_TYPES = new Map([
@@ -241,8 +242,9 @@ export const namedImportsOnly = specifier => !PATH_MODULES.has(specifier);
 
 // A program's root files: the input, Date, and the layer's Node.js declarations unless the program
 // has `@types/node`.
-export function hostRoots(input, options) {
-  const types = ts.resolveTypeReferenceDirective('node', input, options, ts.sys).resolvedTypeReferenceDirective;
+// (`own`: the layer's declarations even with `@types/node`; see src/node-declarations.mjs.)
+export function hostRoots(input, options, own = false) {
+  const types = !own && ts.resolveTypeReferenceDirective('node', input, options, ts.sys).resolvedTypeReferenceDirective;
   const roots = [input, DATE_DECLARATIONS];
   // unitOptions disables automatic ambient type inclusion. Keep the resolved
   // declarations even when lowering a package removes its reference to Node.
@@ -270,6 +272,8 @@ const TEXT_ENCODINGS = new Map([['utf8', false], ['utf-8', false], ['latin1', tr
 
 export function createHost(ctx) {
   const { checker, fail, isDefaultLibrary } = ctx;
+  // Whether the program listens for `process`'s 'exit' or 'beforeExit'.
+  let processEvents = false;
   const strip = node => ctx.stripAssertions(node);
   // The host's globals: with `--target browser` also `document`, `window` and the canvas classes.
   const globals = ctx.browser ? new Map([...HOST_GLOBALS, ...BROWSER_GLOBALS]) : HOST_GLOBALS;
@@ -2480,9 +2484,15 @@ export function createHost(ctx) {
         return host('process.chdir', [lower(args[0], locals, 'text', 'the directory')], 'void');
       }
       if (method === 'exit' && args.length <= 1 && !args.some(ts.isSpreadElement)) {
-        const code = args.length ? ctx.expression(strip(args[0]), locals) : { type: 'optionalnumber', ir: { kind: 'undefined', type: 'optionalnumber' } };
+        const code = args.length && !ctx.isUndefined(strip(args[0])) ? ctx.expression(strip(args[0]), locals)
+          : { type: 'optionalnumber', ir: { kind: 'undefined', type: 'optionalnumber' } };
         if (code.type !== 'f64' && code.type !== 'optionalnumber') fail(args[0], 'process.exit takes a number');
-        return host('process.exit', [ctx.coerce(code, 'optionalnumber', args[0] ?? node)], 'never');
+        // `process.exit(undefined)` clears `process.exitCode`; `process.exit()` keeps it.
+        return host(args.length ? 'process.exitWith' : 'process.exit', [ctx.coerce(code, 'optionalnumber', args[0] ?? node)], 'never');
+      }
+      if (isProcessListenerMethod(method)) {
+        processEvents = true;
+        return lowerProcessListener(node, method, locals, { ctx, fail, host, strip });
       }
       fail(node, `process.${method} is not supported by the host layer`);
     }
@@ -2585,8 +2595,9 @@ export function createHost(ctx) {
   // A call that keeps a function it is passed (an AbortSignal's event listener), which is
   // therefore an owned function value.
   const storesCallback = call => ts.isPropertyAccessExpression(call.expression)
-    && ['addEventListener', 'removeEventListener'].includes(call.expression.name.text)
-    && interfaceAt(call.expression.expression) === 'AbortSignal';
+    && (['addEventListener', 'removeEventListener'].includes(call.expression.name.text)
+      && interfaceAt(call.expression.expression) === 'AbortSignal'
+      || isProcessListenerMethod(call.expression.name.text) && isProcess(call.expression.expression));
 
   // `signal?.throwIfAborted()`: a host call for its effect on a receiver that may be undefined.
   function optionalCall(node, locals) {
@@ -3629,7 +3640,9 @@ export function createHost(ctx) {
   const emptyBody = () => host('fetch.empty', [], 'typed<u8>').ir;
 
   // A body and the content type undici gives it: a string (UTF-8, text/plain), bytes,
-  // URLSearchParams (form encoded) or a Blob (its own type, when it has one).
+  // URLSearchParams (form encoded) or a Blob (its own type, when it has one). A Blob's (or
+  // FormData's) body is read from the Blobs' streams, so a third value gives the turns of the
+  // event loop that takes (when a program reads it).
   function requestBody(node, locals, hold = ir => ir) {
     const value = ts.isShorthandPropertyAssignment(node) ? ctx.shorthandValue(node, locals) : ctx.expression(strip(node), locals);
     if (value.type === 'text') {
@@ -3641,11 +3654,13 @@ export function createHost(ctx) {
     }
     if (value.type === 'host<blob>') {
       const blob = hold(value.ir);
-      return [host('fetch.blobBytes', [blob], 'typed<u8>').ir, host('fetch.blobType', [blob], 'optionaltext').ir];
+      return [host('fetch.blobBytes', [blob], 'typed<u8>').ir, host('fetch.blobType', [blob], 'optionaltext').ir,
+        host('fetch.blobTurns', [blob], 'f64').ir];
     }
     if (value.type === 'host<formdata>') {
       const form = hold(value.ir);
-      return [host('formdata.body', [form], 'typed<u8>').ir, host('formdata.contentType', [form], 'optionaltext').ir];
+      return [host('formdata.body', [form], 'typed<u8>').ir, host('formdata.contentType', [form], 'optionaltext').ir,
+        host('formdata.turns', [form], 'f64').ir];
     }
     const bytes = copyBuffer(ctx.readShared(value, strip(node)));
     if (bytes.type === 'typed<u8>') return [bytes.ir, none('optionaltext')];
@@ -3711,6 +3726,7 @@ export function createHost(ctx) {
     let body = emptyBody();
     let bodyType = none('optionaltext');
     let signal = none('optional<host<abortsignal>>');
+    let turns;
     const names = [];
     const values = [];
     for (const [name, member] of members) {
@@ -3723,7 +3739,7 @@ export function createHost(ctx) {
       } else if (name === 'body') {
         if (member.test) fail(member.node, 'a RequestInit body in a spread conditional is unsupported');
         if (ctx.isUndefined(strip(node)) || strip(node).kind === ts.SyntaxKind.NullKeyword) continue;
-        [body, bodyType] = requestBody(node, locals);
+        [body, bodyType, turns] = requestBody(node, locals);
         hasBody = boolLiteral(true);
       } else if (name === 'signal') {
         if (ctx.isUndefined(strip(node)) || strip(node).kind === ts.SyntaxKind.NullKeyword) continue;
@@ -3749,8 +3765,9 @@ export function createHost(ctx) {
       }
     }
     const strings = items => ({ kind: 'arrayliteral', type: 'array<text>', items });
-    return host('fetch.init', [method, headers, hasBody, body, bodyType, signal, strings(names), strings(values)],
+    const init = host('fetch.init', [method, headers, hasBody, body, bodyType, signal, strings(names), strings(values)],
       'host<requestinit>');
+    return turns ? host('requestinit.turns', [init.ir, turns], 'host<requestinit>') : init;
   }
 
   // An optional `RequestInit` argument: an object literal, `undefined` or a RequestInit value.
@@ -3802,13 +3819,17 @@ export function createHost(ctx) {
     const hasBody = json || Boolean(args[0] && !ctx.isUndefined(strip(args[0])) && strip(args[0]).kind !== ts.SyntaxKind.NullKeyword);
     let body = emptyBody();
     let bodyType = none('optionaltext');
+    let turns;
     if (json) {
       const payload = ctx.jsonPayload(args[0], locals, initNode ? hold : value => value);
       body = host('response.jsonBody', [payload.text, boolLiteral(!!payload.bigint)], 'typed<u8>').ir;
       bodyType = someText(textLiteral('application/json'), node);
     } else if (hasBody) {
-      [body, bodyType] = requestBody(args[0], locals, hold);
-      if (initNode) body = hold(body);
+      [body, bodyType, turns] = requestBody(args[0], locals, hold);
+      if (initNode) {
+        body = hold(body);
+        if (turns) turns = hold(turns);
+      }
     }
     let status = none('optionalnumber');
     let statusText = none('optionaltext');
@@ -3827,7 +3848,8 @@ export function createHost(ctx) {
         }
       }
     }
-    const result = host('response.new', [boolLiteral(hasBody), body, bodyType, status, statusText, headers], 'host<response>');
+    let result = host('response.new', [boolLiteral(hasBody), body, bodyType, status, statusText, headers], 'host<response>');
+    if (turns) result = host('response.turns', [result.ir, turns], 'host<response>');
     return { type: result.type, ir: bindings.reduceRight((then, binding) => ({ ...binding, then }), result.ir) };
   }
 
@@ -4324,5 +4346,5 @@ export function createHost(ctx) {
       || isDefaultLibrary(decl.getSourceFile()));
   };
 
-  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment, bufferUpdate, bufferCopyTarget, numericWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, noTransfer, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, processEvents: () => processEvents, storesCallback, coerce: coerceFetch, assignment, bufferUpdate, bufferCopyTarget, numericWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, noTransfer, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }

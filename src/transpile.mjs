@@ -10,6 +10,7 @@ import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
 import { findNamespaceParameters, findRuntimeNamespaces, namespaceTypeModules } from './namespace-values.mjs';
 import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './host.mjs';
+import { preferOwnNodeDeclarations } from './node-declarations.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
@@ -469,6 +470,8 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const errorsOf = checked => preEmitDiagnostics(checked)
     .filter(d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d));
   let diagnostics = errorsOf(program);
+  if (!diagnostics.length && !dom) program = preferOwnNodeDeclarations(program, input, options, host, errorsOf);
+  source = program.getSourceFile(input);
   // Receivers lib.dom declares present that xmldom's classes may leave null get a non-null
   // assertion, until the program checks (each round asserts receivers of the last).
   for (let round = 0; dom && diagnostics.length && round < 16; round++) {
@@ -30424,6 +30427,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   holes.prepare();
   const ir = { version: 1, records, regexes: regexPrograms, classes: [...classIr, ...sharedClassIr(), ...disposableStackClassIr()], items: emitted,
     ...(dataReasons ? { datareasons: true } : {}),
+    ...(host.processEvents() ? { processevents: true } : {}),
     ...(jsonTable.length ? { json: jsonTable } : {}),
     ...(inspectTable.length ? { inspect: inspectTable } : {}),
     ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size ? { typeonly: true } : {}),

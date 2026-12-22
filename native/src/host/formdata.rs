@@ -14,6 +14,8 @@ pub mod __tsr_host_formdata {
             bytes: Vec<u8>,
             content_type: Vec<u16>,
             filename: Vec<u16>,
+            /// The event loop turns reading the Blob's stream takes.
+            turns: f64,
         },
     }
 
@@ -109,6 +111,7 @@ pub mod __tsr_host_formdata {
                 bytes: super::__tsr_host_blob::raw_bytes(&blob),
                 content_type: super::__tsr_host_blob::raw_type(&blob),
                 filename: fname,
+                turns: super::__tsr_host_blob::turns(&blob),
             },
         ));
     }
@@ -131,6 +134,7 @@ pub mod __tsr_host_formdata {
                 bytes: super::__tsr_host_blob::raw_bytes(&blob),
                 content_type: super::__tsr_host_blob::raw_type(&blob),
                 filename: fname,
+                turns: super::__tsr_host_blob::turns(&blob),
             },
         );
     }
@@ -170,6 +174,17 @@ pub mod __tsr_host_formdata {
         }
     }
 
+    /// The event loop turns reading the multipart body takes: those of its Blobs' streams.
+    pub fn formdata_turns(fd: FormData) -> f64 {
+        fd.entries_guard()
+            .iter()
+            .map(|(_, value)| match value {
+                EntryValue::Blob { turns, .. } => *turns,
+                EntryValue::Text(_) => 0.0,
+            })
+            .sum()
+    }
+
     /// Encode entries as RFC 7578 `multipart/form-data`.
     pub fn formdata_body(fd: FormData) -> Vec<u8> {
         let entries = fd.entries_guard();
@@ -191,6 +206,7 @@ pub mod __tsr_host_formdata {
                     bytes,
                     content_type,
                     filename,
+                    ..
                 } => {
                     out.extend_from_slice(b"\"; filename=\"");
                     let fname_utf8 = ::std::string::String::from_utf16_lossy(filename);

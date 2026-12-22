@@ -445,3 +445,118 @@ export async function two(): Promise<string> { const out: string[] = []; for (co
 export async function three(): Promise<string> { const out: string[] = []; for (const order of [[0, 1, 2], [2, 1, 0], [1, 2, 0], [2, 0, 1]]) { const r = new Response('abc'); const a = r.clone(); const b = r.clone(); const all = [r, a, b]; const log: string[] = []; for (const i of order) void all[i]!.text().then(() => { log.push(String(i)); }); let q = Promise.resolve(); for (let i = 0; i < 9; i++) q = q.then(() => { log.push('t'); }); await q; await null; await null; out.push(log.join('')); } return out.join(); }
 `);
 });
+
+// A Blob body (and a FormData body's Blobs) is read from the Blob's stream, which yields to the
+// event loop between its parts.
+test('reads of Blob and FormData bodies settle in the turns of the event loop Node.js takes', async t => {
+  await matchesNode(t, `
+class Log {
+  items: string[] = [];
+  push(item: string): void { this.items.push(item); }
+  join(separator: string): string { return this.items.join(separator); }
+}
+function turns(log: Log, name: string, left: number): void {
+  setImmediate(() => {
+    log.push(name);
+    if (left > 1) turns(log, name, left - 1);
+  });
+}
+function wait(left: number, done: () => void): void {
+  setImmediate(() => {
+    if (left > 1) wait(left - 1, done);
+    else done();
+  });
+}
+async function noted(response: Response, name: string, log: Log): Promise<void> {
+  const text = await response.text();
+  log.push(name + text);
+}
+async function both(first: Response, a: string, second: Response, b: string, log: Log): Promise<void> {
+  await Promise.all([noted(first, a, log), noted(second, b, log)]);
+}
+async function logged(log: Log, read: (into: Log) => Promise<void>): Promise<void> {
+  turns(log, 'i', 16);
+  const done = read(log).then(() => { log.push('!'); }, () => { log.push('x'); });
+  setImmediate(() => log.push('after'));
+  let q = Promise.resolve();
+  for (let i = 0; i < 3; i++) q = q.then(() => { log.push('t'); setImmediate(() => log.push('j')); });
+  await done;
+  // Past the last of the logged turns (a timer could fire before them on a slow run).
+  await new Promise<void>(resolve => wait(20, resolve));
+}
+export async function blobs(): Promise<string> {
+  const out: string[] = [];
+  const cases: Blob[] = [new Blob([]), new Blob(['ab']), new Blob(['ab', 'cd']), new Blob(['a', 'b', 'c']), new Blob(['']), new Blob(['', '']),
+    new Blob(['', 'ab', '']), new Blob([new Blob(['ab', 'cd']), 'e']), new Blob(['abcd', 'efgh']).slice(2, 6), new Blob(['ab', '', 'cd']).slice(2, 4),
+    new Blob(['abcd']).slice(2, 2), new Blob([new Uint8Array(0), new Uint8Array(3)])];
+  for (const blob of cases) {
+    const log = new Log();
+    await logged(log, async (_: Log) => { await new Response(blob).text(); });
+    out.push(String(blob.size) + ':' + log.join(''));
+  }
+  return out.join('\\n');
+}
+export async function reads(): Promise<string> {
+  const out: string[] = [];
+  const two = new Blob(['[1', ']'], { type: 'application/json' });
+  const reading: ((into: Log) => Promise<void>)[] = [async (_: Log) => { await new Response(two).arrayBuffer(); }, async (_: Log) => { await new Response(two).bytes(); },
+    async (_: Log) => { await new Response(two).json(); }, async (_: Log) => { await new Response(two).blob(); }, async (_: Log) => { await new Response(two, { status: 201 }).text(); },
+    async (_: Log) => { await new Request('http://x/', { method: 'POST', body: two }).text(); }, async (_: Log) => { await new Request('http://x/', { method: 'PUT', body: two }).blob(); },
+    async (_: Log) => { await new Request(new Request('http://x/', { method: 'POST', body: two })).text(); }, async (_: Log) => { await new Response(two).clone().text(); }];
+  for (const read of reading) {
+    const log = new Log();
+    await logged(log, read);
+    out.push(log.join(''));
+  }
+  const init: RequestInit = { method: 'POST', body: two };
+  const log = new Log();
+  await logged(log, async (_: Log) => { await new Request('http://x/', init).arrayBuffer(); });
+  out.push(log.join(''));
+  return out.join('\\n');
+}
+export async function clones(): Promise<string> {
+  const out: string[] = [];
+  const blob = new Blob(['ab', 'cd', 'ef']);
+  {
+    const r = new Response(blob);
+    const c = r.clone();
+    const log = new Log();
+    await logged(log, (into: Log) => both(c, 'c', r, 'r', into));
+    out.push(log.join(''));
+  }
+  for (const first of ['r', 'c']) {
+    const r = new Response(blob);
+    const c = r.clone();
+    const log = new Log();
+    await logged(log, async (_: Log) => { await (first === 'r' ? r : c).text(); });
+    log.push('|');
+    await logged(log, async (_: Log) => { await (first === 'r' ? c : r).text(); });
+    out.push(log.join(''));
+  }
+  {
+    const r = new Response(blob);
+    const s = new Response(new Blob(['x']));
+    const log = new Log();
+    await logged(log, (into: Log) => both(r, '', s, '', into));
+    out.push(log.join(''));
+  }
+  return out.join('\\n');
+}
+export async function forms(): Promise<string> {
+  const out: string[] = [];
+  const text = new FormData();
+  text.append('a', 'x');
+  const mixed = new FormData();
+  mixed.append('a', new Blob(['12']));
+  mixed.append('c', 'z');
+  mixed.set('d', new Blob(['1', '2', '3']), 'three.txt');
+  for (const form of [new FormData(), text, mixed]) {
+    const log = new Log();
+    await logged(log, async (_: Log) => { await new Response(form).text(); });
+    await logged(log, async (_: Log) => { await new Request('http://x/', { method: 'POST', body: form }).arrayBuffer(); });
+    out.push(log.join(''));
+  }
+  return out.join('\\n');
+}
+`);
+});

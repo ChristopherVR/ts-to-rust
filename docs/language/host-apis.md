@@ -390,10 +390,26 @@ Node.js's `process` global (from `@types/node`, or the compiler's own declaratio
 | `process.version` | `'v24.14.1'`, the Node.js release the host layer is verified against. |
 | `process.versions.NAME` | Node.js 24.14.1's versions (`node`, `v8`, `uv`, `unicode`, `tz`, ...), read by name. |
 | `process.exitCode` | Reads, and `process.exitCode = code` (a number or `undefined`). Node.js's validation: a code that is not a safe integer throws its `RangeError` (`The value of "code" is out of range. ...`), and the code is kept as a 32-bit integer (`2 ** 32 + 5` reads as 5). |
-| `process.exit(code?)` | Flushes standard output and ends the process with the code, or without one with `process.exitCode` (or 0). A code that is not a safe integer panics (Node.js throws its `RangeError`). Pending timers and promises do not run, as in Node.js. |
+| `process.exit(code?)` | Sets `process.exitCode` to `code` when given (`process.exit(undefined)` clears it), emits [`'exit'`](#exit-events), flushes standard output and ends the process with `process.exitCode` (or 0). A code that is not a safe integer panics (Node.js throws its `RangeError`). Pending timers and promises do not run, as in Node.js. |
+| `process.on(event, listener)`, `once`, `addListener`, `prependListener`, `prependOnceListener`, `off`, `removeListener` | Of the [`'beforeExit'` and `'exit'` events](#exit-events), named by a literal. |
 | `process.getBuiltinModule(name)` | A literal name of a module above (`'node:fs'`, `'path'`, `'node:url'`, ...), called directly (`process.getBuiltinModule('node:path').join(a, b)`) or bound to a `const` whose functions are called; the module is resolved as an import of it is. Other names fail at conversion (Node.js would return the module). |
 
-On Windows the strings are the operating system's UTF-16 exactly; elsewhere they are decoded from UTF-8 with U+FFFD for malformed bytes, as Node.js decodes them. See [Async functions and promises](async.md#built-ins) for `process.nextTick`. Other members (`process.on`, `process.memoryUsage`, ...) fail at conversion.
+On Windows the strings are the operating system's UTF-16 exactly; elsewhere they are decoded from UTF-8 with U+FFFD for malformed bytes, as Node.js decodes them. See [Async functions and promises](async.md#built-ins) for `process.nextTick`. Other members (`process.memoryUsage`, `process.emit`, ...) fail at conversion, and so do listeners of other events (`'uncaughtException'`, `'unhandledRejection'`, `'SIGINT'`, ...).
+
+### Exit events
+
+`process.on('beforeExit', listener)` and `process.on('exit', listener)` follow Node.js. When the event loop runs out of work, `'beforeExit'` listeners run with `process.exitCode` (or 0), then the microtasks and `process.nextTick` callbacks they queued; if they queued work that keeps the loop running, it goes on, and `'beforeExit'` comes again when it runs out. Otherwise `'exit'` listeners run once, followed by the promise jobs they queued (not `process.nextTick` callbacks or timers); a rejection they leave unhandled ends the program. `process.exit()` emits `'exit'` without `'beforeExit'` and runs nothing queued. An uncaught error (also an unhandled rejection) sets `process.exitCode` to 1 and emits `'exit'` before it is reported, and a listener may change the status. A listener that calls `process.exit` ends the program at once. A listener is a function of the exit code or of nothing, sync or async (an async listener's promise is ignored, so its rejection is unhandled; removing an async listener fails at conversion).
+
+A converted module cannot know which of the calls a Rust program makes is its last. It takes a program's **end** to be the end of the event loop run of one export: every export of a program that listens runs in the event loop, and when a run ends with listeners registered, the events are emitted and a later run panics (`a run after the process's 'exit'`). So call one entry export, and end `main` as for `process.exitCode`:
+
+```rust
+fn main() {
+    generated::main();
+    std::process::exit(generated::__tsr_host_process::exit_status());
+}
+```
+
+Node.js also warns when more than ten listeners of one event are added (`MaxListenersExceededWarning`, on stderr); compiled code does not.
 
 A program that returns normally ends with `process.exitCode` in Node.js. Compiled code runs inside a Rust program whose `main` decides how it ends, so the generated module offers that status: end `main` with `std::process::exit(generated::__tsr_host_process::exit_status())` to end as Node.js would.
 
@@ -491,7 +507,7 @@ Natively, as undici does, a request sends `accept: */*`, `accept-language: *`, `
 
 The response arrives whole before `fetch` resolves (natively and on `wasm32`); `response.body` then reads it in chunks of up to 64 KiB. Chunk boundaries differ between runs in Node.js as well, so a program cannot depend on them, but a size limit checked while reading does not stop the download early. Natively, `statusText` is the server's reason phrase and a received header value keeps trailing whitespace, as in undici (the response head is read as received, before ureq parses it). In a browser, cross-origin requests follow CORS, so a page sees only the headers the server exposes.
 
-`text()`, `arrayBuffer()`, `bytes()`, `json()` and `blob()` settle after the microtasks undici takes to read its body stream, of a clone and its original too, so output that orders them against other promise jobs matches. The body of a `Blob` is the exception (see [limitations](../limitations.md)).
+`text()`, `arrayBuffer()`, `bytes()`, `json()` and `blob()` settle after the microtasks undici takes to read its body stream, of a clone and its original too, so output that orders them against other promise jobs matches. A `Blob` body, and a `FormData` body with `Blob` fields, is read from the Blobs' streams as in Node.js, taking a turn of the event loop after the first part of each Blob and two more for each further part.
 
 Cloning locks the previous `response.body` stream and replaces it with a fresh branch. A cancellation on one branch can wait for the other branch to finish reading or cancel. Releasing a reader's lock allows another reader to continue at the same offset and preserves `bodyUsed`.
 
@@ -614,10 +630,13 @@ The chunk type is the class's type argument: `Readable<T>`, `Writable<T>`, `Dupl
 - `push`, `unshift`, `read(size?)`, `write(chunk, encoding?, callback?)`, `end(chunk?, encoding?, callback?)`, `cork`, `uncork`, `pause`, `resume`, `isPaused`, `pipe(dest, { end }?)`, `unpipe(dest?)`, `destroy(error?)` and the state properties (`destroyed`, `closed`, `errored`, `readable`, `readableEnded`, `readableFlowing`, `readableLength`, `readableHighWaterMark`, `readableObjectMode`, `writable`, `writableEnded`, `writableFinished`, `writableLength`, `writableHighWaterMark`, `writableObjectMode`, `writableCorked`, `writableNeedDrain`), with Node.js's backpressure, `'drain'` and errors (`write after end`, `Cannot call write after a stream was destroyed`, `The _write() method is not implemented`, ...).
 - `on`, `once` and `addListener` of `'data'`, `'readable'`, `'end'`, `'pause'`, `'resume'`, `'finish'`, `'prefinish'`, `'drain'`, `'close'` and `'error'`, with the event name as a string literal. An `'error'` with no listener is thrown as uncaught, as in Node.js.
 - `pipeline(...streams, callback)`, `finished(stream, callback)` and their `node:stream/promises` forms, of these streams and node:zlib's.
+- `Readable.from(iterable, options?)` of an array, a `Set`, a `Map`, an iterator of one, a generator or an async generator (one chunk per value, as Node.js's `from` reads them, closing a generator when the stream is destroyed), or of a string or a `Buffer` (one chunk). The options are an object literal of `objectMode` (`false` only for `Buffer` chunks), `highWaterMark`, `emitClose` and `autoDestroy`.
+- `for await` over a readable stream (also a `Transform`, `PassThrough`, a zlib stream or a `Duplex`), and its `[Symbol.asyncIterator]()`, as Node.js's iterator: it reads with `read()` on `'readable'`, throws the stream's error, and leaving the loop early destroys the stream (with an `AbortError` when it had not finished).
+- Piping an object stream of strings into a byte stream (`Readable.from(lines).pipe(createGzip())`, `pipeline`), which writes each string as UTF-8, and a byte stream into another byte stream. Other differences of chunk types fail at conversion.
 
 These must hold, or the program fails at conversion: the callback of `write` is a function written in the call (Node.js counts the writes that share one callback function together); a hook's callback is called, not kept; an object-mode `_write` or `_transform` leaves its encoding parameter unused (Node.js passes what the program wrote, which compiled streams do not keep); a `Uint8Array` chunk is made where it is written (`new Uint8Array(...)`, `slice`, `TextEncoder.encode`), since Node.js keeps a view of its memory and compiled streams copy it; a class with a construct hook calls nothing else in its constructor or field initializers; a class extends a stream class directly; and the streams live in one module. A hook that throws something other than an `Error` stops the program.
 
-Fails at conversion: `Readable.from`, `for await` over a stream, `setEncoding` and the `encoding` option, `writev`, `decodeStrings: false`, `signal`, `removeListener`, `off` and `emit`, the `'pipe'` and `'unpipe'` events, `compose`, `Readable.toWeb` and the other web stream adapters, `instanceof` of the classes, piping to `process.stdout` or `fs` streams, and programs typed by `@types/node`, which gives chunks the type `any` (the compiler's own declarations give the chunk type).
+Fails at conversion: `Readable.from` of other iterables (a value typed `Iterable<T>`, a class with an iterator method), of promises or of `null`, `Duplex.from`, `setEncoding` and the `encoding` option, `writev`, `decodeStrings: false`, `signal`, `removeListener`, `off` and `emit`, the `'pipe'` and `'unpipe'` events, `compose`, `Readable.toWeb` and the other web stream adapters, `instanceof` of the classes, piping to `process.stdout` or `fs` streams, and programs that must be typed by `@types/node`, which gives chunks the type `any`: in a project that has `@types/node`, a program importing node:stream is checked with the compiler's own declarations (which give the chunk type) when they accept it, and with `@types/node` only when it uses something they do not declare.
 
 ## Node.js util: `node:util`
 

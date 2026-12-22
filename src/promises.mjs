@@ -591,7 +591,7 @@ export function createPromiseLowering(ctx) {
   function nodeErrorCode(node) {
     let top = node;
     while (top.parent && !ts.isSourceFile(top.parent)) top = top.parent;
-    const match = ts.isFunctionDeclaration(top) && /^__tsr(Plain)?Error_(ERR_[A-Z_]+?)(?:_\d+)?$/u.exec(top.name?.text ?? '');
+    const match = ts.isFunctionDeclaration(top) && /^__tsr(Plain)?Error_(ERR_[A-Z_]+?|ABORT_ERR)(?:_\d+)?$/u.exec(top.name?.text ?? '');
     return match ? [Boolean(match[1]), match[2]] : undefined;
   }
 
