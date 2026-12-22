@@ -41,11 +41,13 @@ pub enum JsErrorTsrObject {
         name: ::std::vec::Vec<::core::primitive::u16>,
         message: ::std::vec::Vec<::core::primitive::u16>,
         tsr_own_message: bool,
+        tsr_cause: ::core::option::Option<self::__tsr_error::Error>,
     },
     OutOfStockError {
         name: ::std::vec::Vec<::core::primitive::u16>,
         message: ::std::vec::Vec<::core::primitive::u16>,
         tsr_own_message: bool,
+        tsr_cause: ::core::option::Option<self::__tsr_error::Error>,
     },
 }
 
@@ -79,6 +81,16 @@ impl JsErrorTsrObject {
     pub fn mut_tsr_own_message(&mut self) -> &mut bool {
         match self {
             Self::InventoryError { tsr_own_message, .. } | Self::OutOfStockError { tsr_own_message, .. } => tsr_own_message,
+        }
+    }
+    pub fn ref_tsr_cause(&self) -> &::core::option::Option<self::__tsr_error::Error> {
+        match self {
+            Self::InventoryError { tsr_cause, .. } | Self::OutOfStockError { tsr_cause, .. } => tsr_cause,
+        }
+    }
+    pub fn mut_tsr_cause(&mut self) -> &mut ::core::option::Option<self::__tsr_error::Error> {
+        match self {
+            Self::InventoryError { tsr_cause, .. } | Self::OutOfStockError { tsr_cause, .. } => tsr_cause,
         }
     }
 }
@@ -229,13 +241,15 @@ pub fn inventory_error_new(message: ::std::vec::Vec<::core::primitive::u16>) -> 
     let mut __tsr_field_name: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_message: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_tsru_ownu_message: bool;
+    #[allow(unused_assignments)] let mut __tsr_field_tsru_cause: ::core::option::Option<self::__tsr_error::Error> = ::core::option::Option::None;
     __tsr_field_name = ::std::vec![69, 114, 114, 111, 114];
     __tsr_field_message = ::std::vec![];
     __tsr_field_tsru_ownu_message = false;
+    __tsr_field_tsru_cause.take();
     __tsr_field_message = message.clone();
     __tsr_field_tsru_ownu_message = true;
     __tsr_field_name = ::std::vec![73, 110, 118, 101, 110, 116, 111, 114, 121, 69, 114, 114, 111, 114];
-    let this: JsError = self::__tsr_object::Handle::new(JsErrorTsrObject::InventoryError { name: __tsr_field_name, message: __tsr_field_message, tsr_own_message: __tsr_field_tsru_ownu_message });
+    let this: JsError = self::__tsr_object::Handle::new(JsErrorTsrObject::InventoryError { name: __tsr_field_name, message: __tsr_field_message, tsr_own_message: __tsr_field_tsru_ownu_message, tsr_cause: __tsr_field_tsru_cause });
     this
 }
 
@@ -245,15 +259,17 @@ pub fn out_of_stock_error_new(sku: ::std::vec::Vec<::core::primitive::u16>, requ
     let mut __tsr_field_name: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_message: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_tsru_ownu_message: bool;
+    #[allow(unused_assignments)] let mut __tsr_field_tsru_cause: ::core::option::Option<self::__tsr_error::Error> = ::core::option::Option::None;
     let message_1: ::std::vec::Vec<::core::primitive::u16> = self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![], sku.as_slice()), [58, 32, 114, 101, 113, 117, 101, 115, 116, 101, 100, 32].as_slice()), (self::__tsr_int_ops::number_text(requested)).as_slice()), [44, 32, 111, 110, 108, 121, 32].as_slice()), (self::__tsr_int_ops::number_text(available)).as_slice()), [32, 105, 110, 32, 115, 116, 111, 99, 107].as_slice());
     __tsr_field_name = ::std::vec![69, 114, 114, 111, 114];
     __tsr_field_message = ::std::vec![];
     __tsr_field_tsru_ownu_message = false;
+    __tsr_field_tsru_cause.take();
     __tsr_field_message = message_1.clone();
     __tsr_field_tsru_ownu_message = true;
     __tsr_field_name = ::std::vec![73, 110, 118, 101, 110, 116, 111, 114, 121, 69, 114, 114, 111, 114];
     __tsr_field_name = ::std::vec![79, 117, 116, 79, 102, 83, 116, 111, 99, 107, 69, 114, 114, 111, 114];
-    let this: JsError = self::__tsr_object::Handle::new(JsErrorTsrObject::OutOfStockError { name: __tsr_field_name, message: __tsr_field_message, tsr_own_message: __tsr_field_tsru_ownu_message });
+    let this: JsError = self::__tsr_object::Handle::new(JsErrorTsrObject::OutOfStockError { name: __tsr_field_name, message: __tsr_field_message, tsr_own_message: __tsr_field_tsru_ownu_message, tsr_cause: __tsr_field_tsru_cause });
     this
 }
 
@@ -335,7 +351,7 @@ pub fn inventory_new() -> Inventory {
 
 pub fn inventory_add(this: &Inventory, item: &Item, at: self::__tsr_date::Date) -> ::core::result::Result<(), self::__tsr_error::Error> {
     if self::__tsr_object::operand((item.with(|o| o.ref_sku().clone())).as_slice(), |__tsr_key| this.with(|o| o.ref_items().has(__tsr_key))) {
-        return ::core::result::Result::Err({ let __tsr_thrown = inventory_error_new(self::__tsr_text_ops::concat(::std::vec![100, 117, 112, 108, 105, 99, 97, 116, 101, 32, 83, 75, 85, 32], (item.with(|o| o.ref_sku().clone())).as_slice())); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = inventory_error_new(self::__tsr_text_ops::concat(::std::vec![100, 117, 112, 108, 105, 99, 97, 116, 101, 32, 83, 75, 85, 32], (item.with(|o| o.ref_sku().clone())).as_slice())); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     { let __tsr_arg0 = item.with(|o| o.ref_sku().clone()); let __tsr_arg1 = item.clone(); this.with_mut(|o| { o.mut_items().set(__tsr_arg0, __tsr_arg1); }) };
     { let __tsr_arg0 = Movement { sku: item.with(|o| o.ref_sku().clone()), change: item.with(|o| *o.ref_quantity()), at: at.clone() }; this.with_mut(|o| o.mut_movements().push(__tsr_arg0)) };
@@ -347,13 +363,13 @@ pub fn inventory_add(this: &Inventory, item: &Item, at: self::__tsr_date::Date) 
 pub fn inventory_take(this: &Inventory, sku: ::std::vec::Vec<::core::primitive::u16>, count: f64, at: self::__tsr_date::Date) -> ::core::result::Result<(), self::__tsr_error::Error> {
     let item: ::core::option::Option<Item> = this.with(|o| o.ref_items().get(sku.as_slice()));
     if item.is_none() {
-        return ::core::result::Result::Err({ let __tsr_thrown = inventory_error_new(self::__tsr_text_ops::concat(::std::vec![117, 110, 107, 110, 111, 119, 110, 32, 83, 75, 85, 32], sku.as_slice())); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = inventory_error_new(self::__tsr_text_ops::concat(::std::vec![117, 110, 107, 110, 111, 119, 110, 32, 83, 75, 85, 32], sku.as_slice())); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     if (!(count.fract() == 0.0)) || (count <= 0_f64) {
         return ::core::result::Result::Err(self::__tsr_error::Error::new("RangeError", self::__tsr_text_ops::concat(::std::vec![105, 110, 118, 97, 108, 105, 100, 32, 99, 111, 117, 110, 116, 32], (self::__tsr_int_ops::number_text(count)).as_slice())));
     }
     if count > item.as_ref().expect("value is not undefined").with(|o| *o.ref_quantity()) {
-        return ::core::result::Result::Err({ let __tsr_thrown = out_of_stock_error_new(sku.clone(), count, item.as_ref().expect("value is not undefined").with(|o| *o.ref_quantity())); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = out_of_stock_error_new(sku.clone(), count, item.as_ref().expect("value is not undefined").with(|o| *o.ref_quantity())); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     { let __tsr_value = item.as_ref().expect("value is not undefined").with(|o| *o.ref_quantity()) - count; item.as_ref().expect("value is not undefined").with_mut(|o| *o.mut_quantity() = __tsr_value); }
     { let __tsr_arg0 = Movement { sku: sku.clone(), change: -count, at: at.clone() }; this.with_mut(|o| o.mut_movements().push(__tsr_arg0)) };
@@ -492,9 +508,21 @@ pub mod __tsr_error {
     }
 
     /// The own properties a program gave an error (`error.detail = 1`), in the order it added
-    /// them: dynamic values (`__tsr_dyn::Value`).
+    /// them: dynamic values (`__tsr_dyn::Value`). Then its `stack`, once read or assigned.
     #[derive(Default)]
-    pub struct Added(::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>);
+    pub struct Added(
+        ::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>,
+        ::std::sync::Mutex<::core::option::Option<::std::vec::Vec<u16>>>,
+    );
+
+    /// The frame `error.stack` shows where Node.js lists the frames of the running program.
+    pub const FRAME: &str = "\n    at <compiled>";
+
+    /// The stack of an error whose header (`name: message`) is `header`.
+    pub fn framed(mut header: ::std::vec::Vec<u16>) -> ::std::vec::Vec<u16> {
+        header.extend(FRAME.encode_utf16());
+        header
+    }
 
     /// A value the program gave an error's property.
     pub type AddedValue = ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>;
@@ -535,6 +563,29 @@ pub mod __tsr_error {
             added.iter().find(|(name, _)| name.iter().copied().eq(field.encode_utf16()))
                 .and_then(|(_, value)| value.downcast_ref::<Rewritten>())
                 .map(|value| value.0.clone())
+        }
+
+        /// `error.stack`: `name: message` as it is at the first read (V8 formats the header
+        /// then), and one frame.
+        pub fn stack(&self) -> ::std::vec::Vec<u16> {
+            let mut stack = self.identity.1.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+            stack.get_or_insert_with(|| framed(self.to_text())).clone()
+        }
+
+        /// `error.stack = value`.
+        pub fn set_stack(&self, value: ::std::vec::Vec<u16>) {
+            *self.identity.1.lock().unwrap_or_else(::std::sync::PoisonError::into_inner) = ::core::option::Option::Some(value);
+        }
+
+        /// An error Node.js makes outside any call of the program, whose stack has no frames.
+        pub fn frameless(self) -> Self {
+            self.set_stack(self.to_text());
+            self
+        }
+
+        /// The error's identity, which `util.inspect` names circular references by.
+        pub fn address(&self) -> usize {
+            ::std::sync::Arc::as_ptr(&self.identity) as usize
         }
 
         /// `error.name` now. The `name` field stays the constructor's, which `instanceof` tests.
@@ -656,8 +707,9 @@ pub mod __tsr_error {
             }
         }
 
+        /// `error.errors` of an AggregateError; other errors have no `errors` property.
         pub fn aggregate_errors(&self) -> ::std::vec::Vec<Self> {
-            self.errors.as_deref().cloned().unwrap_or_default()
+            self.errors.as_deref().cloned().expect("reading errors of an error that is not an AggregateError is unsupported")
         }
 
         /// A `SuppressedError`: `error` was thrown while `suppressed` was pending (disposal).
@@ -1057,30 +1109,95 @@ pub mod __tsr_object {
 
     pub struct Handle<T: Object>(Arc<Node<T>>);
 
-    ::std::thread_local! {
-        static JSON_OPEN: ::std::cell::RefCell<::std::vec::Vec<usize>> =
-            const { ::std::cell::RefCell::new(::std::vec::Vec::new()) };
+    /// The key a value `JSON.stringify` writes is reached by.
+    #[derive(Clone, Default)]
+    pub enum JsonKey {
+        #[default]
+        Root,
+        Index(usize),
+        Property(::std::borrow::Cow<'static, str>),
     }
 
-    /// An object `JSON.stringify` is writing: one met again closes a circular structure.
+    impl JsonKey {
+        fn describe(&self) -> ::std::string::String {
+            match self {
+                Self::Index(index) => ::std::format!("index {index}"),
+                Self::Property(key) if !key.is_empty() => ::std::format!("property '{key}'"),
+                _ => "<anonymous>".into(),
+            }
+        }
+    }
+
+    /// The arrays and objects `JSON.stringify` is writing (how each was reached, its identity
+    /// and its constructor), the key of the value written next, and the failure of the call.
+    #[derive(Default)]
+    struct JsonState {
+        open: ::std::vec::Vec<(JsonKey, usize, &'static str)>,
+        key: JsonKey,
+        failure: ::core::option::Option<::std::string::String>,
+    }
+
+    ::std::thread_local! {
+        static JSON: ::std::cell::RefCell<JsonState> = ::std::cell::RefCell::default();
+    }
+
+    /// The key of the value written next.
+    pub fn json_key(key: JsonKey) {
+        JSON.with(|state| state.borrow_mut().key = key);
+    }
+
+    /// V8's message when the value written held a circular structure.
+    pub fn json_failure() -> ::core::option::Option<::std::vec::Vec<u16>> {
+        JSON.with(|state| state.borrow_mut().failure.take())
+            .map(|message| message.encode_utf16().collect())
+    }
+
+    /// An array or object `JSON.stringify` is writing: one met again (by its address; 0 for a
+    /// value without identity) closes a circular structure, and is not written.
     pub struct JsonOpen;
 
     impl JsonOpen {
-        pub fn new(address: usize) -> Self {
-            JSON_OPEN.with(|open| {
-                assert!(
-                    !open.borrow().contains(&address),
-                    "TypeError: Converting circular structure to JSON"
+        pub fn new(address: usize, constructor: &'static str) -> ::core::option::Option<Self> {
+            JSON.with(|state| {
+                let state = &mut *state.borrow_mut();
+                let key = ::std::mem::take(&mut state.key);
+                if state.failure.is_some() {
+                    return ::core::option::Option::None;
+                }
+                let start = state.open.iter().position(|entry| address != 0 && entry.1 == address);
+                let ::core::option::Option::Some(start) = start else {
+                    state.open.push((key, address, constructor));
+                    return ::core::option::Option::Some(Self);
+                };
+                let line = |entry: &(JsonKey, usize, &'static str)| {
+                    ::std::format!(
+                        "\n    |     {} -> object with constructor '{}'",
+                        entry.0.describe(),
+                        entry.2
+                    )
+                };
+                let mut message = ::std::format!(
+                    "Converting circular structure to JSON\n    --> starting at object with constructor '{}'",
+                    state.open[start].2
                 );
-                open.borrow_mut().push(address);
-            });
-            Self
+                let middle = &state.open[start + 1..];
+                if middle.len() > 3 {
+                    message.extend(middle[..2].iter().map(line));
+                    message.push_str("\n    |     ...");
+                    message.push_str(&line(&middle[middle.len() - 1]));
+                } else {
+                    message.extend(middle.iter().map(line));
+                }
+                message.push_str(&::std::format!("\n    --- {} closes the circle", key.describe()));
+                state.failure = ::core::option::Option::Some(message);
+                ::core::option::Option::None
+            })
         }
     }
 
     impl Drop for JsonOpen {
         fn drop(&mut self) {
-            JSON_OPEN.with(|open| open.borrow_mut().pop());
+            JSON.with(|state| state.borrow_mut().open.pop());
         }
     }
 

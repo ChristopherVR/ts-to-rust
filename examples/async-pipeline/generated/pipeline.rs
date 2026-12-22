@@ -274,9 +274,21 @@ pub mod __tsr_error {
     }
 
     /// The own properties a program gave an error (`error.detail = 1`), in the order it added
-    /// them: dynamic values (`__tsr_dyn::Value`).
+    /// them: dynamic values (`__tsr_dyn::Value`). Then its `stack`, once read or assigned.
     #[derive(Default)]
-    pub struct Added(::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>);
+    pub struct Added(
+        ::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>,
+        ::std::sync::Mutex<::core::option::Option<::std::vec::Vec<u16>>>,
+    );
+
+    /// The frame `error.stack` shows where Node.js lists the frames of the running program.
+    pub const FRAME: &str = "\n    at <compiled>";
+
+    /// The stack of an error whose header (`name: message`) is `header`.
+    pub fn framed(mut header: ::std::vec::Vec<u16>) -> ::std::vec::Vec<u16> {
+        header.extend(FRAME.encode_utf16());
+        header
+    }
 
     /// A value the program gave an error's property.
     pub type AddedValue = ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>;
@@ -317,6 +329,29 @@ pub mod __tsr_error {
             added.iter().find(|(name, _)| name.iter().copied().eq(field.encode_utf16()))
                 .and_then(|(_, value)| value.downcast_ref::<Rewritten>())
                 .map(|value| value.0.clone())
+        }
+
+        /// `error.stack`: `name: message` as it is at the first read (V8 formats the header
+        /// then), and one frame.
+        pub fn stack(&self) -> ::std::vec::Vec<u16> {
+            let mut stack = self.identity.1.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+            stack.get_or_insert_with(|| framed(self.to_text())).clone()
+        }
+
+        /// `error.stack = value`.
+        pub fn set_stack(&self, value: ::std::vec::Vec<u16>) {
+            *self.identity.1.lock().unwrap_or_else(::std::sync::PoisonError::into_inner) = ::core::option::Option::Some(value);
+        }
+
+        /// An error Node.js makes outside any call of the program, whose stack has no frames.
+        pub fn frameless(self) -> Self {
+            self.set_stack(self.to_text());
+            self
+        }
+
+        /// The error's identity, which `util.inspect` names circular references by.
+        pub fn address(&self) -> usize {
+            ::std::sync::Arc::as_ptr(&self.identity) as usize
         }
 
         /// `error.name` now. The `name` field stays the constructor's, which `instanceof` tests.
@@ -438,8 +473,9 @@ pub mod __tsr_error {
             }
         }
 
+        /// `error.errors` of an AggregateError; other errors have no `errors` property.
         pub fn aggregate_errors(&self) -> ::std::vec::Vec<Self> {
-            self.errors.as_deref().cloned().unwrap_or_default()
+            self.errors.as_deref().cloned().expect("reading errors of an error that is not an AggregateError is unsupported")
         }
 
         /// A `SuppressedError`: `error` was thrown while `suppressed` was pending (disposal).
@@ -839,30 +875,95 @@ pub mod __tsr_object {
 
     pub struct Handle<T: Object>(Arc<Node<T>>);
 
-    ::std::thread_local! {
-        static JSON_OPEN: ::std::cell::RefCell<::std::vec::Vec<usize>> =
-            const { ::std::cell::RefCell::new(::std::vec::Vec::new()) };
+    /// The key a value `JSON.stringify` writes is reached by.
+    #[derive(Clone, Default)]
+    pub enum JsonKey {
+        #[default]
+        Root,
+        Index(usize),
+        Property(::std::borrow::Cow<'static, str>),
     }
 
-    /// An object `JSON.stringify` is writing: one met again closes a circular structure.
+    impl JsonKey {
+        fn describe(&self) -> ::std::string::String {
+            match self {
+                Self::Index(index) => ::std::format!("index {index}"),
+                Self::Property(key) if !key.is_empty() => ::std::format!("property '{key}'"),
+                _ => "<anonymous>".into(),
+            }
+        }
+    }
+
+    /// The arrays and objects `JSON.stringify` is writing (how each was reached, its identity
+    /// and its constructor), the key of the value written next, and the failure of the call.
+    #[derive(Default)]
+    struct JsonState {
+        open: ::std::vec::Vec<(JsonKey, usize, &'static str)>,
+        key: JsonKey,
+        failure: ::core::option::Option<::std::string::String>,
+    }
+
+    ::std::thread_local! {
+        static JSON: ::std::cell::RefCell<JsonState> = ::std::cell::RefCell::default();
+    }
+
+    /// The key of the value written next.
+    pub fn json_key(key: JsonKey) {
+        JSON.with(|state| state.borrow_mut().key = key);
+    }
+
+    /// V8's message when the value written held a circular structure.
+    pub fn json_failure() -> ::core::option::Option<::std::vec::Vec<u16>> {
+        JSON.with(|state| state.borrow_mut().failure.take())
+            .map(|message| message.encode_utf16().collect())
+    }
+
+    /// An array or object `JSON.stringify` is writing: one met again (by its address; 0 for a
+    /// value without identity) closes a circular structure, and is not written.
     pub struct JsonOpen;
 
     impl JsonOpen {
-        pub fn new(address: usize) -> Self {
-            JSON_OPEN.with(|open| {
-                assert!(
-                    !open.borrow().contains(&address),
-                    "TypeError: Converting circular structure to JSON"
+        pub fn new(address: usize, constructor: &'static str) -> ::core::option::Option<Self> {
+            JSON.with(|state| {
+                let state = &mut *state.borrow_mut();
+                let key = ::std::mem::take(&mut state.key);
+                if state.failure.is_some() {
+                    return ::core::option::Option::None;
+                }
+                let start = state.open.iter().position(|entry| address != 0 && entry.1 == address);
+                let ::core::option::Option::Some(start) = start else {
+                    state.open.push((key, address, constructor));
+                    return ::core::option::Option::Some(Self);
+                };
+                let line = |entry: &(JsonKey, usize, &'static str)| {
+                    ::std::format!(
+                        "\n    |     {} -> object with constructor '{}'",
+                        entry.0.describe(),
+                        entry.2
+                    )
+                };
+                let mut message = ::std::format!(
+                    "Converting circular structure to JSON\n    --> starting at object with constructor '{}'",
+                    state.open[start].2
                 );
-                open.borrow_mut().push(address);
-            });
-            Self
+                let middle = &state.open[start + 1..];
+                if middle.len() > 3 {
+                    message.extend(middle[..2].iter().map(line));
+                    message.push_str("\n    |     ...");
+                    message.push_str(&line(&middle[middle.len() - 1]));
+                } else {
+                    message.extend(middle.iter().map(line));
+                }
+                message.push_str(&::std::format!("\n    --- {} closes the circle", key.describe()));
+                state.failure = ::core::option::Option::Some(message);
+                ::core::option::Option::None
+            })
         }
     }
 
     impl Drop for JsonOpen {
         fn drop(&mut self) {
-            JSON_OPEN.with(|open| open.borrow_mut().pop());
+            JSON.with(|state| state.borrow_mut().open.pop());
         }
     }
 
@@ -2645,6 +2746,29 @@ pub mod __tsr_async {
         }
     }
 
+    /// The `process` events of a program that listens for them (native/src/host/process.rs):
+    /// 'beforeExit' when the loop runs out of work, 'exit' when nothing came of it, and 'exit'
+    /// before an uncaught error is reported (giving the process's status). Once `ended`, the
+    /// program's one run is over.
+    #[derive(Clone, Copy)]
+    pub struct ProcessEvents {
+        pub before_exit: fn() -> Result<(), Error>,
+        pub exit: fn() -> Result<(), Error>,
+        pub fatal: fn() -> i32,
+        pub ended: fn() -> bool,
+    }
+
+    static PROCESS_EVENTS: ::std::sync::OnceLock<ProcessEvents> = ::std::sync::OnceLock::new();
+
+    pub fn listen_process(events: ProcessEvents) {
+        PROCESS_EVENTS.get_or_init(|| events);
+    }
+
+    /// An uncaught error of code the loop does not run (an 'exit' listener in `process.exit`).
+    pub fn report_uncaught(error: &Error) -> ! {
+        uncaught(error)
+    }
+
     fn fatal(line: ::std::string::String) -> ! {
         #[cfg(test)]
         ::std::panic!("{line}");
@@ -2657,12 +2781,13 @@ pub mod __tsr_async {
         #[cfg(all(not(test), not(target_arch = "wasm32")))]
         {
             flush_warnings();
+            let status = PROCESS_EVENTS.get().map_or(1, |events| (events.fatal)());
             // Node.js ends the lines of a fatal error with CRLF on Windows (an inspected object
             // can have several).
             let end = if ::core::cfg!(windows) { "\r\n" } else { "\n" };
             let text = line.replace('\n', end);
             ::std::eprint!("{text}{end}");
-            ::std::process::exit(1)
+            ::std::process::exit(status)
         }
     }
 
@@ -3523,7 +3648,7 @@ pub mod __tsr_async {
                 target.reject(Error::aggregate(
                     errors,
                     "All promises were rejected".encode_utf16().collect(),
-                ));
+                ).frameless());
             }
         };
         for (index, promise) in promises.into_iter().enumerate() {
@@ -4249,6 +4374,11 @@ pub mod __tsr_async {
                 break;
             }
         }
+        check_rejections();
+    }
+
+    /// Ends the program if a promise rejected so far is still unhandled.
+    fn check_rejections() {
         let rejected = with_loop(|state| ::core::mem::take(&mut state.rejected));
         for promise in rejected {
             if let Some(error) = promise.unhandled() {
@@ -4402,6 +4532,10 @@ pub mod __tsr_async {
 
     /// Starts a run on this thread.
     fn begin() {
+        assert!(
+            !PROCESS_EVENTS.get().is_some_and(|events| (events.ended)()),
+            "a run after the process's 'exit': a program that listens for 'beforeExit' or 'exit' runs one entry export"
+        );
         with_loop(|state| {
             assert!(!state.running, "__tsr_async::run cannot be nested");
             *state = EventLoop {
@@ -4450,19 +4584,45 @@ pub mod __tsr_async {
                 return Step::Yield;
             }
             if !alive() {
-                // Out of work: Node.js's 'beforeExit', which may queue more, then 'exit'.
-                let Some(external) = with_loop(|state| state.external.clone()) else {
+                if LOADING.get() {
                     return Step::Exit;
-                };
-                if let Err(error) = external.before_exit() {
+                }
+                // Out of work: Node.js's 'beforeExit', which may queue more, then 'exit'.
+                let external = with_loop(|state| state.external.clone());
+                let events = PROCESS_EVENTS.get();
+                if let Some(external) = &external {
+                    if let Err(error) = external.before_exit() {
+                        uncaught(&error);
+                    }
+                    run_microtasks();
+                    if alive() {
+                        continue;
+                    }
+                }
+                if let Some(events) = events {
+                    if let Err(error) = (events.before_exit)() {
+                        uncaught(&error);
+                    }
+                    run_microtasks();
+                    if alive() {
+                        continue;
+                    }
+                }
+                if let Some(external) = &external
+                    && let Err(error) = external.exit()
+                {
                     uncaught(&error);
                 }
-                run_microtasks();
-                if alive() {
-                    continue;
-                }
-                if let Err(error) = external.exit() {
-                    uncaught(&error);
+                if let Some(events) = events {
+                    if let Err(error) = (events.exit)() {
+                        uncaught(&error);
+                    }
+                    // Once the loop has ended, Node.js still runs the promise jobs the
+                    // 'exit' listeners queued, but no `process.nextTick` callbacks.
+                    while let Some(job) = next_microtask() {
+                        job();
+                    }
+                    check_rejections();
                 }
                 return Step::Exit;
             }
@@ -4581,6 +4741,20 @@ pub mod __tsr_async {
     /// As `run` does.
     pub fn run_sync<T>(body: impl FnOnce() -> T) -> T {
         run_sync_in(Entry::Task, body)
+    }
+
+    ::std::thread_local! {
+        /// Whether the run is of module code whose exports are used after it.
+        static LOADING: ::core::cell::Cell<bool> = const { ::core::cell::Cell::new(false) };
+    }
+
+    /// A run of the module code of a program with exports: when it is out of work the process
+    /// goes on, so 'beforeExit' and 'exit' wait for the end of the export's run.
+    pub fn loading<T>(run: impl FnOnce() -> T) -> T {
+        LOADING.set(true);
+        let result = run();
+        LOADING.set(false);
+        result
     }
 
     /// `run_sync` for an entry of the given kind (see `Entry`).

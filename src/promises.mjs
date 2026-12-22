@@ -1833,6 +1833,8 @@ export function createPromiseLowering(ctx) {
     if (either) return either;
     // A dynamic value is data: it holds no promise, and no thenable where the program defines none.
     if (value?.type === 'dyn' && !definesThen()) return value;
+    // Nor does a primitive an `unknown` parameter was given in this copy of the function.
+    if (['f64', 'text', 'bool', 'bigint'].includes(value?.type)) return value;
     if (!promisedOf(value?.type)) fail(node, 'awaiting a thenable that is not a Promise is unsupported');
     return value;
   }

@@ -52,7 +52,7 @@ release workflow uses it as the GitHub release notes.
   locales. Strings support `toString`, `valueOf`, `toLocaleString` and the HTML methods.
 - Date formats take any string as `timeZone`, name literal named zones with short and long names,
   read the host's zone from `resolvedOptions().timeZone`, and support the `iso8601` calendar.
-  `Intl.supportedValuesOf`, `Intl.getCanonicalLocales` and `supportedLocalesOf` take literal arguments.
+  `Intl.supportedValuesOf`, `Intl.getCanonicalLocales` and `supportedLocalesOf` are supported.
   On Windows the time zone follows the user's region, as Node.js's ICU does.
 - Comparisons, `typeof`, conditions and string conversions see the real value when a call reset a
   narrowed property or variable.
@@ -62,7 +62,7 @@ release workflow uses it as the GitHub release notes.
   parameters, and class expressions that are constructed, passed or listed where they stand compile.
 - Changes made while modules load (counters, static fields, registries, arrays an initializer fills)
   are kept; they were lost. Top-level statements and static blocks can call static methods and change
-  static fields. Where the values cannot be computed at conversion, the program fails to convert.
+  static fields.
 - JSON modules load (`import data from './x.json' with { type: 'json' }`), and module constants may
   hold `undefined`, `null` and optional values. Module state assigned on first use
   (`if (!x) x = make(); return x;`) may hold a class instance or record.
@@ -130,7 +130,7 @@ release workflow uses it as the GitHub release notes.
   converts to a string or number while it may be both `null` and `undefined`, and
   `JSON.stringify` writes a namespace held in an array, a record or a union, also with a key
   list or indentation.
-- Overloads may return a member of the union their implementation returns (`function parse(x: string): number; function parse(x: number): string;` over `number | string`), a smaller union of its members, or the type without `undefined`: calls they type narrow the result, as `as` does. A conditional expression as a statement (`ready ? start() : queue.push(job);`) runs as `if`/`else`, and a destructuring assignment of an existing array in a conditional place compiles when its value is not read (`flag && ([a, b] = xs);`). Static fields and `this`-free static methods of a class extending Promise can be read and called through a class extending it. Printing an `Error` and `Atomics.waitAsync` still fail at conversion, now with messages that say why (the stack trace holds the file's path and Node.js's own line numbers; a wait's timeout order depends on Node.js's start-up time).
+- Overloads may return a member of the union their implementation returns (`function parse(x: string): number; function parse(x: number): string;` over `number | string`), a smaller union of its members, or the type without `undefined`: calls they type narrow the result, as `as` does. A conditional expression as a statement (`ready ? start() : queue.push(job);`) runs as `if`/`else`, and a destructuring assignment of an existing array in a conditional place compiles when its value is not read (`flag && ([a, b] = xs);`). Static fields and `this`-free static methods of a class extending Promise can be read and called through a class extending it. `Atomics.waitAsync` still fails at conversion, now with a message that says why (a wait's timeout order depends on Node.js's start-up time).
 - More array writes are shown to stay inside their array, so they compile instead of failing at
   conversion: `a[a.length - 1] = x` and `a[a.length - k]` where the array is known to have `k`
   elements (after `push`, inside `if (a.length > 0)` or a loop over it, past
@@ -813,6 +813,108 @@ Host APIs:
   so a package typed by both `.d.cts` and `.d.ts` files is seeded from the declarations the
   program resolves, and only the overloads the program calls are seeded.
 - `TS_TO_RUST_DUMP_PACKAGE=1` prints the typed modules lowered from JavaScript packages.
+- TypeScript `enum` compiles: numeric, string, mixed, computed, `const` and `declare const` enums,
+  merged declarations, reverse mapping, enum objects as values, and enums exported across modules
+  and from packages compiled from source.
+- TypeScript `namespace` blocks with values compile, including nested ones and ones merged with
+  functions, classes and enums.
+- `never` parameters and locals (`assertNever`) compile and receive the value that reaches them. A
+  `switch` no longer runs its last case for a value outside the discriminant's type.
+- Abstract properties can be writable, and can be implemented by fields and parameter properties. A
+  subclass can redeclare a field with a narrower type, and a getter can narrow the union of the one
+  it overrides.
+- Static fields initialized by factory or function calls (`static zero = Money.of(0)`) compile, and
+  `x.constructor.name` and `x.constructor === C` work for class instances.
+- Module code with load-time effects (console output, the clock, `Math.random`, `process.env`,
+  `node:fs`, thrown errors, closures built at load) compiles: the generated module has an `init()`
+  that runs the top-level code of all modules once, in Node.js's order, and every export runs it
+  first. Programs that do not need it are unchanged.
+- Module code may use top-level `await` on file I/O, `fetch` and timers; `init()` runs the event
+  loop until it finishes (not on `wasm32`). A program with exports may not leave timers, promises or
+  callbacks pending at load.
+- Exported `let` bindings of the entry module are read through getter functions, and
+  `import.meta.main` compiles there: `true` for a program without exports, `false` for a library.
+- Fixed: writes made through functions held in arrays, parameters, `let`s or fields while modules
+  load could be lost or applied late, and module data that read the host (such as `process.pid`)
+  could be computed at first use instead of at load.
+- Errors print with `console.log`, `console.error`, `util.inspect` and `util.format` as in Node.js,
+  with their properties, causes and `AggregateError` errors; the stack frames are one
+  `at <compiled>` line. `error.stack` can be read, stored and assigned.
+- Caught values can be kept as `unknown` (for example `{ error }`) where thrown objects have no
+  properties of their own, and `Error` subclasses and functions can pass `options?: ErrorOptions` on
+  to `super`.
+- Console output and `util.inspect` show `any` and `unknown` values and `Promise.allSettled`
+  results, and console methods can be passed as callbacks (`promise.catch(console.error)`,
+  `items.forEach(console.log)`).
+- `JSON.stringify` of a circular record structure throws a catchable `TypeError` with V8's message
+  instead of panicking. A property read of a failed non-null assertion throws a `TypeError` in every
+  function a `try` block or rejection handler may run, function values among them.
+- Compiled packages: array destructuring patterns, arrow functions exported as constants (including
+  default exports), and classes extending `Error`.
+- `Intl` formats, `toLocaleString` and date locale methods accept locales known only at run time
+  (`string`, `string[]`, or missing), including any default locale, using the converting Node.js's
+  ICU data. `Intl.Collator`, `localeCompare` and `Intl.Segmenter` do too, with each locale's
+  tailoring and `-u-co`, `kf` and `kn` keywords.
+- Number digit options and currency codes (with a literal locale) may be values known only at run
+  time, as may the arguments of `Intl.getCanonicalLocales`, `supportedLocalesOf` and
+  `supportedValuesOf` and the calendar codes `Intl.DisplayNames` names.
+- Date ranges may carry time zone names, and collators for zh-TW, zh-CN, nb-NO, sr-RS and other
+  locales without data of their own convert.
+- Fixed: `formatRange` of two times shown as one writes a plain space where Node.js does, and
+  `en-US-u-va-posix` is refused instead of being collated as `en-US`.
+- Changed union and `unknown` locals captured by functions and async code are shared instead of
+  refused, and functions and closures returning a dynamic value may reach the end of their body
+  without a `return`.
+- `??=`, `||=` and `&&=` give their value for locals, module state, fields and dictionary entries,
+  as in `(groups[key] ??= []).push(item)` and `return (cache[id] ??= load(id))`; one of a local
+  crashed the converter.
+- `yield*` accepts a generator with a different return type (a direct call with no `return` or
+  `yield` in `finally`) and forwards into a wider sent union. `yield` values and `next(value)` work
+  where `TNext` is `any` or `unknown`.
+- Arrays, Maps, Sets and byte arrays passed to generators or used as an `Iterable` are shared when
+  they change afterwards. Stored iterators, `yield*` and `Iterable`s over a `Map` or `Set` that
+  changes read it live; they missed later entries.
+- A promise of a new record or array can stand where a promise of a wider type is expected,
+  `Promise.all` of `Promise<unknown>` values works, and values typed `unknown` or `any` can be
+  awaited in programs that define no `then` member.
+- `||`, `&&` and `??` work between values of different kinds, and objects (including byte arrays and
+  objects made by calls) are truthy conditions.
+- Unions of object types without a discriminant are supported (`'radius' in shape`), one member can
+  be given where the union is expected, and so are `T | T[]` unions of an object or an array of
+  them. Fixed: `Object.keys`, `values` and `entries` of a discriminated union listed the fields of
+  every variant.
+- Arrays, dictionaries, Maps and Sets compare by identity with `===` and `!==`, and unions with
+  array, class or Date members convert to strings.
+- `indexOf`, `lastIndexOf` and `includes` search arrays of optional values. Fixed reading
+  `T | null | undefined` values from a `Map` and converting shared arrays to strings.
+- Array methods accept computed function values as callbacks (`items.map(options.format)`,
+  `xs.sort(orders[key]!)`, `xs.filter(matching(2))`), and generic functions can be used as values of
+  function types with optional parameters.
+- A record passed to an `unknown` parameter that only logs, serializes or `typeof`-tests it stays
+  usable; tuples and dictionaries of records can become dynamic values.
+- Fixed: destructuring assignments inside `if (true)` initialize late locals.
+- Element writes compile after a non-null assertion or a test that shows the element is not
+  `undefined`, including swaps, `counts[d]!++` and dynamic-programming tables, and `grid[r]![c] = v`
+  compiles for arrays of arrays whose rows are made with a fixed length that nothing shortens or
+  replaces.
+- Compound, increment and logical assignments of dictionary entries and of array elements in class
+  fields compile. Array fields of records, arrays or class instances take element writes, and the
+  index and value may call functions where the field is never assigned outside its constructor.
+- `Map` keys and `Set` elements may be unions of numbers, strings and booleans, and primitives that
+  may be `null` or `undefined`. `Object.keys` of an inline object literal compiles, and
+  `new WeakMap` and `new WeakSet` accept entries from arrays, Sets and Maps with object keys.
+- `process.on`, `once` and `off` listeners for `'exit'` and `'beforeExit'` compile and run when
+  Node.js runs them; `process.exit(undefined)` clears `process.exitCode`.
+- `Readable.from` of arrays, Sets, Maps, their iterators, generators, async generators, strings and
+  Buffers compiles, as does `for await` over `node:stream` and zlib streams (and
+  `[Symbol.asyncIterator]()`). Object streams of strings can be piped into byte streams, and byte
+  streams accept `push` of `string | null`.
+- Projects with `@types/node` can build `node:stream` streams: such programs are checked with the
+  compiler's own Node.js declarations when those accept them.
+- Reading a `Blob` or `FormData` body settles after the same event loop turns as in Node.js.
+- Generated crates pass Clippy with `-D warnings` for empty branches, bare returns, repeated
+  comparisons, `JSON.stringify` of borrowed strings and objects, and union members read from block
+  expressions. A callback over an element of a field of arrays generated Rust that did not compile.
 
 ## 0.1.0
 

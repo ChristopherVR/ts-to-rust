@@ -140,6 +140,8 @@ pub enum JsErrorTsrObject {
         name: ::std::vec::Vec<::core::primitive::u16>,
         message: ::std::vec::Vec<::core::primitive::u16>,
         tsr_own_message: bool,
+        tsr_stack: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        tsr_cause: ::core::option::Option<self::__tsr_error::Error>,
     },
 }
 
@@ -173,6 +175,26 @@ impl JsErrorTsrObject {
     pub fn mut_tsr_own_message(&mut self) -> &mut bool {
         match self {
             Self::DOMException { tsr_own_message, .. } => tsr_own_message,
+        }
+    }
+    pub fn ref_tsr_stack(&self) -> &::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
+        match self {
+            Self::DOMException { tsr_stack, .. } => tsr_stack,
+        }
+    }
+    pub fn mut_tsr_stack(&mut self) -> &mut ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
+        match self {
+            Self::DOMException { tsr_stack, .. } => tsr_stack,
+        }
+    }
+    pub fn ref_tsr_cause(&self) -> &::core::option::Option<self::__tsr_error::Error> {
+        match self {
+            Self::DOMException { tsr_cause, .. } => tsr_cause,
+        }
+    }
+    pub fn mut_tsr_cause(&mut self) -> &mut ::core::option::Option<self::__tsr_error::Error> {
+        match self {
+            Self::DOMException { tsr_cause, .. } => tsr_cause,
         }
     }
 }
@@ -1840,7 +1862,7 @@ fn __tsr_m2_check_symbol(symbol: ::core::option::Option<self::__tsr_symbol::Symb
 #[allow(clippy::ptr_arg)]
 fn __tsr_m2_validate_qualified_name(qualified_name: &::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<(), self::__tsr_error::Error> {
     if !self::__tsr_regex::test(&__TSR_REGEX_0, qualified_name.as_slice()) {
-        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_INVALID_CHARACTER_ERR)), &(::core::option::Option::Some(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![105, 110, 118, 97, 108, 105, 100, 32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 32, 105, 110, 32, 113, 117, 97, 108, 105, 102, 105, 101, 100, 32, 110, 97, 109, 101, 32, 34], qualified_name.as_slice()), [34].as_slice())))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_INVALID_CHARACTER_ERR)), &(::core::option::Option::Some(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![105, 110, 118, 97, 108, 105, 100, 32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 32, 105, 110, 32, 113, 117, 97, 108, 105, 102, 105, 101, 100, 32, 110, 97, 109, 101, 32, 34], qualified_name.as_slice()), [34].as_slice())))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     ::core::result::Result::Ok(())
 }
@@ -1859,16 +1881,16 @@ fn __tsr_m2_validate_and_extract(__tsr_in_namespace: ::core::option::Option<::st
         local_name = self::__tsr_array_ops::at(split_result.as_slice(), 1_f64);
     }
     if (!::core::matches!(prefix, ::core::option::Option::Some(::core::option::Option::None))) && namespace.is_none() {
-        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NAMESPACE_ERR)), &(::core::option::Option::Some(::std::vec![112, 114, 101, 102, 105, 120, 32, 105, 115, 32, 110, 111, 110, 45, 110, 117, 108, 108, 32, 97, 110, 100, 32, 110, 97, 109, 101, 115, 112, 97, 99, 101, 32, 105, 115, 32, 110, 117, 108, 108]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NAMESPACE_ERR)), &(::core::option::Option::Some(::std::vec![112, 114, 101, 102, 105, 120, 32, 105, 115, 32, 110, 111, 110, 45, 110, 117, 108, 108, 32, 97, 110, 100, 32, 110, 97, 109, 101, 115, 112, 97, 99, 101, 32, 105, 115, 32, 110, 117, 108, 108]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     if (prefix.as_ref().map(|value| value.as_deref()) == ::core::option::Option::Some(::core::option::Option::Some([120, 109, 108].as_slice()))) && (namespace.as_deref() != ::core::option::Option::Some(__TSR_M3_NAMESPACE.xml.as_slice())) {
-        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NAMESPACE_ERR)), &(::core::option::Option::Some(::std::vec![112, 114, 101, 102, 105, 120, 32, 105, 115, 32, 34, 120, 109, 108, 34, 32, 97, 110, 100, 32, 110, 97, 109, 101, 115, 112, 97, 99, 101, 32, 105, 115, 32, 110, 111, 116, 32, 116, 104, 101, 32, 88, 77, 76, 32, 110, 97, 109, 101, 115, 112, 97, 99, 101]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NAMESPACE_ERR)), &(::core::option::Option::Some(::std::vec![112, 114, 101, 102, 105, 120, 32, 105, 115, 32, 34, 120, 109, 108, 34, 32, 97, 110, 100, 32, 110, 97, 109, 101, 115, 112, 97, 99, 101, 32, 105, 115, 32, 110, 111, 116, 32, 116, 104, 101, 32, 88, 77, 76, 32, 110, 97, 109, 101, 115, 112, 97, 99, 101]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     if ((prefix.as_ref().map(|value| value.as_deref()) == ::core::option::Option::Some(::core::option::Option::Some([120, 109, 108, 110, 115].as_slice()))) || (qualified_name.as_slice() == [120, 109, 108, 110, 115].as_slice())) && (namespace.as_deref() != ::core::option::Option::Some(__TSR_M3_NAMESPACE.xmlns.as_slice())) {
-        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NAMESPACE_ERR)), &(::core::option::Option::Some(::std::vec![101, 105, 116, 104, 101, 114, 32, 113, 117, 97, 108, 105, 102, 105, 101, 100, 78, 97, 109, 101, 32, 111, 114, 32, 112, 114, 101, 102, 105, 120, 32, 105, 115, 32, 34, 120, 109, 108, 110, 115, 34, 32, 97, 110, 100, 32, 110, 97, 109, 101, 115, 112, 97, 99, 101, 32, 105, 115, 32, 110, 111, 116, 32, 116, 104, 101, 32, 88, 77, 76, 78, 83, 32, 110, 97, 109, 101, 115, 112, 97, 99, 101]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NAMESPACE_ERR)), &(::core::option::Option::Some(::std::vec![101, 105, 116, 104, 101, 114, 32, 113, 117, 97, 108, 105, 102, 105, 101, 100, 78, 97, 109, 101, 32, 111, 114, 32, 112, 114, 101, 102, 105, 120, 32, 105, 115, 32, 34, 120, 109, 108, 110, 115, 34, 32, 97, 110, 100, 32, 110, 97, 109, 101, 115, 112, 97, 99, 101, 32, 105, 115, 32, 110, 111, 116, 32, 116, 104, 101, 32, 88, 77, 76, 78, 83, 32, 110, 97, 109, 101, 115, 112, 97, 99, 101]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     if ((namespace.as_deref() == ::core::option::Option::Some(__TSR_M3_NAMESPACE.xmlns.as_slice())) && (prefix.as_ref().map(|value| value.as_deref()) != ::core::option::Option::Some(::core::option::Option::Some([120, 109, 108, 110, 115].as_slice())))) && (qualified_name.as_slice() != [120, 109, 108, 110, 115].as_slice()) {
-        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NAMESPACE_ERR)), &(::core::option::Option::Some(::std::vec![110, 97, 109, 101, 115, 112, 97, 99, 101, 32, 105, 115, 32, 116, 104, 101, 32, 88, 77, 76, 78, 83, 32, 110, 97, 109, 101, 115, 112, 97, 99, 101, 32, 97, 110, 100, 32, 110, 101, 105, 116, 104, 101, 114, 32, 113, 117, 97, 108, 105, 102, 105, 101, 100, 78, 97, 109, 101, 32, 110, 111, 114, 32, 112, 114, 101, 102, 105, 120, 32, 105, 115, 32, 34, 120, 109, 108, 110, 115, 34]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NAMESPACE_ERR)), &(::core::option::Option::Some(::std::vec![110, 97, 109, 101, 115, 112, 97, 99, 101, 32, 105, 115, 32, 116, 104, 101, 32, 88, 77, 76, 78, 83, 32, 110, 97, 109, 101, 115, 112, 97, 99, 101, 32, 97, 110, 100, 32, 110, 101, 105, 116, 104, 101, 114, 32, 113, 117, 97, 108, 105, 102, 105, 101, 100, 78, 97, 109, 101, 32, 110, 111, 114, 32, 112, 114, 101, 102, 105, 120, 32, 105, 115, 32, 34, 120, 109, 108, 110, 115, 34]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     ::core::result::Result::Ok(Tuple3 { _0: namespace, _1: prefix, _2: local_name })
 }
@@ -1948,7 +1970,7 @@ fn named_node_map_get_named_item(this: &NamedNodeMap, __tsr_in_local_name: ::cor
 fn named_node_map_set_named_item(this: &NamedNodeMap, attr: ::core::option::Option<Node>) -> ::core::result::Result<::core::option::Option<Node>, self::__tsr_error::Error> {
     let el: ::core::option::Option<::core::option::Option<Node>> = attr.as_ref().expect("value is not undefined").with(|o| o.ref_owner_element().clone());
     if ((el.as_ref()).map(|__tsr_chain0| __tsr_chain0.is_some())).unwrap_or(false) && !::core::cmp::PartialEq::eq(&::core::option::Option::Some(el.clone().expect("value is not undefined").expect("value is not undefined")).as_ref(), &this.with(|o| o.ref_owner_element().clone()).as_ref()) {
-        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_INUSE_ATTRIBUTE_ERR)), &(::core::option::Option::None)); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_INUSE_ATTRIBUTE_ERR)), &(::core::option::Option::None)); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     let old_attr: ::core::option::Option<Node> = __tsr_m2_u_nnm_index_find(this, &(attr.as_ref().expect("value is not undefined").with(|o| o.ref_namespace_uri().clone())), &(attr.as_ref().expect("value is not undefined").with(|o| o.ref_local_name().clone())));
     if ::core::cmp::PartialEq::eq(&old_attr.as_ref(), &::core::option::Option::Some(attr.clone().expect("value is not undefined")).as_ref()) {
@@ -2450,7 +2472,7 @@ fn __tsr_m2_u_on_update_child(doc: ::core::option::Option<Node>, parent: &Node, 
 #[allow(clippy::unnecessary_unwrap)]
 fn __tsr_m2_u_remove_child(parent_node: &Node, child: &Node) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     if !::core::cmp::PartialEq::eq(&::core::option::Option::Some(parent_node.clone()).as_ref(), &child.with(|o| o.ref_parent_node().clone()).as_ref()) {
-        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NOT_FOUND_ERR)), &(::core::option::Option::Some(::std::vec![99, 104, 105, 108, 100, 39, 115, 32, 112, 97, 114, 101, 110, 116, 32, 105, 115, 32, 110, 111, 116, 32, 112, 97, 114, 101, 110, 116]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NOT_FOUND_ERR)), &(::core::option::Option::Some(::std::vec![99, 104, 105, 108, 100, 39, 115, 32, 112, 97, 114, 101, 110, 116, 32, 105, 115, 32, 110, 111, 116, 32, 112, 97, 114, 101, 110, 116]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     let old_previous_sibling: ::core::option::Option<Node> = child.with(|o| o.ref_previous_sibling().clone());
     let old_next_sibling: ::core::option::Option<Node> = child.with(|o| o.ref_next_sibling().clone());
@@ -2512,13 +2534,13 @@ fn __tsr_m2_is_element_insertion_possible(doc: &Node, child: ::core::option::Opt
 #[allow(clippy::unnecessary_unwrap)]
 fn __tsr_m2_assert_pre_insertion_validity1to5(parent: &Node, node: &Node, child: ::core::option::Option<Node>) -> ::core::result::Result<(), self::__tsr_error::Error> {
     if !__tsr_m2_has_valid_parent_node_type(parent) {
-        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(self::__tsr_text_ops::concat(::std::vec![85, 110, 101, 120, 112, 101, 99, 116, 101, 100, 32, 112, 97, 114, 101, 110, 116, 32, 110, 111, 100, 101, 32, 116, 121, 112, 101, 32], ({ let __tsr_byte_optional = (parent.with(|o| *o.ref_node_type())).map(self::__tsr_int_ops::number_text); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice())))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(self::__tsr_text_ops::concat(::std::vec![85, 110, 101, 120, 112, 101, 99, 116, 101, 100, 32, 112, 97, 114, 101, 110, 116, 32, 110, 111, 100, 101, 32, 116, 121, 112, 101, 32], ({ let __tsr_byte_optional = (parent.with(|o| *o.ref_node_type())).map(self::__tsr_int_ops::number_text); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice())))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     if child.is_some() && !::core::cmp::PartialEq::eq(&child.as_ref().expect("value is not undefined").with(|o| o.ref_parent_node().clone()).as_ref(), &::core::option::Option::Some(parent.clone()).as_ref()) {
-        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NOT_FOUND_ERR)), &(::core::option::Option::Some(::std::vec![99, 104, 105, 108, 100, 32, 110, 111, 116, 32, 105, 110, 32, 112, 97, 114, 101, 110, 116]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NOT_FOUND_ERR)), &(::core::option::Option::Some(::std::vec![99, 104, 105, 108, 100, 32, 110, 111, 116, 32, 105, 110, 32, 112, 97, 114, 101, 110, 116]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     if (!__tsr_m2_has_insertable_node_type(node)) || (((__tsr_m2_is_doc_type_node_2(::core::option::Option::Some(::core::option::Option::Some(node.clone())))).map(|__tsr_chain15| (__tsr_chain15) == ::core::option::Option::Some(true))).unwrap_or(false) && ((parent.with(|o| *o.ref_node_type()).expect("value is not undefined") != NODE_DOCUMENT_NODE) || (!parent.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. }))))) {
-        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![85, 110, 101, 120, 112, 101, 99, 116, 101, 100, 32, 110, 111, 100, 101, 32, 116, 121, 112, 101, 32], ({ let __tsr_byte_optional = (node.with(|o| *o.ref_node_type())).map(self::__tsr_int_ops::number_text); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()), [32, 102, 111, 114, 32, 112, 97, 114, 101, 110, 116, 32, 110, 111, 100, 101, 32, 116, 121, 112, 101, 32].as_slice()), (self::__tsr_int_ops::number_text(parent.with(|o| *o.ref_node_type()).expect("value is not undefined"))).as_slice())))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![85, 110, 101, 120, 112, 101, 99, 116, 101, 100, 32, 110, 111, 100, 101, 32, 116, 121, 112, 101, 32], ({ let __tsr_byte_optional = (node.with(|o| *o.ref_node_type())).map(self::__tsr_int_ops::number_text); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()), [32, 102, 111, 114, 32, 112, 97, 114, 101, 110, 116, 32, 110, 111, 100, 101, 32, 116, 121, 112, 101, 32].as_slice()), (self::__tsr_int_ops::number_text(parent.with(|o| *o.ref_node_type()).expect("value is not undefined"))).as_slice())))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     ::core::result::Result::Ok(())
 }
@@ -2531,25 +2553,25 @@ fn __tsr_m2_assert_pre_insertion_validity_in_document(parent: &Node, node: &Node
     if node.with(|o| (*o.ref_node_type() == ::core::option::Option::Some(NODE_DOCUMENT_FRAGMENT_NODE)) && ::core::matches!(o, NodeTsrObject::DocumentFragment { .. })) {
         let node_child_elements: ::std::vec::Vec<Node> = node_list_filter(&node_child_nodes, &mut __tsr_m2_is_element_node);
         if ((node_child_elements.as_slice().len() as f64) > 1_f64) || (__tsr_m3_find(&node_child_nodes, &mut __tsr_m2_is_text_node, ())).is_some() {
-            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![77, 111, 114, 101, 32, 116, 104, 97, 110, 32, 111, 110, 101, 32, 101, 108, 101, 109, 101, 110, 116, 32, 111, 114, 32, 116, 101, 120, 116, 32, 105, 110, 32, 102, 114, 97, 103, 109, 101, 110, 116]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![77, 111, 114, 101, 32, 116, 104, 97, 110, 32, 111, 110, 101, 32, 101, 108, 101, 109, 101, 110, 116, 32, 111, 114, 32, 116, 101, 120, 116, 32, 105, 110, 32, 102, 114, 97, 103, 109, 101, 110, 116]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
         }
         if ((node_child_elements.as_slice().len() as f64) == 1_f64) && (!__tsr_m2_is_element_insertion_possible(parent, child.clone())) {
-            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![69, 108, 101, 109, 101, 110, 116, 32, 105, 110, 32, 102, 114, 97, 103, 109, 101, 110, 116, 32, 99, 97, 110, 32, 110, 111, 116, 32, 98, 101, 32, 105, 110, 115, 101, 114, 116, 101, 100, 32, 98, 101, 102, 111, 114, 101, 32, 100, 111, 99, 116, 121, 112, 101]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![69, 108, 101, 109, 101, 110, 116, 32, 105, 110, 32, 102, 114, 97, 103, 109, 101, 110, 116, 32, 99, 97, 110, 32, 110, 111, 116, 32, 98, 101, 32, 105, 110, 115, 101, 114, 116, 101, 100, 32, 98, 101, 102, 111, 114, 101, 32, 100, 111, 99, 116, 121, 112, 101]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
         }
     }
     if (__tsr_m2_is_element_node(node)) && (!__tsr_m2_is_element_insertion_possible(parent, child.clone())) {
-        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![79, 110, 108, 121, 32, 111, 110, 101, 32, 101, 108, 101, 109, 101, 110, 116, 32, 99, 97, 110, 32, 98, 101, 32, 97, 100, 100, 101, 100, 32, 97, 110, 100, 32, 111, 110, 108, 121, 32, 97, 102, 116, 101, 114, 32, 100, 111, 99, 116, 121, 112, 101]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![79, 110, 108, 121, 32, 111, 110, 101, 32, 101, 108, 101, 109, 101, 110, 116, 32, 99, 97, 110, 32, 98, 101, 32, 97, 100, 100, 101, 100, 32, 97, 110, 100, 32, 111, 110, 108, 121, 32, 97, 102, 116, 101, 114, 32, 100, 111, 99, 116, 121, 112, 101]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     if ((__tsr_m2_is_doc_type_node_2(::core::option::Option::Some(::core::option::Option::Some(node.clone())))).map(|__tsr_chain17| (__tsr_chain17) == ::core::option::Option::Some(true))).unwrap_or(false) {
         if (__tsr_m3_find(&parent_child_nodes, &mut __tsr_m2_is_doc_type_node, ())).is_some() {
-            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![79, 110, 108, 121, 32, 111, 110, 101, 32, 100, 111, 99, 116, 121, 112, 101, 32, 105, 115, 32, 97, 108, 108, 111, 119, 101, 100]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![79, 110, 108, 121, 32, 111, 110, 101, 32, 100, 111, 99, 116, 121, 112, 101, 32, 105, 115, 32, 97, 108, 108, 111, 119, 101, 100]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
         }
         let parent_element_child: ::core::option::Option<Node> = __tsr_m3_find(&parent_child_nodes, &mut __tsr_m2_is_element_node, ());
         if ((child.as_ref()).map(|__tsr_chain18| __tsr_chain18.is_some())).unwrap_or(false) && (node_list_index_of(&parent_child_nodes, parent_element_child.clone()) < node_list_index_of(&parent_child_nodes, ::core::option::Option::Some(child.clone().expect("value is not undefined").expect("value is not undefined")))) {
-            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![68, 111, 99, 116, 121, 112, 101, 32, 99, 97, 110, 32, 111, 110, 108, 121, 32, 98, 101, 32, 105, 110, 115, 101, 114, 116, 101, 100, 32, 98, 101, 102, 111, 114, 101, 32, 97, 110, 32, 101, 108, 101, 109, 101, 110, 116]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![68, 111, 99, 116, 121, 112, 101, 32, 99, 97, 110, 32, 111, 110, 108, 121, 32, 98, 101, 32, 105, 110, 115, 101, 114, 116, 101, 100, 32, 98, 101, 102, 111, 114, 101, 32, 97, 110, 32, 101, 108, 101, 109, 101, 110, 116]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
         }
         if (!((child.as_ref()).map(|__tsr_chain19| __tsr_chain19.is_some())).unwrap_or(false)) && parent_element_child.is_some() {
-            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![68, 111, 99, 116, 121, 112, 101, 32, 99, 97, 110, 32, 110, 111, 116, 32, 98, 101, 32, 97, 112, 112, 101, 110, 100, 101, 100, 32, 115, 105, 110, 99, 101, 32, 101, 108, 101, 109, 101, 110, 116, 32, 105, 115, 32, 112, 114, 101, 115, 101, 110, 116]))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![68, 111, 99, 116, 121, 112, 101, 32, 99, 97, 110, 32, 110, 111, 116, 32, 98, 101, 32, 97, 112, 112, 101, 110, 100, 101, 100, 32, 115, 105, 110, 99, 101, 32, 101, 108, 101, 109, 101, 110, 116, 32, 105, 115, 32, 112, 114, 101, 115, 101, 110, 116]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
         }
     }
     ::core::result::Result::Ok(::core::option::Option::None)
@@ -2557,7 +2579,7 @@ fn __tsr_m2_assert_pre_insertion_validity_in_document(parent: &Node, node: &Node
 
 #[allow(clippy::unnecessary_unwrap)]
 #[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::needless_bool, clippy::needless_bool_assign, clippy::never_loop)]
-fn __tsr_m2_u_insert_before(parent: &Node, node: &Node, child: ::core::option::Option<Node>, _in_document_assertion: ::core::option::Option<self::__TsrFn55>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
+fn __tsr_m2_u_insert_before(parent: &Node, node: &Node, child: ::core::option::Option<Node>, _in_document_assertion: ::core::option::Option<self::__TsrFn57>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     #[allow(unused_assignments)] let mut new_first: ::core::option::Option<Node> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut new_last: ::core::option::Option<Node> = ::core::option::Option::None;
     __tsr_m2_assert_pre_insertion_validity1to5(parent, node, child.clone())?;
@@ -3565,7 +3587,7 @@ fn __tsr_m2_need_namespace_define(node: ::core::option::Option<::core::option::O
 #[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::never_loop)]
 fn __tsr_m2_add_serialized_attribute(buf: &SharedArray1, qualified_name: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>, value: &::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>, require_well_formed: bool) -> ::core::result::Result<(), self::__tsr_error::Error> {
     if require_well_formed && (!self::__tsr_regex::test(&__TSR_REGEX_0, qualified_name.as_deref().unwrap_or([117, 110, 100, 101, 102, 105, 110, 101, 100].as_slice()))) {
-        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 97, 116, 116, 114, 105, 98, 117, 116, 101, 32, 110, 97, 109, 101, 32, 34], qualified_name.as_deref().unwrap_or([117, 110, 100, 101, 102, 105, 110, 101, 100].as_slice())), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 81, 78, 97, 109, 101].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 97, 116, 116, 114, 105, 98, 117, 116, 101, 32, 110, 97, 109, 101, 32, 34], qualified_name.as_deref().unwrap_or([117, 110, 100, 101, 102, 105, 110, 101, 100].as_slice())), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 81, 78, 97, 109, 101].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![32])); let __tsr_arg1 = qualified_name.clone().map(::core::option::Option::Some); let __tsr_arg2 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![61, 34])); let __tsr_arg3 = ::core::option::Option::Some(::core::option::Option::Some({ let __tsr_text: ::std::vec::Vec<u16> = value.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").as_slice().to_vec(); let mut __tsr_replace = |__tsr_replace_arg0: ::std::vec::Vec<::core::primitive::u16>| -> ::std::vec::Vec<::core::primitive::u16> {
     __tsr_m2_u_xml_encoder(&__tsr_replace_arg0)
@@ -3635,7 +3657,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
             }
         }
         if require_well_formed && (!self::__tsr_regex::test(&__TSR_REGEX_0, prefixed_node_name.as_deref().unwrap_or([117, 110, 100, 101, 102, 105, 110, 101, 100].as_slice()))) {
-            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 101, 108, 101, 109, 101, 110, 116, 32, 110, 97, 109, 101, 32, 34], prefixed_node_name.as_deref().unwrap_or([117, 110, 100, 101, 102, 105, 110, 101, 100].as_slice())), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 81, 78, 97, 109, 101].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 101, 108, 101, 109, 101, 110, 116, 32, 110, 97, 109, 101, 32, 34], prefixed_node_name.as_deref().unwrap_or([117, 110, 100, 101, 102, 105, 110, 101, 100].as_slice())), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 81, 78, 97, 109, 101].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
         }
         { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![60])); let __tsr_arg1 = prefixed_node_name.clone().map(::core::option::Option::Some); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1])) };
         let child_namespaces: SharedArray3 = __tsr_m2_tsr_reader3(&__tsr_m2_tsr_reader3_receiver(namespaces.clone())?);
@@ -3702,7 +3724,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
     } else {
         if (__tsr_switch26 == ::core::option::Option::Some(9_f64)) || (__tsr_switch26 == ::core::option::Option::Some(11_f64)) {
             if (require_well_formed && ((n.with(|o| *o.ref_node_type()).expect("value is not undefined") == 9_f64) && n.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. })))) && n.with(|o| o.ref_document_element().clone()).expect("value is not undefined").is_none() {
-                return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 68, 111, 99, 117, 109, 101, 110, 116, 32, 104, 97, 115, 32, 110, 111, 32, 100, 111, 99, 117, 109, 101, 110, 116, 69, 108, 101, 109, 101, 110, 116])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+                return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 68, 111, 99, 117, 109, 101, 110, 116, 32, 104, 97, 115, 32, 110, 111, 32, 100, 111, 99, 117, 109, 101, 110, 116, 69, 108, 101, 109, 101, 110, 116])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
             }
             ::core::result::Result::Ok(::core::option::Option::Some(Record4 { ns: namespaces.clone(), tag: ::core::option::Option::None }))
         } else {
@@ -3712,7 +3734,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
             } else {
                 if __tsr_switch26 == ::core::option::Option::Some(3_f64) {
                     if require_well_formed && self::__tsr_regex::test(&__TSR_REGEX_4, ({ let __tsr_byte_optional = (node_get_data_dyn(n)).map(|__tsr_chain30| { let __tsr_byte_optional = __tsr_chain30; match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()) {
-                        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 84, 101, 120, 116, 32, 110, 111, 100, 101, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 115, 32, 111, 117, 116, 115, 105, 100, 101, 32, 116, 104, 101, 32, 88, 77, 76, 32, 67, 104, 97, 114, 32, 112, 114, 111, 100, 117, 99, 116, 105, 111, 110])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+                        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 84, 101, 120, 116, 32, 110, 111, 100, 101, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 115, 32, 111, 117, 116, 115, 105, 100, 101, 32, 116, 104, 101, 32, 88, 77, 76, 32, 67, 104, 97, 114, 32, 112, 114, 111, 100, 117, 99, 116, 105, 111, 110])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
                     }
                     { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some({ let __tsr_text: ::std::vec::Vec<u16> = (node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice().to_vec(); let mut __tsr_replace = |__tsr_replace_arg0: ::std::vec::Vec<::core::primitive::u16>| -> ::std::vec::Vec<::core::primitive::u16> {
     __tsr_m2_u_xml_encoder(&__tsr_replace_arg0)
@@ -3721,7 +3743,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
                 } else {
                     if __tsr_switch26 == ::core::option::Option::Some(4_f64) {
                         if require_well_formed && (self::__tsr_text_ops::index_of((node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice(), [93, 93, 62].as_slice(), 0.0_f64) != (-1_f64)) {
-                            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 67, 68, 65, 84, 65, 83, 101, 99, 116, 105, 111, 110, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 34, 93, 93, 62, 34])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+                            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 67, 68, 65, 84, 65, 83, 101, 99, 116, 105, 111, 110, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 34, 93, 93, 62, 34])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
                         }
                         if split_cdata_sections {
                             { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![60, 33, 91, 67, 68, 65, 84, 65, 91])); let __tsr_arg1 = ::core::option::Option::Some(::core::option::Option::Some(self::__tsr_text_ops::rejoin((node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice(), &[93, 93, 62], [93, 93, 93, 93, 62, 60, 33, 91, 67, 68, 65, 84, 65, 91, 62].as_slice()))); let __tsr_arg2 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![93, 93, 62])); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1, __tsr_arg2])) };
@@ -3733,10 +3755,10 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
                         if __tsr_switch26 == ::core::option::Option::Some(8_f64) {
                             if require_well_formed {
                                 if self::__tsr_regex::test(&__TSR_REGEX_4, ({ let __tsr_byte_optional = (node_get_data_dyn(n)).map(|__tsr_chain29| { let __tsr_byte_optional = __tsr_chain29; match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()) {
-                                    return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 99, 111, 109, 109, 101, 110, 116, 32, 110, 111, 100, 101, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 115, 32, 111, 117, 116, 115, 105, 100, 101, 32, 116, 104, 101, 32, 88, 77, 76, 32, 67, 104, 97, 114, 32, 112, 114, 111, 100, 117, 99, 116, 105, 111, 110])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+                                    return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 99, 111, 109, 109, 101, 110, 116, 32, 110, 111, 100, 101, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 115, 32, 111, 117, 116, 115, 105, 100, 101, 32, 116, 104, 101, 32, 88, 77, 76, 32, 67, 104, 97, 114, 32, 112, 114, 111, 100, 117, 99, 116, 105, 111, 110])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
                                 }
                                 if (self::__tsr_text_ops::index_of((node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice(), [45, 45].as_slice(), 0.0_f64) != (-1_f64)) || ((self::__tsr_text_ops::index_at((node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice(), ((node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice().len() as f64) - 1_f64)).as_deref() == ::core::option::Option::Some([45].as_slice())) {
-                                    return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 99, 111, 109, 109, 101, 110, 116, 32, 110, 111, 100, 101, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 34, 45, 45, 34, 32, 111, 114, 32, 101, 110, 100, 115, 32, 119, 105, 116, 104, 32, 34, 45, 34])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+                                    return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 99, 111, 109, 109, 101, 110, 116, 32, 110, 111, 100, 101, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 34, 45, 45, 34, 32, 111, 114, 32, 101, 110, 100, 115, 32, 119, 105, 116, 104, 32, 34, 45, 34])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
                                 }
                             }
                             { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![60, 33, 45, 45])); let __tsr_arg1 = node_get_data_dyn(n); let __tsr_arg2 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![45, 45, 62])); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1, __tsr_arg2])) };
@@ -3747,16 +3769,16 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
                                 let sysid: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = n.with(|o| o.ref_system_id().clone());
                                 if require_well_formed {
                                     if !self::__tsr_regex::test(&__TSR_REGEX_2, ({ let __tsr_byte_optional = n.with(|o| o.ref_name().clone()); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()) {
-                                        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 100, 111, 99, 116, 121, 112, 101, 32, 110, 97, 109, 101, 32, 34], ({ let __tsr_byte_optional = n.with(|o| o.ref_name().clone()); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 78, 97, 109, 101].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+                                        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 100, 111, 99, 116, 121, 112, 101, 32, 110, 97, 109, 101, 32, 34], ({ let __tsr_byte_optional = n.with(|o| o.ref_name().clone()); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 78, 97, 109, 101].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
                                     }
                                     if pubid.as_deref().is_some_and(|text| !text.is_empty()) && (!self::__tsr_regex::test(&__TSR_REGEX_5, pubid.as_ref().expect("value is not undefined").as_slice())) {
-                                        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![68, 111, 99, 117, 109, 101, 110, 116, 84, 121, 112, 101, 32, 112, 117, 98, 108, 105, 99, 73, 100, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 80, 117, 98, 105, 100, 76, 105, 116, 101, 114, 97, 108])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+                                        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![68, 111, 99, 117, 109, 101, 110, 116, 84, 121, 112, 101, 32, 112, 117, 98, 108, 105, 99, 73, 100, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 80, 117, 98, 105, 100, 76, 105, 116, 101, 114, 97, 108])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
                                     }
                                     if (sysid.as_deref().is_some_and(|text| !text.is_empty()) && (sysid.as_ref().expect("value is not undefined").as_slice() != [46].as_slice())) && (!self::__tsr_regex::test(&__TSR_REGEX_6, sysid.as_ref().expect("value is not undefined").as_slice())) {
-                                        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![68, 111, 99, 117, 109, 101, 110, 116, 84, 121, 112, 101, 32, 115, 121, 115, 116, 101, 109, 73, 100, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 83, 121, 115, 116, 101, 109, 76, 105, 116, 101, 114, 97, 108])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+                                        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![68, 111, 99, 117, 109, 101, 110, 116, 84, 121, 112, 101, 32, 115, 121, 115, 116, 101, 109, 73, 100, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 83, 121, 115, 116, 101, 109, 76, 105, 116, 101, 114, 97, 108])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
                                     }
                                     if n.with(|o| (*o.ref_internal_subset()).as_deref().is_some_and(|text| !text.is_empty())) && (self::__tsr_text_ops::index_of((n.with(|o| o.ref_internal_subset().clone()).expect("value is not undefined")).as_slice(), [93, 62].as_slice(), 0.0_f64) != (-1_f64)) {
-                                        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![68, 111, 99, 117, 109, 101, 110, 116, 84, 121, 112, 101, 32, 105, 110, 116, 101, 114, 110, 97, 108, 83, 117, 98, 115, 101, 116, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 34, 93, 62, 34])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+                                        return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![68, 111, 99, 117, 109, 101, 110, 116, 84, 121, 112, 101, 32, 105, 110, 116, 101, 114, 110, 97, 108, 83, 117, 98, 115, 101, 116, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 34, 93, 62, 34])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
                                     }
                                 }
                                 { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![60, 33, 68, 79, 67, 84, 89, 80, 69])); let __tsr_arg1 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![32])); let __tsr_arg2 = n.with(|o| o.ref_name().clone()).map(::core::option::Option::Some); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1, __tsr_arg2])) };
@@ -3779,13 +3801,13 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
                                 if __tsr_switch26 == ::core::option::Option::Some(7_f64) {
                                     if require_well_formed {
                                         if (!self::__tsr_regex::test(&__TSR_REGEX_3, ({ let __tsr_byte_optional = n.with(|o| o.ref_target().clone()); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice())) || ((self::__tsr_text_ops::change_case((n.with(|o| o.ref_target().clone()).expect("value is not undefined")).as_slice(), false)).as_slice() == [120, 109, 108].as_slice()) {
-                                            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 112, 114, 111, 99, 101, 115, 115, 105, 110, 103, 32, 105, 110, 115, 116, 114, 117, 99, 116, 105, 111, 110, 32, 116, 97, 114, 103, 101, 116, 32, 34], ({ let __tsr_byte_optional = n.with(|o| o.ref_target().clone()); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 78, 67, 78, 97, 109, 101, 32, 111, 114, 32, 105, 115, 32, 114, 101, 115, 101, 114, 118, 101, 100].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+                                            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 112, 114, 111, 99, 101, 115, 115, 105, 110, 103, 32, 105, 110, 115, 116, 114, 117, 99, 116, 105, 111, 110, 32, 116, 97, 114, 103, 101, 116, 32, 34], ({ let __tsr_byte_optional = n.with(|o| o.ref_target().clone()); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 78, 67, 78, 97, 109, 101, 32, 111, 114, 32, 105, 115, 32, 114, 101, 115, 101, 114, 118, 101, 100].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
                                         }
                                         if self::__tsr_regex::test(&__TSR_REGEX_4, ({ let __tsr_byte_optional = (node_get_data_dyn(n)).map(|__tsr_chain28| { let __tsr_byte_optional = __tsr_chain28; match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()) {
-                                            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 80, 114, 111, 99, 101, 115, 115, 105, 110, 103, 73, 110, 115, 116, 114, 117, 99, 116, 105, 111, 110, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 115, 32, 111, 117, 116, 115, 105, 100, 101, 32, 116, 104, 101, 32, 88, 77, 76, 32, 67, 104, 97, 114, 32, 112, 114, 111, 100, 117, 99, 116, 105, 111, 110])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+                                            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 80, 114, 111, 99, 101, 115, 115, 105, 110, 103, 73, 110, 115, 116, 114, 117, 99, 116, 105, 111, 110, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 115, 32, 111, 117, 116, 115, 105, 100, 101, 32, 116, 104, 101, 32, 88, 77, 76, 32, 67, 104, 97, 114, 32, 112, 114, 111, 100, 117, 99, 116, 105, 111, 110])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
                                         }
                                         if self::__tsr_text_ops::index_of((node_get_data_dyn(n).expect("value is not undefined").expect("value is not undefined")).as_slice(), [63, 62].as_slice(), 0.0_f64) != (-1_f64) {
-                                            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 80, 114, 111, 99, 101, 115, 115, 105, 110, 103, 73, 110, 115, 116, 114, 117, 99, 116, 105, 111, 110, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 34, 63, 62, 34])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+                                            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(::std::vec![84, 104, 101, 32, 80, 114, 111, 99, 101, 115, 115, 105, 110, 103, 73, 110, 115, 116, 114, 117, 99, 116, 105, 111, 110, 32, 100, 97, 116, 97, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 34, 63, 62, 34])), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
                                         }
                                     }
                                     { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![60, 63])); let __tsr_arg1 = n.with(|o| o.ref_target().clone()).map(::core::option::Option::Some); let __tsr_arg2 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![32])); let __tsr_arg3 = node_get_data_dyn(n); let __tsr_arg4 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![63, 62])); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1, __tsr_arg2, __tsr_arg3, __tsr_arg4])) };
@@ -3793,7 +3815,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
                                 } else {
                                     if __tsr_switch26 == ::core::option::Option::Some(5_f64) {
                                         if require_well_formed && (!self::__tsr_regex::test(&__TSR_REGEX_2, ({ let __tsr_byte_optional = n.with(|o| o.ref_node_name().clone()); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice())) {
-                                            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 101, 110, 116, 105, 116, 121, 32, 114, 101, 102, 101, 114, 101, 110, 99, 101, 32, 110, 97, 109, 101, 32, 34], ({ let __tsr_byte_optional = n.with(|o| o.ref_node_name().clone()); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 78, 97, 109, 101].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown) });
+                                            return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 101, 110, 116, 105, 116, 121, 32, 114, 101, 102, 101, 114, 101, 110, 99, 101, 32, 110, 97, 109, 101, 32, 34], ({ let __tsr_byte_optional = n.with(|o| o.ref_node_name().clone()); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice()), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 78, 97, 109, 101].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
                                         }
                                         { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![38])); let __tsr_arg1 = n.with(|o| o.ref_node_name().clone()).map(::core::option::Option::Some); let __tsr_arg2 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![59])); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1, __tsr_arg2])) };
                                         ::core::result::Result::Ok(::core::option::Option::None)
@@ -3974,9 +3996,13 @@ fn dom_exception_new(message_or_code: ::core::option::Option<self::__tsr_union::
     let mut __tsr_field_name: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_message: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_tsru_ownu_message: bool;
+    #[allow(unused_assignments)] let mut __tsr_field_tsru_stack: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_tsru_cause: ::core::option::Option<self::__tsr_error::Error> = ::core::option::Option::None;
     __tsr_field_name = ::std::vec![69, 114, 114, 111, 114];
     __tsr_field_message = ::std::vec![];
     __tsr_field_tsru_ownu_message = false;
+    __tsr_field_tsru_stack.take();
+    __tsr_field_tsru_cause.take();
     __tsr_field_name = ::std::vec![68, 79, 77, 69, 120, 99, 101, 112, 116, 105, 111, 110];
     if __tsr_m5_is_valid_dom_exception_code(message_or_code.clone()) {
         __tsr_field_name = self::__tsr_array_ops::at(__TSR_M5_DOM_EXCEPTION_NAMES.as_slice(), match &message_or_code.as_ref().expect("value is not undefined") { self::__tsr_union::NumberOrString::Number(value) => *value, _ => ::core::panic!("value is not a number") }).expect("value is not undefined");
@@ -3985,7 +4011,7 @@ fn dom_exception_new(message_or_code: ::core::option::Option<self::__tsr_union::
         __tsr_field_message = match &message_or_code.as_ref().expect("value is not undefined") { self::__tsr_union::NumberOrString::String(value) => value.clone(), _ => ::core::panic!("value is not a string") };
         __tsr_field_name = if __tsr_m5_ends_with_error(name_or_message) { name_or_message.clone().expect("value is not undefined") } else { __TSR_M5_DOM_EXCEPTION_NAME.error.clone() };
     }
-    let this: JsError = self::__tsr_object::Handle::new(JsErrorTsrObject::DOMException { name: __tsr_field_name, message: __tsr_field_message, tsr_own_message: __tsr_field_tsru_ownu_message });
+    let this: JsError = self::__tsr_object::Handle::new(JsErrorTsrObject::DOMException { name: __tsr_field_name, message: __tsr_field_message, tsr_own_message: __tsr_field_tsru_ownu_message, tsr_stack: __tsr_field_tsru_stack, tsr_cause: __tsr_field_tsru_cause });
     this
 }
 
@@ -4042,7 +4068,7 @@ static __TSR_M3_HTML_RAW_TEXT_ELEMENTS: ::std::sync::LazyLock<self::__tsr_dict::
 
 static __TSR_M5_DOM_EXCEPTION_NAMES: ::std::sync::LazyLock<::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>>> = ::std::sync::LazyLock::new(|| ::std::vec![::std::vec![69, 114, 114, 111, 114], ::std::vec![73, 110, 100, 101, 120, 83, 105, 122, 101, 69, 114, 114, 111, 114], ::std::vec![68, 111, 109, 115, 116, 114, 105, 110, 103, 83, 105, 122, 101, 69, 114, 114, 111, 114], ::std::vec![72, 105, 101, 114, 97, 114, 99, 104, 121, 82, 101, 113, 117, 101, 115, 116, 69, 114, 114, 111, 114], ::std::vec![87, 114, 111, 110, 103, 68, 111, 99, 117, 109, 101, 110, 116, 69, 114, 114, 111, 114], ::std::vec![73, 110, 118, 97, 108, 105, 100, 67, 104, 97, 114, 97, 99, 116, 101, 114, 69, 114, 114, 111, 114], ::std::vec![78, 111, 68, 97, 116, 97, 65, 108, 108, 111, 119, 101, 100, 69, 114, 114, 111, 114], ::std::vec![78, 111, 77, 111, 100, 105, 102, 105, 99, 97, 116, 105, 111, 110, 65, 108, 108, 111, 119, 101, 100, 69, 114, 114, 111, 114], ::std::vec![78, 111, 116, 70, 111, 117, 110, 100, 69, 114, 114, 111, 114], ::std::vec![78, 111, 116, 83, 117, 112, 112, 111, 114, 116, 101, 100, 69, 114, 114, 111, 114], ::std::vec![73, 110, 85, 115, 101, 65, 116, 116, 114, 105, 98, 117, 116, 101, 69, 114, 114, 111, 114], ::std::vec![73, 110, 118, 97, 108, 105, 100, 83, 116, 97, 116, 101, 69, 114, 114, 111, 114], ::std::vec![83, 121, 110, 116, 97, 120, 69, 114, 114, 111, 114], ::std::vec![73, 110, 118, 97, 108, 105, 100, 77, 111, 100, 105, 102, 105, 99, 97, 116, 105, 111, 110, 69, 114, 114, 111, 114], ::std::vec![78, 97, 109, 101, 115, 112, 97, 99, 101, 69, 114, 114, 111, 114], ::std::vec![73, 110, 118, 97, 108, 105, 100, 65, 99, 99, 101, 115, 115, 69, 114, 114, 111, 114], ::std::vec![86, 97, 108, 105, 100, 97, 116, 105, 111, 110, 69, 114, 114, 111, 114], ::std::vec![84, 121, 112, 101, 77, 105, 115, 109, 97, 116, 99, 104, 69, 114, 114, 111, 114], ::std::vec![83, 101, 99, 117, 114, 105, 116, 121, 69, 114, 114, 111, 114], ::std::vec![78, 101, 116, 119, 111, 114, 107, 69, 114, 114, 111, 114], ::std::vec![65, 98, 111, 114, 116, 69, 114, 114, 111, 114], ::std::vec![85, 82, 76, 77, 105, 115, 109, 97, 116, 99, 104, 69, 114, 114, 111, 114], ::std::vec![81, 117, 111, 116, 97, 69, 120, 99, 101, 101, 100, 101, 100, 69, 114, 114, 111, 114], ::std::vec![84, 105, 109, 101, 111, 117, 116, 69, 114, 114, 111, 114], ::std::vec![73, 110, 118, 97, 108, 105, 100, 78, 111, 100, 101, 84, 121, 112, 101, 69, 114, 114, 111, 114], ::std::vec![68, 97, 116, 97, 67, 108, 111, 110, 101, 69, 114, 114, 111, 114], ::std::vec![69, 110, 99, 111, 100, 105, 110, 103, 69, 114, 114, 111, 114], ::std::vec![78, 111, 116, 82, 101, 97, 100, 97, 98, 108, 101, 69, 114, 114, 111, 114], ::std::vec![85, 110, 107, 110, 111, 119, 110, 69, 114, 114, 111, 114], ::std::vec![67, 111, 110, 115, 116, 114, 97, 105, 110, 116, 69, 114, 114, 111, 114], ::std::vec![68, 97, 116, 97, 69, 114, 114, 111, 114], ::std::vec![84, 114, 97, 110, 115, 97, 99, 116, 105, 111, 110, 73, 110, 97, 99, 116, 105, 118, 101, 69, 114, 114, 111, 114], ::std::vec![82, 101, 97, 100, 79, 110, 108, 121, 69, 114, 114, 111, 114], ::std::vec![86, 101, 114, 115, 105, 111, 110, 69, 114, 114, 111, 114], ::std::vec![79, 112, 101, 114, 97, 116, 105, 111, 110, 69, 114, 114, 111, 114], ::std::vec![78, 111, 116, 65, 108, 108, 111, 119, 101, 100, 69, 114, 114, 111, 114], ::std::vec![79, 112, 116, 79, 117, 116, 69, 114, 114, 111, 114]]);
 
-pub type __TsrFn55 = self::__tsr_func::Func<dyn Fn(&Node, &Node, ::core::option::Option<::core::option::Option<Node>>) -> ::core::result::Result<::core::option::Option<Node>, self::__tsr_error::Error> + Send + Sync>;
+pub type __TsrFn57 = self::__tsr_func::Func<dyn Fn(&Node, &Node, ::core::option::Option<::core::option::Option<Node>>) -> ::core::result::Result<::core::option::Option<Node>, self::__tsr_error::Error> + Send + Sync>;
 
 #[allow(dead_code)]
 pub mod __tsr_func {
@@ -4136,9 +4162,21 @@ pub mod __tsr_error {
     }
 
     /// The own properties a program gave an error (`error.detail = 1`), in the order it added
-    /// them: dynamic values (`__tsr_dyn::Value`).
+    /// them: dynamic values (`__tsr_dyn::Value`). Then its `stack`, once read or assigned.
     #[derive(Default)]
-    pub struct Added(::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>);
+    pub struct Added(
+        ::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>,
+        ::std::sync::Mutex<::core::option::Option<::std::vec::Vec<u16>>>,
+    );
+
+    /// The frame `error.stack` shows where Node.js lists the frames of the running program.
+    pub const FRAME: &str = "\n    at <compiled>";
+
+    /// The stack of an error whose header (`name: message`) is `header`.
+    pub fn framed(mut header: ::std::vec::Vec<u16>) -> ::std::vec::Vec<u16> {
+        header.extend(FRAME.encode_utf16());
+        header
+    }
 
     /// A value the program gave an error's property.
     pub type AddedValue = ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>;
@@ -4179,6 +4217,29 @@ pub mod __tsr_error {
             added.iter().find(|(name, _)| name.iter().copied().eq(field.encode_utf16()))
                 .and_then(|(_, value)| value.downcast_ref::<Rewritten>())
                 .map(|value| value.0.clone())
+        }
+
+        /// `error.stack`: `name: message` as it is at the first read (V8 formats the header
+        /// then), and one frame.
+        pub fn stack(&self) -> ::std::vec::Vec<u16> {
+            let mut stack = self.identity.1.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+            stack.get_or_insert_with(|| framed(self.to_text())).clone()
+        }
+
+        /// `error.stack = value`.
+        pub fn set_stack(&self, value: ::std::vec::Vec<u16>) {
+            *self.identity.1.lock().unwrap_or_else(::std::sync::PoisonError::into_inner) = ::core::option::Option::Some(value);
+        }
+
+        /// An error Node.js makes outside any call of the program, whose stack has no frames.
+        pub fn frameless(self) -> Self {
+            self.set_stack(self.to_text());
+            self
+        }
+
+        /// The error's identity, which `util.inspect` names circular references by.
+        pub fn address(&self) -> usize {
+            ::std::sync::Arc::as_ptr(&self.identity) as usize
         }
 
         /// `error.name` now. The `name` field stays the constructor's, which `instanceof` tests.
@@ -4300,8 +4361,9 @@ pub mod __tsr_error {
             }
         }
 
+        /// `error.errors` of an AggregateError; other errors have no `errors` property.
         pub fn aggregate_errors(&self) -> ::std::vec::Vec<Self> {
-            self.errors.as_deref().cloned().unwrap_or_default()
+            self.errors.as_deref().cloned().expect("reading errors of an error that is not an AggregateError is unsupported")
         }
 
         /// A `SuppressedError`: `error` was thrown while `suppressed` was pending (disposal).
@@ -6727,30 +6789,95 @@ pub mod __tsr_object {
 
     pub struct Handle<T: Object>(Arc<Node<T>>);
 
-    ::std::thread_local! {
-        static JSON_OPEN: ::std::cell::RefCell<::std::vec::Vec<usize>> =
-            const { ::std::cell::RefCell::new(::std::vec::Vec::new()) };
+    /// The key a value `JSON.stringify` writes is reached by.
+    #[derive(Clone, Default)]
+    pub enum JsonKey {
+        #[default]
+        Root,
+        Index(usize),
+        Property(::std::borrow::Cow<'static, str>),
     }
 
-    /// An object `JSON.stringify` is writing: one met again closes a circular structure.
+    impl JsonKey {
+        fn describe(&self) -> ::std::string::String {
+            match self {
+                Self::Index(index) => ::std::format!("index {index}"),
+                Self::Property(key) if !key.is_empty() => ::std::format!("property '{key}'"),
+                _ => "<anonymous>".into(),
+            }
+        }
+    }
+
+    /// The arrays and objects `JSON.stringify` is writing (how each was reached, its identity
+    /// and its constructor), the key of the value written next, and the failure of the call.
+    #[derive(Default)]
+    struct JsonState {
+        open: ::std::vec::Vec<(JsonKey, usize, &'static str)>,
+        key: JsonKey,
+        failure: ::core::option::Option<::std::string::String>,
+    }
+
+    ::std::thread_local! {
+        static JSON: ::std::cell::RefCell<JsonState> = ::std::cell::RefCell::default();
+    }
+
+    /// The key of the value written next.
+    pub fn json_key(key: JsonKey) {
+        JSON.with(|state| state.borrow_mut().key = key);
+    }
+
+    /// V8's message when the value written held a circular structure.
+    pub fn json_failure() -> ::core::option::Option<::std::vec::Vec<u16>> {
+        JSON.with(|state| state.borrow_mut().failure.take())
+            .map(|message| message.encode_utf16().collect())
+    }
+
+    /// An array or object `JSON.stringify` is writing: one met again (by its address; 0 for a
+    /// value without identity) closes a circular structure, and is not written.
     pub struct JsonOpen;
 
     impl JsonOpen {
-        pub fn new(address: usize) -> Self {
-            JSON_OPEN.with(|open| {
-                assert!(
-                    !open.borrow().contains(&address),
-                    "TypeError: Converting circular structure to JSON"
+        pub fn new(address: usize, constructor: &'static str) -> ::core::option::Option<Self> {
+            JSON.with(|state| {
+                let state = &mut *state.borrow_mut();
+                let key = ::std::mem::take(&mut state.key);
+                if state.failure.is_some() {
+                    return ::core::option::Option::None;
+                }
+                let start = state.open.iter().position(|entry| address != 0 && entry.1 == address);
+                let ::core::option::Option::Some(start) = start else {
+                    state.open.push((key, address, constructor));
+                    return ::core::option::Option::Some(Self);
+                };
+                let line = |entry: &(JsonKey, usize, &'static str)| {
+                    ::std::format!(
+                        "\n    |     {} -> object with constructor '{}'",
+                        entry.0.describe(),
+                        entry.2
+                    )
+                };
+                let mut message = ::std::format!(
+                    "Converting circular structure to JSON\n    --> starting at object with constructor '{}'",
+                    state.open[start].2
                 );
-                open.borrow_mut().push(address);
-            });
-            Self
+                let middle = &state.open[start + 1..];
+                if middle.len() > 3 {
+                    message.extend(middle[..2].iter().map(line));
+                    message.push_str("\n    |     ...");
+                    message.push_str(&line(&middle[middle.len() - 1]));
+                } else {
+                    message.extend(middle.iter().map(line));
+                }
+                message.push_str(&::std::format!("\n    --- {} closes the circle", key.describe()));
+                state.failure = ::core::option::Option::Some(message);
+                ::core::option::Option::None
+            })
         }
     }
 
     impl Drop for JsonOpen {
         fn drop(&mut self) {
-            JSON_OPEN.with(|open| open.borrow_mut().pop());
+            JSON.with(|state| state.borrow_mut().open.pop());
         }
     }
 

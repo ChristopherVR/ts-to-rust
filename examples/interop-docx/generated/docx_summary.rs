@@ -38671,6 +38671,25 @@ pub mod __tsr_host_console {
         /// A class without own enumerable properties, as `getClassBase` writes it
         /// (`[class Dog extends Animal]`).
         Class(&'static str),
+        /// An Error (see `formatError`).
+        Error(::std::boxed::Box<Failure>),
+    }
+
+    /// The frame a compiled program shows where Node.js lists the frames of the stack.
+    pub const FRAME: &str = "    at <compiled>";
+
+    /// An Error: its identity, stack, name, constructor and own properties.
+    pub struct Failure {
+        /// Its address, which a circular reference names (0 for none).
+        pub id: usize,
+        /// `error.stack`: the header and frames.
+        pub stack: Vec<u16>,
+        pub name: Vec<u16>,
+        /// The name of its constructor.
+        pub class: ::std::borrow::Cow<'static, str>,
+        /// The own properties `util.inspect` lists, in order: key, value and whether the
+        /// property is not enumerable (shown in brackets).
+        pub fields: Vec<(::std::borrow::Cow<'static, [u16]>, Value, bool)>,
     }
 
     /// Console arguments: the values `util.format` takes.
@@ -38948,6 +38967,7 @@ pub mod __tsr_host_console {
                 }
                 Value::Symbol(text) => out.extend_from_slice(text),
                 Value::Class(text) => push(&mut out, text),
+                Value::Error(_) => out = self.format_raw(value, recurse, typed_array),
                 Value::Text(text) => out = self.format_string(text),
                 Value::Circular(id) => {
                     let index = match self.circular.iter().position(|known| known == id) {
@@ -39004,6 +39024,48 @@ pub mod __tsr_host_console {
                 );
             }
             out
+        }
+
+        /// `formatError`: the stack (with the constructor's name where the name does not show
+        /// it, and in brackets where it has no frames), indented like the value it is in.
+        fn format_error(&self, failure: &Failure) -> Vec<u16> {
+            let mut stack = failure.stack.clone();
+            let name = &failure.name;
+            let class = units(&failure.class);
+            let error = units("Error");
+            // `improveStack`.
+            if name.ends_with(&error)
+                && stack.starts_with(name)
+                && matches!(stack.get(name.len()), None | Some(58 | 10))
+                && *name != class
+            {
+                let mut improved = class.clone();
+                let contains = class.windows(name.len()).any(|part| part == name.as_slice());
+                if !contains {
+                    push(&mut improved, " [");
+                    improved.extend_from_slice(name);
+                    improved.push(93);
+                }
+                improved.extend_from_slice(&stack[name.len()..]);
+                stack = improved;
+            }
+            let frames = units("\n    at");
+            if !stack.windows(frames.len()).any(|part| part == frames.as_slice()) {
+                stack.insert(0, 91);
+                stack.push(93);
+            }
+            if self.indentation != 0 {
+                let indentation = spaces(self.indentation);
+                let mut indented = Vec::with_capacity(stack.len());
+                for unit in stack {
+                    indented.push(unit);
+                    if unit == 10 {
+                        indented.extend_from_slice(&indentation);
+                    }
+                }
+                stack = indented;
+            }
+            stack
         }
 
         /// `formatProperty` of an object's own property (`hidden` for one that is not
@@ -39100,6 +39162,14 @@ pub mod __tsr_host_console {
                 Value::Date(_, iso) => {
                     return iso.clone().unwrap_or_else(|| units("Invalid Date"));
                 }
+                Value::Error(failure) => {
+                    base = self.format_error(failure);
+                    // `formatError`'s text is the whole value when it lists no properties.
+                    if failure.fields.is_empty() {
+                        return base;
+                    }
+                    (units(&failure.class), units("{"), "}", Extras::Object)
+                }
                 _ => return self.format_value(value, recurse, typed_array),
             };
             if !within {
@@ -39111,6 +39181,7 @@ pub mod __tsr_host_console {
             recurse += 1;
             let id = match value {
                 Value::Object(object) => object.id,
+                Value::Error(failure) => failure.id,
                 _ => 0,
             };
             self.seen.push(id);
@@ -39236,6 +39307,20 @@ pub mod __tsr_host_console {
                         }
                     }
                 }
+                Value::Error(failure) => {
+                    keys = failure.fields.len();
+                    for (key, item, hidden) in &failure.fields {
+                        self.indentation += if o.compact_all { 3 } else { 2 };
+                        let text = self.format_value(item, recurse, false);
+                        let mut extra = units(" ");
+                        if o.compact_all && o.break_length < width(&text) as f64 {
+                            extra = units("\n");
+                            extra.extend(spaces(self.indentation));
+                        }
+                        self.indentation -= if o.compact_all { 3 } else { 2 };
+                        output.push(self.named(key, *hidden, &extra, text));
+                    }
+                }
                 _ => {}
             }
             if id != 0
@@ -39305,7 +39390,9 @@ pub mod __tsr_host_console {
             if !self.o.compact_all {
                 if self.o.compact >= 1.0 {
                     let entries = output.len();
-                    if extras == Extras::Array && entries > 6 {
+                    let frame = units(FRAME.trim_start());
+                    let traced = output.iter().any(|entry| entry.windows(frame.len()).any(|part| part == frame.as_slice()));
+                    if extras == Extras::Array && entries > 6 && !traced {
                         output = self.group_array_elements(output, numeric);
                     }
                     if (self.current_depth.saturating_sub(recurse) as f64) < self.o.compact && entries == output.len() {
@@ -39457,6 +39544,8 @@ pub mod __tsr_host_console {
         }
     }
 
+
+
     /// `JSON.stringify(value)` (`%j`): `None` for a circular structure (`[Circular]`), else
     /// the text, or `undefined` when nothing is written.
     fn json(value: &Value) -> Option<Vec<u16>> {
@@ -39525,6 +39614,8 @@ pub mod __tsr_host_console {
                 out.push(125);
             }
             Value::Map(_) | Value::Set(_) => push(out, "{}"),
+            // The front end rejects errors where `%j` may write them.
+            Value::Error(_) => push(out, "{}"),
             Value::Circular(_) => return Err(()),
         }
         Ok(true)
@@ -39556,6 +39647,8 @@ pub mod __tsr_host_console {
             Value::Object(_) | Value::Circular(_) => units("[object Object]"),
             Value::Map(_) => units("[object Map]"),
             Value::Set(_) => units("[object Set]"),
+            // `Error.prototype.toString`: the stack's first line.
+            Value::Error(failure) => failure.stack.split(|&unit| unit == 10).next().unwrap_or_default().to_vec(),
         })
     }
 
@@ -39632,6 +39725,19 @@ pub mod __tsr_host_console {
         }
     }
 
+    /// Whether `value` is, or holds, an Error.
+    fn holds_error(value: &Value) -> bool {
+        match value {
+            Value::Error(_) => true,
+            Value::Array(items) | Value::Set(items) => items.iter().any(holds_error),
+            Value::Map(entries) => entries
+                .iter()
+                .any(|(key, value)| holds_error(key) || holds_error(value)),
+            Value::Object(object) => object.fields.iter().any(|(_, value)| holds_error(value)),
+            _ => false,
+        }
+    }
+
     /// `util.format(first, ...rest)`.
     fn format(args: &[Arg]) -> Vec<u16> {
         let mut out = Vec::new();
@@ -39657,6 +39763,12 @@ pub mod __tsr_host_console {
                 if used < rest.len() {
                     let mut text = Vec::new();
                     let value = &rest[used];
+                    // The front end refuses these where the format string is a constant;
+                    // otherwise they are refused here.
+                    assert!(
+                        !matches!(next, 106 | 111) || !holds_error(value),
+                        "%j and %o of an Error are unsupported"
+                    );
                     match next {
                         // 's': numbers and bigints as `formatNumber` writes them, objects
                         // inspected to depth 0, other values as `String` converts them.
@@ -39665,6 +39777,7 @@ pub mod __tsr_host_console {
                             // A typed array's `toString` is not a global's (`hasBuiltInToString`).
                             Arg::Typed(..) => text.extend(string_of(value).unwrap_or_default()),
                             Arg::Array(_)
+                            | Arg::Error(_)
                             | Arg::Object(_)
                             | Arg::Map(_)
                             | Arg::Set(_)
@@ -39841,7 +39954,9 @@ pub mod __tsr_host_console {
                 | Arg::Map(_)
                 | Arg::Set(_)
                 | Arg::Date(..)
-                | Arg::Circular(_),
+                | Arg::Circular(_)
+                | Arg::Class(_)
+                | Arg::Error(_),
             ) => true,
             _ => false,
         };
@@ -40743,6 +40858,20 @@ pub mod __tsr_dyn {
 
         /// `===`: numbers by IEEE equality, strings by code units, arrays, objects and
         /// functions by identity.
+        /// The length of an array, and `None` for one with other properties or for an object
+        /// with symbol keys, which console output does not show.
+        pub fn shown_length(&self) -> Option<usize> {
+            match self {
+                Self::Array(items) => {
+                    let properties = read(&items.properties);
+                    (properties.keys.is_empty() && properties.symbols.is_empty())
+                        .then(|| read(&items.slots).len())
+                }
+                Self::Object(object) => read(object).symbols.is_empty().then_some(0),
+                _ => Some(0),
+            }
+        }
+
         pub fn strict_equals(&self, other: &Self) -> bool {
             match (self, other) {
                 (Self::Undefined, Self::Undefined) | (Self::Null, Self::Null) => true,
@@ -40833,9 +40962,9 @@ pub mod __tsr_dyn {
                         if is(key, "code") && reason.is_dom_exception() { return Ok(Self::Number(reason.dom_code())); }
                         if let Some(value) = added_property(reason, key) { return Ok(value); }
                         if let Some(property) = reason.own_property(key) { return Ok(reason_property(property)); }
-                        // Node.js builds the stack from the paths and frames where the program
-                        // runs, which compiled code does not have; an error's constructor is
-                        // only read for its name.
+                        if is(key, "stack") && reason.is_builtin() { return Ok(Self::Text(reason.stack())); }
+                        // An object of a class extending Error keeps its own stack; an error's
+                        // constructor is only read for its name.
                         if is(key, "stack") || is(key, "constructor") { unsupported("reading the property", key); }
                     }
                 }
@@ -41381,7 +41510,7 @@ pub mod __tsr_dyn {
             Ok(())
         }
 
-        fn identity(&self) -> *const () {
+        pub fn identity(&self) -> *const () {
             match self {
                 Self::Array(items) => Arc::as_ptr(items).cast::<()>(),
                 Self::Object(object) => Arc::as_ptr(object).cast::<()>(),
@@ -42348,9 +42477,21 @@ pub mod __tsr_error {
     }
 
     /// The own properties a program gave an error (`error.detail = 1`), in the order it added
-    /// them: dynamic values (`__tsr_dyn::Value`).
+    /// them: dynamic values (`__tsr_dyn::Value`). Then its `stack`, once read or assigned.
     #[derive(Default)]
-    pub struct Added(::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>);
+    pub struct Added(
+        ::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>,
+        ::std::sync::Mutex<::core::option::Option<::std::vec::Vec<u16>>>,
+    );
+
+    /// The frame `error.stack` shows where Node.js lists the frames of the running program.
+    pub const FRAME: &str = "\n    at <compiled>";
+
+    /// The stack of an error whose header (`name: message`) is `header`.
+    pub fn framed(mut header: ::std::vec::Vec<u16>) -> ::std::vec::Vec<u16> {
+        header.extend(FRAME.encode_utf16());
+        header
+    }
 
     /// A value the program gave an error's property.
     pub type AddedValue = ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>;
@@ -42391,6 +42532,29 @@ pub mod __tsr_error {
             added.iter().find(|(name, _)| name.iter().copied().eq(field.encode_utf16()))
                 .and_then(|(_, value)| value.downcast_ref::<Rewritten>())
                 .map(|value| value.0.clone())
+        }
+
+        /// `error.stack`: `name: message` as it is at the first read (V8 formats the header
+        /// then), and one frame.
+        pub fn stack(&self) -> ::std::vec::Vec<u16> {
+            let mut stack = self.identity.1.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+            stack.get_or_insert_with(|| framed(self.to_text())).clone()
+        }
+
+        /// `error.stack = value`.
+        pub fn set_stack(&self, value: ::std::vec::Vec<u16>) {
+            *self.identity.1.lock().unwrap_or_else(::std::sync::PoisonError::into_inner) = ::core::option::Option::Some(value);
+        }
+
+        /// An error Node.js makes outside any call of the program, whose stack has no frames.
+        pub fn frameless(self) -> Self {
+            self.set_stack(self.to_text());
+            self
+        }
+
+        /// The error's identity, which `util.inspect` names circular references by.
+        pub fn address(&self) -> usize {
+            ::std::sync::Arc::as_ptr(&self.identity) as usize
         }
 
         /// `error.name` now. The `name` field stays the constructor's, which `instanceof` tests.
@@ -42512,8 +42676,9 @@ pub mod __tsr_error {
             }
         }
 
+        /// `error.errors` of an AggregateError; other errors have no `errors` property.
         pub fn aggregate_errors(&self) -> ::std::vec::Vec<Self> {
-            self.errors.as_deref().cloned().unwrap_or_default()
+            self.errors.as_deref().cloned().expect("reading errors of an error that is not an AggregateError is unsupported")
         }
 
         /// A `SuppressedError`: `error` was thrown while `suppressed` was pending (disposal).
@@ -43447,6 +43612,29 @@ pub mod __tsr_async {
         }
     }
 
+    /// The `process` events of a program that listens for them (native/src/host/process.rs):
+    /// 'beforeExit' when the loop runs out of work, 'exit' when nothing came of it, and 'exit'
+    /// before an uncaught error is reported (giving the process's status). Once `ended`, the
+    /// program's one run is over.
+    #[derive(Clone, Copy)]
+    pub struct ProcessEvents {
+        pub before_exit: fn() -> Result<(), Error>,
+        pub exit: fn() -> Result<(), Error>,
+        pub fatal: fn() -> i32,
+        pub ended: fn() -> bool,
+    }
+
+    static PROCESS_EVENTS: ::std::sync::OnceLock<ProcessEvents> = ::std::sync::OnceLock::new();
+
+    pub fn listen_process(events: ProcessEvents) {
+        PROCESS_EVENTS.get_or_init(|| events);
+    }
+
+    /// An uncaught error of code the loop does not run (an 'exit' listener in `process.exit`).
+    pub fn report_uncaught(error: &Error) -> ! {
+        uncaught(error)
+    }
+
     fn fatal(line: ::std::string::String) -> ! {
         #[cfg(test)]
         ::std::panic!("{line}");
@@ -43459,12 +43647,13 @@ pub mod __tsr_async {
         #[cfg(all(not(test), not(target_arch = "wasm32")))]
         {
             flush_warnings();
+            let status = PROCESS_EVENTS.get().map_or(1, |events| (events.fatal)());
             // Node.js ends the lines of a fatal error with CRLF on Windows (an inspected object
             // can have several).
             let end = if ::core::cfg!(windows) { "\r\n" } else { "\n" };
             let text = line.replace('\n', end);
             ::std::eprint!("{text}{end}");
-            ::std::process::exit(1)
+            ::std::process::exit(status)
         }
     }
 
@@ -44325,7 +44514,7 @@ pub mod __tsr_async {
                 target.reject(Error::aggregate(
                     errors,
                     "All promises were rejected".encode_utf16().collect(),
-                ));
+                ).frameless());
             }
         };
         for (index, promise) in promises.into_iter().enumerate() {
@@ -45051,6 +45240,11 @@ pub mod __tsr_async {
                 break;
             }
         }
+        check_rejections();
+    }
+
+    /// Ends the program if a promise rejected so far is still unhandled.
+    fn check_rejections() {
         let rejected = with_loop(|state| ::core::mem::take(&mut state.rejected));
         for promise in rejected {
             if let Some(error) = promise.unhandled() {
@@ -45204,6 +45398,10 @@ pub mod __tsr_async {
 
     /// Starts a run on this thread.
     fn begin() {
+        assert!(
+            !PROCESS_EVENTS.get().is_some_and(|events| (events.ended)()),
+            "a run after the process's 'exit': a program that listens for 'beforeExit' or 'exit' runs one entry export"
+        );
         with_loop(|state| {
             assert!(!state.running, "__tsr_async::run cannot be nested");
             *state = EventLoop {
@@ -45252,19 +45450,45 @@ pub mod __tsr_async {
                 return Step::Yield;
             }
             if !alive() {
-                // Out of work: Node.js's 'beforeExit', which may queue more, then 'exit'.
-                let Some(external) = with_loop(|state| state.external.clone()) else {
+                if LOADING.get() {
                     return Step::Exit;
-                };
-                if let Err(error) = external.before_exit() {
+                }
+                // Out of work: Node.js's 'beforeExit', which may queue more, then 'exit'.
+                let external = with_loop(|state| state.external.clone());
+                let events = PROCESS_EVENTS.get();
+                if let Some(external) = &external {
+                    if let Err(error) = external.before_exit() {
+                        uncaught(&error);
+                    }
+                    run_microtasks();
+                    if alive() {
+                        continue;
+                    }
+                }
+                if let Some(events) = events {
+                    if let Err(error) = (events.before_exit)() {
+                        uncaught(&error);
+                    }
+                    run_microtasks();
+                    if alive() {
+                        continue;
+                    }
+                }
+                if let Some(external) = &external
+                    && let Err(error) = external.exit()
+                {
                     uncaught(&error);
                 }
-                run_microtasks();
-                if alive() {
-                    continue;
-                }
-                if let Err(error) = external.exit() {
-                    uncaught(&error);
+                if let Some(events) = events {
+                    if let Err(error) = (events.exit)() {
+                        uncaught(&error);
+                    }
+                    // Once the loop has ended, Node.js still runs the promise jobs the
+                    // 'exit' listeners queued, but no `process.nextTick` callbacks.
+                    while let Some(job) = next_microtask() {
+                        job();
+                    }
+                    check_rejections();
                 }
                 return Step::Exit;
             }
@@ -45383,6 +45607,20 @@ pub mod __tsr_async {
     /// As `run` does.
     pub fn run_sync<T>(body: impl FnOnce() -> T) -> T {
         run_sync_in(Entry::Task, body)
+    }
+
+    ::std::thread_local! {
+        /// Whether the run is of module code whose exports are used after it.
+        static LOADING: ::core::cell::Cell<bool> = const { ::core::cell::Cell::new(false) };
+    }
+
+    /// A run of the module code of a program with exports: when it is out of work the process
+    /// goes on, so 'beforeExit' and 'exit' wait for the end of the export's run.
+    pub fn loading<T>(run: impl FnOnce() -> T) -> T {
+        LOADING.set(true);
+        let result = run();
+        LOADING.set(false);
+        result
     }
 
     /// `run_sync` for an entry of the given kind (see `Entry`).

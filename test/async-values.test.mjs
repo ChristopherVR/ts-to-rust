@@ -217,6 +217,14 @@ export async function f(): Promise<string> { return await run(() => 5); }`, /uns
 test('awaiting a dynamic value matches Node', async t => {
   await compareAwaited(t, `
 function parse(s: string): unknown { return JSON.parse(s); }
+async function kind(x: unknown): Promise<string> { const v = await x; return typeof v + JSON.stringify(v); }
+export async function given(): Promise<string> {
+  let out = '';
+  Promise.resolve().then(() => { out += '1'; }).then(() => { out += '2'; }).then(() => { out += '3'; });
+  out += await kind(1);
+  out += await kind('s') + await kind(true) + await kind({ a: [1] }) + await kind(parse('null'));
+  return out;
+}
 export async function values(): Promise<string> {
   let out = '';
   Promise.resolve().then(() => { out += '1'; }).then(() => { out += '2'; }).then(() => { out += '3'; });
@@ -239,5 +247,5 @@ export async function tasks(): Promise<string> {
   const c = await measure(() => 4);
   return b + c + log;
 }
-`, ['values', 'tasks']);
+`, ['given', 'values', 'tasks']);
 });
