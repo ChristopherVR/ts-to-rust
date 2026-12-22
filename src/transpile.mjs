@@ -18,6 +18,7 @@ import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
+import { rewriteObjectMethods } from './object-methods.mjs';
 import { mentionsThisField, thisArrow } from './field-arrows.mjs';
 import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
@@ -494,6 +495,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const bound = rewriteBindings(program, source, host, errorsOf, fail);
   if (bound) {
     program = bound;
+    source = program.getSourceFile(input);
+  }
+  // Object literal methods using `this` become closures over their object (src/object-methods.mjs).
+  const receivers = rewriteObjectMethods(program, source, host, errorsOf);
+  if (receivers) {
+    program = receivers;
     source = program.getSourceFile(input);
   }
   // Methods passed as callbacks without their object, and the `name` and `length` of declared
@@ -1093,6 +1100,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A collection kind sharing would let several closures change (see `failShared`), and
     // whether a type is already a shared handle, which closures capture by reference.
     shareableKind: type => shareableKind(type), sharedHandle: type => Boolean(sharedCollectionOf(definedOf(type) ?? type)),
+    sharedRecord: type => Boolean(sharedRecordOf(type)),
     unshared: type => unshared(type),
     // A new handle holding a new collection (no other value holds it).
     newHandle: (ir, type) => ({ kind: 'objnew', class: sharedCollectionOf(type).name, fields: [ir] }),
@@ -4393,6 +4401,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return node.properties.forEach(property => {
         if (ts.isPropertyAssignment(property)) validateData(property.initializer);
         else if (ts.isSpreadAssignment(property)) validateData(property.expression);
+        // A method is a function value, as an arrow property is (`this` in one fails where
+        // it is lowered).
+        else if (ts.isMethodDeclaration(property) && !property.asteriskToken && !property.questionToken
+            && !ts.isComputedPropertyName(property.name)) return;
         else if (!ts.isShorthandPropertyAssignment(property)) fail(property, 'module data supports plain properties only');
       });
     }
@@ -8143,7 +8155,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const plainValue = property => {
         if (ts.isMethodDeclaration(property)) {
           if (property.asteriskToken || property.questionToken
-              || property.modifiers?.length && !(asyncDisposer(property) && property.modifiers.length === 1)) {
+              || property.modifiers?.length && !(property.modifiers.length === 1 && property.modifiers[0].kind === K.AsyncKeyword)) {
             fail(property, 'object literal methods must be plain (not async, generator or optional)');
           }
           const field = fieldOf(plainName(property));
