@@ -387,11 +387,6 @@ test('promises of a wider type: an async function compiles, a narrower promise f
 
 test('round 8: what stays unsupported fails at conversion with a reason', async t => {
   await rejects(t, [
-    ['a promise of a narrower type where a wider one is expected', `
-export async function f(): Promise<string> {
-  const steps: [string, () => Promise<unknown>][] = [['b', () => Promise.resolve('x')]];
-  return String(steps.length);
-}`, /a Promise<string> used where a promise of a wider type is expected .* one job later/u],
     ['a field initializer of a class extending Promise reading a name its constructor declares', `
 const prefix = 'outer';
 class P<T> extends Promise<T> { tag = prefix; constructor(e: (r: (v: T) => void) => void) { const prefix = 'inner'; console.log(prefix); super(e); } }

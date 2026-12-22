@@ -72,3 +72,14 @@ export async function run(): Promise<string> {
 }`, /used where a promise of a wider type is expected/u],
   ]);
 });
+
+test('a resolved promise in a list of steps is a promise of unknown', async t => {
+  await compareAwaited(t, `
+export async function steps(): Promise<string> {
+  const list: [string, () => Promise<unknown>][] = [['b', () => Promise.resolve('x')]];
+  let out = '';
+  for (const [name, step] of list) out += name + String(await step());
+  return out + list.length;
+}
+`, ['steps']);
+});
