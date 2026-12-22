@@ -15126,7 +15126,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         (function scan(child) {
           if (ts.isIdentifier(child)) {
             const symbol = referenced(child);
-            if (captures.writes.has(symbol)) {
+            // (A change through a handle is seen by the other argument, as in JavaScript.)
+            if (captures.writes.has(symbol) && !sharedRecordOf(locals.get(symbol)?.type)) {
               fail(other, 'a closure that changes a local cannot be passed with another argument that uses it');
             }
             if (captures.reads.has(symbol)) {
