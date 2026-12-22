@@ -4408,7 +4408,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const constant = (declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const;
     // An exported `const` holding an object exports the object (its handle never changes).
     const exportedObject = publicBinding && constant && handleOf(ownedType(checker.getTypeAtLocation(declaration.name)) ?? '');
-    if (publicBinding && !exportedObject) fail(declaration, 'exporting mutable module state (a live binding) is unsupported');
+    // An exported binding whose value changes is read by a getter (see `liveExports`).
+    const live = !exportedObject && liveExports.has(declaration);
     const initializer = declaration.initializer && stripAssertions(declaration.initializer);
     if (initializer && (isEncoder(initializer) || isDecoder(initializer))) {
       fail(declaration, 'module state holding a TextEncoder or TextDecoder is unsupported');
@@ -4433,8 +4434,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // Module data the program may leave with holes (src/holes.mjs).
     type = holes.fieldType(declaration) ?? type;
     const name = moduleBindingName(declaration.name);
+    if (live && hasFn(type)) fail(declaration, 'exporting module state holding a function is unsupported');
     return { declaration, name, module, exported: Boolean(exportedObject && module === source), data: true, state: true, type, key: name,
-      irName: module === source ? name : joinName('__tsr_m' + index, name) };
+      ...live ? { live: true } : {},
+      irName: live ? joinName('__tsr_live', name) : module === source ? name : joinName('__tsr_m' + index, name) };
   }
 
   // Whether a statement of the module's top-level code (which runs at compile time, and whose
@@ -5518,6 +5521,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       pendingInstances.push({ binding: instance, implementation });
     }
     return instance;
+  }
+
+  // The bindings the entry exports whose value can change: `let`s and, as state, constants that
+  // functions write into. Rust reads each through a getter of the export's name.
+  const liveExports = new Set();
+  // (`export = x` exports the value `x` has when the module has loaded, not the binding.)
+  for (const element of checker.getSymbolAtLocation(source)
+      && !source.statements.some(statement => ts.isExportAssignment(statement) && statement.isExportEquals)
+    ? checker.getExportsOfModule(checker.getSymbolAtLocation(source)) : []) {
+    const actual = canonical(element);
+    if (actual?.valueDeclaration && ts.isVariableDeclaration(actual.valueDeclaration)) liveExports.add(actual.valueDeclaration);
   }
 
   // Classes first: function signatures and constants may name them.
@@ -29727,8 +29741,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const field = load.deferred.get(checker.getSymbolAtLocation(node.name)?.valueDeclaration);
       return unset.has(field) ? field : undefined;
     };
+    const reached = createLoadEffects({ checker, modules, canonical });
     const checkUnset = node => {
       if (!unset.size) return;
+      // Functions the code may run must not use one either.
+      const { references } = reached.reach(node);
+      for (const binding of unset) {
+        if (binding.declaration && references.has(binding.declaration)) {
+          fail(node, 'code that runs before a module let without a value is first assigned may use it: assign it first (name = value;)');
+        }
+      }
       (function scan(child) {
         if (ts.isFunctionLike(child)) return;
         if (unsetAt(child)) {
@@ -30053,7 +30075,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const variable = symbols.get(actual);
       const fn = funcs.get(actual);
       // An exported `const` holding an object exports the object (see `stateBinding`).
-      if (variable?.state && !variable.exported) {
+      if (variable?.state && variable.live) {
+        // The getter of a binding whose value changes: a copy of what it holds now.
+        usedData.add(variable);
+        emitFunction(name, [], variable.type, [{ kind: 'return', value: { kind: 'load', target: { kind: 'static', name: variable.irName } } }], true);
+      } else if (variable?.state && !variable.exported) {
         fail(element.declarations?.[0] ?? source, 'exporting mutable module state (a live binding) is unsupported: ' + name);
       } else if (variable?.regex) {
         // Re-exported regex constants have no Rust value to export.

@@ -73,6 +73,14 @@ impl Emitter<'_> {
         args: &[Expr],
         scope: &Scopes,
     ) -> Option<Result<Rendered>> {
+        // A module that awaits fails every call with its rejection.
+        if name == LOAD && self.load_waits {
+            let public = self.load?;
+            return Some(Ok(Rendered {
+                ty: Scalar::Void,
+                rust: format!("self::{public}()?"),
+            }));
+        }
         let target = name.strip_prefix(SETTER)?;
         let &(ty, state) = self.deferred.get(target)?;
         Some((|| {
