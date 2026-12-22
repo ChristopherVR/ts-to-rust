@@ -11481,7 +11481,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // How JSON.stringify writes a value of the TypeScript type `type` (compiled as `irType`).
   // Records are entries of `jsonTable` (named by `ref`), so recursive types terminate.
+  // A type parameter of generic code stands for the type it is instantiated with.
+  const substituted = type => type.flags & ts.TypeFlags.TypeParameter ? typeSources.get(typeSubst)?.get(type) ?? type : type;
+
   function jsonShape(type, irType, node) {
+    type = substituted(type);
     const unsupported = what => fail(node, `JSON.stringify of ${what} is unsupported`);
     if (irType === DYN) return { t: 'dyn' };
     if (irType === 'f64') return { t: 'number' };
@@ -11615,6 +11619,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   function inspectShape(type, irType, node) {
+    type = substituted(type);
     const unsupported = what => fail(node, `console output and util.inspect of ${what} are unsupported`);
     if (irType === 'error' || errorRoot && irType === `class<${errorRoot.name}>`) return errorShaping().errorShape(node);
     if (irType === 'f64') return { t: 'number' };
@@ -12651,7 +12656,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const sourceType = collectionCall ? collectionCall : valueType(typeAt(node.arguments[0]));
         const type = valueType(checker.getTypeAtLocation(node));
         if (!elementOf(type)) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
-        if (classOf(sourceType) || yieldedOf(sourceType) || sourceType === 'host<urlsearchparams>') {
+        if (classOf(sourceType) && !sharedCollectionOf(sourceType) || yieldedOf(sourceType) || sourceType === 'host<urlsearchparams>') {
           const input = expression(sourceNode, locals);
           const iterator = input.type === 'host<urlsearchparams>' ? generators.paramsIterator(input)
             : classIterator(input, sourceNode) ?? input;
@@ -12668,7 +12673,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const symbol = ts.isIdentifier(root) && checker.getSymbolAtLocation(root);
           const fresh = ts.isNewExpression(root) && ts.isIdentifier(root.expression)
             && ['Map', 'Set'].includes(root.expression.text) && builtin(root.expression);
-          if (!symbol && !fresh) fail(node.arguments[0], 'Array.from with a mapping function needs its source held by a name');
+          // (A field or element: exact when the callback changes nothing anywhere.)
+          if (!symbol && !fresh && !changesNothing(node.arguments[1])) {
+            fail(node.arguments[0], 'Array.from with a mapping function needs its source held by a name');
+          }
           if (symbol) (function scan(child) {
             if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
               fail(child, 'an Array.from mapping function cannot use the collection it reads');
@@ -25837,12 +25845,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const args = references.slice(0, info.typeParams.length)
       .map(argument => valueType(argument) ?? (argument.flags & ts.TypeFlags.Void ? valueType(checker.getUndefinedType()) : undefined));
     if (args.some(argument => !argument)) return undefined;
-    return genericInstance(info, args, node);
+    return genericInstance(info, args, node, references);
   }
 
   // The class compiled from a generic class for value types `args`: its fields, members and
   // signatures are those of the template with each type parameter replaced by its argument.
-  function genericInstance(template, args, node) {
+  // `sources`: the TypeScript types of the arguments, which JSON and console shapes read.
+  function genericInstance(template, args, node, sources = []) {
     // (A Uint8Array argument is owned bytes in generic code; see `plainValueType`.)
     args = args.map(heldMember);
     const key = JSON.stringify(args);
@@ -25871,6 +25880,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       typeSubst = saved;
     }
     info.subst = new Map([...(info.base?.subst ?? []), ...own]);
+    template.typeParams.forEach((parameter, index) => sources[index] && typeSource(info.subst, parameter, sources[index]));
     classList.push(info);
     placeClass(info);
     if (membersReady) finishClass(info);
@@ -28115,6 +28125,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       };
       return presentTest(value, value.type, test);
     }
+    // A primitive is no object's instance (as in a function with an `unknown` parameter compiled
+    // for that argument type).
+    const present = nullishOf(value.type) ?? value.type;
+    if (['f64', 'bool', 'text', 'bigint', 'symbol', 'undefined', 'unit', 'nullunit'].includes(definedOf(present) ?? present)) {
+      return presentTest(value, value.type, () => FALSE);
+    }
     if (!objectOf(value.type)) fail(node.left, 'instanceof requires an object of a compiled class');
     if (info.generic) {
       // `x instanceof Box` holds for every instantiation of Box in x's hierarchy.
@@ -28308,6 +28324,69 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // An in-place change of a shared collection (`list.push(x)`, `map.set(k, v)`, `d[k] = v`,
   // `delete d[k]`, `list.sort(compare)`), made on the collection its handle holds, so every
   // reference sees it.
+  // `shared.add(a).add(b)` (and `set`): each call returns the collection, so the handle is read
+  // once and changed in turn.
+  function sharedChain(update, locals) {
+    const calls = [];
+    let base = update;
+    while (ts.isCallExpression(base) && ts.isPropertyAccessExpression(base.expression) && !q(base.expression) && !q(base)
+        && ['set', 'add'].includes(base.expression.name.text)) {
+      calls.unshift(base);
+      base = stripParens(base.expression.expression);
+    }
+    const info = calls.length > 1 ? handleAt(base, locals) : undefined;
+    const key = info && keyOf(info.sharedCollection);
+    if (!key) return undefined;
+    const value = definedReceiver(expression(base, locals), base);
+    if (definedOf(value.type)) fail(base, 'changing a collection that may be missing is unsupported here; test it first');
+    const name = '__tsr_chain' + chainCount++;
+    const element = mapOf(info.sharedCollection)?.[1];
+    const statements = [{ kind: 'let', name, type: value.type, mutable: false, value: value.ir }];
+    for (const call of calls) {
+      const op = call.expression.name.text;
+      const args = call.arguments;
+      if (args.length !== (element ? 2 : 1) || (op === 'set') !== Boolean(element) || args.some(ts.isSpreadElement)) {
+        fail(call, `unsupported ${element ? 'Map' : 'Set'}.${op} call`);
+      }
+      const lowered = element
+        ? [coerce(expression(args[0], locals), key, args[0]), coerce(owned(expression(args[1], locals), args[1]), element, args[1])]
+        : [coerce(expression(args[0], locals), key, args[0])];
+      const target = { kind: 'field', object: { kind: 'variable', name }, field: 'items' };
+      statements.push({ kind: 'expr', value: { kind: 'mutate', target, op, args: lowered } });
+    }
+    return statements;
+  }
+
+  // Whether running the arrow function changes no value that exists before it: no assignment,
+  // and no calls but those on primitives and of `Math`, `String` and `Number`.
+  function changesNothing(fnNode) {
+    if (!ts.isArrowFunction(stripParens(fnNode))) return false;
+    const primitive = node => Boolean(checker.getTypeAtLocation(node).flags
+      & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike));
+    let changes = false;
+    (function scan(node) {
+      if (changes) return;
+      if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) || ts.isDeleteExpression(node)
+          || (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+            && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)
+          || ts.isNewExpression(node) || ts.isTaggedTemplateExpression(node) || ts.isAwaitExpression(node)
+          // (Accessors and conversions of objects run code.)
+          || ts.isTemplateSpan(node) && !primitive(node.expression)
+          || ts.isPropertyAccessExpression(node) && checker.getSymbolAtLocation(node.name)?.flags & ts.SymbolFlags.GetAccessor
+          ) changes = true;
+      else if (ts.isCallExpression(node)) {
+        const callee = stripParens(node.expression);
+        const known = ts.isIdentifier(callee) && ['String', 'Number'].includes(callee.text) && builtin(callee)
+          || ts.isPropertyAccessExpression(callee) && (primitive(callee.expression)
+            || ts.isIdentifier(callee.expression) && callee.expression.text === 'Math' && builtin(callee.expression));
+        // (A function given to a method could change something.)
+        if (!known || node.arguments.some(argument => !primitive(argument))) changes = true;
+      }
+      ts.forEachChild(node, scan);
+    })(stripParens(fnNode).body);
+    return !changes;
+  }
+
   function sharedUpdate(update, locals) {
     const handle = receiver => {
       const value = definedReceiver(expression(receiver, locals), receiver);
@@ -28353,6 +28432,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isCallExpression(update) && ts.isPropertyAccessExpression(update.expression) && !q(update.expression) && !q(update)
         && CHANGING_METHODS.has(update.expression.name.text)) {
       const receiver = stripParens(update.expression.expression);
+      // (Before reading the receiver: a chain's receiver is a call returning the collection.)
+      const chain = sharedCollections.size && sharedChain(update, locals);
+      if (chain) return chain;
       const info = sharedCollections.size ? handleAt(receiver, locals) : undefined;
       if (!info) {
         if (ts.isBinaryExpression(receiver) && receiver.operatorToken.kind === K.QuestionQuestionEqualsToken) {
