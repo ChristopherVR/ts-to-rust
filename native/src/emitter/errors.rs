@@ -997,6 +997,20 @@ impl Emitter<'_> {
                 self.error_part(caught, *part)
             }
             Expr::ErrorPart { value, part } => {
+                // A dynamic value tested with `instanceof Error` may be plain data, whether or
+                // not the program throws any.
+                if let (CaughtPart::IsError, Expr::PrimitiveReason { value: held, .. }) =
+                    (part, value.as_ref())
+                    && self.expression(held, scope)?.ty == Scalar::dynamic()
+                {
+                    let value = self
+                        .expression(value, scope)?
+                        .expect(Scalar::error(), "rejection reason")?;
+                    return Ok((
+                        Scalar::Bool,
+                        format!("self::__tsr_dyn::is_error(&({value}))"),
+                    ));
+                }
                 let value = self
                     .expression(value, scope)?
                     .expect(Scalar::error(), "rejection reason")?;

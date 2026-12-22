@@ -5619,6 +5619,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (holdsRecords(unknownTypes[index]) && !(declared.flags & ts.TypeFlags.Never) && !(recordOf(unknownTypes[index]) && !ts.isObjectLiteralExpression(stripParens(argument))
             && readOnlyUnknown.staticParameter(parameter))) unknownTypes[index] = DYN;
         if (!unknownTypes[index]) fail(argument, 'unsupported argument type: ' + typeName(checker.getTypeAtLocation(argument)));
+        // An Error object the function narrows with `instanceof` is passed as a caught one is, so
+        // that each test and the member reads it guards work as in a catch clause.
+        if (errorRoot && unknownTypes[index] === `class<${errorRoot.name}>` && narrowsByInstance(parameter)) unknownTypes[index] = 'error';
         return;
       }
       if (objectParameter(declared)) {
@@ -24541,6 +24544,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return Boolean(declaration && (ts.isVariableDeclaration(declaration) && ts.isCatchClause(declaration.parent)
       || reasonParameters.has(declaration)) && checker.getTypeAtLocation(bare).flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any));
   }
+  // Whether the function tests `parameter` with `instanceof`.
+  function narrowsByInstance(parameter) {
+    const symbol = checker.getSymbolAtLocation(parameter.name);
+    let found = false;
+    (function scan(node) {
+      if (found || !node) return;
+      found = ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword
+        && ts.isIdentifier(stripParens(node.left)) && checker.getSymbolAtLocation(stripParens(node.left)) === symbol;
+      ts.forEachChild(node, scan);
+    })(parameter.parent.body);
+    return found;
+  }
+
   function unknownParameterOf(call, argument) {
     const signature = checker.getResolvedSignature(call);
     const declaration = signature?.declaration;
@@ -28133,13 +28149,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // An optional error (`Error | undefined`, `Error | null`): `undefined instanceof C` is false,
     // and a present error is tested as a caught one is.
     const leftType = safeValueType(typeAt(node.left));
-    if (leftType === 'error' || (nullishOf(leftType) ?? definedOf(leftType)) === 'error') {
+    // An `unknown` parameter compiled for the types it is given may hold an Error or a primitive.
+    const given = leftType === DYN && (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right))
+      && !staticHook(classBySymbol.get(targetSymbol(right)), '@@hasInstance') ? expression(node.left, locals) : undefined;
+    if (given && ['text', 'f64', 'bool', 'bigint', 'undefined'].includes(given.type)
+        && (classBySymbol.has(targetSymbol(right)) || builtin(right))) {
+      // (A constant, so that the branch it guards, typed for an object, is not compiled here.)
+      return { type: 'bool', ir: !given.ir || given.ir.kind === 'variable' ? FALSE
+        : { kind: 'bind', name: '__tsr_instance_input' + chainCount++, value: given.ir, then: FALSE } };
+    }
+    // (An object of a class extending Error is tested as the Error a throw of it makes.)
+    const rootGiven = errorRoot && given?.type === `class<${errorRoot.name}>` && ts.isIdentifier(right)
+      && ERROR_SUBTYPES.includes(right.text) && builtin(right);
+    if (leftType === 'error' || (nullishOf(leftType) ?? definedOf(leftType)) === 'error' || given?.type === 'error' || rootGiven) {
       const errors = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError',
         'SuppressedError', 'DOMException'];
       const builtinName = ts.isIdentifier(right) && errors.includes(right.text) && builtin(right) && right.text;
       const info = !builtinName && (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
       if (!builtinName && !info) fail(node.right, 'instanceof on an error requires an error class');
-      const value = expression(node.left, locals);
+      const value = rootGiven ? { type: 'error', ir: { kind: 'errorobject', value: given.ir } } : expression(node.left, locals);
       const test = ir => builtinName === 'Error' ? { kind: 'errorpart', value: ir, part: 'iserror' }
         : withReason(ir, name => builtinName ? { kind: 'caughtis', name, builtin: builtinName }
           : info.generic ? [...info.instances.values()].map(instance => ({ kind: 'caughtis', name, class: instance.name }))
