@@ -72,7 +72,6 @@ test('unsupported async, generic and rest arrow shapes cannot replace existing o
     ['export const f = <T>(n: T): T => n;', /non-generic|at least one supported export/u],
     ['export const f = (...ns: [number, string]): number => ns[0];', /a rest parameter must be an array/u],
     ['export const singular = 1 / 0;', /must produce a finite number/u],
-    ['export const atLoad = Math.random();', /module initializer only supports/u],
   ]) {
     await t.test(source, child => {
       const { root, write, run } = workspace(child);

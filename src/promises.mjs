@@ -1754,7 +1754,8 @@ export function createPromiseLowering(ctx) {
     if (ts.isAwaitExpression(node)) {
       let fn = node.parent;
       while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
-      if (!isAsync(fn)) fail(node, 'await is only supported directly inside an async function');
+      // (A top-level `await` of module code that `init()` runs is in its async function.)
+      if (!isAsync(fn) && !(!fn && ctx.moduleAwait())) fail(node, 'await is only supported directly inside an async function');
       const value = awaitOperand(node.expression, locals);
       // `await null;` / `await undefined;` for its pause alone: one promise job.
       if (!value.ir && ts.isExpressionStatement(node.parent)) {

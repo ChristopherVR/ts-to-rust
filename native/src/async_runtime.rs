@@ -2345,6 +2345,9 @@ pub mod __tsr_async {
                 return Step::Yield;
             }
             if !alive() {
+                if LOADING.get() {
+                    return Step::Exit;
+                }
                 // Out of work: Node.js's 'beforeExit', which may queue more, then 'exit'.
                 let external = with_loop(|state| state.external.clone());
                 let events = PROCESS_EVENTS.get();
@@ -2499,6 +2502,20 @@ pub mod __tsr_async {
     /// As `run` does.
     pub fn run_sync<T>(body: impl FnOnce() -> T) -> T {
         run_sync_in(Entry::Task, body)
+    }
+
+    ::std::thread_local! {
+        /// Whether the run is of module code whose exports are used after it.
+        static LOADING: ::core::cell::Cell<bool> = const { ::core::cell::Cell::new(false) };
+    }
+
+    /// A run of the module code of a program with exports: when it is out of work the process
+    /// goes on, so 'beforeExit' and 'exit' wait for the end of the export's run.
+    pub fn loading<T>(run: impl FnOnce() -> T) -> T {
+        LOADING.set(true);
+        let result = run();
+        LOADING.set(false);
+        result
     }
 
     /// `run_sync` for an entry of the given kind (see `Entry`).

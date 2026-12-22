@@ -459,6 +459,25 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   // a binding of a module evaluated before this one is initialized, and so is every function
   // declaration (hoisted); any other read would throw a TDZ ReferenceError as the module loads.
   let evaluated;
+  // The modules in the order Node.js runs their code: each after the modules it requests, in
+  // source order.
+  function runOrder() {
+    const order = [];
+    const seen = new Set();
+    (function evaluate(module) {
+      if (seen.has(module)) return;
+      seen.add(module);
+      for (const statement of module.statements) {
+        const specifier = ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement) ? statement.moduleSpecifier
+          : ts.isImportEqualsDeclaration(statement) && ts.isExternalModuleReference(statement.moduleReference)
+            ? statement.moduleReference.expression : undefined;
+        const target = specifier && (ts.isImportEqualsDeclaration(statement) || requested(statement)) && dependencies.get(specifier);
+        if (target) evaluate(target);
+      }
+      order.push(module);
+    })(source);
+    return order;
+  }
   function evaluationOrder() {
     if (evaluated !== undefined) return evaluated;
     evaluated = null;
@@ -852,7 +871,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   for (const [module, members] of component) checkCycle(module, members);
   if (dynamicImports.size) timeDynamicImports();
   return { numbers, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups, importGroupReads,
-    staticModules, asyncStatements, valueImports, position: evaluationOrder() ?? undefined };
+    staticModules, asyncStatements, valueImports, position: evaluationOrder() ?? undefined, runOrder };
 
   // How the program uses what `await import('...')` gives: a namespace whose members it reads
   // (`const m = await import(...)`, then `m.name`), names it destructures, one member it reads
@@ -1273,11 +1292,8 @@ function checkModuleSyntax(module, entry, fail, dynamicImport, asyncModule) {
       while (ts.isParenthesizedExpression(parent)) parent = parent.parent;
       const field = importMetaField(parent);
       if (field === 'resolve') fail(node, 'import.meta.resolve needs a direct call with a constant string or finite string union');
-      if (field === 'main' && entry) {
-        fail(node, 'import.meta.main in the entry module depends on how the program starts (true for `node entry.js`, false when another module imports it); it is compiled in the modules the entry imports, where it is false');
-      }
       if (!ts.isTypeOfExpression(parent) && !field) {
-        fail(node, 'import.meta is unsupported here: use url, dirname, filename, main (outside the entry module) or a direct resolve call');
+        fail(node, 'import.meta is unsupported here: use url, dirname, filename, main or a direct resolve call');
       }
     }
     if (!inFunction && (ts.isAwaitExpression(node) || ts.isForOfStatement(node) && node.awaitModifier)) {

@@ -71,6 +71,30 @@ export function findLoadWrites({ modules, checker }) {
     return named.get(name) ?? [];
   };
 
+  // The functions the program holds as values: what a call through an element, a parameter or a
+  // `let` may run.
+  let held;
+  const heldFunctions = () => {
+    if (!held) {
+      held = new Set();
+      const isCallee = node => {
+        while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+        return ts.isCallExpression(node.parent) && node.parent.expression === node;
+      };
+      for (const module of modules.keys()) {
+        (function scan(node) {
+          if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && !isCallee(node)) held.add(node);
+          if (ts.isIdentifier(node) && !isCallee(node) && !ts.isFunctionDeclaration(node.parent) && node.parent) {
+            const declaration = symbolOf(node)?.valueDeclaration;
+            if (declaration && ts.isFunctionDeclaration(declaration) && declaration.body && inModules(declaration)) held.add(declaration);
+          }
+          ts.forEachChild(node, scan);
+        })(module);
+      }
+    }
+    return held;
+  };
+
   // The static field or module variable whose value `node` reads or writes into. `env` maps
   // locals and parameters (and `this`) to the ones they hold.
   function rootOf(node, env) {
@@ -133,12 +157,24 @@ export function findLoadWrites({ modules, checker }) {
         else if ((ts.isVariableDeclaration(declaration) || ts.isPropertyDeclaration(declaration)) && declaration.initializer
             && ts.isFunctionLike(strip(declaration.initializer))) bodies.push(strip(declaration.initializer));
       }
+      // `f(x)`, `this.op(x)`, `push.call(null, x)`: the name is not the function itself.
+      const itself = declaration => ts.isFunctionDeclaration(declaration) || ts.isMethodDeclaration(declaration)
+        || ts.isClassLike(declaration) || (ts.isVariableDeclaration(declaration) || ts.isPropertyDeclaration(declaration))
+          && declaration.initializer && ts.isFunctionLike(strip(declaration.initializer))
+          && !(ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Let);
+      if (args && (symbol?.declarations?.some(declaration => inModules(declaration) && !itself(declaration))
+          || member === false && ['call', 'apply'].includes(name.text))) indirect(args, env);
       for (const body of bodies) {
         const inner = bind(body.parameters, args, env);
         const root = receiver && rootOf(receiver, env);
         if (root) inner.set('this', root);
         enter(body.body, inner);
       }
+    };
+    // A call of a function value, handed an object it may change.
+    const indirect = (args, env) => {
+      if (!args.some(argument => holdsObject(argument) && rootOf(argument, env))) return;
+      for (const body of heldFunctions()) enter(body.body, bind(body.parameters, args, env));
     };
     const write = (target, env, node) => {
       target = strip(target);
@@ -174,6 +210,7 @@ export function findLoadWrites({ modules, checker }) {
           if (root && MUTATORS.has(callee.name.text)) writes.set(root, node);
           call(callee.name, node.arguments, env, callee.expression.kind === K.SuperKeyword ? undefined : callee.expression);
         } else if (ts.isIdentifier(callee)) call(callee, node.arguments, env);
+        else if (callee.kind !== K.SuperKeyword && callee.kind !== K.ImportKeyword) indirect(node.arguments, env);
       }
       if (ts.isNewExpression(node) && ts.isIdentifier(strip(node.expression))) {
         const declaration = symbolOf(strip(node.expression))?.valueDeclaration;

@@ -142,7 +142,9 @@ test('load effects that cannot be reproduced fail conversion', t => rejects(t, [
   ['a rejected async call while loading', `async function main(): Promise<void> { throw new Error('x'); }
     main();
     export function run(): string { return 'a'; }`, /calls an async function is unsupported/u],
-  ['state holding functions built at load', `const handlers: Array<(x: number) => number> = [];
-    handlers.push(x => x + 1);
-    export function run(): string { let s = ''; for (const h of handlers) s += h(2); return s; }`, /could not be computed at compile time/u],
 ]));
+
+test('state holding functions built at load is filled by init()', t => compareStrings(t, `
+const handlers: Array<(x: number) => number> = [];
+handlers.push(x => x + 1);
+export function run(): string { let s = ''; for (const h of handlers) s += h(2); return s; }`, ['run']));

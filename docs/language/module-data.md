@@ -11,6 +11,39 @@ title: Module data and state
 - A module that only declares, imports and re-exports types (interfaces, type aliases, `export type { ... }`) has no run-time part: TypeScript erases it, and it compiles to an empty Rust module. Any other module must export at least one supported item.
 - Default exports of declarations, names and expressions (an expression is a module constant named `default`); see [Default exports](../modules/resolution.md#default-exports).
 
+## Module code that runs in `init()`
+
+Module code runs as the modules load: top-level statements, variable initializers, static fields and static blocks. Where that code does something that cannot be computed while converting, the compiled program runs it itself, in a generated [`init()`](../generated-code.md#module-code-and-init):
+
+- it uses a host API (`console`, `process`, `URL`, `node:fs`, `fetch`, ...), reads the clock or a random number, or throws;
+- it only does so because compile-time evaluation cannot run it (a closure made by a factory, functions stored at load, an asynchronous step compile-time evaluation cannot take).
+
+```ts
+import { readFileSync } from 'node:fs';
+
+const started = Date.now();
+const config = JSON.parse(readFileSync('config.json', 'utf8')) as { name: string };
+const handlers: Array<(x: number) => number> = [x => x + 1];
+console.log('loaded', config.name);
+
+export function run(): number {
+  return handlers.reduce((value, handler) => handler(value), started);
+}
+```
+
+- The code of all modules runs once, in Node.js's order: each module after the modules it imports, depth first in import order, statement by statement. A CommonJS module runs what it requires where the `require` stands.
+- Every export runs `init()` first, so nothing is used before it is set. A module binding is set where its declaration stands.
+- An error thrown at load fails `init()` and every export with that error.
+- Top-level `await` (also on file I/O, `fetch` and timers) runs the event loop inside `init()` until the module code finishes. One that nothing ever settles panics, where Node.js exits with code 13 and a warning.
+- Programs that do not need any of this have the same output as before: no `init()`.
+
+These fail at conversion:
+
+- In a program with exports, work the module code leaves pending when it has finished: a promise nothing awaits, a timer that no awaited promise settles from, `setInterval`, `queueMicrotask`, `process.nextTick`, a callback of a host operation and `Promise.race` or `Promise.any`. Node.js runs such work after the code that imports the module, which `init()` cannot do. A program with no exports (a script) may leave anything pending: `init()` runs the event loop until nothing is left, as `node` does.
+- Code that may use a binding before its declaration has run, and a `let` without a value that code may read before it is first assigned.
+- A module that does not import a module with a top-level `await` evaluated before it, and has code to run (Node.js runs it while the other waits).
+- A CommonJS module running code before a `require`, top-level code of a module only `import()` loads, `using` at module level, and top-level `await` on `wasm32`.
+
 ## Module data computed at compile time
 
 Module data the compiled code cannot build exactly (for example `Array.from({ length: 64 }, (_, i) => Math.floor(Math.abs(Math.sin(i + 1)) * 2 ** 32))`, which needs V8's `sin`), and scalar constants computed by calls, are computed at compile time (`src/const-eval.mjs`):
@@ -59,9 +92,11 @@ A `let` holding a whole collection (`let names: Set<string> | undefined`) is ass
 
 Module constants may hold function values: `export const twice = double` (another name for a module function, compiled as a function with the same body), and records or dictionaries of functions with shorthand properties (`{ double, triple }`).
 
-The compiler rejects exported `let` bindings (live bindings), returning a `let` collection that is changed in place or as a mutable type (a copy would not be shared), and copying out a typed array held in a static cell. Module data is built lazily in Rust and at load time in JavaScript, so whatever loading may change starts with what loading leaves (below). ### Code that changes state while loading
+An exported `let` (also a `var`, or an exported collection or record that code changes) is read in Rust through a getter of the export's name (`export let count = 0;` is `pub fn count() -> f64`), which returns a copy of what the binding holds at the call; Rust code cannot assign it, as an importer cannot. `export =` of a `let`, an exported destructured `let` that changes and an exported collection of function values that changes fail.
 
-A module initializer, static field initializer or top-level statement may change module state, static fields or module data: a constructor that numbers its instances (`const first = new Item()`), a function that fills a registry (`const id = register('a')`). The compiler follows what such code may reach, through calls, constructors, methods (also those a call through an interface or a base class may run), getters and stored function values, and gives everything it may change, and whatever is computed from state, the value compile-time evaluation leaves: state starts with it, and `new Item()` in a function goes on from there. That value must be plain data or objects the compiler can rebuild; state holding functions that loading changes fails at conversion (`... could not be computed at compile time`). So does a call to an async function while the modules load, outside a graph with [top-level await](../modules/resolution.md#top-level-await), since what follows its first `await` runs after the modules load, and initialization of a module that `import()` loads that changes state of a module loaded before it.
+The compiler rejects returning a `let` collection that is changed in place or as a mutable type (a copy would not be shared), and copying out a typed array held in a static cell. Module data is built lazily in Rust and at load time in JavaScript, so whatever loading may change starts with what loading leaves (below). ### Code that changes state while loading
+
+(This section is about programs without [`init()`](#module-code-that-runs-in-init), where module code runs as it stands.) A module initializer, static field initializer or top-level statement may change module state, static fields or module data: a constructor that numbers its instances (`const first = new Item()`), a function that fills a registry (`const id = register('a')`). The compiler follows what such code may reach, through calls, constructors, methods (also those a call through an interface or a base class may run), getters and stored function values, and gives everything it may change, and whatever is computed from state, the value compile-time evaluation leaves: state starts with it, and `new Item()` in a function goes on from there. That value must be plain data or objects the compiler can rebuild; state holding functions that loading changes fails at conversion (`... could not be computed at compile time`). So does a call to an async function while the modules load, outside a graph with [top-level await](../modules/resolution.md#top-level-await), since what follows its first `await` runs after the modules load, and initialization of a module that `import()` loads that changes state of a module loaded before it.
 
 An initializer that reads a [shared](sharing.md) collection the program changes (`const copy = [...list, 2]`) takes its value from evaluating the modules while converting; it fails at conversion when that value cannot be rebuilt, and so does an initializer that changes another collection of module data.
 

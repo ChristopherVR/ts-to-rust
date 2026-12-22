@@ -60,6 +60,10 @@ pub(crate) struct Module {
     /// The public `Namespace` enum and the entry-point functions that take or return it.
     #[serde(default)]
     pub namespaces: Option<EntryNamespaces>,
+    /// The module code runs in the program, by the function of this public name (`init`): see
+    /// `emitter/load.rs`.
+    #[serde(default)]
+    pub load: Option<String>,
 }
 
 /// Module namespaces at the entry point: inside the program a namespace is its module's number;
@@ -1191,6 +1195,9 @@ pub(crate) enum Item {
         ty: Scalar,
         exported: bool,
         value: Expr,
+        /// The load assigns it (`value` is not used).
+        #[serde(default)]
+        deferred: bool,
     },
     Function {
         name: String,
@@ -1206,6 +1213,8 @@ pub(crate) enum Item {
         ty: Scalar,
         exported: bool,
         value: Expr,
+        #[serde(default)]
+        deferred: bool,
     },
 }
 

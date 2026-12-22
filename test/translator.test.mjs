@@ -147,7 +147,6 @@ test('rejects byte-view truthiness and module mutations', t => {
   const dir = scratch(t);
   for (const [typeScript, diagnostic] of [
     ['export function f(b: Uint8Array): number { while (b) { break; } return 0; }', /condition requires a boolean, number, bigint or string/],
-    ['export let global = 1;', /exporting mutable module state/],
   ]) {
     writeFileSync(join(dir, 'source.ts'), typeScript);
     const result = compile(dir, 'source.ts');
@@ -175,13 +174,14 @@ test('rejects side effects on requested barrels, effects-only imports and value 
   writeFileSync(join(dir, 'leaf.ts'), 'export const LEAF = 5;\n');
   writeFileSync(join(dir, 'barrel.ts'), "export { LEAF } from './leaf';\nconsole.log('effect that must not be dropped');\n");
   writeFileSync(join(dir, 'entry.ts'), "import { LEAF } from './barrel';\nexport function f(): number { return LEAF; }\n");
-  let result = compile(dir, 'entry.ts');
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /barrel\.ts:2:1: unsupported top-level syntax or module side effect/);
+  // The effect is kept: the program's `init()` runs it (test/module-init.test.mjs).
+  let result = compile(dir, 'entry.ts', 'effect.rs');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(readFileSync(join(dir, 'effect.rs'), 'utf8'), /pub fn init\(\)/);
   writeFileSync(join(dir, 'entry.ts'), "import './barrel';\nexport const FLAG = true;\n");
-  result = compile(dir, 'entry.ts');
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /barrel\.ts:2:1: unsupported top-level syntax or module side effect/);
+  result = compile(dir, 'entry.ts', 'effect.rs');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(readFileSync(join(dir, 'effect.rs'), 'utf8'), /pub fn init\(\)/);
   // A cycle whose module reads another's binding while loading (a TDZ error in JavaScript).
   writeFileSync(join(dir, 'entry.ts'), "import { next } from './cycle';\nexport const BASE = 1;\nexport function origin(): number { return next(); }\n");
   writeFileSync(join(dir, 'cycle.ts'), "import { BASE } from './entry';\nconst START = BASE + 1;\nexport function next(): number { return START; }\n");
@@ -208,7 +208,7 @@ test('analyzer directly validates the resolved graph and omits explicit type-onl
   assert.deepEqual(analyzeFile(source, tsconfig).items.map(item => item.name), ['enabled']);
   writeFileSync(join(dir, 'barrel.ts'), "export { Scalar } from './leaf';\nconsole.log('unexpected runtime effect');\n");
   writeFileSync(source, "import { Scalar } from './barrel';\nexport function evaluate(): number { return Scalar; }\n");
-  assert.throws(() => analyzeFile(source, tsconfig), /barrel\.ts:2:1: unsupported top-level syntax or module side effect/);
+  assert.equal(analyzeFile(source, tsconfig).load, 'init');
 });
 
 test('native Rust matches JavaScript Math.min/max for all scalar arities and edge values', t => {

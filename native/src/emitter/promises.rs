@@ -105,6 +105,8 @@ impl Emitter<'_> {
         };
         // An ES module's code runs in a promise job; a CommonJS module's as a task.
         let entry = if self.commonjs { "Task" } else { "PromiseJob" };
+        // The program's module code runs first, as importing the module does.
+        let load = self.load_call();
         let Some(value) = result.promised() else {
             // A synchronous export of a program with interop packages: the event loop starts
             // when the export runs outside one, for the timers and jobs a package queues.
@@ -113,9 +115,14 @@ impl Emitter<'_> {
             } else {
                 format!("|| {internal}({})", args.join(", "))
             };
+            let before = match &load {
+                Some((call, true)) => format!("    {call}?;\n"),
+                Some((call, false)) => format!("    {call};\n"),
+                None => String::new(),
+            };
             writeln!(
                 self.output.borrow_mut(),
-                "\n/// Runs `{name}`, then every job and timer it leads to, as Node.js runs a program\n/// before it exits.\n{allow}pub fn {public}({}){arrow} {{\n    {ASYNC}::run_sync_in({ASYNC}::Entry::{entry}, {body})\n}}",
+                "\n/// Runs `{name}`, then every job and timer it leads to, as Node.js runs a program\n/// before it exits.\n{allow}pub fn {public}({}){arrow} {{\n{before}    {ASYNC}::run_sync_in({ASYNC}::Entry::{entry}, {body})\n}}",
                 signature.join(", ")
             )
             .expect("writing to a String cannot fail");
@@ -129,17 +136,45 @@ impl Emitter<'_> {
             return;
         };
         let fallible = self.fallible.contains(name);
-        let (run, start) = match (fallible, args.is_empty()) {
+        let (mut run, mut start) = match (fallible, args.is_empty()) {
             (false, true) => ("run", internal.clone()),
             (false, false) => ("run", format!("|| {internal}({})", args.join(", "))),
             (true, _) => ("run_result", format!("|| {internal}({})", args.join(", "))),
+        };
+        let mut before = String::new();
+        let mut before_wasm = String::new();
+        match &load {
+            Some((call, true)) => {
+                // A module that threw while loading rejects every call.
+                before = format!("    {call}?;\n");
+                before_wasm = format!("    let loaded = {call};\n");
+                let call = format!("{internal}({})", args.join(", "));
+                let call = if fallible {
+                    call
+                } else {
+                    format!("::core::result::Result::Ok({call})")
+                };
+                run = "run_result";
+                start = format!("|| {call}");
+            }
+            Some((call, false)) => {
+                before = format!("    {call};\n");
+                before_wasm = before.clone();
+            }
+            None => {}
+        }
+        let start_wasm = if matches!(load, Some((_, true))) {
+            let call = start.strip_prefix("|| ").unwrap_or(&start);
+            format!("|| {{\n        loaded?;\n        {call}\n    }}")
+        } else {
+            start.clone()
         };
         // On `wasm32` the event loop cannot block, so the export is a future of the result
         // (its call starts the function at once; the future is ready once its promise settles,
         // and the loop goes on driven by the host).
         writeln!(
             self.output.borrow_mut(),
-            "\n/// Runs `{name}` to completion: every job and timer it leads to, as Node.js runs a\n/// program before it exits.\n#[cfg(not(target_arch = \"wasm32\"))]\n{allow}pub fn {public}({}) -> ::core::result::Result<{value}, {ERROR}> {{\n    {ASYNC}::{run}_in({ASYNC}::Entry::{entry}, {start})\n}}\n\n/// Runs `{name}` to completion: every job and timer it leads to, as Node.js runs a\n/// program before it exits. On `wasm32` the loop yields to the host while it waits, so\n/// this is a future of the result, ready once the promise settles.\n#[cfg(target_arch = \"wasm32\")]\n{allow}pub fn {public}({}) -> {ASYNC}::Run<{value}> {{\n    {ASYNC}::{run}_future_in({ASYNC}::Entry::{entry}, {start})\n}}",
+            "\n/// Runs `{name}` to completion: every job and timer it leads to, as Node.js runs a\n/// program before it exits.\n#[cfg(not(target_arch = \"wasm32\"))]\n{allow}pub fn {public}({}) -> ::core::result::Result<{value}, {ERROR}> {{\n{before}    {ASYNC}::{run}_in({ASYNC}::Entry::{entry}, {start})\n}}\n\n/// Runs `{name}` to completion: every job and timer it leads to, as Node.js runs a\n/// program before it exits. On `wasm32` the loop yields to the host while it waits, so\n/// this is a future of the result, ready once the promise settles.\n#[cfg(target_arch = \"wasm32\")]\n{allow}pub fn {public}({}) -> {ASYNC}::Run<{value}> {{\n{before_wasm}    {ASYNC}::{run}_future_in({ASYNC}::Entry::{entry}, {start_wasm})\n}}",
             signature.join(", "),
             signature.join(", ")
         )

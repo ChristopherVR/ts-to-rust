@@ -1712,15 +1712,20 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
                 .any(|address| fallible.closures.contains(address))
         })
     };
+    // Module code with a top-level `await` fails `init` by rejecting, which its callers see.
+    let waits = module.load.is_some()
+        && module.items.iter().any(|item| {
+            matches!(item, Item::Function { name, result, .. } if name == "__tsr_load" && result.promised().is_some())
+        });
+    throws |= waits;
     let mut changed = true;
     while changed {
         changed = false;
         for node in &nodes {
             let fails = node.fatal
-                || node
-                    .calls
-                    .iter()
-                    .any(|callee| fallible.functions.contains(callee))
+                || node.calls.iter().any(|callee| {
+                    fallible.functions.contains(callee) || waits && *callee == "__tsr_load"
+                })
                 || node
                     .invoked
                     .iter()
