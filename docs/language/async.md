@@ -8,7 +8,7 @@ Async functions, async methods and async arrows passed as callbacks compile to R
 
 A function of the program can be passed by name to `then`, `catch` and `finally` (`p.then(show)`): it is called as `(v) => show(v)` would call it. An async or plain function expression called where it is written (`(async () => { ... })()`) compiles as a const declared before its statement and called by name, which behaves the same.
 
-A promise of one type cannot stand where a promise of a wider type is expected (`() => Promise.resolve('x')` as a `() => Promise<unknown>`): converting it would make another promise that settles one job later. This fails at conversion. Give the promise the wider type: write an async function, or `Promise.resolve<unknown>('x')`.
+A promise stands where a promise of a wider type is expected (`() => Promise.resolve('x')` as a `() => Promise<unknown>`, a `Promise<Dog>` as a `Promise<Animal>`) when its value converts without losing identity: numbers, strings, booleans, bigints, symbols and class instances, or any value where the wider type only adds `undefined` or `null`. It is the same promise seen as the wider type, so it settles in the same job. A promise of a record, array or collection where a promise of another, wider type is expected fails at conversion: give the promise the wider type (an async function, or `Promise.resolve<T>(...)` with the wider `T`).
 
 ## Event loop
 
@@ -363,12 +363,11 @@ Each of these jobs is placed among other microtasks as in Node; the tests compar
 
 ## Captures
 
-Async arrows and promise callbacks run later, so they own copies of the locals they use. That is exact only when nothing changes those locals:
+Async arrows and promise callbacks run later, so they own copies of the locals they use, and share what could change:
 
-- capturing a local that is assigned or changed in place anywhere in the function, a function value, or borrowed bytes fails at conversion;
-- an async call copies an array, dictionary, Map, Set, record or typed array argument, so it must be fresh, module data or a local nothing changes (not a field read, or a parameter of a synchronous function);
-- an awaited collection cannot change in place;
-- an async function cannot change a parameter in place.
+- a captured local the program assigns is a [shared cell](functions.md#shared-cells), and each iteration of a `for` loop has its own loop variable;
+- an array, dictionary, Map, Set, record or typed array that changes in place (captured, passed to an async call, awaited, or a parameter an async function changes) becomes a shared handle, and so do the program's byte arrays when a callback captures one;
+- a changed local of a type a cell cannot hold (a union or a dynamic value) fails at conversion, as does a collection that must be shared in a form shared handles do not support (the message names the statement).
 
 ## Not supported
 
