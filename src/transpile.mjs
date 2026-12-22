@@ -9629,7 +9629,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && node.type.typeName.getText() === 'Promise' && node.type.typeArguments?.[0]?.kind === K.AnyKeyword) return value;
       // `this.handlers[key] = list as any` only quiets the checker: the value goes to the
       // target as it is.
-      if (!target && node.type.kind === K.AnyKeyword && assignedValue(node)) return value;
+      if (!target && node.type.kind === K.AnyKeyword && isAssignedValue(node)) return value;
       if (!target) fail(node, 'unsupported type assertion');
       // Owned bytes asserted as a Uint8Array or ArrayBuffer stay owned.
       if (target === 'bytes' && value.type === 'typed<u8>') return value;
@@ -14667,7 +14667,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // A module function used as a value.
   // Whether `node` is the value an `=` assigns.
-  function assignedValue(node) {
+  function isAssignedValue(node) {
     while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
     const parent = node.parent;
     return ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.right === node;
