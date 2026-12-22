@@ -94,7 +94,7 @@ The tables are part of the generated source, only in programs that use a run-tim
 
 The digit options (`minimumIntegerDigits`, `minimumFractionDigits`, `maximumFractionDigits`, `minimumSignificantDigits`, `maximumSignificantDigits`) of a number format can be any `number` (or `number | undefined`): the program applies them as ECMA-402 does, with Node.js's `RangeError` for values out of range. A `roundingIncrement` other than 1 then fails at conversion.
 
-`currency` can be any `string` with a literal locale or a finite union of locales: the program carries the format of every currency ICU formats differently from a code it does not know (about 300) and one for the other codes, and throws Node.js's `RangeError: Invalid currency code : ...` for a code that is not three letters. Such a format adds about 0.1 to 0.3 MB of source, and takes literal digit options. With a `string` or missing locale it fails at conversion.
+`currency` can be any `string` with a literal locale or a finite union of locales: the program carries the format of every currency ICU formats differently from a code it does not know (about 300) and one for the other codes, and throws Node.js's `RangeError: Invalid currency code : ...` for a code that is not three letters. Such a format adds about 40 to 150 KB of source (more for names than symbols), and takes literal digit options. With a `string` or missing locale it fails at conversion.
 
 ```ts
 export function money(amount: number, currency: string, places: number): string {
