@@ -65,7 +65,7 @@ The replacement string or callback goes directly to the method. The method decid
 ## Conversions
 
 - `Number(text)` is StringToNumber: surrounding white space is ignored, the empty string is 0, `0x`/`0o`/`0b` integers round once to the nearest double, a signed `Infinity`, otherwise a whole decimal literal or NaN. `Number(b)` of a boolean is 0 or 1.
-- `String(x)` and template literals convert numbers, booleans, optional values (`"undefined"` when missing), `null`, primitive unions and caught errors as JavaScript does. Arrays convert as `join()` joins them, with commas: arrays of strings, numbers, booleans, dates and bigints, arrays of unions of strings, numbers and booleans (`[n, text]`), arrays of such arrays, any of them optional (`String(result.value)` of a read result after `done` is `"undefined"`). `join` takes the same arrays (`[n, n + 1, text].join(' ')`).
+- `String(x)` and template literals convert numbers, booleans, optional values (`"undefined"` when missing), `null`, primitive unions and caught errors as JavaScript does. Arrays convert as `join()` joins them, with commas: arrays of strings, numbers, booleans, dates and bigints, arrays of unions of strings, numbers and booleans (`[n, text]`), arrays of such arrays, arrays of tuples, any of them optional (`String(result.value)` of a read result after `done` is `"undefined"`). `join` takes the same arrays (`[n, n + 1, text].join(' ')`).
 
 ## JSON.stringify
 

@@ -4791,10 +4791,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && builtin(node.expression.expression) && node.expression.name.text === 'from'
           || ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'Object'
           && builtin(node.expression.expression) && node.expression.name.text === 'freeze'
-          || node.expression.name.text === 'fill' && ts.isNewExpression(stripParens(node.expression.expression)))) {
+          || node.expression.name.text === 'fill' && isArrayConstruction(stripParens(node.expression.expression)))) {
       return node.arguments.forEach(validateData);
     }
-    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Array' && builtin(node.expression)) {
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Array' && builtin(node.expression)
+        || isArrayConstruction(node)) {
       return (node.arguments ?? []).forEach(validateData);
     }
     // `Symbol.for(key)` only reads and fills the global symbol registry.
@@ -7556,6 +7557,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return item && !(item.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) ? wanted : made;
   }
 
+  // `new Array(n)` or `Array(n)`, the built-in's.
+  function isArrayConstruction(node) {
+    return (ts.isNewExpression(node) || ts.isCallExpression(node) && !q(node)) && ts.isIdentifier(node.expression)
+      && node.expression.text === 'Array' && builtin(node.expression) && node.arguments?.length === 1;
+  }
+
   // `const items: T[] = new Array(n);` followed at once by a loop that writes every element in
   // order (`for (let i = 0; i < n; i++) { ...; items[i] = value; }`, with nothing else using
   // `items`, `i` or what `n` reads): no hole is ever seen, so the array starts empty and each
@@ -10257,8 +10264,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'fill' && node.arguments.length === 1) {
         const made = stripParens(target.expression);
-        if (ts.isNewExpression(made) && ts.isIdentifier(made.expression) && made.expression.text === 'Array'
-            && builtin(made.expression) && made.arguments?.length === 1) {
+        // (`Array(n)` without `new` makes the same array.)
+        if ((ts.isNewExpression(made) || ts.isCallExpression(made) && !q(made)) && ts.isIdentifier(made.expression)
+            && made.expression.text === 'Array' && builtin(made.expression) && made.arguments?.length === 1
+            && !ts.isSpreadElement(made.arguments[0])) {
           // `new Array(length).fill(value)`: every element is the same primitive value.
           const type = unshared(valueType(filledArrayType(node)));
           const element = elementOf(type);
@@ -18705,7 +18714,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // elements join as they are, else an array of strings made from elements that are unions of
   // strings, numbers and booleans (`[n, text]`) or arrays of joinable elements (nested), any of
   // them optional. Undefined when an element cannot convert.
-  function joinTexts(items) {
+  // `node` lets tuple elements convert too (each as its own `join()`).
+  function joinTexts(items, node) {
     const element = elementOf(items.type);
     if (!element) return undefined;
     if (plainJoinable(element)) return items;
@@ -18714,8 +18724,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const comma = { kind: 'textliteral', units: [44] };
     const text = (type, ir) => {
       if (primitiveUnion(type)) return { kind: 'union', op: 'text', value: ir, type: 'text' };
+      if (node && tupleOf(type)) return tupleJoin({ type, ir }, undefined, node).ir;
       if (elementOf(type)) {
-        const inner = joinTexts({ type, ir });
+        const inner = joinTexts({ type, ir }, node);
         return inner && { kind: 'arrayjoin', input: inner.ir, separator: comma };
       }
       return undefined;
@@ -18775,7 +18786,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // separator, so converting before it is evaluated cannot be observed).
       const argument = node.arguments[0] && stripParens(node.arguments[0]);
       const joined = (!argument || ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))
-        && joinTexts(items);
+        && joinTexts(items, node);
       if (joined) return joinedArray(joined, node.arguments[0], locals);
     }
     const text = (argument) => {
@@ -19294,9 +19305,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         right: { kind: 'textliteral', units: Array.from('undefined', char => char.charCodeAt(0)) } };
     }
     // An array's string is its elements joined with commas, as `join()` makes it.
-    const texts = elementOf(value.type) && joinTexts(value);
+    const texts = elementOf(value.type) && joinTexts(value, node);
     if (texts) return joinedArray(texts, undefined).ir;
-    if (elementOf(definedOf(value.type) ?? '') && joinTexts({ type: definedOf(value.type), ir: null })) {
+    if (elementOf(definedOf(value.type) ?? '') && joinTexts({ type: definedOf(value.type), ir: null }, node)) {
       const declared = checker.getTypeAtLocation(node);
       empty ??= (declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null)
         ? 'null' : 'undefined';

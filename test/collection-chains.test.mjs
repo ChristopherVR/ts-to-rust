@@ -63,3 +63,13 @@ test('a mapper that could change the source is refused', t => rejects(t, [
   run(): number[] { return Array.from(this.items, x => this.grow(x)); } }
 export function f(): string { return String(new A().run()); }`, /held by a name|copies its collection/u],
 ]));
+
+test('arrays of tuples and Array without new convert as in Node', t => compareStrings(t, `
+export function tuples(): string {
+  const rows: [number, string][] = [[1, 'a'], [2, 'b']];
+  const nested: [string, number][][] = [[['x', 1]], []];
+  const grid = Array<number>(3).fill(0);
+  grid[1] = 5;
+  return [rows.join(';'), String(rows), \`\${nested}\`, nested.join('|'), grid.join(), Array<string>(2).fill('-').join('')].join(' ');
+}
+`, ['tuples']));
