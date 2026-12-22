@@ -60,3 +60,16 @@ export function b(): string { const g: (x: number, n?: number) => string = wrap;
 `;
 
 test('generic functions are values of types with optional parameters', t => compareStrings(t, OPTIONAL, ['a', 'b']));
+
+// A bound method kept in a field, as React-style classes bind their handlers.
+const BOUND = `
+class C {
+  name = 'n';
+  onClick: (x: number) => string;
+  constructor() { this.onClick = this.render.bind(this); }
+  render(x: number): string { return this.name + x; }
+}
+export function a(): string { const c = new C(); const h = c.onClick; c.name = 'm'; return h(1) + [1, 2].map(c.onClick).join(); }
+`;
+
+test('a bound method kept in a field is an array callback', t => compareStrings(t, BOUND, ['a']));
