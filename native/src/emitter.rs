@@ -9245,35 +9245,35 @@ impl<'m> Emitter<'m> {
                 } else {
                     self.array_view(input, scope)?
                 };
-                let (value, same_nan) = match element {
+                let (value, same_nan): (String, String) = match element {
                     Scalar::F64 => (
                         self.expression(needle, scope)?
                             .expect(Scalar::F64, "search value")?,
-                        "|item: &f64, needle: &f64| item.is_nan() && needle.is_nan()",
+                        "|item: &f64, needle: &f64| item.is_nan() && needle.is_nan()".to_owned(),
                     ),
                     Scalar::Bool => (
                         self.expression(needle, scope)?
                             .expect(Scalar::Bool, "search value")?,
-                        "|_: &bool, _: &bool| false",
+                        "|_: &bool, _: &bool| false".to_owned(),
                     ),
                     Scalar::Text => (
                         self.text_view(needle, scope)?,
-                        "|_: &::std::vec::Vec<u16>, _: &&[u16]| false",
+                        "|_: &::std::vec::Vec<u16>, _: &&[u16]| false".to_owned(),
                     ),
                     _ if element == Scalar::symbol() => (
                         self.expression(needle, scope)?
                             .expect(element, "search value")?,
-                        "|_: &self::__tsr_symbol::Symbol, _: &self::__tsr_symbol::Symbol| false",
+                        "|_: &self::__tsr_symbol::Symbol, _: &self::__tsr_symbol::Symbol| false".to_owned(),
                     ),
                     _ if element == Scalar::bigint() => (
                         self.owned_value(needle, scope)?
                             .expect(element, "search value")?,
-                        "|_: &self::__tsr_bigint::BigInt, _: &self::__tsr_bigint::BigInt| false",
+                        "|_: &self::__tsr_bigint::BigInt, _: &self::__tsr_bigint::BigInt| false".to_owned(),
                     ),
                     _ if element.func_signature().is_some() => (
                         self.owned_value(needle, scope)?
                             .expect(element, "search value")?,
-                        "|_, _| false",
+                        "|_, _| false".to_owned(),
                     ),
                     // `(T | undefined)[]`: the value, `undefined` or `null` sought as held.
                     _ if element.defined().is_some() => {
@@ -9282,15 +9282,25 @@ impl<'m> Emitter<'m> {
                             .expect(element, "search value")?;
                         let same_nan = match element.defined() {
                             Some(Scalar::F64) => {
-                                "|item: &::core::option::Option<f64>, needle: &::core::option::Option<f64>| item.is_some_and(f64::is_nan) && needle.is_some_and(f64::is_nan)"
+                                "|item: &::core::option::Option<f64>, needle: &::core::option::Option<f64>| item.is_some_and(f64::is_nan) && needle.is_some_and(f64::is_nan)".to_owned()
                             }
                             Some(inner) if inner.defined() == Some(Scalar::F64) => {
-                                "|item: &::core::option::Option<::core::option::Option<f64>>, needle: &::core::option::Option<::core::option::Option<f64>>| item.flatten().is_some_and(f64::is_nan) && needle.flatten().is_some_and(f64::is_nan)"
+                                "|item: &::core::option::Option<::core::option::Option<f64>>, needle: &::core::option::Option<::core::option::Option<f64>>| item.flatten().is_some_and(f64::is_nan) && needle.flatten().is_some_and(f64::is_nan)".to_owned()
                             }
-                            _ => "|_, _| false",
+                            Some(inner) if primitive_union(inner) => {
+                                union_same_nan(inner, true)
+                            }
+                            _ => "|_, _| false".to_owned(),
                         };
                         (value, same_nan)
                     }
+                    // `(number | string)[]`: the member held and its value, `NaN` found by
+                    // `includes`.
+                    _ if primitive_union(element) => (
+                        self.owned_value(needle, scope)?
+                            .expect(element, "search value")?,
+                        union_same_nan(element, false),
+                    ),
                     _ => {
                         return invalid(format!(
                             "{op} searches arrays of numbers, strings, booleans or symbols"
@@ -12329,6 +12339,36 @@ pub mod __tsr_union {
     }
 }
 ";
+
+/// Whether `ty` is a union of numbers, strings and booleans.
+fn primitive_union(ty: Scalar) -> bool {
+    ty.union_members().is_some_and(|members| {
+        members
+            .iter()
+            .all(|member| matches!(*member, Scalar::F64 | Scalar::Bool | Scalar::Text))
+    })
+}
+
+/// The `NaN`-equals-`NaN` test of `includes` for a primitive union (of values that may be
+/// `undefined` when `optional`).
+fn union_same_nan(union: Scalar, optional: bool) -> String {
+    if !union
+        .union_members()
+        .is_some_and(|members| members.contains(&Scalar::F64))
+    {
+        return "|_, _| false".to_owned();
+    }
+    let number = format!("{}::Number", union_path(union));
+    let (ty, pattern) = if optional {
+        (
+            format!("::core::option::Option<{union}>"),
+            format!("::core::option::Option::Some({number}(a)), ::core::option::Option::Some({number}(b))"),
+        )
+    } else {
+        (union.to_string(), format!("{number}(a), {number}(b)"))
+    };
+    format!("|item: &{ty}, needle: &{ty}| matches!((item, needle), ({pattern}) if a.is_nan() && b.is_nan())")
+}
 
 /// The union module: the primitive unions, and for each combination of primitives one generic
 /// enum with an array member (`StringOrArray<A>`). An array compares by identity, which a value

@@ -2273,6 +2273,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
   const openUnions = new Set();
+  // The union holding a property every variant gives a literal type, of kinds `one` and `other`.
+  function mixedDiscriminant(members, name, one, other) {
+    const literal = ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral | ts.TypeFlags.BooleanLiteral;
+    const literals = members.every(member => {
+      const property = checker.getPropertyOfType(member, name);
+      const type = property && checker.getTypeOfSymbol(property);
+      return type && (type.isUnion() ? type.types : [type]).every(part => part.flags & literal);
+    });
+    const kinds = [...new Set([...unionOf(one) ?? [one], ...unionOf(other) ?? [other]])];
+    return literals && kinds.every(kind => ['f64', 'text', 'bool'].includes(kind)) ? unionType(kinds) : undefined;
+  }
   function unionRecordFields(union, members, generic, open, key, memberKey, loose) {
     // A property every member has with a literal type: a string, number or boolean (`ok: true`).
     const discriminant = checker.getPropertiesOfType(members[0]).find(property => members.every(member => {
@@ -2310,8 +2321,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           fields.set(property.name, { defined, optional: true, count: known.count + 1 });
           continue;
         }
-        if (known && known.defined !== defined) return undefined;
-        fields.set(property.name, { defined, optional: Boolean(known?.optional) || type !== defined
+        // A discriminant that is a number in some variants and a string (or boolean) in others
+        // is held as the union of them.
+        const held = known && known.defined !== defined ? mixedDiscriminant(members, property.name, known.defined, defined) : defined;
+        if (!held) return undefined;
+        fields.set(property.name, { defined: held, optional: Boolean(known?.optional) || type !== defined
           || Boolean(property.flags & ts.SymbolFlags.Optional), count: (known?.count ?? 0) + 1 });
       }
     }
@@ -15555,11 +15569,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // `(T | undefined)[]` and `(T | null)[]` search for the value or the empty one held.
       const held = element && (definedOf(element) ?? nullishOf(element)
         ?? (element === 'optionalnumber' ? 'f64' : element === 'optionaltext' ? 'text' : undefined));
-      if (!collectionKeys.has(held ?? element) && element !== 'bigint' && !funcOf(element)) {
+      // (A union of numbers, strings and booleans compares the member held and its value.)
+      const mixed = unionOf(held ?? element ?? '')?.every(member => ['f64', 'text', 'bool'].includes(member));
+      if (!collectionKeys.has(held ?? element) && !mixed && element !== 'bigint' && !funcOf(element)) {
         fail(node, name + ' searches arrays of numbers, strings, booleans, bigints, symbols or functions');
       }
       let needle = expression(node.arguments[0], locals);
-      if (held && needle.type !== element) needle = { type: element, ir: coerce(needle, element, node.arguments[0]) };
+      if ((held || mixed) && needle.type !== element) needle = { type: element, ir: coerce(needle, element, node.arguments[0]) };
       if (funcOf(element)) {
         // A function is found by its identity, as `===` compares it.
         functionComparisons.push(node);
@@ -23182,7 +23198,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       || clauses.some(clause => clause.expression && !isPure(clause.expression));
     if (snapshot && !chainValues.has(subject)) {
       const value = expression(subject, locals);
-      if (!['f64', 'text', 'bool'].includes(definedOf(value.type) ?? value.type)) {
+      if (!['f64', 'text', 'bool'].includes(definedOf(value.type) ?? value.type)
+          && !unionAt(value.type)?.members.every(member => ['f64', 'text', 'bool'].includes(member))) {
         fail(node.expression, 'switch cases compare numbers, strings or booleans');
       }
       const temp = '__tsr_switch' + chainCount++;
@@ -23203,6 +23220,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (['f64', 'text', 'bool'].includes(right.type) && left.type === optionalOf(right.type)) {
         // An optional discriminant: `undefined` matches no case of a defined value.
         return { kind: 'bytecompare', op: '===', left: left.ir, right: right.ir };
+      }
+      if (right.type === 'undefined' && definedOf(left.type) && isPure(test)) {
+        return { kind: 'isundefined', value: left.ir, negate: false };
+      }
+      const union = unionAt(left.type);
+      if (union) {
+        // As `===` compares a union: the member held and its value.
+        const member = definedOf(right.type) ?? right.type;
+        if (right.type !== 'undefined' && right.type !== union.type && !union.members.includes(member)) {
+          fail(test, 'switch case type differs from the discriminant');
+        }
+        const type = definedOf(left.type) || definedOf(right.type) || right.type === 'undefined' ? optionalOf(union.type) : union.type;
+        return { kind: 'binary', op: '===', left: coerce(left, type, subject), right: coerce(right, type, test) };
       }
       if (!['f64', 'text', 'bool'].includes(left.type)) fail(test, 'switch cases compare numbers, strings or booleans');
       if (right.type !== left.type) fail(test, 'switch case type differs from the discriminant');
