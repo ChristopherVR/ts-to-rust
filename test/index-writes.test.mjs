@@ -107,3 +107,53 @@ test('writes whose properties something else could see still fail', t => rejects
   ['the keys are listed', SLOTS + 'keys(): string { return Object.keys(this.items).join(); } }', REFUSED],
   ['membership is tested', SLOTS + 'has(i: number): boolean { return i in this.items; } }', REFUSED],
 ]));
+
+// Writes bounded by the sum a filled array is made with, typed by the fill value where needed.
+const LENGTHS = `
+function sieve(n: number): string {
+  const composite: boolean[] = new Array(n + 1).fill(false);
+  const primes: number[] = [];
+  for (let i = 2; i <= n; i++) {
+    if (!composite[i]) {
+      primes.push(i);
+      for (let j = i * i; j <= n; j += i) composite[j] = true;
+    }
+  }
+  return primes.join() + ' ' + composite.length;
+}
+function lcs(a: string, b: string): number {
+  const dp: number[][] = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0));
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      dp[i]![j] = a[i - 1] === b[j - 1] ? dp[i - 1]![j - 1]! + 1 : Math.max(dp[i - 1]![j]!, dp[i]![j - 1]!);
+    }
+  }
+  return dp[a.length]![b.length]!;
+}
+function knapsack(cap: number): string {
+  const weights = [2, 3, 4, 5];
+  const dp = new Array<number>(cap + 1).fill(0);
+  for (const weight of weights) {
+    for (let w = cap; w >= weight; w--) dp[w] = Math.max(dp[w]!, dp[w - weight]! + weight + 1);
+  }
+  return dp.join();
+}
+function paths(n: number): string {
+  const memo = new Array<number>(n + 2).fill(0);
+  memo[1] = 1;
+  for (let i = 0; i <= n; i++) memo[i + 1] = memo[i]! + memo[i + 1]! + 1;
+  return memo.join();
+}
+function past(n: number): string {
+  const xs = new Array<number>(n).fill(0);
+  for (let i = 0; i <= n; i++) xs[i] = i;
+  return xs.join() + ' ' + xs.length;
+}
+export function lengths(): string {
+  let fail = '';
+  try { sieve(-3); } catch (error) { fail = error instanceof RangeError ? error.message : 'other'; }
+  return [sieve(30), sieve(0), fail, lcs('kitten', 'sitting'), lcs('', ''), knapsack(9), knapsack(0), paths(5), paths(0), past(3), past(0)].join(';');
+}
+`;
+
+test('filled arrays written up to the length they were made with match Node', t => compareStrings(t, LENGTHS, ['lengths']));

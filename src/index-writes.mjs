@@ -27,7 +27,7 @@ import { evaluatedTextsOf } from './const-eval.mjs';
 
 const K = ts.SyntaxKind;
 // The refusals a rewrite can lift.
-const REFUSALS = /an element write whose index may be past the end|needs an element write whose index is an integer from 0|a write past the end of an array would leave holes|a hole and undefined would be told apart|may hold holes, which needs an array of defined elements|a write at an index that may be past the end\) needs|new Array\(n\) without a fill\) (cannot|needs)/u;
+const REFUSALS = /an element write whose index may be past the end|needs an element write whose index is an integer from 0|a write past the end of an array would leave holes|a hole and undefined would be told apart|may hold holes, which needs an array of defined elements|a write at an index that may be past the end\) needs|new Array\(n\) without a fill\) (cannot|needs)|new Array\(n\)\.fill\(value\) supports|unsupported result type: any\[\]/u;
 export const liftsIndexRefusal = error => REFUSALS.test(error?.message ?? '');
 
 // Array methods that neither give the array itself to other code nor see its plain properties.
@@ -57,17 +57,50 @@ const isAssignmentTarget = node => ts.isBinaryExpression(node.parent) && node.pa
 const isUpdate = node => (ts.isPrefixUnaryExpression(node.parent) || ts.isPostfixUnaryExpression(node.parent))
   && (node.parent.operator === K.PlusPlusToken || node.parent.operator === K.MinusMinusToken);
 
-// The program with its element writes at any index written as above, or undefined where there
-// are none it can write.
+// The program with its filled arrays typed and its element writes at any index written as above,
+// or undefined where there is nothing it can write.
 export function rewriteIndexWrites(program, entry, host, errorsOf) {
-  const checker = program.getTypeChecker();
-  const files = [...projectModules(program, checker, program.getSourceFile(entry.fileName))];
-  const edits = plan(program, checker, files);
-  if (!edits.size) return undefined;
-  const evaluated = new Map(evaluatedTextsOf(program) ?? []);
-  for (const file of edits.keys()) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
-  const next = rebuild(program, host, edits, evaluated);
-  return errorsOf(next).length ? undefined : next;
+  let current = program;
+  for (const planned of [filledArrays, plan]) {
+    const checker = current.getTypeChecker();
+    const files = [...projectModules(current, checker, current.getSourceFile(entry.fileName))];
+    const edits = planned(current, checker, files);
+    if (!edits.size) continue;
+    const evaluated = new Map(evaluatedTextsOf(current) ?? []);
+    for (const file of edits.keys()) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
+    const next = rebuild(current, host, edits, evaluated);
+    if (!errorsOf(next).length) current = next;
+  }
+  return current === program ? undefined : current;
+}
+
+// `Array(n).fill(0)` has the type `any[]`: where the program still checks with the fill value's
+// type written (`Array<number>(n)`), it means that.
+function filledArrays(program, checker, files) {
+  const edits = new Map();
+  for (const file of files) {
+    (function scan(node) {
+      ts.forEachChild(node, scan);
+      if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || node.expression.name.text !== 'fill'
+          || node.arguments.length !== 1) return;
+      const made = strip(node.expression.expression);
+      if (!(ts.isNewExpression(made) || ts.isCallExpression(made)) || !ts.isIdentifier(made.expression) || made.expression.text !== 'Array'
+          || made.typeArguments || made.arguments?.length !== 1) return;
+      const declaration = checker.getSymbolAtLocation(made.expression)?.declarations?.[0];
+      if (!declaration || !program.isSourceFileDefaultLibrary(declaration.getSourceFile())) return;
+      const element = checker.getIndexTypeOfType(checker.getTypeAtLocation(made), ts.IndexKind.Number);
+      if (!element || !(element.flags & ts.TypeFlags.Any)) return;
+      const value = checker.getTypeAtLocation(node.arguments[0]);
+      const name = value.flags & ts.TypeFlags.NumberLike ? 'number' : value.flags & ts.TypeFlags.StringLike ? 'string'
+        : value.flags & ts.TypeFlags.BooleanLike ? 'boolean' : undefined;
+      if (!name) return;
+      const list = edits.get(file) ?? edits.set(file, []).get(file);
+      // (`Array(n)` is `new Array(n)`, which takes the type written.)
+      if (ts.isCallExpression(made)) list.push({ start: made.getStart(), end: made.getStart(), text: 'new ', origin: made.getStart() });
+      list.push({ start: made.expression.end, end: made.expression.end, text: `<${name}>` });
+    })(file);
+  }
+  return edits;
 }
 
 function plan(program, checker, files) {

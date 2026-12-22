@@ -992,6 +992,105 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     }
     return false;
   }
+  // A number written as a sum of values that never change (constants, parameters never assigned,
+  // `readonly` fields of `this`, the length of such a string) and an integer: what each side of
+  // `j <= b.length` and `new Array(b.length + 1)` come to.
+  function stableSum(node) {
+    node = strip(node);
+    const whole = constantInteger(node);
+    if (whole !== undefined) return { terms: new Map(), constant: whole };
+    const term = key => ({ terms: new Map([[key, 1]]), constant: 0 });
+    const unchanged = declaration => Boolean(declaration) && (isConst(declaration) || !writesOf(declaration).length);
+    if (ts.isIdentifier(node)) {
+      const declaration = declarationOf(node);
+      return unchanged(declaration) ? term(declaration) : undefined;
+    }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
+      const base = strip(node.expression);
+      if (node.name.text === 'length' && ts.isIdentifier(base) && checker.getTypeAtLocation(base).flags & ts.TypeFlags.StringLike) {
+        const declaration = declarationOf(base);
+        return unchanged(declaration) ? term(lengthTerm(declaration)) : undefined;
+      }
+      const field = readonlyField(node);
+      return field ? term(field) : undefined;
+    }
+    if (!ts.isBinaryExpression(node) || ![K.PlusToken, K.MinusToken].includes(node.operatorToken.kind)
+        || !isNumber(node.left) || !isNumber(node.right)) return undefined;
+    const left = stableSum(node.left);
+    const right = stableSum(node.right);
+    if (!left || !right) return undefined;
+    const sign = node.operatorToken.kind === K.PlusToken ? 1 : -1;
+    const terms = new Map(left.terms);
+    for (const [key, count] of right.terms) terms.set(key, (terms.get(key) ?? 0) + sign * count);
+    return { terms, constant: left.constant + sign * right.constant };
+  }
+  const lengthTerms = new Map();
+  const lengthTerm = declaration => lengthTerms.get(declaration) ?? (lengthTerms.set(declaration, { declaration }), lengthTerms.get(declaration));
+  // The `readonly` property of the class that `this.name` reads.
+  function readonlyField(node) {
+    if (strip(node.expression).kind !== K.ThisKeyword) return undefined;
+    const declaration = symbolOf(node.name)?.valueDeclaration;
+    return declaration && (ts.isPropertyDeclaration(declaration) || ts.isParameter(declaration))
+      && declaration.modifiers?.some(m => m.kind === K.ReadonlyKeyword) && !assignedName(declaration.name.text) ? declaration : undefined;
+  }
+  // Whether any statement assigns a property of this name (a constructor assigning the field
+  // again, or a write through another type).
+  let assignedNames;
+  function assignedName(name) {
+    if (!assignedNames) {
+      assignedNames = new Set();
+      const target = node => {
+        node = strip(node);
+        if (ts.isPropertyAccessExpression(node)) assignedNames.add(node.name.text);
+      };
+      for (const file of sourceFiles()) {
+        if (file.isDeclarationFile) continue;
+        (function scan(node) {
+          if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) target(node.left);
+          if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+              && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) target(node.operand);
+          ts.forEachChild(node, scan);
+        })(file);
+      }
+    }
+    return assignedNames.has(name);
+  }
+  // `made - bound` where it is the same whatever the values are.
+  function difference(made, bound) {
+    const left = stableSum(made);
+    const right = left && stableSum(bound);
+    if (!right) return undefined;
+    for (const key of new Set([...left.terms.keys(), ...right.terms.keys()])) {
+      if ((left.terms.get(key) ?? 0) !== (right.terms.get(key) ?? 0)) return undefined;
+    }
+    return left.constant - right.constant;
+  }
+  // The least value of a length such as `n + 1`, `n` never negative.
+  function leastLength(node) {
+    const sum = stableSum(node);
+    if (!sum) return undefined;
+    for (const [key, count] of sum.terms) {
+      if (count < 0) return undefined;
+      const declaration = key.declaration ? undefined : key;
+      if (declaration && !(numberFacts(declaration).integer && numberFacts(declaration).nonNegative)) return undefined;
+    }
+    return sum.constant;
+  }
+  // Whether `bound` never exceeds the array's length while it is not shortened: how much longer
+  // the array is (`slack`), and from where that holds.
+  function boundedBy(bound, path, site) {
+    const match = lengthMatches(bound, path, site);
+    if (match) return { from: match.from, slack: 0 };
+    const made = madeLength(path, site);
+    if (!made) return undefined;
+    if (made.count !== undefined) {
+      const value = constantInteger(bound);
+      return value !== undefined && value <= made.count ? { from: made.from, slack: made.count - value } : undefined;
+    }
+    const slack = made.length && difference(made.length, bound);
+    return slack >= 0 ? { from: made.from, slack } : undefined;
+  }
+
   // The length a local array is made with: a literal count, or the length expression.
   function madeLength(path, site) {
     // A row of an array of arrays (src/row-lengths.mjs).
@@ -1168,16 +1267,23 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       if (literal(left) === 0) return lengthMatches(right, path, site);
       return undefined;
     }
+    // `i + c` under `i < n` or `i <= n` of an array made long enough past `n`.
+    const added = offset(index);
+    if (added && (kind === K.LessThanToken || kind === K.LessThanEqualsToken) && atLeast(left, added.base)) {
+      const match = boundedBy(right, path, site);
+      if (match && match.slack >= added.constant - (kind === K.LessThanToken ? 1 : 0) + (strict ? 1 : 0)) return match;
+    }
     if (kind === K.LessThanToken) {
       // `i < a.length`, or `j < a.length` with j a literal at least the index.
       if (!atLeast(left, index)) return undefined;
-      return lengthMatches(right, path, site);
+      return boundedBy(right, path, site);
     }
     if (kind === K.LessThanEqualsToken) {
-      // `i <= a.length` (inside or at the end), `i <= a.length - c`, or `i + c <= a.length`.
-      if (!strict && atLeast(left, index)) {
-        const match = lengthMatches(right, path, site);
-        if (match) return match;
+      // `i <= a.length` (inside or at the end), `i <= a.length - c`, or `i + c <= a.length`;
+      // `i <= n` of an array made longer than `n`.
+      if (atLeast(left, index)) {
+        const match = boundedBy(right, path, site);
+        if (match && (!strict || match.slack >= 1)) return match;
       }
       right = strip(right);
       if (ts.isBinaryExpression(right) && right.operatorToken.kind === K.MinusToken && literal(right.right) >= 1 && atLeast(left, index)) {
@@ -1190,6 +1296,14 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       return undefined;
     }
     return undefined;
+  }
+  // `i + c` (c a positive integer literal) as `i` and `c`.
+  function offset(index) {
+    index = strip(index);
+    if (!ts.isBinaryExpression(index) || index.operatorToken.kind !== K.PlusToken) return undefined;
+    const constant = literal(index.right);
+    const base = strip(index.left);
+    return constant >= 1 && isInteger(constant) && ts.isIdentifier(base) && isNumber(base) ? { base, constant } : undefined;
   }
   // Whether `bound` is at least `index` (the same variable, or literals).
   function atLeast(bound, index) {
@@ -1347,10 +1461,14 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       const init = strip(declaration.initializer);
       const falls = writesOf(declaration).every(write => (ts.isPrefixUnaryExpression(write) || ts.isPostfixUnaryExpression(write)) && write.operator === K.MinusMinusToken
         || ts.isBinaryExpression(write) && write.operatorToken.kind === K.MinusEqualsToken && isNonNegative(write.right));
-      if (falls && ts.isBinaryExpression(init) && init.operatorToken.kind === K.MinusToken && literal(init.right) >= 1) {
-        const match = lengthMatches(init.left, path, loop);
-        if (match && !crosses(loop, site)) upper ??= { regions: [loop, ...(match.from ? between(match.from, loop) : [])] };
+      // (Or it starts below the length: `let w = cap` of an array made `cap + 1` long.)
+      let match = falls && ts.isBinaryExpression(init) && init.operatorToken.kind === K.MinusToken && literal(init.right) >= 1
+        ? lengthMatches(init.left, path, loop) : undefined;
+      if (falls && !match) {
+        const below = boundedBy(init, path, loop);
+        if (below && below.slack >= (strict ? 1 : 0)) match = below;
       }
+      if (match && !crosses(loop, site)) upper ??= { regions: [loop, ...(match.from ? between(match.from, loop) : [])] };
     }
     for (const guard of guards(site)) {
       // The variable must not change between the test and the write.
@@ -1814,6 +1932,10 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       const made = madeLength(path, access);
       // (A permanent array is never shortened, so nothing needs checking.)
       if (made?.count !== undefined && !made.from && constant <= made.count) return true;
+      // `memo[1]` of an array made `n + 1` long with `n` never negative.
+      if (made?.count === undefined && made?.length && !made.from && constant <= leastLength(made.length)) return true;
+      if (made?.count === undefined && made?.length && made.from && constant <= leastLength(made.length)
+          && steady([...between(made.from, access), ...after], path)) return true;
       if (constant <= lengthBefore(access, path) && steady(after, path)) return true;
     }
     const regions = inside(index, path, access);
