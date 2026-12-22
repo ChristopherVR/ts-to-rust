@@ -706,6 +706,37 @@ impl Emitter<'_> {
             Some(JsonShape::Opt { v, .. } | JsonShape::Array { v }) => Some(&**v),
             _ => None,
         };
+        // A tuple becomes an array of its elements.
+        if let (Some(record), Some(JsonShape::Tuple { items })) = (ty.record_name(), shape) {
+            let Some(fields) = self.records.get(record.as_str()) else {
+                return invalid(format!("unknown record {record}"));
+            };
+            let mut elements = Vec::new();
+            for item in items {
+                let Some((field, rust)) = fields.iter().find(|(f, _)| f.name == item.field) else {
+                    return invalid(format!("unknown tuple field {}", item.field));
+                };
+                elements.push(self.boxed(
+                    &format!("__tsr_tuple.{rust}"),
+                    field.ty,
+                    false,
+                    depth + 1,
+                    Some(&item.v),
+                )?);
+            }
+            return Ok(format!(
+                "{{ let __tsr_tuple = {value}; {module}::Value::array(::std::vec![{}]) }}",
+                elements.join(", ")
+            ));
+        }
+        // A dictionary becomes an object of its entries, in property order.
+        if let (Some(element), Some(JsonShape::Dict { v })) = (ty.dict_value(), shape) {
+            self.require_helpers(&["dict_keys", "dict_values"]);
+            let boxed = self.boxed("__tsr_entry", element, false, depth + 1, Some(v))?;
+            return Ok(format!(
+                "{{ let __tsr_dictionary = {value}; {module}::Value::object(::std::iter::Iterator::collect(::std::iter::Iterator::map(::std::iter::Iterator::zip(::std::iter::IntoIterator::into_iter(__tsr_dictionary.keys()), __tsr_dictionary.values()), |(key, __tsr_entry)| (key, {boxed})))) }}"
+            ));
+        }
         if ty.record_name().is_some() {
             let Some(JsonShape::Ref { id }) = shape else {
                 return invalid("a boxed record needs its property order");

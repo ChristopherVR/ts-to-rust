@@ -10815,7 +10815,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     (function check(part) {
       if (['number', 'bool', 'text', 'dyn'].includes(part.t)) return;
       if (part.t === 'union') return (part.members ?? []).forEach(check);
-      if (part.t === 'opt' || part.t === 'array') return check(part.v);
+      if (part.t === 'opt' || part.t === 'array' || part.t === 'dict') return check(part.v);
+      if (part.t === 'tuple') return part.items.forEach(item => check(item.v));
       if (part.t === 'ref') {
         if (seen.has(part.id)) return;
         seen.add(part.id);
@@ -10826,7 +10827,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         boxedRecords.add(part.id);
         return jsonTable[part.id].fields.forEach(field => check(field.v));
       }
-      fail(node, `a record holding ${part.t === 'tuple' ? 'a tuple' : part.t === 'dict' ? 'a dictionary' : 'this value'} cannot become a dynamically typed value`);
+      fail(node, `a record holding this value cannot become a dynamically typed value`);
     })(shape);
     return shape;
   }

@@ -33,6 +33,20 @@ export function d(): string {
 }
 `;
 
+// Tuples become arrays and dictionaries become objects, in property order.
+const TUPLES = `
+function show(x: unknown): string { return typeof x === 'object' && x ? JSON.stringify(x) + Object.keys(x).join() : String(x); }
+export function a(): string {
+  const r: { pair: [number, string]; d: Record<string, number>; o?: [boolean, number[]] } = { pair: [1, 'a'], d: { z: 1, '2': 3, '1': 4 } };
+  return show(r) + r.pair[0];
+}
+export function b(): string {
+  const r: { pair: [number, string]; d: Record<string, number[]>; o?: [boolean, number[]] } = { pair: [1, 'a'], d: { x: [2] }, o: [true, [1]] };
+
+  return show(r);
+}
+`;
+
 const SHARED = /a record that becomes a dynamically typed value cannot be used afterwards|cannot become a dynamically typed value/;
 const AFTER = `
 const record = { id: 1, inner: { n: 2 } };
@@ -44,6 +58,8 @@ export function a(): string {
 `;
 
 test('a record stays usable after a function that only reads it', t => compareStrings(t, READS, ['a', 'b', 'c', 'd']));
+
+test('tuples and dictionaries of a record become arrays and objects', t => compareStrings(t, TUPLES, ['a', 'b']));
 
 test('a record a function could keep, change or compare is still refused', t => rejects(t, [
   ['kept', `const kept: unknown[] = []; function f(x: unknown): void { kept.push(x); }`, SHARED],
