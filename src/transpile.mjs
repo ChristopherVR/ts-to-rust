@@ -19,6 +19,7 @@ import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteMethodValues } from './method-values.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
+import { placeholderFunction, thisArrow } from './constructor-closures.mjs';
 import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
@@ -13051,7 +13052,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const fnNode = closureNodes.get(value.ir);
     const captures = fnNode && closureInfo.get(fnNode);
     if (fnNode && !receiverClosures.has(value.ir)) {
-      const lexicalThis = ts.isArrowFunction(fnNode) && currentThis && !ctorState;
+      const lexicalThis = ts.isArrowFunction(fnNode) && currentThis && (!ctorState || ctorState.allocated);
       (function scan(child) {
         if (child.kind === K.SuperKeyword || child.kind === K.ThisKeyword && !lexicalThis) {
           fail(child, 'a stored or returned function value cannot use `this`');
@@ -27811,7 +27812,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         ? { kind: 'let', name, type: field.type, mutable: true, value: { kind: 'undefined', type: field.type } }
         : { kind: 'declare', name, type: field.type });
     }
-    ctorState = { info, fieldLocals, fields, allocated: false, assigned: new Set() };
+    ctorState = { info, fieldLocals, fields, allocated: false, assigned: new Set(), deferred: new Map() };
     let params = [];
     const unpackedCtor = [];
     try {
@@ -27989,6 +27990,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
+  // Stores a placeholder for an arrow function using `this` that `field` gets before the object
+  // exists; `allocate` makes it (see src/constructor-closures.mjs).
+  function deferClosure(field, initializer, locals, body, cls) {
+    const arrow = !ctorState.allocated && thisArrow(initializer);
+    const value = arrow && placeholderFunction(field.type, { funcOf, definedOf, fnOf });
+    if (!value) return false;
+    body.push({ kind: 'assign', name: ctorState.fieldLocals.get(field), op: '=', value });
+    ctorState.assigned.add(field);
+    ctorState.deferred.set(field, { initializer, locals, cls, function: currentFunction });
+    return true;
+  }
+
   function initializeFields(cls, body, locals) {
     const assign = (field, value) => {
       body.push({ kind: 'assign', name: ctorState.fieldLocals.get(field), op: '=', value });
@@ -28004,6 +28017,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!own) {
           if (decl.initializer) assign(field, coerce(owned(expression(decl.initializer, locals), decl.initializer), field.type, decl.initializer));
         } else if (field.initial) assign(field, field.initial);
+        else if (field.initializer && deferClosure(field, field.initializer, locals, body, cls)) continue;
         else if (field.initializer) {
           assign(field, coerce(owned(expression(field.initializer, locals), field.initializer), field.type, field.initializer));
         }
@@ -28042,7 +28056,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
         const access = use.parent;
         const member = namedAccess(access) && access.expression === use && !q(access) && memberAt(access, true);
-        if (!member || member.kind !== 'field') escapes = true;
+        if (!member || member.kind !== 'field' || ctorState.deferred.has(member)) escapes = true;
         return;
       }
       // Other nested functions and classes have a `this` of their own.
@@ -28072,8 +28086,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return Boolean(library && ['Map', 'Set'].includes(receiver.symbol.name) && name === 'forEach');
   }
 
+  // `this.f = (x) => this...;` before the object exists, of a function field.
+  function deferredStatement(statement, scope, body) {
+    if (ctorState.allocated || !ts.isExpressionStatement(statement)) return false;
+    const expr = stripParens(statement.expression);
+    if (!ts.isBinaryExpression(expr) || expr.operatorToken.kind !== K.EqualsToken || !namedAccess(expr.left)
+        || q(expr.left) || stripParens(expr.left.expression).kind !== K.ThisKeyword || !thisArrow(expr.right)) return false;
+    const member = memberAt(expr.left, true);
+    return member?.kind === 'field' && deferClosure(member, expr.right, scope, body);
+  }
+
   function constructorStatements(statements, scope, body, leaf) {
     statements.forEach((statement, index) => {
+      if (deferredStatement(statement, scope, body)) return;
       if (!ctorState.allocated && escapesThis(statement)) {
         if (!leaf) {
           fail(statement, 'here `this` can only read and assign fields: a base class constructor runs before the object exists');
@@ -28168,6 +28193,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fields: ctorState.fields.map(field => ({ kind: 'move', name: ctorState.fieldLocals.get(field) })) } });
     ctorState.allocated = true;
     currentThis = { type: classType(info), ir: { kind: 'variable', name: 'this' } };
+    const savedFunction = currentFunction;
+    for (const [field, { initializer, locals, function: made }] of ctorState.deferred) {
+      currentFunction = made;
+      const value = coerce(owned(expression(initializer, locals), initializer), field.type, initializer);
+      body.push({ kind: 'store', target: { kind: 'field', object: currentThis.ir, field: field.ir }, value });
+    }
+    currentFunction = savedFunction;
+    ctorState.deferred.clear();
   }
 
   function scanPushed(root) {

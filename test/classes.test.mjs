@@ -608,10 +608,9 @@ test('classes fail closed where Rust would differ from JavaScript', t => {
     ['class A { static x = 1; static make(): number { return this.x; } }\nclass B extends A {}\nexport function f(): number { return B.make(); }', /`this` in static methods is unsupported/u],
     [counter + 'export function f(): number { const c = new Counter(); c.add(1); for (const n of c.items) c.add(n); return c.items.length; }', /may change that field in place/u],
     // Returning or storing a collection field shares it (test/shared-collections.test.mjs).
-    ['class A { k = 1; f = (n: number): number => n + this.k; }\nexport function f(): number { return new A().f(1); }', /function value cannot use `this`/u],
 
     ['let seen = 0;\nclass A { static n = 0; static { seen++; A.n = 1; } }\nexport function f(): number { return A.n + seen; }', /a static initialization block may only use its class/u],
-    ['class A { m(): number { return 1; } }\nexport function f(): number { const a = new A(); const g = a.m; return g(); }', /a method cannot be used as a value/u],
+    ['class A { k = 1; m(): number { return this.k; } }\nexport function f(): number { const a = new A(); const g = a.m; return g(); }', /a method cannot be used as a value/u],
     ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1); l[0] ??= 2; return l[0]!; }', /\?\?= on an element of a L is unsupported/u],
     ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); l.push(1); l.length ??= 0; return l.length; }', /\?\?= on the length of a L is unsupported/u],
     ['class L extends Array<number> {}\nexport function f(): number { const l = new L(); const positions: [number, number] = [0, 1]; l.splice(...positions); return l.length; }', /splice requires explicit positions/u],
