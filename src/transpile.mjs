@@ -18827,6 +18827,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const read = { kind: 'variable', name };
     const comma = { kind: 'textliteral', units: [44] };
     const text = (type, ir) => {
+      // A dynamic element joins as the one element of an array does (`''` when nullish).
+      if (type === DYN) return { kind: 'dyn', op: 'join', args: [{ kind: 'dyn', op: 'array', args: [ir] }] };
       if (primitiveUnion(type)) return { kind: 'union', op: 'text', value: ir, type: 'text' };
       if (node && tupleOf(type)) return tupleJoin({ type, ir }, undefined, node).ir;
       if (elementOf(type)) {

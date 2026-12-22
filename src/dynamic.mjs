@@ -978,12 +978,14 @@ export function createDynamic(ctx) {
     }
     if (target.questionDotToken || target.flags & ts.NodeFlags.OptionalChain) fail(target, 'an optional chain cannot be assigned');
     const op = node.operatorToken.kind;
+    // An assignment made as a statement gives a value nothing reads.
+    const result = name => ts.isExpressionStatement(node.parent) ? dyn('undefined') : varIr(name);
     if (op === K.EqualsToken) {
       return withTarget(target, locals, (recvRef, keyRef, _getOp, setOp) => {
         const nextName = fresh('val');
         return {
           type: DYN,
-          ir: bindIr(nextName, dynamicOf(node.right, locals).ir, varIr(nextName), [dyn(setOp, [recvRef, keyRef, varIr(nextName)])]),
+          ir: bindIr(nextName, dynamicOf(node.right, locals).ir, result(nextName), [dyn(setOp, [recvRef, keyRef, varIr(nextName)])]),
         };
       });
     }
@@ -1024,7 +1026,7 @@ export function createDynamic(ctx) {
         return {
           type: DYN,
           ir: bindIr(curName, curRead, bindIr(rhsName, rhsBindIr,
-            bindIr(nextName, computedIr, varIr(nextName), [dyn(setOp, [recvRef, keyRef, varIr(nextName)])]))),
+            bindIr(nextName, computedIr, result(nextName), [dyn(setOp, [recvRef, keyRef, varIr(nextName)])]))),
         };
       }
       const binOp = NUMERIC_COMPOUND_OPS.get(op);
@@ -1042,7 +1044,7 @@ export function createDynamic(ctx) {
       return {
         type: DYN,
         ir: bindIr(curName, curRead, bindIr(rhsName, rhsBindIr,
-          bindIr(nextName, dyn('box', [numericIr]), varIr(nextName), [dyn(setOp, [recvRef, keyRef, varIr(nextName)])]))),
+          bindIr(nextName, dyn('box', [numericIr]), result(nextName), [dyn(setOp, [recvRef, keyRef, varIr(nextName)])]))),
       };
     });
   }

@@ -88,3 +88,36 @@ export function chained(): string {
   return [names.join(), String(JSON.stringify(found)), String(JSON.stringify(flat)), String(JSON.stringify(picked)), sorted].join(" ");
 }
 `, ['chained']));
+
+test('arrays holding any values join, in a program reading JSON as any', t => compareStrings(t, `
+export function joined(): string {
+  const data: any = JSON.parse('{"n":1,"o":{"a":1}}');
+  const a = [data.n, 'x', 2].join(' ');
+  const parts = [data.n, data.o.a];
+  return a + parts.join() + [data.n].join() + [data.o].join() + parts.length;
+}
+export function report(): string {
+  const data: any = JSON.parse('{"users":[{"name":"ann","age":30,"langs":["ts"]},{"name":"bo","age":17}],"meta":{"page":1}}');
+  const adults = data.users.filter((u: any) => u.age >= 18).map((u: any) => u.name.toUpperCase());
+  let total = 0;
+  for (const u of data.users) total += u.age;
+  const langs: string[] = data.users.flatMap((u: any) => u.langs ?? []);
+  data.meta.page += 1;
+  data.users.push({ name: 'cy', age: 40 });
+  return [adults.join(), total, langs.join(), data.meta.page, data.users.length, JSON.stringify(data.meta), Object.keys(data).join()].join(' ');
+}
+`, ['joined', 'report']));
+
+test('assignments and updates of any properties as statements match Node', t => compareStrings(t, `
+export function updated(): string {
+  const data: any = JSON.parse('{"n":1,"m":{"k":2}}');
+  data.n++;
+  ++data.n;
+  data.m.k--;
+  data.n = 7 + data.m.k;
+  data.m.k ??= 3;
+  data.z ||= 'q';
+  for (let i = 0; i < 2; i++, data.n++) data.m.k += 1;
+  return String(data.n) + data.m.k + data.z;
+}
+`, ['updated']));
