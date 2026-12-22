@@ -295,3 +295,24 @@ export function run(): string { return describe(withLabel(undefined, 5)); }
   assert.equal(ir, '');
   assert.match(space.read('app/generated.rs'), /pub fn run\(\)/u);
 });
+
+test('enums exported by a package are used as in JavaScript', async t => {
+  const space = workspace(t, {
+    'lenient/src/index.ts': [
+      'export enum Color { Red, Green = 5, Blue }',
+      'export enum Mode { Fast = "fast", Slow = "slow" }',
+      'export const enum Bit { A = 1, B = A << 1 }',
+      'export function name(color: Color): string { return Color[color] ?? "?"; }',
+    ].join('\n'),
+    'app/entry.ts': [
+      "import { Color, Mode, Bit, name } from 'lenient';",
+      'export function run(): string {',
+      '  const modes: Mode[] = Object.values(Mode);',
+      '  let out = "";',
+      '  switch (Color.Blue as Color) { case Color.Red: out = "r"; break; case Color.Blue: out = "b"; break; }',
+      '  return [out, name(Color.Green), Color[5], Color.Blue, modes.join(), Object.keys(Color).join(), Bit.B | Bit.A].join(" ");',
+      '}',
+    ].join('\n'),
+  });
+  await compareWithNode(space, ['run']);
+});

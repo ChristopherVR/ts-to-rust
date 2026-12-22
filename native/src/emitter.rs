@@ -7229,11 +7229,17 @@ impl<'m> Emitter<'m> {
                 let Some(variant) = union_type.union_variant(ty) else {
                     return invalid(format!("{ty} is not a member of {union_type}"));
                 };
+                // (A block as the scrutinee is bound first, as Clippy asks.)
+                let (before, scrutinee, after) = if subject.starts_with('{') {
+                    (format!("{{ let __tsr_member = {subject}; "), "__tsr_member".to_owned(), " }")
+                } else {
+                    (String::new(), subject.clone(), "")
+                };
                 (
                     // A namespace member is its module's number, as a lone namespace value.
                     if ty.is_module() { Scalar::F64 } else { ty },
                     format!(
-                        "match {subject} {{ {union}::{variant}(value) => {}, _ => ::core::panic!(\"value is not {}\") }}",
+                        "{before}match {scrutinee} {{ {union}::{variant}(value) => {}, _ => ::core::panic!(\"value is not {}\") }}{after}",
                         take("value", ty),
                         match ty {
                             Scalar::F64 => "a number",
