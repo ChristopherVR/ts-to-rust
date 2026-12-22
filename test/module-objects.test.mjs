@@ -35,6 +35,18 @@ test('aliases of module objects, and objects other constants hold', t => compare
     return state.player.x + ':' + player.x + (player === state.player);
   }`, ['step', 'replace', 'step']));
 
+test('records in literal module arrays and objects whose fields change', t => compareStrings(t, `
+  const recs = [{ n: 1 }, { n: 10 }];
+  const table = { rows: [{ n: 5 }], first: { n: 7 } };
+  export function change(): string {
+    recs[0]!.n += 1;
+    const first = recs[0]!;
+    first.n *= 2;
+    return [recs[0]!.n, recs.map(x => x.n).join(), JSON.stringify(recs)].join(' ');
+  }
+  export function rows(): string { table.rows[0]!.n++; table.first.n++; return JSON.stringify(table) + change(); }`,
+  ['change', 'rows', 'change']));
+
 test('records made by functions while the modules load, and top-level changes', t => matchesNode(t, `
   interface Account { id: string; balance: number; history: string[] }
   const accounts: Record<string, Account> = {};

@@ -119,7 +119,4 @@ test('module collections that still fail at conversion', t => rejects(t, [
   ['a tuple parameter', `const pair: [number, number] = [1, 2]; function g(x: [number, number]): void { x[0] = 5; }
 export function f(): string { g(pair); return pair.join(); }
 `, /tuple elements cannot change/u],
-  ['a scalar field of a record in module data', `const recs = [{ n: 1 }];
-export function f(): string { recs[0]!.n = 2; return String(recs[0]!.n); }
-`, /holds an object whose fields change/u],
 ]));
