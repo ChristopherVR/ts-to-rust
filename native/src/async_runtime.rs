@@ -447,6 +447,24 @@ pub mod __tsr_async {
         id
     }
 
+    /// The next run of a host interval, counted from the loop time `since` at which this run
+    /// started, as Node.js counts it.
+    pub fn set_host_interval(
+        delay: f64,
+        since: f64,
+        background: bool,
+        job: Box<dyn FnOnce() + Send>,
+    ) -> u64 {
+        let id = next_id();
+        insert(id, coerce_delay(delay), since, background, job);
+        id
+    }
+
+    /// The loop time, in milliseconds.
+    pub fn loop_time() -> f64 {
+        now()
+    }
+
     /// Makes a pending timer keep the loop running or not (`timeout.ref()`, `unref()`).
     pub fn set_timer_background(id: u64, background: bool) {
         with_loop(|state| {

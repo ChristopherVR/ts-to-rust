@@ -1034,9 +1034,10 @@
   let nextTask = 1;
   class Timeout {
     constructor(callback, delay, args, repeat) {
+      // The program's timers coerce a delay outside 1 to 2^31 - 1 to 1 and warn as Node.js
+      // does: the first arming passes the delay as it was given.
       delay *= 1;
-      if (!(delay >= 1 && delay <= 2147483647)) delay = 1;
-      this._idleTimeout = delay;
+      this._idleTimeout = delay >= 1 && delay <= 2147483647 ? delay : 1;
       this._onTimeout = callback;
       this._timerArgs = args;
       this._repeat = repeat ? delay : null;
@@ -1045,10 +1046,10 @@
       this._ref = true;
       this._rust = undefined;
       tasks.set(this._id, this);
-      this._arm();
+      this._arm(delay);
     }
-    _arm() {
-      this._rust = native.timer(this._id, this._idleTimeout, !this._ref);
+    _arm(delay = this._idleTimeout, again = false) {
+      this._rust = native.timer(this._id, delay, !this._ref, again);
     }
     _run() {
       if (this._destroyed) return;
@@ -1059,7 +1060,11 @@
       try {
         Reflect.apply(this._onTimeout, this, this._timerArgs);
       } finally {
-        if (this._repeat && !this._destroyed) this._arm();
+        // Counted from when this run started; a `refresh()` during the run armed it already.
+        if (this._repeat && !this._destroyed) {
+          native.clearTimer(this._rust);
+          this._arm(this._idleTimeout, true);
+        }
       }
     }
     refresh() {

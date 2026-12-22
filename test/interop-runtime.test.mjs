@@ -531,3 +531,41 @@ test('a real package through interop: @xmldom/xmldom round-trips OOXML parts', a
   const source = readFileSync(join(repository, 'test', 'fixtures', 'xmldom-parts', 'entry.ts'), 'utf8');
   await matchesNode(t, [installed('@xmldom/xmldom')], ['@xmldom/xmldom'], source);
 });
+
+// A package's interval counts its next run from when the run started, as Node.js does (a run
+// that takes most of the period does not push the next one back), and an out-of-range delay
+// is 1 millisecond.
+test('package intervals count from the start of a run', async t => {
+  const kit = {
+    'package.json': JSON.stringify({ name: 'tick-kit', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': `export function ticks(): Promise<string>;\nexport function odd(): Promise<string>;\n`,
+    'index.js': `
+      exports.ticks = () => new Promise(resolve => {
+        const seen = [];
+        let runs = 0;
+        const interval = setInterval(() => {
+          seen.push('tick');
+          const until = Date.now() + 320;
+          while (Date.now() < until) {}
+          if (++runs === 2) interval.refresh();
+          if (runs === 4) { clearInterval(interval); resolve(seen.join()); }
+        }, 400);
+        // Between the second and third run (at 800 and 1200) when runs are counted from their
+        // start; before the second one if they were counted from their end (at 1120).
+        setTimeout(() => seen.push('timeout'), 1000);
+      });
+      exports.odd = () => new Promise(resolve => {
+        const seen = [];
+        setTimeout(() => seen.push('long'), 2 ** 32);
+        setTimeout(() => seen.push('negative'), -5);
+        setTimeout(() => resolve(seen.join()), 20);
+      });
+    `,
+  };
+  await matchesNode(t, [{ 'tick-kit': kit }], ['tick-kit'], `
+import { ticks, odd } from 'tick-kit';
+export async function main(): Promise<string> {
+  return (await ticks()) + ';' + (await odd());
+}
+`);
+});

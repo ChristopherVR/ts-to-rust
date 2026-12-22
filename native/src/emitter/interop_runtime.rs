@@ -271,6 +271,11 @@ pub mod __tsr_js {
         id
     }
 
+    ::std::thread_local! {
+        /// The loop time at which the package's timer run in progress started.
+        static RUN_STARTED: ::std::cell::Cell<f64> = const { ::std::cell::Cell::new(0.0) };
+    }
+
     /// What the waiting Rust thread does for JavaScript besides running callbacks.
     enum Request {
         /// Arm a timer running JavaScript task `task`; replies with the timer's id.
@@ -278,6 +283,8 @@ pub mod __tsr_js {
             task: u64,
             delay: f64,
             background: bool,
+            /// The next run of an interval, counted from when its current run started.
+            again: bool,
         },
         ClearTimer(u64),
         TimerRef(u64, bool),
@@ -552,8 +559,18 @@ pub mod __tsr_js {
                 task,
                 delay,
                 background,
+                again,
             } => {
-                let id = __tsr_async::set_host_timer(delay, background, Box::new(move || run_task(task)));
+                let job = Box::new(move || {
+                    RUN_STARTED.with(|started| started.set(__tsr_async::loop_time()));
+                    run_task(task)
+                });
+                let id = if again {
+                    let since = RUN_STARTED.with(::std::cell::Cell::get);
+                    __tsr_async::set_host_interval(delay, since, background, job)
+                } else {
+                    __tsr_async::set_host_timer(delay, background, job)
+                };
                 Value::Number(id as f64)
             }
             Request::ClearTimer(id) => {
@@ -1442,11 +1459,12 @@ pub mod __tsr_js {
                 "timer",
                 q::Function::new(
                     self.ctx.clone(),
-                    move |task: f64, delay: f64, background: bool| -> q::Result<f64> {
+                    move |task: f64, delay: f64, background: bool, again: bool| -> q::Result<f64> {
                         engine.host_request(Request::Timer {
                             task: task as u64,
                             delay,
                             background,
+                            again,
                         })
                     },
                 )?,
