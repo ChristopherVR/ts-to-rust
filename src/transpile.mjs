@@ -29,6 +29,7 @@ import { assignedWithin, constantPerIteration, iterationCells, madeInIteration, 
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteDestructuring } from './destructuring-forms.mjs';
+import { rewriteGenericMembers } from './generic-members.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
@@ -573,6 +574,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const bound = rewriteBindings(program, source, host, errorsOf, fail);
   if (bound) {
     program = bound;
+    source = program.getSourceFile(input);
+  }
+  // Generic methods of interfaces are written per list of type arguments (src/generic-members.mjs).
+  const monomorphic = rewriteGenericMembers(program, source, host, errorsOf);
+  if (monomorphic) {
+    program = monomorphic;
     source = program.getSourceFile(input);
   }
   // Object destructuring of class instances is written as property reads (src/destructuring-forms.mjs).
@@ -1575,6 +1582,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Records that code changes (see `findSharedRecords`): name -> the synthetic class that
   // holds them as shared objects.
   const sharedRecords = new Map();
+  // Records shared because code changes them or uses them as keys, and the answers of
+  // `viewOfMethods`.
+  const identityRecords = new Set();
+  const anonymousRecords = new Map();
   const unionRecordNames = new Set();
   // The public signature excludes the receiver. Only shapes with a hook
   // that uses this need a receiver in the stored closure's signature.
@@ -3442,6 +3453,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return definedOf(target) ? { kind: 'some', value: made } : made;
     }
     if (classOf(value.type) && recordOf(target)) return methodRecord(value, target, node);
+    if (classOf(value.type) && recordOf(definedOf(target))) return { kind: 'some', value: methodRecord(value, definedOf(target), node) };
     const adopted = promises.coerce(value, target, node);
     if (adopted) return adopted;
     const iterated = generators.fromArray(value, target, node);
@@ -14272,7 +14284,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // values call the instance's methods (sharing the instance, as JavaScript does). Callers
   // evaluate every argument, even when an implementation ignores trailing parameters.
   function methodRecord(value, target, node) {
-    if (sharedRecordOf(target)) fail(node, `expected ${target}, got ${value.type}: the interface's fields change, so a record made from the class instance would not see the changes`);
+    if (sharedRecordOf(target) && !viewOfMethods(recordOf(target))) fail(node, `expected ${target}, got ${value.type}: the interface's fields change or its objects are compared, so a record made from the class instance would not stand for it`);
     const info = node && classAtValue(stripParens(node));
     if (!info) fail(node, `expected ${target}, got ${value.type}; pass a class instance`);
     if (value.ir?.kind === 'variable') return methodRecordOf(info, value, target, node);
@@ -26448,6 +26460,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     })(node);
     return written;
   }
+  // Whether no program can tell two records of methods made from one class instance apart: the
+  // record is shared only because it is recursive, holds nothing but functions, and no code
+  // compares its values by identity.
+  function viewOfMethods(name) {
+    if (!recursiveRecords.has(name) || identityRecords.has(name)) return false;
+    if (!anonymousRecords.has(name)) {
+      const fields = sharedRecords.get(name).fields;
+      anonymousRecords.set(name, fields.every(field => funcOf(field.type)) && !comparesByIdentity(name));
+    }
+    return anonymousRecords.get(name);
+  }
+  function comparesByIdentity(name) {
+    const holds = node => {
+      const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
+      return (type.isUnion() ? type.types : [type])
+        .some(part => part.flags & ts.TypeFlags.Object && recordOf(safeValueType(part)) === name);
+    };
+    const equality = new Set([K.EqualsEqualsToken, K.EqualsEqualsEqualsToken, K.ExclamationEqualsToken,
+      K.ExclamationEqualsEqualsToken]);
+    const scan = node => Boolean(
+      ts.isBinaryExpression(node) && equality.has(node.operatorToken.kind)
+        && holds(node.left) && holds(node.right)
+      || ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+        && ['includes', 'indexOf', 'lastIndexOf', 'is'].includes(node.expression.name.text)
+        && node.arguments.some(holds)
+      || ts.forEachChild(node, scan));
+    return [...modules.keys()].some(module => scan(module));
+  }
   function findSharedRecords() {
     const fieldRead = node => {
       node = stripParens(node);
@@ -26496,6 +26536,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const name = !(type.flags & ts.TypeFlags.TypeParameter) && recordOf(safeValueType(type));
           if (name && !tupleRecords.has(name) && !unionRecordNames.has(name)) {
             shareRecord(name);
+            identityRecords.add(name);
             if (changedKind) sharedRecords.get(name).changedKind ??= changedKind;
           }
         }
@@ -26548,7 +26589,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         for (const key of weakKeys.flatMap(key => key.isUnion() && key.types.some(part => part.flags & ts.TypeFlags.ESSymbolLike)
           ? key.types : [key])) {
           const name = !(key.flags & ts.TypeFlags.TypeParameter) && recordOf(safeValueType(checker.getNonNullableType(key)));
-          if (name && !tupleRecords.has(name) && !unionRecordNames.has(name)) shareRecord(name, undefined, { mutated: false });
+          if (name && !tupleRecords.has(name) && !unionRecordNames.has(name)) {
+            shareRecord(name, undefined, { mutated: false });
+            identityRecords.add(name);
+          }
         }
         ts.forEachChild(node, scan);
       })(module);
