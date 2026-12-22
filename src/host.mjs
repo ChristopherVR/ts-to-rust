@@ -1943,6 +1943,8 @@ export function createHost(ctx) {
       detail() {
         const got = value('detail');
         if (!got || got.node.kind === ts.SyntaxKind.NullKeyword) return ctx.coerce({ type: 'undefined', ir: null, null: true }, 'dyn', arg ?? undefined);
+        // (Node.js keeps a structured clone, which an object with identity is not here.)
+        if (/^(?:class<|date$|map<|set<)/u.test(got.value.type)) fail(got.node, 'a class instance, Date, Map or Set as the detail of a performance entry is unsupported');
         return ctx.coerce(got.value, 'dyn', ts.isShorthandPropertyAssignment(got.node) ? got.node.name : strip(got.node));
       },
     };

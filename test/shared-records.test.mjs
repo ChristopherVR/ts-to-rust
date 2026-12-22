@@ -159,9 +159,16 @@ export function listened(): string {
   emitter.drain();
   return emitter.seen.join() + emitter.count;
 }
+class Counter { items: number[] = []; add(n: number): void { this.items.push(n); } }
+export function counted(): string {
+  const c = new Counter();
+  c.add(1);
+  for (const n of c.items) if (n < 5) c.add(n + 1);
+  return c.items.join();
+}
 export function grown(): string {
   const g: G = { name: 'n', titles: ['a', 'b'] };
   for (const t of g.titles) if (g.titles.length < 5) g.titles.push(t + t);
   return g.titles.join() + g.name;
 }
-`, ['listened', 'grown']));
+`, ['listened', 'counted', 'grown']));

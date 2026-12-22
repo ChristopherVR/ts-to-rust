@@ -593,7 +593,6 @@ export function main(): string {
 
 test('classes fail closed where Rust would differ from JavaScript', t => {
   const { write, compile } = workspace(t);
-  const counter = 'class Counter { items: number[] = []; count = 0; add(n: number): void { this.items.push(n); } }\n';
   for (const [source, message] of [
     ['export function f(k: number): number { let t = 0; for (let j = 0; j < k; j++) { const C = class { x(): number { return j; } }; j++; t += new C().x(); } return t; }', /class expressions are unsupported/u],
     ['const B = class { x = 2; };\nfunction dec(t: typeof A, c: ClassDecoratorContext) { return B; }\n@dec class A { x = 1; }\nexport function f(): number { return new A().x; }', /a class decorator replacing the class must return a class written in the decorator/u],
@@ -602,7 +601,7 @@ test('classes fail closed where Rust would differ from JavaScript', t => {
     ['class D { [key: string]: number; }\nexport function f(): number { return 1; }', /only numeric index signatures are supported on classes/u],
     ['class D { [i: number]: number; }\nexport function f(): number { return 1; }', /an index signature type must include undefined/u],
     ['function keep(a: A): number { return 1; }\nclass A { x: number; constructor() { keep(this); this.x = 1; } }\nexport function f(): number { return new A().x; }', /uses `this` before field x is assigned/u],
-    [counter + 'export function f(): number { const c = new Counter(); c.add(1); for (const n of c.items) c.add(n); return c.items.length; }', /may change that field in place/u],
+    // A loop over a field it changes reads the field live (test/shared-records.test.mjs).
     // Returning or storing a collection field shares it (test/shared-collections.test.mjs).
 
     ['class A { k = 1; m(): number { return this.k; } }\nexport function f(): number { const a = new A(); const g = a.m; return g(); }', /a method cannot be used as a value/u],

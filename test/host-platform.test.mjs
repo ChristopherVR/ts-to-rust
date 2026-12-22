@@ -2,7 +2,7 @@
 // file system and compression, each compared with Node byte for byte.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { rejects } from './support/compare.mjs';
+import { compareStrings, rejects } from './support/compare.mjs';
 import { matchesNode, workspace } from './support/host.mjs';
 
 // A deterministic pseudo-random source for generated inputs (mulberry32).
@@ -365,6 +365,16 @@ export function ties(): string {
 `;
   await matchesNode(t, source);
 });
+
+test('the detail of a performance entry is a copy, as in Node', t => compareStrings(t, `
+export function detailed(): string {
+  const data: unknown = JSON.parse('{"x":1,"list":[1,[2]]}');
+  const mark = performance.mark('a', { detail: data });
+  const measured = performance.measure('m', { start: 1, end: 2, detail: data });
+  (data as { x: number }).x = 2;
+  return [String(JSON.stringify(mark.detail)), String(JSON.stringify(measured.detail)), String(mark.detail === data), String(mark.detail === mark.detail)].join(' ');
+}
+`, ['detailed']));
 
 test('performance user timing forms that cannot be exact fail at conversion', async t => {
   await rejects(t, [

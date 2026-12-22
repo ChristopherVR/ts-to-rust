@@ -676,6 +676,49 @@ pub mod __tsr_dyn {
             Self::slots(items.into_iter().map(Some).collect())
         }
 
+        /// The copy `structuredClone` makes: new arrays and objects, sharing and cycling as
+        /// the original's do, without symbol keys. `copies` holds those already made.
+        pub fn structured_clone(&self, copies: &mut ::std::collections::HashMap<usize, Value>) -> Self {
+            match self {
+                Self::Array(array) => {
+                    let at = Arc::as_ptr(array) as usize;
+                    if let Some(copy) = copies.get(&at) {
+                        return copy.clone();
+                    }
+                    let copy = Arc::new(Array { slots: RwLock::default(), properties: RwLock::default() });
+                    copies.insert(at, Self::Array(Arc::clone(&copy)));
+                    let slots = read(&array.slots).clone();
+                    let slots = slots.iter().map(|slot| slot.as_ref().map(|value| value.structured_clone(copies))).collect();
+                    *write(&copy.slots) = slots;
+                    let properties = read(&array.properties).keys.iter().cloned()
+                        .zip(read(&array.properties).values.iter().cloned()).collect::<Vec<_>>();
+                    for (key, value) in properties {
+                        let value = value.structured_clone(copies);
+                        write(&copy.properties).insert(&key, value);
+                    }
+                    Self::Array(copy)
+                }
+                Self::Object(object) => {
+                    let at = Arc::as_ptr(object) as usize;
+                    if let Some(copy) = copies.get(&at) {
+                        return copy.clone();
+                    }
+                    let copy = Arc::new(RwLock::new(Object::default()));
+                    copies.insert(at, Self::Object(Arc::clone(&copy)));
+                    let entries = read(object).keys.iter().cloned()
+                        .zip(read(object).values.iter().cloned()).collect::<Vec<_>>();
+                    for (key, value) in entries {
+                        let value = value.structured_clone(copies);
+                        write(&copy).insert(&key, value);
+                    }
+                    Self::Object(copy)
+                }
+                Self::Function(_) => panic!("a function held by a dynamic value cannot be cloned"),
+                Self::Host(_) => panic!("copying an object of the program held by a dynamic value is unsupported"),
+                other => other.clone(),
+            }
+        }
+
         pub fn slots(items: Vec<Option<Value>>) -> Self {
             Self::Array(Arc::new(Array { slots: RwLock::new(items), properties: RwLock::default() }))
         }
