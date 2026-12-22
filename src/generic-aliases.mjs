@@ -28,6 +28,34 @@ export function rewriteGenericAliases(program, entry, host, errorsOf) {
     return Boolean(value && (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) && value.typeParameters?.length);
   };
 
+  // Whether code before the constant may run a function declaration that reads it: the
+  // declaration is hoisted, so that call would throw a ReferenceError.
+  function reachedEarly(statement, references) {
+    const readers = new Set();
+    for (const node of references) {
+      for (let current = node.parent; current && current !== statement.parent; current = current.parent) {
+        if (ts.isFunctionDeclaration(current)) readers.add(current);
+      }
+    }
+    if (!readers.size) return false;
+    const statements = statement.parent.statements;
+    const pending = statements.slice(0, statements.indexOf(statement)).filter(other => !ts.isFunctionDeclaration(other));
+    const seen = new Set(pending);
+    let early = false;
+    while (pending.length && !early) {
+      walk(pending.pop(), node => {
+        if (!ts.isIdentifier(node)) return;
+        for (const declaration of resolve(node)?.declarations ?? []) {
+          if (declaration.getSourceFile() !== statement.getSourceFile() || seen.has(declaration)) continue;
+          seen.add(declaration);
+          early ||= readers.has(declaration);
+          pending.push(declaration);
+        }
+      });
+    }
+    return early;
+  }
+
   const edits = new Map();
   const push = (file, edit) => {
     if (!edits.has(file)) edits.set(file, []);
@@ -59,7 +87,7 @@ export function rewriteGenericAliases(program, entry, host, errorsOf) {
           else references.push(node);
         });
       }
-      if (!usable) return;
+      if (!usable || reachedEarly(statement, references)) return;
       for (const node of references) {
         // Type arguments matter where the constant is called; a value takes them from its use.
         const called = ts.isCallExpression(node.parent) && node.parent.expression === node && !node.parent.typeArguments;
