@@ -8608,6 +8608,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const logicalValue = logicalFieldValue(node, locals);
     if (logicalValue) return logicalValue;
+    const updated = accessorValue(node, locals);
+    if (updated) return updated;
     if (ts.isBinaryExpression(node) && (assignment.has(node.operatorToken.kind) || node.operatorToken.kind === K.AsteriskAsteriskEqualsToken)) {
       const left = stripParens(node.left);
       const member = ts.isPropertyAccessExpression(left) && !q(left) && memberAt(left, true);
@@ -24917,6 +24919,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (!ts.isPropertyAccessExpression(left) || q(left) || !isPure(left.expression)) return undefined;
     const member = memberAt(left);
+    if (member?.kind === 'accessor') {
+      // Settling it before another expression would call the getter again to read it.
+      let use = node;
+      while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+      if (!ts.isExpressionStatement(use.parent)) return undefined;
+      return { statements: accessorUpdate(left, member, ts.tokenToString(op), owned(expression(node.right, locals), node.right), node.right, locals), node };
+    }
     if (!member || member.kind !== 'field') return undefined;
     // The field's declared type: the checker narrows the left of `??=`/`||=`/`&&=` to its narrowed type.
     const read = { type: member.type, ir: { kind: 'load', target: fieldTarget(left, member, locals) } };
@@ -26415,7 +26424,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const assertedLeft = ts.isNonNullExpression(left) && update.operatorToken.kind !== K.EqualsToken;
     if (assertedLeft && ts.isPropertyAccessExpression(stripParens(left.expression))) left = stripParens(left.expression);
     const power = update.operatorToken.kind === K.AsteriskAsteriskEqualsToken && ts.isPropertyAccessExpression(left) && !q(left)
-      && (unionMember(left) || memberAt(left, true)?.kind === 'field');
+      && (unionMember(left) || ['field', 'accessor'].includes(memberAt(left, true)?.kind));
     if (!power && !assignment.has(update.operatorToken.kind)) return undefined;
     const keyed = sharedKeyedWrite(left, assignment.get(update.operatorToken.kind), update.right, locals);
     if (keyed) return keyed;
@@ -27066,7 +27075,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function assignMember(left, member, op, value, valueNode, locals, asserted = false) {
     if (member.kind === 'method') fail(left, 'assigning to a method is unsupported');
     if (member.kind === 'accessor') {
-      if (op !== '=') fail(left, 'compound assignment through an accessor is unsupported');
+      if (op !== '=') return accessorUpdate(left, member, op, value, valueNode, locals);
       if (!member.set) fail(left, 'assigning a property that only has a getter is unsupported');
       if (member.static) {
         staticReceiver(left.expression, member);
@@ -27102,6 +27111,84 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const target = fieldTarget(left, member, locals, true);
     if (op === '=') return [{ kind: 'store', target, value: coerce(value, type, valueNode) }];
     return [{ kind: 'store', target, value: combine({ kind: 'load', target }) }];
+  }
+
+  // `o.total += v` (also `++`, `--` and `??=`, `||=`, `&&=`) of a getter and setter pair:
+  // JavaScript evaluates the object once, calls the getter, then evaluates `v` and calls the
+  // setter (a logical assignment only when the value read calls for it).
+  function accessorParts(left, member, locals) {
+    if (!member.get || !member.set) fail(left, 'a compound assignment needs a property with a getter and a setter');
+    const bound = [];
+    let receiver = [];
+    if (member.static) staticReceiver(left.expression, member);
+    else {
+      const object = definedReceiver(expression(left.expression, locals), left.expression);
+      const name = '__tsr_receiver' + chainCount++;
+      bound.push({ name, type: object.type, value: object.ir });
+      receiver = [{ kind: 'variable', name }];
+    }
+    const getter = member.static ? member.getBinding : dispatch(member, 'get');
+    const setter = member.static ? member.setBinding : dispatch(member, 'set');
+    const previous = '__tsr_previous' + chainCount++;
+    bound.push({ name: previous, type: getter.result, value: { kind: 'call', name: getter.name, args: receiver } });
+    return { bound, type: getter.result, read: { kind: 'variable', name: previous },
+      set: (stored, node) => ({ kind: 'call', name: setter.name, args: [...receiver, coerce(stored, setter.params[0], node)] }) };
+  }
+
+  const LOGICAL = new Map([['??=', K.QuestionQuestionEqualsToken], ['||=', K.BarBarEqualsToken], ['&&=', K.AmpersandAmpersandEqualsToken]]);
+
+  function accessorUpdate(left, member, op, value, valueNode, locals) {
+    const { bound, type, read, set } = accessorParts(left, member, locals);
+    const statements = bound.map(item => ({ kind: 'let', name: item.name, type: item.type, mutable: false, value: item.value }));
+    const store = stored => ({ kind: 'expr', value: set(stored, valueNode) });
+    if (LOGICAL.has(op)) {
+      const test = logicalCondition(LOGICAL.get(op), { type, ir: read }, left);
+      return [...statements, { kind: 'if', test, yes: [store(value)] }];
+    }
+    return [...statements, store({ type, ir: compoundValue(type, op, read, value, valueNode) })];
+  }
+
+  // The same as a value: the value stored, or the one read by a postfix `++` or `--` (and by a
+  // logical assignment that does not assign).
+  function accessorValue(node, locals) {
+    const unary = (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+      && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken);
+    const binary = ts.isBinaryExpression(node) && (assignment.has(node.operatorToken.kind)
+      || node.operatorToken.kind === K.AsteriskAsteriskEqualsToken || [...LOGICAL.values()].includes(node.operatorToken.kind));
+    if (!unary && !binary) return undefined;
+    const left = stripParens(unary ? node.operand : node.left);
+    const member = ts.isPropertyAccessExpression(left) && !q(left) && !unionMember(left) && memberAt(left, true);
+    if (member?.kind !== 'accessor' || !member.set) return undefined;
+    const op = unary ? node.operator === K.PlusPlusToken ? '+=' : '-=' : ts.tokenToString(node.operatorToken.kind);
+    const nest = (bound, then) => bound.reduceRight((rest, item) => ({ kind: 'bind', name: item.name, value: item.value, then: rest }), then);
+    if (op === '=') {
+      if (!member.static) return undefined;
+      staticReceiver(left.expression, member);
+    }
+    if (op === '=') {
+      const value = coerce(owned(expression(node.right, locals), node.right), member.setBinding.params[0], node.right);
+      const next = '__tsr_next' + chainCount++;
+      return { type: member.setBinding.params[0], ir: { kind: 'bind', name: next, value,
+        effects: [{ kind: 'call', name: member.setBinding.name, args: [{ kind: 'variable', name: next }] }], then: { kind: 'variable', name: next } } };
+    }
+    const { bound, type, read, set } = accessorParts(left, member, locals);
+    const value = unary ? { type: 'f64', ir: numberIr('f64', '1') } : owned(expression(node.right, locals), node.right);
+    const next = '__tsr_next' + chainCount++;
+    const stored = LOGICAL.has(op) ? coerce(value, type, node) : compoundValue(type, op, read, value, unary ? node : node.right);
+    const assigned = { kind: 'bind', name: next, value: stored,
+      effects: [set({ type, ir: { kind: 'variable', name: next } }, node)], then: { kind: 'variable', name: next } };
+    if (LOGICAL.has(op)) {
+      const test = logicalCondition(LOGICAL.get(op), { type, ir: read }, left);
+      const ir = nest(bound, constantOf(test) === false ? read : constantOf(test) === true ? assigned
+        : { kind: 'conditional', test, yes: assigned, no: read });
+      const result = valueType(checker.getTypeAtLocation(node));
+      if (result === type) return { type, ir };
+      if (definedOf(type) === result) return { type: result, ir: { kind: 'unwrap', value: ir } };
+      fail(node, 'a logical assignment of this property as a value is unsupported; assign it in a statement first');
+    }
+    const previous = ts.isPostfixUnaryExpression(node);
+    return { type, ir: nest(bound, previous ? { kind: 'bind', name: next, value: stored,
+      effects: [set({ type, ir: { kind: 'variable', name: next } }, node)], then: read } : assigned) };
   }
 
   // `this.items.push(x)`, `this.map.set(k, v)`, `this.set.add(v)`, `.delete(k)`, `.clear()`.
