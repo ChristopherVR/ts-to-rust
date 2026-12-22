@@ -4166,7 +4166,9 @@ impl<'m> Emitter<'m> {
                 (
                     format!("let mut {out}: {array} = ::std::vec::Vec::new();"),
                     array,
-                    Box::new(move |value: &str, _: &str| format!("({value}).flatten_into(&mut {out});")),
+                    Box::new(move |value: &str, _: &str| {
+                        format!("({value}).flatten_into(&mut {out});")
+                    }),
                 )
             }
             CallbackOp::FlatMap => {

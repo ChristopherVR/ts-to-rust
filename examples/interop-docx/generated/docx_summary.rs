@@ -40751,6 +40751,15 @@ pub mod __tsr_dyn {
             Self::slots(items.into_iter().map(Some).collect())
         }
 
+        /// Appends what `flatMap` takes from one callback result: an array's elements (not
+        /// its holes), or the value itself.
+        pub fn flatten_into(self, out: &mut Vec<Value>) {
+            match &self {
+                Self::Array(array) => out.extend(read(&array.slots).iter().flatten().cloned()),
+                _ => out.push(self),
+            }
+        }
+
         /// The copy `structuredClone` makes: new arrays and objects, sharing and cycling as
         /// the original's do, without symbol keys. `copies` holds those already made.
         pub fn structured_clone(&self, copies: &mut ::std::collections::HashMap<usize, Value>) -> Self {
