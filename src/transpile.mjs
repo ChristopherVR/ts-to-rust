@@ -13559,6 +13559,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const mapParts = mapOf(unshared(safeValueType(checker.getContextualType(node.parent) ?? typeAt(node.parent))));
       if (mapParts) callType = arrayOf(tupleFromFields([{ name: '_0', type: mapParts[0] }, { name: '_1', type: mapParts[1] }]));
     }
+    // A guard to the rejected or fulfilled `Promise.allSettled` results keeps the results as they are.
+    if (!callType && settledTypes.has(element) && ['filter', 'find', 'findlast'].includes(op)) {
+      callType = op === 'filter' ? arrayOf(element) : optionalOf(element);
+    }
     // `find` of an array of function values gives one of its values (owned, as the array holds them).
     if ((op === 'find' || op === 'findlast') && funcOf(element) && callType && toFunc(callType) === optionalOf(element)) {
       callType = optionalOf(element);
@@ -13912,8 +13916,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // The `any` element of a dynamic array (`any[]`) is a dynamic value, and one TypeScript
       // types as a record or array is a view of it (see `dynamic.view`).
       const paramStatic = valueType(paramType);
+      // (A guard types the settled results it keeps as one of their two variants.)
       const declared = type === DYN && (paramType.flags & ts.TypeFlags.Any || !paramStatic || dynamic.viewable(paramStatic))
-        ? DYN : paramStatic;
+        ? DYN : !paramStatic && settledTypes.has(type) && settledVariant(paramType) ? type : paramStatic;
       // A Uint8Array parameter spells a borrowed view; the element of an array of owned bytes is one.
       const borrows = declared === 'bytes' && type === 'typed<u8>' || declared === 'dataview' && type === 'typed<view>'
         || owner === 'FormData' && role === 'element' && type === 'text'
@@ -23369,7 +23374,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       else if ((ts.isAsExpression(current) || ts.isTypeAssertionExpression(current))
           && valueType(checker.getTypeAtLocation(current)) === 'error') current = current.expression;
       else return ts.isPropertyAccessExpression(current) && ['cause', 'error', 'suppressed'].includes(current.name.text)
-        || settledReason(current) || reasonLocal(current, locals)?.reason ? current : stripParens(node);
+        || settledReason(current) || reasonLocal(current, locals)?.reason
+        // (An assertion of a value that is an Error already.)
+        || reasonLocal(current, locals) && valueType(checker.getTypeAtLocation(current)) === 'error' ? current : stripParens(node);
     }
   }
 
