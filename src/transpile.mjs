@@ -5545,10 +5545,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return subst;
   }
 
+  const neverBound = new WeakSet();
   function bindTypes(declared, actual, subst) {
     const F = ts.TypeFlags;
     if (!declared || !actual) return;
     if (declared.flags & F.TypeParameter) {
+      // (A function that only throws: no value of `never` exists, see `instantiate`.)
+      if (actual.flags & F.Never) neverBound.add(declared);
       // (A Uint8Array is owned bytes in generic code, borrowed or not here.)
       const type = heldMember(valueType(actual));
       if (!type) return;
@@ -5669,6 +5672,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
     for (const parameter of implementation.typeParameters ?? []) {
       const type = checker.getTypeAtLocation(parameter);
+      // `T` given only as `never` (`retry(async () => { throw ... })`) is compiled as `void`:
+      // the code after a value of it never runs.
+      if (!subst.has(type) && neverBound.has(type)) subst.set(type, 'void');
       if (!subst.has(type)) fail(node, 'cannot infer a supported type for ' + parameter.name.text);
     }
     return instanceOf(fn, subst, unknownTypes, node);
@@ -23315,7 +23321,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (ts.isNonNullExpression(current)) current = current.expression;
       else if ((ts.isAsExpression(current) || ts.isTypeAssertionExpression(current))
           && valueType(checker.getTypeAtLocation(current)) === 'error') current = current.expression;
-      else return ts.isPropertyAccessExpression(current) && ['cause', 'error', 'suppressed'].includes(current.name.text)
+      else return ts.isPropertyAccessExpression(current) && (['cause', 'error', 'suppressed'].includes(current.name.text)
+          // `(result.reason as Error).message` of an allSettled result.
+          || current.name.text === 'reason' && libraryResult(typeAt(current.expression), 'PromiseRejectedResult'))
         || reasonLocal(current, locals)?.reason ? current : stripParens(node);
     }
   }

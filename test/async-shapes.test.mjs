@@ -61,3 +61,54 @@ export function run(): number { return sum(1, 2); }`, /annotate the arrow parame
 const show: F = (value: string | number) => String(value);
 export function run(): string { return show(1); }`, /annotate the arrow parameters and return type directly/u],
 ]));
+
+test('function values passed to then, asserted settled reasons and never-returning work match Node', t => matchesNode(t, `
+class Boom extends Error {}
+class Queue {
+  private tail: Promise<void> = Promise.resolve();
+  log: string[] = [];
+  run<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.tail.then(task);
+    this.tail = result.then(() => {}, () => {});
+    return result;
+  }
+}
+function tagged(tag: string): (v: string) => void { return v => console.log(tag, v); }
+async function retry<T>(fn: () => Promise<T>, times: number): Promise<T> {
+  let last: unknown;
+  for (let i = 0; i < times; i++) {
+    try { return await fn(); } catch (error) { last = error; console.log('attempt', i + 1); }
+  }
+  throw last;
+}
+export async function run(): Promise<string> {
+  const q = new Queue();
+  const a = q.run(async () => { q.log.push('a'); return 1; });
+  const b = q.run(async () => { q.log.push('b'); return 2; });
+  const out: string[] = [String(await a), String(await b), q.log.join()];
+  const log = tagged('>');
+  await Promise.resolve('x').then(log);
+  await Promise.reject(new Error('boom')).catch(console.error);
+  await Promise.resolve(5).then(console.log);
+  const results = await Promise.allSettled([Promise.resolve(1), Promise.reject(new Error('nope')), Promise.reject(new Boom('bad'))]);
+  for (const r of results) {
+    if (r.status === 'fulfilled') out.push('ok ' + r.value);
+    else out.push('failed ' + (r.reason as Error).message);
+  }
+  for (const r of results) {
+    if (r.status === 'rejected') {
+      const reason = r.reason;
+      out.push(reason instanceof Error ? reason.message : String(reason));
+      out.push(String(reason instanceof Boom) + String((r.reason as Error).name));
+    }
+  }
+  out.push(String(await retry(async () => 5, 2)));
+  try {
+    await retry(async () => { throw new Error('missing'); }, 2);
+  } catch (error) {
+    out.push(error instanceof Error ? error.message : String(error));
+  }
+  await retry(async () => {}, 1);
+  return out.join('|');
+}
+`));
