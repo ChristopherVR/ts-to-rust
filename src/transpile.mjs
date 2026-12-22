@@ -15,6 +15,7 @@ import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOpt
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { findEarlyUses } from './early-uses.mjs';
 import { checkStackReads } from './error-stack.mjs';
+import { constructedName, namesConstructor, prototypeReset, stackCapture } from './error-constructors.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
@@ -6804,6 +6805,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const selected = selectedImport(node, member, locals);
       if (selected) return node === member && readsCollection(node) ? readShared(selected, node) : selected;
     }
+    if (ctorState && constructedName(node)) return { type: 'text', ir: textLiteral(className_(ctorState.info, node)) };
     const special = caughtSpecial(node, locals);
     if (special) return special;
     const instanceRead = caughtInstanceRead(node, locals);
@@ -17911,6 +17913,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         ?? ((declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null) ? 'null' : 'undefined');
       return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then }, right: literal(word) };
     }
+    // An object of a class extending Error converts as the Error it is.
+    if (errorRoot && value.type === `class<${errorRoot.name}>` && value.ir?.kind !== 'caughtobject') {
+      return toText({ type: 'error', ir: { kind: 'errorobject', value: value.ir } }, node, empty);
+    }
+    if (errorRoot && definedOf(value.type) === `class<${errorRoot.name}>`) {
+      return toText({ type: optionalOf('error'), ir: coerce(value, optionalOf('error'), node) }, node, empty);
+    }
     if (value.type === 'error' || value.type === 'caught'
         || value.ir?.kind === 'caughtobject' && errorRoot && classOf(value.type) === errorRoot.name) {
       if (instanceReasons?.has(FUNCTION_REASONS) && value.ir?.kind !== 'caughtobject') {
@@ -22244,7 +22253,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const data = reason => ({ kind: 'errorpart', value: reason, part: 'data' });
     // A value typed as a built-in Error (`new TypeError()`, a narrowed catch binding).
     function errorTyped(target) {
-      if (safeValueType(typeAt(target)) !== 'error') return undefined;
+      const type = safeValueType(typeAt(target));
+      if (errorRoot && type === `class<${errorRoot.name}>`) return { kind: 'errorobject', value: expression(target, locals).ir };
+      if (type !== 'error') return undefined;
       const held = rejectionReason(target, locals);
       if (held) return held;
       const value = expression(target, locals);
@@ -27998,6 +28009,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         for (const { pattern, entry } of unpackedCtor) body.push(...destructure(pattern, entry, undefined, locals));
       }
       constructLevel(info, args, [], info.node, body, locals);
+      if (ctorState.prototype && ctorState.prototype.target !== info) {
+        fail(ctorState.prototype.statement, 'Object.setPrototypeOf that leaves an object of a subclass with a base class\'s'
+          + ' prototype is unsupported (its class would change); use new.target.prototype');
+      }
       if (!ctorState.allocated) allocate(body, info.ctor ?? info.node, true);
       body.push({ kind: 'return', value: { kind: 'variable', name: 'this' } });
     } finally {
@@ -28076,7 +28091,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         });
       }
       currentFunction = ctor;
-      const statements = [...ctor.body.statements];
+      // Statements that change nothing compiled code can observe (src/error-constructors.mjs);
+      // the class the prototype is left with must be the one constructed.
+      const statements = [...ctor.body.statements].filter(statement => {
+        const reset = prototypeReset(statement);
+        if (!reset) return !stackCapture(statement);
+        const target = reset === 'new.target' ? ctorState.info : classBySymbol.get(targetSymbol(reset));
+        if (!target) fail(statement, 'Object.setPrototypeOf is only supported with the prototype of a class of the program');
+        ctorState.prototype = { target, statement };
+        return false;
+      });
       const isSuper = statement => ts.isExpressionStatement(statement) && ts.isCallExpression(stripParens(statement.expression))
         && stripParens(statement.expression).expression.kind === K.SuperKeyword;
       const superIndex = statements.findIndex(isSuper);
@@ -28179,6 +28203,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         let use = node;
         while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
         const access = use.parent;
+        if (access.expression === use && namesConstructor(access)) return;
         const member = namedAccess(access) && access.expression === use && !q(access) && memberAt(access, true);
         if (!member || member.kind !== 'field') escapes = true;
         return;

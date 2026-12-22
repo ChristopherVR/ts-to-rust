@@ -195,13 +195,6 @@ export function f(): string {
 class Dog { name = 'rex'; }
 function kennel() { return new Dog(); }
 export function f(): string { console.log([kennel(), Dog]); return ''; }`, /a union of a class value and other values is unsupported/u],
-    ['a write of an Error\'s message, which a copy of it would not see', `
-export function f(): string {
-  const a = new Error('x');
-  const b = a;
-  b.message = 'y';
-  return a.message;
-}`, /writing an Error's message is unsupported/u],
     ['map whose callback changes the array it maps', `
 export function f(): string {
   const xs = [1, 2, 3];

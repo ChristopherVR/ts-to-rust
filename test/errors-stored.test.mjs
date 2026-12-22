@@ -219,6 +219,12 @@ export function classes(): string {
   }
   return out;
 }
+export function copies(): string {
+  const a = new Error('x');
+  const b = a;
+  b.message = 'y';
+  return a.message;
+}
 export function constructors(): string {
   const t = new TypeError('tt');
   const errs: Error[] = [new AppError('a'), t];
@@ -228,7 +234,7 @@ export function constructors(): string {
   }
   return out;
 }
-`, ['builtIn', 'classes', 'constructors']);
+`, ['builtIn', 'classes', 'copies', 'constructors']);
 });
 
 test('an Error write that may reach a value that is not an Error fails at conversion', t => rejects(t, [
@@ -237,4 +243,56 @@ export function g(op: () => number): string {
   try { op(); } catch (e) { (e as Error).message = 'x'; return String(e); }
   return '';
 }`, /may not be an Error/u],
+]));
+
+test('custom error class boilerplate', async t => {
+  await compareStrings(t, `
+/// <reference path="./globals.d.ts" />
+class Base extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = this.constructor.name;
+    Error.captureStackTrace?.(this, this.constructor);
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+class NotFound extends Base {}
+class Timeout extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = new.target.name;
+  }
+}
+// (A class naming itself is renamed by esbuild, which builds Node's side: no \`name\` of it here.)
+class Leaf extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'Leaf';
+    Object.setPrototypeOf(this, Leaf.prototype);
+  }
+}
+function show(e: Error): string { return String(e); }
+export function names(): string {
+  const a = new NotFound('x');
+  const b = new Leaf('y');
+  return a.name + a.message + String(a) + a.constructor.name + b.name + (a instanceof NotFound) + (a instanceof Base)
+    + (b instanceof Leaf) + new Timeout('t').name + String(new Timeout('u'));
+}
+export function conversions(): string {
+  const a = new NotFound('n');
+  const list = [new Leaf('l')];
+  const missing: Leaf | undefined = list.length > 5 ? list[0] : undefined;
+  const present: Leaf | undefined = list[0];
+  return String(a) + \`\${a}\` + 'v:' + a + show(a) + String(list[0]) + list.map(String).join() + String(missing) + String(present);
+}
+`, ['names', 'conversions'], {
+    'globals.d.ts': 'interface ErrorConstructor { captureStackTrace?(target: object, constructorOpt?: Function): void }\n',
+  });
+});
+
+test('a prototype reset that would change the class of an object fails at conversion', t => rejects(t, [
+  ['a base class prototype', `
+class Base extends Error { constructor(m: string) { super(m); Object.setPrototypeOf(this, Base.prototype); } }
+class Sub extends Base {}
+export function g(): string { return String(new Sub('x') instanceof Sub); }`, /would change/u],
 ]));
