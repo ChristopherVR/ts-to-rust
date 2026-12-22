@@ -65,7 +65,16 @@ function rewriteInnermost(program, entry, host, errorsOf) {
     const contextual = checker.getContextualType(literal);
     const type = checker.getNonNullableType(contextual ?? checker.getTypeAtLocation(literal));
     if (type.isUnion()) continue;
-    const annotation = checker.typeToString(type, literal, ts.TypeFormatFlags.NoTruncation);
+    let annotation = checker.typeToString(type, literal, ts.TypeFormatFlags.NoTruncation);
+    const named = !contextual && selfReturning(checker, literal, type, `__tsrShape${count}`);
+    if (named) {
+      // The type has no name to refer to itself by: an interface before the statement gives it
+      // one.
+      const statement = ts.findAncestor(literal, node => ts.isStatement(node));
+      if (!edits.has(file)) edits.set(file, []);
+      edits.get(file).push({ start: statement.getStart(file), end: statement.getStart(file), text: named.text });
+      annotation = named.name;
+    }
     let self;
     do self = `__tsrSelf${count++}`; while (file.identifiers?.has(self));
     const text = written(file, methods, self);
@@ -99,6 +108,37 @@ function ownThis(method) {
   for (const parameter of method.parameters) scan(parameter);
   if (method.body) scan(method.body);
   return found;
+}
+
+// An interface naming the type of a literal whose methods return the literal (`return this`).
+function selfReturning(checker, literal, type, name) {
+  const itself = member => member && type.symbol && member.symbol === type.symbol;
+  let found = false;
+  const members = [];
+  for (const property of checker.getPropertiesOfType(type)) {
+    if (!/^[A-Za-z_$][\w$]*$/u.test(property.name)) return undefined;
+    const held = checker.getTypeOfSymbolAtLocation(property, literal);
+    const signature = held.getCallSignatures()[0];
+    const format = value => itself(value) ? name
+      : checker.typeToString(value, literal, ts.TypeFormatFlags.NoTruncation);
+    if (signature && !signature.typeParameters && itself(signature.getReturnType())) {
+      found = true;
+      const parameters = signature.parameters.map(parameter => {
+        const declaration = parameter.valueDeclaration;
+        if (!declaration || !ts.isIdentifier(declaration.name) || declaration.dotDotDotToken) return undefined;
+        const optional = declaration.questionToken || declaration.initializer ? '?' : '';
+        return `${declaration.name.text}${optional}: ${format(checker.getTypeOfSymbolAtLocation(parameter, literal))}`;
+      });
+      if (parameters.some(item => item === undefined)) return undefined;
+      members.push(`${property.name}(${parameters.join(', ')}): ${name};`);
+    } else {
+      const text = format(held);
+      // (A type too deep to write out, as one reaching the literal another way is.)
+      if (/\bany\b/u.test(text)) return undefined;
+      members.push(`${property.name}: ${text};`);
+    }
+  }
+  return found ? { name, text: `interface ${name} { ${members.join(' ')} } ` } : undefined;
 }
 
 // The literal's methods that use `this`, when every member using it can be rewritten.

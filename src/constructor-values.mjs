@@ -969,7 +969,18 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     }
     if (keyedRegistryNews.has(node)) {
       const { expression: receiver, argumentExpression: key } = ts.skipParentheses(node.expression);
-      if (!isPure(receiver) || !isPure(key)) fail(node, 'constructing the class a varying key chooses needs a variable or a property of one for the object and the key (hold the key in a const)');
+      // A key a call makes is read once, before the arguments: the parameter of a function.
+      const once = !isPure(key);
+      const suspends = child => ts.isAwaitExpression(child) || ts.isYieldExpression(child)
+        || !ts.isFunctionLike(child) && Boolean(ts.forEachChild(child, suspends));
+      // (The object is then read after that call, so no assignment may replace it.)
+      let holder = ts.skipParentheses(receiver);
+      while (ts.isPropertyAccessExpression(holder)) holder = ts.skipParentheses(holder.expression);
+      const fixed = ts.isIdentifier(holder)
+        && Boolean(checker.getSymbolAtLocation(holder)?.valueDeclaration?.parent?.flags & ts.NodeFlags.Const);
+      if (!isPure(receiver) || once && (!fixed || (node.arguments ?? []).some(suspends))) {
+        fail(node, 'constructing the class a varying key chooses needs a variable or a property of one for the object and the key (hold the key in a const)');
+      }
       const given = node.arguments ?? [];
       const args = given.map(emit);
       const object = emit(receiver);
@@ -990,8 +1001,10 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
       // not be one: JavaScript evaluates the arguments, then finds no constructor.
       const effects = given.map((argument, index) => isPure(argument) ? undefined : args[index]).filter(Boolean);
       if (given.some(ts.isSpreadElement)) fail(node, 'spreading arguments into the class a varying key chooses is unsupported');
-      return `(${branches.map(({ name, text }) => `${emit(key)} === ${JSON.stringify(name)} ? ${text} : `).join('')}${noConstructor(file, effects.length)}(${
+      const tested = once ? '__tsrKey' : emit(key);
+      const chosen = `(${branches.map(({ name, text }) => `${tested} === ${JSON.stringify(name)} ? ${text} : `).join('')}${noConstructor(file, effects.length)}(${
         [JSON.stringify(calleeText(node.expression)), ...effects].join(', ')}))`;
+      return once ? `((__tsrKey: string) => ${chosen})(${emit(key)})` : chosen;
     }
     if (ts.isNewExpression(node)) {
       const generic = genericRead(node.expression);

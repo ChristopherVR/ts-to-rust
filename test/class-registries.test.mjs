@@ -136,7 +136,13 @@ function uncheckedField(item: { kind: string }): string {
   try { const made = new registry[item.kind as keyof typeof registry](); return made.hi(); } catch (error) { return String(error); }
 }
 export function missing(): string { log = ''; return [unchecked('P'), unchecked('nope'), unchecked('toString'), log, uncheckedField({ kind: 'Cat' })].join(); }
-`, ['parameter', 'fields', 'elements', 'typeParameter', 'order2', 'missing']));
+function choose(key: 'P' | 'Q'): 'P' | 'Q' { log += 'k' + key; return key; }
+export function called(): string {
+  log = '';
+  const made = [new pair[choose('Q')](arg(1)).show(), new pair[choose('P')](arg(2), 'z').show()];
+  return made.join() + log;
+}
+`, ['parameter', 'fields', 'elements', 'typeParameter', 'order2', 'missing', 'called']));
 
 test('generic classes in an object', t => compareStrings(t, `${CLASSES}${BOX}
 import { crates } from './crates';
@@ -234,22 +240,25 @@ export function before(): string { return early; }
 export function after(): string { return attempt(); }
 `, ['before', 'after']));
 
+test('registries another name or function changes', t => compareStrings(t, `${CLASSES}
+const registry = { M };
+const other = registry;
+export function alias(): string { const first = new registry.M().hi(); other.M = Sub; return first + new registry.M().hi() + (registry === other) + (new registry.M() instanceof Sub); }
+const outer = { inner: { M } };
+export function inner(): string { const old = outer.inner; outer.inner = { M: Sub }; return new outer.inner.M().hi() + new old.M().hi() + outer.inner.M.name; }
+const listed = { M };
+export function keys(): string { listed.M = Sub; return Object.keys(listed).join() + new listed.M().hi() + listed.M.made; }
+const passed = { M };
+function swap(r: { M: typeof M }): void { r.M = Sub; }
+export function pass(): string { swap(passed); return new passed.M().hi() + passed.M.make().hi() + M.made; }
+`, ['alias', 'inner', 'keys', 'pass']));
+
 test('registries that stay conversion errors', t => rejects(t, [
   ['a property assigned an unrelated class', `class Like { x = 4; static made = 0; static make(): M { return new M(); } hi(): string { return 'like'; } }
 const registry = { M };
 export function f(): string { registry.M = Like; return new registry.M().hi(); }`, /Like is not M or a class extending it/u],
-  ['an alias assigned', `const registry = { M };
-const other = registry;
-export function f(): string { other.M = Sub; return new registry.M().hi(); }`, /holds an object whose fields change/u],
-  ['an inner object replaced', `const registry = { inner: { M } };
-export function f(): string { registry.inner = { M: Sub }; return new registry.inner.M().hi(); }`, /holds an object whose fields change/u],
-  ['a written registry whose keys are listed', `const registry = { M };
-export function f(): string { registry.M = Sub; return Object.keys(registry).join() + new registry.M().hi(); }`, /holds an object whose fields change/u],
   ['Object.assign', `const registry = { M };
 export function f(): string { Object.assign(registry, { M: Sub }); return new registry.M().hi(); }`, /unsupported call.*Object\.assign/u],
-  ['passed to a function assigning it', `const registry = { M };
-function swap(r: { M: typeof M }): void { r.M = Sub; }
-export function f(): string { swap(registry); return new registry.M().hi(); }`, /module data registry holds an object whose fields change/u],
   ['passed as any', `const registry = { M };
 function swap(r: any): void { r.M = Sub; }
 export function f(): string { swap(registry); return new registry.M().hi(); }`, /unsupported parameter type: any/u],
@@ -269,9 +278,6 @@ export function f(): string { const B = registry.Box; return String(new B(4).v) 
   ['a generic class a key may choose', `${BOX}const registry = { Box, B: Box };
 export function f(): string { let s = ''; for (const k of ['Box', 'B'] as const) s += new registry[k]<number>(4).v; return s; }`,
     /where it may be the generic class Box/u],
-  ['a key a call makes', `const registry = { M, Sub };
-function pick(): 'M' | 'Sub' { return 'M'; }
-export function f(): string { return new registry[pick()]().hi(); }`, /hold the key in a const/u],
   ['a literal made by the module before its class', `const registry = make();
 function make() { return { Late }; }
 class Late { hi(): string { return 'late'; } }
