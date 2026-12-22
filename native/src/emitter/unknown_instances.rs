@@ -57,7 +57,9 @@ impl Emitter<'_> {
             let test = self.instance_test(&root, &class)?;
             return Ok((
                 Scalar::Bool,
-                held(&format!("{object}.is_some_and(|object| object.with({test}))")),
+                held(&format!(
+                    "{object}.is_some_and(|object| object.with({test}))"
+                )),
             ));
         }
         Ok((

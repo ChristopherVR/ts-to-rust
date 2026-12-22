@@ -1569,9 +1569,7 @@ impl<'m> Emitter<'m> {
                             "an external failure parameter must be a required never-returning callback",
                         );
                     }
-                    if param.default.is_some()
-                        && Scalar::optional(param.ty).is_none()
-                    {
+                    if param.default.is_some() && Scalar::optional(param.ty).is_none() {
                         return invalid("a defaulted parameter has the defined type");
                     }
                 }
