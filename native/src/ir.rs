@@ -826,6 +826,17 @@ pub(crate) enum DynOp {
     /// `value[key]()` where the property is not a function (`[value, key]`, `name`: the
     /// callee as V8 prints it): the `TypeError` JavaScript throws.
     CallMissing,
+    /// The receiver of a method call on an `any` value, tested for having the method (`name`:
+    /// the method, then on a second line the callee as V8 prints it): an array, a string, a
+    /// number, or an array or string.
+    ExpectArray,
+    /// `a + b`, `a < b` (`name`: the operator) and ToNumber of a dynamic value's arithmetic.
+    Add,
+    Compare,
+    Numeric,
+    ExpectText,
+    ExpectNumber,
+    ExpectSequence,
     /// The elements of a `dyn` array as an array of `dyn` values, for the array methods that
     /// read it.
     Snapshot,

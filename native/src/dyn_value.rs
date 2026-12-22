@@ -1453,6 +1453,43 @@ pub mod __tsr_dyn {
             Ok(Self::slots(slots.splice(start..start + count, insert).collect()))
         }
 
+        /// The receiver of `receiver.method(...)` of an `any` value: `self` when `fits` (it has
+        /// the method), else the `TypeError` JavaScript throws.
+        fn expect_method(&self, fits: bool, method: &str, callee: Option<&str>) -> Result<(), Thrown> {
+            match self {
+                _ if fits => Ok(()),
+                Self::Undefined | Self::Null => Err(type_error(units(&::std::format!(
+                    "Cannot read properties of {} (reading '{method}')",
+                    empty_name(self)
+                )))),
+                // Its class may have a method of this name, which is not called from here.
+                Self::Host(_) => panic!("calling {method} on an object of the program through `any` is unsupported"),
+                _ => Err(not_function(callee)),
+            }
+        }
+
+        pub fn expect_array(&self, method: &str, callee: Option<&str>) -> Result<Value, Thrown> {
+            self.expect_method(matches!(self, Self::Array(_)), method, callee)?;
+            Ok(self.clone())
+        }
+
+        pub fn expect_sequence(&self, method: &str, callee: Option<&str>) -> Result<Value, Thrown> {
+            self.expect_method(matches!(self, Self::Array(_) | Self::Text(_)), method, callee)?;
+            Ok(self.clone())
+        }
+
+        pub fn expect_text(&self, method: &str, callee: Option<&str>) -> Result<Vec<u16>, Thrown> {
+            self.expect_method(matches!(self, Self::Text(_)), method, callee)?;
+            let Self::Text(text) = self else { unreachable!("tested above") };
+            Ok(text.clone())
+        }
+
+        pub fn expect_number(&self, method: &str, callee: Option<&str>) -> Result<f64, Thrown> {
+            self.expect_method(matches!(self, Self::Number(_)), method, callee)?;
+            let Self::Number(number) = self else { unreachable!("tested above") };
+            Ok(*number)
+        }
+
         /// The elements of an array (TypeScript proved it one), holes read as `undefined`.
         pub fn snapshot(&self) -> Vec<Value> {
             read(self.elements())
@@ -1504,6 +1541,19 @@ pub mod __tsr_dyn {
             }
         }
 
+        /// A position of a string search: `from` truncated and clamped to `0..=length`.
+        fn clamped(from: f64, length: usize) -> usize {
+            if from.is_nan() || from <= 0.0 {
+                0
+            } else {
+                (from.trunc().min(usize::MAX as f64) as usize).min(length)
+            }
+        }
+
+        fn find_text(text: &[u16], search: &[u16], start: usize) -> Option<usize> {
+            (start..=text.len()).find(|&at| text[at..].starts_with(search))
+        }
+
         /// `array.join(separator)` (`,` when `separator` is `None`).
         pub fn join(&self, separator: Option<&[u16]>) -> Result<Vec<u16>, Thrown> {
             let mut out = Vec::new();
@@ -1538,6 +1588,11 @@ pub mod __tsr_dyn {
 
         /// `array.indexOf(value, from)` (strict equality; holes are skipped).
         pub fn index_of(&self, value: &Value, from: Option<f64>) -> f64 {
+            if let Self::Text(text) = self {
+                let search = uncaught(value.to_text());
+                let start = from.map_or(0, |from| Self::clamped(from, text.len()));
+                return Self::find_text(text, &search, start).map_or(-1.0, |at| at as f64);
+            }
             let items = read(self.elements());
             let start = from.map_or(0, |from| Self::relative(from, items.len()));
             items[start..]
@@ -1548,6 +1603,17 @@ pub mod __tsr_dyn {
 
         /// `array.lastIndexOf(value, from)` (strict equality; holes are skipped).
         pub fn last_index_of(&self, value: &Value, from: Option<f64>) -> f64 {
+            if let Self::Text(text) = self {
+                let search = uncaught(value.to_text());
+                let Some(last) = text.len().checked_sub(search.len()) else {
+                    return -1.0;
+                };
+                let end = from.filter(|from| !from.is_nan()).map_or(last, |from| Self::clamped(from, last));
+                return (0..=end)
+                    .rev()
+                    .find(|&at| text[at..].starts_with(&search))
+                    .map_or(-1.0, |at| at as f64);
+            }
             let items = read(self.elements());
             let length = items.len();
             let end = match from {
@@ -1574,6 +1640,11 @@ pub mod __tsr_dyn {
         /// `array.includes(value, from)` (SameValueZero: `NaN` finds `NaN`; a hole is
         /// `undefined`).
         pub fn includes(&self, value: &Value, from: Option<f64>) -> bool {
+            if let Self::Text(text) = self {
+                let search = uncaught(value.to_text());
+                let start = from.map_or(0, |from| Self::clamped(from, text.len()));
+                return Self::find_text(text, &search, start).is_some();
+            }
             let items = read(self.elements());
             let start = from.map_or(0, |from| Self::relative(from, items.len()));
             items[start..].iter().any(|item| match (item.as_ref().unwrap_or(&Value::Undefined), value) {
@@ -1584,6 +1655,11 @@ pub mod __tsr_dyn {
 
         /// `array.slice(start, end)`: a new array (holes stay holes).
         pub fn slice(&self, start: Option<f64>, end: Option<f64>) -> Value {
+            if let Self::Text(text) = self {
+                let start = start.map_or(0, |start| Self::relative(start, text.len()));
+                let end = end.map_or(text.len(), |end| Self::relative(end, text.len())).max(start);
+                return Value::Text(text[start..end].to_vec());
+            }
             let items = read(self.elements());
             let length = items.len();
             let start = start.map_or(0, |start| Self::relative(start, length));
@@ -1593,6 +1669,14 @@ pub mod __tsr_dyn {
 
         /// `array.at(index)`.
         pub fn at(&self, index: f64) -> Value {
+            if let Self::Text(text) = self {
+                let index = if index.is_nan() { 0.0 } else { index.trunc() };
+                let at = if index < 0.0 { text.len() as f64 + index } else { index };
+                if at < 0.0 || at >= text.len() as f64 {
+                    return Value::Undefined;
+                }
+                return Value::Text(::std::vec![text[at as usize]]);
+            }
             let items = read(self.elements());
             let index = if index.is_nan() { 0.0 } else { index.trunc() };
             let at = if index < 0.0 { items.len() as f64 + index } else { index };
@@ -1606,6 +1690,13 @@ pub mod __tsr_dyn {
         /// `array.concat(...items)`: a new array; array arguments are spread one level (holes
         /// stay holes).
         pub fn concat(&self, others: Vec<Value>) -> Value {
+            if let Self::Text(text) = self {
+                let mut text = text.clone();
+                for other in &others {
+                    text.extend(uncaught(other.to_text()));
+                }
+                return Value::Text(text);
+            }
             let mut items: Vec<Option<Value>> = read(self.elements()).clone();
             for other in others {
                 match &other {
@@ -1703,6 +1794,57 @@ pub mod __tsr_dyn {
                 _ => out.extend(self.primitive_text()),
             }
             Ok(())
+        }
+
+        /// ToPrimitive of an operand: with the `number` hint (a comparison, arithmetic) a
+        /// Date is its time, and otherwise it and every other object are their text.
+        fn primitive(&self, number: bool) -> Result<Value, Thrown> {
+            Ok(match self {
+                Self::Undefined | Self::Null | Self::Bool(_) | Self::Number(_) | Self::Text(_) => self.clone(),
+                Self::Reason(_) if self.type_of() == "symbol" => self.clone(),
+                Self::Reason(_) if self.type_of() == "bigint" => {
+                    panic!("arithmetic on a bigint held by a dynamic value is unsupported")
+                }
+                Self::Host(object) if number && object.constructor() == "Date" => Self::Number(object.number()),
+                _ => Self::Text(self.to_text()?),
+            })
+        }
+
+        /// `a + b`: the texts joined when either operand is a string, else the sum.
+        pub fn add(&self, other: &Value) -> Result<Value, Thrown> {
+            let (left, right) = (self.primitive(false)?, other.primitive(false)?);
+            if matches!(left, Self::Text(_)) || matches!(right, Self::Text(_)) {
+                let mut text = Vec::new();
+                for part in [&left, &right] {
+                    if part.type_of() == "symbol" {
+                        return Err(type_error(units("Cannot convert a Symbol value to a string")));
+                    }
+                    text.extend(part.to_text()?);
+                }
+                return Ok(Self::Text(text));
+            }
+            Ok(Self::Number(left.to_number()? + right.to_number()?))
+        }
+
+        /// ToNumber of an arithmetic operand.
+        pub fn numeric(&self) -> Result<f64, Thrown> {
+            self.primitive(true)?.to_number()
+        }
+
+        /// `a < b` and the other relational operators: two strings by code units, anything
+        /// else as numbers.
+        pub fn compare(&self, other: &Value, operator: &str) -> Result<bool, Thrown> {
+            let (left, right) = (self.primitive(true)?, other.primitive(true)?);
+            let order = match (&left, &right) {
+                (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
+                _ => left.to_number()?.partial_cmp(&right.to_number()?),
+            };
+            Ok(order.is_some_and(|order| match operator {
+                "<" => order.is_lt(),
+                "<=" => order.is_le(),
+                ">" => order.is_gt(),
+                _ => order.is_ge(),
+            }))
         }
 
         /// `Number(value)`.

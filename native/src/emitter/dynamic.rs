@@ -25,6 +25,13 @@ pub(super) fn throws(op: DynOp) -> bool {
             | D::CallMissing
             | D::Keys
             | D::Iterate
+            | D::ExpectArray
+            | D::ExpectText
+            | D::ExpectNumber
+            | D::ExpectSequence
+            | D::Add
+            | D::Compare
+            | D::Numeric
             | D::LooseEquals
             | D::Fill
             | D::CopyWithin
@@ -155,7 +162,8 @@ impl Emitter<'_> {
             D::Array | D::Object => 0..=usize::MAX,
             D::Concat => 1..=usize::MAX,
             D::Box | D::Join => 1..=2,
-            D::IsHost => 1..=1,
+            D::IsHost | D::Numeric => 1..=1,
+            D::Add | D::Compare => 2..=2,
             D::IndexOf | D::LastIndexOf | D::Includes => 2..=3,
             D::Slice => 1..=3,
             D::Parse => 1..=2,
@@ -424,6 +432,49 @@ impl Emitter<'_> {
                     value,
                     format!("{target}.concat(::std::vec![{}])", items.join(", ")),
                 )
+            }
+            D::ExpectArray | D::ExpectText | D::ExpectNumber | D::ExpectSequence => {
+                let Some(name) = name else {
+                    return invalid("a method test needs the method's name");
+                };
+                let (method, callee) = match name.split_once('\n') {
+                    Some((method, callee)) => (method, Some(callee)),
+                    None => (name, None),
+                };
+                let (kind, result) = match op {
+                    D::ExpectArray => ("array", value),
+                    D::ExpectSequence => ("sequence", value),
+                    D::ExpectText => ("text", Scalar::Text),
+                    _ => ("number", Scalar::F64),
+                };
+                let call = self.dyn_throwing(
+                    format!(
+                        "{}.expect_{kind}({method:?}, {})",
+                        receiver()?,
+                        Self::callee_text(callee)
+                    ),
+                    propagate,
+                );
+                (result, call)
+            }
+            D::Add => {
+                let target = receiver()?;
+                let other = self.dyn_value(&args[1], scope)?;
+                let call = format!("{target}.add(&{other})");
+                (value, self.dyn_throwing(call, propagate))
+            }
+            D::Compare => {
+                let Some(name) = name else {
+                    return invalid("a comparison needs its operator");
+                };
+                let target = receiver()?;
+                let other = self.dyn_value(&args[1], scope)?;
+                let call = format!("{target}.compare(&{other}, {name:?})");
+                (Scalar::Bool, self.dyn_throwing(call, propagate))
+            }
+            D::Numeric => {
+                let call = format!("{}.numeric()", receiver()?);
+                (Scalar::F64, self.dyn_throwing(call, propagate))
             }
             D::Snapshot | D::Iterate => {
                 let target = receiver()?;

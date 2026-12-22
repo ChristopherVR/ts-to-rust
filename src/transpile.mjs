@@ -7548,7 +7548,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // An optional dynamic value (an optional property) reads as the value, `undefined` when unset.
     if (value?.type === optionalOf(DYN)) value = { type: DYN, ir: dynamic.fromOptional(value.ir) };
     // The elements of a dynamic array an array method reads.
-    if (value?.type === DYN && dynamic.snapshot(node, locals)) return { type: arrayOf(DYN), ir: { kind: 'dyn', op: 'snapshot', args: [value.ir] } };
+    if (value?.type === DYN && dynamic.snapshot(node, locals)) return { type: arrayOf(DYN), ir: dynamic.elements(value.ir, node) };
+    const checked = value?.type === DYN && dynamic.checkedReceiver(node);
+    if (checked) return { type: checked.type, ir: checked.check(value.ir) };
     if (value?.type === DYN) return dynamic.narrow(value, node);
     return readsCollection(node) ? readShared(value, node) : value;
   }
@@ -8639,6 +8641,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           ? { spread: true, node: item, value: readShared(expression(item.expression, locals), item.expression) }
           : { spread: false, node: item, value: owned(expression(item, locals), item) });
         const elemTypes = new Set(lowered.map(item => item.spread ? elementOf(item.value.type) : item.value.type));
+        // `[data.name, 1]` of `any` values is an array of them.
+        if (elemTypes.has(DYN) && elemTypes.size > 1 && !lowered.some(item => item.spread)) {
+          type = arrayOf(DYN);
+          return { type, ir: { kind: 'arrayliteral', type, items: lowered.map(item => coerce(item.value, DYN, item.node)) } };
+        }
         const [elem] = elemTypes;
         if (elemTypes.size === 1 && elem) {
           type = arrayOf(elem);
@@ -13592,7 +13599,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: input.type, ir };
   }
 
+  // Over a receiver typed `any`, what a callback method gives is a dynamic value too.
   function callbackCall(node, locals) {
+    const over = node.expression.expression && dynamic.anyArray(node.expression.expression);
+    const result = arrayCallback(node, locals);
+    return result && over && result.type !== 'void' && result.type !== DYN ? dynamic.box(result, node) : result;
+  }
+
+  function arrayCallback(node, locals) {
     const target = node.expression;
     if (!ts.isPropertyAccessExpression(target) || q(target)
         || !Object.hasOwn(CALLBACK_OPS, target.name.text)) return undefined;
@@ -13604,7 +13618,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const isArrayish = t => checker.isArrayType(t) || checker.isTupleType(t)
       || t.symbol?.name === 'RegExpMatchArray'
       || (t.isUnion() && t.types.every(part => checker.isArrayType(part) || checker.isTupleType(part) || part.symbol?.name === 'RegExpMatchArray'));
-    if (!isArrayish(receiverType)) {
+    if (!isArrayish(receiverType) && !dynamic.anyArray(target.expression)) {
       // A typed array's elements as numbers (bigints for a BigInt64Array or BigUint64Array),
       // for the methods that only read them: the callback reads a copy, which it cannot tell
       // apart while nothing changes the typed array. `map` and `filter` make a new typed array
@@ -13679,6 +13693,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       && dynamic.isDynamicNode(node);
     if (dynamicMap) callType = arrayOf(DYN);
     if (element === DYN && (op === 'map' ? !elementOf(callType) : !callType)) callType = { map: arrayOf(DYN), reduce: DYN, reduceright: DYN }[op];
+    // (TypeScript types the results over an `any` receiver `any` too.)
+    if (element === DYN) callType ??= { some: 'bool', every: 'bool', findindex: 'f64', findlastindex: 'f64' }[op];
+    // (An accumulator the callback declares a type for holds that type.)
+    const accumulator = reduce && element === DYN && dynamic.anyArray(target.expression)
+      && stripParens(node.arguments[0]).parameters?.[0];
+    if (accumulator && accumulator.type) callType = valueType(checker.getTypeAtLocation(accumulator)) ?? callType;
     if (op !== 'foreach' && !callType) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
     const result = typedMap && op === 'map' ? (bigTyped(typedMap) ? 'bigint' : 'f64') : op === 'map' ? elementOf(callType) : op === 'flatmap' ? callType : reduce ? callType
       : op === 'foreach' ? 'optionalnumber' : 'bool';
@@ -15433,7 +15453,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (!ts.isPropertyAccessExpression(target) || q(target)) return undefined;
     const name = target.name.text;
-    const receiverType = valueType(typeAt(target.expression));
+    // (A string or number method of an `any` value runs on the value tested when it is read.)
+    const receiverType = dynamic.isDynamicNode(target.expression) && dynamic.checkedReceiver(target.expression)?.type
+      || valueType(typeAt(target.expression));
     if (receiverType === 'bigint' && name === 'toLocaleString') {
       // Formatted exactly, as Intl.NumberFormat's format of a bigint.
       const value = exactNumberText(expression(target.expression, locals));
@@ -22672,6 +22694,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (op === '+=' && local.type === 'text') {
       return [{ kind: 'assign', name: local.name, op, value: toText(expr, right) }];
     }
+    const mixed = dynamic.compoundAssign(op, local, expr, right);
+    if (mixed) return [{ kind: 'assign', name: local.name, op: '=', value: mixed }];
     if (expr.type !== local.type || local.type !== 'f64') {
       fail(right, 'assignment requires a matching scalar type; arithmetic assignment requires numbers');
     }
