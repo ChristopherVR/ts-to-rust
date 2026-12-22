@@ -27890,13 +27890,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (found.size > 1) {
       // Classes of one hierarchy (`Dog | Cat`, both extending Animal): the member they override
-      // from, called and read with dispatch.
+      // from (also an abstract one none of them names), called and read with dispatch.
       const roots = new Set([...found].map(member => {
         let root = member;
         while (root.base) root = root.base;
         return root;
       }));
-      if (roots.size === 1 && found.has([...roots][0])) return [...roots][0];
+      if (roots.size === 1) return [...roots][0];
       if (quiet) return [...found][0];
       fail(node, 'a member read through a union of classes is unsupported');
     }
