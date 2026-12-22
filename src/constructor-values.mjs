@@ -174,15 +174,26 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
       return base;
     }
     // Signatures no arguments fit (a parameter of type never) are left out.
-    const overloads = signatures.map((signature, index) => ({ method: index ? `__new_${index}` : '__new', parameters: parametersOf(signature, node) }))
+    // `...args: never[]` (a type used only for instanceof) constructs nothing.
+    const overloads = signatures.map((signature, index) => neverRest(signature)
+      ? { method: index ? `__new_${index}` : '__new', parameters: [], inert: true }
+      : { method: index ? `__new_${index}` : '__new', parameters: parametersOf(signature, node) })
       .filter(overload => overload.parameters.every(Boolean));
-    const key = overloads.length + ':' + overloads.map(overload => overload.parameters.map(p => (p.rest ? '...' : '') + (p.optional ? '?' : '') + p.type).join(', ')).join(' | ');
+    const key = overloads.length + ':' + overloads.map(overload => (overload.inert ? '!' : '')
+      + overload.parameters.map(p => (p.rest ? '...' : '') + (p.optional ? '?' : '') + p.type).join(', ')).join(' | ');
     let base = bases.get(key);
     if (!base) {
       base = { name: fresh('__tsr_Ctor'), overloads };
       bases.set(key, base);
     }
     return base;
+  };
+  const neverRest = signature => {
+    const parameters = signature.getParameters();
+    const declaration = parameters.length === 1 ? parameters[0].valueDeclaration : undefined;
+    if (!declaration || !ts.isParameter(declaration) || !declaration.dotDotDotToken) return false;
+    const type = checker.getTypeOfSymbolAtLocation(parameters[0], declaration);
+    return Boolean(checker.isArrayType(type) && checker.getTypeArguments(type)[0]?.flags & ts.TypeFlags.Never);
   };
   const isAnyRest = signature => {
     const parameters = signature.getParameters();
@@ -1004,6 +1015,9 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
           method = index ? `__new_${index}` : '__new';
           if (!base.overloads.some(overload => overload.method === method)) fail(node, 'the construct signature of this new is unknown');
         }
+        if (base.overloads.find(overload => overload.method === method)?.inert) {
+          fail(node, 'constructing through a constructor type with `...args: never[]` is unsupported (declare its parameters)');
+        }
         return `${emit(node.expression)}.${method}(${(node.arguments ?? []).map(emit).join(', ')})`;
       }
     }
@@ -1348,7 +1362,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
         members.push(`${overload.method}(${parameterList(overload)}): ${instance} { throw new TypeError('Cannot construct an abstract class'); }`);
         continue;
       }
-      if (base.open && !overload.site) {
+      if (base.open && !overload.site || overload.inert) {
         // Nothing constructs a value of this type.
         members.push(`${overload.method}(): ${instance} { throw new TypeError('unreachable'); }`);
         continue;

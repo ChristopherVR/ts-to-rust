@@ -133,3 +133,65 @@ export function visit(): string {
 test('generic methods declared in an interface (the visitor pattern)', async t => {
   await compareStrings(t, VISITOR, ['visit']);
 });
+
+const COMMANDS = `
+interface Command { execute(): void; undo(): void; readonly label: string; }
+class Document { text = ""; }
+class Insert implements Command {
+  readonly label: string;
+  constructor(private doc: Document, private s: string) { this.label = \`insert \${s}\`; }
+  execute() { this.doc.text += this.s; }
+  undo() { this.doc.text = this.doc.text.slice(0, -this.s.length); }
+}
+class Upper implements Command {
+  readonly label = "upper";
+  private before = "";
+  constructor(private doc: Document) {}
+  execute() { this.before = this.doc.text; this.doc.text = this.doc.text.toUpperCase(); }
+  undo() { this.doc.text = this.before; }
+}
+class History {
+  private done: Command[] = [];
+  run(c: Command): void { c.execute(); this.done.push(c); }
+  undo(): string | undefined {
+    const c = this.done.pop();
+    c?.undo();
+    return c?.label;
+  }
+  get size(): number { return this.done.length; }
+  last<C extends Command>(kind: new (...args: never[]) => C): C | undefined {
+    return [...this.done].reverse().find((c): c is C => c instanceof kind);
+  }
+}
+export function history(): string {
+  const doc = new Document();
+  const h = new History();
+  h.run(new Insert(doc, "hello "));
+  h.run(new Insert(doc, "world"));
+  h.run(new Upper(doc));
+  const out = [doc.text];
+  out.push(String(h.last(Insert)?.label));
+  out.push(String(h.undo()), doc.text, String(h.undo()), doc.text, String(h.size));
+  return out.join("|");
+}
+`;
+
+const STATEMENTS = `
+class A { log: string[] = []; go(s: string): void { this.log.push("a" + s); } label = "A"; }
+class B { log: string[] = []; go(s: string): void { this.log.push("b" + s); } label = "B"; }
+export function statements(): string {
+  const a: A | B = new A();
+  const list: (A | B)[] = [a, new B()];
+  for (const item of list) item.go("1");
+  const c = list.pop();
+  c?.go("2");
+  const d = list.find(x => x.label === "Z");
+  d?.go("3");
+  return [c?.label, d?.label, c?.log.join(), a.log.join()].join();
+}
+`;
+
+test('commands held by their interface, and calls through unions made for their effect', async t => {
+  await compareStrings(t, COMMANDS, ['history']);
+  await compareStrings(t, STATEMENTS, ['statements']);
+});

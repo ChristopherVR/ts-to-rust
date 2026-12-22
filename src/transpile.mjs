@@ -550,6 +550,14 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     program = unwrapped;
     source = program.getSourceFile(input);
   }
+  // An interface with data members or generic methods passed class instances is their union
+  // (src/interface-classes.mjs): before classes are given for its constructor types, and after
+  // class expressions are declared.
+  const unified = rewriteInterfaceClasses(program, source, host, errorsOf);
+  if (unified) {
+    program = unified;
+    source = program.getSourceFile(input);
+  }
   // Decorated classes, `accessor` fields and mixins are written another way first (see
   // src/class-rewrite.mjs); the rewritten program must check too.
   const rewritten = rewriteClasses(program, source, host, fail, undefined, undefined, classNames);
@@ -561,7 +569,6 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
       throw new Error(errors.map(error => formatDiagnostic(error) + ' (in the class as the compiler rewrote it for its decorators or mixins)').join('\n'));
     }
   }
-  // An interface with data members passed class instances is their union (src/interface-classes.mjs).
   const implemented = rewriteInterfaceClasses(program, source, host, errorsOf);
   if (implemented) {
     program = implemented;
@@ -22486,6 +22493,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A call for its effect: a function returning nothing, or a result left unused.
       const call = expression(update, locals);
       if (call.ir.kind === 'foreach') return [call.ir];
+      if (call.effect) return call.effect;
       if (!call.selectedCall && !call.patternCall && !call.instanceCall && call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
           && call.ir.kind !== 'arraypop' && call.ir.kind !== 'arraysplice' && call.ir.kind !== 'host'
           && !(call.ir.kind === 'arraycallback' && call.ir.op === 'fromiterator')
@@ -27162,7 +27170,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ir = { kind: 'conditional', test: { kind: 'instanceof', value: object.ir, class: choices[index].info.name },
         yes: branches[index].ir, no: ir };
     }
-    return { type: branches[0].type, ir: bindings ? wrapBindings(bindings, ir) : ir };
+    // A call made for its effect: an `if` chain over the classes.
+    let effect;
+    if (ts.isCallExpression(node)) {
+      effect = [{ kind: 'expr', value: branches.at(-1).ir }];
+      for (let index = choices.length - 2; index >= 0; index--) {
+        effect = [{ kind: 'if', test: { kind: 'instanceof', value: object.ir, class: choices[index].info.name },
+          yes: [{ kind: 'expr', value: branches[index].ir }], no: effect }];
+      }
+      if (bindings) effect = [{ kind: 'let', name: bindings[0].name, type: object.type, mutable: false, value: bindings[0].value }, ...effect];
+    }
+    return { type: branches[0].type, ir: bindings ? wrapBindings(bindings, ir) : ir, effect };
   }
 
   // `'key' in x` of an object of a union root (classes and shared records): whether its class has
