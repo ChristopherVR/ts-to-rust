@@ -665,6 +665,8 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
         concat!(
             include_str!("../host/localtime.rs"),
             "\n",
+            include_str!("../host/windows_zones.rs"),
+            "\n",
             include_str!("../host/date_names.rs")
         ),
         &[
@@ -673,6 +675,8 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
                 &[
                     r#"jiff = { version = "=0.2.22", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }"#,
                     r#"jiff-tzdb = "=0.1.5""#,
+                    // The registry, for ICU's Windows time zone detection.
+                    r#"native:windows-registry = "=0.6.1""#,
                 ],
             ),
             (

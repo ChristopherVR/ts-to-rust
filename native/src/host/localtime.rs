@@ -5,7 +5,8 @@
 /// The time zone is read once, when first needed, as Node.js reads it. On Windows Node.js hands a
 /// non-empty `TZ` to ICU: an IANA name (matched exactly), one of ICU's three-letter aliases such
 /// as `PST`, or a custom `GMT+hh:mm` zone, and anything else is ICU's `Etc/Unknown`, which is
-/// UTC; without `TZ` it is the Windows time zone mapped to its IANA zone. On Unix ICU's host
+/// UTC; without `TZ` it is the Windows time zone mapped to its IANA zone for the user's region,
+/// as ICU detects it (CLDR's table, in `__tsr_host_windows_zones`). On Unix ICU's host
 /// detection reads `TZ` itself, checking short names against the C library (see `host`).
 /// Offsets come from the `jiff` crate with its bundled copy of the IANA time zone database,
 /// pinned to the release Node.js 24 bundles (2025c). A UTC time converts to local time with the
@@ -19,6 +20,8 @@ pub mod __tsr_host_localtime {
         MONTHS, WEEKDAYS, days_from_civil, format_year, integer, make_date, make_day, make_time,
         time_clip, time_within_day, year_month_day,
     };
+    #[cfg(windows)]
+    use super::__tsr_host_windows_zones::ZONES;
     use ::std::string::String;
     use ::std::sync::OnceLock;
     use ::std::vec::Vec;
@@ -158,10 +161,68 @@ pub mod __tsr_host_localtime {
                 "an empty TZ environment variable is not supported by compiled code; unset it"
             ),
             Some(id) => named(&String::from_utf8_lossy(id.as_encoded_bytes())),
-            None => match ::jiff::tz::TimeZone::try_system() {
-                Ok(zone) => Zone::Named(zone),
-                Err(error) => ::std::panic!("cannot read the system time zone: {error}"),
-            },
+            None => system_default(),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn system_default() -> Zone {
+        match ::jiff::tz::TimeZone::try_system() {
+            Ok(zone) => Zone::Named(zone),
+            Err(error) => ::std::panic!("cannot read the system time zone: {error}"),
+        }
+    }
+
+    /// ICU's `uprv_detectWindowsTimeZone`: the Windows time zone's IANA zone for the user's
+    /// region, or, where automatic daylight saving adjustment is turned off, the fixed zone of
+    /// its standard offset. The registry holds what `GetDynamicTimeZoneInformation` and
+    /// `GetUserGeoID` report.
+    #[cfg(windows)]
+    fn system_default() -> Zone {
+        use ::windows_registry::{CURRENT_USER, LOCAL_MACHINE};
+        let settings = LOCAL_MACHINE
+            .open(r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation")
+            .expect("cannot read the Windows time zone");
+        let text = |key: &::windows_registry::Key, value: &str| {
+            key.get_string(value)
+                .map(|text| String::from(text.trim_end_matches('\0')))
+                .unwrap_or_default()
+        };
+        let name = text(&settings, "TimeZoneKeyName");
+        let zero = |value: &str| {
+            settings
+                .get_value(value)
+                .map_or(true, |data| data.iter().all(|&byte| byte == 0))
+        };
+        if settings
+            .get_u32("DynamicDaylightTimeDisabled")
+            .is_ok_and(|disabled| disabled != 0)
+            && !name.is_empty()
+            && zero("StandardStart")
+            && zero("DaylightStart")
+        {
+            // Minutes west of UTC, as the sign of an `Etc/GMT` name.
+            let bias = settings.get_u32("Bias").unwrap_or(0) as i32;
+            if bias == 0 {
+                return named("Etc/UTC");
+            }
+            if bias % 60 == 0 {
+                return named(&::std::format!("Etc/GMT{:+}", bias / 60));
+            }
+        }
+        let region = CURRENT_USER
+            .open(r"Control Panel\International\Geo")
+            .map(|key| text(&key, "Name"))
+            .unwrap_or_default();
+        let found = |region: &str| {
+            ZONES
+                .binary_search_by(|&(windows, at, _)| (windows, at).cmp(&(name.as_str(), region)))
+                .ok()
+                .map(|index| ZONES[index].2)
+        };
+        match found(&region).or_else(|| found("001")) {
+            Some(zone) => named(zone),
+            None => ::std::panic!("the Windows time zone {name:?} has no IANA zone"),
         }
     }
 
