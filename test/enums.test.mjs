@@ -205,3 +205,13 @@ export function run(): string {
 }
 `, ['run']);
 });
+
+test('a string a cast let into a literal union takes no case of an exhaustive switch', async t => {
+  await compareStrings(t, `
+type K = 'a' | 'b';
+function join(k: K): string { let out = ''; switch (k) { case 'a': out = '1'; break; case 'b': out = '2'; break; } return out; }
+function opt(k: K): string | undefined { switch (k) { case 'a': return 'A'; case 'b': return 'B'; } }
+function name(k: K): string { switch (k) { case 'a': return 'A'; case 'b': return 'B'; } }
+export function run(): string { const s: string = String('zz'); return name('a') + name('b') + join('b') + join(s as K) + '.' + opt(s as K) + opt('b'); }
+`, ['run']);
+});

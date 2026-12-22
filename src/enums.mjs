@@ -41,14 +41,6 @@ export function enumLiteralType(type) {
   return type.flags & F.StringLike ? 'text' : 'f64';
 }
 
-// Whether values of the type may hold numbers no member has: TypeScript lets any number be
-// assigned to a numeric enum, so a `switch` covering every member does not cover every value.
-export function openEnum(type) {
-  const F = ts.TypeFlags;
-  return (type.isUnion() ? type.types : [type])
-    .some(part => Boolean(part.flags & F.EnumLike) && !(part.flags & F.StringLike));
-}
-
 // Statements that run no code of their own: an enum's merged declarations may have only these
 // between them, so no code can see the object half built.
 function inert(statement) {

@@ -8,7 +8,7 @@ import { domTypeEdits, domTypeNote, receiverAssertions, XMLDOM } from './dom-typ
 import { JsError } from './js-model.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { instantiated, rewriteNamespaces } from './namespaces.mjs';
-import { createEnums, enumDeclarations, enumLiteralType, isAmbientEnum, isConstEnum, isEnumSymbol, openEnum } from './enums.mjs';
+import { createEnums, enumDeclarations, enumLiteralType, isAmbientEnum, isConstEnum, isEnumSymbol } from './enums.mjs';
 import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
 import { findNamespaceParameters, findRuntimeNamespaces, namespaceTypeModules } from './namespace-values.mjs';
 import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './host.mjs';
@@ -22521,23 +22521,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       });
       return finish(body);
     }
-    if (!fallback && groups.length && openEnum(checker.getTypeAtLocation(subject))) {
-      // Any number may be a numeric enum's value: a switch with no default does nothing for one
-      // no member has. Where the function's end has no value to return, reaching it panics.
-      if (returnsAtEnd(node) && result !== 'void' && !definedOf(result) && !nullishOf(result)) {
-        fallback = [{ kind: 'unreachable', message: 'no case of a switch over a numeric enum matched its value,'
-          + ' and the function has no value to return (Node.js returns undefined)' }];
-        const chain = groups.reduceRight((no, group) => [{ kind: 'if', test: testIr(group.tests), yes: scoped(group.body), no }], fallback);
-        return finish(chain);
-      }
-    } else if (!fallback && groups.length) {
+    if (!fallback && groups.length) {
       const type = checker.getTypeAtLocation(subject);
-      const values = (type.isUnion() ? type.types : [type]).map(part => part.isLiteral() ? part.value : undefined);
+      const parts = type.isUnion() ? type.types : [type];
+      const values = parts.map(part => part.isLiteral() ? part.value : undefined);
       const covered = new Set(groups.flatMap(group => group.tests).map(test => {
         const value = checker.getTypeAtLocation(test);
         return value.isLiteral() ? value.value : Symbol('unknown');
       }));
-      if (values.every(value => value !== undefined && covered.has(value))) fallback = groups.pop().body;
+      if (values.every(value => value !== undefined && covered.has(value))) {
+        // Cases covering a type need not cover its values: a cast lets in other strings and
+        // numbers, and any number is a numeric enum's. A value no case matches does nothing;
+        // where the function's end then has no value to return, reaching it panics.
+        // (TypeScript's booleans, `true | false`, are only ever booleans.)
+        if (returnsAtEnd(node) && result !== 'void' && !definedOf(result) && !nullishOf(result)) {
+          fallback = [{ kind: 'unreachable', message: 'no case of a switch matched: the value is outside its type,'
+            + ' and the function has no value to return (Node.js returns undefined)' }];
+          return finish(groups.reduceRight((no, group) => [{ kind: 'if', test: testIr(group.tests), yes: scoped(group.body), no }], fallback));
+        }
+      }
     }
     let chain = fallback ? scoped(fallback) : undefined;
     for (const group of groups.reverse()) {
