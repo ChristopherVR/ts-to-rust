@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 test('module Dates retain identity and calendar values across calls', async t => {
   await compareStrings(t, `
@@ -91,17 +91,16 @@ test('top-level statements that fill module data run at compile time', async t =
   await compareStrings(t, TABLE_SOURCE, ['table']);
 });
 
-test('module data that cannot be computed deterministically fails closed', async t => {
-  await rejects(t, [
-    ['random', 'const R = [Math.random()];\nexport function g(): number { return R[0] ?? 0; }', /module data|unsupported/u],
-    ['clock', 'const D = [Date.now()];\nexport function g(): number { return D[0] ?? 0; }', /module data|unsupported/u],
-    ['locale', 'const L = [(1234.5).toLocaleString()];\nexport function g(): string { return L[0] ?? ""; }', /module data|unsupported/u],
-    ['top-level output', 'const A = [1];\nconsole.log(A);\nexport function g(): number { return A[0] ?? 0; }', /top-level syntax or module side effect/u],
-    ['top-level Map', 'const M = new Map<string, number>();\nM.set("a", Math.sin(1));\nexport function g(): number { return M.get("a") ?? 0; }',
-      /top-level statements|could not be computed/u],
-    ['endless', 'function spin(): number[] { for (;;) {} }\nconst E = [Math.sin(1), ...spin()];\nexport function g(): number { return E[0] ?? 0; }',
-      /module data|unsupported/u],
-  ]);
+test('module data that compile-time evaluation cannot compute is computed by init()', async t => {
+  // (`console.log` at load is compared in module-init.test.mjs. A module whose loading never ends
+  // converts, and its `init()` never returns, as Node.js never finishes importing it.)
+  await compareStrings(t, `
+const R = [Math.random()];
+const D = [Date.now()];
+const L = [(1234.5).toLocaleString()];
+const M = new Map<string, number>();
+M.set('a', Math.sin(1));
+export function g(): string { return [R[0]! < 1, D[0]! > 0, L[0], M.get('a')].join(' '); }`, ['g']);
 });
 
 const NULL_SOURCE = `

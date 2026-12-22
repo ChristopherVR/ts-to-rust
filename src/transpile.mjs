@@ -14,7 +14,7 @@ import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { createLoadEffects } from './load-effects.mjs';
-import { createLoadPlan, findLoadEffect, literalInitializer, loadCode, LOAD, loadSetter } from './load-init.mjs';
+import { createLoadPlan, findLoadEffect, findLoadLeftover, literalInitializer, loadCode, LOAD, loadSetter } from './load-init.mjs';
 import { findLoadWrites } from './load-writes.mjs';
 import { jsonHost } from './json-modules.mjs';
 import { findEarlyUses } from './early-uses.mjs';
@@ -992,9 +992,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   if (runtimeLoad) {
     const imports = module => module.statements.map(statement => (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
       && statement.moduleSpecifier && dependencies.get(statement.moduleSpecifier)).filter(Boolean);
-    load = createLoadPlan({ modules, order: runOrder(), imports, waiting: asyncStatements, fail });
+    const commonjs = module => module.fileName.endsWith('.cts') || isCommonJsEntry(module, program.getCompilerOptions());
+    load = createLoadPlan({ modules, order: runOrder(), imports, waiting: asyncStatements, commonjs, fail });
+    const entry = checker.getSymbolAtLocation(source);
+    if (entry && checker.getExportsOfModule(entry).some(element => canonical(element)?.flags & ts.SymbolFlags.Value)) {
+      const left = findLoadLeftover({ modules, checker, effects: createLoadEffects({ checker, modules, canonical }) });
+      if (left) {
+        fail(left.node, `${left.what}: Node.js runs work the module code leaves pending after the code that imports the module, `
+          + 'which init() cannot; await it, or start it in an exported function');
+      }
+    }
+  } else {
+    const effect = findLoadEffect({ modules, checker, canonical, effects: createLoadEffects({ checker, modules, canonical }) });
+    // Compile-time evaluation may follow asynchronous work alone: it is tried first.
+    if (effect && !effect.scheduling) throw NEEDS_LOAD;
   }
-  else if (findLoadEffect({ modules, checker, canonical, effects: createLoadEffects({ checker, modules, canonical }) })) throw NEEDS_LOAD;
   if (loadState) loadState.loadCode = [...modules.keys()].some(module => loadCode(module).length);
   const namespaceAliases = new Map();
   // Namespaces passed to functions (src/namespace-values.mjs): parameters holding a module number.
@@ -4410,6 +4422,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const exportedObject = publicBinding && constant && handleOf(ownedType(checker.getTypeAtLocation(declaration.name)) ?? '');
     // An exported binding whose value changes is read by a getter (see `liveExports`).
     const live = !exportedObject && liveExports.has(declaration);
+    if (publicBinding && !exportedObject && !live) fail(declaration, 'exporting mutable module state (a live binding) is unsupported');
     const initializer = declaration.initializer && stripAssertions(declaration.initializer);
     if (initializer && (isEncoder(initializer) || isDecoder(initializer))) {
       fail(declaration, 'module state holding a TextEncoder or TextDecoder is unsupported');
@@ -6303,7 +6316,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Initializers that may use a binding before its declaration has run (src/early-uses.mjs). When
   // the program goes on after such a use, module data takes the values the loading leaves.
   let loadsEarly = false;
-  const earlyUses = findEarlyUses({ modules: modules.keys(), checker, position });
+  // (Load code runs in the order `init()` runs it, requires included.)
+  const earlyUses = findEarlyUses({ modules: modules.keys(), checker,
+    position: load ? new Map(runOrder().map((module, index) => [module, index])) : position });
   if (load && earlyUses.size) {
     const [{ node }] = earlyUses.values();
     fail(node, 'code that runs while the modules load may use this binding before its declaration has run; declare it before that code');

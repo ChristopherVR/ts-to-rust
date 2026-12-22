@@ -14,6 +14,10 @@ export const LOAD = '__tsr_load';
 /** The IR function assigning the module binding `name` (the emitter provides it). */
 export const loadSetter = name => '__tsr_set_' + name;
 
+// Scheduling globals compile-time evaluation models where Node.js fixes the order.
+const SCHEDULING = new Set(['Promise', 'setTimeout', 'setInterval', 'setImmediate', 'clearTimeout', 'clearInterval',
+  'clearImmediate', 'queueMicrotask']);
+
 // The globals compile-time evaluation has: ECMAScript's own (and the encoders). Code naming any
 // other global (`console`, `process`, `fetch`, `URL`, timers) does something compiled module data
 // cannot; `Promise` needs the event loop, and `WebAssembly` is not there.
@@ -68,8 +72,9 @@ export function loadCode(module) {
 
 /**
  * The first place where code that runs while the modules load does something compile-time
- * evaluation cannot reproduce: uses a host API, reads the clock or a random number, starts
- * asynchronous work or throws. `effects`: src/load-effects.mjs.
+ * evaluation cannot reproduce: uses a host API, reads the clock or a random number, or throws
+ * (`{ node, scheduling: false }`). Where it only starts asynchronous work, which compile-time
+ * evaluation may still follow, `{ node, scheduling: true }`. `effects`: src/load-effects.mjs.
  */
 export function findLoadEffect({ modules, checker, effects, canonical }) {
   const isGlobal = identifier => {
@@ -95,16 +100,113 @@ export function findLoadEffect({ modules, checker, effects, canonical }) {
         || ts.isSetAccessorDeclaration(parent)) && parent.name === node);
   };
   let found;
+  let scheduled;
   const visit = node => {
     if (found) return;
     if (ts.isIdentifier(node)) {
-      if (node.parent && namesValue(node) && node.text !== 'undefined' && isGlobal(node) && !ecmaScript(node.text)) found = node;
-    } else if (ambientCall(node, isGlobal) || ts.isThrowStatement(node) && ts.isSourceFile(node.parent)) found = node;
+      if (node.parent && namesValue(node) && node.text !== 'undefined' && isGlobal(node) && !ecmaScript(node.text)) {
+        if (SCHEDULING.has(node.text)) scheduled ??= node;
+        else found = node;
+      }
+    } else if (ts.isAwaitExpression(node)) scheduled ??= node;
+    else if (ambientCall(node, isGlobal) || ts.isThrowStatement(node) && ts.isSourceFile(node.parent)) found = node;
   };
   for (const module of modules.keys()) {
     for (const code of loadCode(module)) {
       const { asynchronous } = effects.reach(code, visit);
-      if (asynchronous) found ??= asynchronous;
+      scheduled ??= asynchronous;
+      if (found) return { node: found, scheduling: false };
+    }
+  }
+  return scheduled && { node: scheduled, scheduling: true };
+}
+
+/**
+ * A program with exports: Node.js runs what the module code left pending (a timer, an unawaited
+ * promise, a callback of I/O) after the code importing it, which `init()` cannot do. The first
+ * place where module code may leave such work, or undefined.
+ */
+export function findLoadLeftover({ modules, checker, effects }) {
+  const thenable = type => Boolean(type.isUnion() ? type.types.some(thenable) : type.getProperty('then'));
+  const promises = type => thenable(type) || checker.isArrayLikeType(type) && thenable(checker.getIndexTypeOfType(type, ts.IndexKind.Number) ?? type);
+  const outward = node => {
+    while (ts.isParenthesizedExpression(node.parent) || ts.isAsExpression(node.parent) || ts.isSatisfiesExpression(node.parent)
+        || ts.isNonNullExpression(node.parent)) node = node.parent;
+    return node;
+  };
+  const chains = call => ts.isPropertyAccessExpression(call.expression) && ['then', 'catch', 'finally'].includes(call.expression.name.text);
+  const combinator = (call, names) => ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
+    && ts.isIdentifier(call.expression.expression) && call.expression.expression.text === 'Promise'
+    && names.includes(call.expression.name.text);
+  // Whether the module code waits for the promise (or promises) `node` makes.
+  const awaited = node => {
+    const value = outward(node);
+    const parent = value.parent;
+    if (ts.isAwaitExpression(parent) || ts.isReturnStatement(parent) || ts.isArrowFunction(parent) && parent.body === value) return true;
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === value && ts.isCallExpression(parent.parent)
+        && chains(parent.parent)) return awaited(parent.parent);
+    if (ts.isSpreadElement(parent)) return ts.isArrayLiteralExpression(parent.parent) && awaited(parent.parent);
+    if (ts.isArrayLiteralExpression(parent)) return awaited(parent);
+    return ts.isCallExpression(parent) && combinator(parent, ['all', 'allSettled', 'resolve']) && awaited(parent);
+  };
+  const hostDeclaration = call => {
+    const declaration = checker.getResolvedSignature(call)?.declaration;
+    const file = declaration?.getSourceFile();
+    return file && !modules.has(file) && file.isDeclarationFile && !/[\\/]lib\.(es|decorators)[^\\/]*$/u.test(file.fileName)
+      ? file.fileName : undefined;
+  };
+  const calledName = call => ts.isPropertyAccessExpression(call.expression) ? call.expression.name.text
+    : ts.isIdentifier(call.expression) ? call.expression.text : undefined;
+  // A timer in a promise's executor whose callback settles that promise: waiting for the promise
+  // waits for the timer.
+  const settlingTimer = call => {
+    let executor = call.parent;
+    while (executor && !ts.isFunctionLike(executor)) executor = executor.parent;
+    if (!executor || !ts.isNewExpression(executor.parent) || executor.parent.arguments?.[0] !== executor
+        || executor.parent.expression.getText() !== 'Promise') return false;
+    const resolvers = executor.parameters.filter(p => ts.isIdentifier(p.name)).map(p => checker.getSymbolAtLocation(p.name));
+    const isResolver = node => ts.isIdentifier(node) && resolvers.includes(checker.getSymbolAtLocation(node));
+    const callback = call.arguments[0];
+    if (!callback) return false;
+    if (isResolver(callback)) return true;
+    let settles = false;
+    (function scan(node) {
+      if (ts.isCallExpression(node) && isResolver(node.expression)) settles = true;
+      ts.forEachChild(node, scan);
+    })(callback);
+    return settles;
+  };
+  let found;
+  const visit = node => {
+    if (found || !(ts.isCallExpression(node) || ts.isNewExpression(node)) || node.expression.kind === K.ImportKeyword) return;
+    const name = calledName(node);
+    const host = hostDeclaration(node);
+    const report = what => { found = { node, what }; };
+    if (combinator(node, ['race', 'any'])) return report(`Promise.${name} leaves the promises that lose pending`);
+    if (promises(checker.getTypeAtLocation(node))) {
+      if (!awaited(node)) report('this promise is not awaited');
+      return;
+    }
+    if (['setTimeout', 'setImmediate'].includes(name) && ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      if (!settlingTimer(node)) report(`this ${name} is not one an awaited promise settles from`);
+      return;
+    }
+    if (['setInterval', 'queueMicrotask'].includes(name) && host || name === 'nextTick' && host) return report(`${name} leaves work pending`);
+    const callbacks = (node.arguments ?? []).map(argument => checker.getTypeAtLocation(argument).getCallSignatures());
+    // An async function handed to anything but a promise chain or `map` runs unawaited.
+    if (callbacks.some(signatures => signatures.some(signature => thenable(signature.getReturnType())))
+        && !chains(node) && !['map', 'flatMap'].includes(name)) return report('this runs an async function without awaiting it');
+    if (!host) return;
+    if (['listen', 'createServer', 'createReadStream', 'createWriteStream', 'connect', 'request', 'watch', 'spawn', 'exec', 'execFile', 'fork']
+      .includes(name)) return report(`${name} leaves work pending`);
+    // (`console` and EventEmitter call what they are given at once or not at all.)
+    if (callbacks.some(signatures => signatures.length) && !/[\\/](events|console)\.d\.ts$/u.test(host)) {
+      report('the host may call this after the modules have loaded');
+    }
+  };
+  for (const module of modules.keys()) {
+    for (const code of loadCode(module)) {
+      effects.reach(code, visit);
       if (found) return found;
     }
   }
@@ -147,9 +249,21 @@ export function literalInitializer(node, staticName) {
  * The load code of a program lowered with `init()`: module bindings the load assigns, and the
  * statements of each module in the order Node.js runs them.
  */
-export function createLoadPlan({ modules, order, imports, waiting, fail }) {
+export function createLoadPlan({ modules, order, imports, waiting, commonjs, fail }) {
   // Bindings (module constants, state and static fields) the load assigns, by declaration.
   const deferred = new Map();
+  // A CommonJS module runs what it requires where the require stands, not before its own code.
+  for (const module of order.filter(commonjs)) {
+    let started = false;
+    for (const statement of module.statements) {
+      if (started && (ts.isImportDeclaration(statement) && !statement.importClause?.isTypeOnly
+          || ts.isImportEqualsDeclaration(statement) && !statement.isTypeOnly && ts.isExternalModuleReference(statement.moduleReference))) {
+        fail(statement, 'a CommonJS module that runs code before requiring this one is unsupported in a program whose modules '
+          + 'run in init(): move the import first');
+      }
+      started ||= loadCode({ statements: [statement] }).length > 0;
+    }
+  }
   // Node.js evaluates a module that does not import a module still awaiting while that one waits,
   // and the load runs them one after another: refused where the order would show.
   const awaits = new Set([...waiting].map(statement => statement.getSourceFile()));
@@ -208,7 +322,7 @@ export function createLoadPlan({ modules, order, imports, waiting, fail }) {
   function finish(body) {
     for (const module of modules.keys()) {
       if (!order.includes(module) && loadCode(module).length) {
-        fail(module, 'module code of a module that only import() loads is unsupported in a program whose modules run in init()');
+        fail(module, 'unsupported top-level syntax or module side effect: only import(), or an import whose names are unused (which tsc and esbuild drop), loads this module, so init() cannot run its code');
       }
     }
     return body;

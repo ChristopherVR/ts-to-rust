@@ -103,9 +103,9 @@ test('unsupported CommonJS initialization and ESM interop fail without overwriti
     { root: 'entry.cts', files: { 'entry.cts': 'const flag = true; export { flag as __esModule };' }, error: /reserved CommonJS export name/u },
     { root: 'entry.cts', files: { 'entry.cts': 'export const __proto__ = 9;' }, error: /reserved CommonJS export name/u },
     { root: 'entry.cts', files: {
-      'entry.cts': "import nested = require('./nested.cjs'); export const ok = 1;",
+      'entry.cts': "console.log('first'); import nested = require('./nested.cjs'); export const ok = 1;",
       'nested.cts': "export const value = 7; console.log(value);",
-    }, error: /module side effect/u },
+    }, error: /runs code before requiring this one/u },
     { root: 'entry.mts', files: {
       'entry.mts': "import { value } from './nested.cjs'; export function get(): number { return value; }",
       'nested.cts': 'export const value = 7;',

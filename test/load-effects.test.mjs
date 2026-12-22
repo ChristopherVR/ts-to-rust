@@ -1,7 +1,7 @@
 // Static fields and module data that code running while the modules load changes, through the
 // functions, constructors and methods it runs, compared with Node.js.
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const SOURCE = `
 class R {
@@ -95,8 +95,9 @@ test('changes made while the modules load are in place when the program runs', a
   await compareStrings(t, SOURCE, ['statics', 'later', 'aliases', 'members', 'topLevel', 'instances']);
 });
 
-test('load-time changes that cannot be computed at compile time fail', async t => {
-  await rejects(t, [
-    ['a clock read while loading', 'class R { static at: number[] = []; }\nfunction stamp(): number { R.at.push(Date.now()); return 1; }\nconst id = stamp();\nexport function f(): number { return R.at.length + id; }', /while the modules load|compile time/u],
-  ]);
+test('load-time changes that cannot be computed at compile time are made by init()', async t => {
+  await compareStrings(t, `class R { static at: number[] = []; }
+function stamp(): number { R.at.push(Date.now()); return 1; }
+const id = stamp();
+export function f(): string { return R.at.length + ':' + id + ':' + (R.at[0]! > 0); }`, ['f']);
 });

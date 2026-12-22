@@ -162,7 +162,7 @@ export function f(): string { return String(M.early); }`, /Node\.js throws a Ref
   ['the result needs the machine the program runs on', `import { existsSync } from 'node:fs';
 class M { static early = attempt(); n = 1; }
 function attempt(): string { try { return String(existsSync('/nope')) + new M().n; } catch (e) { return (e as Error).message; } }
-export function f(): string { return M.early; }`, /may use M before its declaration or initializer has run .* cannot load node:fs at compile time/u],
+export function f(): string { return M.early; }`, /may use M before its declaration or initializer has run .* cannot load node:fs at compile time|code that runs while the modules load may use this binding before its declaration has run/u],
   ['the error itself is kept', `class M { static early = attempt(); n = 1; }
 function attempt(): () => string { try { const n = new M().n; return () => 'v' + n; } catch (e) { return () => 'early'; } }
 export function f(): string { return M.early(); }`, /before its declaration or initializer has run|can be stored as a function value/u],

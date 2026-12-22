@@ -328,7 +328,8 @@ test('resolves exact project imports metadata, without trusting package side eff
   write('entry.ts', "export { limit } from '#private';\n");
   assert.deepEqual(run(false).items[0].value, { kind: 'literal', type: 'f64', value: '15' });
   write('chosen.ts', 'export const limit = 15;\nconsole.log("side effect");\n');
-  assert.throws(() => run(false), /unsupported top-level syntax or module side effect/);
+  // The side effect is kept: the program's `init()` runs it.
+  assert.ok(run(false).items.some(item => item.name === '__tsr_load'));
 });
 
 test('rejects ESM into CommonJS metadata and legacy browser remapping', t => {

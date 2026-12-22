@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { build } from 'esbuild';
 import { rejects } from './support/compare.mjs';
+import { frontEnd } from './support/front-end.mjs';
 import { dependencies, runRust, runRustMain, SHOW_JS, success, workspace } from './support/host.mjs';
 
 // The program (an ES module, so it may use top-level `await`) run by Node.js, importing it and
@@ -92,6 +93,12 @@ test('classes, static fields and blocks, default and destructured constants run 
     }`,
 }, ['run', 'run']));
 
+test('a static block changing a module let', t => loadMatches(t, {
+  'entry.ts': `let seen = 0;
+    class A { static n = 0; static { seen++; A.n = 1; } }
+    export function run(): string { return A.n + ':' + seen; }`,
+}, ['run']));
+
 test('statements of every kind at the top level', t => loadMatches(t, {
   'entry.ts': `console.log('start');
     const items = new Map<string, number>();
@@ -175,15 +182,37 @@ test('a program that is a script with no exports runs from init()', async t => {
     'hello a true\nhello b true\n');
 });
 
-test('async work, timers and unawaited promises of module code', t => loadMatches(t, {
+test('awaited async work of module code', t => loadMatches(t, {
   'entry.ts': `let count = 0;
     async function work(n: number): Promise<void> { await Promise.resolve(); count += n; console.log('work', n); }
-    void work(1);
-    work(2).then(() => console.log('then', count));
+    const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+    await work(1);
+    await Promise.all([work(2), sleep(2)]);
+    await Promise.all([3, 4].map(n => work(n)));
+    await work(5).then(() => console.log('then', count));
     console.log('sync', count);
     export function run(): string { return String(count); }
     export async function later(): Promise<string> { await null; return 'later ' + count; }`,
 }, ['run', 'later']));
+
+test('a script without exports runs the work its module code leaves pending', async t => {
+  const space = workspace(t);
+  space.write('entry.ts', `let count = 0;
+    async function work(n: number): Promise<void> { await Promise.resolve(); count += n; console.log('work', n); }
+    void work(1);
+    work(2).then(() => console.log('then', count));
+    setTimeout(() => console.log('late', count), 5);
+    queueMicrotask(() => console.log('micro', count));
+    setImmediate(() => console.log('immediate'));
+    console.log('sync', count);
+    export {};`);
+  await build({ absWorkingDir: space.root, entryPoints: ['entry.ts'], outfile: 'bundle.mjs', bundle: true, format: 'esm',
+    platform: 'node', logLevel: 'silent' });
+  const node = spawnSync(process.execPath, ['bundle.mjs'], { cwd: space.root, encoding: 'utf8' });
+  success(space.compile());
+  const main = '#![deny(warnings)]\nmod generated;\nfn main() { generated::init(); }\n';
+  assert.equal(success(runRustMain(space.read('generated.rs'), dependencies(space), main, space.root)), success(node));
+});
 
 test('top-level await on I/O and timers', t => loadMatches(t, {
   'entry.ts': `import { readFile, writeFile } from 'node:fs/promises';
@@ -191,7 +220,6 @@ test('top-level await on I/O and timers', t => loadMatches(t, {
     await writeFile('waited.txt', 'data');
     const text = await readFile('waited.txt', 'utf8');
     console.log('read', text, value);
-    setTimeout(() => console.log('timer'), 5);
     await new Promise<void>(resolve => setTimeout(resolve, 10));
     console.log('after');
     export function run(): string { return text + value; }
@@ -245,7 +273,38 @@ test('exported lets are read through getters', async t => {
   assert.equal(success(runRustMain(space.read('generated.rs'), dependencies(space), main, space.root)), success(node));
 });
 
+test('a CommonJS entry runs what it requires where the require stands', async t => {
+  const space = workspace(t);
+  space.write('package.json', '{"type":"commonjs"}');
+  space.write('tsconfig.json', JSON.stringify({ compilerOptions: { target: 'ES2022', strict: true, module: 'NodeNext',
+    moduleResolution: 'NodeNext', types: [] } }));
+  space.write('entry.cts', `import nested = require('./nested.cjs');
+    console.log('entry', nested.value);
+    export function get(): number { return nested.value; }`);
+  space.write('nested.cts', "export const value = 7; console.log('nested');");
+  success(frontEnd(space.root, ['--project', 'tsconfig.json', '--input', 'entry.cts', '--output', 'generated.rs',
+    ...(process.env.TS_TO_RUST_TEST_EMITTER ? ['--emitter', process.env.TS_TO_RUST_TEST_EMITTER] : [])]));
+  assert.equal(success(runRust(space.read('generated.rs'), dependencies(space), ['get'], space.root)), 'nested\nentry 7\nget: 7\n');
+});
+
 test('module code that init() cannot reproduce fails conversion', t => rejects(t, [
+  ['an unawaited promise', `async function work(): Promise<void> { console.log('w'); }
+    void work();
+    export function run(): string { return 'r'; }`, /this promise is not awaited/u],
+  ['a timer left pending', `setTimeout(() => console.log('t'), 5);
+    export function run(): string { return 'r'; }`, /this setTimeout is not one an awaited promise settles from/u],
+  ['an interval', `const id = setInterval(() => console.log('t'), 5);
+    clearInterval(id);
+    export function run(): string { return 'r'; }`, /setInterval leaves work pending/u],
+  ['an async callback run unawaited', `console.log('a');
+    [1].forEach(async n => { await null; console.log(n); });
+    export function run(): string { return 'r'; }`, /runs an async function without awaiting it/u],
+  ['a callback of I/O', `import { readFile } from 'node:fs';
+    readFile('x', () => console.log('read'));
+    export function run(): string { return 'r'; }`, /the host may call this after the modules have loaded/u],
+  ['a race', `console.log('a');
+    await Promise.race([Promise.resolve(1), Promise.resolve(2)]);
+    export function run(): string { return 'r'; }`, /leaves the promises that lose pending/u],
   ['a module running while another awaits', `import './a.js';
     console.log('entry');
     export function run(): string { return 'r'; }
