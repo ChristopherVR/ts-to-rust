@@ -147,9 +147,22 @@ export function literalInitializer(node, staticName) {
  * The load code of a program lowered with `init()`: module bindings the load assigns, and the
  * statements of each module in the order Node.js runs them.
  */
-export function createLoadPlan({ modules, order, fail }) {
+export function createLoadPlan({ modules, order, imports, waiting, fail }) {
   // Bindings (module constants, state and static fields) the load assigns, by declaration.
   const deferred = new Map();
+  // Node.js evaluates a module that does not import a module still awaiting while that one waits,
+  // and the load runs them one after another: refused where the order would show.
+  const awaits = new Set([...waiting].map(statement => statement.getSourceFile()));
+  for (const [index, module] of order.entries()) {
+    if (!awaits.has(module)) continue;
+    const dependsOn = (from, seen = new Set()) => from === module
+      || !seen.has(from) && seen.add(from) && imports(from).some(next => dependsOn(next, seen));
+    const unrelated = order.slice(index + 1).find(later => loadCode(later).length && !dependsOn(later));
+    if (unrelated) {
+      fail(unrelated, 'this module does not import a module with a top-level await that is evaluated before it, so Node.js '
+        + 'runs it while that one waits, which is unsupported in a program whose modules run in init()');
+    }
+  }
   return {
     deferred,
     /** `binding`'s value comes from the load. */

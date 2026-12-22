@@ -112,17 +112,30 @@ impl Emitter<'_> {
     /// program has one, and the load runs every job and timer it leads to.
     pub(super) fn load_runtime(&self, public: &str, event_loop: bool) -> String {
         let entry = if self.commonjs { "Task" } else { "PromiseJob" };
-        let run = if event_loop {
+        // Module code with a top-level `await`: a promise the loop runs until it settles.
+        let waits = self.load_waits;
+        let run = if waits {
+            format!("self::__tsr_async::run_in(self::__tsr_async::Entry::{entry}, self::{BODY})")
+        } else if event_loop {
             format!(
                 "self::__tsr_async::run_sync_in(self::__tsr_async::Entry::{entry}, self::{BODY})"
             )
         } else {
             format!("self::{BODY}()")
         };
-        let error = self.load_error();
+        let error = if waits {
+            Some("self::__tsr_error::Error".to_owned())
+        } else {
+            self.load_error()
+        };
         let mut text = String::from(
             "\n/// Runs the code of the program's modules, in the order Node.js evaluates them, the first\n/// time it is called, as importing the program does; every export calls it first. A call made\n/// while it runs (by the module code itself) returns at once.\n",
         );
+        if waits {
+            text = format!(
+                "\n#[cfg(target_arch = \"wasm32\")]\ncompile_error!(\"module code with a top-level await cannot run on wasm32: init() would have to block\");\n{text}"
+            );
+        }
         if let Some(error) = &error {
             write!(
                 text,
@@ -153,6 +166,11 @@ impl Emitter<'_> {
     /// The call of `init` an async export's wrapper makes before it starts the loop.
     pub(super) fn load_call(&self) -> Option<(String, bool)> {
         let public = self.load?;
-        Some((format!("self::{public}()"), self.fallible.contains(LOAD)))
+        Some((format!("self::{public}()"), self.load_fails()))
+    }
+
+    /// Whether `init` returns a result: the module code can throw, or waits (a rejection).
+    pub(super) fn load_fails(&self) -> bool {
+        self.load_waits || self.fallible.contains(LOAD)
     }
 }

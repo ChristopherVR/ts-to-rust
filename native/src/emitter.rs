@@ -199,6 +199,8 @@ pub(crate) struct Emitter<'m> {
     commonjs: bool,
     /// See `Module::load`.
     load: Option<&'m str>,
+    /// The load code is async (module code with a top-level `await`).
+    load_waits: bool,
     /// The bindings the load assigns (see `emitter/load.rs`).
     deferred: HashMap<&'m str, (Scalar, bool)>,
     data_reasons: bool,
@@ -573,6 +575,9 @@ impl<'m> Emitter<'m> {
             regexes: &module.regexes,
             commonjs: module.commonjs,
             load: module.load.as_deref(),
+            load_waits: module.items.iter().any(|item| {
+                matches!(item, Item::Function { name, result, .. } if name == load::LOAD && result.promised().is_some())
+            }),
             deferred: load::deferred_bindings(module),
             data_reasons: module.datareasons || module.interop.is_some(),
             environment: &module.environment,

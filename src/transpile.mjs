@@ -989,7 +989,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     program, project, allowPackages, fail, compilePackages, units, interop, isHostModule);
   // The load code run by `init()` (src/load-init.mjs), or undefined when it runs at compile time.
   let load;
-  if (runtimeLoad) load = createLoadPlan({ modules, order: runOrder(), fail });
+  if (runtimeLoad) {
+    const imports = module => module.statements.map(statement => (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
+      && statement.moduleSpecifier && dependencies.get(statement.moduleSpecifier)).filter(Boolean);
+    load = createLoadPlan({ modules, order: runOrder(), imports, waiting: asyncStatements, fail });
+  }
   else if (findLoadEffect({ modules, checker, canonical, effects: createLoadEffects({ checker, modules, canonical }) })) throw NEEDS_LOAD;
   if (loadState) loadState.loadCode = [...modules.keys()].some(module => loadCode(module).length);
   const namespaceAliases = new Map();
@@ -1235,7 +1239,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     updateIr: (node, locals) => updateIr(node, locals), bindLocal: (node, value, locals) => bindLocal(node, value, locals),
     typeAt: node => typeAt(node), stripParens: node => stripParens(node), referenced: node => referenced(node),
     isWriteSite: (node, local) => isWriteSite(node, local), builtin: node => builtin(node), dataRoot: node => dataRoot(node),
-    currentFunction: () => currentFunction, pushedArrays: () => pushedArrays, errorRoot: () => errorRoot,
+    currentFunction: () => currentFunction, pushedArrays: () => pushedArrays, errorRoot: () => errorRoot, moduleAwait: () => Boolean(load),
     instanceReason: (node, value, operation) => instanceReason(node, value, operation),
     functionReason: (node, locals, operation) => functionReason(node, locals, operation),
     withFunction: (fnNode, lower) => {
@@ -5722,7 +5726,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           || ts.isForInStatement(statement) || ts.isWhileStatement(statement) || ts.isDoStatement(statement)
           || ts.isIfStatement(statement) || ts.isBlock(statement) || ts.isSwitchStatement(statement)
           || ts.isTryStatement(statement) || ts.isThrowStatement(statement) || ts.isLabeledStatement(statement))) {
-        if (asyncStatements.has(statement)) fail(statement, 'top-level await in a program whose modules run in init() is unsupported');
         continue;
       }
       if (ts.isVariableStatement(statement)) {
@@ -5733,9 +5736,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // `const name = await value;` (top-level await): computed when the modules load at
         // compile time, as top-level code is (see src/const-eval.mjs).
         if (asyncStatements.has(statement)) {
-          if (load) fail(statement, 'top-level await in a program whose modules run in init() is unsupported');
-          if (state) fail(statement, 'top-level await cannot initialize mutable module state');
-          topLevelCode.push(statement);
+          if (!load) {
+            if (state) fail(statement, 'top-level await cannot initialize mutable module state');
+            topLevelCode.push(statement);
+          }
         }
         for (const declaration of state ? list.declarations : declarations(list)) {
           if (classExpressionOf(declaration)) continue;
@@ -29819,7 +29823,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail(binding.declaration ?? source, 'a module let or static field without a value, whose type excludes undefined, must be assigned '
         + 'by a top-level statement or static block (name = value;)');
     }
-    emitFunction(LOAD, [], 'void', body);
+    // With top-level await, the load is an async function, which `init()` runs to completion.
+    if (asyncStatements.size) {
+      emitFunction(LOAD, [], 'promise<void>', [{ kind: 'return', value: { kind: 'async', result: 'void', body, adopt: false, owns: true } }]);
+    } else emitFunction(LOAD, [], 'void', body);
   }
   function emitFunction(name, params, result, body, exported = false) {
     if (exported) exposed.add(name);
