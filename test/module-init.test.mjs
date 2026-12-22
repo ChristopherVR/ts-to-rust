@@ -352,10 +352,41 @@ test('a CommonJS entry runs what it requires where the require stands', async t 
   assert.equal(success(runRust(space.read('generated.rs'), dependencies(space), ['get'], space.root)), 'nested\nentry 7\nget: 7\n');
 });
 
+test('a promise kept in a constant and awaited by a later statement of the module', t => loadMatches(t, {
+  'entry.ts': `const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+    async function load(name: string, ms: number): Promise<string> {
+      console.log('start', name);
+      await sleep(ms);
+      console.log('end', name);
+      return name.toUpperCase();
+    }
+    async function fail(): Promise<string> { await null; throw new Error('nope'); }
+    const users = load('users', 20);
+    const posts = load('posts', 5);
+    console.log('both started');
+    const u = await users;
+    const p = await posts;
+    const third = load('x', 1), fourth = load('y', 2);
+    const [a, b] = await Promise.all([third, fourth]);
+    const later = load('z', 1).then(v => v + '!');
+    console.log(await later);
+    const job = fail();
+    let message = 'ok';
+    try { await job; } catch (e) { message = (e as Error).message; }
+    export function run(): string { return [u, p, a, b, message].join(); }`,
+}, ['run']));
+
 test('module code that init() cannot reproduce fails conversion', t => rejects(t, [
   ['an unawaited promise', `async function work(): Promise<void> { console.log('w'); }
     void work();
     export function run(): string { return 'r'; }`, /this promise is not awaited/u],
+  ['a promise a later statement only awaits in a branch', `async function work(): Promise<void> { console.log('w'); }
+    const job = work();
+    if (Date.now() > 0) await job;
+    export function run(): string { return 'r'; }`, /this promise is not awaited/u],
+  ['a promise awaited only by a function', `async function work(): Promise<void> { console.log('w'); }
+    const job = work();
+    export async function run(): Promise<string> { await job; return 'r'; }`, /this promise is not awaited/u],
   ['a promise dropped by a function returning nothing', `async function work(): Promise<void> { console.log('w'); }
     function start(job: () => void): void { job(); }
     console.log('a');
