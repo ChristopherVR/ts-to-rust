@@ -341,14 +341,30 @@ export function mapped(): string {
 `, ['pushed', 'mapped']);
 });
 
-test('a stored function value capturing a for loop\'s own let fails at conversion', async t => {
-  await rejects(t, [
-    ['pushed in the loop', `export function f(): number {
+test('a stored function value captures its iteration\'s own for loop variable', async t => {
+  await compareStrings(t, `
+export function pushed(): string {
   const fns: (() => number)[] = [];
   for (let i = 0; i < 3; i++) fns.push(() => i);
-  return fns.length;
-}`, /i changes after the function value that captures it is made/],
-  ]);
+  let out = '';
+  for (const f of fns) out += f();
+  return out;
+}
+export function set(): string {
+  const m = new Map<string, () => number>();
+  for (let i = 0; i < 3; i++) { m.set('k' + i, () => i); i += 0; }
+  let out = '';
+  for (const f of m.values()) out += f();
+  return out;
+}
+export function bodyWrites(): string {
+  const fns: (() => number)[] = [];
+  for (let i = 0; i < 6; i++) { fns.push(() => i); i++; }
+  let out = '';
+  for (const f of fns) out += f() + ',';
+  return out;
+}
+`, ['pushed', 'set', 'bodyWrites']);
 });
 
 test('destructuring assignments and symbol entry updates in other value positions run before their statement', async t => {

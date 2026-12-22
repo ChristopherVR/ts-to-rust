@@ -722,7 +722,15 @@ impl<'a> Effects<'a> {
                 self.expression(input);
             }
             // Resuming a generator runs its body, which may throw.
-            Expr::GenNext { input } | Expr::GenReturn { input } | Expr::GenDrain { input } => {
+            // Making an iterator may call a `[Symbol.iterator]()` method.
+            Expr::GenIterable { value, make, .. } => {
+                self.expression(value);
+                self.expression(make);
+            }
+            Expr::GenNext { input }
+            | Expr::GenReturn { input }
+            | Expr::GenDrain { input }
+            | Expr::GenIterate { input } => {
                 self.fatal = true;
                 self.throws = true;
                 self.expression(input);
@@ -1777,6 +1785,8 @@ pub(crate) fn is_generator_expression(expr: &Expr) -> bool {
             | Expr::GenNext { .. }
             | Expr::GenReturn { .. }
             | Expr::GenDrain { .. }
+            | Expr::GenIterable { .. }
+            | Expr::GenIterate { .. }
             | Expr::GenFromArray { .. }
             | Expr::GenEntries { .. }
             | Expr::GenMethods { .. }

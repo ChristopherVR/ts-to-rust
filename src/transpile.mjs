@@ -3106,7 +3106,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (iterated) return iterated;
     if (yieldedOf(target) && classOf(value.type)) {
       const iterator = classIterator(value, node, true);
-      if (iterator?.type === target) return iterator.ir;
+      // An object with a `next()` of its own is its iterator; else each iteration asks
+      // `[Symbol.iterator]()` for one.
+      if (iterator?.type === target) {
+        return classMember(node, 'next') ? iterator.ir
+          : generators.reiterable(value, held => classIterator(held, node, true));
+      }
     }
     const union = unionAt(target);
     if (value.type === 'dataview' && (sharing?.sharedCollection === 'typed<view>'
@@ -11521,6 +11526,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (yieldedOf(type)) {
       // Every value an iterator has left (a generator runs to its end).
       const input = expression(node, locals);
+      // A local declared `Iterable<T>` and given an array holds the array.
+      if (elementOf(input.type)) return input;
       if (!yieldedOf(input.type)) fail(node, 'expected an iterator');
       return { type: arrayOf(yieldedOf(input.type)), ir: { kind: 'gendrain', input: input.ir } };
     }
@@ -11632,7 +11639,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const element = yieldedOf(iterator.type);
           if (!element) fail(sourceNode, 'Array.from needs a synchronous iterator');
           const callback = lowerCallback(node.arguments[1], locals, { element, result: elementOf(type), owner: 'from' });
-          return { type, ir: { kind: 'arraycallback', op: 'fromiterator', input: iterator.ir, callback } };
+          return { type, ir: { kind: 'arraycallback', op: 'fromiterator', input: generators.iterate(iterator).ir, callback } };
         }
         const part = iterableArray(node.arguments[0], locals);
         if (!elementOf(sourceType) && sourceType !== 'text') {
@@ -25423,6 +25430,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!isPure(node.right)) fail(node.right, "'key' in an object needs the object held by a name");
     const tests = having.map(info => ({ kind: 'instanceof', value: object.ir, class: info.name }));
     return { type: 'bool', ir: tests.length ? tests.reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) : FALSE };
+  }
+
+  // Whether the class instance `node` is typed as has a member `key` (its own or inherited).
+  function classMember(node, key) {
+    let type = checker.getNonNullableType(typeAt(node));
+    if (type.flags & ts.TypeFlags.TypeParameter && type.isThisType) type = checker.getBaseConstraintOfType(type) ?? type;
+    else if (type.flags & ts.TypeFlags.TypeParameter) type = typeSources.get(typeSubst)?.get(type) ?? type;
+    for (let info = classInstance(type); info; info = info.base) if (info.members.has(key)) return true;
+    return false;
   }
 
   // A class instance iterated (for...of, spread, an iterable argument): a call of its

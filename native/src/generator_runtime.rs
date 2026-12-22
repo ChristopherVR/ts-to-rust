@@ -186,6 +186,9 @@ pub mod __tsr_gen {
         methods: Option<Methods<T, R, N>>,
     }
 
+    /// What makes each iterator of an iterable that is not one itself.
+    type Factory<T, R, N> = Arc<dyn Fn() -> Result<Gen<T, R, N>, Error> + Send + Sync>;
+
     /// A generator object: a shared handle, so copies alias one generator.
     pub struct Gen<T, R = (), N = ()>(Arc<Shared<T, R, N>>);
 
@@ -198,6 +201,8 @@ pub mod __tsr_gen {
         buffered: ::core::sync::atomic::AtomicBool,
         /// Its number plus one in the running collection, 0 outside one.
         mark: ::core::sync::atomic::AtomicU32,
+        /// Set for an iterable that is not an iterator (see `Gen::iterable`).
+        factory: ::std::sync::OnceLock<Factory<T, R, N>>,
         /// Buffers the generator as a candidate when a handle to it is dropped while others
         /// remain; set once the generator has been traced.
         rebuffer: ::std::sync::OnceLock<Rebuffer<T, R, N>>,
@@ -217,6 +222,7 @@ pub mod __tsr_gen {
             inner: Mutex::new(inner),
             buffered: ::core::sync::atomic::AtomicBool::new(false),
             mark: ::core::sync::atomic::AtomicU32::new(0),
+            factory: ::std::sync::OnceLock::new(),
             rebuffer: ::std::sync::OnceLock::new(),
         })
     }
@@ -282,6 +288,42 @@ pub mod __tsr_gen {
     }
 
     impl<T: Send + 'static, R: Default + Send + 'static, N: Default + Send + 'static> Gen<T, R, N> {
+        /// An iterable that is not an iterator (an array, or an object whose
+        /// `[Symbol.iterator]()` makes one): each iteration asks `factory` for its own.
+        pub fn iterable(
+            factory: impl Fn() -> Result<Self, Error> + Send + Sync + 'static,
+        ) -> Self {
+            let factory: Factory<T, R, N> = Arc::new(factory);
+            // (Every iteration goes through `iterate`; a direct `next()` reads one iterator.)
+            let current = Mutex::new(None::<Self>);
+            let make = factory.clone();
+            let iterable = Self::from_methods(
+                Arc::new(move |sent| {
+                    let iterator = {
+                        let mut current = lock(&current);
+                        match &*current {
+                            Some(iterator) => iterator.clone(),
+                            None => current.insert(make()?).clone(),
+                        }
+                    };
+                    iterator.step(sent)
+                }),
+                None,
+                None,
+            );
+            // A new generator's cell is empty.
+            let _ = iterable.0.factory.set(factory);
+            iterable
+        }
+
+        /// `[Symbol.iterator]()`: a new iterator of an iterable, or the iterator itself.
+        pub fn iterate(&self) -> Result<Self, Error> {
+            self.0
+                .factory
+                .get()
+                .map_or_else(|| Ok(self.clone()), |factory| factory())
+        }
+
         /// A generator whose body `start` makes from its end of the channel.
         pub fn new<B, F>(start: B) -> Self
         where
@@ -374,6 +416,9 @@ pub mod __tsr_gen {
 
         /// Every value left (spread, `Array.from`).
         pub fn drain(&self) -> Result<Vec<T>, Error> {
+            if let Some(factory) = self.0.factory.get() {
+                return factory()?.drain();
+            }
             let mut items = Vec::new();
             while let Some(item) = self.next()? {
                 items.push(item);
@@ -394,6 +439,10 @@ pub mod __tsr_gen {
         /// This generator as an iterator returning and sent nothing (where an `Iterable<T>`
         /// is expected): an adapter forwarding `next()`, `return()` and `throw()` to it.
         pub fn erased(&self) -> Gen<T> {
+            if self.0.factory.get().is_some() {
+                let iterable = self.clone();
+                return Gen::iterable(move || iterable.iterate().map(|iterator| iterator.erased()));
+            }
             // An iterator literal need not be exhausted by a done result.
             // Preserve absent methods as well, including across for-await.
             if let Some((next, ret, throw)) = self.methods() {

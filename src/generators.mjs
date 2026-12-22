@@ -262,7 +262,7 @@ export function createGeneratorLowering(ctx) {
     // return() must settle before the async-from-sync wrapper can discard it.
     const returns = asyncCompletion(parts);
     const type = generatorType({ yields, returns, sent: returns && parts.sent, async: true });
-    return { type, ir: { kind: 'genasyncfrom', input: value.ir } };
+    return { type, ir: { kind: 'genasyncfrom', input: iterate(value).ir } };
   }
 
   // Only private, directly called module functions have a closed set of
@@ -351,6 +351,7 @@ export function createGeneratorLowering(ctx) {
       if (async) checkCopied(node.expression, 'yield* over an array');
       return input;
     }
+    input = iterate(input);
     let inner = generatorParts(input.type);
     if (async && inner && !inner.async) {
       const completion = asyncCompletion(inner);
@@ -645,14 +646,40 @@ export function createGeneratorLowering(ctx) {
     if (!yields || target !== generatorType({ yields })) return undefined;
     if (ctx.mapOf(value.type) || ctx.setOf(value.type)) {
       const iterator = collectionInput(value, node);
-      if (iterator.type === target) return iterator.ir;
+      // A Set's values are an array already; a Map's entries are collected once (the Map
+      // cannot change: see collectionInput).
+      const set = ctx.setOf(value.type);
+      if (iterator.type === target) {
+        return repeated(set ? `array<${set}>` : `array<${yields}>`,
+          set ? iterator.ir.input : { kind: 'gendrain', input: iterator.ir });
+      }
     }
     if (ctx.elementOf(value.type) === yields) {
       checkCopied(node, 'an iterator over an array');
-      return { kind: 'genfromarray', input: value.ir };
+      return repeated(value.type, value.ir);
     }
     if (yieldedOf(value.type) === yields && value.type !== target) return { kind: 'generase', input: value.ir };
     return undefined;
+  }
+
+  // An array where an `Iterable` is expected: every iteration reads it from the start.
+  function repeated(type, value) {
+    const name = `__tsr_source${loops++}`;
+    return { kind: 'geniterable', name, type, value, make: { kind: 'genfromarray', input: { kind: 'variable', name } } };
+  }
+
+  // An object whose `[Symbol.iterator]()` makes each iterator, converted to an `Iterable`:
+  // `make` gives the iterator of the object held in a variable.
+  function reiterable(value, make) {
+    const name = `__tsr_source${loops++}`;
+    return { kind: 'geniterable', name, type: value.type, value: value.ir,
+      make: make({ type: value.type, ir: { kind: 'variable', name } }).ir };
+  }
+
+  // The iterator a loop or a delegation reads (`[Symbol.iterator]()` of the value).
+  function iterate(value) {
+    const parts = generatorParts(value.type);
+    return parts && !parts.async ? { ...value, ir: { kind: 'geniterate', input: value.ir } } : value;
   }
 
   // Generator expressions: `yield` used as a value, `iterator.next(value)`,
@@ -1075,6 +1102,13 @@ export function createGeneratorLowering(ctx) {
           return paramsIterator(ctx.expression(callee.expression, locals));
         }
         if (ctx.collectionType(callee.expression)) return collectionInput(ctx.expression(callee.expression, locals), callee.expression);
+        const parts = generatorParts(ctx.valueType(ctx.typeAt(callee.expression)) ?? '');
+        if (parts && !parts.async) {
+          const value = ctx.expression(callee.expression, locals);
+          if (!ctx.elementOf(value.type)) return iterate(value);
+          checkCopied(callee.expression, 'an iterator over an array');
+          return { type: generatorType(parts), ir: { kind: 'genfromarray', input: value.ir } };
+        }
       }
     }
     if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken || node.questionDotToken || node.arguments.length
@@ -1173,7 +1207,7 @@ export function createGeneratorLowering(ctx) {
     const close = { kind: 'expr', value: { kind: 'genreturn', input: { kind: 'variable', name: iter } } };
     const isOpen = { kind: 'variable', name: open };
     return [
-      { kind: 'let', name: iter, type: input.type, mutable: false, value: input.ir },
+      { kind: 'let', name: iter, type: input.type, mutable: false, value: iterate(input).ir },
       { kind: 'let', name: open, type: 'bool', mutable: true, value: { kind: 'literal', type: 'bool', value: 'false' } },
       { kind: 'try',
         body: [{ kind: 'for', init: [], update: [], body: [flag(false), { kind: 'genstep', iter, ...step }, flag(true), ...body] }],
@@ -1185,7 +1219,7 @@ export function createGeneratorLowering(ctx) {
     ];
   }
 
-  return { valueType, body, statement, expression, fromArray, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
+  return { valueType, body, statement, expression, fromArray, reiterable, iterate, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
     isGenerator, resultOf, resolvedResult, containsIterator, paramsIterator, collectionInput,
     checkSuspendedLoop };
 }

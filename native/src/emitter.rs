@@ -7721,6 +7721,8 @@ impl<'m> Emitter<'m> {
             | Expr::GenNext { .. }
             | Expr::GenReturn { .. }
             | Expr::GenDrain { .. }
+            | Expr::GenIterable { .. }
+            | Expr::GenIterate { .. }
             | Expr::GenFromArray { .. }
             | Expr::GenEntries { .. }
             | Expr::GenMethods { .. }
