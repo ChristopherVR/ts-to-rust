@@ -433,3 +433,32 @@ export async function print(): Promise<void> {
   await Promise.reject('s').then(undefined, console.warn);
 }
 `, ['print']));
+
+test('ErrorOptions passed on to the Error constructor', t => comparePrinted(t, `
+class AppError extends Error {
+  constructor(message: string, options?: ErrorOptions) { super(message, options); this.name = 'AppError'; }
+}
+class Deeper extends AppError {
+  constructor(options?: ErrorOptions) { super('deep', options); }
+}
+function make(message: string, options?: ErrorOptions): AppError { return new AppError(message, options); }
+export function print(): void {
+  const root = new TypeError('root');
+  console.log(new AppError('a'));
+  console.log(new AppError('b', { cause: root }));
+  console.log(new AppError('u', {}));
+  console.log(make('m', { cause: undefined }));
+  console.log(make('n', { cause: 42 }));
+  console.log(new Deeper());
+  console.log(new Deeper({ cause: root }));
+  const e = new AppError('c', { cause: 'text' });
+  console.log(e.cause, e.message);
+}
+`, ['print']));
+
+test('ErrorOptions used other than passed on fails closed', t => rejects(t, [['printed', `
+class AppError extends Error {
+  constructor(message: string, options?: ErrorOptions) { super(message, options); console.log(options); }
+}
+export function main(): string { return new AppError('x').message; }
+`, /ErrorOptions can only be passed on/u]]));

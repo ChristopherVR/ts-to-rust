@@ -2473,8 +2473,27 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return kind && sharedCollections.has(kind) ? classType(sharedCollections.get(kind)) : plain;
   }
 
+  // `ErrorOptions`: an object literal `{ cause }` or `{}`, held as its cause, so it can only be
+  // passed on to `Error` (`errorOptions` refuses other uses).
+  const isErrorOptions = type => {
+    const symbol = type && checker.getNonNullableType(type).symbol;
+    return symbol?.name === 'ErrorOptions' && symbol.declarations.every(declaration => isDefaultLibrary(declaration.getSourceFile()));
+  };
+  function errorOptions(node, locals) {
+    let use = node;
+    while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+    if (ts.isIdentifier(node) && !((ts.isCallExpression(use.parent) || ts.isNewExpression(use.parent))
+        && use.parent.arguments?.includes(use) && isErrorOptions(checker.getContextualType(use)))) {
+      fail(node, 'ErrorOptions can only be passed on as ErrorOptions (to super, or to a parameter of that type)');
+    }
+    if (ts.isIdentifier(node)) return undefined;
+    const cause = promises.errorOptionsCause(node, locals);
+    return { type: 'optional<error>', ir: cause ? { kind: 'some', value: cause } : { kind: 'undefined', type: 'optional<error>' } };
+  }
+
   function plainValueType(type) {
     const F = ts.TypeFlags;
+    if (isErrorOptions(type)) return 'optional<error>';
     // A namespace object is its module's number (see runtimeNamespace).
     const namespaces = !(type.flags & F.TypeParameter) && namespaceTypeModules(checker, modules, type);
     if (namespaces) {
@@ -7098,6 +7117,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // A dynamically typed value is read as the static type TypeScript narrowed it to here.
   function expression(node, locals) {
+    if (ts.isIdentifier(node) && isErrorOptions(checker.getTypeAtLocation(node))) errorOptions(node, locals);
     const listed = namespaceKeys(node, locals);
     if (listed) return listed;
     if (ts.isCallExpression(node)) awaitedResult(node);
@@ -8361,6 +8381,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return expression(node.arguments[0], locals);
       }
     }
+    if (ts.isObjectLiteralExpression(node) && isErrorOptions(valueContext(node))) return errorOptions(node, locals);
     if (ts.isObjectLiteralExpression(node)) {
       const contextual = valueContext(node);
       // A literal of a shared kind is a plain dictionary that `coerce` puts in a handle.
@@ -29000,9 +29021,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       initializeFields(cls, body, locals);
       if (args && args.length > 1) {
         if (args.length > 2 || !errorRoot.cause) fail(callNode, 'super(...) of Error takes a message and options');
-        const cause = promises.errorOptionsCause(argNodes[1], locals);
+        // Options passed on already hold the cause (see `errorOptions`).
+        const forwarded = ts.isIdentifier(stripParens(argNodes[1])) && !isUndefined(argNodes[1])
+          && isErrorOptions(checker.getTypeAtLocation(argNodes[1]));
+        const cause = forwarded ? expression(stripParens(argNodes[1]), locals).ir : promises.errorOptionsCause(argNodes[1], locals);
         if (cause) {
-          body.push({ kind: 'assign', name: ctorState.fieldLocals.get(errorRoot.cause), op: '=', value: { kind: 'some', value: cause } });
+          body.push({ kind: 'assign', name: ctorState.fieldLocals.get(errorRoot.cause), op: '=',
+            value: forwarded ? cause : { kind: 'some', value: cause } });
         }
       }
       const message = args?.[0];
