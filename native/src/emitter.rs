@@ -5689,7 +5689,11 @@ impl<'m> Emitter<'m> {
             lines.push(format!("let __tsr_live_{label} = {handle};"));
             lines.join(" ")
         } else if let Some(name) = &owner
-            && is_fresh(input)
+            && (is_fresh(input)
+                // A computed value (an element of a field's array of arrays) is a temporary.
+                || !matches!(input, Expr::Variable { .. })
+                    && self.place(input, scope)?.is_none()
+                    && self.selected_data(input, scope)?.is_none())
         {
             let source = self.expression(input, scope)?.rust;
             let values = format!("__tsr_values_{label}");

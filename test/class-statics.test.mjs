@@ -39,3 +39,14 @@ export function run(): string {
 }
 `, ['run']);
 });
+
+test('callbacks over an element of a field of arrays compile', async t => {
+  await compareStrings(t, `
+class Matrix {
+  constructor(readonly data: number[][]) {}
+  sums(): string { return Array.from({ length: this.data.length }, (_, r) => this.data[r]!.reduce((s, v) => s + v, 0)).join(); }
+  doubled(r: number): string { return this.data[r]!.map(v => v * 2).join(); }
+}
+export function run(): string { const m = new Matrix([[1, 2], [3]]); return m.sums() + ' ' + m.doubled(0) + ' ' + m.doubled(1); }
+`, ['run']);
+});
