@@ -41,6 +41,9 @@ fn console_wrapper(ty: Scalar) -> Result<String> {
 /// How an operation's argument is passed to its runtime function.
 #[derive(Clone, Copy)]
 enum Param {
+    /// A `process` listener of errors nothing else handles: a callback of the error, with
+    /// `true` of its origin too.
+    ErrorListener(bool),
     /// An owned value of the type (cloned from a place).
     Value(fn() -> Scalar),
     /// A string, borrowed as `&[u16]`.
@@ -457,6 +460,7 @@ const LOCALE_TABLES: &str = "__tsr_host_locale_tables";
 const LOCALE_TEXTS: &str = "__tsr_host_locale_texts";
 pub(super) const ICU: &str = "__tsr_host_icu";
 const PROCESS: &str = "__tsr_host_process";
+const STDIO: &str = "__tsr_host_stdio";
 const URL: &str = "__tsr_host_url";
 const FETCH: &str = "__tsr_host_fetch";
 const FORMDATA: &str = "__tsr_host_formdata";
@@ -513,6 +517,17 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (CONSOLE, include_str!("../host/console.rs"), &[]),
     (PATH, include_str!("../host/path.rs"), &[]),
     (PROCESS, include_str!("../host/process.rs"), &[]),
+    (
+        STDIO,
+        include_str!("../host/stdio.rs"),
+        &[
+            (Some("host_stdio_write"), &[]),
+            (
+                Some("host_stdio_terminal"),
+                &[r#"native:terminal_size = "=0.4.4""#],
+            ),
+        ],
+    ),
     (FORMDATA, include_str!("../host/formdata.rs"), &[]),
     (OS, include_str!("../host/os.rs"), &[]),
     (
@@ -781,7 +796,9 @@ macro_rules! op {
     };
 }
 
-use Param::{Bits, Bool, Bytes, DataView, Number, Pairs, Text, TypedBytes, Usages, Value};
+use Param::{
+    Bits, Bool, Bytes, DataView, ErrorListener, Number, Pairs, Text, TypedBytes, Usages, Value,
+};
 
 const OPS: &[Op] = &[
     op!(
@@ -2510,6 +2527,60 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "process.write",
+        STDIO,
+        "write",
+        Some("host_stdio_write"),
+        [Bits, Text],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "process.writeBytes",
+        STDIO,
+        "write_bytes",
+        Some("host_stdio_write"),
+        [Bits, Bytes],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "process.isTTY",
+        STDIO,
+        "is_tty",
+        Some("host_stdio_terminal"),
+        [Bits],
+        Returns::Type(optional_bool),
+        false
+    ),
+    op!(
+        "process.isTerminal",
+        STDIO,
+        "is_terminal",
+        Some("host_stdio_terminal"),
+        [Bits],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "process.columns",
+        STDIO,
+        "columns",
+        Some("host_stdio_terminal"),
+        [Bits],
+        Returns::Type(optional_number),
+        false
+    ),
+    op!(
+        "process.rows",
+        STDIO,
+        "rows",
+        Some("host_stdio_terminal"),
+        [Bits],
+        Returns::Type(optional_number),
+        false
+    ),
+    op!(
         "process.exitCode",
         PROCESS,
         "exit_code",
@@ -2543,6 +2614,24 @@ const OPS: &[Op] = &[
         None,
         [Value(optional_number)],
         Returns::Type(never),
+        false
+    ),
+    op!(
+        "process.onUncaught",
+        PROCESS,
+        "on_uncaught",
+        Some("host_process_errors"),
+        [ErrorListener(true), Bool, Bool],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.onRejection",
+        PROCESS,
+        "on_rejection",
+        Some("host_process_errors"),
+        [ErrorListener(false), Bool, Bool],
+        Returns::Type(void),
         false
     ),
     op!(
@@ -2883,6 +2972,60 @@ const OPS: &[Op] = &[
         Some("host_abort_timeout"),
         [Number],
         Returns::Type(abort_signal),
+        false
+    ),
+    op!(
+        "fs.openStream",
+        FS,
+        "open_stream",
+        Some("host_fs_streams"),
+        [Text, Text],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "fs.readStream",
+        FS,
+        "read_stream",
+        Some("host_fs_streams"),
+        [Number, Number, Number],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "fs.writeStream",
+        FS,
+        "write_stream",
+        Some("host_fs_streams"),
+        [Number, Bytes],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "fs.streamFailed",
+        FS,
+        "stream_failed",
+        Some("host_fs_streams"),
+        [],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "fs.streamError",
+        FS,
+        "stream_error",
+        Some("host_fs_streams"),
+        [],
+        Returns::Type(Scalar::error),
+        false
+    ),
+    op!(
+        "fs.closeStream",
+        FS,
+        "close_stream",
+        Some("host_fs_streams"),
+        [Number],
+        Returns::Type(void),
         false
     ),
     op!(
@@ -4513,6 +4656,33 @@ const OPS: &[Op] = &[
         None,
         [Value(blobs), Text],
         Returns::Type(blob),
+        false
+    ),
+    op!(
+        "blob.streamEntries",
+        BLOB,
+        "stream_entries",
+        Some("host_blob_stream"),
+        [Value(blob)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "blob.streamGap",
+        BLOB,
+        "stream_gap",
+        Some("host_blob_stream"),
+        [Value(blob), Number],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "blob.streamPart",
+        BLOB,
+        "stream_part",
+        Some("host_blob_stream"),
+        [Value(blob), Number],
+        Returns::Type(bytes),
         false
     ),
     op!(
@@ -6913,6 +7083,13 @@ impl Emitter<'_> {
 
     fn host_argument(&self, param: Param, arg: &Expr, scope: &Scopes) -> Result<String> {
         match param {
+            Param::ErrorListener(origin) => {
+                let mut params = vec![Scalar::error()];
+                if origin {
+                    params.push(Scalar::Text);
+                }
+                self.detached(arg, scope, &params, Scalar::Void)
+            }
             Param::Value(ty) => {
                 // A local array is copied (a parameter is borrowed).
                 if let Expr::Variable { name } = arg

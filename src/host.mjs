@@ -19,6 +19,7 @@ const K = ts.SyntaxKind;
 import { BROWSER_GLOBALS, CANVAS_TYPES, createCanvas } from './canvas.mjs';
 import { isProcessListenerMethod, lowerProcessListener } from './process-events.mjs';
 import { stepOf } from './generators.mjs';
+import { lowerStdio } from './stdio.mjs';
 
 // Host objects by their standard library interface, and their members (`typeof` results).
 const HOST_TYPES = new Map([
@@ -1148,7 +1149,7 @@ export function createHost(ctx) {
     callee = strip(callee);
     if (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken) {
       const builtin = builtinModule(callee.expression);
-      if (builtin === undefined || PATH_MODULES.has(builtin)) return undefined;
+      if (builtin === undefined || PATH_MODULES.has(builtin)) return promisesFunction(callee);
       return { module: builtin.replace(/^node:/u, ''), name: callee.name.text };
     }
     if (!ts.isIdentifier(callee)) return undefined;
@@ -1160,6 +1161,18 @@ export function createHost(ctx) {
     while (module && !ts.isModuleDeclaration(module)) module = module.parent;
     if (!module || !ts.isStringLiteral(module.name)) return undefined;
     return { module: module.name.text.replace(/^node:/u, ''), name: symbol.name };
+  }
+
+  // `promises.readFile(...)` of node:fs's `promises` (node:fs/promises).
+  function promisesFunction(callee) {
+    const object = strip(callee.expression);
+    if (!ts.isIdentifier(object) && !(ts.isPropertyAccessExpression(object) && object.name.text === 'promises')) return undefined;
+    const declaration = checker.getSymbolAtLocation(callee.name)?.declarations?.[0];
+    if (!declaration || !isNodeDeclarationFile(declaration.getSourceFile())) return undefined;
+    let module = declaration.parent;
+    while (module && !ts.isModuleDeclaration(module)) module = module.parent;
+    if (!module || !ts.isStringLiteral(module.name) || !/^(?:node:)?fs\/promises$/u.test(module.name.text)) return undefined;
+    return { module: 'fs/promises', name: callee.name.text };
   }
 
   // A literal text encoding of `readFileSync(path, encoding)`: whether it is Latin-1.
@@ -1442,6 +1455,10 @@ export function createHost(ctx) {
     ['__tsrEmptyBody', ['fetch.empty', [], 'typed<u8>']],
     ['__tsrBodyArrayBufferOf', ['fetch.bytesBuffer', ['bytes'], 'typed<u8>']],
     ['__tsrBodyBlobOf', ['fetch.blobOf', ['bytes', 'text'], 'host<blob>']],
+    // Blob.stream's reader (src/streams.mjs).
+    ['__tsrBlobEntries', ['blob.streamEntries', ['host<blob>'], 'f64']],
+    ['__tsrBlobGap', ['blob.streamGap', ['host<blob>', 'f64'], 'bool']],
+    ['__tsrBlobPart', ['blob.streamPart', ['host<blob>', 'f64'], 'typed<u8>']],
     ['__tsrRequestHasBody', ['request.hasBody', ['host<request>'], 'bool']],
     ['__tsrRequestBodyBytes', ['request.bodyBytes', ['host<request>'], 'typed<u8>']],
     ['__tsrRequestMimeType', ['request.mimeType', ['host<request>'], 'text']],
@@ -1456,6 +1473,12 @@ export function createHost(ctx) {
     ['__tsrBrotliEncoderChunk', ['zlib.brotliEncoderChunk', ['f64'], 'typed<u8>']],
     ['__tsrBrotliEncoderClose', ['zlib.brotliEncoderClose', ['f64'], 'void']],
     // The handles of node:zlib's stream classes (src/node-streams-runtime.ts).
+    ['__tsrFsOpenStream', ['fs.openStream', ['text', 'text'], 'f64']],
+    ['__tsrFsReadStream', ['fs.readStream', ['f64', 'f64', 'f64'], 'typed<u8>']],
+    ['__tsrFsWriteStream', ['fs.writeStream', ['f64', 'bytes'], 'bool']],
+    ['__tsrFsStreamFailed', ['fs.streamFailed', [], 'bool']],
+    ['__tsrFsStreamError', ['fs.streamError', [], 'error']],
+    ['__tsrFsCloseStream', ['fs.closeStream', ['f64'], 'void']],
     ['__tsrZlibHandleWrite', ['zlib.zlibHandleWrite', ['f64', 'f64', 'bytes', 'f64'], 'f64']],
     ['__tsrZlibHandleOutput', ['zlib.zlibHandleOutput', ['f64'], 'typed<u8>']],
     ['__tsrZlibHandleError', ['zlib.zlibHandleError', ['f64'], 'error']],
@@ -2499,6 +2522,8 @@ export function createHost(ctx) {
 
   // `process.argv`, `process.env.NAME`, `process.cwd()` and the other members of `process`.
   function processExpression(node, locals) {
+    const stdio = lowerStdio(node, locals, { isProcess, host, ctx, fail, checker });
+    if (stdio) return stdio;
     if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !node.questionDotToken
         && ts.isPropertyAccessExpression(strip(node.expression)) && strip(node.expression).name.text === 'env'
         && isProcess(strip(node.expression).expression)) {

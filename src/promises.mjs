@@ -2062,5 +2062,5 @@ export function createPromiseLowering(ctx) {
 
   return { isAsync, valueType, coerce, seenAs, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue, errorOptionsCause, newError,
     getterResult, getterReturn, checkGetterRead, getterTypeof, commonHandler, widenHandler, tupleItem,
-    undefinedOnly, voidValue: VOID_VALUE, defineThenable, returnedThenable, awaitOperand, runsLater, withResolvers, isNextTick, hasSymbolReason: () => symbolReason };
+    undefinedOnly, voidValue: VOID_VALUE, defineThenable, returnedThenable, awaitOperand, runsLater, withResolvers, isNextTick, hasSymbolReason: () => symbolReason, detached };
 }

@@ -894,7 +894,8 @@ impl<'m> Emitter<'m> {
             let cells = emitter.cell_types();
             emitter.output.borrow_mut().push_str(&cells);
             emitter.output.borrow_mut().push('\n');
-            emitter.output.borrow_mut().push_str(classes::OBJECT_MODULE);
+            let object = object_module(emitter.keeps_slot_environment());
+            emitter.output.borrow_mut().push_str(&object);
         }
         for module in emitter.promises.imported.borrow().iter() {
             writeln!(
@@ -1176,7 +1177,7 @@ impl<'m> Emitter<'m> {
             }
             output.push('\n');
             let uncaught = include_str!("uncaught.rs");
-            if module.processevents {
+            if module.processevents && output.contains("fn fatal_exit(") {
                 // Node.js emits 'exit' before it reports an uncaught error.
                 output.push_str(&uncaught.replace(
                     "::std::process::exit(1)",
@@ -1299,6 +1300,11 @@ impl<'m> Emitter<'m> {
                     "::core::default::Default::default()",
                 )
             };
+            let slot = if self.keeps_slot_environment() {
+                FUNC_SLOT_WITH_ENVIRONMENT
+            } else {
+                FUNC_SLOT
+            };
             // Only programs using a module function as a value need its constructor.
             let constructor = if self.function_identities.borrow().is_empty() {
                 ""
@@ -1308,6 +1314,7 @@ impl<'m> Emitter<'m> {
             self.output.borrow_mut().push_str(
                 &FUNC_MODULE
                     .replace("__TSR_MODULE_CONSTRUCTOR", constructor)
+                    .replace("__TSR_SLOT", slot)
                     .replace("__TSR_ENV_CLONE", copy)
                     .replace("__TSR_ENV_DEFAULT", default)
                     .replace("__TSR_ENV", environment),
@@ -1320,6 +1327,12 @@ impl<'m> Emitter<'m> {
             self.output.borrow_mut().push_str(CELL_MODULE);
         }
         Ok(())
+    }
+
+    /// Whether a closure that refers to itself must find its environment again (see
+    /// `FUNC_SLOT_WITH_ENVIRONMENT`): only with classes does a function value hold one.
+    fn keeps_slot_environment(&self) -> bool {
+        !self.class_order.is_empty() && self.output.borrow().contains("::from_slot(&__tsr_self)")
     }
 
     /// Checks that every record a type mentions exists, and that a record does not contain
@@ -12079,19 +12092,8 @@ const FUNC_MODULE_CONSTRUCTOR: &str =
 ";
 
 /// Owned function values: a shared closure, compared by identity (JavaScript's `===`).
-const FUNC_MODULE: &str = "
-#[allow(dead_code)]
-pub mod __tsr_func {
-    /// The closure, its traced environment and the original function identity
-    /// for signature adapters. An adapter keeps its source alive by capturing it.
-    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub __TSR_ENV, pub usize);
-
-    impl<F: ?Sized> Func<F> {
-        pub fn identity(&self) -> usize {
-            if self.2 == 0 { ::std::sync::Arc::as_ptr(&self.0).cast::<()>() as usize } else { self.2 }
-        }
-
-__TSR_MODULE_CONSTRUCTOR        /// The slot a closure that refers to itself reads its function value from, holding a
+/// `__tsr_func`'s slot: the function value of a closure that refers to itself.
+const FUNC_SLOT: &str = "        /// The slot a closure that refers to itself reads its function value from, holding a
         /// weak reference so the function value does not keep itself alive.
         pub fn slot() -> ::std::sync::Arc<::std::sync::OnceLock<::std::sync::Weak<F>>> {
             ::std::sync::Arc::new(::std::sync::OnceLock::new())
@@ -12110,7 +12112,47 @@ __TSR_MODULE_CONSTRUCTOR        /// The slot a closure that refers to itself rea
             Self(function, __TSR_ENV_DEFAULT, 0)
         }
     }
+";
 
+/// The slot of a program with classes: the closure's environment is kept too (weakly), since
+/// the function value it reads may be kept past the call.
+const FUNC_SLOT_WITH_ENVIRONMENT: &str = "        /// The slot a closure that refers to itself reads its function value from, holding
+        /// weak references so the function value does not keep itself alive.
+        pub fn slot() -> ::std::sync::Arc<Slot<F>> {
+            ::std::sync::Arc::new(::std::sync::OnceLock::new())
+        }
+
+        /// Fills `slot` with this function value, once it is made.
+        pub fn fill(self, slot: &Slot<F>) -> Self {
+            let _ = slot.set((::std::sync::Arc::downgrade(&self.0), self.1.downgrade()));
+            self
+        }
+
+        /// The function value from its slot, read by its own closure (which runs only while it
+        /// is alive), with its environment.
+        pub fn from_slot(slot: &Slot<F>) -> Self {
+            let (function, environment) = slot.get().expect(\"a slot is filled before its function runs\");
+            let function = function.upgrade().expect(\"a function value runs while it is alive\");
+            Self(function, environment.upgrade(), 0)
+        }
+    }
+
+    pub type Slot<F> = ::std::sync::OnceLock<(::std::sync::Weak<F>, super::__tsr_object::WeakEnv)>;
+";
+
+const FUNC_MODULE: &str = "
+#[allow(dead_code)]
+pub mod __tsr_func {
+    /// The closure, its traced environment and the original function identity
+    /// for signature adapters. An adapter keeps its source alive by capturing it.
+    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub __TSR_ENV, pub usize);
+
+    impl<F: ?Sized> Func<F> {
+        pub fn identity(&self) -> usize {
+            if self.2 == 0 { ::std::sync::Arc::as_ptr(&self.0).cast::<()>() as usize } else { self.2 }
+        }
+
+__TSR_MODULE_CONSTRUCTOR__TSR_SLOT
     impl<F: ?Sized> Clone for Func<F> {
         fn clone(&self) -> Self {
             Self(::std::sync::Arc::clone(&self.0), __TSR_ENV_CLONE, self.2)
@@ -13789,6 +13831,18 @@ fn without_region(text: &str, start: &str, end: &str) -> String {
             format!("{}{}", &text[..from], &text[to + end.len()..])
         }
         _ => text.to_owned(),
+    }
+}
+
+/// The object runtime, with its weak environment only for slots that keep one.
+fn object_module(weak_environment: bool) -> String {
+    let (start, end) = ("    // @weak-env\n", "    // @weak-env-end\n\n");
+    if weak_environment {
+        classes::OBJECT_MODULE
+            .replacen(start, "", 1)
+            .replacen("    // @weak-env-end\n", "", 1)
+    } else {
+        without_region(classes::OBJECT_MODULE, start, end)
     }
 }
 

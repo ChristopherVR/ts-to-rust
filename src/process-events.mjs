@@ -9,10 +9,33 @@ const ADD = new Map([['on', { once: false, prepend: false }], ['addListener', { 
   ['prependOnceListener', { once: true, prepend: true }]]);
 const REMOVE = new Set(['off', 'removeListener']);
 const EVENTS = new Set(['exit', 'beforeExit']);
+// The events of errors nothing else handles, with their listener's parameters.
+const ERROR_EVENTS = new Map([['uncaughtException', ['error', 'text']], ['unhandledRejection', ['error']]]);
 
 export const isProcessListenerMethod = name => ADD.has(name) || REMOVE.has(name);
 
 const bool = value => ({ kind: 'literal', type: 'bool', value: String(value) });
+
+// A named function listening for errors nothing else handles is written as the arrow function
+// calling it, which the program's lowering takes (src/node-modules-rewrite.mjs).
+export function wrapErrorListeners({ checker, file, fail, override }) {
+  (function visit(node) {
+    ts.forEachChild(node, visit);
+    if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || !ADD.has(node.expression.name.text)
+        || !ts.isIdentifier(node.expression.expression) || node.expression.expression.text !== 'process'
+        || node.arguments.length !== 2) return;
+    const [event, listener] = node.arguments;
+    if (!ts.isStringLiteralLike(event) || !ERROR_EVENTS.has(event.text)) return;
+    if (!ts.isIdentifier(listener) && !ts.isPropertyAccessExpression(listener)) return;
+    const signatures = checker.getTypeAtLocation(listener).getCallSignatures();
+    const types = event.text === 'uncaughtException' ? ['Error', 'string'] : ['unknown'];
+    const count = signatures[0]?.getParameters().length;
+    if (signatures.length !== 1 || count > types.length) fail(listener, `a listener of '${event.text}' takes ${types.length === 1 ? 'the reason' : 'the error and its origin'}`);
+    const names = types.slice(0, count).map((type, index) => `__tsrFailure${index}`);
+    const params = names.map((name, index) => `${name}: ${types[index]}`).join(', ');
+    override(listener, () => `(${params}) => { ${listener.getText(file)}(${names.join(', ')}); }`);
+  })(file);
+}
 
 export function lowerProcessListener(node, method, locals, { ctx, fail, host, strip }) {
   if (node.arguments.length !== 2 || node.arguments.some(ts.isSpreadElement)) {
@@ -20,11 +43,19 @@ export function lowerProcessListener(node, method, locals, { ctx, fail, host, st
   }
   const [eventNode, listenerNode] = node.arguments;
   const event = strip(eventNode);
-  if (!ts.isStringLiteralLike(event) || !EVENTS.has(event.text)) {
-    fail(eventNode, "process listeners are supported for the 'exit' and 'beforeExit' events, named by a literal");
+  if (!ts.isStringLiteralLike(event) || !EVENTS.has(event.text) && !ERROR_EVENTS.has(event.text)) {
+    fail(eventNode, "process listeners are supported for the 'exit', 'beforeExit', 'uncaughtException' and 'unhandledRejection' events, named by a literal");
   }
   if (!ts.isExpressionStatement(node.parent)) fail(node, `the process object process.${method} returns is not supported`);
   const bare = strip(listenerNode);
+  const errorParams = ERROR_EVENTS.get(event.text);
+  if (errorParams) {
+    if (REMOVE.has(method)) fail(node, `removing a listener of '${event.text}' is unsupported`);
+    const listener = ctx.detached(listenerNode, locals, errorParams, `a listener of '${event.text}'`);
+    const { once, prepend } = ADD.get(method);
+    const op = event.text === 'uncaughtException' ? 'process.onUncaught' : 'process.onRejection';
+    return host(op, [listener, bool(once), bool(prepend)], 'void');
+  }
   let value;
   if (ts.isArrowFunction(bare) || ts.isFunctionExpression(bare)) {
     const isAsync = bare.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword);

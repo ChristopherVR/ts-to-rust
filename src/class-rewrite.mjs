@@ -16,6 +16,7 @@ import { hasPromiseSubclasses, lowerPromiseSubclasses } from './promise-subclass
 import { hasStreams, lowerStreams } from './streams.mjs';
 import { hasNodeUtil, lowerNodeUtil } from './node-util.mjs';
 import { hasNodeStreams, lowerNodeStreams } from './node-streams.mjs';
+import { hasNodeModules, lowerNodeModules } from './node-modules-rewrite.mjs';
 import { lowerConstructorValues } from './constructor-values.mjs';
 import { setRewrittenOrigin } from './js-lane.mjs';
 import { applyEdits, blank } from './source-edits.mjs';
@@ -735,7 +736,8 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   const nodeStreams = [...files].some(file => hasNodeStreams(file.text));
   const classValues = [...files].some(file => /\bclass\b/u.test(file.text));
   const errorsReads = [...files].some(file => hasErrorsRead(file.text));
-  if (!errorsReads && !found.decorators && !found.mixins && !receivers.size && !builtins && !thens && !streams && !util && !nodeStreams && !classValues) return undefined;
+  const nodeModules = [...files].some(file => hasNodeModules(file.text));
+  if (!nodeModules && !errorsReads && !found.decorators && !found.mixins && !receivers.size && !builtins && !thens && !streams && !util && !nodeStreams && !classValues) return undefined;
   const edits = new Map([...files].map(file => [file, []]));
   const runtimeNodes = [];
   const decoratorNodes = [];
@@ -756,6 +758,16 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   // node:util's functions become plain TypeScript (src/node-util.mjs).
   if (util && lowerNodeUtil({ program, checker, files, fail, edits })) {
     // The modules loading at compile time cannot load node:util: they run the rewritten text.
+    const sources = new Map(originals ?? [...files].map(file => [file.fileName, file.text]));
+    for (const [file, list] of edits) {
+      if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
+    }
+    const first = rebuild(program, host, edits, evaluationExtras, sources);
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
+  }
+  // node:timers/promises and other Node.js APIs become plain TypeScript (src/node-modules-rewrite.mjs).
+  if (nodeModules && lowerNodeModules({ program, checker, files, fail, edits })) {
+    // The modules loading at compile time run the rewritten text, as for node:util.
     const sources = new Map(originals ?? [...files].map(file => [file.fileName, file.text]));
     for (const [file, list] of edits) {
       if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);

@@ -966,6 +966,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       .some(file => !file.isDeclarationFile && !isDefaultLibrary(file) && /\bfetch\s*\(/u.test(file.text)),
     closure: (node, locals, type) => closureExpression(node, locals, type),
     ownedFunction: (value, type, node) => ownedFunction(value, type, node),
+    detached: (node, locals, params, what) => promises.detached(node, locals, params, 'void', what),
     isUndefined: node => ts.isIdentifier(node) && isUndefined(node),
     errorValue: (node, locals) => promises.errorValue(node, locals, 'throw'),
     // Bytes a host function reads: a shared Uint8Array is read from its handle.

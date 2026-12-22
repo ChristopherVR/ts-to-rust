@@ -1965,6 +1965,10 @@ class __TsrNodeStream<R, W> extends __TsrNodeCore {
 }
 
 // Don't raise the hwm > 1GB.
+function __tsrNodePlainCallback(callback: () => void): (error: Error | null) => void {
+  return (_error: Error | null): void => callback();
+}
+
 // A new stream with a construct hook: destroyImpl.construct's `process.nextTick(constructNT)`.
 function __tsrNodeStarted<S extends __TsrNodeCore>(stream: S): S {
   process.nextTick((): void => stream._constructNT());

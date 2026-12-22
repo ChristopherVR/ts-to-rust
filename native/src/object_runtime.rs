@@ -319,6 +319,25 @@ pub mod __tsr_object {
     #[derive(Default)]
     pub struct Env(Option<Arc<dyn Erased + Send + Sync>>);
 
+    // @weak-env
+    /// The environment a closure that refers to itself finds its function value's in (see
+    /// `__tsr_func`'s slot): weak, so the closure does not keep it alive.
+    pub struct WeakEnv(Option<Weak<dyn Erased + Send + Sync>>);
+
+    impl WeakEnv {
+        /// The environment, while the closure reading itself is called (so it is alive).
+        pub fn upgrade(&self) -> Env {
+            Env(self.0.as_ref().and_then(Weak::upgrade))
+        }
+    }
+
+    impl Env {
+        pub fn downgrade(&self) -> WeakEnv {
+            WeakEnv(self.0.as_ref().map(Arc::downgrade))
+        }
+    }
+    // @weak-env-end
+
     impl Env {
         pub fn trace(&self, tracer: &mut Tracer) {
             if let Some(node) = &self.0 {

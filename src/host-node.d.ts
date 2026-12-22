@@ -113,8 +113,19 @@ declare module 'node:buffer' {
   export { Blob, Buffer } from 'buffer';
 }
 
+/** `process.stdout` and `process.stderr`: the members compiled code provides. */
+interface NodeStdioStream {
+  write(chunk: string | Uint8Array, callback?: (error: Error | null) => void): boolean;
+  write(chunk: string, encoding?: 'utf8' | 'utf-8', callback?: (error: Error | null) => void): boolean;
+  readonly isTTY: boolean | undefined;
+  readonly columns: number | undefined;
+  readonly rows: number | undefined;
+}
+
 /** Node.js's `process`: the members compiled code provides. */
 interface NodeProcess {
+  readonly stdout: NodeStdioStream;
+  readonly stderr: NodeStdioStream;
   readonly argv: string[];
   readonly env: { readonly [name: string]: string | undefined };
   cwd(): string;
@@ -123,7 +134,7 @@ interface NodeProcess {
   readonly pid: number;
   uptime(): number;
   chdir(directory: string): void;
-  readonly hrtime: { bigint(): bigint };
+  readonly hrtime: { (time?: [number, number]): [number, number]; bigint(): bigint };
   readonly version: string;
   /** Node.js's `process.versions`, read by name. */
   readonly versions: { readonly [name in 'node' | 'acorn' | 'ada' | 'amaro' | 'ares' | 'brotli' | 'cldr' | 'icu' | 'llhttp'
@@ -139,6 +150,16 @@ interface NodeProcess {
   prependOnceListener(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
   off(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
   removeListener(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
+  on(event: 'uncaughtException', listener: (error: Error, origin: 'uncaughtException' | 'unhandledRejection') => void): this;
+  once(event: 'uncaughtException', listener: (error: Error, origin: 'uncaughtException' | 'unhandledRejection') => void): this;
+  addListener(event: 'uncaughtException', listener: (error: Error, origin: 'uncaughtException' | 'unhandledRejection') => void): this;
+  prependListener(event: 'uncaughtException', listener: (error: Error, origin: 'uncaughtException' | 'unhandledRejection') => void): this;
+  prependOnceListener(event: 'uncaughtException', listener: (error: Error, origin: 'uncaughtException' | 'unhandledRejection') => void): this;
+  on(event: 'unhandledRejection', listener: (reason: unknown) => void): this;
+  once(event: 'unhandledRejection', listener: (reason: unknown) => void): this;
+  addListener(event: 'unhandledRejection', listener: (reason: unknown) => void): this;
+  prependListener(event: 'unhandledRejection', listener: (reason: unknown) => void): this;
+  prependOnceListener(event: 'unhandledRejection', listener: (reason: unknown) => void): this;
   getBuiltinModule(id: 'node:fs' | 'fs'): typeof import('node:fs');
   getBuiltinModule(id: 'node:fs/promises' | 'fs/promises'): typeof import('node:fs/promises');
   getBuiltinModule(id: 'node:path' | 'path'): typeof import('node:path');
@@ -198,7 +219,40 @@ declare namespace NodeJS {
   }
 }
 
+declare module 'node:readline' {
+  export interface Interface {
+    on(event: 'line', listener: (line: string) => void): this;
+    on(event: 'close', listener: () => void): this;
+    on(event: 'error', listener: (error: Error) => void): this;
+    once(event: 'line', listener: (line: string) => void): this;
+    once(event: 'close', listener: () => void): this;
+    once(event: 'error', listener: (error: Error) => void): this;
+    addListener(event: 'line', listener: (line: string) => void): this;
+    addListener(event: 'close', listener: () => void): this;
+    addListener(event: 'error', listener: (error: Error) => void): this;
+    close(): void;
+    [Symbol.asyncIterator](): AsyncIterableIterator<string>;
+  }
+  export function createInterface(options: { input: import('node:stream').Readable<Buffer>; crlfDelay?: number }): Interface;
+  export function createInterface(options: { input: import('node:stream').Readable<string>; crlfDelay?: number }): Interface;
+}
+declare module 'readline' {
+  export * from 'node:readline';
+}
+
 declare module 'node:fs' {
+  interface ReadStreamOptions {
+    flags?: string;
+    start?: number;
+    end?: number;
+    highWaterMark?: number;
+  }
+  export function createReadStream(path: string, encoding: 'utf8' | 'utf-8'): import('node:stream').Readable<string>;
+  export function createReadStream(path: string, options: ReadStreamOptions & { encoding: 'utf8' | 'utf-8' }): import('node:stream').Readable<string>;
+  export function createReadStream(path: string, options?: ReadStreamOptions): import('node:stream').Readable<Buffer>;
+  export function createWriteStream(path: string, options?: 'utf8' | 'utf-8' | { flags?: string; encoding?: 'utf8' | 'utf-8'; start?: number; highWaterMark?: number }): import('node:stream').Writable<Buffer>;
+  export type ReadStream = import('node:stream').Readable<Buffer>;
+  export type WriteStream = import('node:stream').Writable<Buffer>;
   export interface Stats {
     isFile(): boolean;
     isDirectory(): boolean;
@@ -599,7 +653,10 @@ declare module 'node:zlib' {
   export interface ZlibStream {
     write(chunk: string | Uint8Array, callback?: (error: Error | null) => void): boolean;
     end(callback?: (error: Error | null) => void): this;
+    // `end(resolve)`, as @types/node declares it.
+    end(callback: () => void): this;
     end(chunk: string | Uint8Array | null, callback?: (error: Error | null) => void): this;
+    end(chunk: string | Uint8Array | null, callback: () => void): this;
     on(event: 'data', listener: (chunk: Buffer) => void): this;
     on(event: 'error', listener: (error: Error) => void): this;
     on(event: 'end' | 'finish' | 'close' | 'drain' | 'pause' | 'resume', listener: () => void): this;
@@ -755,7 +812,7 @@ declare module 'node:stream' {
   export interface WritableSide<T> {
     write(chunk: StreamChunk<T>, callback?: (error: Error | null) => void): boolean;
   }
-  type AnyStream = Readable<any> | Writable<any> | ZlibStream;
+  type AnyStream = Readable<any> | Writable<any> | ZlibStream | NodeStdioStream;
   interface StreamOptions {
     highWaterMark?: number;
     objectMode?: boolean;
@@ -860,7 +917,9 @@ declare module 'node:stream' {
     write(chunk: StreamChunk<T>, callback?: (error: Error | null) => void): boolean;
     write(chunk: StreamChunk<T>, encoding: string, callback?: (error: Error | null) => void): boolean;
     end(callback?: (error: Error | null) => void): this;
+    end(callback: () => void): this;
     end(chunk: StreamChunk<T> | null, callback?: (error: Error | null) => void): this;
+    end(chunk: StreamChunk<T> | null, callback: () => void): this;
     end(chunk: StreamChunk<T>, encoding: string, callback?: (error: Error | null) => void): this;
     cork(): void;
     uncork(): void;
@@ -889,7 +948,9 @@ declare module 'node:stream' {
     write(chunk: StreamChunk<W>, callback?: (error: Error | null) => void): boolean;
     write(chunk: StreamChunk<W>, encoding: string, callback?: (error: Error | null) => void): boolean;
     end(callback?: (error: Error | null) => void): this;
+    end(callback: () => void): this;
     end(chunk: StreamChunk<W> | null, callback?: (error: Error | null) => void): this;
+    end(chunk: StreamChunk<W> | null, callback: () => void): this;
     end(chunk: StreamChunk<W>, encoding: string, callback?: (error: Error | null) => void): this;
     cork(): void;
     uncork(): void;
@@ -928,13 +989,119 @@ declare module 'stream' {
 declare module 'node:stream/promises' {
   import type { ZlibStream } from 'node:zlib';
   import type { Readable, Writable } from 'node:stream';
-  type AnyStream = Readable<any> | Writable<any> | ZlibStream;
+  type AnyStream = Readable<any> | Writable<any> | ZlibStream | NodeStdioStream;
   export function pipeline(...streams: [AnyStream, AnyStream, ...AnyStream[]]): Promise<void>;
   export function finished(stream: AnyStream): Promise<void>;
 }
 
 declare module 'stream/promises' {
   export * from 'node:stream/promises';
+}
+
+/**
+ * `node:assert`: the function and its methods. `export =` is not allowed in a declaration file
+ * of an ES module package, so the module has a default export and named ones (as `node:path`).
+ */
+declare function TsrNodeAssert(value: unknown, message?: string | Error): asserts value;
+declare namespace TsrNodeAssert {
+  function ok(value: unknown, message?: string | Error): asserts value;
+  function equal(actual: unknown, expected: unknown, message?: string | Error): void;
+  function notEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+  function strictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+  function notStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+  function deepEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+  function deepStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+  function notDeepStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+  function fail(message?: string | Error): never;
+  function ifError(value: unknown): void;
+  function match(value: string, regExp: RegExp, message?: string | Error): void;
+  function doesNotMatch(value: string, regExp: RegExp, message?: string | Error): void;
+  function throws(block: () => unknown, message?: string): void;
+  function throws(block: () => unknown, error: object, message?: string): void;
+  function doesNotThrow(block: () => unknown, message?: string): void;
+  function rejects(block: (() => Promise<unknown>) | Promise<unknown>, message?: string): Promise<void>;
+  function rejects(block: (() => Promise<unknown>) | Promise<unknown>, error: object, message?: string): Promise<void>;
+  function doesNotReject(block: (() => Promise<unknown>) | Promise<unknown>, message?: string): Promise<void>;
+  const strict: typeof TsrNodeAssert;
+}
+
+declare module 'node:assert' {
+  export import ok = TsrNodeAssert.ok;
+  export import equal = TsrNodeAssert.equal;
+  export import notEqual = TsrNodeAssert.notEqual;
+  export import strictEqual = TsrNodeAssert.strictEqual;
+  export import notStrictEqual = TsrNodeAssert.notStrictEqual;
+  export import deepEqual = TsrNodeAssert.deepEqual;
+  export import deepStrictEqual = TsrNodeAssert.deepStrictEqual;
+  export import notDeepStrictEqual = TsrNodeAssert.notDeepStrictEqual;
+  export import fail = TsrNodeAssert.fail;
+  export import ifError = TsrNodeAssert.ifError;
+  export import match = TsrNodeAssert.match;
+  export import doesNotMatch = TsrNodeAssert.doesNotMatch;
+  export import throws = TsrNodeAssert.throws;
+  export import doesNotThrow = TsrNodeAssert.doesNotThrow;
+  export import rejects = TsrNodeAssert.rejects;
+  export import doesNotReject = TsrNodeAssert.doesNotReject;
+  export import strict = TsrNodeAssert.strict;
+  export default TsrNodeAssert;
+}
+
+declare module 'assert' {
+  export { default } from 'node:assert';
+  export * from 'node:assert';
+}
+
+declare module 'node:assert/strict' {
+  export { default } from 'node:assert';
+  export * from 'node:assert';
+}
+
+declare module 'assert/strict' {
+  export { default } from 'node:assert';
+  export * from 'node:assert';
+}
+
+declare module 'node:events' {
+  // The type arguments of EventEmitter (an event map, as @types/node declares it) are not used:
+  // each event's arguments come from the listeners and emits of the program.
+  export class EventEmitter<T = any> {
+    constructor();
+    on(event: string, listener: (...args: any[]) => void): this;
+    addListener(event: string, listener: (...args: any[]) => void): this;
+    once(event: string, listener: (...args: any[]) => void): this;
+    prependListener(event: string, listener: (...args: any[]) => void): this;
+    prependOnceListener(event: string, listener: (...args: any[]) => void): this;
+    off(event: string, listener: (...args: any[]) => void): this;
+    removeListener(event: string, listener: (...args: any[]) => void): this;
+    removeAllListeners(event?: string): this;
+    emit(event: string, ...args: any[]): boolean;
+    listenerCount(event: string): number;
+    eventNames(): string[];
+    setMaxListeners(n: number): this;
+    getMaxListeners(): number;
+  }
+  export function once(emitter: EventEmitter, event: string): Promise<any[]>;
+  export function once(emitter: import('node:stream').Readable<any> | import('node:stream').Writable<any>,
+    event: 'finish' | 'close' | 'drain' | 'end'): Promise<void[]>;
+  export default EventEmitter;
+}
+
+declare module 'events' {
+  export * from 'node:events';
+  import EventEmitter from 'node:events';
+  export default EventEmitter;
+}
+
+declare module 'node:timers/promises' {
+  export function setTimeout(delay?: number): Promise<void>;
+  export function setTimeout<T>(delay: number | undefined, value: T): Promise<T>;
+  export function setImmediate(): Promise<void>;
+  export function setImmediate<T>(value: T): Promise<T>;
+  export const scheduler: { wait(delay?: number): Promise<void> };
+}
+
+declare module 'timers/promises' {
+  export * from 'node:timers/promises';
 }
 
 declare namespace TsrNodeUtil {
