@@ -301,6 +301,22 @@ export async function handles(): Promise<string> {
 `, ['parameter', 'iterated', 'handles']);
 });
 
+test('bytes an async function shares with its caller are seen changed', async t => {
+  await compareAwaited(t, `
+async function first(data: Uint8Array): Promise<number> {
+  await null;
+  return data[0] ?? -1;
+}
+function passed(data: Uint8Array): Promise<number> { return first(data); }
+export async function f(): Promise<string> {
+  const data = new Uint8Array([7]);
+  const p = passed(data);
+  data[0] = 9;
+  return String(await p);
+}
+`, ['f']);
+});
+
 test('captures that cannot be shared still fail', async t => {
   await rejects(t, [
     ['a union local', `

@@ -785,13 +785,6 @@ export function f(): number { return structuredClone(new Box()).value; }`, /stru
 }`, /cannot change/u],
     ['the hash of a key algorithm as a value', `export function f(k: CryptoKey): KeyAlgorithm { return (k.algorithm as HmacKeyAlgorithm).hash; }`,
       /a key's algorithm supports name, length, namedCurve, modulusLength, publicExponent and hash.name, not hash/u],
-    ['bytes an async function shares with its caller', `async function first(data: Uint8Array): Promise<number> {
-  await null;
-  return data[0] ?? -1;
-}
-export function f(data: Uint8Array): Promise<number> {
-  return first(data);
-}`, /async call copies this parameter/u],
   ]);
 });
 
