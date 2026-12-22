@@ -727,8 +727,11 @@ declare module 'node:stream' {
   export type StreamChunk<T> = 0 extends (1 & T) ? any : [T] extends [Buffer] ? string | Uint8Array : T;
   /** The callback of `_write`, `_final`, `_destroy` and `_construct`. */
   export type StreamCallback = (error?: Error | null) => void;
-  /** The callback of `_transform` and `_flush`: an error, or a chunk to push. */
-  export type TransformCallback<T = Buffer> = (error?: Error | null, data?: StreamChunk<T> | null) => void;
+  /**
+   * The callback of `_transform` and `_flush`: an error, or a chunk to push. (Named without a
+   * type argument, as with `@types/node`, it takes the stream's chunks.)
+   */
+  export type TransformCallback<T = any> = (error?: Error | null, data?: StreamChunk<T> | null) => void;
   /** What can be piped to with chunks of type `T`. */
   export interface WritableSide<T> {
     write(chunk: StreamChunk<T>, callback?: (error: Error | null) => void): boolean;
@@ -770,8 +773,8 @@ declare module 'node:stream' {
     construct?(this: Duplex<R, W>, callback: StreamCallback): void;
   }
   export interface TransformOptions<I = Buffer, O = I> extends DuplexSideOptions {
-    transform?(this: Transform<I, O>, chunk: I, encoding: string, callback: TransformCallback<O>): void;
-    flush?(this: Transform<I, O>, callback: TransformCallback<O>): void;
+    transform?(this: Transform<I, O>, chunk: I, encoding: string, callback: TransformCallback<NoInfer<O>>): void;
+    flush?(this: Transform<I, O>, callback: TransformCallback<NoInfer<O>>): void;
     final?(this: Transform<I, O>, callback: StreamCallback): void;
     destroy?(this: Transform<I, O>, error: Error | null, callback: StreamCallback): void;
     construct?(this: Transform<I, O>, callback: StreamCallback): void;

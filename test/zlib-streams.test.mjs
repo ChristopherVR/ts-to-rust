@@ -441,8 +441,9 @@ test('zlib stream forms that are not supported fail at conversion', async t => {
       /not assignable to parameter/u],
     ['a method read as a value', "import { createGzip } from 'node:zlib'; export function f(): void { const s = createGzip(); const write = s.write; }",
       /write of a node:zlib stream must be called/u],
-    ['Readable.from', "import { Readable } from 'node:stream'; export function f(): void { Readable.from([1, 2]); }",
-      /Property 'from' does not exist/u],
+    // (Readable.from compiles: see test/node-streams.test.mjs.)
+    ['Duplex.from', "import { Duplex } from 'node:stream'; export function f(): void { Duplex.from([1, 2]); }",
+      /Duplex.from is not supported/u],
     ['options of a decompressor', "import { createGunzip } from 'node:zlib'; export function f(): void { createGunzip({ chunkSize: 1024 }); }",
       /Expected 0 arguments/u],
     ['a pipeline callback that cannot take undefined', "import { createGzip, createGunzip } from 'node:zlib'; import { pipeline } from 'node:stream'; export function f(): void { pipeline(createGzip(), createGunzip(), (err: Error | null) => {}); }",

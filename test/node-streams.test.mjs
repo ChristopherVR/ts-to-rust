@@ -793,6 +793,15 @@ export async function iterating(): Promise<string> {
   return done();
 }
 
+interface Item { id: number; name: string }
+export async function records(): Promise<string> {
+  const items: Item[] = [{ id: 1, name: 'a' }, { id: 2, name: 'b' }];
+  const set = new Set([3, 4]);
+  for await (const item of Readable.from(items)) log.push(item.name + String(item.id));
+  for await (const value of Readable.from(set)) log.push(String(value));
+  return done() + String(items.length + set.size);
+}
+
 export async function piping(): Promise<string> {
   const doubled = new Transform<number, number>({ objectMode: true, transform(chunk, encoding, callback) { callback(null, chunk * 2); } });
   const sink = new Writable<number>({ objectMode: true, write(chunk, encoding, callback) { log.push('sink ' + String(chunk)); callback(); } });
@@ -834,6 +843,7 @@ test('streams of a project with @types/node as in Node.js', async t => {
   await matchesNode(t, `import { Readable, Transform, Writable, PassThrough, type TransformCallback } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGzip, createGunzip } from 'node:zlib';
+interface Item { id: number; name: string }
 
 export async function run(): Promise<string> {
   const lines: string[] = [];
@@ -858,6 +868,21 @@ export async function run(): Promise<string> {
   });
   await pipeline(source, upper, createGzip(), createGunzip(), sink);
   for await (const piece of Readable.from(['a', 'b'])) lines.push(String(piece));
+  const items: Item[] = [{ id: 1, name: 'a' }, { id: 2, name: 'b' }];
+  const double = new Transform({
+    objectMode: true,
+    transform(item: Item, _encoding: BufferEncoding, callback: TransformCallback) {
+      callback(null, { id: item.id * 2, name: item.name });
+    },
+  });
+  const collect = new Writable({
+    objectMode: true,
+    write(item: Item, _encoding, callback) {
+      lines.push(item.name + String(item.id));
+      callback();
+    },
+  });
+  await pipeline(Readable.from(items), double, collect);
   const pass = new PassThrough();
   pass.on('data', (d: Buffer) => lines.push(d.toString()));
   pass.end('x');

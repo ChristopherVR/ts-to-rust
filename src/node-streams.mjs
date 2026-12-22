@@ -555,10 +555,10 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
         overrides.set(call, () => `__tsrNodeFromSync<${type}>(${made()}${defaultHwm}, ${text()}, true)`);
         return;
       }
-      const collection = checker.isArrayType(sourceType) || checker.isTupleType(sourceType)
-        || library && ['Set', 'ReadonlySet', 'Map', 'ReadonlyMap', 'ArrayIterator', 'MapIterator', 'SetIterator'].includes(symbol.name);
-      if (collection) {
-        overrides.set(call, () => `__tsrNodeFromSync<${type}>(${made()}${defaultHwm}, __tsrNodeWrap<${type}>(${text()}), false)`);
+      const array = checker.isArrayType(sourceType) || checker.isTupleType(sourceType);
+      if (array || library && ['Set', 'ReadonlySet', 'Map', 'ReadonlyMap', 'ArrayIterator', 'MapIterator', 'SetIterator'].includes(symbol.name)) {
+        const wrap = array ? '__tsrNodeWrapArray' : '__tsrNodeWrap';
+        overrides.set(call, () => `__tsrNodeFromSync<${type}>(${made()}${defaultHwm}, ${wrap}<${type}>(${text()}), false)`);
         return;
       }
       fail(source, `Readable.from of ${checker.typeToString(sourceType)} is unsupported: pass an array, a Set, a Map, a generator, an async generator, a string or a Buffer`);

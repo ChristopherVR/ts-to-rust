@@ -8,6 +8,10 @@ function* __tsrNodeWrap<T>(items: Iterable<T>): Generator<T, void, unknown> {
   yield* items;
 }
 
+function* __tsrNodeWrapArray<T>(items: readonly T[]): Generator<T, void, unknown> {
+  yield* items;
+}
+
 // `Readable.from` of a string or a Buffer: one chunk.
 function __tsrNodeFromValue<T>(options: __TsrNodeOptions<T, T>, value: T): __TsrNodeStream<T, T> {
   options.readFn((self: __TsrNodeStream<T, T>, size: number): void => {
