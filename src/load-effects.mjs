@@ -41,6 +41,37 @@ export function findLoadEffects({ modules, checker }) {
   const holdsObject = node => Boolean(checker.getTypeAtLocation(node).flags
     & (ts.TypeFlags.Object | ts.TypeFlags.Union | ts.TypeFlags.Intersection));
 
+  // The functions held by each member name: a call through a base class, an interface or an
+  // object may run any of them.
+  let named;
+  const implementations = name => {
+    if (!named) {
+      named = new Map();
+      const add = (member, body) => {
+        if (body && ts.isFunctionLike(body) && body.body) named.set(member, [...named.get(member) ?? [], body]);
+      };
+      const held = value => {
+        value = strip(value);
+        if (!ts.isIdentifier(value)) return value;
+        const declaration = symbolOf(value)?.valueDeclaration;
+        return declaration && ts.isVariableDeclaration(declaration) && declaration.initializer
+          ? strip(declaration.initializer) : declaration;
+      };
+      for (const module of modules.keys()) {
+        (function scan(node) {
+          if (node.name && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))) {
+            if (ts.isMethodDeclaration(node)) add(node.name.text, node);
+            else if ((ts.isPropertyDeclaration(node) || ts.isPropertyAssignment(node)) && node.initializer) {
+              add(node.name.text, held(node.initializer));
+            } else if (ts.isShorthandPropertyAssignment(node)) add(node.name.text, held(node.name));
+          }
+          ts.forEachChild(node, scan);
+        })(module);
+      }
+    }
+    return named.get(name) ?? [];
+  };
+
   // The static field or module variable whose value `node` reads or writes into. `env` maps
   // locals and parameters (and `this`) to the ones they hold.
   function rootOf(node, env) {
@@ -94,8 +125,10 @@ export function findLoadEffects({ modules, checker }) {
     // Every body a call of `name` may run.
     const call = (name, args, env, receiver) => {
       const symbol = symbolOf(name);
-      const bodies = [];
-      for (const declaration of symbol?.declarations ?? []) {
+      const member = ts.isPropertyAccessExpression(name.parent) && name.parent.name === name
+        && symbol?.declarations?.some(inModules);
+      const bodies = member ? [...implementations(name.text)] : [];
+      for (const declaration of member ? [] : symbol?.declarations ?? []) {
         if (!inModules(declaration)) continue;
         if ((ts.isFunctionDeclaration(declaration) || ts.isMethodDeclaration(declaration)) && declaration.body) bodies.push(declaration);
         else if ((ts.isVariableDeclaration(declaration) || ts.isPropertyDeclaration(declaration)) && declaration.initializer

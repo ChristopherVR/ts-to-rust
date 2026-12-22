@@ -46,6 +46,18 @@ class Commands {
 Commands.all.push('top');
 Commands.add('call');
 Commands.handlers.set('h', new Item());
+class Ticks { static count = 0; }
+function bump(): number { return ++Ticks.count; }
+const table = { bump };
+interface Runner { run(): number; }
+class Impl implements Runner { run(): number { Ticks.count += 10; return 1; } }
+function start(runner: Runner): number { return runner.run(); }
+class Walker { go(): number { return 0; } }
+class Sprinter extends Walker { override go(): number { Ticks.count += 100; return 2; } }
+function drive(walker: Walker): number { return walker.go(); }
+const bumped = table.bump();
+const started = start(new Impl());
+const driven = drive(new Sprinter());
 class Seen { static names: string[] = []; }
 class Log {
   static lines: string[] = [];
@@ -65,6 +77,9 @@ export function aliases(): string {
   Item.seen[0]!.hits++;
   return names.join() + holder.names.join() + R.kept.join() + ids.join() + item.hits + Item.seen[0]!.hits + Item.seen.length;
 }
+export function members(): string {
+  return String(Ticks.count) + bumped + started + driven;
+}
 export function topLevel(): string {
   Commands.add('run');
   return Commands.all.join() + Commands.count + Commands.handlers.size + Seen.names.join() + Log.lines.join();
@@ -77,7 +92,7 @@ export function instances(): string {
 `;
 
 test('changes made while the modules load are in place when the program runs', async t => {
-  await compareStrings(t, SOURCE, ['statics', 'later', 'aliases', 'topLevel', 'instances']);
+  await compareStrings(t, SOURCE, ['statics', 'later', 'aliases', 'members', 'topLevel', 'instances']);
 });
 
 test('load-time changes that cannot be computed at compile time fail', async t => {
