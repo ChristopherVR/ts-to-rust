@@ -4508,6 +4508,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return value && rest.every(part => part === value || parts.includes(part)) ? value : type;
   }
 
+  // `cond && { a: 1, b: null }` of a boolean where `false | R` is expected: `cond ? {...} :
+  // false`, so the literal takes `R`'s field types (its own would type `b` as `null` only).
+  function booleanAndLiteral(node, locals) {
+    if (node.operatorToken.kind !== K.AmpersandAmpersandToken || !ts.isObjectLiteralExpression(stripParens(node.right))
+        || !(checker.getTypeAtLocation(node.left).flags & (ts.TypeFlags.Boolean | ts.TypeFlags.BooleanLiteral))) return undefined;
+    const contextual = checker.getContextualType(node);
+    const type = contextual && valueType(contextual);
+    const members = unionAt(definedOf(type) ?? type)?.members;
+    const record = members?.filter(member => recordOf(member));
+    if (record?.length !== 1 || !members.includes('bool')) return undefined;
+    const test = condition(node.left, locals);
+    const yes = coerce(owned(expression(node.right, locals), node.right), record[0], node.right);
+    return { type, ir: { kind: 'conditional', test: test.ir,
+      yes: coerce({ type: record[0], ir: yes }, type, node.right),
+      no: coerce({ type: 'bool', ir: { kind: 'literal', type: 'bool', value: 'false' } }, type, node) } };
+  }
+
   // Whether a checked type admits `undefined` or `null`.
   function mayBeEmpty(type) {
     const empty = ts.TypeFlags.Undefined | ts.TypeFlags.Null;
@@ -8095,6 +8112,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         };
         return { type, ir: dictLiteral(node, type) };
       }
+      // The record member of a union of primitives and one record (`cond && { a: 1, b: null }`
+      // where `false | R` is expected) types the literal, so `null` fits its nullable field.
+      const members = unionAt(type)?.members.filter(member => recordOf(member));
+      if (members?.length === 1) type = members[0];
       if (!recordOf(type)) type = valueType(checker.getTypeAtLocation(node));
       const fields = recordFields(type);
       if (!fields && node.properties.some(property => property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
@@ -8858,6 +8879,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         value: { kind: 'literal', type: 'bool', value: 'true' }, effects, then: last.ir } };
     }
     if (ts.isBinaryExpression(node)) {
+      const chosen = booleanAndLiteral(node, locals);
+      if (chosen) return chosen;
       const typeofIr = typeofTest(node, locals);
       if (typeofIr) return typeofIr;
       // A boolean `&&` / `||` is a condition: a decided left side skips the right.
