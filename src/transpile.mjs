@@ -1307,6 +1307,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     checker, fail, isDefaultLibrary, hasFn, elementOf, domException: (node, locals) => host.domException(node, locals),
     toFunc: type => toFunc(type),
     isComposite: type => isCollection(type) || Boolean(recordOf(type)),
+    isCollection: type => isCollection(type),
     // A collection kind sharing would let several closures change (see `failShared`), and
     // whether a type is already a shared handle, which closures capture by reference.
     shareableKind: type => shareableKind(type), sharedHandle: type => Boolean(sharedCollectionOf(definedOf(type) ?? type)),
@@ -1360,6 +1361,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A shared collection's handle itself, where an expression would read its items.
     handle: (node, locals) => lowerExpression(node, locals),
     isComposite: type => isCollection(type) || Boolean(recordOf(type)),
+    isCollection: type => isCollection(type),
     sharedRecord: type => Boolean(sharedRecordOf(definedOf(type) ?? type)),
     valueType: type => valueType(type), ownedType: type => ownedType(type),
     coerce: (value, target, node) => coerce(value, target, node), owned: (value, node) => owned(value, node),

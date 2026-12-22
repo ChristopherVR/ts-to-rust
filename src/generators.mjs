@@ -425,6 +425,8 @@ export function createGeneratorLowering(ctx) {
         if (node.finallyBlock) scan(node.finallyBlock, true);
       } else ts.forEachChild(node, child => scan(child, cleaning));
     })(fn.body, false);
+    // (What was found to pass while this function was assumed to is not known to.)
+    if (!passes) for (const [other, known] of passing) if (known) passing.delete(other);
     passing.set(fn, passes);
     return passes;
   }
@@ -771,6 +773,13 @@ export function createGeneratorLowering(ctx) {
       checkCopied(node, 'an iterator over an array');
       return repeated(value.type, value.ir);
     }
+    // A shared Map or Set where an `Iterable` is expected.
+    const keyed = ctx.sharedItems(value.type) ?? '';
+    if (ctx.mapOf(keyed) || ctx.setOf(keyed)) {
+      const name = `__tsr_source${loops++}`;
+      const made = sharedKeyedIterator({ type: value.type, ir: { kind: 'variable', name } }, ctx.setOf(keyed) ? 'values' : 'entries', node);
+      if (made.type === target) return { kind: 'geniterable', name, type: value.type, value: value.ir, make: made.ir };
+    }
     // A shared array: each iteration reads it live, as JavaScript's array iterator does.
     if (ctx.elementOf(ctx.sharedItems(value.type) ?? '') === yields) {
       const name = `__tsr_source${loops++}`;
@@ -837,6 +846,47 @@ export function createGeneratorLowering(ctx) {
     return { type, ir: { kind: 'bind', name: handle, value: value.ir, then: {
       kind: 'bind', name: index, value: { kind: 'cellnew', value: number('0') },
       then: { kind: 'genmethods', type, next, return: null, throw: null } } } };
+  }
+
+  // An iterator over a shared Map or Set, which reads it live as JavaScript's does (entries added
+  // are visited, deleted ones skipped, and it has no `return()` or `throw()`). `part` is what each
+  // step gives. Undefined for other values.
+  function sharedKeyedIterator(value, part, node) {
+    const type = ctx.sharedItems(value.type) ?? '';
+    const map = ctx.mapOf(type);
+    const key = map ? map[0] : ctx.setOf(type);
+    if (!key) return undefined;
+    const held = part === 'keys' || !map && part !== 'entries' ? [key] : part === 'values' ? [map[1]] : [key, map?.[1] ?? key];
+    if (held.some(item => ctx.isCollection(ctx.definedOf(item) ?? item) || ctx.hasFn(item) || ['bytes', 'dataview'].includes(item))) {
+      fail(node, 'an iterator over a Map or Set that other code can change needs keys and values other than arrays, dictionaries, Maps, Sets and functions; iterate a copy (for example [...x])');
+    }
+    const id = adapters++;
+    const [handle, made, k, v, item] = ['handle', 'made', 'key', 'value', 'item'].map(name => `__tsr_${name}${id}`);
+    const names = held.length === 1 ? [held[0] === key && (part === 'keys' || !map) ? k : v] : map ? [k, v] : [k, k];
+    const yields = held.length === 1 ? held[0]
+      : held[0] === held[1] ? `array<${key}>` : ctx.tupleFromFields(held.map((field, index) => ({ name: '_' + index, type: field })));
+    if (ctx.definedOf(yields) || yields?.startsWith('nullish<')) fail(node, 'an iterator over optional values of a Map or Set that other code can change is unsupported; iterate a copy (for example [...x])');
+    const fields = names.map(name => ({ kind: 'variable', name }));
+    const step = held.length === 1 ? fields[0]
+      : { kind: held[0] === held[1] ? 'arrayliteral' : 'recordliteral', type: yields, [held[0] === held[1] ? 'items' : 'fields']: fields };
+    const type_ = generatorType({ yields });
+    const loop = { kind: 'forofmap', live: true, input: { kind: 'load', target: { kind: 'field', object: { kind: 'variable', name: handle }, field: 'items' } },
+      ...(names.includes(k) ? { key: k } : {}), ...(names.includes(v) ? { value: v } : {}),
+      body: held.length > 1 ? [{ kind: 'yield', value: step }]
+        : [{ kind: 'let', name: item, type: yields, mutable: false, value: step }, { kind: 'yield', value: { kind: 'variable', name: item } }] };
+    const next = { kind: 'func', type: `func<${ctx.optionalOf(yields)}>`, value: { kind: 'closure', type: `fn<${ctx.optionalOf(yields)}>`, params: [],
+      body: [
+        { kind: 'let', name: item, type: ctx.optionalOf(yields), mutable: false, value: { kind: 'gennext', input: { kind: 'variable', name: made } } },
+        { kind: 'return', value: { kind: 'variable', name: item } }] } };
+    return { type: type_, ir: { kind: 'bind', name: handle, value: value.ir, then: { kind: 'bind', name: made,
+      value: { kind: 'generator', type: type_, body: [loop], owns: false },
+      then: { kind: 'genmethods', type: type_, next, return: null, throw: null } } } };
+  }
+  // The handle of the shared Map or Set `node` names, or undefined.
+  function sharedKeyed(node, locals) {
+    const type = ctx.valueType(ctx.typeAt(node));
+    const items = type && ctx.sharedItems(type);
+    return items && (ctx.mapOf(items) || ctx.setOf(items)) ? ctx.handle(node, locals) : undefined;
   }
 
   // The iterator a loop or a delegation reads (`[Symbol.iterator]()` of the value).
@@ -1230,6 +1280,8 @@ export function createGeneratorLowering(ctx) {
   // The default Map iterator produces the same tuple shapes as entries().
   // A Set's default iterator yields its values, once each.
   function collectionInput(input, node, immediate = false) {
+    const live = !immediate && sharedKeyedIterator(input, ctx.setOf(ctx.sharedItems(input.type) ?? '') ? 'values' : 'entries', node);
+    if (live) return live;
     const type = ctx.mapOf(input.type) || ctx.setOf(input.type) ? input.type : ctx.collectionType(node);
     if (!immediate) checkCopied(node, 'a collection iterator');
     const element = ctx.setOf(type);
@@ -1268,7 +1320,9 @@ export function createGeneratorLowering(ctx) {
         if (ctx.valueType(ctx.typeAt(callee.expression)) === 'host<urlsearchparams>') {
           return paramsIterator(ctx.expression(callee.expression, locals));
         }
-        if (ctx.collectionType(callee.expression)) return collectionInput(ctx.expression(callee.expression, locals), callee.expression);
+        if (ctx.collectionType(callee.expression)) {
+          return collectionInput(sharedKeyed(callee.expression, locals) ?? ctx.expression(callee.expression, locals), callee.expression);
+        }
         const parts = generatorParts(ctx.valueType(ctx.typeAt(callee.expression)) ?? '');
         if (parts && !parts.async) {
           const value = ctx.expression(callee.expression, locals);
@@ -1283,6 +1337,8 @@ export function createGeneratorLowering(ctx) {
     const method = callee.name.text;
     const receiver = ctx.valueType(ctx.typeAt(callee.expression));
     if (receiver === 'host<urlsearchparams>') return paramsIterator(ctx.expression(callee.expression, locals), method);
+    const keyed = sharedKeyed(callee.expression, locals);
+    if (keyed) return sharedKeyedIterator(keyed, method, callee.expression);
     if (method === 'entries') return entries(node, locals);
     let array;
     if (ctx.collectionType(callee.expression)) {

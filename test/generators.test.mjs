@@ -704,3 +704,67 @@ test('generator features outside the supported subset fail at conversion', async
       /an entries\(\) iterator keeps a copy of xs, which changes later/u],
   ]);
 });
+
+// Iterators over a Map or Set that changes read it live: entries added are visited, deleted ones
+// are not, and leaving a loop does not end them.
+const LIVE_KEYED = `
+function* values(m: Map<string, number>, s: Set<number>): Generator<number> { yield* m.values(); yield* s; }
+export function delegated(): string {
+  const m = new Map([['a', 1]]);
+  const s = new Set([5]);
+  const g = values(m, s);
+  const out = [g.next().value];
+  m.set('b', 2);
+  s.add(6);
+  m.delete('a');
+  for (const v of g) out.push(v);
+  return out.join();
+}
+function* names(m: Map<string, number>): Generator<string> { yield* m.keys(); }
+export function readded(): string {
+  const m = new Map([['a', 1], ['b', 2]]);
+  const g = names(m);
+  g.next();
+  m.delete('a');
+  m.set('a', 3);
+  return [...g].join();
+}
+export function stored(): string {
+  const m = new Map([['a', 1], ['b', 2], ['c', 3]]);
+  const it = m.entries();
+  for (const [key] of it) if (key === 'a') break;
+  m.set('d', 4);
+  m.delete('b');
+  const out: string[] = [];
+  for (const [key, value] of it) out.push(key + value);
+  m.set('z', 1);
+  return out.join() + String(it.next().done);
+}
+export function cleared(): string {
+  const m = new Map<string, number>([['a', 1]]);
+  const it = m[Symbol.iterator]();
+  m.clear();
+  return String(it.next().done);
+}
+class Bag { items = new Set([1, 2, 3]); *all(): Generator<number> { yield* this.items; } }
+export function field(): string {
+  const bag = new Bag();
+  const it = bag.all();
+  it.next();
+  bag.items.delete(2);
+  const pairs = bag.items.entries();
+  bag.items.add(4);
+  return [...it].join() + [...pairs].map(p => p.join('')).join();
+}
+function total(xs: Iterable<number>): number { let n = 0; for (const x of xs) n += x; for (const x of xs) n += x; return n; }
+export function iterable(): string {
+  const s = new Set([1]);
+  const same = s;
+  const before = total(s);
+  same.add(2);
+  return [before, total(s), total(same.values())].join();
+}
+`;
+
+test('iterators over changing Maps and Sets match Node', t => compareStrings(t, LIVE_KEYED,
+  ['delegated', 'readded', 'stored', 'cleared', 'field', 'iterable']));
