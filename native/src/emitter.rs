@@ -1032,6 +1032,12 @@ impl<'m> Emitter<'m> {
                     "\nimpl self::__tsr_map::IdentityKey for self::__tsr_symbol::Symbol {}\n",
                 );
             }
+            if emitter.output.borrow().contains("self::__tsr_date::") {
+                emitter
+                    .output
+                    .borrow_mut()
+                    .push_str(include_str!("map_date_keys.rs"));
+            }
             if emitter.output.borrow().contains("self::__tsr_object::") {
                 // Objects (class instances, and the objects standing for classes) are Map keys
                 // and Set elements by identity: a key's address is unique while the map holds it.

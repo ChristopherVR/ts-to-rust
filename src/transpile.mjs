@@ -24,6 +24,7 @@ import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './ge
 import { createDynamic, DYN } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
 import { unionShape } from './json-shapes.mjs';
+import { collectionKeyType } from './collection-keys.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
 import { createCatchReach, DATA as DATA_REACHES, INSTANCE as INSTANCE_REACHES, PRIMITIVE as PRIMITIVE_REACHES } from './catch-reach.mjs';
@@ -205,10 +206,10 @@ const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string, boolean or symbol keys.
 // Objects (`class<Root>`: class instances and the objects standing for classes) are keys by
 // identity.
-const mapOf = type => /^map<(f64|bool|text|symbol|module|class<[\w$]+>),(.*)>$/u.exec(type ?? '')?.slice(1);
-const setOf = type => /^set<(f64|bool|text|symbol|module|class<[\w$]+>)>$/u.exec(type ?? '')?.[1];
+const mapOf = type => /^map<(f64|bool|text|symbol|module|date|class<[\w$]+>|record<[\w$]+>),(.*)>$/u.exec(type ?? '')?.slice(1);
+const setOf = type => /^set<(f64|bool|text|symbol|module|date|class<[\w$]+>|record<[\w$]+>)>$/u.exec(type ?? '')?.[1];
 // A module namespace value (its module's number) compares by identity, as a key must.
-const collectionKeys = new Set(['f64', 'bool', 'text', 'symbol', 'module']);
+const collectionKeys = new Set(['f64', 'bool', 'text', 'symbol', 'module', 'date']);
 const isCollectionKey = key => collectionKeys.has(key) || /^class<[\w$]+>$/u.test(key ?? '');
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
@@ -2523,7 +2524,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // Keys compare with SameValueZero; object keys (reference identity) are unsupported.
       const [keyType, valueTypeArgument] = checker.getTypeArguments(type);
       const key = keyType && valueType(keyType);
-      if (!isCollectionKey(key)) return undefined;
+      // A record used as a key is an object with identity (see findSharedRecords).
+      if (!isCollectionKey(key) && !(recordOf(key) && sharedRecords.has(recordOf(key)))) return undefined;
       if (type.symbol.name.endsWith('Set')) return `set<${key}>`;
       const value = valueTypeArgument && toFunc(ownedType(valueTypeArgument));
       return value && value !== 'bytes' && value !== 'dataview' && !hasFn(value) ? `map<${key},${value}>` : undefined;
@@ -11398,6 +11400,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function collectionProblem(node, type) {
     const name = type.symbol?.name ?? type.aliasSymbol?.name;
     if (WEAK_TYPES.has(name)) weakProblem(node, type);
+    // An array, dictionary, Map or Set used as a key is compared by identity: share its kind.
+    const [keyType] = type.flags & ts.TypeFlags.Object && type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [];
+    const key = keyType && shareableKind(valueType(keyType));
+    if (key && COLLECTIONS.has(name)) failShared(node, key, 'a Map or Set compares its array, dictionary, Map or Set keys by identity');
     fail(node, 'Map and Set keys must be numbers, strings, booleans, symbols or class instances (other objects compare by identity too, which compiled keys of those types do not), '
       + 'with supported values: ' + unsupportedType(type));
   }
@@ -24790,6 +24796,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             if (arg) weakKeys.push(checker.getTypeAtLocation(arg));
           }
         }
+        // An object type used as a Map key or Set element has identity too (arrays are shared
+        // when a collection needs their identity: see `collectionProblem`).
+        const keyed = collectionKeyType(ts, checker, node, COLLECTIONS);
+        if (keyed) weakKeys.push(keyed);
         // `__tsrSameObject(a, b)` (src/node-util.mjs): the objects isDeepStrictEqual compares by
         // identity once Node.js has met a cycle.
         if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === '__tsrSameObject') {

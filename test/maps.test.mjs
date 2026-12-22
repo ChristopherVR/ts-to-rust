@@ -285,8 +285,6 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
   const { write, compile } = workspace(t);
   const map = 'const m = new Map<string, number>([["a", 1]]);';
   for (const [source, message] of [
-    ['interface P { x: number }\nexport function f(p: P): number { const m = new Map<P, number>(); m.set(p, 1); return m.size; }',
-      /keys must be numbers, strings, booleans, symbols or class instances/u],
     ['export function f(): number { const m = new WeakMap<object, number>(); return m.has({}) ? 1 : 0; }', /a dynamic value \(from unknown, object or JSON.parse\) as a weak key or target is unsupported/u],
     // A module-level Map that functions change is module state (test/module-state.test.mjs); a
     // read in a statement that may change it fails closed (conservatively, even under a spread).
