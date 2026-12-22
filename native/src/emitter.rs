@@ -9327,7 +9327,12 @@ impl<'m> Emitter<'m> {
                 reverse,
                 defined,
                 typed,
-            } => self.array_sort(input, callback.as_deref(), (*reverse, *defined, *typed), scope)?,
+            } => self.array_sort(
+                input,
+                callback.as_deref(),
+                (*reverse, *defined, *typed),
+                scope,
+            )?,
             Expr::ArrayPop { name, nullable } => {
                 let Some(local) = scope.get(name).filter(|local| local.mutable) else {
                     return invalid(format!("pop requires a mutable array: {name}"));

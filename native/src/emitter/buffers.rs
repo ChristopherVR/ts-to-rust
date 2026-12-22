@@ -530,7 +530,10 @@ impl Emitter<'_> {
                 let bytes = self
                     .owned_value(&args[1], scope)?
                     .expect(Scalar::typed_of(crate::types::Typed::U8), "random bytes")?;
-                (view(kind), format!("{module}::write_bytes({handle}, &({bytes}))"))
+                (
+                    view(kind),
+                    format!("{module}::write_bytes({handle}, &({bytes}))"),
+                )
             }
             "write_back" => {
                 arity(2)?;
