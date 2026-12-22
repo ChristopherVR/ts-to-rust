@@ -27845,9 +27845,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return names?.length === 1 ? names[0] : undefined;
   }
   // `item.compareTo` of a type parameter's value in generic code: the property of the type the
-  // instance gives it (a class's own method, not the one its constraint declares).
+  // instance gives it (a class's own method, not the one its constraint declares). A member a
+  // class declares stays as it is.
   function instanceProperty(node) {
     if (!typeSubst.size) return undefined;
+    const declared = checker.getSymbolAtLocation(node.name)?.declarations;
+    if (!declared?.every(decl => ts.isInterfaceDeclaration(decl.parent) || ts.isTypeLiteralNode(decl.parent))) return undefined;
     const type = checker.getNonNullableType(typeAt(node.expression));
     if (!(type.flags & ts.TypeFlags.TypeParameter) || type.isThisType) return undefined;
     const given = substituted(type);
