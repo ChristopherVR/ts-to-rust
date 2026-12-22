@@ -119,6 +119,10 @@ export function findLoadEffect({ modules, checker, effects, canonical }) {
         else found = node;
       }
     } else if (ts.isAwaitExpression(node)) scheduled ??= node;
+    // An Error a module binding holds (`const NOT_FOUND = new Error(...)`) is one object, which
+    // compile-time module data cannot be.
+    else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && /^(?:Type|Range|Syntax|Reference|Eval|URI)?Error$/u.test(node.expression.text)
+        && isGlobal(node.expression) && ts.isVariableDeclaration(node.parent) && ts.isSourceFile(node.parent.parent.parent.parent)) found = node;
     else if (ambientCall(node, isGlobal) || ts.isThrowStatement(node) && ts.isSourceFile(node.parent)) found = node;
   };
   for (const module of modules.keys()) {

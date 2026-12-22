@@ -19,3 +19,23 @@ export function run(): string {
     Object.prototype.hasOwnProperty.call(new Box(), 'toString')].join();
 }
 `));
+
+test('Errors held by module constants are one object each', t => matchesNode(t, `
+const NOT_FOUND = new Error('not found');
+const INVALID = new RangeError('invalid');
+function find(id: number): string {
+  if (id === 0) throw NOT_FOUND;
+  if (id < 0) throw INVALID;
+  return \`item \${id}\`;
+}
+export function run(): string {
+  const out: string[] = [];
+  for (const id of [1, 0, -1]) {
+    try { out.push(find(id)); } catch (e) {
+      out.push(String(e === NOT_FOUND), String(e === INVALID), e instanceof Error ? e.message : '?', String(e instanceof RangeError));
+    }
+  }
+  out.push(NOT_FOUND.message, \`\${INVALID}\`, NOT_FOUND.toString());
+  return out.join();
+}
+`));
