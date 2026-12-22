@@ -11,14 +11,15 @@ import { lowerTimerPromises } from './node-timers.mjs';
 import { wrapErrorListeners } from './process-events.mjs';
 import { lowerStdioCallbacks } from './stdio-callbacks.mjs';
 import { lowerHrtime } from './process-hrtime.mjs';
+import { HOST_NAMESPACE_IMPORT, lowerHostNamespaces } from './host-namespaces.mjs';
 
 const MODULES = /['"](?:node:)?(?:events|timers\/promises|assert(?:\/strict)?)['"]|process\s*\.\s*std(?:out|err)\s*\.\s*write|process\s*\.\s*hrtime\s*\(|['"](?:uncaughtException|unhandledRejection)['"]/u;
 
-export const hasNodeModules = text => MODULES.test(text);
+export const hasNodeModules = text => MODULES.test(text) || HOST_NAMESPACE_IMPORT.test(text);
 
 // Parts over the whole program, then parts over one module at a time.
 const PROGRAM_PARTS = [lowerNodeEvents];
-const FILE_PARTS = [lowerTimerPromises, lowerStdioCallbacks, lowerHrtime, wrapErrorListeners, lowerAssert];
+const FILE_PARTS = [lowerHostNamespaces, lowerTimerPromises, lowerStdioCallbacks, lowerHrtime, wrapErrorListeners, lowerAssert];
 
 export function lowerNodeModules({ program, checker, files, fail, edits }) {
   const users = [...files].filter(file => !file.isDeclarationFile && !program.isSourceFileDefaultLibrary(file)

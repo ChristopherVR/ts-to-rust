@@ -11,6 +11,8 @@ Packages are not part of this layer: they are compiled from source (see [Modules
 
 ## How it works
 
+A host module is imported by name, or as a namespace or default (`import fs from 'node:fs'`, `import * as os from 'os'`) whose binding is used only to read members (`fs.readFileSync(...)`, the type `fs.Stats`; `src/host-namespaces.mjs` rewrites those to named imports); one used as a value is refused.
+
 `src/host.mjs` recognizes each supported form by the standard library declaration the type checker resolves it to (not by name alone), and lowers it to a `host` operation of the IR. The emitter (`native/src/emitter/host.rs`) calls the operation's runtime function and embeds the runtime fragment it needs. Each fragment names the crates it needs, at exact versions; the generated module lists them in its header and the command line writes them to `<output>.deps.toml` (see [Generated code](../generated-code.md#cargo-dependencies)). A program that uses no host API, or only std-only ones, needs no crate.
 
 | Runtime | Provides | Crates |
