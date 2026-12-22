@@ -27896,7 +27896,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       constructLevel(info, args, [], info.node, body, locals);
       if (!ctorState.allocated) allocate(body, info.ctor ?? info.node, true);
-      body.push({ kind: 'return', value: { kind: 'variable', name: 'this' } });
+      if (body.at(-1)?.kind !== 'return') body.push({ kind: 'return', value: { kind: 'variable', name: 'this' } });
     } finally {
       ctorState = undefined;
       currentThis = savedThis;
@@ -27979,7 +27979,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const superIndex = statements.findIndex(isSuper);
       (function scan(node) {
         if (ts.isFunctionLike(node)) return;
-        if (ts.isReturnStatement(node)) fail(node, 'return in a constructor is unsupported');
+        // `return other;` of the class's own objects, from the class `new` names: the result
+        // of `new` is that object.
+        if (ts.isReturnStatement(node) && !returnsOwn(node, cls)) {
+          fail(node, 'return in a constructor is unsupported, other than returning an object of its class from a class no class extends');
+        }
         if (ts.isCallExpression(node) && node.expression.kind === K.SuperKeyword && node.parent !== statements[superIndex]) {
           fail(node, 'super(...) is only supported as a top-level statement of a derived class constructor');
         }
@@ -28145,6 +28149,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return member?.kind === 'field' && deferClosure(member, expr.right, scope, body);
   }
 
+  function returnsValue(statement) {
+    return Boolean(ts.isReturnStatement(statement) && statement.expression
+      || !ts.isFunctionLike(statement) && ts.forEachChild(statement, returnsValue));
+  }
+
+  function returnsOwn(statement, cls) {
+    const value = statement.expression && stripParens(statement.expression);
+    return Boolean(value) && !ts.isAsExpression(value) && !ts.isObjectLiteralExpression(value) && cls === ctorState.info && !classList.some(other => other.base === cls) && cls.root !== errorRoot
+      && !mayBeEmpty(checker.getTypeAtLocation(value)) && classAtValue(value) === cls;
+  }
+
   // The fields of the classes below `cls` in the class being constructed.
   function fieldsBelow(cls) {
     const later = new Set();
@@ -28169,7 +28184,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       } else if (!ctorState.allocated && escapesThis(statement)) {
         allocate(body, statement, false, statements.slice(index));
       }
-      body.push(...statementsIr(statement, scope, 'void'));
+      body.push(...statementsIr(statement, scope, returnsValue(statement) ? classType(ctorState.info) : 'void'));
       if (!ctorState.allocated && ts.isExpressionStatement(statement)) {
         const expr = stripParens(statement.expression);
         if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === K.EqualsToken && namedAccess(expr.left)
