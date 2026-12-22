@@ -37,6 +37,20 @@ class Item {
   constructor() { Item.seen.push(this); }
 }
 const item = new Item();
+class Commands {
+  static all: string[] = [];
+  static count = 0;
+  static handlers = new Map<string, Item>();
+  static add(name: string) { Commands.all.push(name); Commands.count++; }
+}
+Commands.all.push('top');
+Commands.add('call');
+Commands.handlers.set('h', new Item());
+class Seen { static names: string[] = []; }
+class Log {
+  static lines: string[] = [];
+  static { Seen.names.push('from Log'); Log.lines.push('own'); }
+}
 
 export function statics(): string {
   return R.all.join() + ':' + R.all.length + R.last + first + second;
@@ -51,6 +65,10 @@ export function aliases(): string {
   Item.seen[0]!.hits++;
   return names.join() + holder.names.join() + R.kept.join() + ids.join() + item.hits + Item.seen[0]!.hits + Item.seen.length;
 }
+export function topLevel(): string {
+  Commands.add('run');
+  return Commands.all.join() + Commands.count + Commands.handlers.size + Seen.names.join() + Log.lines.join();
+}
 export function instances(): string {
   service.hit();
   return Service.instances.map(item => item.name + item.calls).join() + Service.count + other.name
@@ -59,7 +77,7 @@ export function instances(): string {
 `;
 
 test('changes made while the modules load are in place when the program runs', async t => {
-  await compareStrings(t, SOURCE, ['statics', 'later', 'aliases', 'instances']);
+  await compareStrings(t, SOURCE, ['statics', 'later', 'aliases', 'topLevel', 'instances']);
 });
 
 test('load-time changes that cannot be computed at compile time fail', async t => {

@@ -3909,7 +3909,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
       if (declaration && declaration.pos >= statement.pos && declaration.end <= statement.end
           && declaration.getSourceFile() === statement.getSourceFile()) return 'own';
-      if (ownerClass && declaration === ownerClass) return 'class';
+      // A module class: its static members may be read, called and changed (src/load-effects.mjs).
+      if (declaration && (declaration === ownerClass || ts.isClassDeclaration(declaration) && ts.isSourceFile(declaration.parent)
+          && project.has(declaration.getSourceFile()))) return 'class';
       if (moduleLevel(declaration)) return ts.isFunctionDeclaration(declaration) ? 'function' : 'constant';
       // Module state (a module-level `let`): top-level code runs at compile time, and the state
       // starts with the value that run leaves.
@@ -3953,7 +3955,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         let root = leaf;
         while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isParenthesizedExpression(root)
             || ts.isNonNullExpression(root)) root = root.expression;
-        const ownClass = ownerClass && (root.kind === K.ThisKeyword || ts.isIdentifier(root) && kind(root) === 'class');
+        const ownClass = ownerClass && root.kind === K.ThisKeyword || ts.isIdentifier(root) && kind(root) === 'class';
         if (!ownClass && (!ts.isIdentifier(root) || !['own', 'constant', 'state'].includes(kind(root)))) ok = false;
         if ((ownClass || ts.isIdentifier(root) && kind(root) === 'constant') && root === stripParens(leaf)) ok = false;
       }
@@ -25550,7 +25552,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // top-level code filling module data, and the class's static fields take the values it
         // leaves (see `emitStatic`).
         if (!fillsModuleData(member.body, info.node)) {
-          fail(member, 'a static initialization block may only use its class, module constants and functions, and change its own locals, module data and its class\'s static fields');
+          fail(member, 'a static initialization block may only use module classes, constants and functions, and change its own locals, module data and static fields');
         }
         (info.staticBlocks ??= []).push(member);
         topLevelCode.push(member);
@@ -28353,6 +28355,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (const [view, source] of windows) if (view && source && pushedArrays.has(view)) pushedArrays.add(source);
   }
 
+  // A static field's value once the modules have loaded; its `Map` or `Set` is rebuilt from
+  // its entries, as a static block's is.
+  function loadedStatic(field) {
+    staticCollections = true;
+    try {
+      return loadedValue(field.decl, field.type, () => evaluateModules.left(field.class.node.getSourceFile(), ts.isPrivateIdentifier(field.decl.name)
+        ? `${field.class.tsName}.${PRIVATE_STATIC_READER}(${JSON.stringify(field.decl.name.text)})`
+        : `${field.class.tsName}.${field.key}`));
+    } finally {
+      staticCollections = false;
+    }
+  }
+
   function emitStatic(field) {
     const initializer = field.decl.initializer;
     let value;
@@ -28378,9 +28393,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     } else if (!initializer && !loadTargets.has(field.decl)) {
       if (!definedOf(field.type)) fail(field.decl, 'a static field needs an initializer');
       value = { kind: 'undefined', type: field.type };
-    } else if ((value = loadedValue(field.decl, field.type, () => evaluateModules.left(field.class.node.getSourceFile(), ts.isPrivateIdentifier(field.decl.name)
-      ? `${field.class.tsName}.${PRIVATE_STATIC_READER}(${JSON.stringify(field.decl.name.text)})`
-      : `${field.class.tsName}.${field.key}`)))) {
+    } else if ((value = loadedStatic(field))) {
       // What the field holds once the modules have loaded.
     } else {
       currentFunction = field.decl;

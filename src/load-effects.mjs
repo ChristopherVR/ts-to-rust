@@ -179,11 +179,11 @@ export function findLoadEffects({ modules, checker }) {
         for (const member of statement.members) {
           if (ts.isPropertyDeclaration(member) && isStatic(member) && member.initializer) {
             roots.push({ declaration: member, code: member.initializer });
-          }
+          } else if (ts.isClassStaticBlockDeclaration(member)) roots.push({ code: member.body });
         }
       } else if (!ts.isFunctionDeclaration(statement) && !ts.isImportDeclaration(statement) && !ts.isExportDeclaration(statement)
           && !ts.isInterfaceDeclaration(statement) && !ts.isTypeAliasDeclaration(statement)) {
-        roots.push({ code: statement, statement: true });
+        roots.push({ code: statement });
       }
     }
   }
@@ -192,13 +192,8 @@ export function findLoadEffects({ modules, checker }) {
     root.reads = new Set();
     run(root.code, writes, root.reads);
     root.writes = writes;
-    // Top-level statements already run at compile time: only the static fields they change
-    // (module data they fill takes its values from that run) need recording.
-    for (const [target, node] of writes) {
-      if (root.statement && ts.isVariableDeclaration(target)) continue;
-      // A static field's own initializer building it is not a change.
-      if (target !== root.declaration) changed.set(target, node);
-    }
+    // A static field's own initializer building it is not a change.
+    for (const [target, node] of writes) if (target !== root.declaration) changed.set(target, node);
   }
   const initializers = new Map();
   for (const { declaration, writes, reads } of roots) {
