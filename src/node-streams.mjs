@@ -43,6 +43,9 @@ import { emitNode } from './source-edits.mjs';
 
 const RUNTIME = readFileSync(new URL('./node-streams-runtime.ts', import.meta.url), 'utf8')
   .replace(/^(?:\/\/[^\n]*\n)+/u, '');
+// `Readable.from` and streams' async iterators, for the programs that use them.
+const ITERATE = readFileSync(new URL('./node-streams-iterate.ts', import.meta.url), 'utf8')
+  .replace(/^(?:\/\/[^\n]*\n)+/u, '');
 const ZLIB_MODULES = new Set(['node:zlib', 'zlib']);
 const STREAM_MODULES = new Set(['node:stream', 'stream']);
 const STREAM_PROMISES_MODULES = new Set(['node:stream/promises', 'stream/promises']);
@@ -144,7 +147,8 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     families.brotli = true;
   }
   const at = afterImports(file);
-  edits.get(file).push({ start: at, end: at, text: nodeZlibRuntime(families, web) + '\n', order: -1 });
+  const iterate = families.iterate ? ITERATE + '\n' : '';
+  edits.get(file).push({ start: at, end: at, text: nodeZlibRuntime(families, web) + '\n' + iterate, order: -1 });
   return true;
 
   function lowerFile(file) {
@@ -211,6 +215,8 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     let brotli = false;
     let zlib = false;
     let zstd = false;
+    // `Readable.from` or an async iterator of a stream (src/node-streams-iterate.ts).
+    let iterate = false;
     // The callback parameters of hooks: symbol → { info, data } (data: `_transform` or `_flush`'s
     // callback, which takes a chunk too).
     const callbacks = new Map();
@@ -235,6 +241,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
         const name = ts.isQualifiedName(node) ? node.right.text : node.name.text;
         const base = meaning(left);
         if (!base?.namespace) {
+          if (base?.cls === 'Readable' && name === 'from') return { from: true };
           if (base?.cls) fail(node, `${base.cls}.${name} is not supported (${NOT_COMPILED})`);
           return undefined;
         }
@@ -333,7 +340,25 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
         }
       }
       if (ts.isForOfStatement(node) && node.awaitModifier && streamAt(node.expression)) {
-        fail(node.expression, `for await over a node:stream stream is not supported yet (${NOT_COMPILED})`);
+        visit(node.initializer);
+        visit(node.expression);
+        iterated(node.expression, streamAt(node.expression));
+        visit(node.statement);
+        return;
+      }
+      if (ts.isCallExpression(node) && isAsyncIteratorAccess(node.expression) && streamAt(node.expression.expression)) {
+        if (node.arguments.length) fail(node, 'a stream\'s async iterator takes no arguments');
+        const stream = node.expression.expression;
+        visit(stream);
+        const inner = overrides.get(stream);
+        const info = streamAt(stream);
+        readChunks(stream, info);
+        overrides.set(node, () => `__tsrNodeIterator(${inner ? inner() : textOf(stream)})`);
+        return;
+      }
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && meaning(node.expression)?.from) {
+        fromCall(node);
+        return;
       }
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword && meaning(node.right)?.cls) {
         fail(node, `instanceof node:stream's ${meaning(node.right).cls} is unsupported`);
@@ -437,7 +462,107 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       }
       list.push({ start: insertion.at, end: insertion.at, text: insertion.text });
     }
-    return { brotli, zlib, zstd };
+    return { brotli, zlib, zstd, iterate };
+
+    function isAsyncIteratorAccess(access) {
+      return ts.isElementAccessExpression(access) && ts.isPropertyAccessExpression(access.argumentExpression)
+        && access.argumentExpression.getText(file) === 'Symbol.asyncIterator';
+    }
+
+    // A stream whose chunks an async iterator reads.
+    function readChunks(node, info) {
+      if (!hasR(info)) fail(node, 'a Writable has no chunks to iterate');
+      if (!byteR(info) && info.R.getProperty('then')) {
+        fail(node, 'iterating a stream of promises is unsupported: the iterator would await each chunk');
+      }
+      iterate = true;
+    }
+
+    // `for await (... of stream)`: the stream's async iterator.
+    function iterated(node, info) {
+      readChunks(node, info);
+      const inner = overrides.get(node);
+      const own = () => emitNode(node, at => at !== node && overrides.has(at) ? overrides.get(at)() : undefined);
+      overrides.set(node, () => `__tsrNodeIterator(${inner ? inner() : own()})`);
+    }
+
+    // `Readable.from(iterable, options?)`.
+    function fromCall(call) {
+      if (call.questionDotToken || call.arguments.length < 1 || call.arguments.length > 2
+          || call.arguments.some(ts.isSpreadElement)) {
+        fail(call, 'Readable.from takes an iterable and optional options');
+      }
+      const info = streamAt(call);
+      if (!info || info.cls !== 'Readable') fail(call, 'Readable.from: the compiler could not tell the chunk type');
+      const [source, options] = call.arguments;
+      const chunk = info.R;
+      const parts = chunk.isUnion?.() ? chunk.types : [chunk];
+      if (parts.some(part => part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Any | ts.TypeFlags.Unknown))) {
+        fail(source, `Readable.from of ${typeName(chunk)} chunks is unsupported: Node.js refuses null, and compiled streams need one type`);
+      }
+      if (parts.some(part => part.getProperty('then'))) {
+        fail(source, 'Readable.from of promises is unsupported (await them into an array first)');
+      }
+      const setters = [];
+      let objectMode = true;
+      let highWaterMark;
+      if (options) {
+        const literal = ts.skipParentheses(options);
+        if (!ts.isObjectLiteralExpression(literal)) fail(options, 'the options of Readable.from must be an object literal');
+        for (const prop of literal.properties) {
+          const name = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) ? prop.name.text : undefined;
+          if (!name || !(ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop))) {
+            fail(prop, 'this option of Readable.from is unsupported');
+          }
+          const value = ts.isPropertyAssignment(prop) ? ts.skipParentheses(prop.initializer) : prop.name;
+          if (name === 'objectMode') {
+            if (value.kind !== ts.SyntaxKind.TrueKeyword && value.kind !== ts.SyntaxKind.FalseKeyword) fail(value, 'objectMode must be true or false');
+            objectMode = value.kind === ts.SyntaxKind.TrueKeyword;
+            if (!objectMode && !isBuffer(chunk)) fail(value, 'objectMode: false of Readable.from is supported for Buffer chunks');
+          } else if (name === 'highWaterMark' || name === 'emitClose' || name === 'autoDestroy') {
+            const flags = name === 'highWaterMark' ? ts.TypeFlags.NumberLike : ts.TypeFlags.BooleanLike;
+            if (!(checker.getTypeAtLocation(value).flags & flags)) fail(value, `${name} must be a ${name === 'highWaterMark' ? 'number' : 'boolean'} here`);
+            visitAny(value);
+            if (name === 'highWaterMark') highWaterMark = value;
+            else setters.push([BOOLEAN_OPTIONS.get(name), value]);
+          } else {
+            fail(prop, `the ${name} option of Readable.from is unsupported`);
+          }
+        }
+      }
+      visitAny(source);
+      iterate = true;
+      const type = typeName(chunk);
+      const ops = objectMode ? `__tsrNodeObjectOps<${type}>()` : '__tsrNodeByteOps()';
+      const made = () => `new __TsrNodeOptions<${type}, ${type}>(1, ${ops}, ${ops})`
+        + (highWaterMark ? `._hwm(${textOf(highWaterMark)})` : '')
+        + setters.map(([setter, value]) => `.${setter}(${textOf(value)})`).join('');
+      const sourceType = checker.getTypeAtLocation(source);
+      // (The rewrite of the source itself, then what wraps it.)
+      const text = () => textOf(source);
+      if (sourceType.flags & ts.TypeFlags.StringLike || isBuffer(sourceType)) {
+        overrides.set(call, () => `__tsrNodeFromValue<${type}>(${made()}, ${text()})`);
+        return;
+      }
+      const defaultHwm = highWaterMark ? '' : '._hwm(1)';
+      const symbol = sourceType.getSymbol();
+      const library = symbol?.declarations?.some(decl => program.isSourceFileDefaultLibrary(decl.getSourceFile()));
+      if (library && symbol.name === 'AsyncGenerator') {
+        overrides.set(call, () => `__tsrNodeFromAsync<${type}>(${made()}${defaultHwm}, ${text()})`);
+        return;
+      }
+      if (library && symbol.name === 'Generator') {
+        overrides.set(call, () => `__tsrNodeFromSync<${type}>(${made()}${defaultHwm}, ${text()}, true)`);
+        return;
+      }
+      const collection = checker.isArrayType(sourceType) || checker.isTupleType(sourceType)
+        || library && ['Set', 'ReadonlySet', 'Map', 'ReadonlyMap', 'ArrayIterator', 'MapIterator', 'SetIterator'].includes(symbol.name);
+      if (collection) {
+        overrides.set(call, () => `__tsrNodeFromSync<${type}>(${made()}${defaultHwm}, __tsrNodeWrap<${type}>(${text()}), false)`);
+        return;
+      }
+      fail(source, `Readable.from of ${checker.typeToString(sourceType)} is unsupported: pass an array, a Set, a Map, a generator, an async generator, a string or a Buffer`);
+    }
 
     function usesStreams(statement) {
       const named = statement.importClause?.namedBindings;
@@ -939,17 +1064,34 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
           fail(arg, `pipeline of ${checker.typeToString(checker.getTypeAtLocation(arg))} is unsupported: pipeline takes node:stream and node:zlib streams (${NOT_COMPILED})`);
         }
       }
+      // Whether each stream after the first takes strings converted to Buffers.
+      const texts = [];
       for (let i = 0; i + 1 < args.length; i++) {
         if (!hasR(streamAt(args[i]))) fail(args[i], 'a Writable cannot be piped from: it can only be the last stream of a pipeline');
         if (!hasW(streamAt(args[i + 1]))) fail(args[i + 1], 'a Readable cannot be piped to: it can only be the first stream of a pipeline');
+        texts.push(pipedText(streamAt(args[i]), streamAt(args[i + 1]), args[i + 1]));
       }
       if (callback && checker.getTypeAtLocation(callback).getCallSignatures().length === 0) {
         fail(callback, 'the last argument of pipeline must be its callback (options are unsupported)');
       }
       if (callback) undefinedError(callback, 'pipeline');
-      const chain = () => `__tsrNodePipelineStart(${textOf(args[0])})${args.slice(1).map(arg => `.add(${textOf(arg)})`).join('')}`;
+      const chain = () => args.slice(1).reduce((made, arg, index) => texts[index]
+        ? `__tsrNodePipelineText(${made}, ${textOf(arg)})` : `${made}.add(${textOf(arg)})`, `__tsrNodePipelineStart(${textOf(args[0])})`);
       if (callback) overrides.set(call, () => `${chain()}.run(${textOf(callback)})`);
       else overrides.set(call, () => `${chain()}.runPromise()`);
+    }
+
+    // Whether piping `from` into `to` converts string chunks to Buffers (an object stream of
+    // strings into a byte stream, whose writable side decodes strings); other differences of
+    // chunk types are refused.
+    function pipedText(from, to, at) {
+      if (byteW(to)) {
+        if (byteR(from)) return false;
+        if (from.R.flags & ts.TypeFlags.String) return true;
+      } else if (!byteR(from) && checker.isTypeAssignableTo(from.R, to.W)) {
+        return false;
+      }
+      fail(at, `piping ${rText(from)} chunks into a stream of ${wText(to)} chunks is unsupported (the chunk types must match, or strings or Buffers go into a byte stream)`);
     }
 
     // `finished(stream, callback)`, or node:stream/promises's `finished(stream)`.
@@ -1099,6 +1241,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
           fail(args[0], `piping ${what} to ${checker.typeToString(checker.getTypeAtLocation(args[0]))} is unsupported: the destination must be a node:stream or node:zlib stream (${NOT_COMPILED})`);
         }
         if (!hasW(dest)) fail(args[0], 'a Readable cannot be piped to');
+        const text = pipedText(info, dest, args[0]);
         let end = true;
         if (args[1]) {
           const options = ts.skipParentheses(args[1]);
@@ -1108,7 +1251,8 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
           }
           end = !options.properties.some(prop => prop.initializer.kind === ts.SyntaxKind.FalseKeyword);
         }
-        if (!end || args[1]) overrides.set(call, () => `${recv()}.${end ? 'pipe' : '_pipeNoEnd'}(${textOf(args[0])})`);
+        if (text) overrides.set(call, () => `__tsrNodePipeText(${recv()}, ${textOf(args[0])}, ${end})`);
+        else if (!end || args[1]) overrides.set(call, () => `${recv()}.${end ? 'pipe' : '_pipeNoEnd'}(${textOf(args[0])})`);
         return;
       }
       if (name === 'unpipe') {

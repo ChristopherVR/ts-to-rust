@@ -771,6 +771,11 @@ declare module 'node:stream' {
   /** A stream giving chunks of type `T`. */
   export class Readable<T = Buffer> {
     constructor(options?: ReadableOptions<T>);
+    /** A stream of an iterable's values (see docs/language/host-apis.md#node-js-streams-nodestream). */
+    static from(iterable: string, options?: ReadableOptions<string>): Readable<string>;
+    static from(iterable: Buffer, options?: ReadableOptions<Buffer>): Readable<Buffer>;
+    static from<T>(iterable: Iterable<T> | AsyncIterable<T>, options?: ReadableOptions<T>): Readable<T>;
+    [Symbol.asyncIterator](): AsyncIterableIterator<T>;
     readonly readable: boolean;
     readonly readableEnded: boolean;
     readonly readableFlowing: boolean | null;
