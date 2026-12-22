@@ -5628,8 +5628,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           unknownTypes[index] = 'error';
           return;
         }
-        // An array literal given where `unknown` goes is a dynamic value from the start.
-        if (!(declared.flags & ts.TypeFlags.Never) && ts.isArrayLiteralExpression(stripParens(argument))) {
+        // An array literal or `{}` given where `unknown` goes is a dynamic value from the start.
+        if (!(declared.flags & ts.TypeFlags.Never) && (ts.isArrayLiteralExpression(stripParens(argument))
+            || ts.isObjectLiteralExpression(stripParens(argument)) && !stripParens(argument).properties.length)) {
           unknownTypes[index] = DYN;
           return;
         }

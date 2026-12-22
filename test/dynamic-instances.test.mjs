@@ -170,3 +170,19 @@ export function described(): string {
   return [describe([1]), describe(list), describe('s'), describe([['a']]), describe([])].join();
 }
 `, ['described']));
+
+test('a recursive deep comparison of unknown values matches Node', t => compareStrings(t, `
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ka = Object.keys(a as object);
+  const kb = Object.keys(b as object);
+  if (ka.length !== kb.length) return false;
+  return ka.every(k => deepEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+}
+export function compared(): string {
+  return [deepEqual({ a: 1, b: [1, 2] }, { a: 1, b: [1, 2] }), deepEqual([1], [2]), deepEqual('x', 'x'), deepEqual(null, {}),
+    deepEqual({}, {}), deepEqual({ a: {} }, { a: [] })].join();
+}
+`, ['compared']));
