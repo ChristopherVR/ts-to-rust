@@ -1,0 +1,170 @@
+// Caught values that are kept (`last = e`, `lastError = e as Error`), passed on as Errors, and
+// the operations on an `Error | undefined`.
+import { test } from 'node:test';
+import { compareStrings, rejects } from './support/compare.mjs';
+
+test('a caught value only Errors can reach is kept and passed on as an Error', async t => {
+  await compareStrings(t, `
+function fail(n: number): number { if (n < 2) throw new RangeError('try ' + n); return n; }
+function show(e: Error): string { return e.name + ':' + e.message; }
+class HttpError extends Error {
+  constructor(readonly status: number) { super('http ' + status); this.name = 'HttpError'; }
+}
+function request(n: number): void { if (n) throw new HttpError(n); throw new Error('zero'); }
+function keep(): Error | undefined {
+  let last: Error | undefined = undefined;
+  for (const n of [0, 404]) {
+    try { request(n); } catch (e: any) { last = e; }
+  }
+  return last;
+}
+interface Outcome { ok: boolean; error: Error | undefined }
+function attempt(n: number): Outcome {
+  try { if (n) throw new TypeError('bad ' + n); return { ok: true, error: undefined }; }
+  catch (e) { return { ok: false, error: e as Error }; }
+}
+export function stored(): string {
+  let last: Error | undefined;
+  const all: Error[] = [];
+  let out = '';
+  for (let i = 0; i < 4; i++) {
+    try { out += fail(i); } catch (e) {
+      last = e as Error;
+      all.push(e as Error);
+      out += show(e as Error);
+      const kept = e as Error;
+      out += show(kept) + (kept === last) + (all[all.length - 1] === e);
+    }
+  }
+  if (last) out += last.message + last.name;
+  out += last?.message;
+  return out + all.map(e => e.message).join('|') + (all[0] === all[1]);
+}
+export function classes(): string {
+  const last = keep();
+  if (last === undefined) return 'none';
+  let extra = '';
+  if (last instanceof HttpError) extra = String(last.status);
+  return last.message + last.name + extra + String(last);
+}
+export function results(): string {
+  const a = attempt(0);
+  const b = attempt(2);
+  return \`\${a.ok} \${b.ok} \${b.error?.message} \${b.error?.name} \${String(a.error)} \${a.error?.message}\`;
+}
+export function causes(): string {
+  const local = new Error('outer', { cause: new Error('inner') });
+  const first = (local.cause as Error).message;
+  try {
+    try { throw new Error('a'); } catch (e) { throw new Error('wrapped', { cause: e }); }
+  } catch (e) {
+    const wrapped = e as Error;
+    return first + wrapped.message + String(wrapped.cause) + (wrapped.cause as Error).message;
+  }
+}
+export function rethrown(): string {
+  let last: Error | undefined;
+  for (let i = 0; i < 4; i++) {
+    try { fail(i); break; } catch (e) { last = e as Error; }
+  }
+  try { if (last) throw last; } catch (e) { return String(e) + (e === last); }
+  return 'none';
+}
+`, ['stored', 'classes', 'results', 'causes', 'rethrown']);
+});
+
+test('the operations of an Error that may be missing', async t => {
+  await compareStrings(t, `
+class Coded extends Error { code = 7; }
+function make(n: number): Error | undefined { return n > 0 ? new Error('m' + n) : undefined; }
+function coded(n: number): Error | undefined { return n > 0 ? new Coded('c') : undefined; }
+function nullable(n: number): Error | null { return n > 0 ? new TypeError('t') : null; }
+export function read(): string {
+  const x = make(1);
+  const y = make(0);
+  const z = nullable(0);
+  return [String(x?.message), String(y?.message), String(x?.name), String(x), String(y), String(z), \`\${x}\`, 'v' + z,
+    String(x instanceof Error), String(y instanceof Error)].join();
+}
+export function narrowed(): string {
+  const x = coded(1);
+  if (x === undefined) return 'none';
+  if (x instanceof Coded) return String(x.code);
+  return x.message;
+}
+`, ['read', 'narrowed']);
+});
+
+test('a local declared unknown keeps whatever was caught', async t => {
+  await compareStrings(t, `
+function fail(n: number): number { if (n < 2) throw new RangeError('try ' + n); if (n === 2) throw 'text'; return n; }
+function caughtLater(n: number): string {
+  let caught: unknown = null;
+  const handle = (): string => String(caught);
+  try { if (n) throw new Error('n' + n); } catch (e) { caught = e; }
+  return handle();
+}
+export function retries(): string {
+  let out = '';
+  for (let start = 0; start < 4; start++) {
+    let last: unknown = undefined;
+    for (let i = start; i < 3; i++) {
+      try { fail(i); break; } catch (e) { last = e; }
+    }
+    out += String(last) + typeof last + (last instanceof Error) + (last instanceof RangeError) + (last === undefined) + ';';
+    if (last instanceof Error) out += last.message + last.name;
+    if (typeof last === 'string') out += last.toUpperCase();
+    try { if (last !== undefined) throw last; } catch (again) { out += String(again) + (again === last); }
+  }
+  return out;
+}
+export function captured(): string { return caughtLater(0) + caughtLater(1); }
+`, ['retries', 'captured']);
+});
+
+test('a kept Error whose clause other values can reach reads only what is there', async t => {
+  await compareStrings(t, `
+class HttpError extends Error { constructor(readonly status: number) { super('s' + status); this.name = 'HttpError'; } }
+function call(op: () => number): number {
+  let lastError: Error | undefined;
+  for (let i = 0; i < 3; i++) {
+    try { return op(); } catch (e) { lastError = e as Error; }
+  }
+  throw lastError;
+}
+function describe(op: () => number): string {
+  let lastError: Error | undefined;
+  try { op(); } catch (e) { lastError = e as Error; }
+  if (lastError) return \`\${lastError.message}|\${lastError.name}|\${String(lastError)}|\${lastError instanceof TypeError}\`;
+  return 'ok';
+}
+export function rethrows(): string {
+  let n = 0;
+  let out = '';
+  try { call(() => { throw new HttpError(500 + n++); }); } catch (e) { out += String(e) + (e instanceof HttpError ? e.status : ''); }
+  try { call(() => { throw 'primitive'; }); } catch (e) { out += String(e) + typeof e; }
+  return out + call(() => 5);
+}
+export function reads(): string {
+  return describe(() => { throw new TypeError('t'); }) + describe(() => { throw 'str'; })
+    + describe(() => { throw { message: 'data' }; }) + describe(() => 1);
+}
+`, ['rethrows', 'reads']);
+});
+
+test('a kept Error that may be something else cannot be used as an Error', t => rejects(t, [
+  ['passed on as an Error', `
+function show(e: Error): string { return e.message; }
+export function g(op: () => number): string {
+  let last: Error | undefined;
+  try { op(); } catch (e) { last = e as Error; }
+  return last ? show(last) : '';
+}`, /caught error can only be used/u],
+  ['its message stored as a string', `
+export function g(op: () => number): string {
+  let last: Error | undefined;
+  try { op(); } catch (e) { last = e as Error; }
+  const text: string = last ? last.message : '';
+  return text;
+}`, /./u],
+]));

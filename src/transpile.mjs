@@ -25,6 +25,7 @@ import { createDynamic, DYN } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
+import { createReasonLocals } from './reason-locals.mjs';
 import { createCatchReach, DATA as DATA_REACHES, INSTANCE as INSTANCE_REACHES, PRIMITIVE as PRIMITIVE_REACHES } from './catch-reach.mjs';
 import { createBufferViews, viewKindOf } from './buffer-views.mjs';
 import { streamViewKinds } from './streams.mjs';
@@ -1063,6 +1064,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     },
     receiverName: () => '__tsr_then_receiver' + chainCount++,
     isUndefined, rejectionReason,
+    optionalError(node, locals) {
+      const type = safeValueType(typeAt(node));
+      if (definedOf(type) !== 'error') return undefined;
+      const value = expression(node, locals);
+      if (value.type !== type) return value.type === 'error' ? value.ir : undefined;
+      // The type says which empty value `None` is.
+      const checked = typeAt(node);
+      const empty = (checked.isUnion() ? checked.types : [checked]).some(part => part.flags & ts.TypeFlags.Null);
+      const name = '__tsr_chain' + chainCount++;
+      const held = { kind: 'variable', name };
+      return { kind: 'bind', name, value: value.ir, then: { kind: 'conditional',
+        test: { kind: 'isundefined', value: held, negate: false },
+        yes: { kind: 'primitivereason', value: { kind: 'void' }, null: empty },
+        no: { kind: 'unwrap', value: held } } };
+    },
     dataReasonType: (type, node, locals) => type === DYN || type && (recordOf(type) || elementOf(type))
       || ts.isIdentifier(node) && (locals.get(checker.getSymbolAtLocation(node))?.type === DYN
         || reasonBindings.has(checker.getSymbolAtLocation(node)?.valueDeclaration))
@@ -2991,6 +3007,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (value.type?.startsWith('class<') && errorRoot && value.type === `class<${errorRoot.name}>`) {
         return { kind: 'errorobject', value: value.ir };
       }
+    }
+    // `Error | undefined` holding an object of a class extending Error, as an Error.
+    if (definedOf(target) === 'error' && errorRoot && definedOf(value.type) === `class<${errorRoot.name}>`) {
+      const name = '__tsr_chain' + chainCount++;
+      return { kind: 'optionalchain', input: value.ir, name, then: { kind: 'errorobject', value: { kind: 'variable', name } } };
+    }
+    if (definedOf(target) === 'error' && errorRoot && value.type === `class<${errorRoot.name}>`) {
+      return { kind: 'some', value: { kind: 'errorobject', value: value.ir } };
     }
     const viewed = views.coerce(value, target, node);
     if (viewed) return viewed;
@@ -7462,6 +7486,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!isUndefined(other) && !dynamic.isDynamicNode(other)
             && !(classOf(otherType) && classList.some(info => info.root.name === classOf(otherType)))
             && !(errorRoot && classOf(otherType) === errorRoot.name)
+            && definedOf(otherType) !== 'error'
             && !['text', 'f64', 'bool', 'bigint', 'symbol', DYN].includes(otherType)) {
           fail(other, 'a rejection reason can be compared with a primitive, a compiled Error instance or a dynamic value');
         }
@@ -7536,7 +7561,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             { kind: 'textliteral', units: Array.from(node.name.text, c => c.charCodeAt(0)) }
           ], null: Boolean(q(node)) } };
         }
-        const prefix = q(node) ? 'safe' : unknown ? 'maybe' : '';
+        const prefix = q(node) ? 'safe' : unknown || claimsError(node.expression, locals) ? 'maybe' : '';
         return { type: prefix ? 'optionaltext' : 'text',
           ir: { kind: 'errorpart', value: reason, part: prefix + node.name.text } };
       }
@@ -8457,6 +8482,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (definedOf(local.type) && ts.isIdentifier(node)
             && (mayBeEmpty(declared) || declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter))
             && !mayBeEmpty(atNode) && (!(atNode.flags & ts.TypeFlags.TypeParameter) || definedArgument)) {
+          // A present Error, also one narrowed to a class extending Error.
+          if (definedOf(local.type) === 'error') return readReason(node, locals, { kind: 'unwrap', value: read.ir });
           return { type: definedOf(local.type), ir: { kind: 'unwrap', value: read.ir } };
         }
         return read;
@@ -13200,6 +13227,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // Types a shared cell can hold: read by copying, written whole.
   function cellable(type) {
+    if (type === 'error') return true;
     const inner = definedOf(type) ?? nullishOf(type) ?? type;
     // A record is an immutable value: reading the cell's copy is exact.
     return ['f64', 'text', 'bool', 'bigint'].includes(inner) || Boolean(classOf(inner)) || Boolean(funcOf(inner))
@@ -17870,6 +17898,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const right = { kind: 'textliteral', units: Array.from('undefined', char => char.charCodeAt(0)) };
       return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then }, right };
     }
+    if (definedOf(value.type) === 'error' || nullishOf(value.type) === 'error') {
+      // `Error | undefined` (or `| null`): "undefined" or "null", else the Error's string.
+      const literal = word => ({ kind: 'textliteral', units: Array.from(word, char => char.charCodeAt(0)) });
+      const name = '__tsr_chain' + chainCount++;
+      const inner = nullishOf(value.type) ? optionalOf('error') : 'error';
+      const then = toText({ type: inner, ir: { kind: 'variable', name } }, node, nullishOf(value.type) ? 'null' : empty);
+      const declared = typeAt(node);
+      const word = nullishOf(value.type) ? 'undefined' : empty
+        ?? ((declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null) ? 'null' : 'undefined');
+      return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then }, right: literal(word) };
+    }
     if (value.type === 'error' || value.type === 'caught'
         || value.ir?.kind === 'caughtobject' && errorRoot && classOf(value.type) === errorRoot.name) {
       if (instanceReasons?.has(FUNCTION_REASONS) && value.ir?.kind !== 'caughtobject') {
@@ -20270,6 +20309,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // `const b = (o.f ??= v)`: the assignment, then the declaration reading the field.
       const settled = decl.initializer ? settleLogical(decl.initializer, locals) : [];
       if (settled.length) return [...settled, ...declarationsIr({ ...list, flags: list.flags, declarations: [decl] }, locals)];
+      // A local keeping a caught value (src/reason-locals.mjs).
+      const reason = !units && reasonLocals().kind(decl);
+      if (reason) return reasonDeclaration(decl, reason, locals);
       if (!decl.initializer && mutable && ts.isIdentifier(decl.name)) {
         // `let x: T;`: TypeScript proves `x` is assigned before any read unless `T` admits
         // `undefined`, in which case it starts as `undefined` (also an optional collection, as
@@ -20640,6 +20682,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return { kind: 'let', name: local.name, type, mutable: changes || lendsArray, value: coerce(expr, type, decl.initializer) };
     });
+  }
+
+  let reasonLocalKinds;
+  function reasonLocals() {
+    return reasonLocalKinds ??= createReasonLocals({ checker, isError: type => valueType(checker.getNonNullableType(type)) === 'error',
+      reasonsReaching });
+  }
+
+  // `let last: unknown;` or `let lastError: Error | undefined;` that keeps a caught value: it is
+  // a reason, `undefined` until assigned.
+  function reasonDeclaration(decl, reason, locals) {
+    const value = promises.errorValue(decl.initializer, locals, 'throw');
+    const cell = isCell(checker.getSymbolAtLocation(decl.name));
+    const mutable = !cell && reassigned(decl.name);
+    const local = bindLocal(decl.name, { type: 'error', mutable, reason, ...cell ? { cell: true } : {} }, locals);
+    return [{ kind: 'let', name: local.name, type: cell ? 'cell<error>' : 'error', mutable,
+      value: cell ? { kind: 'cellnew', value } : value }];
   }
 
   // `x = value` of an array, typed array, dictionary, Map or Set `let`: the local takes the new
@@ -21084,6 +21143,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const local = ts.isIdentifier(left) && locals.get(checker.getSymbolAtLocation(left));
     const op = operatorToken.kind === K.AsteriskAsteriskEqualsToken ? '**=' : assignment.get(operatorToken.kind);
+    // A local keeping a caught value takes any value as a reason.
+    if (local?.reason && operatorToken.kind === K.EqualsToken) {
+      const value = promises.errorValue(right, locals, 'throw');
+      return [local.cell ? { kind: 'expr', value: { kind: 'cellset', cell: { kind: 'variable', name: local.name }, value } }
+        : { kind: 'assign', name: local.name, op: '=', value }];
+    }
     if (local?.cell) return cellAssignment(local, op, right, left, locals);
     if (op && op !== '=' && local?.mutable && ['f64', 'bigint', 'text'].includes(local.type)
         && assignedIn(checker.getSymbolAtLocation(left), right)) {
@@ -21837,13 +21902,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return local?.type === 'error' && !local.caught ? local : undefined;
   }
 
+  // `node` without parentheses, `!` and assertions to a built-in Error of a member of an Error
+  // (`(wrapped.cause as Error)`).
+  function errorAsserted(node, locals) {
+    for (let current = node; ;) {
+      current = stripParens(current);
+      if (ts.isNonNullExpression(current)) current = current.expression;
+      else if ((ts.isAsExpression(current) || ts.isTypeAssertionExpression(current))
+          && valueType(checker.getTypeAtLocation(current)) === 'error') current = current.expression;
+      else return ts.isPropertyAccessExpression(current) && ['cause', 'error', 'suppressed'].includes(current.name.text)
+        || reasonLocal(current, locals)?.reason ? current : stripParens(node);
+    }
+  }
+
+  // A local declared an Error that keeps a caught value which may be anything.
+  function claimsError(node, locals) {
+    return reasonLocal(stripParens(node), locals)?.reason === 'claimed';
+  }
+
   // A catch binding, promise rejection or abort reason, before narrowing.
   // Field reads rejectionReason is lowering (it reads them as values first).
   const reasonFields = new Set();
   function rejectionReason(node, locals) {
     const caught = caughtBase(node, locals);
     if (caught) return { kind: 'caughterror', name: caught.name };
-    node = stripParens(node);
+    node = errorAsserted(node, locals);
+    // The present Error an optional chain (`last?.message`) is reading.
+    const chained = chainValues.get(node);
+    if (chained?.type === 'error') return chained.ir;
     const local = reasonLocal(node, locals);
     if (local) return { kind: 'variable', name: local.name };
     // An `Error | null` local (a node:zlib callback's error) where TypeScript proved it set.
@@ -22932,6 +23018,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && !errorTypeGuards()) {
         return { type: 'error', ir: { kind: 'caughterror', name: local.name } };
       }
+      // `e as Error` (or an `any` binding) kept or passed on as an Error where only Errors can
+      // reach the clause or handler (src/catch-reach.mjs): the claim is true.
+      if (heldAsError(node, child)) return { type: 'error', ir: { kind: 'caughterror', name: local.name } };
       // Passed to an `unknown` parameter of a function of the program (compiled for the types it
       // is given): the reason, which the function tests as a catch clause would.
       if (ts.isCallExpression(parent) && parent.arguments.includes(child) && !streamsRuntimeNode(child) && unknownParameterOf(parent, child)) {
@@ -22947,6 +23036,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail(node, 'a caught error can only be used through message, name, String(error), instanceof or throw');
     }
     return { type: 'caught', ir: { kind: 'caughtvalue', name: local.name }, caught: local };
+  }
+
+  // Whether the caught value `node` names is used (as `child`) where an Error is claimed and only
+  // Errors can reach its clause or handler.
+  function heldAsError(node, child) {
+    if (reasonsReaching(node)) return false;
+    const claimed = child === node && checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any
+      ? checker.getContextualType(node) : checker.getTypeAtLocation(child);
+    return Boolean(claimed) && valueType(checker.getNonNullableType(claimed)) === 'error' && !errnoException(claimed);
   }
 
   // `label: statement`. A loop carries its labels (`break label` leaves it, `continue label`
@@ -26220,7 +26318,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // An optional error (`Error | undefined`, `Error | null`): `undefined instanceof C` is false,
     // and a present error is tested as a caught one is.
     const leftType = safeValueType(typeAt(node.left));
-    if ((nullishOf(leftType) ?? definedOf(leftType)) === 'error') {
+    if (leftType === 'error' || (nullishOf(leftType) ?? definedOf(leftType)) === 'error') {
       const errors = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError',
         'SuppressedError', 'DOMException'];
       const builtinName = ts.isIdentifier(right) && errors.includes(right.text) && builtin(right) && right.text;
