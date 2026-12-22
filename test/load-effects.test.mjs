@@ -101,3 +101,28 @@ function stamp(): number { R.at.push(Date.now()); return 1; }
 const id = stamp();
 export function f(): string { return R.at.length + ':' + id + ':' + (R.at[0]! > 0); }`, ['f']);
 });
+
+test('writes through function values called while the modules load', async t => {
+  await compareStrings(t, `const stored: number[] = [];
+function push(to: number[]): number { to.push(1); return to.length; }
+const fs = [push];
+const fromElement = [fs[0]!(stored)];
+const passed: number[] = [];
+function apply(f: (a: number[]) => number): number { return f(passed); }
+const fromParameter = [apply(push)];
+const made: number[] = [];
+const pick = (): ((a: number[]) => number) => a => a.push(9);
+const fromResult = [pick()(made)];
+let h = (a: number[]) => a.push(10);
+const fromLet = [h(made)];
+const held: number[] = [];
+class Runner {
+  constructor(private readonly op: (a: number[]) => number) {}
+  go(to: number[]): number { return this.op(to); }
+}
+const fromField = [new Runner(push).go(held)];
+export function run(): string {
+  return [stored.join(), fromElement.join(), passed.join(), fromParameter.join(), made.join(), fromResult.join(), fromLet.join(),
+    held.join(), fromField.join()].join('|');
+}`, ['run', 'run']);
+});
