@@ -7,6 +7,7 @@
 // compile time from the source as written (src/const-eval.mjs), so decorators run there.
 import { resolve } from 'node:path';
 import ts from 'typescript';
+import { lowerClassExpressions } from './class-expressions.mjs';
 import { setEvaluatedTexts } from './const-eval.mjs';
 import { lowerDecorators, lowerLocalDecorators } from './decorators.mjs';
 import { lowerMixins } from './mixins.mjs';
@@ -770,6 +771,17 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   // (src/promise-subclasses.mjs), whose objects the rest of the rewrite sees as class thenables.
   if ([...files].some(file => hasPromiseSubclasses(file.text)) && lowerPromiseSubclasses({ program, checker, files, fail, edits })) {
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
+    const first = rebuild(program, host, edits, evaluationExtras, sources);
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
+  }
+  // Class expressions used where they stand are declared before their statements
+  // (src/class-expressions.mjs).
+  if (classValues && lowerClassExpressions({ checker, files, edits, fresh, classNames })) {
+    // The modules loading at compile time build the same classes by the same names.
+    const sources = new Map(originals ?? [...files].map(file => [file.fileName, file.text]));
+    for (const [file, list] of edits) {
+      if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
+    }
     const first = rebuild(program, host, edits, evaluationExtras, sources);
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
   }
