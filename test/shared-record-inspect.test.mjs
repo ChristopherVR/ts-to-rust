@@ -43,3 +43,12 @@ export function main(): string { return [changed(), added(), cycle(), deep()].jo
 test('util.inspect of records whose fields change matches JavaScript', async t => {
   await compareStrings(t, SOURCE, ['main']);
 });
+
+test('optional fields of changed records, set to undefined, show as JavaScript does', async t => {
+  await compareStrings(t, `
+import { inspect } from 'node:util';
+type P = { a?: number | undefined; b?: string | undefined; c: number; m?: { x: number } };
+export function a(): string { const p: P = { a: 1, c: 2 }; p.b = 'b'; p.a = undefined; const s1 = JSON.stringify(p) + inspect(p); const s2 = JSON.stringify(p) + inspect(p); p.a = 5; return s1 + s2 + JSON.stringify(p) + inspect(p); }
+export function b(): string { const p: P = { c: 1 }; p.m = { x: 1 }; p.c++; const q = { ...p }; p.m.x = 9; return JSON.stringify(q) + inspect(q) + JSON.stringify([p]); }
+`, ['a', 'b']);
+});
