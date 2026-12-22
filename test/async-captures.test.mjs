@@ -230,6 +230,50 @@ export function changedInBody(): string {
 `, ['callbacks', 'generated', 'changedInCallbacks', 'changedInBody']);
 });
 
+// JavaScript passes an async call the very array, record or collection: a change on either side
+// shows on the other.
+test('async calls share the collections they are passed', async t => {
+  await compareAwaited(t, `
+async function fill(xs: number[]): Promise<void> { await Promise.resolve(); xs.push(1); }
+export async function filled(): Promise<string> {
+  const xs: number[] = [];
+  await fill(xs);
+  xs.push(2);
+  return xs.join();
+}
+class Store {
+  rows: number[] = [1, 2];
+  async total(xs: number[]): Promise<number> { await Promise.resolve(); return xs.length; }
+  async go(): Promise<string> { const p = this.total(this.rows); this.rows.push(3); return String(await p) + this.rows.join(); }
+}
+export async function fields(): Promise<string> { return await new Store().go(); }
+async function record(m: Map<string, number>, k: string): Promise<void> { await null; m.set(k, (m.get(k) ?? 0) + 1); }
+export async function counted(): Promise<string> {
+  const counts = new Map<string, number>();
+  await Promise.all(['a', 'b', 'a'].map(k => record(counts, k)));
+  return counts.get('a') + ' ' + counts.get('b') + ' ' + counts.size;
+}
+async function push(log: string[], s: string): Promise<void> { log.push(s + '1'); await null; log.push(s + '2'); }
+function relay(log: string[]): Promise<void> { return push(log, 'b'); }
+export async function parameters(): Promise<string> {
+  const log: string[] = [];
+  const a = push(log, 'a');
+  const b = relay(log);
+  log.push('mid');
+  await Promise.all([a, b]);
+  return log.join();
+}
+async function load(): Promise<number[]> { return [1, 2]; }
+export async function awaited(): Promise<string> {
+  const p = load();
+  const first = await p;
+  first.push(3);
+  const second = await p;
+  return second.join();
+}
+`, ['filled', 'fields', 'counted', 'parameters', 'awaited']);
+});
+
 test('captures that cannot be shared still fail', async t => {
   await rejects(t, [
     ['a union local', `

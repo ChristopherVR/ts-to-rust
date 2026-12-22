@@ -468,6 +468,9 @@ export function createPromiseLowering(ctx) {
   // or a local nothing changes (JavaScript would share it).
   function checkAsyncArguments(args, locals) {
     for (const arg of args) {
+      // Where JavaScript shares what the call would copy, the program's collections of this
+      // kind are held as shared handles instead (a handle is not composite).
+      const refuse = message => ctx.failShared(arg, ctx.shareableKind(ctx.valueType(ctx.typeAt(arg))), message);
       // A module namespace passes its module's number.
       if (ctx.namespaceArgument(arg)) continue;
       const type = ctx.valueType(ctx.typeAt(arg));
@@ -477,20 +480,20 @@ export function createPromiseLowering(ctx) {
       while (ts.isNonNullExpression(base) || ts.isAsExpression(base)) base = ctx.stripParens(base.expression);
       if (ts.isPropertyAccessExpression(base) || ts.isElementAccessExpression(base)) {
         if (ctx.dataRoot(base)) continue;
-        fail(arg, 'an async call copies this argument, which JavaScript would share with the field it is read from; pass a copy (for example [...x])');
+        refuse('an async call copies this argument, which JavaScript would share with the field it is read from; pass a copy (for example [...x])');
       }
       if (!ts.isIdentifier(base)) continue;
       const symbol = checker.getSymbolAtLocation(base);
       const local = symbol && locals.get(symbol);
       if (!local) {
         if (ctx.dataRoot(base)) continue;
-        fail(arg, 'an async call copies this argument, which JavaScript would share; pass a copy (for example [...x])');
+        refuse('an async call copies this argument, which JavaScript would share; pass a copy (for example [...x])');
       }
       if (local.parameter && !isAsync(ctx.currentFunction())) {
-        fail(arg, 'an async call copies this parameter, which its caller may still change; pass a copy (for example [...x])');
+        refuse('an async call copies this parameter, which its caller may still change; pass a copy (for example [...x])');
       }
       if (local.mutable && changes(symbol, local) || ctx.pushedArrays().has(symbol)) {
-        fail(arg, 'an async call copies this argument, which changes later; pass a copy (for example [...x])');
+        refuse('an async call copies this argument, which changes later; pass a copy (for example [...x])');
       }
     }
   }

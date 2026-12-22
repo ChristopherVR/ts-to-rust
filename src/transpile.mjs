@@ -20535,7 +20535,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (ts.isAwaitExpression(init) && expr.ir.kind === 'await' && pushedArrays.has(checker.getSymbolAtLocation(decl.name))
             && !awaitsNewPromise(init)
             && !(expr.ir.value.kind === 'host' && ['blob.bytes', 'blob.arrayBuffer'].includes(expr.ir.value.op))) {
-          fail(decl, 'an awaited array, dictionary, Map or Set cannot change (every await of the promise shares it in JavaScript); copy it');
+          failShared(decl, shareableKind(expr.type), 'an awaited array, dictionary, Map or Set cannot change (every await of the promise shares it in JavaScript); copy it');
         }
         // A fresh value: a literal, `new` collection or call result, also chosen by a
         // conditional or `??`/`||` whose every operand is fresh (`c ? group(a) : new Uint8Array()`).
@@ -28582,6 +28582,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const changes = mutatedParams.get(implementation)?.has(index)
         && isCollection(fn.params[index]);
+      // An async function keeps its argument after the call returns: a shared handle.
+      if (changes && promises.isAsync(implementation)) {
+        failShared(param, shareableKind(fn.params[index]), 'an async function cannot change a parameter in place; return the new value instead');
+      }
       const holey = holes.parameterHoles(param);
       const binding = bindLocal(param.name, { type: fn.params[index], parameter: true, changes, ...(holey ? { holes: holey } : {}) }, locals);
       if (changes) changingParams.add(checker.getSymbolAtLocation(param.name));
