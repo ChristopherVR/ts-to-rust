@@ -36,7 +36,9 @@ impl Emitter<'_> {
         json: JsonOptions<'_>,
         scope: &Scopes,
     ) -> Result<String> {
-        if self.json_dynamic(shape, &mut Vec::new())? != json.dynamic {
+        let has_dynamic = self.json_dynamic(shape, &mut Vec::new())?;
+        let cyclic = self.json_cyclic(shape, &mut Vec::new())?;
+        if (has_dynamic || cyclic) != json.dynamic {
             return invalid("JSON.stringify of a dynamic value must be marked dynamic");
         }
         if (json.replacer.is_some() || json.keys.is_some()) && !matches!(shape, JsonShape::Dyn) {
@@ -46,7 +48,10 @@ impl Emitter<'_> {
         let borrowed = matches!(value, Expr::Variable { name } if scope.get(name).is_some_and(|local| local.borrowed));
         let (binding, ty) = match self.place(value, scope)? {
             Some((place, ty))
-                if borrowed && (ty.record_name().is_some() || ty.element().is_some()) =>
+                if borrowed
+                    && (ty.record_name().is_some()
+                        || ty.element().is_some()
+                        || ty.class_name().is_some()) =>
             {
                 (
                     format!("let __tsr_json_0: &{} = {place};", Self::json_view(ty)),
@@ -160,10 +165,28 @@ impl Emitter<'_> {
             return Ok(self.dyn_throwing(written, json.propagate));
         }
         if json.dynamic {
-            // A dynamic value inside writes what it can and keeps its error for the end.
+            // A dynamic value inside writes what it can and keeps its error for the end, as a
+            // record closing a circle does.
+            let circle = "match self::__tsr_object::json_failure() { ::core::option::Option::Some(message) => ::core::result::Result::Err(self::__tsr_error::Error::new(\"TypeError\", message)), ::core::option::Option::None => ::core::result::Result::Ok(()) }";
+            let checked = match (has_dynamic, cyclic) {
+                (true, true) => format!(
+                    "{}::json_error().and_then(|()| {circle}).map(|()| {result})",
+                    super::dynamic::MODULE
+                ),
+                (true, false) => format!(
+                    "{}::json_error().map(|()| {result})",
+                    super::dynamic::MODULE
+                ),
+                (false, _) if self.catches => format!("({circle}).map(|()| {result})"),
+                // Nothing catches it: the program stops.
+                (false, _) => {
+                    return Ok(format!(
+                        "{{ {binding} {gap}let mut __tsr_json_out: ::std::vec::Vec<u16> = ::std::vec::Vec::new(); {{ let out = &mut __tsr_json_out; {body}}} if let ::core::option::Option::Some(message) = self::__tsr_object::json_failure() {{ ::core::panic!(\"TypeError: {{}}\", ::std::string::String::from_utf16_lossy(&message)); }} {result} }}"
+                    ));
+                }
+            };
             let written = format!(
-                "{{ {binding} {gap}let mut __tsr_json_out: ::std::vec::Vec<u16> = ::std::vec::Vec::new(); {{ let out = &mut __tsr_json_out; {body}}} {}::json_error().map(|()| {result}) }}",
-                super::dynamic::MODULE
+                "{{ {binding} {gap}let mut __tsr_json_out: ::std::vec::Vec<u16> = ::std::vec::Vec::new(); {{ let out = &mut __tsr_json_out; {body}}} {checked} }}"
             );
             return Ok(self.dyn_throwing(written, json.propagate));
         }
@@ -215,6 +238,43 @@ impl Emitter<'_> {
                     return invalid(format!("missing JSON record shape {id}"));
                 };
                 self.json_dynamic(inner, seen)?
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether writing a shape may meet an object already being written: a record that may
+    /// hold itself, through the records it names.
+    fn json_cyclic(&self, shape: &JsonShape, seen: &mut Vec<usize>) -> Result<bool> {
+        Ok(match shape {
+            JsonShape::Record { cyclic: true, .. } => true,
+            JsonShape::Opt { v, .. }
+            | JsonShape::Array { v }
+            | JsonShape::Dict { v }
+            | JsonShape::Shared { v } => self.json_cyclic(v, seen)?,
+            JsonShape::Union { members, .. } => {
+                let mut any = false;
+                for member in members {
+                    any |= self.json_cyclic(member, seen)?;
+                }
+                any
+            }
+            JsonShape::Tuple { items: fields } | JsonShape::Record { fields, .. } => {
+                let mut any = false;
+                for field in fields {
+                    any |= self.json_cyclic(&field.v, seen)?;
+                }
+                any
+            }
+            JsonShape::Ref { id } => {
+                if seen.contains(id) {
+                    return Ok(false);
+                }
+                seen.push(*id);
+                let Some(inner) = self.json_shapes.get(*id) else {
+                    return invalid(format!("missing JSON record shape {id}"));
+                };
+                self.json_cyclic(inner, seen)?
             }
             _ => false,
         })
@@ -355,12 +415,22 @@ impl Emitter<'_> {
                 let Some(element) = ty.element() else {
                     return invalid("JSON array shape over a non-array");
                 };
+                // An array on the way to a record closing a circle is named in the message.
+                let (open, key, close) = if self.json_cyclic(v, &mut Vec::new())? {
+                    (
+                        "if let ::core::option::Option::Some(__tsr_json_open) = self::__tsr_object::JsonOpen::new(0, \"Array\") { ",
+                        "self::__tsr_object::json_key(self::__tsr_object::JsonKey::Index(index)); ",
+                        "} ",
+                    )
+                } else {
+                    ("", "", "")
+                };
                 code.push_str(&format!(
-                    "out.push(91); for (index, {next}) in {var}.iter().enumerate() {{ if index > 0 {{ out.push(44); }} let {next}: &{} = {next}; ",
+                    "{open}out.push(91); for (index, {next}) in {var}.iter().enumerate() {{ if index > 0 {{ out.push(44); }} {key}let {next}: &{} = {next}; ",
                     Self::json_view(element)
                 ));
                 self.json_write(v, element, &next, depth + 1, code)?;
-                code.push_str("} out.push(93); ");
+                code.push_str(&format!("}} out.push(93); {close}"));
             }
             JsonShape::Tuple { items } => {
                 let fields = self.json_fields(ty)?;
@@ -414,13 +484,26 @@ impl Emitter<'_> {
                     return invalid("JSON dictionary shape over a non-dictionary");
                 };
                 self.require_helpers(&["dict_keys", "dict_values", "json_quote"]);
+                let open = if self.json_cyclic(v, &mut Vec::new())? {
+                    "if let ::core::option::Option::Some(__tsr_json_open) = self::__tsr_object::JsonOpen::new(0, \"Object\") { "
+                } else {
+                    ""
+                };
+                code.push_str(open);
                 code.push_str(&format!(
                     "out.push(123); for (key, {next}) in {var}.keys().iter().zip({var}.values().iter()) {{ let {next}: &{} = {next}; ",
                     Self::json_view(value)
                 ));
-                let key = format!("self::{text}::json_quote(out, key); out.push(58); ");
+                let mut key = format!("self::{text}::json_quote(out, key); out.push(58); ");
+                let cyclic = self.json_cyclic(v, &mut Vec::new())?;
+                if cyclic {
+                    key.push_str("self::__tsr_object::json_key(self::__tsr_object::JsonKey::Property(::std::borrow::Cow::Owned(::std::string::String::from_utf16_lossy(key)))); ");
+                }
                 self.json_member(v, value, &next, depth + 1, &key, code)?;
                 code.push_str("} out.push(125); ");
+                if !open.is_empty() {
+                    code.push_str("} ");
+                }
             }
         }
         Ok(())
@@ -560,7 +643,13 @@ impl Emitter<'_> {
             let mut units = Vec::new();
             json_quote_units(&item.field, &mut units);
             units.push(58);
-            let key = format!("out.extend_from_slice(&{units:?}); ");
+            let mut key = format!("out.extend_from_slice(&{units:?}); ");
+            if self.json_cyclic(&item.v, &mut Vec::new())? {
+                key.push_str(&format!(
+                    "self::__tsr_object::json_key(self::__tsr_object::JsonKey::Property(::std::borrow::Cow::Borrowed({:?}))); ",
+                    item.field
+                ));
+            }
             // A shared object's field is copied out, so that no lock is held while a value
             // holding the object again is written.
             let mut base = *field_ty;
@@ -586,7 +675,7 @@ impl Emitter<'_> {
             body.push_str("_ => ::core::unreachable!(), } } ");
         }
         let open = if shared.is_some() && *cyclic {
-            "let __tsr_json_open = self::__tsr_object::JsonOpen::new(__tsr_json_0.address()); "
+            "let ::core::option::Option::Some(__tsr_json_open) = self::__tsr_object::JsonOpen::new(__tsr_json_0.address(), \"Object\") else { return; }; "
         } else {
             ""
         };

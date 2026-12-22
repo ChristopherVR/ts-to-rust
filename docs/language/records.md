@@ -57,7 +57,7 @@ Spreading such an object copies the fields present at that point, and the copy s
 
 A record whose fields hold records of its own type, directly or through other records (`interface Node { l?: Node; r?: Node }`), is such an object as well, since a Rust struct cannot contain itself.
 
-`JSON.stringify`, `console.log` and `util.inspect` write such an object's fields in the order it holds them (a property added later goes last), with the shared arrays, dictionaries, Maps and Sets it holds. `util.inspect` shows an object holding itself as Node.js does (`<ref *1>`, `[Circular *1]`). A circular structure ends the program with V8's `TypeError: Converting circular structure to JSON` (a panic, so a `catch` does not see it). Converting one to a dynamic value fails at conversion.
+`JSON.stringify`, `console.log` and `util.inspect` write such an object's fields in the order it holds them (a property added later goes last), with the shared arrays, dictionaries, Maps and Sets it holds. `util.inspect` shows an object holding itself as Node.js does (`<ref *1>`, `[Circular *1]`). `JSON.stringify` of a circular structure throws V8's `TypeError`, with its path from the object that starts the circle, as for [a dynamic value](dynamic-values.md); a program without a `try` statement stops there. Converting one to a dynamic value fails at conversion.
 
 ## Tuples
 

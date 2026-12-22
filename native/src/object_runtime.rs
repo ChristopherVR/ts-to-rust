@@ -103,30 +103,95 @@ pub mod __tsr_object {
 
     pub struct Handle<T: Object>(Arc<Node<T>>);
 
-    ::std::thread_local! {
-        static JSON_OPEN: ::std::cell::RefCell<::std::vec::Vec<usize>> =
-            const { ::std::cell::RefCell::new(::std::vec::Vec::new()) };
+    /// The key a value `JSON.stringify` writes is reached by.
+    #[derive(Clone, Default)]
+    pub enum JsonKey {
+        #[default]
+        Root,
+        Index(usize),
+        Property(::std::borrow::Cow<'static, str>),
     }
 
-    /// An object `JSON.stringify` is writing: one met again closes a circular structure.
+    impl JsonKey {
+        fn describe(&self) -> ::std::string::String {
+            match self {
+                Self::Index(index) => ::std::format!("index {index}"),
+                Self::Property(key) if !key.is_empty() => ::std::format!("property '{key}'"),
+                _ => "<anonymous>".into(),
+            }
+        }
+    }
+
+    /// The arrays and objects `JSON.stringify` is writing (how each was reached, its identity
+    /// and its constructor), the key of the value written next, and the failure of the call.
+    #[derive(Default)]
+    struct JsonState {
+        open: ::std::vec::Vec<(JsonKey, usize, &'static str)>,
+        key: JsonKey,
+        failure: ::core::option::Option<::std::string::String>,
+    }
+
+    ::std::thread_local! {
+        static JSON: ::std::cell::RefCell<JsonState> = ::std::cell::RefCell::default();
+    }
+
+    /// The key of the value written next.
+    pub fn json_key(key: JsonKey) {
+        JSON.with(|state| state.borrow_mut().key = key);
+    }
+
+    /// V8's message when the value written held a circular structure.
+    pub fn json_failure() -> ::core::option::Option<::std::vec::Vec<u16>> {
+        JSON.with(|state| state.borrow_mut().failure.take())
+            .map(|message| message.encode_utf16().collect())
+    }
+
+    /// An array or object `JSON.stringify` is writing: one met again (by its address; 0 for a
+    /// value without identity) closes a circular structure, and is not written.
     pub struct JsonOpen;
 
     impl JsonOpen {
-        pub fn new(address: usize) -> Self {
-            JSON_OPEN.with(|open| {
-                assert!(
-                    !open.borrow().contains(&address),
-                    "TypeError: Converting circular structure to JSON"
+        pub fn new(address: usize, constructor: &'static str) -> ::core::option::Option<Self> {
+            JSON.with(|state| {
+                let state = &mut *state.borrow_mut();
+                let key = ::std::mem::take(&mut state.key);
+                if state.failure.is_some() {
+                    return ::core::option::Option::None;
+                }
+                let start = state.open.iter().position(|entry| address != 0 && entry.1 == address);
+                let ::core::option::Option::Some(start) = start else {
+                    state.open.push((key, address, constructor));
+                    return ::core::option::Option::Some(Self);
+                };
+                let line = |entry: &(JsonKey, usize, &'static str)| {
+                    ::std::format!(
+                        "\n    |     {} -> object with constructor '{}'",
+                        entry.0.describe(),
+                        entry.2
+                    )
+                };
+                let mut message = ::std::format!(
+                    "Converting circular structure to JSON\n    --> starting at object with constructor '{}'",
+                    state.open[start].2
                 );
-                open.borrow_mut().push(address);
-            });
-            Self
+                let middle = &state.open[start + 1..];
+                if middle.len() > 3 {
+                    message.extend(middle[..2].iter().map(line));
+                    message.push_str("\n    |     ...");
+                    message.push_str(&line(&middle[middle.len() - 1]));
+                } else {
+                    message.extend(middle.iter().map(line));
+                }
+                message.push_str(&::std::format!("\n    --- {} closes the circle", key.describe()));
+                state.failure = ::core::option::Option::Some(message);
+                ::core::option::Option::None
+            })
         }
     }
 
     impl Drop for JsonOpen {
         fn drop(&mut self) {
-            JSON_OPEN.with(|open| open.borrow_mut().pop());
+            JSON.with(|state| state.borrow_mut().open.pop());
         }
     }
 

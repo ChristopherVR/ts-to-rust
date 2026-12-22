@@ -301,3 +301,44 @@ export function print(): void {
   }
 }
 `, ['print']));
+
+test('JSON.stringify of a circular structure throws a catchable TypeError', t => compareStrings(t, `
+interface Tree { name: string; children: Tree[]; byKey: Record<string, Tree>; parent?: Tree }
+interface Link { next?: Link; v: number }
+function leaf(name: string): Tree { return { name, children: [], byKey: {} }; }
+function write(x: Link): string { return JSON.stringify(x); }
+export function acyclic(): string {
+  const root = leaf('root');
+  root.children.push(leaf('a'), leaf('b'));
+  root.byKey['x'] = root.children[0]!;
+  return JSON.stringify(root) + JSON.stringify([root], null, 2);
+}
+export function direct(): string {
+  const a: Link = { v: 1 };
+  a.next = a;
+  try { return JSON.stringify(a); } catch (e) { return String(e instanceof TypeError) + (e as Error).message; }
+}
+export function paths(): string {
+  let out = '';
+  const viaArray = leaf('r');
+  viaArray.children.push(leaf('c'));
+  viaArray.children[0]!.children.push(viaArray);
+  try { out += JSON.stringify(viaArray); } catch (e) { out += (e as Error).message; }
+  const viaDict = leaf('r');
+  viaDict.byKey['k'] = leaf('v');
+  viaDict.byKey['k']!.parent = viaDict;
+  try { out += JSON.stringify([viaDict], null, 2); } catch (e) { out += (e as Error).name + (e as Error).message; }
+  return out;
+}
+export function long(): string {
+  const chain: Link = { v: 1 };
+  let tail = chain;
+  for (let i = 2; i < 8; i++) { const n: Link = { v: i }; tail.next = n; tail = n; }
+  let out = write(chain);
+  tail.next = chain.next!;
+  try { write(chain); } catch (e) { out += (e as Error).message; }
+  tail.next = tail;
+  try { write(chain); } catch (e) { out += (e as Error).message; }
+  return out + JSON.stringify(leaf('after'));
+}
+`, ['acyclic', 'direct', 'paths', 'long']));

@@ -10945,7 +10945,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // Whether a JSON shape writes a dynamic value somewhere (which can throw: a circular structure).
   function jsonDynamic(shape, seen = new Set()) {
-    if (shape.t === 'dyn') return true;
+    // A dynamic value, or a record that may close a circle: either can throw.
+    if (shape.t === 'dyn' || shape.cyclic) return true;
     if (shape.t === 'ref') {
       if (seen.has(shape.id)) return false;
       seen.add(shape.id);
