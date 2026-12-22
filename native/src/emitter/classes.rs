@@ -1040,7 +1040,10 @@ impl<'m> Emitter<'m> {
                 "{}.with_mut(|__tsr_object| *__tsr_object.mut_{field}() = {value})",
                 place.receiver
             ),
-            None => format!("{}.with_mut(|__tsr_held| *__tsr_held = {value})", place.receiver),
+            None => format!(
+                "{}.with_mut(|__tsr_held| *__tsr_held = {value})",
+                place.receiver
+            ),
         };
         Ok(if place.prelude.is_empty() {
             format!("{write};")
