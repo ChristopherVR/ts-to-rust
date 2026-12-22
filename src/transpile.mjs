@@ -42,6 +42,7 @@ import { createAliases } from './aliases.mjs';
 import { parameterSymbol, storesOnce } from './parameter-stores.mjs';
 import { createReasonLocals } from './reason-locals.mjs';
 import { createErrorShapes, passesErrorOptions, showsErrors } from './error-inspect.mjs';
+import { createCaughtCalls } from './caught-calls.mjs';
 import { createUncheckedReads } from './unchecked-reads.mjs';
 import { createCatchReach, DATA as DATA_REACHES, INSTANCE as INSTANCE_REACHES, PRIMITIVE as PRIMITIVE_REACHES } from './catch-reach.mjs';
 import { createBufferViews, viewKindOf } from './buffer-views.mjs';
@@ -8297,7 +8298,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const value = expression(node.expression, locals);
       // `x!.f` in a try block with a catch clause: reading `f` of `undefined` (or `null`) throws
       // a TypeError the catch clause sees.
-      const read = (definedOf(value.type) || nullishOf(value.type)) && insideCaughtBlock(node) && readProperty(node);
+      const read = (definedOf(value.type) || nullishOf(value.type)) && (insideCaughtBlock(node) || caughtCalls(node)) && readProperty(node);
       if (read !== undefined && read !== false) {
         const expect = (ir, empty) => expectProperty(ir, node, read, empty, locals);
         if (nullishOf(value.type)) return { type: nullishOf(value.type), ir: expect(expect(value.ir, 'undefined'), 'null') };
@@ -8315,12 +8316,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // The native code panics where JavaScript continues with `undefined` (and may throw a
         // TypeError later); a catch clause could observe the difference. (src/unchecked-reads.mjs
         // says where the value is there, or where `undefined` computes as it does here.)
-        if (insideCaughtBlock(node) && !checkedHandlerRead(node, value) && !uncheckedReads().proven(node.expression)) {
+        if (!checkedHandlerRead(node, value) && !uncheckedReads().proven(node.expression)) {
+          // Where `undefined` computes as it does in JavaScript, the program goes on with it.
           if (definedOf(value.type) === 'f64' && uncheckedReads().numeric(node)) {
             return { type: 'f64', ir: { kind: 'bytefallback', left: value.ir, right: numberIr('f64', 'NaN') } };
           }
           if (uncheckedReads().textual(node)) return value;
-          fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
+          if (insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
         }
         return { type: definedOf(value.type), ir: { kind: 'unwrap', value: value.ir } };
       }
@@ -21295,6 +21297,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function uncheckedReads() {
     return uncheckedReadProofs ??= createUncheckedReads({ checker, isLibrary: file => file.isDeclarationFile || isDefaultLibrary(file),
       sourceFiles: () => [...modules.keys()], holey: node => holes.holeyValue(node) });
+  }
+
+  // Whether `node` is in a function a catch clause may see fail (src/caught-calls.mjs).
+  let caughtCallsValue;
+  function caughtCalls(node) {
+    caughtCallsValue ??= createCaughtCalls({ checker, modules: () => [...modules.keys()] });
+    return caughtCallsValue(node);
   }
 
   let reasonLocalKinds;

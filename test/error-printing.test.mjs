@@ -1,7 +1,7 @@
 // Printed errors and `error.stack`. The first line and the properties are Node.js's; the frames
 // are one `at <compiled>` line (docs/language/errors.md), which `comparePrinted` allows for.
 import test from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareAwaited, compareStrings, rejects } from './support/compare.mjs';
 import { comparePrinted } from './support/error-output.mjs';
 
 test('console.log and console.error of built-in errors', t => comparePrinted(t, `
@@ -342,3 +342,29 @@ export function long(): string {
   return out + JSON.stringify(leaf('after'));
 }
 `, ['acyclic', 'direct', 'paths', 'long']));
+
+test('a failed non-null assertion continues or throws as JavaScript does', t => compareAwaited(t, `
+interface Item { name: string }
+const items: Item[] = [{ name: 'a' }];
+function first(i: number): string { return items[i]!.name; }
+class Box { get(map: Map<string, Item>, key: string): number { return map.get(key)!.name.length; } }
+export function caught(): string {
+  let out = '';
+  try { out += first(0); out += first(3); }
+  catch (e) { out += (e as Error).name + (e as Error).message; }
+  try { new Box().get(new Map(), 'k'); }
+  catch (e) { out += (e as Error).message; }
+  return out;
+}
+export function text(): string {
+  const values: number[] = [1];
+  const n = values[0]!;
+  return String(values[1]!) + ('v:' + values[4]!) + (n + values[9]!) + (values[2]! > 1);
+}
+export async function rejected(): Promise<string> {
+  const run = async (i: number): Promise<string> => items[i]!.name;
+  let out = await run(0);
+  await run(5).catch((e: unknown) => { out += (e as Error).message; });
+  return out;
+}
+`, ['caught', 'text', 'rejected']));
