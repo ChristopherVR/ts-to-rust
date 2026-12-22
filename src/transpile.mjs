@@ -50,6 +50,7 @@ import { zoneLabels } from './date-zone-labels.mjs';
 import { createIntlStatic } from './intl-static.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
 import { createStringMethods } from './string-methods.mjs';
+import { createMixedLogical } from './mixed-logical.mjs';
 import { IntlUnsupported, collatorSpec, defaultExceptions, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
 
 // Node.js prints an Error with its stack trace: the absolute path of the `.ts` file where it runs,
@@ -989,6 +990,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Optional chains (see below): links read as plain accesses, and `?.` of a link that is not.
   const plainLinks = new Set();
   const chainValues = new Map();
+  // `||`, `&&` and `??` of operands of different kinds (src/mixed-logical.mjs).
+  const mixedLogical = createMixedLogical({ checker, definedOf, nullishOf, chainValues, stripParens,
+    valueType: type => valueType(type), unionAt: type => unionAt(type), coerce: (value, type, node) => coerce(value, type, node),
+    falsyValue: (value, type, node) => falsyValue(value, type, node), condition: (node, locals) => condition(node, locals),
+    expression: (node, locals) => expression(node, locals), nextName: () => chainCount++ });
   // The types of conditionals whose arms are all `null` or `undefined`, from the conditional
   // around them.
   const conditionalTypes = new Map();
@@ -9430,6 +9436,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (operator === K.QuestionQuestionToken && definedOf(left.type)) {
         const defined = definedOf(left.type);
+        const mixed = right.type !== defined && right.type !== left.type && mixedLogical.lower(node, left, right, locals);
+        if (mixed) return mixed;
         let fallback = coerce(right, defined, node.right);
         if (elementOf(defined) && fallback?.kind === 'variable' && dataRoot(node.right)) {
           fallback = { kind: 'arrayconcat', type: defined, parts: [fallback] };
@@ -9680,6 +9688,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const no = { type: 'bool', ir: { kind: 'literal', type: 'bool', value: 'false' } };
           return { type, ir: { kind: 'conditional', test: left.ir, yes: coerce(right, type, node.right), no: coerce(no, type, node.left) } };
         }
+      }
+      if (logical.has(operator) && (left.type !== 'bool' || right.type !== 'bool')) {
+        const mixed = mixedLogical.lower(node, left, right, locals);
+        if (mixed) return mixed;
       }
       if (logical.has(operator)) return pair(left, right, 'bool', logical.get(operator));
       const holeHas = operator === K.InKeyword && holes.has(node.right, node.left, locals);
@@ -19140,7 +19152,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (hosted === 'function' || hosted === 'object' || host.truthy(node)) return { type: 'bool', ir: TRUE };
     const typeofIr = typeofTest(node, locals);
     if (typeofIr) return typeofIr;
-    if (ts.isBinaryExpression(node) && logical.has(node.operatorToken.kind)) {
+    if (ts.isBinaryExpression(node) && logical.has(node.operatorToken.kind) && !chainValues.has(node)) {
       const left = condition(node.left, locals);
       // A decided left side: the right side is not evaluated (nor lowered, as TypeScript's
       // narrowing there may describe a type this instance does not have).
@@ -19151,7 +19163,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const right = condition(node.right, locals);
       return { type: 'bool', ir: { kind: 'binary', op: logical.get(node.operatorToken.kind), left: left.ir, right: right.ir } };
     }
-    if (ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken) {
+    if (ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken && !chainValues.has(node)) {
       const operand = condition(node.operand, locals).ir;
       if (constantOf(operand) !== undefined) return { type: 'bool', ir: constantOf(operand) ? FALSE : TRUE };
       return { type: 'bool', ir: { kind: 'unary', op: '!', value: operand } };
@@ -19194,6 +19206,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (value.type === 'f64' || value.type === 'text' || value.type === 'bigint' || value.type === 'date' || definedOf(value.type)) {
       return { type: 'bool', ir: { kind: 'truthy', value: value.ir } };
+    }
+    // An object (a byte view, a collection or record a call made) is truthy once evaluated.
+    if (value.type === 'bytes' || value.type === 'dataview' || isCollection(value.type) || recordOf(value.type)
+        || classOf(value.type) || handleOf(value.type) || funcOf(value.type)) {
+      return { type: 'bool', ir: constantAfter(TRUE, value.ir) };
     }
     fail(node, 'condition requires a boolean, number, bigint or string');
   }

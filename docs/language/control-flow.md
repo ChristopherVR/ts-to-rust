@@ -49,7 +49,8 @@ The checker rejects a jump to a label that does not enclose it (and one that cro
 - `a && f();` and `a || f();` as statements are `if`s.
 - `(test && 'text') || ... || fallback` chains of non-empty string literals choose between the literals. `(test && a) || b` and `a && b` of possibly empty objects are supported.
 - Testing a function value is `true`; testing an `undefined`-only or `null`-only value is `false`.
-- Values never coerce elsewhere: `||` between different types, arithmetic on booleans, and arrays or byte views as conditions are rejected.
+- `||`, `&&` and `??` of operands of different kinds (`count || 'none'`, `name || 0`, `items.length || 'none'`, `n ?? 'unset'`) give a [union](#unions-of-primitives) of them: the left operand is evaluated once, its truthiness (emptiness for `??`) chooses, and only the chosen operand becomes the union value.
+- Arrays, byte views, collections and objects are truthy as conditions, whether read or made by a call. Arithmetic on booleans is a TypeScript error; `Number(flag)` converts one.
 
 ## Equality
 
