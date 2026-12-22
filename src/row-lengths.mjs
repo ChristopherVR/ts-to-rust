@@ -124,9 +124,10 @@ export function createRowLengths({ checker, sourceFiles, strip, outermost, symbo
       return ts.isVariableDeclarationList(list) && ts.isIdentifier(list.declarations[0].name)
         && references(list.declarations[0]).every(each => rowUse(outermost(each), visited));
     }
-    // Returned from the function that makes it: no write of this call follows.
+    // Returned from the function that makes it: no write of this call follows. (A closure that
+    // captured the grid could still write it after the caller shortens a row.)
     if (ts.isReturnStatement(parent)) return Boolean(owner) && !ts.isSourceFile(owner) && functionOf(parent) === owner
-      && ts.isVariableDeclaration(declaration);
+      && ts.isVariableDeclaration(declaration) && references(declaration).every(each => functionOf(each) === owner);
     if (ts.isCallExpression(parent) && parent.arguments.includes(site)) {
       if (libraryCall(parent)) return true;
       // A function of the program that takes the grid uses its parameter the same way.

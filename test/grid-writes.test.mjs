@@ -58,6 +58,8 @@ test('writes into rows that may be shorter still fail', t => rejects(t, [
   ['a function shortens a row it is given', 'function cut(x: number[]): void { x.pop(); }\n' + MADE + 'cut(g[0]!); g[0]![1] = 1; return g.length; }', PAST_END],
   ['a function shortens a row', 'function cut(x: number[][]): void { x[0]!.pop(); }\n' + MADE + 'cut(g); g[0]![1] = 1; return g.length; }', PAST_END],
   ['a row method hands the row to its callback', MADE + 'g[0]!.forEach((v, i, row) => { row.pop(); }); g[0]![1] = 1; return g.length; }', PAST_END],
+  ['a returned grid a closure still writes', 'let later = (): void => {};\nfunction made(): number[][] { const g = [[0, 0]]; later = () => { g[0]![1] = 1; }; return g; }\n'
+    + 'export function f(): number { const g = made(); g[0]!.length = 0; later(); return g[0]!.length; }', PAST_END],
   ['an index past the row', MADE + 'g[0]![3] = 1; return g.length; }', PAST_END],
   ['a column from a parameter', MADE + 'g[0]![c] = 1; return g.length; }', PAST_END],
 ]));
