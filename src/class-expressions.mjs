@@ -166,7 +166,8 @@ export function annotateLookalikes({ checker, files, edits }) {
     return { depth: found[0].depth + (ts.isArrayLiteralExpression(node) ? 1 : 0),
       classes: new Map(found.flatMap(part => [...part.classes])) };
   };
-  for (const file of files) {
+  // (JavaScript files take no annotations.)
+  for (const file of [...files].filter(file => /\.[cm]?tsx?$/u.test(file.fileName))) {
     (function visit(node) {
       ts.forEachChild(node, visit);
       if (!ts.isVariableDeclaration(node) || node.type || !node.initializer || !ts.isIdentifier(node.name)) return;
