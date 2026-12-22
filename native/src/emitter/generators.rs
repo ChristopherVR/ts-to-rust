@@ -722,7 +722,7 @@ impl Emitter<'_> {
 
     /// A value sent to the body being emitted, as the sent value of an inner iterator of type
     /// `inner`: dropped when the inner iterator is sent nothing.
-    fn forwarded(outer: Scalar, inner: Scalar, value: &str) -> Result<String> {
+    fn forwarded(&self, outer: Scalar, inner: Scalar, value: &str) -> Result<String> {
         if inner == Scalar::unit() {
             return Ok("()".to_owned());
         }
@@ -734,6 +734,10 @@ impl Emitter<'_> {
         }
         if let Some(wider) = Self::widened(outer, inner, value) {
             return Ok(wider);
+        }
+        // Into a delegate sent any value (an undeclared `TNext`): `next()` sends `undefined`.
+        if inner == Scalar::dynamic() {
+            return self.boxed(value, outer, false, 0, None);
         }
         invalid(format!("yield* sends {outer} to an iterator sent {inner}"))
     }
@@ -984,9 +988,9 @@ impl Emitter<'_> {
         };
         let first = request(format!(
             "Next({})",
-            Self::forwarded(Scalar::unit(), inner_sent, "()")?
+            self.forwarded(Scalar::unit(), inner_sent, "()")?
         ))?;
-        let forward = Self::forwarded(sent, inner_sent, "__tsr_input")?;
+        let forward = self.forwarded(sent, inner_sent, "__tsr_input")?;
         let rejected = Self::delegated_reason(inner_sent);
         let next = request("Next(__tsr_sent)".to_owned())?;
         let throw = request("Throw(__tsr_thrown)".to_owned())?;
@@ -1064,11 +1068,11 @@ impl Emitter<'_> {
         };
         let first = self.must_propagate(&format!(
             "__tsr_inner.step({})",
-            Self::forwarded(Scalar::unit(), inner_sent, "()")?
+            self.forwarded(Scalar::unit(), inner_sent, "()")?
         ))?;
         let next = self.must_propagate(&format!(
             "__tsr_inner.step({})",
-            Self::forwarded(sent, inner_sent, "__tsr_sent")?
+            self.forwarded(sent, inner_sent, "__tsr_sent")?
         ))?;
         let throw = self.must_propagate("__tsr_inner.throw(__tsr_thrown)")?;
         let (returned, argument, done, leave) = self.delegated_return(returns, inner_returns);
@@ -1172,6 +1176,8 @@ fn delegate_binding(spilled: bool) -> &'static str {
 fn undefined(ty: Scalar) -> String {
     if ty == Scalar::Void || ty == Scalar::unit() {
         "()".to_owned()
+    } else if ty == Scalar::dynamic() {
+        "::core::default::Default::default()".to_owned()
     } else {
         "::core::option::Option::None".to_owned()
     }

@@ -654,7 +654,7 @@ impl Scalar {
         if !storable(yields)
             || !completion(returns, Self::Void)
             || returns != Self::Void && !storable(returns)
-            || !completion(sent, Self::unit())
+            || !completion(sent, Self::unit()) && sent != Self::dynamic()
             || sent != Self::unit() && !storable(sent)
         {
             return None;

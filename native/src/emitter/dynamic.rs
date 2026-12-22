@@ -680,7 +680,7 @@ impl Emitter<'_> {
 
     /// A static value of type `ty` as a `dyn` value. `null`: an optional's `None` is `null`.
     /// `shape` orders the properties of the records in it.
-    fn boxed(
+    pub(super) fn boxed(
         &self,
         value: &str,
         ty: Scalar,

@@ -103,6 +103,39 @@ export function createGeneratorLowering(ctx) {
     return ctx.optionalOf(owned);
   }
 
+  // `TNext` as TypeScript gives it when it is not declared: any value may be sent.
+  const anySent = type => Boolean(type && type.flags & (F.Any | F.Unknown));
+
+  // Whether the program sends or receives a value through a generator typed that way; its
+  // generators are then sent dynamic values.
+  let sending;
+  function dynamicSent() {
+    if (sending !== undefined) return sending;
+    sending = false;
+    const untyped = fn => {
+      const signature = fn && checker.getSignatureFromDeclaration(fn);
+      const type = signature && checker.getReturnTypeOfSignature(signature);
+      return Boolean(type && libraryNamed(type, new Set(['Generator', 'AsyncGenerator'])))
+        && anySent(checker.getTypeArguments(type)?.[2]);
+    };
+    for (const file of ctx.sourceFiles()) {
+      (function scan(node) {
+        if (sending) return;
+        if (ts.isYieldExpression(node) && !node.asteriskToken) {
+          let used = node;
+          while (ts.isParenthesizedExpression(used.parent)) used = used.parent;
+          if (!ts.isExpressionStatement(used.parent) && untyped(enclosingGenerator(node))) sending = true;
+        } else if (ts.isCallExpression(node) && node.arguments.length && ts.isPropertyAccessExpression(node.expression)
+            && node.expression.name.text === 'next') {
+          const type = checker.getTypeAtLocation(node.expression.expression);
+          if (libraryNamed(type, new Set(['Generator', 'AsyncGenerator'])) && anySent(checker.getTypeArguments(type)?.[2])) sending = true;
+        }
+        ts.forEachChild(node, scan);
+      })(file);
+    }
+    return sending;
+  }
+
   // The result type of `next()`: the value or `undefined` (`optional<T>`) when the iterator
   // returns nothing and its values are defined, else an iterator result (`step<T;R>`).
   function resultType(yields, returns) {
@@ -119,7 +152,8 @@ export function createGeneratorLowering(ctx) {
       if (!value) return '';
       const yields = iteratorOf(ctx.ownedType(value)) && ctx.ownedType(value);
       const returns = completionType(returned, 'void');
-      const next = completionType(sent, 'unit');
+      const next = libraryNamed(type, new Set(['Generator', 'AsyncGenerator'])) && anySent(sent) && dynamicSent()
+        ? 'dyn' : completionType(sent, 'unit');
       if (!yields || !returns || !next || isAsync && yields.includes('promise<')) return '';
       return generatorType({ yields, returns, sent: next, async: isAsync });
     }
@@ -340,6 +374,11 @@ export function createGeneratorLowering(ctx) {
 
   // Whether the value sent to a generator is one of a wider union the delegate is sent.
   function widens(from, to) {
+    // Any value: the delegate has an undeclared `TNext`.
+    if (to === 'dyn') {
+      const value = ctx.definedOf(from) ?? from;
+      return (ctx.unionAt(value)?.members ?? [value]).every(member => ['f64', 'text', 'bool', 'unit', 'dyn'].includes(member));
+    }
     const [value, wider] = [ctx.definedOf(from), ctx.definedOf(to)];
     const members = wider && ctx.unionAt(wider)?.members;
     return Boolean(value && members) && (ctx.unionAt(value)?.members ?? [value]).every(member => members.includes(member));

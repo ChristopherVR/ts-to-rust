@@ -29,6 +29,13 @@ pub mod __tsr_dyn {
         Reason(Arc<Thrown>),
     }
 
+    /// `undefined`, as a variable nothing was assigned to holds.
+    impl ::core::default::Default for Value {
+        fn default() -> Self {
+            Self::Undefined
+        }
+    }
+
     pub struct Array {
         // Only indexed elements participate in length, holes and array copies.
         slots: RwLock<Vec<Option<Value>>>,
