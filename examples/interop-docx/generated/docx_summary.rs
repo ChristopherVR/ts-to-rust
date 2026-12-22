@@ -40102,6 +40102,45 @@ pub mod __tsr_dyn {
         Function(u16),
         /// A caught built-in error, symbol or bigint behind an unknown binding.
         Reason(Arc<Thrown>),
+        /// An object the program also holds with its static type: a class instance, a `Date`,
+        /// a `Map` or a `Set`.
+        Host(Arc<dyn HostObject>),
+    }
+
+    /// What a dynamic value can do with an object of the program. Reading a property reads
+    /// the object at that moment, as JavaScript does.
+    pub trait HostObject: ::core::any::Any + Send + Sync {
+        /// The object's address: its identity.
+        fn address(&self) -> usize;
+        /// The name of the object's constructor.
+        fn constructor(&self) -> &'static str;
+        /// The own enumerable string-keyed properties, in order.
+        fn keys(&self) -> Vec<Vec<u16>>;
+        /// An own property, or an inherited one the dynamic value can read.
+        fn property(&self, key: &[u16]) -> Option<Value>;
+        /// `key in value` beyond its own keys: a prototype member.
+        fn inherits(&self, key: &[u16]) -> bool;
+        /// Whether every own property can be read, so `JSON.stringify` can write the object
+        /// property by property.
+        fn readable(&self) -> bool {
+            false
+        }
+        /// `JSON.stringify(value)` of an object that is not written property by property.
+        fn json(&self, out: &mut Vec<u16>) -> Result<(), Thrown>;
+        /// What `toJSON` gives a replacer, for the objects that have one.
+        fn to_json(&self) -> Option<Value> {
+            None
+        }
+        /// `String(value)`.
+        fn text(&self) -> Vec<u16>;
+        /// `Number(value)`.
+        fn number(&self) -> f64 {
+            to_number(&self.text())
+        }
+        /// The console runtime's tree of the object, where the program can show it.
+        fn shown(&self, _path: &mut Vec<usize>) -> Option<::std::boxed::Box<dyn ::core::any::Any>> {
+            None
+        }
     }
 
     /// `undefined`, as a variable nothing was assigned to holds.
@@ -40221,6 +40260,7 @@ pub mod __tsr_dyn {
                 Self::Object(object) => Self::Object(Arc::clone(object)),
                 Self::Function(row) => Self::Function(*row),
                 Self::Reason(reason) => Self::Reason(reason.clone()),
+                Self::Host(object) => Self::Host(Arc::clone(object)),
             }
         }
     }
@@ -40244,6 +40284,7 @@ pub mod __tsr_dyn {
                 Self::Object(_) => f.write_str("[object]"),
                 Self::Reason(reason) => write!(f, "{reason}"),
                 Self::Function(row) => write!(f, "[function {}]", BUILTINS[*row as usize].3),
+                Self::Host(object) => write!(f, "[object {}]", object.constructor()),
             }
         }
     }
@@ -40418,7 +40459,7 @@ pub mod __tsr_dyn {
             Value::Text(_) => &["String", "Object"],
             Value::Number(_) => &["Number", "Object"],
             Value::Bool(_) => &["Boolean", "Object"],
-            Value::Object(_) | Value::Reason(_) => &["Object"],
+            Value::Object(_) | Value::Reason(_) | Value::Host(_) => &["Object"],
             Value::Undefined | Value::Null | Value::Function(_) => &[],
         }
     }
@@ -40543,6 +40584,7 @@ pub mod __tsr_dyn {
                 Shown::Object(Object { id: 0, class: None, fields: fields?, accessors: &[] })
             }
             Value::Function(_) | Value::Reason(_) => return None,
+            Value::Host(object) => *object.shown(stack)?.downcast::<Shown>().ok()?,
         })
     }
     // @uncaught-data-end
@@ -40644,7 +40686,7 @@ pub mod __tsr_dyn {
     }
 
     /// A `TypeError` with V8's message.
-    fn type_error(message: Vec<u16>) -> Thrown {
+    pub fn type_error(message: Vec<u16>) -> Thrown {
         super::__tsr_error::Error::new("TypeError", message)
     }
 
@@ -40707,6 +40749,49 @@ pub mod __tsr_dyn {
 
         pub fn array(items: Vec<Value>) -> Self {
             Self::slots(items.into_iter().map(Some).collect())
+        }
+
+        /// The copy `structuredClone` makes: new arrays and objects, sharing and cycling as
+        /// the original's do, without symbol keys. `copies` holds those already made.
+        pub fn structured_clone(&self, copies: &mut ::std::collections::HashMap<usize, Value>) -> Self {
+            match self {
+                Self::Array(array) => {
+                    let at = Arc::as_ptr(array) as usize;
+                    if let Some(copy) = copies.get(&at) {
+                        return copy.clone();
+                    }
+                    let copy = Arc::new(Array { slots: RwLock::default(), properties: RwLock::default() });
+                    copies.insert(at, Self::Array(Arc::clone(&copy)));
+                    let slots = read(&array.slots).clone();
+                    let slots = slots.iter().map(|slot| slot.as_ref().map(|value| value.structured_clone(copies))).collect();
+                    *write(&copy.slots) = slots;
+                    let properties = read(&array.properties).keys.iter().cloned()
+                        .zip(read(&array.properties).values.iter().cloned()).collect::<Vec<_>>();
+                    for (key, value) in properties {
+                        let value = value.structured_clone(copies);
+                        write(&copy.properties).insert(&key, value);
+                    }
+                    Self::Array(copy)
+                }
+                Self::Object(object) => {
+                    let at = Arc::as_ptr(object) as usize;
+                    if let Some(copy) = copies.get(&at) {
+                        return copy.clone();
+                    }
+                    let copy = Arc::new(RwLock::new(Object::default()));
+                    copies.insert(at, Self::Object(Arc::clone(&copy)));
+                    let entries = read(object).keys.iter().cloned()
+                        .zip(read(object).values.iter().cloned()).collect::<Vec<_>>();
+                    for (key, value) in entries {
+                        let value = value.structured_clone(copies);
+                        write(&copy).insert(&key, value);
+                    }
+                    Self::Object(copy)
+                }
+                Self::Function(_) => panic!("a function held by a dynamic value cannot be cloned"),
+                Self::Host(_) => panic!("copying an object of the program held by a dynamic value is unsupported"),
+                other => other.clone(),
+            }
         }
 
         pub fn slots(items: Vec<Option<Value>>) -> Self {
@@ -40813,7 +40898,7 @@ pub mod __tsr_dyn {
         pub fn type_of(&self) -> &'static str {
             match self {
                 Self::Undefined => "undefined",
-                Self::Null | Self::Array(_) | Self::Object(_) => "object",
+                Self::Null | Self::Array(_) | Self::Object(_) | Self::Host(_) => "object",
                 Self::Bool(_) => "boolean",
                 Self::Number(_) => "number",
                 Self::Text(_) => "string",
@@ -40845,6 +40930,27 @@ pub mod __tsr_dyn {
         }
 
         /// `Array.isArray(value)`.
+        /// The object of the program's own type `T` the value is, if it is one.
+        pub fn host_object<T: ::core::clone::Clone + 'static>(&self) -> Option<T> {
+            match self {
+                Self::Host(object) => (&**object as &dyn ::core::any::Any).downcast_ref::<T>().cloned(),
+                _ => None,
+            }
+        }
+
+        /// The object TypeScript proved this value is.
+        pub fn as_host<T: ::core::clone::Clone + 'static>(&self) -> T {
+            match self.host_object() {
+                Some(object) => object,
+                None => panic!("expected an object of the program's type, got {}", self.type_of()),
+            }
+        }
+
+        /// `value instanceof Map` or `Set`.
+        pub fn is_host(&self, constructor: &str) -> bool {
+            matches!(self, Self::Host(object) if object.constructor() == constructor)
+        }
+
         pub fn is_array(&self) -> bool {
             matches!(self, Self::Array(_))
         }
@@ -40856,7 +40962,7 @@ pub mod __tsr_dyn {
                 Self::Bool(value) => *value,
                 Self::Number(value) => *value != 0.0 && !value.is_nan(),
                 Self::Text(value) => !value.is_empty(),
-                Self::Array(_) | Self::Object(_) | Self::Function(_) => true,
+                Self::Array(_) | Self::Object(_) | Self::Function(_) | Self::Host(_) => true,
                 Self::Reason(reason) => self.type_of() != "bigint" || !is(&reason.message, "0"),
             }
         }
@@ -40886,6 +40992,7 @@ pub mod __tsr_dyn {
                 (Self::Array(a), Self::Array(b)) => Arc::ptr_eq(a, b),
                 (Self::Object(a), Self::Object(b)) => Arc::ptr_eq(a, b),
                 (Self::Reason(a), Self::Reason(b)) => a.same_reason(b),
+                (Self::Host(a), Self::Host(b)) => a.address() == b.address(),
                 (Self::Function(a), Self::Function(b)) => {
                     let (a, b) = (BUILTINS[*a as usize], BUILTINS[*b as usize]);
                     a.2 == b.2 && a.3 == b.3
@@ -40983,6 +41090,14 @@ pub mod __tsr_dyn {
                     }
                     if is(key, "length") {
                         return Ok(Value::Number(f64::from(row.4)));
+                    }
+                }
+                Self::Host(object) => {
+                    if let Some(value) = object.property(key) {
+                        return Ok(value);
+                    }
+                    if object.inherits(key) {
+                        unsupported("reading the inherited property", key);
                     }
                 }
                 Self::Bool(_) | Self::Number(_) => {}
@@ -41133,7 +41248,7 @@ pub mod __tsr_dyn {
                     }
                     Ok(true)
                 }
-                Self::Function(_) | Self::Reason(_) => unsupported("deleting the property", key),
+                Self::Function(_) | Self::Reason(_) | Self::Host(_) => unsupported("deleting the property", key),
                 _ => Ok(true),
             }
         }
@@ -41147,6 +41262,7 @@ pub mod __tsr_dyn {
             }
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
+                Self::Host(object) => self.has_own(key)? || object.inherits(key),
                 Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
                     || constructor_property(reason, key)
                     || is(key, "code") && reason.is_dom_exception() || reason.own_property(key).is_some()
@@ -41189,6 +41305,7 @@ pub mod __tsr_dyn {
                     is(key, "name") || is(key, "length") || BUILTINS[*row as usize].2.is_empty() && is(key, "prototype")
                 }
                 Self::Bool(_) | Self::Number(_) => false,
+                Self::Host(object) => object.keys().iter().any(|own| own == key),
             })
         }
 
@@ -41260,6 +41377,7 @@ pub mod __tsr_dyn {
                 Self::Number(_) => "Number",
                 Self::Bool(_) => "Boolean",
                 Self::Function(_) => "Function",
+                Self::Host(object) => object.constructor(),
                 Self::Reason(reason) => match reason.reason() {
                     Some(Primitive::BigInt) => "BigInt",
                     Some(Primitive::Symbol(_)) => "Symbol",
@@ -41341,6 +41459,14 @@ pub mod __tsr_dyn {
                     None => reason_properties(reason),
                 },
                 Self::Bool(_) | Self::Number(_) | Self::Function(_) => Vec::new(),
+                Self::Host(object) => object
+                    .keys()
+                    .into_iter()
+                    .map(|key| {
+                        let value = object.property(&key).unwrap_or(Value::Undefined);
+                        (key, value)
+                    })
+                    .collect(),
             })
         }
 
@@ -41445,6 +41571,43 @@ pub mod __tsr_dyn {
             Ok(Self::slots(slots.splice(start..start + count, insert).collect()))
         }
 
+        /// The receiver of `receiver.method(...)` of an `any` value: `self` when `fits` (it has
+        /// the method), else the `TypeError` JavaScript throws.
+        fn expect_method(&self, fits: bool, method: &str, callee: Option<&str>) -> Result<(), Thrown> {
+            match self {
+                _ if fits => Ok(()),
+                Self::Undefined | Self::Null => Err(type_error(units(&::std::format!(
+                    "Cannot read properties of {} (reading '{method}')",
+                    empty_name(self)
+                )))),
+                // Its class may have a method of this name, which is not called from here.
+                Self::Host(_) => panic!("calling {method} on an object of the program through `any` is unsupported"),
+                _ => Err(not_function(callee)),
+            }
+        }
+
+        pub fn expect_array(&self, method: &str, callee: Option<&str>) -> Result<Value, Thrown> {
+            self.expect_method(matches!(self, Self::Array(_)), method, callee)?;
+            Ok(self.clone())
+        }
+
+        pub fn expect_sequence(&self, method: &str, callee: Option<&str>) -> Result<Value, Thrown> {
+            self.expect_method(matches!(self, Self::Array(_) | Self::Text(_)), method, callee)?;
+            Ok(self.clone())
+        }
+
+        pub fn expect_text(&self, method: &str, callee: Option<&str>) -> Result<Vec<u16>, Thrown> {
+            self.expect_method(matches!(self, Self::Text(_)), method, callee)?;
+            let Self::Text(text) = self else { unreachable!("tested above") };
+            Ok(text.clone())
+        }
+
+        pub fn expect_number(&self, method: &str, callee: Option<&str>) -> Result<f64, Thrown> {
+            self.expect_method(matches!(self, Self::Number(_)), method, callee)?;
+            let Self::Number(number) = self else { unreachable!("tested above") };
+            Ok(*number)
+        }
+
         /// The elements of an array (TypeScript proved it one), holes read as `undefined`.
         pub fn snapshot(&self) -> Vec<Value> {
             read(self.elements())
@@ -41496,6 +41659,19 @@ pub mod __tsr_dyn {
             }
         }
 
+        /// A position of a string search: `from` truncated and clamped to `0..=length`.
+        fn clamped(from: f64, length: usize) -> usize {
+            if from.is_nan() || from <= 0.0 {
+                0
+            } else {
+                (from.trunc().min(usize::MAX as f64) as usize).min(length)
+            }
+        }
+
+        fn find_text(text: &[u16], search: &[u16], start: usize) -> Option<usize> {
+            (start..=text.len()).find(|&at| text[at..].starts_with(search))
+        }
+
         /// `array.join(separator)` (`,` when `separator` is `None`).
         pub fn join(&self, separator: Option<&[u16]>) -> Result<Vec<u16>, Thrown> {
             let mut out = Vec::new();
@@ -41523,12 +41699,18 @@ pub mod __tsr_dyn {
             match self {
                 Self::Array(items) => Arc::as_ptr(items).cast::<()>(),
                 Self::Object(object) => Arc::as_ptr(object).cast::<()>(),
+                Self::Host(object) => object.address() as *const (),
                 _ => ::core::ptr::null(),
             }
         }
 
         /// `array.indexOf(value, from)` (strict equality; holes are skipped).
         pub fn index_of(&self, value: &Value, from: Option<f64>) -> f64 {
+            if let Self::Text(text) = self {
+                let search = uncaught(value.to_text());
+                let start = from.map_or(0, |from| Self::clamped(from, text.len()));
+                return Self::find_text(text, &search, start).map_or(-1.0, |at| at as f64);
+            }
             let items = read(self.elements());
             let start = from.map_or(0, |from| Self::relative(from, items.len()));
             items[start..]
@@ -41539,6 +41721,17 @@ pub mod __tsr_dyn {
 
         /// `array.lastIndexOf(value, from)` (strict equality; holes are skipped).
         pub fn last_index_of(&self, value: &Value, from: Option<f64>) -> f64 {
+            if let Self::Text(text) = self {
+                let search = uncaught(value.to_text());
+                let Some(last) = text.len().checked_sub(search.len()) else {
+                    return -1.0;
+                };
+                let end = from.filter(|from| !from.is_nan()).map_or(last, |from| Self::clamped(from, last));
+                return (0..=end)
+                    .rev()
+                    .find(|&at| text[at..].starts_with(&search))
+                    .map_or(-1.0, |at| at as f64);
+            }
             let items = read(self.elements());
             let length = items.len();
             let end = match from {
@@ -41565,6 +41758,11 @@ pub mod __tsr_dyn {
         /// `array.includes(value, from)` (SameValueZero: `NaN` finds `NaN`; a hole is
         /// `undefined`).
         pub fn includes(&self, value: &Value, from: Option<f64>) -> bool {
+            if let Self::Text(text) = self {
+                let search = uncaught(value.to_text());
+                let start = from.map_or(0, |from| Self::clamped(from, text.len()));
+                return Self::find_text(text, &search, start).is_some();
+            }
             let items = read(self.elements());
             let start = from.map_or(0, |from| Self::relative(from, items.len()));
             items[start..].iter().any(|item| match (item.as_ref().unwrap_or(&Value::Undefined), value) {
@@ -41575,6 +41773,11 @@ pub mod __tsr_dyn {
 
         /// `array.slice(start, end)`: a new array (holes stay holes).
         pub fn slice(&self, start: Option<f64>, end: Option<f64>) -> Value {
+            if let Self::Text(text) = self {
+                let start = start.map_or(0, |start| Self::relative(start, text.len()));
+                let end = end.map_or(text.len(), |end| Self::relative(end, text.len())).max(start);
+                return Value::Text(text[start..end].to_vec());
+            }
             let items = read(self.elements());
             let length = items.len();
             let start = start.map_or(0, |start| Self::relative(start, length));
@@ -41584,6 +41787,14 @@ pub mod __tsr_dyn {
 
         /// `array.at(index)`.
         pub fn at(&self, index: f64) -> Value {
+            if let Self::Text(text) = self {
+                let index = if index.is_nan() { 0.0 } else { index.trunc() };
+                let at = if index < 0.0 { text.len() as f64 + index } else { index };
+                if at < 0.0 || at >= text.len() as f64 {
+                    return Value::Undefined;
+                }
+                return Value::Text(::std::vec![text[at as usize]]);
+            }
             let items = read(self.elements());
             let index = if index.is_nan() { 0.0 } else { index.trunc() };
             let at = if index < 0.0 { items.len() as f64 + index } else { index };
@@ -41597,6 +41808,13 @@ pub mod __tsr_dyn {
         /// `array.concat(...items)`: a new array; array arguments are spread one level (holes
         /// stay holes).
         pub fn concat(&self, others: Vec<Value>) -> Value {
+            if let Self::Text(text) = self {
+                let mut text = text.clone();
+                for other in &others {
+                    text.extend(uncaught(other.to_text()));
+                }
+                return Value::Text(text);
+            }
             let mut items: Vec<Option<Value>> = read(self.elements()).clone();
             for other in others {
                 match &other {
@@ -41690,9 +41908,61 @@ pub mod __tsr_dyn {
                 Self::Function(row) => {
                     out.extend(units(&::std::format!("function {}() {{ [native code] }}", BUILTINS[*row as usize].3)));
                 }
+                Self::Host(object) => out.extend(object.text()),
                 _ => out.extend(self.primitive_text()),
             }
             Ok(())
+        }
+
+        /// ToPrimitive of an operand: with the `number` hint (a comparison, arithmetic) a
+        /// Date is its time, and otherwise it and every other object are their text.
+        fn primitive(&self, number: bool) -> Result<Value, Thrown> {
+            Ok(match self {
+                Self::Undefined | Self::Null | Self::Bool(_) | Self::Number(_) | Self::Text(_) => self.clone(),
+                Self::Reason(_) if self.type_of() == "symbol" => self.clone(),
+                Self::Reason(_) if self.type_of() == "bigint" => {
+                    panic!("arithmetic on a bigint held by a dynamic value is unsupported")
+                }
+                Self::Host(object) if number && object.constructor() == "Date" => Self::Number(object.number()),
+                _ => Self::Text(self.to_text()?),
+            })
+        }
+
+        /// `a + b`: the texts joined when either operand is a string, else the sum.
+        pub fn add(&self, other: &Value) -> Result<Value, Thrown> {
+            let (left, right) = (self.primitive(false)?, other.primitive(false)?);
+            if matches!(left, Self::Text(_)) || matches!(right, Self::Text(_)) {
+                let mut text = Vec::new();
+                for part in [&left, &right] {
+                    if part.type_of() == "symbol" {
+                        return Err(type_error(units("Cannot convert a Symbol value to a string")));
+                    }
+                    text.extend(part.to_text()?);
+                }
+                return Ok(Self::Text(text));
+            }
+            Ok(Self::Number(left.to_number()? + right.to_number()?))
+        }
+
+        /// ToNumber of an arithmetic operand.
+        pub fn numeric(&self) -> Result<f64, Thrown> {
+            self.primitive(true)?.to_number()
+        }
+
+        /// `a < b` and the other relational operators: two strings by code units, anything
+        /// else as numbers.
+        pub fn compare(&self, other: &Value, operator: &str) -> Result<bool, Thrown> {
+            let (left, right) = (self.primitive(true)?, other.primitive(true)?);
+            let order = match (&left, &right) {
+                (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
+                _ => left.to_number()?.partial_cmp(&right.to_number()?),
+            };
+            Ok(order.is_some_and(|order| match operator {
+                "<" => order.is_lt(),
+                "<=" => order.is_le(),
+                ">" => order.is_gt(),
+                _ => order.is_ge(),
+            }))
         }
 
         /// `Number(value)`.
@@ -41706,6 +41976,7 @@ pub mod __tsr_dyn {
                 Self::Object(_) => to_number(&self.object_primitive()?),
                 Self::Reason(_) if self.type_of() == "symbol" => return Err(type_error(units("Cannot convert a Symbol value to a number"))),
                 Self::Reason(_) | Self::Array(_) | Self::Function(_) => to_number(&self.to_text()?),
+                Self::Host(object) => object.number(),
             })
         }
 
@@ -41775,6 +42046,10 @@ pub mod __tsr_dyn {
         }
     }
 
+    pub fn is_circular(error: &Thrown) -> bool {
+        error.message.starts_with(&units("Converting circular"))
+    }
+
     /// The array replacer of `JSON.stringify`: its strings and numbers (as strings), without
     /// repeats, in order.
     pub fn json_keys(replacer: &Value) -> Vec<Vec<u16>> {
@@ -41838,6 +42113,15 @@ pub mod __tsr_dyn {
             if let Some(Value::Function(_)) = value.own_method("toJSON") {
                 panic!("JSON.stringify of a dynamically typed object whose toJSON is a built-in function is unsupported");
             }
+            // An object is read property by property (after its `toJSON`) where it can be, so
+            // that a structure holding itself is found; others have their own writer.
+            let walked = |object: &Arc<dyn HostObject>| {
+                self.replacer.is_some() || self.keys.is_some() || object.readable()
+            };
+            let value = match &value {
+                Value::Host(object) if walked(object) => object.to_json().unwrap_or(value),
+                _ => value,
+            };
             let value = match self.replacer.as_mut() {
                 Some(replacer) => replacer(holder.clone(), &key.text(), value)?,
                 None => value,
@@ -41872,6 +42156,11 @@ pub mod __tsr_dyn {
                     Some(super::__tsr_error::Primitive::BigInt) => return Err(type_error(units("Do not know how to serialize a BigInt"))),
                     _ => self.out.extend(units("{}")),
                 },
+                Value::Host(object)
+                    if self.replacer.is_none() && self.keys.is_none() && !object.readable() =>
+                {
+                    object.json(self.out)?;
+                }
                 Value::Null => self.out.extend(units("null")),
                 Value::Bool(value) => self.out.extend(units(if *value { "true" } else { "false" })),
                 Value::Number(value) => {
@@ -41898,8 +42187,12 @@ pub mod __tsr_dyn {
                     self.out.push(93);
                     self.stack.pop();
                 }
-                Value::Object(_) => {
-                    self.enter(key, value.identity(), "Object")?;
+                Value::Object(_) | Value::Host(_) => {
+                    let constructor = match &value {
+                        Value::Host(object) => object.constructor(),
+                        _ => "Object",
+                    };
+                    self.enter(key, value.identity(), constructor)?;
                     let keys = match &self.keys {
                         Some(keys) => keys.clone(),
                         None => value.keys()?,
