@@ -127,8 +127,8 @@ export function createIntlRuntime({ ts, checker, expression, fail, stripAssertio
             while (parts[at + 1]?.length > 2) value.push(parts[++at]);
             if (!namedValues.has(key)) namedValues.set(key, new Set());
             const text = value.join('-');
-            if (text && Intl.supportedValuesOf(key === 'ca' ? 'calendar' : 'numberingSystem').includes(text)) namedValues.get(key).add(text);
-            if (key === 'hc' && /^h[12][1-4]$/u.test(parts[at + 1] ?? '')) namedValues.get(key).add(parts[at + 1]);
+            const values = key === 'hc' ? ['h11', 'h12', 'h23', 'h24'] : Intl.supportedValuesOf(key === 'ca' ? 'calendar' : 'numberingSystem');
+            if (values.includes(text)) namedValues.get(key).add(text);
           }
         }
       }

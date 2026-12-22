@@ -122,7 +122,12 @@ export function forms(): string {
   }
   return ascii(out.join('|'));
 }
-`, ['tags', 'forms']);
+// A clock cycle the program names in a string literal.
+export function clocks(): string {
+  const locales: string[] = ['en-u-hc-h23', 'en-US', 'de-u-hc-h12', 'fr'];
+  return ascii(locales.map(locale => new Date(Date.UTC(2024, 1, 29, 13, 5)).toLocaleString(locale, { timeZone: 'UTC' })).join('|'));
+}
+`, ['tags', 'forms', 'clocks']);
 });
 
 // (Dzongkha's medium date mixes two numbering systems, which stops a program that asks for it.)

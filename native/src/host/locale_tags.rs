@@ -552,7 +552,7 @@ pub mod __tsr_host_locale_tags {
     impl Table {
         /// The format of the first requested locale that is available (or of the default
         /// locale), from the canonical tags of the whole list.
-        fn find(&self, requested: &[Tag], default: &[u16]) -> u16 {
+        fn find(&self, requested: &[Tag], default: impl FnOnce() -> Vec<u16>) -> u16 {
             let lookup = |tag: &Tag| -> Option<u16> {
                 let base = tag.base();
                 let posix = tag.keyword("va") == Some("posix");
@@ -613,7 +613,7 @@ pub mod __tsr_host_locale_tags {
             requested
                 .iter()
                 .find_map(lookup)
-                .or_else(|| parse(default).ok().as_ref().and_then(lookup))
+                .or_else(|| parse(&default()).ok().as_ref().and_then(lookup))
                 .or_else(|| parse(&[101, 110, 45, 85, 83]).ok().as_ref().and_then(lookup))
                 .unwrap_or_default()
         }
@@ -638,8 +638,7 @@ pub mod __tsr_host_locale_tags {
         if let Some(tag) = tags.iter().find(|tag| tag.inexact) {
             ::std::panic!("resolving the locale {:?} is not supported", tag.full());
         }
-        let default = if tags.is_empty() { default() } else { Vec::new() };
-        f64::from(table.find(&tags, &default))
+        f64::from(table.find(&tags, default))
     }
 
     /// `problem` of an owned list.
