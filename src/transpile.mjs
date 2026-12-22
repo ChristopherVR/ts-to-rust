@@ -6160,6 +6160,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
+  // Module data (by IR name) whose objects lazy creation might copy (see below).
+  const sharedAtLoad = new Set();
+  // Whether a destructuring pattern that binds module data has a default, which may name an
+  // object the data would then copy.
+  const patternDefaults = binding => Boolean(binding.bindingName) && (function defaults(pattern) {
+    return !ts.isIdentifier(pattern) && pattern.elements.some(element => !ts.isOmittedExpression(element)
+      && (element.initializer && !literalInitializer(element.initializer, staticName) || defaults(element.name)));
+  })(binding.declaration.name);
+  // Whether building module data when it is first used cannot be told from building it as the
+  // module loads, objects included: an initializer of literals alone, which nothing the
+  // modules run at load changes.
+  function freshWhenFirstUsed(binding) {
+    return !binding.bindingName && !topLevelCode.length && !loadsEarly && !loadValues.has(binding.declaration)
+      && literalInitializer(binding.declaration.initializer ?? binding.declaration.expression, staticName);
+  }
+
   // Module data is built lazily on first use, while JavaScript builds it as the module loads.
   // Whatever a load may change, or computes from what it may change, starts with the value the
   // compile-time evaluation of the modules leaves (`loadValues`, see src/load-effects.mjs).
@@ -31304,6 +31320,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const value = dataValue(binding);
       if (binding.exported) exposed.add(binding.irName);
+      if (load ? patternDefaults(binding) : !freshWhenFirstUsed(binding)) sharedAtLoad.add(binding.irName);
       emitted.push({ kind: 'constant', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
     }
     if (emitPending()) changed = true;
@@ -31485,9 +31502,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A weak collection or reference starts empty (or holds its target weakly).
     const changed = item.kind === 'constant' && !weakOf(item.type) && [...JSON.stringify(item.type ?? '').matchAll(/record<([A-Za-z0-9]+)>/gu)]
       .map(match => sharedRecords.get(match[1])).filter(info => info?.mutated);
-    if (changed?.length) {
+    // An object literal is built when first used with nothing else holding it, and `init()`
+    // assigns everything else where its declaration stands: both share objects as Node.js does.
+    // Data computed at compile time, or built lazily from other data, might copy one.
+    if (changed?.length && sharedAtLoad.has(item.name)) {
       // As a shared handle, a collection field changes without its object (`rows[0]!.items.push(x)`).
       const kind = changed.map(info => info.changedKind).find(Boolean);
+      if (!kind && !load) throw NEEDS_LOAD;
       throw Object.assign(new Error(`${source.fileName}: module data ${item.name} holds an object whose fields change, which module data cannot be`),
         kind ? { shareKind: kind } : {});
     }
