@@ -163,10 +163,34 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
 
   // The members of namespaces each file reads through an imported name.
   const readThrough = new Map();
+  const { aliases, bindings, removed } = namespaceAliases(checker, files, namespaces, resolved);
 
   function rewrite(file) {
     (function visit(node) {
       if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return;
+      // `const u = Util;` and `const { a } = Util;` read the members (see namespaceAliases).
+      if (removed.has(node)) {
+        replace(file, node.getStart(file), node.end, node.getText(file).replace(/[^\r\n]/gu, ' ').replace(/^ /u, ';'));
+        return;
+      }
+      if (ts.isPropertyAccessExpression(node) || ts.isQualifiedName(node)) {
+        const object = ts.isPropertyAccessExpression(node) ? node.expression : node.left;
+        const owner = ts.isIdentifier(object) && aliases.get(checker.getSymbolAtLocation(object));
+        if (owner) {
+          const member = namespaces.get(owner).find(item => item.name === (node.name ?? node.right).text);
+          replace(file, node.getStart(file), node.end, renamed.get(member.declaration));
+          return;
+        }
+      }
+      if (ts.isIdentifier(node) && bindings.size) {
+        const parent = node.parent;
+        const shorthand = ts.isShorthandPropertyAssignment(parent) && parent.name === node;
+        const held = bindings.get(shorthand ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(node));
+        if (held && (shorthand || parent.name !== node)) {
+          replace(file, node.getStart(file), node.end, (shorthand ? node.text + ': ' : '') + renamed.get(held));
+          return;
+        }
+      }
       if (ts.isExportAssignment(node) && namespaceAt(resolved(checker.getSymbolAtLocation(node.expression)))) {
         fail(node, 'exporting a namespace as the default is unsupported');
       }
@@ -312,6 +336,84 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
     fail(blocks[0], 'this use of a namespace is unsupported: ' + ts.flattenDiagnosticMessageText(error.messageText, ' '));
   }
   return next;
+}
+
+// Constants naming a namespace (`const u = Util;`), used only for its members (`u.clamp`), and
+// ones destructuring its members (`const { clamp } = Util;`): the declarations go and the uses
+// name the members. `aliases` maps each such constant to its namespace, `bindings` each
+// destructured name to the member's declaration, and `removed` holds the statements to drop.
+function namespaceAliases(checker, files, namespaces, resolved) {
+  const aliases = new Map();
+  const bindings = new Map();
+  const removed = new Set();
+  const namespaceOf = node => {
+    while (node && ts.isParenthesizedExpression(node)) node = node.expression;
+    if (!node || !(ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) && !node.questionDotToken)) return undefined;
+    const symbol = resolved(checker.getSymbolAtLocation(ts.isIdentifier(node) ? node : node.name));
+    return symbol && namespaces.has(symbol) && symbol.declarations.every(ts.isModuleDeclaration) ? symbol : undefined;
+  };
+  // A member that keeps its value: not a variable a later statement may assign.
+  const fixed = item => !ts.isVariableDeclaration(item.declaration) || Boolean(item.declaration.parent.flags & ts.NodeFlags.Const);
+  const uses = (file, name, symbol, allowed) => {
+    let all = true;
+    (function visit(node) {
+      if (all && ts.isIdentifier(node) && node !== name && node.text === name.text) {
+        const parent = node.parent;
+        const held = ts.isShorthandPropertyAssignment(parent) && parent.name === node
+          ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(node);
+        if (held === symbol) all = allowed(node);
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+    return all;
+  };
+  // Whether `use` reads one of `members`.
+  const member = (use, members) => {
+    const parent = use.parent;
+    const name = ts.isPropertyAccessExpression(parent) && parent.expression === use && !parent.questionDotToken ? parent.name
+      : ts.isQualifiedName(parent) && parent.left === use ? parent.right : undefined;
+    return Boolean(name) && members.some(item => item.name === name.text);
+  };
+  for (const file of files) {
+    (function visit(node) {
+      ts.forEachChild(node, visit);
+      // `import Shapes = Geometry.Shapes;` is such a constant too.
+      if (ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && !has(node, K.ExportKeyword)
+          && ts.isQualifiedName(node.moduleReference)) {
+        const symbol = resolved(checker.getSymbolAtLocation(node.moduleReference.right));
+        const alias = checker.getSymbolAtLocation(node.name);
+        if (symbol && namespaces.has(symbol) && symbol.declarations.every(ts.isModuleDeclaration)
+            && uses(file, node.name, alias, use => member(use, namespaces.get(symbol)))) {
+          aliases.set(alias, symbol);
+          removed.add(node);
+        }
+        return;
+      }
+      if (!ts.isVariableStatement(node) || !(node.declarationList.flags & ts.NodeFlags.Const)
+          || node.declarationList.declarations.length !== 1 || has(node, K.ExportKeyword)) return;
+      const [declaration] = node.declarationList.declarations;
+      const owner = namespaceOf(declaration.initializer);
+      if (!owner) return;
+      const members = namespaces.get(owner);
+      if (ts.isIdentifier(declaration.name)) {
+        const symbol = checker.getSymbolAtLocation(declaration.name);
+        if (!uses(file, declaration.name, symbol, use => member(use, members))) return;
+        aliases.set(symbol, owner);
+        removed.add(node);
+      } else if (ts.isObjectBindingPattern(declaration.name)) {
+        const found = declaration.name.elements.map(element => {
+          if (element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name)
+              || element.propertyName && !ts.isIdentifier(element.propertyName)) return undefined;
+          const item = members.find(member => member.name === (element.propertyName ?? element.name).text);
+          return item && fixed(item) ? [checker.getSymbolAtLocation(element.name), item.declaration] : undefined;
+        });
+        if (found.some(item => !item)) return;
+        for (const [symbol, target] of found) bindings.set(symbol, target);
+        removed.add(node);
+      }
+    })(file);
+  }
+  return { aliases, bindings, removed };
 }
 
 // Code that runs as a module loads must not reach a namespace that has not run yet: Node.js

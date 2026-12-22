@@ -7305,7 +7305,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(replacer, 'JSON.stringify of a value holding a module namespace with a replacer function is unsupported: the function would receive the namespace object and its function exports; pass a key list instead');
       }
     }
-    const shape = copy ? { t: 'dyn' } : jsonShape(checker.getTypeAtLocation(valueNode), value.type, valueNode);
+    const shape = jsonShape(checker.getTypeAtLocation(valueNode), value.type, valueNode);
     if (shape.t === 'opt' && !shape.null) {
       fail(valueNode, 'JSON.stringify of a value that may be undefined returns undefined, not a string; test it first');
     }
