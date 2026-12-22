@@ -5389,7 +5389,33 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // `defaultSymbol`: the module's `default` export, for an anonymous default-exported function
   // (`export default function (...) {}`, `export default (...) => ...`), named `default`.
-  function declareCallable(owner, nameNode, implementation, moduleIndex, exported, defaultSymbol) {
+  // `const handle: Handler = async request => ...`: a module function with the signature its
+  // annotation declares. Its parameters are the annotation's (those it does not name are
+  // ignored), and its returns are converted to the annotation's result.
+  function declaredArrowSignature(declaration, arrow) {
+    const refuse = () => fail(declaration, 'annotate the arrow parameters and return type directly');
+    const signatures = checker.getTypeAtLocation(declaration.name).getCallSignatures();
+    if (signatures.length !== 1 || signatures[0].typeParameters?.length || arrow.typeParameters?.length) refuse();
+    const parameters = signatures[0].getParameters();
+    if (arrow.parameters.length > parameters.length) refuse();
+    const types = parameters.map((parameter, index) => {
+      const written = parameter.valueDeclaration;
+      if (written && ts.isParameter(written) && (written.dotDotDotToken || written.questionToken)) refuse();
+      const type = checker.getTypeOfSymbolAtLocation(parameter, declaration.name);
+      const own = arrow.parameters[index];
+      const compiled = valueType(type);
+      if (!compiled || own && (own.dotDotDotToken || own.questionToken || own.initializer
+          || valueType(checker.getTypeAtLocation(own)) !== compiled)) refuse();
+      // A function is kept as the signature types it: its function parameters are owned values.
+      return fnOf(definedOf(compiled) ?? compiled) ? toFunc(compiled) || refuse() : compiled;
+    });
+    const returned = checker.getReturnTypeOfSignature(signatures[0]);
+    const result = returned.flags & ts.TypeFlags.Void ? 'void' : ownedType(returned);
+    if (!result || hasFn(result)) refuse();
+    return { params: types, extra: types.slice(arrow.parameters.length), result };
+  }
+
+  function declareCallable(owner, nameNode, implementation, moduleIndex, exported, defaultSymbol, declared) {
     if (!nameNode && !defaultSymbol || !implementation.body
         || implementation.modifiers?.some(modifier => modifier.kind !== K.ExportKeyword && modifier.kind !== K.DefaultKeyword
           && modifier.kind !== K.AsyncKeyword)) {
@@ -5413,6 +5439,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const binding = generic ? { ...base, generic: true, instances: new Map() }
       : { ...base, ...signatureOf(implementation) };
+    if (declared) {
+      if (generic) fail(implementation, 'annotate the arrow parameters and return type directly');
+      binding.result = declared.result;
+      binding.extra = declared.extra;
+      binding.declaredParams = true;
+      binding.params = declared.params;
+      binding.defaults = [...binding.defaults, ...declared.extra.map(() => false)];
+      binding.optional = [...binding.optional, ...declared.extra.map(() => false)];
+    }
     if (namespaced) entryNamespaces.push(namespaceEntry(implementation, binding));
     if (nameNode) declare(nameNode, binding, funcs);
     else funcs.set(defaultSymbol, binding);
@@ -6002,8 +6037,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             continue;
           }
           if (declaration.initializer && ts.isArrowFunction(declaration.initializer)) {
-            if (declaration.type) fail(declaration, 'annotate the arrow parameters and return type directly');
-            declareCallable(declaration, declaration.name, declaration.initializer, index, publicBinding);
+            declareCallable(declaration, declaration.name, declaration.initializer, index, publicBinding,
+              undefined, declaration.type && declaredArrowSignature(declaration, declaration.initializer));
             continue;
           }
           // `export const twice = double`: another name for a module function, compiled as a
@@ -14106,7 +14141,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function checkOwnedCaptures(fnNode, captures, node) {
     for (const symbol of captures.writes) {
       const local = captures.locals?.get(symbol);
-      if (local && !local.cell) {
+      // A change through a handle (an object whose fields change) is seen by every holder.
+      if (local && !local.cell && !sharedRecordOf(local.type)) {
         const kind = shareableKind(local.type);
         if (kind) failShared(node, kind, `the function value changes ${local.name}, which it captures`);
         fail(node, `the function value changes ${local.name}, which it captures; this is unsupported`);
@@ -25562,7 +25598,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     // Function-typed parameters spell the parameters they change, known only now.
     for (const { binding, implementation } of implementations) {
-      if (!binding || binding.generic || !binding.params.some(hasFn)) continue;
+      if (!binding || binding.generic || binding.declaredParams || !binding.params.some(hasFn)) continue;
       const params = signatureOf(implementation).params;
       binding.params.forEach((type, index) => {
         if (hasFn(type)) binding.params[index] = params[index];
@@ -30741,6 +30777,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (changes) changingParams.add(checker.getSymbolAtLocation(param.name));
       return changes ? { name: binding.name, type: binding.type, mutable: true } : { name: binding.name, type: binding.type };
     });
+    // Parameters of the declared signature the function does not name (`__` names are ignored).
+    params.push(...(fn.extra ?? []).map((type, index) => ({ name: `__tsr_unused${index}`, type })));
     if (fn.thisType) params.unshift({ name: 'this', type: fn.thisType });
     // A parameter the body assigns (JavaScript parameters are locals) is copied into a mutable
     // local of the same name.

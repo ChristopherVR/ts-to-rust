@@ -576,8 +576,9 @@ export function createPromiseLowering(ctx) {
             ctx.failShared(node, kind, `${what} cannot capture ${node.text}, which changes (JavaScript would share the variable)`);
           }
           // (The streams runtime's chunk parameters hold chunks it owns; see `streamsRuntimeCall`.)
-          if (local.parameter && ctx.isComposite(local.type) && !isAsync(ctx.currentFunction()) && !streamsRuntime(fnNode)) {
-            fail(node, `${what} cannot capture the parameter ${node.text}: its caller may change it later`);
+          if (local.parameter && ctx.isComposite(local.type) && !ctx.sharedRecord(local.type) && !isAsync(ctx.currentFunction()) && !streamsRuntime(fnNode)) {
+            // Held by a shared handle, the callback and the caller see the same object.
+            ctx.failShared(node, ctx.shareableKind(local.type), `${what} cannot capture the parameter ${node.text}: its caller may change it later`);
           }
         }
       }
@@ -596,7 +597,8 @@ export function createPromiseLowering(ctx) {
       if (ctx.namespaceArgument(arg)) continue;
       const type = ctx.valueType(ctx.typeAt(arg));
       // An async function owns a copy of its Uint8Array arguments too.
-      if (!type || !ctx.isComposite(type) && type !== 'bytes') continue;
+      // (An object whose fields change is held by a handle: the call shares it.)
+      if (!type || !ctx.isComposite(type) && type !== 'bytes' || ctx.sharedRecord(type)) continue;
       let base = ctx.stripParens(arg);
       while (ts.isNonNullExpression(base) || ts.isAsExpression(base)) base = ctx.stripParens(base.expression);
       if (ts.isPropertyAccessExpression(base) || ts.isElementAccessExpression(base)) {
