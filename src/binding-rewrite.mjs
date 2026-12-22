@@ -370,7 +370,8 @@ function caughtPattern(context, node) {
 // `xs.map(callback, thisArg)` (and the other built-in methods with a `thisArg` parameter):
 // - an arrow function, or a function expression or declaration that does not use `this`, ignores
 //   the thisArg, which is dropped when reading it has no effects;
-// - a function expression given the `this` it is written in is that function as an arrow;
+// - a function expression given the `this` it is written in, or a const, is that function as an
+//   arrow, reading the const where it read `this`;
 // - `obj.method` given `obj` (`this` or a const) is an arrow calling the method on it with the
 //   arguments the method declares.
 function thisArgCallback(context, node) {
@@ -401,7 +402,9 @@ function thisArgCallback(context, node) {
     }
     const uses = functionUses(fn);
     if (!uses.this) return drop();
-    if (fn !== callback || uses.arguments || callback.name || callback.asteriskToken || thisArg.kind !== K.ThisKeyword) return false;
+    const named = ts.isIdentifier(thisArg) ? thisArg.text : undefined;
+    if (fn !== callback || uses.arguments || callback.name || callback.asteriskToken
+        || thisArg.kind !== K.ThisKeyword && (!named || declaresName(callback, named))) return false;
     // The function, written as an arrow: `this` in it is the `this` it is given.
     const keyword = callback.getChildren(file).find(child => child.kind === K.FunctionKeyword);
     list.push({ start: keyword.getStart(file), end: keyword.end, text: '' });
@@ -411,6 +414,9 @@ function thisArgCallback(context, node) {
       list.push({ start: first.getStart(file), end: second ? second.getStart(file) : first.end, text: '' });
     }
     list.push({ start: callback.body.getStart(file), end: callback.body.getStart(file), text: '=> ' });
+    if (named) {
+      for (const use of ownThisNodes(callback)) list.push({ start: use.getStart(file), end: use.end, text: named });
+    }
     return drop();
   }
   if (ts.isPropertyAccessExpression(callback) && !callback.questionDotToken && ts.isIdentifier(callback.name)) {
@@ -431,6 +437,29 @@ function thisArgCallback(context, node) {
     return true;
   }
   return false;
+}
+
+// Whether `fn` declares `name` (as a parameter, variable or function) somewhere inside it.
+function declaresName(fn, name) {
+  let found = false;
+  (function scan(node) {
+    if (found) return;
+    if ((ts.isParameter(node) || ts.isVariableDeclaration(node) || ts.isBindingElement(node) || ts.isFunctionDeclaration(node)
+        || ts.isClassDeclaration(node)) && node.name && ts.isIdentifier(node.name) && node.name.text === name) found = true;
+    ts.forEachChild(node, scan);
+  })(fn);
+  return found;
+}
+
+// The `this` expressions of `fn` itself (not those of functions nested in it, other than arrows).
+function ownThisNodes(fn) {
+  const found = [];
+  (function scan(node) {
+    if (node.kind === K.ThisKeyword) found.push(node);
+    if (node !== fn && isFunctionLike(node) && !ts.isArrowFunction(node) || ts.isClassLike(node)) return;
+    ts.forEachChild(node, scan);
+  })(fn.body);
+  return found;
 }
 
 // Whether a function's body uses `this` or `arguments` (not counting nested functions other than arrows).

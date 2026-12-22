@@ -145,7 +145,7 @@ These fail at conversion:
 - Built-in methods that work without their object or do not check it first (`obj.hasOwnProperty`).
 - A method with a rest parameter, one that a subclass overrides, and a method passed where the caller gives it its own `this` (event listeners).
 
-A built-in method's `thisArg` (`xs.map(callback, thisArg)`, also `forEach`, `filter`, `some`, `every`, `find`, `flatMap`, `Array.from` and `forEach` of a `Map` or `Set`) works when reading it has no effects (`this`, a literal, `null`, a `const`): an arrow function, or a function that does not use `this`, ignores it; a function expression given the `this` it is written in (`xs.map(function (this: Scaler, x: number) { return this.scale(x); }, this)`) runs as an arrow; and `obj.method` given `obj` itself (`xs.map(scaler.scale, scaler)`) calls the method on `obj` with the arguments it declares. Other `thisArg`s fail at conversion.
+A built-in method's `thisArg` (`xs.map(callback, thisArg)`, also `forEach`, `filter`, `some`, `every`, `find`, `flatMap`, `Array.from` and `forEach` of a `Map` or `Set`) works when reading it has no effects (`this`, a literal, `null`, a `const`): an arrow function, or a function that does not use `this`, ignores it; a function expression given the `this` it is written in (`xs.map(function (this: Scaler, x: number) { return this.scale(x); }, this)`), or a `const` it declares no name of (`xs.forEach(function (this: Counter, x: number) { this.n += x; }, counter)`), runs as an arrow reading it; and `obj.method` given `obj` itself (`xs.map(scaler.scale, scaler)`) calls the method on `obj` with the arguments it declares. Other `thisArg`s fail at conversion.
 
 ### `name` and `length`
 

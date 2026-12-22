@@ -170,3 +170,16 @@ test('neighbouring cases still fail at conversion', async t => {
     ['a thisArg with effects', 'let n = 0;\nfunction next(): number { return n++; }\nexport function f(): number { return [1].map(x => x, next()).length; }', /no thisArg/u],
   ]);
 });
+
+test('a function expression given a const as its thisArg', t => compareStrings(t, `
+class Scaler { k = 3; }
+export function main(): string {
+  const counter = { n: 0 };
+  [1, 2, 3].forEach(function (this: { n: number }, x: number) { this.n += x; const add = () => this.n += 100; add(); }, counter);
+  const s = new Scaler();
+  const out = [1, 2].map(function (this: Scaler, x: number) { return x * this.k; }, s);
+  s.k = 5;
+  const found = [1, 2].filter(function (this: Scaler, x: number) { return this.k > 4 && x > 1; }, s);
+  return [counter.n, out.join('+'), found.join('+')].join();
+}
+`, ['main']));
