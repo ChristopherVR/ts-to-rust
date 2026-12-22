@@ -658,11 +658,7 @@ impl Emitter<'_> {
         } else {
             undefined(inner)
         };
-        let done = if valued && same {
-            binding
-        } else {
-            "_"
-        };
+        let done = if valued && same { binding } else { "_" };
         let mut leave = self.generator_return(valued.then_some(binding));
         if inner == Scalar::Void {
             let empty = undefined(returns);
