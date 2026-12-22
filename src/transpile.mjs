@@ -9505,7 +9505,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (local && local.cell && !hasFn(local.type)) {
         // A local shared with closures: the cell takes the value.
         const value = coerce(owned(expression(node.right, locals), node.right), local.type, node.right);
-        return assignedValue(node, { type: local.type, ir: { kind: 'assignvalue', name: local.name, value, cell: true } });
+        return assignmentResult(node, { type: local.type, ir: { kind: 'assignvalue', name: local.name, value, cell: true } });
       }
       // (An operand of a comma expression other than the last, holding a new value: its value
       // is not used, and nothing else holds it.)
@@ -9523,7 +9523,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (local && local.mutable && !local.closure && !hasFn(local.type) && (!collection || discarded || readOnlyUse(node))) {
         const value = coerce(owned(expression(node.right, locals), node.right), local.type, node.right);
-        return assignedValue(node, { type: local.type, ir: { kind: 'assignvalue', name: local.name, value } });
+        return assignmentResult(node, { type: local.type, ir: { kind: 'assignvalue', name: local.name, value } });
       }
       if (collection) {
         // (Passed on or kept, it must be the one object: a shared handle.)
@@ -27760,7 +27760,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // The value of `x = v` is `v`: present where TypeScript says so, though `x` may be empty.
-  function assignedValue(node, held) {
+  function assignmentResult(node, held) {
     return definedOf(held.type) && !mayBeEmpty(checker.getTypeAtLocation(node))
       ? { type: definedOf(held.type), ir: { kind: 'unwrap', value: held.ir } } : held;
   }
