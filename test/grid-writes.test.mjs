@@ -29,6 +29,9 @@ export function board(): string {
   cells[0]![2] = 'O';
   const first = cells[0]!;
   first[0] = 'Y';
+  cells[2]!.fill('-');
+  const last = cells[2]!.reverse().length;
+  cells[2]![1] = String(last);
   return cells.map(row => row.join('')).join('/') + neighbours(cells, 1) + first.length + count(cells[1]!);
 }
 export function table(): string {
@@ -58,6 +61,10 @@ test('writes into rows that may be shorter still fail', t => rejects(t, [
   ['a function shortens a row it is given', 'function cut(x: number[]): void { x.pop(); }\n' + MADE + 'cut(g[0]!); g[0]![1] = 1; return g.length; }', PAST_END],
   ['a function shortens a row', 'function cut(x: number[][]): void { x[0]!.pop(); }\n' + MADE + 'cut(g); g[0]![1] = 1; return g.length; }', PAST_END],
   ['a row method hands the row to its callback', MADE + 'g[0]!.forEach((v, i, row) => { row.pop(); }); g[0]![1] = 1; return g.length; }', PAST_END],
+  ['a sorted row is shortened', 'function cut(x: number[]): void { x.pop(); }\n' + MADE + 'cut(g[0]!.sort()); g[0]![1] = 1; return g.length; }', PAST_END],
+  ['a reversed row is shortened', MADE + 'const row = g[0]!.reverse(); row.pop(); g[0]![1] = 1; return g.length; }', PAST_END],
+  ['a sorted array is shortened', 'function cut(x: number[]): void { x.pop(); }\n'
+    + 'export function f(n: number): number { const x = new Array<number>(3).fill(n); cut(x.sort()); x[2] = 1; return x.length; }', PAST_END],
   ['a returned grid a closure still writes', 'let later = (): void => {};\nfunction made(): number[][] { const g = [[0, 0]]; later = () => { g[0]![1] = 1; }; return g; }\n'
     + 'export function f(): number { const g = made(); g[0]!.length = 0; later(); return g[0]!.length; }', PAST_END],
   ['an index past the row', MADE + 'g[0]![3] = 1; return g.length; }', PAST_END],

@@ -32,6 +32,8 @@ const KEEPS_LENGTH = new Set(['push', 'unshift', 'concat', 'slice', 'indexOf', '
   'flatMap', 'flat', 'keys', 'values', 'entries', 'toString', 'toLocaleString', 'sort', 'reverse', 'fill', 'copyWithin',
   'toSorted', 'toReversed', 'toSpliced', 'with']);
 // The methods that only read (no growth either), for the appending loop.
+// Those that give the array itself.
+const RETURNS_ITSELF = new Set(['sort', 'reverse', 'fill', 'copyWithin']);
 const READS_ONLY = new Set([...KEEPS_LENGTH].filter(name => !['push', 'unshift', 'sort', 'reverse', 'fill', 'copyWithin'].includes(name)));
 // Iteration methods whose callback's second parameter is an index of the array (the fourth
 // argument of `reduce`'s callback is its third parameter).
@@ -702,7 +704,10 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       const access = outermost(parent);
       if (parent.name.text === 'length') return isWriteTarget(access) ? 'shrink' : 'keep';
       const call = access.parent;
-      if (ts.isCallExpression(call) && call.expression === access && (reads ? READS_ONLY : KEEPS_LENGTH).has(parent.name.text)) return 'keep';
+      if (ts.isCallExpression(call) && call.expression === access && (reads ? READS_ONLY : KEEPS_LENGTH).has(parent.name.text)) {
+        // (`a.sort()` gives the array itself: what is done with it counts too.)
+        return RETURNS_ITSELF.has(parent.name.text) && !ts.isExpressionStatement(outermost(call).parent) ? useOf(call, reads) : 'keep';
+      }
       return 'shrink';
     }
     if (isWriteTarget(site)) return 'escape';

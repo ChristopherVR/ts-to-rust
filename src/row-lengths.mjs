@@ -10,6 +10,8 @@ const K = ts.SyntaxKind;
 const ROW_METHODS = new Set(['push', 'unshift', 'concat', 'slice', 'indexOf', 'lastIndexOf', 'includes', 'join', 'at',
   'find', 'findIndex', 'findLast', 'findLastIndex', 'some', 'every', 'forEach', 'map', 'filter', 'reduce', 'reduceRight',
   'keys', 'values', 'entries', 'sort', 'reverse', 'fill', 'copyWithin', 'toSorted', 'toReversed', 'toSpliced', 'with']);
+// Those that give the row itself, which is then another name for it.
+const ROW_RESULTS = new Set(['sort', 'reverse', 'fill', 'copyWithin']);
 const GRID_CALLBACKS = new Set(['forEach', 'map', 'some', 'every', 'flatMap', 'findIndex', 'reduce']);
 
 export function createRowLengths({ checker, sourceFiles, strip, outermost, symbolOf, functionOf, constantInteger,
@@ -155,7 +157,8 @@ export function createRowLengths({ checker, sourceFiles, strip, outermost, symbo
       if (parent.name.text === 'length') return !isWriteTarget(access);
       const call = access.parent;
       return ts.isCallExpression(call) && call.expression === access && ROW_METHODS.has(parent.name.text)
-        && keepsRow(call, parent.name.text);
+        && keepsRow(call, parent.name.text)
+        && (!ROW_RESULTS.has(parent.name.text) || ts.isExpressionStatement(outermost(call).parent) || rowUse(call, visited));
     }
     if (ts.isForOfStatement(parent) && parent.expression === site) return true;
     if (ts.isSpreadElement(parent) || ts.isTypeOfExpression(parent) || ts.isTemplateSpan(parent)

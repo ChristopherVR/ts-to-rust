@@ -38,6 +38,7 @@ import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './ge
 import { createDynamic, DYN } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
 import { createKeyedUpdates } from './keyed-updates.mjs';
+import { readsBack } from './reads-back.mjs';
 import { unionShape } from './json-shapes.mjs';
 import { collectionKeyType } from './collection-keys.mjs';
 import { recordCycle } from './json-records.mjs';
@@ -64,6 +65,7 @@ const ERROR_PRINT = 'cannot be printed: Node.js prints an Error with its stack t
   + ' print error.message or String(error) instead';
 
 const K = ts.SyntaxKind;
+const LOGICAL_ASSIGNMENTS = new Set([K.QuestionQuestionEqualsToken, K.BarBarEqualsToken, K.AmpersandAmpersandEqualsToken]);
 const LOCAL_CLASS = 'class expressions are unsupported here (local classes require stable captures and cannot be generic; as values they can only be constructed, tested with instanceof, read for static members, kept, returned or compared in the same module. Static fields need initializers. See Classes in functions in docs/language/classes.md)';
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const RESERVED = new Set(('_ as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final gen macro override priv try typeof unsized virtual yield').split(' '));
@@ -25913,6 +25915,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // value as an expression (`const b = (o.f ??= {})`, `(o.f ??= {})[k] = x`) is read after these
   // statements run: the caller emits them first and marks the node settled.
   const settledLogical = new Set();
+  const readBackContext = { checker, isLibrary: isDefaultLibrary,
+    files: program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) };
   function logicalCondition(op, read, node) {
     if (op === K.QuestionQuestionEqualsToken) {
       if (nullishOf(read.type)) return { kind: 'nullish', op: 'isempty', value: read.ir };
@@ -26034,6 +26038,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // The statements of every settled `??=` an expression starts from (`(o.f ??= v)[k]`).
   function settleLogical(node, locals) {
+    const assignment = stripParens(node);
+    // (An assignment that may write another place than a second read of its target reads is not
+    // settled: a field's is then an expression of its own, and others fail.)
+    if (ts.isBinaryExpression(assignment) && LOGICAL_ASSIGNMENTS.has(assignment.operatorToken.kind)
+        && !readsBack(readBackContext, stripParens(assignment.left), assignment.right)) return [];
     const found = logicalAssignment(node, locals);
     if (!found) return [];
     settledLogical.add(found.node);

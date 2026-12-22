@@ -2,7 +2,7 @@
 // is read without running code: the assignment runs as a statement, then the target is read
 // (src/binding-rewrite.mjs). Compared with Node.
 import { test } from 'node:test';
-import { compareStrings } from './support/compare.mjs';
+import { compareStrings, rejects } from './support/compare.mjs';
 
 const GROUPS = `
 class Bus {
@@ -40,3 +40,35 @@ export function scalar(): string {
 `;
 
 test('logical assignments used as values match Node', t => compareStrings(t, GROUPS, ['bus', 'grouped', 'branch', 'scalar']));
+
+// The value replaces what the target's path goes through: JavaScript assigns the old place.
+const MOVED = `
+class Node { next: Node | undefined; v = 0; constructor(v: number) { this.v = v; } }
+export function path(): string {
+  let cur = new Node(1);
+  const first = cur;
+  const mk = (): Node => { const n = new Node(2); cur = n; return n; };
+  const r = (cur.next ??= mk());
+  return [r.v, first.next?.v ?? -1, cur.next?.v ?? 0].join();
+}
+class Table {
+  rows: Record<string, number[]> = {};
+  row(k: string): number[] { return (this.rows[k] ??= this.fresh()); }
+  private fresh(): number[] { this.rows['made'] = [1]; return []; }
+}
+export function table(): string {
+  const t = new Table();
+  t.row('a').push(4);
+  t.row('a').push(5);
+  const counts: Record<string, number> = {};
+  const made = (k: string): number => { return (counts[k] ||= k.length); };
+  return JSON.stringify(t.rows) + made('abc') + made('abc');
+}
+`;
+
+test('a value that changes the path of its target matches Node', t => compareStrings(t, MOVED, ['path', 'table']));
+
+test('logical assignments whose target cannot be read back fail', t => rejects(t, [
+  ['a typed array converts the value', 'export function f(): number { const u = new Uint8Array(1); const r = (u[0] ||= 300); return r; }', /unsupported binary operator|assignment requires/u],
+  ['a returned element of a typed array', 'export function f(): number { const u = new Float32Array(1); return (u[0] ||= 0.1); }', /unsupported binary operator|assignment requires/u],
+]));
