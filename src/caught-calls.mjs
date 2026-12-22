@@ -1,15 +1,22 @@
 // The functions a `try` block with a `catch` clause (or a promise with a rejection handler) may
 // run: those it names, and those they name. A failed non-null assertion there throws where
 // JavaScript throws, so that the clause sees it. A method is taken by its name, so more
-// functions than can run are included, never fewer of those named.
+// functions than can run are included, never fewer of those named. A call of a function value the
+// names do not lead to (a parameter, an element, a field) may run any function used as a value.
 import ts from 'typescript';
 
 export function createCaughtCalls({ checker, modules }) {
   let reached;
+  const symbolOf = name => {
+    const symbol = ts.isShorthandPropertyAssignment(name.parent) && name.parent.name === name
+      ? checker.getShorthandAssignmentValueSymbol(name.parent) : checker.getSymbolAtLocation(name);
+    return symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+  };
 
   function functions() {
     const methods = new Map();
     const roots = [];
+    const values = []; // Function expressions, and functions named other than to call them.
     for (const module of modules()) {
       if (module.isDeclarationFile) continue;
       (function collect(node) {
@@ -17,6 +24,11 @@ export function createCaughtCalls({ checker, modules }) {
           const name = node.name.getText();
           if (!methods.has(name)) methods.set(name, []);
           methods.get(name).push(node);
+        }
+        if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) values.push(node);
+        else if (ts.isIdentifier(node) && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {
+          const declaration = symbolOf(node)?.valueDeclaration;
+          if (declaration && ts.isFunctionDeclaration(declaration) && declaration.name !== node) values.push(declaration);
         }
         if (ts.isTryStatement(node) && node.catchClause) roots.push(node.tryBlock);
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
@@ -48,10 +60,22 @@ export function createCaughtCalls({ checker, modules }) {
       }
     };
     const scanName = name => {
-      let symbol = ts.isShorthandPropertyAssignment(name.parent) && name.parent.name === name
-        ? checker.getShorthandAssignmentValueSymbol(name.parent) : checker.getSymbolAtLocation(name);
-      if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
-      for (const declaration of symbol?.declarations ?? []) declared(declaration);
+      for (const declaration of symbolOf(name)?.declarations ?? []) declared(declaration);
+    };
+    // Whether a call may run a function its callee's name does not lead to.
+    let indirect = false;
+    const opaque = call => {
+      let callee = call.expression;
+      while (ts.isParenthesizedExpression(callee) || ts.isNonNullExpression(callee)) callee = callee.expression;
+      if (ts.isArrowFunction(callee) || ts.isFunctionExpression(callee) || callee.kind === ts.SyntaxKind.SuperKeyword) return false;
+      const name = ts.isPropertyAccessExpression(callee) ? callee.name : callee;
+      if (!ts.isIdentifier(name) && !ts.isPrivateIdentifier(name)) return true;
+      const declarations = symbolOf(name)?.declarations ?? [];
+      return !declarations.length || declarations.some(declaration => !(declaration.getSourceFile().isDeclarationFile
+        || ts.isFunctionDeclaration(declaration) || ts.isMethodDeclaration(declaration)
+        || (ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent) && declaration.parent.flags & ts.NodeFlags.Const
+          || ts.isPropertyDeclaration(declaration) && declaration.modifiers?.some(part => part.kind === ts.SyntaxKind.ReadonlyKeyword))
+          && declaration.initializer && ts.isFunctionLike(declaration.initializer)));
     };
     for (let index = 0; index < roots.length; index++) {
       (function scan(node) {
@@ -59,6 +83,10 @@ export function createCaughtCalls({ checker, modules }) {
           for (const method of methods.get(node.name.text) ?? []) add(method);
           scanName(node.name);
         } else if (ts.isIdentifier(node)) scanName(node);
+        if (!indirect && ts.isCallExpression(node) && opaque(node)) {
+          indirect = true;
+          for (const fn of values) add(fn);
+        }
         ts.forEachChild(node, scan);
       })(roots[index]);
     }

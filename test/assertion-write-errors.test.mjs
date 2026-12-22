@@ -268,3 +268,23 @@ export async function f(): Promise<string> {
   return log + m.get('x')!.v;
 }
 `, ['f']));
+
+// A `try` block that calls a function value may run any function the program uses as a value.
+const HELD = `
+function first(xs: string[]): number { return xs[0]!.length; }
+function safe<T>(run: () => T, other: T): T { try { return run(); } catch { return other; } }
+class Runner {
+  constructor(private step: (xs: string[]) => number) {}
+  run(): string { try { return String(this.step([])); } catch (e) { return (e as Error).message; } }
+}
+export function values(): string {
+  const table: Record<string, { n: number }> = {};
+  const out: string[] = [];
+  for (const run of [() => first([]), () => table['q']!.n]) {
+    try { out.push(String(run())); } catch (e) { out.push((e as Error).name + ': ' + (e as Error).message); }
+  }
+  return out.join('|') + safe(() => table['q']!.n, -1) + new Runner(first).run();
+}
+`;
+
+test('failed assertions in functions a try block calls as values throw', t => compareStrings(t, HELD, ['values']));
