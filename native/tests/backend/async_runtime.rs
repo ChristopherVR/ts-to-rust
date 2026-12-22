@@ -6,6 +6,7 @@ mod __tsr_error {
     pub struct Error {
         pub name: Vec<u16>,
         pub message: Vec<u16>,
+        pub errors: Vec<Error>,
     }
 
     impl Error {
@@ -13,6 +14,14 @@ mod __tsr_error {
             Self {
                 name: name.encode_utf16().collect(),
                 message,
+                errors: Vec::new(),
+            }
+        }
+
+        pub fn aggregate(errors: Vec<Self>, message: Vec<u16>) -> Self {
+            Self {
+                errors,
+                ..Self::new("AggregateError", message)
             }
         }
 
@@ -161,6 +170,18 @@ fn returned_promises_take_two_extra_jobs() {
     })
     .unwrap();
     assert_eq!(trace.lock().unwrap().join(" "), "v 1 2 p 3");
+}
+
+/// `Promise.any([Promise.reject(a), Promise.reject(b)])` rejects with both reasons, in order.
+#[test]
+fn any_lists_the_reasons() {
+    let outcome = run(|| {
+        __tsr_async::any(vec![
+            Promise::<f64>::rejected(error("a")),
+            Promise::rejected(error("b")),
+        ])
+    });
+    assert_eq!(outcome.unwrap_err().errors, [error("a"), error("b")]);
 }
 
 #[test]

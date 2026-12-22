@@ -44287,39 +44287,37 @@ pub mod __tsr_async {
     /// an `AggregateError` once all reject.
     pub fn any<T: Clone + Send + 'static>(promises: Vec<Promise<T>>) -> Promise<T> {
         let result = Promise::pending();
-        let remaining = Arc::new(Mutex::new(1_usize));
-        let aggregate = || {
-            Error::new(
-                "AggregateError",
-                "All promises were rejected".encode_utf16().collect(),
-            )
+        // The reasons, by position, and how many promises have not rejected (and this call).
+        let gather = Arc::new(Mutex::new((vec![None; promises.len()], 1_usize)));
+        let rejected = |gather: &Mutex<(Vec<Option<Error>>, usize)>, target: &Promise<T>| {
+            let mut state = lock(gather);
+            state.1 -= 1;
+            if state.1 == 0 {
+                let errors = state.0.iter_mut().filter_map(Option::take).collect();
+                drop(state);
+                target.reject(Error::aggregate(
+                    errors,
+                    "All promises were rejected".encode_utf16().collect(),
+                ));
+            }
         };
-        for promise in promises {
-            *lock(&remaining) += 1;
+        for (index, promise) in promises.into_iter().enumerate() {
+            lock(&gather).1 += 1;
             let target = result.clone();
-            let remaining = Arc::clone(&remaining);
+            let gather = Arc::clone(&gather);
             let frames = settles(&target);
             promise.subscribe_with(
                 Box::new(move |outcome| match outcome {
                     Ok(value) => target.resolve_value(value),
-                    Err(_) => {
-                        let mut left = lock(&remaining);
-                        *left -= 1;
-                        if *left == 0 {
-                            drop(left);
-                            target.reject(aggregate());
-                        }
+                    Err(error) => {
+                        lock(&gather).0[index] = Some(error);
+                        rejected(&gather, &target);
                     }
                 }),
                 frames,
             );
         }
-        let mut left = lock(&remaining);
-        *left -= 1;
-        if *left == 0 {
-            drop(left);
-            result.reject(aggregate());
-        }
+        rejected(&gather, &result);
         result
     }
 

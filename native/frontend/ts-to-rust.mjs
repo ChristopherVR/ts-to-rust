@@ -453,7 +453,6 @@ function esmToCommonJs(file, source, target) {
   };
   const edits = [];
   const hoisted = [];
-  const functions = [];
   const last = [];
   const imports = /* @__PURE__ */ new Map();
   const exportedLocals = /* @__PURE__ */ new Set();
@@ -545,7 +544,7 @@ function esmToCommonJs(file, source, target) {
         blank2(keyword.getStart(source), (isDefault ?? keyword).end);
         const name = statement.name.text;
         exportedLocals.add(name);
-        (typescript_default.isFunctionDeclaration(statement) ? functions : last).push(`exports${property2(isDefault ? "default" : name)} = ${name};`);
+        last.push(`exports${property2(isDefault ? "default" : name)} = ${name};`);
       } else if (typescript_default.isVariableStatement(statement)) {
         blank2(keyword.getStart(source), keyword.end);
         for (const declaration of statement.declarationList.declarations) {
@@ -558,7 +557,7 @@ function esmToCommonJs(file, source, target) {
     }
   }
   checkBindings(source, imports, exportedLocals, failAt);
-  const header = `'use strict';${functions.join("")}${hoisted.join("")}`;
+  const header = `'use strict';${hoisted.join("")}`;
   edits.sort((a, b) => a.start - b.start);
   let result = header;
   let cursor = 0;
@@ -690,10 +689,14 @@ function rewriteClassDeclarations(file, source, instanceFields) {
     }
     const property2 = (key) => /^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(key) ? "." + key : `[${JSON.stringify(key)}]`;
     const fieldText = fields.map((field) => `this${property2(field.name.text)} = ${field.initializer ? field.initializer.getText(source) : "undefined"};`).join("");
-    const parameterNames = constructor?.parameters.map((parameter) => parameter.name.getText(source)) ?? [];
+    const parameterNames = [];
+    (function visit(child) {
+      if (child !== constructor && (typescript_default.isParameter(child) || typescript_default.isVariableDeclaration(child) || typescript_default.isBindingElement(child) || typescript_default.isFunctionLike(child) || typescript_default.isClassLike(child)) && child.name && typescript_default.isIdentifier(child.name)) parameterNames.push(child.name.text);
+      typescript_default.forEachChild(child, visit);
+    })(constructor ?? typescript_default.factory.createEmptyStatement());
     for (const field of fields) {
       if (field.initializer && parameterNames.some((item) => new RegExp(`(?<![\\w$.])${item.replace(/\$/gu, "\\$")}(?![\\w$])`, "u").test(field.initializer.getText(source)))) {
-        failAt(field, "a field initializer that uses a name the constructor declares as a parameter is unsupported");
+        failAt(field, "a field initializer that uses a name the constructor declares is unsupported");
       }
     }
     checkClassBody(node, parent, failAt);
@@ -4492,8 +4495,14 @@ function buildModel(program, pkg, { errors } = {}) {
       })(module.source);
       for (const exported2 of module.exports.values()) {
         const value = exported2.value;
-        if (exported2.symbol || typescript_default.isIdentifier(value) || typescript_default.isPropertyAccessExpression(value)) continue;
         const prop = exportsObject instanceof JsObject && exportsObject.props.get(exported2.name);
+        if (typescript_default.isIdentifier(value) && value.getSourceFile() === module.source && prop && "value" in prop) {
+          const held = state.scope.vars.get(value.text);
+          if (held && "value" in held && !Object.is(held.value, prop.value)) {
+            jsFail(exported2.node, `the export ${exported2.name} keeps the value ${value.text} had before the module changed it, which is unsupported`);
+          }
+        }
+        if (exported2.symbol || typescript_default.isIdentifier(value) || typescript_default.isPropertyAccessExpression(value)) continue;
         if (!prop || !("value" in prop)) continue;
         const left = typescript_default.isBinaryExpression(exported2.node) ? strip2(exported2.node.left) : void 0;
         const symbol = (left && typescript_default.isPropertyAccessExpression(left) ? checker.getSymbolAtLocation(left.name) : void 0) ?? (typescript_default.isPropertyAssignment(exported2.node) ? checker.getSymbolAtLocation(exported2.node.name) : void 0) ?? { name: exported2.name, valueDeclaration: exported2.node };
@@ -4511,7 +4520,7 @@ function buildModel(program, pkg, { errors } = {}) {
         }
         const constant = materialize(prop.value, heap);
         let name = exported2.name;
-        if (exported2.derived && (shadowed.has(name) || checker.resolveName(name, module.source, typescript_default.SymbolFlags.Value, false) || typescript_default.stringToToken(name) !== void 0)) {
+        if (typescript_default.stringToToken(name) !== void 0 || exported2.derived && (shadowed.has(name) || checker.resolveName(name, module.source, typescript_default.SymbolFlags.Value, false))) {
           name = "tsrExport_" + name;
           while (module.source.identifiers.has(name) || module.exports.has(name)) name += "X";
         }
@@ -47019,7 +47028,7 @@ function storesOnce(checker, store2, parameter) {
     const target = typescript_default.isBinaryExpression(node) && node.operatorToken.kind >= K41.FirstAssignment && node.operatorToken.kind <= K41.LastAssignment ? node.left : typescript_default.isPrefixUnaryExpression(node) || typescript_default.isPostfixUnaryExpression(node) ? node.operand : void 0;
     if (target && target.end > store2.end && !typescript_default.isIdentifier(target)) {
       const property2 = typescript_default.isPropertyAccessExpression(target) && checker.getSymbolAtLocation(target.name);
-      if (!property2 || property2.flags & typescript_default.SymbolFlags.Accessor || target.name.text === "length") once = false;
+      if (!property2 || property2.flags & typescript_default.SymbolFlags.Accessor || target.name.text === "length" && checker.isArrayType(checker.getTypeAtLocation(target.expression))) once = false;
     }
     typescript_default.forEachChild(node, scan);
   })(fn);
@@ -47152,6 +47161,7 @@ function createAliases({ checker, files, isDefaultLibrary, identity, skipped }) 
     allNodes.push(node);
     return node;
   }
+  heap.pts.add(memories++);
   function named(key) {
     let node = nodes.get(key);
     if (!node) nodes.set(key, node = makeNode());
@@ -47180,6 +47190,9 @@ function createAliases({ checker, files, isDefaultLibrary, identity, skipped }) 
   const windows = /* @__PURE__ */ new Set();
   function windowAt(site, start) {
     const node = fresh(site);
+    const own = strip10(start);
+    const buffer = site.arguments[0] && strip10(site.arguments[0]);
+    if (typescript_default.isPropertyAccessExpression(own) && own.name.text === "byteOffset" && typescript_default.isPropertyAccessExpression(buffer) && buffer.name.text === "buffer" && buffer.expression.getText() === own.expression.getText()) return node;
     if (!(typescript_default.isNumericLiteral(strip10(start)) && Number(strip10(start).text) === 0)) for (const id of node.pts) windows.add(id);
     return node;
   }
@@ -47338,7 +47351,11 @@ function createAliases({ checker, files, isDefaultLibrary, identity, skipped }) 
       const name = node.name.text;
       if (name === "buffer" && bytesAt(node.expression)) return [expr(node.expression)];
       if (trackedAt(node.expression) && !bytesAt(node.expression)) return [heap];
-      return [fieldNode(name)];
+      const field = fieldNode(name);
+      if (!field.pts.size && checker.getSymbolAtLocation(node.name)?.declarations?.some((declaration) => declaration.getSourceFile().isDeclarationFile)) {
+        field.pts.add(memories++);
+      }
+      return [field];
     }
     if (typescript_default.isElementAccessExpression(node)) {
       const key = strip10(node.argumentExpression);
@@ -47820,8 +47837,20 @@ function createAliases({ checker, files, isDefaultLibrary, identity, skipped }) 
   for (const node of observes) for (const id of node.pts) observed2.add(id);
   const backingObserved = /* @__PURE__ */ new Set();
   for (const node of backingReads) for (const id of node.pts) backingObserved.add(id);
+  function kindOf(type) {
+    const parts = !type ? [] : (type.isUnion() ? type.types : [type]).filter((part) => !(part.flags & (typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Undefined)));
+    const kinds = new Set(parts.map((part) => {
+      if (checker.isArrayType(part) || checker.isTupleType(part)) return "array";
+      const name = typeName(part);
+      if (!name || !builtinType(part)) return void 0;
+      return BYTE_TYPES.has(name) ? "bytes" : /Map$/u.test(name) ? "map" : /Set$/u.test(name) ? "set" : void 0;
+    }));
+    return kinds.size === 1 ? [...kinds][0] : void 0;
+  }
   function mayWriteArray(value, target) {
     const read2 = typeAt(value);
+    const kinds = [kindOf(read2), kindOf(typeAt(target))];
+    if (kinds[0] && kinds[1] && kinds[0] !== kinds[1]) return false;
     if (!read2 || !checker.isTupleType(read2)) return true;
     const elements = checker.getTypeArguments(read2);
     if (!elements.length || elements.some((t) => !(t.flags & typescript_default.TypeFlags.NumberLike))) return true;
@@ -47833,6 +47862,10 @@ function createAliases({ checker, files, isDefaultLibrary, identity, skipped }) 
     return !element || checker.isTypeAssignableTo(element, checker.getNumberType()) || checker.isTypeAssignableTo(checker.getNumberType(), element);
   }
   return {
+    // Whether the analysis saw nothing `node` may be (code it does not follow, or never run).
+    unknown(node) {
+      return !exprNodes.get(strip10(node))?.pts.size;
+    },
     // Whether a typed array may be a view that starts after its buffer does.
     mayBeWindow(node) {
       return [...exprNodes.get(strip10(node))?.pts ?? []].some((id) => windows.has(id));
@@ -55081,7 +55114,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function exactHeld(type, node, spread = false) {
     type = definedOf(type) ?? type;
     const reason = "storing or returning a collection read from another value that is changed or compared under another name would share it in JavaScript; copy it explicitly (for example [...x])";
-    if (!spread && !aliasesOf().copyExact(stripAssertions(node))) failShared(node, shareableKind(type), reason);
+    const owned2 = streamsRuntimeNode(node) && aliasesOf().unknown(stripAssertions(node));
+    if (!spread && !owned2 && !aliasesOf().copyExact(stripAssertions(node))) failShared(node, shareableKind(type), reason);
     const inner = heldKinds(type).at(-1);
     if (inner && !aliasesOf().heldConstant()) failShared(node, shareableKind(inner), reason);
   }
@@ -58479,7 +58513,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (typescript_default.isPropertyAccessExpression(node) && !q(node) && node.name.text === "errors" && !primitivePart(node.expression) && builtinErrorMember(node)) {
       const reason = rejectionReason(node.expression, locals);
-      if (reason) return { type: "array<error>", ir: { kind: "errorpart", value: reason, part: "errors" } };
+      if (reason) {
+        if (claimsErrors(node) && aggregatesOthers()) {
+          fail2(node, "the elements of an AggregateError's errors need not be Errors here (the program rejects with or lists other values): JavaScript would read their own properties; test each with instanceof Error");
+        }
+        return { type: "array<error>", ir: { kind: "errorpart", value: reason, part: "errors" } };
+      }
     }
     if (typescript_default.isPropertyAccessExpression(node) && !q(node) && ["code", "errno", "syscall", "path"].includes(node.name.text)) {
       const base = stripParens3(node.expression);
@@ -59584,6 +59623,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const value = expression(node.expression, locals);
       if (typescript_default.isAsExpression(node) && typescript_default.isConstTypeReference(node.type) || typescript_default.isSatisfiesExpression(node)) return value;
       const target = valueType(checker.getTypeAtLocation(node));
+      if (target === "error" && value.type === "error" && checker.getTypeAtLocation(node.expression).flags & (typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.Any) && reasonLocal(stripParens3(node.expression), locals) && keptValue(node) && throwsOthers()) {
+        fail2(node, "this value may not be an Error (the program throws other values), and the assertion keeps it as one; test it with instanceof Error first");
+      }
       if (value.type === DYN && (!target || dynamic.viewable(target))) return value;
       if (!target && value.type === `promise<${DYN}>` && typescript_default.isTypeReferenceNode(node.type) && node.type.typeName.getText() === "Promise" && node.type.typeArguments?.[0]?.kind === K46.AnyKeyword) return value;
       if (!target) fail2(node, "unsupported type assertion");
@@ -71735,6 +71777,60 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!typescript_default.isCallExpression(target) && !typescript_default.isAwaitExpression(target) && !typescript_default.isConditionalExpression(target) || mayBeEmpty(checker.getTypeAtLocation(target)) || safeValueType(typeAt(target)) !== "error" || !makesErrors(target)) return void 0;
     const value = expression(node, locals);
     return value.type === "error" ? value.ir : void 0;
+  }
+  function keptValue(node) {
+    let child = node;
+    while (typescript_default.isParenthesizedExpression(child.parent) || typescript_default.isNonNullExpression(child.parent) || typescript_default.isConditionalExpression(child.parent) && child.parent.condition !== child || typescript_default.isBinaryExpression(child.parent) && [K46.QuestionQuestionToken, K46.BarBarToken, K46.AmpersandAmpersandToken].includes(child.parent.operatorToken.kind)) {
+      child = child.parent;
+    }
+    const parent = child.parent;
+    return !(typescript_default.isPropertyAccessExpression(parent) || typescript_default.isThrowStatement(parent) || typescript_default.isTemplateSpan(parent) || typescript_default.isExpressionStatement(parent) || typescript_default.isBinaryExpression(parent) && !typescript_default.isAssignmentOperator(parent.operatorToken.kind) || typescript_default.isCallExpression(parent) && typescript_default.isIdentifier(parent.expression) && parent.expression.text === "String" && builtin(parent.expression));
+  }
+  function claimsErrors(node) {
+    let child = node;
+    while (typescript_default.isParenthesizedExpression(child.parent) || typescript_default.isNonNullExpression(child.parent)) child = child.parent;
+    const parent = child.parent;
+    const claims = (type) => Boolean(type) && !(type.flags & (typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown));
+    if (typescript_default.isAsExpression(parent) || typescript_default.isTypeAssertionExpression(parent) || !typescript_default.isPropertyAccessExpression(parent)) {
+      const type = parent.type && !typescript_default.isFunctionLike(parent) ? checker.getTypeFromTypeNode(parent.type) : checker.getContextualType(child);
+      return Boolean(type) && claims(checker.getIndexTypeOfType(type, typescript_default.IndexKind.Number));
+    }
+    const call = parent.parent;
+    return typescript_default.isCallExpression(call) && call.expression === parent && call.arguments.some((argument) => {
+      const signature2 = argument && checker.getSignaturesOfType(checker.getTypeAtLocation(argument), typescript_default.SignatureKind.Call)[0];
+      return signature2?.parameters.some((parameter) => parameter.valueDeclaration && typescript_default.isParameter(parameter.valueDeclaration) && valueType(checker.getTypeOfSymbol(parameter)) === "error");
+    });
+  }
+  function errorsOnly(type) {
+    const parts = !type ? [] : type.isUnion() ? type.types : [type];
+    return parts.length > 0 && parts.every((part) => part.flags & typescript_default.TypeFlags.Object && checker.getPropertyOfType(part, "message") && checker.getPropertyOfType(part, "name"));
+  }
+  let othersThrown;
+  function throwsOthers() {
+    if (othersThrown !== void 0) return othersThrown;
+    othersThrown = Boolean(units) || !program?.getSourceFiles || mayThrowPrimitives();
+    const rethrown = (node) => typescript_default.isIdentifier(node) && typescript_default.isCatchClause(checker.getSymbolAtLocation(node)?.valueDeclaration?.parent ?? node);
+    for (const module of modules.keys()) (function scan(node) {
+      if (othersThrown) return;
+      const value = typescript_default.isThrowStatement(node) ? node.expression : typescript_default.isCallExpression(node) && ["reject", "throw", "abort"].includes((typescript_default.isPropertyAccessExpression(node.expression) ? node.expression.name : node.expression).text) ? node.arguments[0] : void 0;
+      if (value && !rethrown(stripParens3(value)) && !errorsOnly(checker.getTypeAtLocation(value))) othersThrown = true;
+      typescript_default.forEachChild(node, scan);
+    })(module);
+    return othersThrown;
+  }
+  let listsOthers;
+  function aggregatesOthers() {
+    if (listsOthers !== void 0) return listsOthers;
+    listsOthers = throwsOthers();
+    for (const module of modules.keys()) (function scan(node) {
+      if (listsOthers) return;
+      if ((typescript_default.isNewExpression(node) || typescript_default.isCallExpression(node)) && typescript_default.isIdentifier(node.expression) && node.expression.text === "AggregateError") {
+        const type = node.arguments?.[0] && checker.getTypeAtLocation(node.arguments[0]);
+        if (!errorsOnly(type && checker.getIndexTypeOfType(type, typescript_default.IndexKind.Number)) && !(node.arguments?.[0] && typescript_default.isArrayLiteralExpression(node.arguments[0]) && !node.arguments[0].elements.length)) listsOthers = true;
+      }
+      typescript_default.forEachChild(node, scan);
+    })(module);
+    return listsOthers;
   }
   function claimsError(node, locals) {
     return reasonLocal(stripParens3(node), locals)?.reason === "claimed";
