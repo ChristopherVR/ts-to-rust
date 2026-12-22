@@ -51,6 +51,7 @@ An object's own properties are the fields its class and base classes declare, in
 
 - `JSON.stringify` writes them, leaving out functions, symbols and `undefined`, for the object's class at run time. A class with a `toJSON` method is written as what the method returns. A structure holding itself throws V8's `TypeError`.
 - `Object.keys`, `Object.values` and `Object.entries` list every declared field, also one holding `undefined`. TypeScript types the values of a class instance `any`: they are the fields' own types, or a union of them.
+- `{ ...object }` copies these properties into a record, sharing the object's collections. It fails at conversion where the record's type leaves one out (a `private` or `protected` field that no later property replaces), and where the classes of a hierarchy have different fields. A getter is not copied.
 - `'key' in object` with a literal key finds fields, methods, accessors and the names every object inherits from `Object.prototype`.
 - An `Error` subclass lists what Node.js lists: its fields, and `name` or `message` where a constructor assigns one (`message` given to `super` is not enumerable).
 

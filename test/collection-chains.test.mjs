@@ -88,3 +88,35 @@ export function replaced(): string {
     next.seen.size, next.items.join()].join(' ');
 }
 `, ['replaced']));
+
+test('spreading a class instance copies its own fields', t => compareStrings(t, `
+class User {
+  nickname?: string;
+  tags: string[] = [];
+  constructor(public id: number, public name: string) {}
+  get label() { return this.name + this.id; }
+  rename(n: string) { this.name = n; return this; }
+}
+class Point { x = 1; y = 2; }
+let calls = 0;
+function defaults() { calls++; return { a: 1, b: 'x', list: [calls] }; }
+export function spread(): string {
+  const u = new User(1, 'ann');
+  const copy = { ...u, extra: true };
+  const renamed = { ...u, name: 'bo' };
+  u.rename('cy');
+  u.tags.push('t');
+  const point = new Point();
+  const p = { z: 3, ...point };
+  const q = { ...new Point(), y: 'why' };
+  const one = { ...defaults(), b: 'y' };
+  one.list.push(9);
+  return [JSON.stringify(copy), Object.keys(copy).join(), JSON.stringify(renamed), JSON.stringify(p), Object.keys(p).join(),
+    JSON.stringify(q), copy.name, u.name, JSON.stringify(one), calls].join(' ');
+}
+`, ['spread']));
+
+test('a spread that would copy a field the type leaves out is refused', t => rejects(t, [
+  ['a private field', `class A { private secret = 1; open = 2; get s() { return this.secret; } }
+export function f(): string { return JSON.stringify({ ...new A() }); }`, /copies the field secret/u],
+]));

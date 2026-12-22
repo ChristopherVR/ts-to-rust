@@ -9043,17 +9043,39 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             }
             continue;
           }
-          if (!isPure(spread)) fail(spread, 'spread source must be a side-effect-free read');
-          const input = expression(spread, locals);
+          // (The first property's source runs first either way, so it can be any expression.)
+          if (!isPure(spread) && property !== node.properties[0]) fail(spread, 'spread source must be a side-effect-free read');
+          let input = expression(spread, locals);
+          if (!isPure(spread)) {
+            const name = '__tsr_spread' + chainCount++;
+            bindings.push({ name, value: input.ir });
+            input = { ...input, ir: { kind: 'variable', name } };
+          }
           const sourceTable = indexedRecords.get(recordOf(input.type));
           if (sourceTable !== table) fail(property, 'a symbol index spread must preserve its index signature');
           if (property === node.properties[0]) leadingSpread = input;
           const sourceFields = recordFields(input.type);
-          if (!sourceFields) fail(spread, 'only records can be spread into a record');
+          const copiedObject = !sourceFields && !table && classOf(input.type) && !sharedCollectionOf(input.type);
+          if (!sourceFields && !copiedObject) fail(spread, 'only records can be spread into a record');
           // A field a later property of the literal writes is not read from this source.
           const later = node.properties.slice(node.properties.indexOf(property) + 1);
           const overwritten = name => later.some(next => (ts.isPropertyAssignment(next) || ts.isShorthandPropertyAssignment(next))
             && !ts.isComputedPropertyName(next.name) && plainName(next) === name);
+          if (copiedObject) {
+            // A class instance's own properties, its collections shared as JavaScript shares them.
+            for (const own of instanceProperties().spreadFields(spread, input.type)) {
+              if (overwritten(own.key)) continue;
+              const field = fieldOf(own.key);
+              if (!field || field.hidden) {
+                fail(spread, `this spread copies the field ${own.key}, which the resulting type leaves out (a private or protected field is a property in JavaScript); name the properties to copy instead`);
+              }
+              const held = definedOf(own.type) ?? own.type;
+              if (isCollection(held)) failShared(spread, shareableKind(held), 'spreading a class instance shares its collections');
+              const read = { type: own.type, ir: { kind: 'load', target: { kind: 'field', object: input.ir, field: own.ir } } };
+              assign(field.name, { ir: coerce(read, field.type, spread), pure: true, origin: written(read) }, property);
+            }
+            continue;
+          }
           if (sharedRecordOf(input.type)) {
             // JavaScript copies the fields the object has now, sharing its collections (which
             // shared handles do) and skipping a missing optional field.
@@ -10853,6 +10875,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return;
         }
         const sourceType = valueType(typeAt(spread));
+        if (classOf(sourceType) && !sharedCollectionOf(sourceType)) {
+          // A class instance's own properties are all present, in their definition order.
+          for (const own of instanceProperties().spreadFields(spread, sourceType)) if (!keys.includes(own.key)) keys.push(own.key);
+          return;
+        }
         const source = recordOf(sourceType) && !tupleOf(sourceType) && recordFields(sourceType);
         if (!source || source.some(field => !fields.some(own => own.name === field.name))) {
           facts.unknown ??= property;
@@ -27710,7 +27737,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (quiet) return [...found][0];
       fail(node, 'a member read through a union of classes is unsupported');
     }
-    if (found.size) return [...found][0];
+    if (found.size) {
+      // A record copied from a class instance (`{ ...user }`) keeps the class's property
+      // symbols, but its fields are the record's own.
+      const receiver = node.expression.kind !== K.ThisKeyword && checker.getNonNullableType(typeAt(node.expression));
+      if (receiver && !(receiver.symbol?.flags & ts.SymbolFlags.Class) && !receiver.isTypeParameter?.()
+          && !receiver.isUnion() && recordOf(valueType(receiver) ?? '')) return undefined;
+      return [...found][0];
+    }
     const shared = sharedMember(node);
     if (shared) return shared;
     const owner = classAtValue(node.expression);

@@ -34,7 +34,7 @@ The record of the narrower type then carries the property as a further optional 
 
 ### Optional fields and spreads
 
-A spread skips a missing field and copies an explicit `undefined`. The compiler checks how each field is initialized across modules, package units and module constants. If a program needs to distinguish the two states, the generated Rust record carries a boolean alongside the optional value. This also works across packages with different `exactOptionalPropertyTypes` settings. A field that a later property of the literal replaces is not copied, so the replacement may have another type (`{ ...state, seen: [...state.seen] }` turns a Map field into an array of entries).
+A spread skips a missing field and copies an explicit `undefined`. The compiler checks how each field is initialized across modules, package units and module constants. If a program needs to distinguish the two states, the generated Rust record carries a boolean alongside the optional value. This also works across packages with different `exactOptionalPropertyTypes` settings. The source is a side-effect-free read, or any expression when it is the literal's first property. A field that a later property of the literal replaces is not copied, so the replacement may have another type (`{ ...state, seen: [...state.seen] }` turns a Map field into an array of entries).
 
 ```ts
 type Options = { count?: number | undefined };

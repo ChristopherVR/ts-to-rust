@@ -220,5 +220,17 @@ export function createInstanceProperties(ctx) {
     return { type: 'bool', ir: { kind: 'bind', name, value: object.ir, then: test } };
   }
 
-  return { jsonShape, enumerate, has, ownProperties, hierarchyOf, declaredType, toJson };
+  // The properties `...object` copies from a `class<root>` value: every class of the
+  // hierarchy must hold the same ones, so the resulting record has one shape.
+  function spreadFields(node, irType) {
+    const concrete = hierarchyOf(ctx.classOf(irType), node, 'spreading');
+    const lists = concrete.map(info => ownProperties(info, node));
+    const same = (a, b) => a.length === b.length && a.every((field, i) => field.key === b[i].key && field.ir === b[i].ir);
+    if (!lists.length || lists.some(list => !same(list, lists[0]))) {
+      fail(node, 'spreading an object of a class hierarchy whose classes have different fields is unsupported');
+    }
+    return lists[0];
+  }
+
+  return { jsonShape, enumerate, has, ownProperties, hierarchyOf, declaredType, toJson, spreadFields };
 }
