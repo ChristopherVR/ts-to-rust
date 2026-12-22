@@ -73,3 +73,18 @@ export function tuples(): string {
   return [rows.join(';'), String(rows), \`\${nested}\`, nested.join('|'), grid.join(), Array<string>(2).fill('-').join('')].join(' ');
 }
 `, ['tuples']));
+
+test('a spread field that a later property replaces may change type', t => compareStrings(t, `
+interface State { version: number; seen: Map<string, number>; items: string[]; at: string }
+export function replaced(): string {
+  const state: State = { version: 1, seen: new Map(), items: ['z'], at: 'x' };
+  state.seen.set('a', 2);
+  state.version++;
+  const flat = { ...state, seen: [...state.seen], items: state.items.length };
+  const next = { ...state, version: 'v' + state.version, at: state.at.length };
+  state.seen.set('b', 3);
+  state.items.push('y');
+  return [JSON.stringify(flat), JSON.stringify(next.version), next.at, Object.keys(next).join(), Object.keys(flat).join(),
+    next.seen.size, next.items.join()].join(' ');
+}
+`, ['replaced']));

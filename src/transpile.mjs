@@ -9050,10 +9050,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (property === node.properties[0]) leadingSpread = input;
           const sourceFields = recordFields(input.type);
           if (!sourceFields) fail(spread, 'only records can be spread into a record');
+          // A field a later property of the literal writes is not read from this source.
+          const later = node.properties.slice(node.properties.indexOf(property) + 1);
+          const overwritten = name => later.some(next => (ts.isPropertyAssignment(next) || ts.isShorthandPropertyAssignment(next))
+            && !ts.isComputedPropertyName(next.name) && plainName(next) === name);
           if (sharedRecordOf(input.type)) {
             // JavaScript copies the fields the object has now, sharing its collections (which
             // shared handles do) and skipping a missing optional field.
             for (const field of sourceFields) {
+              if (overwritten(field.name)) continue;
               const held = definedOf(field.type) ?? field.type;
               if (isCollection(held)) failShared(spread, shareableKind(held), 'spreading an object whose fields change is unsupported when a field is an array, dictionary, Map or Set');
             }
@@ -9065,13 +9070,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
           for (const sourceField of sourceFields) {
             const field = fieldOf(sourceField.name);
-            if (!field) continue;
+            if (!field || !field.hidden && overwritten(field.name)) continue;
             const read = { type: sourceField.type, ir: recordRead(sourceField, input.ir) };
             if (field.hidden && sourceField.type !== field.type) read.ir = hiddenValue(read, sourceField, field, spread), read.type = field.type;
             if (sourceField.hidden && !field.hidden && (definedOf(sourceField.type) !== field.type && sourceField.type !== field.type
                 || !current.has(field.name) && !definedOf(field.type))) {
-              // Overwritten by a later property, or the copied value has another type.
-              if (node.properties.slice(node.properties.indexOf(property) + 1).some(later => !ts.isSpreadAssignment(later) && plainName(later) === field.name)) continue;
+              // The copied value has another type than the property.
               fail(spread, `the object spread here can have a property ${field.name} its type does not declare, of another type; give the type that property`);
             }
             const previous = current.get(field.name);
