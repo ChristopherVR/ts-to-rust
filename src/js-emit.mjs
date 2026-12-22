@@ -21,8 +21,8 @@ export function virtualPath(file) {
 }
 
 function specifierFrom(fromFile, toFile) {
-  // A JSON module's typed module is `data.json.ts`.
-  let path = relative(dirname(fromFile), toFile).replaceAll('\\', '/').replace(/\.c?js$/u, '.js').replace(/\.json$/u, '.json.js');
+  // A JSON module's typed module is `data.json.ts`, and an `.mjs` module's `lib.mjs.ts`.
+  let path = relative(dirname(fromFile), toFile).replaceAll('\\', '/').replace(/\.c?js$/u, '.js').replace(/\.(json|mjs)$/u, '.$1.js');
   if (!path.startsWith('.')) path = './' + path;
   return path;
 }

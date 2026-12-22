@@ -112,7 +112,7 @@ function requireHost(pkg) {
   host.resolveModuleNameLiterals = (literals, containingFile, redirected, compilerOptions) => literals.map(literal => {
     const target = pkg.modules.get(resolve(containingFile))?.requires.get(literal.text);
     if (!target) return { resolvedModule: resolveDefault(literal, containingFile, redirected, compilerOptions) };
-    return { resolvedModule: { resolvedFileName: target, extension: target.endsWith('.cjs') ? ts.Extension.Cjs : ts.Extension.Js,
+    return { resolvedModule: { resolvedFileName: target, extension: target.endsWith('.cjs') ? ts.Extension.Cjs : target.endsWith('.mjs') ? ts.Extension.Mjs : ts.Extension.Js,
       isExternalLibraryImport: false } };
   });
   return host;

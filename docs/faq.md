@@ -26,7 +26,7 @@ No, unless you opt into [interop mode](modules/interop.md) for a package. The co
 
 ## Should I compile a dependency from source or use interop mode?
 
-Compile from source when you can (`--allow-package` or `--package-source` for TypeScript, `--compile-package` for untyped CommonJS): you get native code with no engine and no copies. Use `--interop-package` when a package uses JavaScript the compiler does not support yet. Interop runs the package unmodified with JavaScript semantics, but in an interpreter (slower than compiled code), with a C dependency, copying data at every crossing, and with type errors surfacing at run time at the boundary.
+Compile from source when you can (`--allow-package` or `--package-source` for TypeScript, `--compile-package` for untyped JavaScript): you get native code with no engine and no copies. Use `--interop-package` when a package uses JavaScript the compiler does not support yet. Interop runs the package unmodified with JavaScript semantics, but in an interpreter (slower than compiled code), with a C dependency, copying data at every crossing, and with type errors surfacing at run time at the boundary.
 
 ## Can I compile any npm package?
 

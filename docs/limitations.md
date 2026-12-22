@@ -22,7 +22,7 @@ The compiler's contract is that a converted program behaves as it does in Node.j
 | `Date` | UTC and local time, ISO and legacy parsing, UTC and ISO formatting, selected locale formats, the `en-US` default locale, `Intl.DateTimeFormat`'s `format`, `formatToParts`, `formatRange` and `resolvedOptions()` |
 | Modules, path aliases, package exports, import cycles, default exports | [Static imports and dynamic imports with finite paths](modules/resolution.md), JSON modules, namespace access, source locations and deterministic top-level `await` |
 | TypeScript packages from source (`--package-source`) | [Package graphs](modules/typescript-packages.md) with explicit package selection |
-| JavaScript packages from source (`--compile-package`) | CommonJS packages including [xmldom’s parser, DOM and serializer](modules/javascript-packages.md) |
+| JavaScript packages from source (`--compile-package`) | CommonJS and ES module packages, including [xmldom’s parser, DOM and serializer](modules/javascript-packages.md) |
 | Interop mode (`--interop-package`) | Synchronous APIs and [promise results](modules/interop.md#promises-and-the-event-loop) |
 | Host APIs | Selected [host APIs](language/host-apis.md) including file I/O, paths, URLs, `fetch` and Web Crypto |
 | WebAssembly (`wasm32-unknown-unknown`) | The event loop, timers, the clock, `Math.random` and the console run on the JavaScript host; async exports are futures. See [WebAssembly](generated-code.md#webassembly). `fetch` calls the host's, Web Crypto's random source is the host's `crypto.getRandomValues`, file I/O is Node.js's own `node:fs` (a browser has none), and with `--target browser` [canvas](language/host-apis.md#canvas) draws on the page's |

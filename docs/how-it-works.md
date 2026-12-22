@@ -107,7 +107,7 @@ Async functions are Rust `async` blocks run by an embedded, thread-local event l
 
 ## The JavaScript lane
 
-`--compile-package NAME` compiles an untyped CommonJS package from its own JavaScript (`src/js-lane.mjs`):
+`--compile-package NAME` compiles an untyped CommonJS or ES module package from its own JavaScript (`src/js-lane.mjs`):
 
 1. `src/js-packages.mjs` loads the package's module graph (static `require` calls: relative files, and the installed packages it depends on, compiled with it).
 2. `src/js-model.mjs` reads modules, exports, functions and constructor functions (which become classes).

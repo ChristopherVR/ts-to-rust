@@ -972,11 +972,13 @@ test('JavaScript packages fail closed at their JavaScript source position', t =>
   }
 });
 
-test('ESM packages and missing packages are rejected', t => {
-  const { write, compile } = workspace(t, [{ esm: { 'package.json': JSON.stringify({ name: 'esm', type: 'module', main: 'index.js' }),
-    'index.js': 'export const x = 1;\n' } }]);
-  write('entry.ts', "import { x } from 'esm';\nexport function g(): number { return x; }\n");
-  assert.match(compile('--compile-package', 'esm').stderr, /only CommonJS packages can be compiled from JavaScript source/u);
+test('an ES module package without declarations compiles from its source', t => matchesNode(t, [{ esm: {
+  'package.json': JSON.stringify({ name: 'esm', type: 'module', main: 'index.js' }), 'index.js': 'export const x = 1;\n' } }],
+"import { x } from 'esm';\nexport function main(): number { return x; }\n", ['--compile-package', 'esm']));
+
+test('missing packages are rejected', t => {
+  const { write, compile } = workspace(t, []);
+  write('entry.ts', "export function g(): number { return 1; }\n");
   assert.match(compile('--compile-package', 'absent').stderr, /--compile-package absent: package is not installed/u);
 });
 
@@ -6898,3 +6900,76 @@ test('a package requires JSON files', t => matchesNode(t, [{ kit: {
   'table/index.json': '{"names": ["a", "b"]}',
 } }], `import { f, info } from 'kit';
 export function main(): string { return f(3) + ':' + info(); }`, ['--compile-package', 'kit']));
+
+// ES modules of a package are read as the CommonJS modules they behave as (src/js-esm.mjs).
+const esmKit = (files, types, manifest = {}) => ({ kit: {
+  'package.json': JSON.stringify({ name: 'kit', version: '1.0.0', type: 'module', main: 'index.js', types: 'index.d.ts', ...manifest }),
+  'index.d.ts': types, ...files,
+} });
+
+test('an ES module package loads its modules in import order', t => matchesNode(t, [esmKit({
+  'index.js': `export { words } from './words.js';
+import { log } from './log.js';
+import twice, { K, scale } from './math.js';
+log.push('index');
+import './later.js';
+import * as math from './math.js';
+export const limit = K * 2;
+export default function run(n) { return log.join(' ') + ' ' + twice(n) + ' ' + scale(n) + ' ' + math.K + ' ' + limit; }
+let count = 0;
+export function next() { count++; return count; }`,
+  'log.js': 'export const log = [];',
+  'words.js': `import { log } from './log.js';
+log.push('words');
+export function words() { return 'w'; }`,
+  'math.js': `import { log } from './log.js';
+log.push('math');
+export const K = 3;
+export const scale = (n) => n * K;
+export default function twice(n) { return n * 2; }`,
+  'later.js': `import { log } from './log.js';
+log.push('later');`,
+}, `declare function run(n: number): string;
+export default run;
+export declare const limit: number;
+export declare function words(): string;
+export declare function next(): number;`)], `import run, { limit, next, words } from 'kit';
+export function main(): string { return run(2) + ' ' + run(3) + ' ' + next() + next() + limit + words(); }`, ['--compile-package', 'kit']));
+
+test('an ES module package imports a CommonJS module, star exports and an .mjs entry', t => matchesNode(t, [{
+  kit: {
+    'package.json': JSON.stringify({ name: 'kit', version: '1.0.0', exports: { '.': { types: './index.d.mts', import: './index.mjs' } } }),
+    'index.d.mts': 'export declare function a(n: number): number; export declare function b(n: number): number; export declare function c(n: number): number;',
+    'index.mjs': `export * from './a.mjs';
+export { b, default as c } from './b.mjs';`,
+    'a.mjs': `import add from './add.cjs';
+export function a(n) { return add(n); }`,
+    'b.mjs': 'export function b(n) { return n + 2; }\nexport default function (n) { return n + 3; }',
+    'add.cjs': 'module.exports = function add(n) { return n + 9; };',
+  },
+}], `import { a, b, c } from 'kit';
+export function main(): string { return [a(1), b(1), c(1)].join(); }`, ['--compile-package', 'kit']));
+
+test('ES modules that a require() cannot reproduce fail closed', async t => {
+  const cases = [
+    ['a reassigned export', { 'index.js': 'export let v = 1;\nexport function f(n) { v = n; return v; }' }, /exported binding v is reassigned by a function/u],
+    ['an import cycle', { 'index.js': "import { g } from './g.js';\nexport function f(n) { return g(n); }",
+      'g.js': "import { f } from './index.js';\nexport function g(n) { return n; }" }, /import cycle through an ES module/u],
+    ['this at the top level', { 'index.js': 'export function f(n) { return n; }\nconst self = this;' }, /`this` is undefined at the top level/u],
+    ['require in an ES module', { 'index.js': "const x = require('./x.js');\nexport function f(n) { return n; }" }, /require is not defined in an ES module/u],
+    ['a named import of a CommonJS module', { 'index.js': "import { g } from './g.cjs';\nexport function f(n) { return g(n); }",
+      'g.cjs': 'exports.g = function (n) { return n; };' }, /named import of the CommonJS module/u],
+    ['top-level await', { 'index.js': 'await 0;\nexport function f(n) { return n; }' }, /top-level await is unsupported/u],
+    ['an assigned import', { 'index.js': "import { K } from './k.js';\nexport function f(n) { K = n; return K; }",
+      'k.js': 'export const K = 1;' }, /assignment to the import K/u],
+  ];
+  for (const [label, files, expected] of cases) {
+    await t.test(label, child => {
+      const { write, compile } = workspace(child, [esmKit(files, 'export declare function f(n: number): number;')]);
+      write('entry.ts', "import { f } from 'kit';\nexport function main(): number { return f(1); }");
+      const result = compile('--compile-package', 'kit');
+      assert.notEqual(result.status, 0, 'expected a conversion error');
+      assert.match(result.stderr, expected);
+    });
+  }
+});
