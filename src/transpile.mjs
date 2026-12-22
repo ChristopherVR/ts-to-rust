@@ -3267,6 +3267,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A value set into an optional `T | null | undefined` (`x?: T | null`): it is set.
     if (nullishOf(definedOf(target) ?? '')) return { kind: 'some', value: toNullish(value, definedOf(target), node) };
     if (promisedOf(value.type) && promisedOf(target) && node) {
+      // A view of the same promise, where the value converts without losing its identity.
+      const seen = promises.seenAs(value, target, node);
+      if (seen) return seen;
       // A compiled promise holds values of one type: seeing it as a promise of another would make
       // a new promise, which settles a job later and is not the same object.
       fail(node, `a ${checker.typeToString(checker.getTypeAtLocation(node))} used where a promise of a wider type is expected`

@@ -2193,6 +2193,10 @@ pub(crate) enum Expr {
         /// `fulfilled` (the conversion of its value), rendered as `Promise::adopting`.
         #[serde(default)]
         view: bool,
+        /// A view usable as any promise (`Promise::seen_as`): `input` itself, its value
+        /// converted by `fulfilled` for each reaction.
+        #[serde(default)]
+        seen: bool,
     },
     /// `promise.finally(callback)`.
     PromiseFinally {

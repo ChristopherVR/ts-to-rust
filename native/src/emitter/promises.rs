@@ -417,12 +417,13 @@ impl Emitter<'_> {
                 fulfilled,
                 rejected,
                 view,
+                seen,
             } => {
                 let input_ty = self.expression_type(input, scope)?;
                 let (Some(value), Some(result)) = (input_ty.promised(), ty.promised()) else {
                     return invalid("then needs promises");
                 };
-                if *view {
+                if *view || *seen {
                     let (Some(map), None) = (fulfilled, rejected) else {
                         return invalid("a promise view converts its value only");
                     };
@@ -430,7 +431,10 @@ impl Emitter<'_> {
                     let promise = self.expression(input, scope)?.rust;
                     return Ok(Rendered {
                         ty: *ty,
-                        rust: format!("{ASYNC}::Promise::adopting({promise}, {map})"),
+                        rust: format!(
+                            "{ASYNC}::Promise::{}({promise}, {map})",
+                            if *seen { "seen_as" } else { "adopting" }
+                        ),
                     });
                 }
                 // Callbacks returning promises: values are returned as `Promise::direct`.

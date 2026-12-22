@@ -562,6 +562,61 @@ pub mod __tsr_async {
         hook: Hook<T>,
         /// What the pending reactions hold that the cycle collector traces.
         frames: Frames,
+        /// The promise this one is a view of (`Promise::seen_as`): it has no state of its own.
+        source: Option<Arc<dyn Source<T>>>,
+    }
+
+    /// The promise a view of another type stands for.
+    trait Source<T>: Send + Sync {
+        fn subscribe(&self, reaction: Reaction<T>, frames: Frames);
+        fn observe(&self, observer: Reaction<T>);
+        fn outcome(&self) -> Option<Result<T, Error>>;
+        fn mark_handled(&self);
+        /// The value to fulfill with at once (see `Inner::direct`).
+        fn direct(&self) -> Option<T>;
+        /// The identity of the promise itself.
+        fn identity(&self) -> usize;
+    }
+
+    struct Seen<V, T> {
+        promise: Promise<V>,
+        map: Arc<dyn Fn(V) -> Result<T, Error> + Send + Sync>,
+    }
+
+    impl<V: Clone + Send + 'static, T: 'static> Source<T> for Seen<V, T> {
+        fn subscribe(&self, reaction: Reaction<T>, frames: Frames) {
+            let map = Arc::clone(&self.map);
+            self.promise.subscribe_with(
+                Box::new(move |outcome| reaction(outcome.and_then(|value| map(value)))),
+                frames,
+            );
+        }
+
+        fn observe(&self, observer: Reaction<T>) {
+            let map = Arc::clone(&self.map);
+            self.promise
+                .observe(move |outcome| observer(outcome.and_then(|value| map(value))));
+        }
+
+        fn outcome(&self) -> Option<Result<T, Error>> {
+            self.promise
+                .outcome()
+                .map(|outcome| outcome.and_then(|value| (self.map)(value)))
+        }
+
+        fn mark_handled(&self) {
+            self.promise.mark_handled();
+        }
+
+        fn direct(&self) -> Option<T> {
+            self.promise
+                .direct_value()
+                .and_then(|value| (self.map)(value).ok())
+        }
+
+        fn identity(&self) -> usize {
+            self.promise.identity()
+        }
     }
 
     /// How a promise's value is traced: nothing unless the program has objects on reference
@@ -599,8 +654,18 @@ pub mod __tsr_async {
     }
 
     impl<T> PartialEq for Promise<T> {
+        /// Views of one promise are that promise.
         fn eq(&self, other: &Self) -> bool {
-            Arc::ptr_eq(&self.0, &other.0)
+            Arc::ptr_eq(&self.0, &other.0) || self.identity() == other.identity()
+        }
+    }
+
+    impl<T> Promise<T> {
+        fn identity(&self) -> usize {
+            match &lock(&self.0).source {
+                Some(source) => source.identity(),
+                None => Arc::as_ptr(&self.0).cast::<()>() as usize,
+            }
         }
     }
 
@@ -636,6 +701,7 @@ pub mod __tsr_async {
                     observers: Vec::new(),
                     hook: Default::default(),
                     frames: Default::default(),
+                    source: None,
                 }),
                 buffered: AtomicBool::new(false),
                 mark: ::core::sync::atomic::AtomicU32::new(0),
@@ -746,6 +812,11 @@ pub mod __tsr_async {
         /// has), not in a job: another engine's promise that stands for this one settles at the
         /// same moment. The promise counts as handled.
         pub fn observe(&self, observer: impl FnOnce(Result<T, Error>) + Send + 'static) {
+            let source = self.source();
+            if let Some(source) = source {
+                source.observe(Box::new(observer));
+                return;
+            }
             let ready = {
                 let mut inner = lock(&self.0);
                 inner.handled = true;
@@ -815,14 +886,8 @@ pub mod __tsr_async {
         }
 
         fn adopt_claimed(&self, other: Self) {
-            let (direct, init) = {
-                let mut inner = lock(&other.0);
-                let direct = match &inner.state {
-                    State::Fulfilled(value) if inner.direct => Some(value.clone()),
-                    _ => None,
-                };
-                (direct, inner.then_init.take())
-            };
+            let direct = other.direct_value();
+            let init = lock(&other.0).then_init.take();
             if let Some(init) = init {
                 // Reuse the unexposed marker only for its AlreadyResolved
                 // flag. Nested resolution still targets the original promise,
@@ -863,14 +928,8 @@ pub mod __tsr_async {
                     Err(error) => resolver.reject(error),
                 };
                 // `adopt_claimed` of `promise`, its value converted.
-                let (direct, init) = {
-                    let mut inner = lock(&promise.0);
-                    let direct = match &inner.state {
-                        State::Fulfilled(value) if inner.direct => Some(value.clone()),
-                        _ => None,
-                    };
-                    (direct, inner.then_init.take())
-                };
+                let direct = promise.direct_value();
+                let init = lock(&promise.0).then_init.take();
                 if let Some(init) = init {
                     // A thenable: its `then` settles a stand-in that passes the outcome on at
                     // once.
@@ -925,6 +984,11 @@ pub mod __tsr_async {
         /// `subscribe` with what the reaction holds that the cycle collector traces while it
         /// waits (see `Frames`).
         fn subscribe_with(&self, reaction: Reaction<T>, frames: Frames) {
+            let source = self.source();
+            if let Some(source) = source {
+                source.subscribe(reaction, frames);
+                return;
+            }
             let mut inner = lock(&self.0);
             inner.handled = true;
             // finally and the combinators perform PromiseResolve just before
@@ -954,6 +1018,10 @@ pub mod __tsr_async {
 
         /// The settled outcome, if any.
         fn outcome(&self) -> Option<Result<T, Error>> {
+            let source = self.source();
+            if let Some(source) = source {
+                return source.outcome();
+            }
             match &lock(&self.0).state {
                 State::Pending(_) => None,
                 State::Fulfilled(value) => Some(Ok(value.clone())),
@@ -1057,7 +1125,44 @@ pub mod __tsr_async {
         }
 
         fn mark_handled(&self) {
-            lock(&self.0).handled = true;
+            let source = self.source();
+            match source {
+                Some(source) => source.mark_handled(),
+                None => lock(&self.0).handled = true,
+            }
+        }
+
+        fn source(&self) -> Option<Arc<dyn Source<T>>> {
+            lock(&self.0).source.clone()
+        }
+
+        /// The value a returned promise wraps (see `Inner::direct`).
+        fn direct_value(&self) -> Option<T> {
+            let source = self.source();
+            if let Some(source) = source {
+                return source.direct();
+            }
+            let inner = lock(&self.0);
+            match &inner.state {
+                State::Fulfilled(value) if inner.direct => Some(value.clone()),
+                _ => None,
+            }
+        }
+
+        /// `promise` seen as a promise of a wider type (`Promise<number>` where a
+        /// `Promise<number | undefined>` is expected): the same promise, so it settles and
+        /// runs reactions as `promise` does and equals it, each reaction seeing the value
+        /// converted with `map`.
+        pub fn seen_as<V: Clone + Send + 'static>(
+            promise: Promise<V>,
+            map: impl Fn(V) -> Result<T, Error> + Send + Sync + 'static,
+        ) -> Self {
+            let view = Self::with_state(State::Pending(Vec::new()), true, false);
+            lock(&view.0).source = Some(Arc::new(Seen {
+                promise,
+                map: Arc::new(map),
+            }));
+            view
         }
     }
 

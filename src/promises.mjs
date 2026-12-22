@@ -260,6 +260,26 @@ export function createPromiseLowering(ctx) {
     return { kind: 'promisevalue', value: ctx.coerce(value, inner, node) };
   }
 
+  // A promise where a promise of a wider type is expected (`const p: Promise<number |
+  // undefined> = load()`): JavaScript uses the very same promise, so this is a view of it
+  // (`Promise::seen_as`) converting the value each reaction receives. Only conversions that
+  // keep the value's identity qualify: of primitives and class instances, and into an
+  // optional. Undefined for any other pair.
+  function seenAs(value, target, node) {
+    const from = promisedOf(value.type);
+    const to = promisedOf(target);
+    if (!from || !to || from === to || from === 'void' || to === 'void') return undefined;
+    const plain = type => /^(f64|text|bool|bigint|symbol|undefined|optionalnumber|optionaltext)$/u.test(type)
+      || /^(optional|nullish)<(f64|text|bool|bigint|symbol)>$/u.test(type);
+    const optional = [`optional<${from}>`, `nullish<${from}>`, from === 'f64' ? 'optionalnumber' : from === 'text' ? 'optionaltext' : ''].includes(to);
+    if (!(plain(from) || /^class<[^<>]*>$/u.test(from) || optional)) return undefined;
+    const name = ctx.receiverName();
+    const checked = node && checker.getAwaitedType(ctx.typeAt(node));
+    const converted = ctx.coerce({ type: from, ir: { kind: 'variable', name }, checked }, to, node);
+    return { kind: 'promisethen', type: target, input: value.ir, seen: true,
+      fulfilled: { kind: 'detached', params: [{ name, type: from }], result: to, body: [{ kind: 'return', value: converted }] } };
+  }
+
   // The values a `then` or `catch` handler returns where the derived promise holds a wider
   // value than they promise: only adopted, so a view of them (`promiseView`) is returned.
   const adoptedReturns = new WeakSet();
@@ -1777,7 +1797,7 @@ export function createPromiseLowering(ctx) {
     return [{ kind: 'return', value: ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, result, [], false)) }];
   }
 
-  return { isAsync, valueType, coerce, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue, newError,
+  return { isAsync, valueType, coerce, seenAs, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue, newError,
     getterResult, getterReturn, checkGetterRead, getterTypeof, commonHandler, widenHandler, tupleItem,
     undefinedOnly, voidValue: VOID_VALUE, defineThenable, returnedThenable, awaitOperand, runsLater, withResolvers, isNextTick, hasSymbolReason: () => symbolReason };
 }
