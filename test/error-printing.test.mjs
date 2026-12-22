@@ -359,7 +359,11 @@ export function caught(): string {
 export function text(): string {
   const values: number[] = [1];
   const n = values[0]!;
-  return String(values[1]!) + ('v:' + values[4]!) + (n + values[9]!) + (values[2]! > 1);
+  let out = '';
+  try {
+    out = String(values[1]!) + ('v:' + values[4]!) + (n + values[9]!) + (values[2]! > 1);
+  } catch { out = 'caught'; }
+  return out;
 }
 export async function rejected(): Promise<string> {
   const run = async (i: number): Promise<string> => items[i]!.name;

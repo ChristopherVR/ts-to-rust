@@ -8336,13 +8336,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // The native code panics where JavaScript continues with `undefined` (and may throw a
         // TypeError later); a catch clause could observe the difference. (src/unchecked-reads.mjs
         // says where the value is there, or where `undefined` computes as it does here.)
-        if (!checkedHandlerRead(node, value) && !uncheckedReads().proven(node.expression)) {
-          // Where `undefined` computes as it does in JavaScript, the program goes on with it.
+        if (insideCaughtBlock(node) && !checkedHandlerRead(node, value) && !uncheckedReads().proven(node.expression)) {
           if (definedOf(value.type) === 'f64' && uncheckedReads().numeric(node)) {
             return { type: 'f64', ir: { kind: 'bytefallback', left: value.ir, right: numberIr('f64', 'NaN') } };
           }
           if (uncheckedReads().textual(node)) return value;
-          if (insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
+          fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
         }
         return { type: definedOf(value.type), ir: { kind: 'unwrap', value: value.ir } };
       }
