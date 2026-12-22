@@ -4889,7 +4889,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A method's `unknown` parameter (not compiled per use) takes dynamic values; so does an
       // `object` parameter given something other than an object with identity.
       let type = declared.flags & ts.TypeFlags.Any && unknownTypes[index] === DYN ? DYN
-        : declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] ?? DYN
+        // A `never` parameter (`assertNever(value: never)`) takes what its callers pass, which
+        // types cannot rule out (a cast, a number no member of an enum has).
+        : declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Never) ? unknownTypes[index] ?? DYN
         : objectParameter(declared) ? unknownTypes[index] ?? valueType(declared) : valueType(declared);
       if (!type) fail(parameter, 'unsupported parameter type: ' + unsupportedType(declared));
       if (parameter.dotDotDotToken && (!elementOf(unshared(type)) || tupleOf(type))) fail(parameter, 'a rest parameter must be an array');
@@ -5199,7 +5201,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // Generic functions, and functions with `unknown` parameters, are compiled once per
     // combination of types they are called with.
     const generic = Boolean(implementation.typeParameters?.length) || implementation.parameters
-      .some(parameter => checker.getTypeAtLocation(parameter).flags & ts.TypeFlags.Unknown
+      .some(parameter => checker.getTypeAtLocation(parameter).flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Never)
         || objectParameter(checker.getTypeAtLocation(parameter)));
     const signature = exported && module === source && runtimeNamespaceModules.length
       && checker.getSignatureFromDeclaration(implementation);
@@ -5344,6 +5346,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     if (index(declared) && index(actual)) bindTypes(index(declared), index(actual), subst);
   }
+  // The type of `node`, or, where narrowing leaves `never`, the declared type of what it names:
+  // the value that reaches it has that representation.
+  function typeOfNever(node) {
+    const type = checker.getTypeAtLocation(node);
+    if (!(type.flags & ts.TypeFlags.Never)) return type;
+    const named = stripParens(node);
+    const symbol = ts.isIdentifier(named) ? checker.getSymbolAtLocation(named)
+      : ts.isPropertyAccessExpression(named) ? checker.getSymbolAtLocation(named.name) : undefined;
+    return symbol ? checker.getTypeOfSymbol(symbol) : type;
+  }
+
   function instantiate(fn, node) {
     const implementation = fn.declaration;
     const resolved = checker.getResolvedSignature(node);
@@ -5361,7 +5374,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     implementation.parameters.forEach((parameter, index) => {
       const declared = checker.getTypeAtLocation(parameter);
       const argument = node.arguments[index];
-      if (declared.flags & ts.TypeFlags.Unknown) {
+      if (declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Never)) {
         if (!argument) fail(node, 'an unknown parameter needs an argument');
         // A catch binding not narrowed is passed as the reason (an `Error` holding what was thrown).
         if (caughtArgument(argument) && !streamsRuntimeNode(argument)) {
@@ -5369,9 +5382,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return;
         }
         // A dynamic value TypeScript types as a record (a view) is passed as the dynamic value.
-        unknownTypes[index] = (dynamic.isDynamicNode(argument) ? DYN : undefined) ?? valueType(checker.getTypeAtLocation(argument));
+        unknownTypes[index] = (dynamic.isDynamicNode(argument) ? DYN : undefined) ?? valueType(typeOfNever(argument));
         // A record passed as `unknown` becomes a dynamic object (the function reads it as one).
-        if (holdsRecords(unknownTypes[index])) unknownTypes[index] = DYN;
+        // (A `never` parameter keeps the record: nothing reads it as another type.)
+        if (holdsRecords(unknownTypes[index]) && !(declared.flags & ts.TypeFlags.Never)) unknownTypes[index] = DYN;
         if (!unknownTypes[index]) fail(argument, 'unsupported argument type: ' + typeName(checker.getTypeAtLocation(argument)));
         return;
       }
@@ -21254,7 +21268,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // would only be unwrapped again.
       const narrowed = declared && definedOf(declared) === expr.type && ts.isIdentifier(decl.name)
         && (!mutable || !reassigned(decl.name));
-      let type = !narrowed && (decl.type || expr.type === 'undefined' || mutable && declared && definedOf(declared) === expr.type)
+      // `const unreached: never = value` (an exhaustiveness check) holds the value that reaches it.
+      let type = !narrowed && !(checker.getTypeAtLocation(decl.name).flags & ts.TypeFlags.Never)
+        && (decl.type || expr.type === 'undefined' || mutable && declared && definedOf(declared) === expr.type)
         ? declared : expr.type;
       // A function read from a dictionary already owns its captured state.
       if (hasFn(type) && toFunc(type) === expr.type) type = expr.type;

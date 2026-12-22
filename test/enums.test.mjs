@@ -186,3 +186,22 @@ test('enum forms that would not behave as in Node.js are refused', async t => {
     ['a local enum read before its declaration', 'export function f(): string { const g = (): string => String(E.A); enum E { A } return g(); }', /used before its declaration/u],
   ]);
 });
+
+// The value a `never` check receives at run time: a number no member has, or a string a cast let in.
+test('exhaustiveness checks with never receive the value that reaches them', async t => {
+  await compareStrings(t, `
+enum E { A, B }
+function assertNever(value: never): never { throw new Error('Unhandled: ' + JSON.stringify(value)); }
+function fail(value: never): never { throw new Error('unexpected ' + String(value)); }
+function name(e: E): string { if (e === E.A) return 'a'; else if (e === E.B) return 'b'; else return assertNever(e); }
+function checked(e: E): string { switch (e) { case E.A: return 'A'; case E.B: return 'B'; default: { const rest: never = e; throw new Error('bad ' + String(rest)); } } }
+function lit(e: 'x' | 'y'): string { switch (e) { case 'x': return '1'; case 'y': return '2'; default: fail(e); } return 'no'; }
+export function run(): string {
+  let out = name(E.B) + checked(E.A) + lit('y');
+  try { name(7 as E); } catch (x) { out += (x as Error).message; }
+  try { checked(5 as E); } catch (x) { out += (x as Error).message; }
+  try { lit('z' as 'x'); } catch (x) { out += (x as Error).message; }
+  return out;
+}
+`, ['run']);
+});
