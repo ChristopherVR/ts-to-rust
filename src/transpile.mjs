@@ -29706,35 +29706,49 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       currentFunction = initializer;
       const locals = new Map();
       const settled = settleLogical(initializer, locals);
-      const value = coerce(expression(initializer, locals), binding.type, initializer);
+      const value = coerce(owned(expression(initializer, locals), initializer), binding.type, initializer);
       return block([...settled, set(binding, value)]);
     };
     // State declared without a value, whose type has no `undefined`: a top-level assignment
     // gives it its first one.
     const unset = new Set([...load.deferred.values()].filter(binding => binding.awaitsSet));
+    // Static fields without a value, which a static block assigns first.
+    for (const [declaration, field] of load.deferred) {
+      if (ts.isPropertyDeclaration(declaration) && !declaration.initializer && !definedOf(field.type)) unset.add(field);
+    }
+    // The unset binding `node` names, if it names one.
+    const unsetAt = node => {
+      if (ts.isIdentifier(node)) return unset.has(symbols.get(targetSymbol(node))) ? symbols.get(targetSymbol(node)) : undefined;
+      if (!ts.isPropertyAccessExpression(node)) return undefined;
+      const field = load.deferred.get(checker.getSymbolAtLocation(node.name)?.valueDeclaration);
+      return unset.has(field) ? field : undefined;
+    };
     const checkUnset = node => {
       if (!unset.size) return;
       (function scan(child) {
         if (ts.isFunctionLike(child)) return;
-        if (ts.isIdentifier(child) && unset.has(symbols.get(targetSymbol(child)))) {
-          fail(child, 'the first top-level use of a module let without a value whose type excludes undefined must assign it (name = value;)');
+        if (unsetAt(child)) {
+          fail(child, 'the first use of a module let or static field without a value, whose type excludes undefined, must assign it '
+            + 'in a top-level statement or static block (name = value;)');
         }
         ts.forEachChild(child, scan);
       })(node);
     };
+    // `name = value;` giving an unset binding its value.
+    const initialAssignment = node => {
+      const assignment = ts.isExpressionStatement(node) && stripParens(node.expression);
+      if (!assignment || !ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== K.EqualsToken) return undefined;
+      const binding = unsetAt(assignment.left);
+      if (!binding) return undefined;
+      checkUnset(assignment.right);
+      unset.delete(binding);
+      return assign(binding, assignment.right);
+    };
     const body = load.body({
       diverges: statements => statements.some(divergesIr),
       statement(node) {
-        const assignment = ts.isExpressionStatement(node) && stripParens(node.expression);
-        if (assignment && ts.isBinaryExpression(assignment) && assignment.operatorToken.kind === K.EqualsToken
-            && ts.isIdentifier(assignment.left)) {
-          const binding = symbols.get(targetSymbol(assignment.left));
-          if (binding && unset.has(binding)) {
-            checkUnset(assignment.right);
-            unset.delete(binding);
-            return assign(binding, assignment.right);
-          }
-        }
+        const first = initialAssignment(node);
+        if (first) return first;
         checkUnset(node);
         currentFunction = node;
         return block(lowerList([node], new Map(), 'void', false));
@@ -29759,21 +29773,41 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         statements.push(...destructure(declaration.name, { type: input.type, ir: { kind: 'variable', name: temp } }, undefined, locals));
         for (const name of names) {
           const binding = load.deferred.get(name);
-          if (binding) statements.push(set(binding, coerce(expression(name, locals), binding.type, name)));
+          if (!binding) continue;
+          // The local is a temporary: a collection moves into the module binding.
+          const read = expression(name, locals);
+          const value = read.ir.kind === 'variable' && isCollection(read.type) ? { type: read.type, ir: { kind: 'move', name: read.ir.name } } : read;
+          statements.push(set(binding, coerce(value, binding.type, name)));
         }
         return block(statements);
       },
       member(node, member) {
         if (ts.isClassStaticBlockDeclaration(member)) {
-          checkUnset(member.body);
-          currentFunction = member;
-          return block(lowerList(member.body.statements, new Map(), 'void', false));
+          const statements = [];
+          const locals = new Map();
+          const rest = [];
+          const flush = () => {
+            if (!rest.length) return;
+            checkUnset(ts.factory.createBlock(rest));
+            currentFunction = member;
+            statements.push(...lowerList(rest.splice(0), locals, 'void', false));
+          };
+          for (const statement of member.body.statements) {
+            const target = ts.isExpressionStatement(statement) && ts.isBinaryExpression(statement.expression) && unsetAt(statement.expression.left);
+            if (!target) {
+              rest.push(statement);
+              continue;
+            }
+            flush();
+            statements.push(...initialAssignment(statement));
+          }
+          flush();
+          return block(statements);
         }
         const field = load.deferred.get(member);
         if (!field) return [];
         if (member.initializer) return assign(field, member.initializer);
-        if (!definedOf(field.type)) fail(member, 'a static field needs an initializer');
-        return [set(field, { kind: 'undefined', type: field.type })];
+        return definedOf(field.type) ? [set(field, { kind: 'undefined', type: field.type })] : [];
       },
       exportDefault(statement) {
         const binding = load.deferred.get(statement);
@@ -29782,7 +29816,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
     if (unset.size) {
       const [binding] = unset;
-      fail(binding.declaration, 'a module let without a value whose type excludes undefined must be assigned by a top-level statement (name = value;)');
+      fail(binding.declaration ?? source, 'a module let or static field without a value, whose type excludes undefined, must be assigned '
+        + 'by a top-level statement or static block (name = value;)');
     }
     emitFunction(LOAD, [], 'void', body);
   }
