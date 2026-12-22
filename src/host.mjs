@@ -4222,6 +4222,7 @@ export function createHost(ctx) {
     }
     if (!settled(receiver)) return false;
     if (scalar(receiver)) return node.arguments.every(scalar);
+    if (builtinError(receiver)) return name === 'toString' && !node.arguments.length;
     const type = checker.getNonNullableType(checker.getTypeAtLocation(receiver));
     const element = (checker.isArrayType(type) || checker.isTupleType(type))
       && checker.getIndexTypeOfType(type, ts.IndexKind.Number);
@@ -4234,6 +4235,14 @@ export function createHost(ctx) {
     return ['Map', 'ReadonlyMap', 'Set', 'ReadonlySet', 'WeakMap', 'WeakSet'].includes(type.symbol?.name) && ['get', 'has'].includes(name);
   }
 
+  // A value of a built-in Error type: converting it reads its name and message only (a subclass
+  // overriding toString is refused).
+  function builtinError(node) {
+    const type = checker.getTypeAtLocation(node);
+    return /^(?:Type|Range|Syntax|Reference|Eval|URI)?Error$/u.test(type.symbol?.name ?? '')
+      && Boolean(type.symbol.declarations?.every(declaration => declaration.getSourceFile().isDeclarationFile));
+  }
+
   function settled(node) {
     node = strip(node);
     if (ctx.isPure(node) || ts.isOmittedExpression(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return true;
@@ -4242,7 +4251,9 @@ export function createHost(ctx) {
       return node.properties.every(property => ts.isShorthandPropertyAssignment(property)
         || ts.isPropertyAssignment(property) && !ts.isComputedPropertyName(property.name) && settled(property.initializer));
     }
-    if (ts.isTemplateExpression(node)) return node.templateSpans.every(span => scalar(span.expression) && settled(span.expression));
+    if (ts.isTemplateExpression(node)) {
+      return node.templateSpans.every(span => (scalar(span.expression) || builtinError(span.expression)) && settled(span.expression));
+    }
     if (ts.isConditionalExpression(node)) return [node.condition, node.whenTrue, node.whenFalse].every(settled);
     if (ts.isBinaryExpression(node)) return !ts.isAssignmentOperator(node.operatorToken.kind) && settled(node.left) && settled(node.right);
     if (ts.isPrefixUnaryExpression(node)) {
@@ -4265,7 +4276,7 @@ export function createHost(ctx) {
       const primitive = argument => !(checker.getTypeAtLocation(argument).flags & (ts.TypeFlags.Object | ts.TypeFlags.NonPrimitive | ts.TypeFlags.Any | ts.TypeFlags.Unknown));
       const converts = ['String', 'Number', 'Boolean', 'BigInt', 'Symbol', 'Date'].includes(callee.text);
       return known && (node.arguments ?? []).every(argument => !ts.isSpreadElement(argument) && settled(argument)
-        && (!converts || primitive(argument)));
+        && (!converts || primitive(argument) || callee.text === 'String' && builtinError(argument)));
     }
     return false;
   }

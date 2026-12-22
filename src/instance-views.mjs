@@ -71,30 +71,35 @@ export function createInstanceViews(ctx) {
     const method = callee.name.text;
     if (!['keys', 'values', 'entries', 'hasOwn'].includes(method)
         || node.arguments.length !== (method === 'hasOwn' ? 2 : 1) || node.arguments.some(ts.isSpreadElement)) return undefined;
+    return view(method, node.arguments, node, locals);
+  }
+
+  // The same of `args`, the arguments of such a call (or of `hasOwnProperty.call`).
+  function view(method, args, node, locals) {
     // The argument's type, narrowed: a class instance or an Error.
-    const stated = checker.getTypeAtLocation(node.arguments[0]);
+    const stated = checker.getTypeAtLocation(args[0]);
     if (stated.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return undefined;
     const compiled = ctx.valueType(stated);
     if (compiled !== 'error' && !(classOf(compiled) && ctx.classInstance(checker.getNonNullableType(stated)))) return undefined;
     if (compiled === 'error' && !errorClasses().length) {
       // A built-in Error: the dynamic value it reads as has its own properties.
-      const value = ctx.expression(node.arguments[0], locals);
+      const value = ctx.expression(args[0], locals);
       if (value.type !== 'error' && value.type !== 'dyn') return undefined;
       const data = value.type === 'dyn' ? value.ir : { kind: 'errorpart', value: value.ir, part: 'data' };
       if (method === 'hasOwn') {
-        const key = ctx.expression(node.arguments[1], locals);
+        const key = ctx.expression(args[1], locals);
         if (key.type !== 'text') return undefined;
         return { type: 'bool', ir: { kind: 'dyn', op: 'hasown', args: [data, key.ir] } };
       }
       return method === 'keys' ? { type: 'array<text>', ir: { kind: 'dyn', op: 'keys', args: [data] } }
         : { type: 'dyn', ir: { kind: 'dyn', op: method, args: [data] } };
     }
-    const input = asError(ctx.expression(node.arguments[0], locals), node.arguments[0]);
+    const input = asError(ctx.expression(args[0], locals), args[0]);
     const errors = input.type === 'error';
     const classes = errors ? errorClasses() : variants(input.type, stated);
     if (!classes?.length) return undefined;
     if (method === 'hasOwn') {
-      const key = ctx.expression(node.arguments[1], locals);
+      const key = ctx.expression(args[1], locals);
       if (key.type !== 'text') fail(node, 'Object.hasOwn of a class instance needs a string key');
       const name = helper(`has:${errors}:${classes.map(info => info.name)}`, { kind: 'has', classes, errors, node });
       return { type: 'bool', ir: { kind: 'call', name, args: [input.ir, key.ir] } };
@@ -125,6 +130,10 @@ export function createInstanceViews(ctx) {
     'valueOf', '__proto__', '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__'];
   function has(node, key, object) {
     if (key.type !== 'text') return undefined;
+    // A built-in Error held by a module binding: the dynamic value it reads as.
+    if (object.type === 'error' && object.ir.kind === 'variable' && !errorClasses().length) {
+      return { type: 'bool', ir: { kind: 'dyn', op: 'has', args: [{ kind: 'errorpart', value: object.ir, part: 'data' }, key.ir] } };
+    }
     const classes = variants(object.type, checker.getTypeAtLocation(node.right));
     if (!classes) return undefined;
     const name = helper(`in:${classes.map(info => info.name)}`, { kind: 'in', classes, errors: false, node });
@@ -380,5 +389,5 @@ export function createInstanceViews(ctx) {
     return any;
   }
 
-  return { call, has, asError, jsonShape, emit };
+  return { call, view, has, asError, jsonShape, emit };
 }

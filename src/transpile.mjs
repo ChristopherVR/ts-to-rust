@@ -10160,7 +10160,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: 'bool', ir: { kind: 'bind', name, value: left.ir, then: { kind: 'maphas',
           input: readShared(right, node.right).ir, key: { kind: 'variable', name } } } };
       }
-      const held = operator === K.InKeyword && classOf(definedOf(right.type) ?? right.type) === undefined ? undefined
+      const held = operator === K.InKeyword && right.type !== 'error' && classOf(definedOf(right.type) ?? right.type) === undefined ? undefined
         : operator === K.InKeyword && (memberIn(node, right) || instanceViews.has(node, left, right));
       if (held) return held;
       fail(node, 'unsupported binary operator: ' + node.operatorToken.getText());
@@ -10647,6 +10647,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (mathMethods.has(method) && args.length === 1 || extrema.has(method) || method === 'hypot'
           || method === 'random' && !args.length || binaryMathMethods.has(method) && args.length === 2) {
         return mathCall(method, node, args);
+      }
+      // `error.toString()` is `String(error)`.
+      if (ts.isPropertyAccessExpression(target) && target.name.text === 'toString' && !args.length && !q(node) && !q(target)
+          && valueType(typeAt(target.expression)) === 'error') {
+        const value = expression(target.expression, locals);
+        if (value.type === 'error') return { type: 'text', ir: toText(value, target.expression) };
       }
       const fallback = fallbackCall(node, locals);
       if (fallback) return fallback;
@@ -11900,6 +11906,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || !ts.isIdentifier(proto.expression) || proto.expression.text !== 'Object' || !builtin(proto.expression)) return undefined;
     if (node.arguments.length !== 2 || node.arguments.some(ts.isSpreadElement)) fail(node, 'hasOwnProperty.call takes an object and a key');
     const [objectNode, keyNode] = node.arguments;
+    const viewed = instanceViews.view('hasOwn', node.arguments, node, locals);
+    if (viewed) return viewed;
     let object = expression(objectNode, locals);
     const key = expression(keyNode, locals);
     if (key.type === 'symbol' && symbolDictionary(objectNode)) {
