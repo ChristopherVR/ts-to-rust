@@ -330,3 +330,16 @@ test('a BigInt array alias that changes the array shares it', async t => {
 export function big(): string { const a = new BigInt64Array(2); const b = a; b[0] = 1n; return a.join(); }
 `);
 });
+
+test('a view outlives the reassignment of the array it views', async t => {
+  await matchesNode(t, `
+export function f(): string { let a = new Uint8Array(4); const w = a.subarray(1); a = new Uint8Array(2); return w.length + ':' + a.length; }
+export function g(): string { let a = new Uint8Array([1, 2, 3, 4]); const w = a.subarray(1); w[0] = 9; const old = a; a = new Uint8Array(2); a[0] = 7; w[1] = 8; return w.join() + '|' + a.join() + '|' + old.join(); }
+`);
+});
+
+test('a subarray of bytes the program shares and writes shows the writes', async t => {
+  await matchesNode(t, `
+export function f(): number { const a = new Uint8Array(3); const b = a; b[0] = 1; const v = a.subarray(1); a[1] = 5; return v[0]!; }
+`);
+});
