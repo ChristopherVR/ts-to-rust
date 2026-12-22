@@ -68,3 +68,13 @@ function* rows(): Generator<number> { for (const x of table) yield x; }
 export function moduleState(): string { let out = ''; for (const v of rows()) { out += v; if (table.length < 4) table.push(v * 10); } return out; }
 `, ['tree', 'live', 'removed', 'replaced', 'registry', 'queue', 'moduleState']);
 });
+
+// A generator function sharing a collection it captures sees it change.
+test('a generator reads a captured collection that changes', async t => {
+  await compareAwaited(t, `
+export function pushed(): string { const xs = [1]; function* g(): Generator<number> { for (const x of xs) yield x; } const it = g(); xs.push(2); return [...it].join(); }
+function make(xs: number[]): Generator<number> { function* g(): Generator<number> { for (const x of xs) yield x * 10; } return g(); }
+export function parameter(): string { const xs = [1]; const it = make(xs); xs.push(2); return [...it].join(); }
+export function keyed(): string { const m = new Map<string, number>(); function* g() { for (const [k, v] of m) yield k + v; } const it = g(); m.set('a', 1); return [...it].join(); }
+`, ['pushed', 'parameter', 'keyed']);
+});

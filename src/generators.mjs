@@ -571,12 +571,19 @@ export function createGeneratorLowering(ctx) {
           const changed = ctx.sharedHandle(local.type) ? assignedWithin(ctx.currentFunction(), symbol, ctx.referenced)
             : changes(symbol, local);
           if (changed && !(madeInIteration(symbol, fnNode) && constantPerIteration(symbol, ctx.referenced))) {
-            fail(node, `a generator cannot capture ${node.text}, which changes (JavaScript would share the variable)`);
+            // A collection changed in place is shared as a handle.
+            const kind = ctx.shareableKind(local.type);
+            const message = `a generator cannot capture ${node.text}, which changes (JavaScript would share the variable)`;
+            if (kind && !assignedWithin(ctx.currentFunction(), symbol, ctx.referenced)) ctx.failShared(node, kind, message);
+            fail(node, message);
           }
           const declaration = symbol.valueDeclaration;
-          if ((ctx.isComposite(local.type) || ctx.hasFn(local.type)) && declaration && ts.isParameter(declaration)
-              && declaration.parent === fn && mayOutlive(fn)) {
-            fail(node, `a generator cannot capture the parameter ${node.text}: its caller may change it later`);
+          if ((ctx.isComposite(local.type) || ctx.hasFn(local.type)) && !ctx.sharedHandle(local.type) && declaration
+              && ts.isParameter(declaration) && declaration.parent === fn && mayOutlive(fn)) {
+            const kind = ctx.shareableKind(local.type);
+            const message = `a generator cannot capture the parameter ${node.text}: its caller may change it later`;
+            if (kind) ctx.failShared(node, kind, message);
+            fail(node, message);
           }
         }
       }
