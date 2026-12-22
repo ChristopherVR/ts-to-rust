@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { insideDirectory, selectExport } from './package-resolution.mjs';
 import { esmToCommonJs } from './js-esm.mjs';
+import { accessorNames, rewriteClassDeclarations, usesForIn } from './js-classes.mjs';
 
 const packageName = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/u;
 const requireConditions = new Set(['require', 'node', 'node-addons']);
@@ -199,6 +200,10 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
   const packages = new Map([[folder, name]]);
   const modules = new Map();
   let usesBuffer = false;
+  let classFiles = false;
+  const instanceFields = [];
+  const accessors = new Set();
+  let forIn;
   // `bound`: the directory package lookups stay inside (none for the compiler's own packages).
   const pending = [{ file: entry, folder, name, bound: projectRoot }];
   // The module a specifier of the ES module at `from` loads, described for the rewrite (and
@@ -258,8 +263,13 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
       });
     }
     const unwrapped = esm ? undefined : unwrapModule(ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
-    const declared = functionVars(ts.createSourceFile(file, unwrapped ?? commonJs, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
-    const text = declared?.text ?? unwrapped ?? commonJs;
+    // Classes are read as constructor functions (src/js-classes.mjs).
+    const classes = rewriteClassDeclarations(file, ts.createSourceFile(file, unwrapped ?? commonJs, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS), instanceFields);
+    accessorNames(ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS), accessors);
+    classFiles ||= classes !== undefined;
+    forIn ??= usesForIn(ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS)) ? file : undefined;
+    const declared = functionVars(ts.createSourceFile(file, classes ?? unwrapped ?? commonJs, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
+    const text = declared?.text ?? classes ?? unwrapped ?? commonJs;
     usesBuffer ||= /\bBuffer\b/u.test(text);
     const source = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
     const requires = new Map();
@@ -325,6 +335,13 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
       ...(declared ? { functionVars: declared.positions } : {}) });
   }
   checkModuleGraph(name, modules);
+  const shadowing = instanceFields.find(field => accessors.has(field.name));
+  if (shadowing) {
+    throw packageError(name, `the class field ${shadowing.name} at ${shadowing.at} has the name of an accessor of the package, which is unsupported`);
+  }
+  if (classFiles && forIn) {
+    throw packageError(name, `for...in in ${forIn} is unsupported in a package with classes (it would list their prototype methods)`);
+  }
   usesBuffer ||= Boolean(types && /\bBuffer\b/u.test(readFileSync(types, 'utf8')));
   return { name, folder, entry, types: types && realpathSync.native(types), modules, packages, usesBuffer };
 }

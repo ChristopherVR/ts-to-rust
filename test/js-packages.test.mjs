@@ -6980,3 +6980,85 @@ test('a package keeps an environment variable it read while loading in a constan
   'index.js': "const mode = process.env.TSR_TEST_UNSET_MODE; exports.f = function f(n) { return n + ':' + (mode === 'production'); };",
 } }], `import { f } from 'kit';
 export function main(): string { return f(1); }`, ['--compile-package', 'kit']));
+
+// Classes of a package are read as constructor functions (src/js-classes.mjs).
+const classKit = (source, types, extra = {}) => ({ kit: {
+  'package.json': JSON.stringify({ name: 'kit', version: '1.0.0', main: 'index.js', types: 'index.d.ts', ...extra }),
+  'index.d.ts': types, 'index.js': source,
+} });
+
+test('class declarations in a package keep their fields, accessors, statics and inheritance', t => matchesNode(t, [classKit(`class A {
+  count = 0;
+  static made = 0;
+  constructor(x) {
+    this.x = x;
+    A.made++;
+  }
+  get() { this.count++; return this.x + this.count; }
+  get twice() { return this.x * 2; }
+  set twice(v) { this.x = v / 2; }
+  static make(n) { return new A(n); }
+}
+class B extends A {
+  y = 2;
+  constructor(x) {
+    super(x);
+    this.y = this.y + x;
+  }
+  get() { return this.x + this.y; }
+}
+class C extends B {}
+exports.f = function f(n) {
+  const a = A.make(n); const b = new B(n); const c = new C(n + 1);
+  a.twice = 10;
+  return [a.get(), a.twice, b.get(), c.get(), A.made, c instanceof A, b instanceof C].join();
+};
+`, 'export function f(n: number): string;')], `import { f } from 'kit';
+export function main(): string { return f(1) + ' ' + f(4); }`, ['--compile-package', 'kit']));
+
+test('exported classes of an ES module package', t => matchesNode(t, [classKit(`export class Counter {
+  constructor(start) { this.value = start; }
+  bump() { return ++this.value; }
+  static zero() { return new Counter(0); }
+}
+export default class Box {
+  static label = 'box';
+  constructor(v) { this.v = v; }
+  show() { return '[' + this.v + ']'; }
+}
+`, `export declare class Counter { constructor(start: number); value: number; bump(): number; static zero(): Counter; }
+declare class Box { static label: string; v: string; constructor(v: string); show(): string; }
+export default Box;`, { type: 'module' })], `import Box, { Counter } from 'kit';
+export function main(): string {
+  const counter = new Counter(5);
+  counter.bump();
+  const box = new Box('a');
+  return counter.bump() + ':' + counter.value + ':' + Counter.zero().value + box.show() + Box.label;
+}`, ['--compile-package', 'kit']));
+
+test('classes a constructor function cannot reproduce fail closed', async t => {
+  const cases = [
+    ['a call without new', 'class A {}\nexports.f = function f(n) { A(); return n; };', /calling the class A without new/u],
+    ['super.method', 'class A { m() { return 1; } }\nclass B extends A { m() { return super.m() + 1; } }\nexports.f = function f(n) { return new B().m(); };',
+      /super\.member is unsupported/u],
+    ['a static read through a subclass', 'class A { static s() { return 1; } }\nclass B extends A {}\nexports.f = function f(n) { return B.s(); };',
+      /static member through the subclass B/u],
+    ['a field with the name of an accessor', 'class A { set x(v) { this.y = v; } }\nclass B extends A { x = 1; }\nexports.f = function f(n) { return new B().x; };',
+      /class field x .* has the name of an accessor/u],
+    ['for...in', 'class A { m() {} }\nexports.f = function f(n) { var s = 0; for (var k in new A()) s++; return s; };', /for\.\.\.in in .* is unsupported in a package with classes/u],
+    ['use before the declaration', 'var a = new A();\nclass A {}\nexports.f = function f(n) { return n; };', /class A is used before its declaration/u],
+    ['extending a built-in', 'class E extends Error {}\nexports.f = function f(n) { return n; };', /extending Error, which is not a constructor of the package/u],
+    ['a private member', 'class A { #x = 1; get() { return this.#x; } }\nexports.f = function f(n) { return new A().get(); };',
+      /computed and private class members are unsupported/u],
+    ['a generator method', 'class A { *m() { yield 1; } }\nexports.f = function f(n) { return n; };', /generator, accessor and decorated class members/u],
+  ];
+  for (const [label, source, expected] of cases) {
+    await t.test(label, child => {
+      const { write, compile } = workspace(child, [classKit(source, 'export declare function f(n: number): number;')]);
+      write('entry.ts', "import { f } from 'kit';\nexport function main(): number { return f(1); }");
+      const result = compile('--compile-package', 'kit');
+      assert.notEqual(result.status, 0, 'expected a conversion error');
+      assert.match(result.stderr, expected);
+    });
+  }
+});
