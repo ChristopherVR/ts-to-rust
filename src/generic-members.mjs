@@ -22,6 +22,9 @@ import { applyEdits } from './source-edits.mjs';
 const K = ts.SyntaxKind;
 const LIMIT = 16;
 
+// A member's name as written, for a run-time message naming it.
+export const writtenMemberNames = text => text.replace(/_tsrv\d+/gu, '');
+
 export function rewriteGenericMembers(program, entry, host, errorsOf) {
   const checker = program.getTypeChecker();
   const files = [...projectModules(program, checker, program.getSourceFile(entry.fileName))];
@@ -262,7 +265,7 @@ export function rewriteGenericMembers(program, entry, host, errorsOf) {
   }
 
   const nameFor = (family, list) => family.variants.size === 1 ? family.name
-    : `${family.name}_tsr${family.variants.get(key(list)).index}`;
+    : `${family.name}_tsrv${family.variants.get(key(list)).index}`;
   for (const family of families) for (const call of family.calls) call.family = family;
   const calls = () => families.filter(family => !family.broken).flatMap(family => family.calls);
 

@@ -86,3 +86,15 @@ test('a recursive interface of methods whose values are compared keeps its refus
 class Leaf implements Node { self(): Node { return this; } }
 export function f(): string { const a = new Leaf(); return String(a.self() === a.self()); }`, /its objects are compared/u],
 ]));
+
+test('a run-time error names a generic member as written', t => compareStrings(t, `
+interface V<R> { n(): R }
+interface E { accept<R>(v: V<R>): R }
+class Q implements E { accept<R>(v: V<R>): R { return v.n(); } }
+export function demo(): string {
+  const list: E[] = [];
+  const ok: E = new Q();
+  const a = String(ok.accept({ n: () => 1 })) + ok.accept({ n: () => 'x' });
+  try { return String(list[0]!.accept({ n: () => 2 })) + a; } catch (e) { return (e as Error).message + a; }
+}
+`, ['demo']));

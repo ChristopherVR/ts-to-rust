@@ -29,7 +29,7 @@ import { assignedWithin, constantPerIteration, iterationCells, madeInIteration, 
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteDestructuring } from './destructuring-forms.mjs';
-import { rewriteGenericMembers } from './generic-members.mjs';
+import { rewriteGenericMembers, writtenMemberNames } from './generic-members.mjs';
 import { rewriteGenericAliases } from './generic-aliases.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
@@ -3183,7 +3183,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     while (ts.isParenthesizedExpression(write)) write = write.parent;
     const sets = ts.getAssignmentTargetKind(target) === 1
       && !(ts.isBinaryExpression(write) && stripParens(write.left) === target && write.operatorToken.kind !== K.EqualsToken);
-    const text = sets ? `Cannot set properties of ${empty} (setting '${name}')` : `Cannot read properties of ${empty} (reading '${name}')`;
+    const text = writtenMemberNames(sets ? `Cannot set properties of ${empty} (setting '${name}')`
+      : `Cannot read properties of ${empty} (reading '${name}')`);
     const error = { kind: 'newerror', name: 'TypeError',
       message: { kind: 'textliteral', units: Array.from(text, char => char.charCodeAt(0)) } };
     const value = locals && assignedValue(node);
@@ -12025,7 +12026,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // called throws a TypeError, as in JavaScript.
       const lookup = !calleeName && callee.ir.kind === 'unwrap';
       const call = { kind: 'callfunc', callee: lookup ? callee.ir.value : calleeIr,
-        ...(lookup || narrowed ? { missing: originalCalleeText(node) + ' is not a function' } : {}),
+        ...(lookup || narrowed ? { missing: writtenMemberNames(originalCalleeText(node)) + ' is not a function' } : {}),
         args: [...args.map((arg, index) => owned.params[index].startsWith('mut<')
           ? lentArgument(node, index, owned.params[index].slice(4, -1), locals)
           : coerce(arg, owned.params[index], arg.node ?? node.arguments[index])), ...missing] };
