@@ -27425,7 +27425,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (hasReturn && allFresh) return;
         }
       }
-      const readSym = ts.isIdentifier(read) ? referenced(read) : undefined;
+      // `xs.sort()`, `reverse()`, `fill()` and `copyWithin()` return `xs` itself.
+      let itself = stripAssertions(read);
+      while (ts.isCallExpression(itself) && ts.isPropertyAccessExpression(stripParens(itself.expression))
+          && ['sort', 'reverse', 'fill', 'copyWithin'].includes(stripParens(itself.expression).name.text)) {
+        itself = stripAssertions(stripParens(itself.expression).expression);
+      }
+      const readSym = ts.isIdentifier(itself) ? referenced(itself) : undefined;
       const classTypeName = classType(member.class);
       const hasModuleStateOf = [...symbols.values()].some(binding => binding.state && binding.type === classTypeName);
       const isFreshLocal = sym => {

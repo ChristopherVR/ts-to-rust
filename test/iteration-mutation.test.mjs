@@ -94,3 +94,33 @@ export function entries(): string {
 export function alias(): string { const m = new Map<string, number>([["a", 1]]); const n = m; const log: string[] = []; for (const e of m) { log.push(e[0]); if (m.size < 4) n.set(e[0] + "x", 1); } return log.join(); }
 `, ['map', 'entries', 'alias']);
 });
+
+test('a loop over sort, reverse or fill of an array its body changes reads the array itself', async t => {
+  await compareStrings(t, `
+export function reversed(): string {
+  const x = [3, 1, 2];
+  let out = '';
+  for (const v of x.reverse()) { out += v; if (x.length < 5) x.push(v); }
+  return out + x.join();
+}
+export function sorted(): string {
+  const x = [3, 1, 2];
+  let out = '';
+  for (const v of (x.sort().reverse())) { out += v; if (x.length < 5) x.push(v); }
+  return out + x.join();
+}
+export function filled(): string {
+  const x = [3, 1, 2];
+  let out = '';
+  for (const v of x.fill(0, 2)) { out += v; if (x.length < 5) x.push(v + 1); }
+  return out + x.join();
+}
+export function callbacks(): string {
+  const x = [3, 1, 2];
+  let out = '';
+  x.reverse().forEach(v => { out += v; if (x.length < 5) x.push(v); });
+  const kept = x.sort().filter(v => { x[0] = x[0]! + 1; return v > 1; }).join();
+  return out + kept + x.join();
+}
+`, ['reversed', 'sorted', 'filled', 'callbacks']);
+});
