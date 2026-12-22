@@ -466,3 +466,29 @@ class AppError extends Error {
 }
 export function main(): string { return new AppError('x').message; }
 `, /ErrorOptions can only be passed on/u]]));
+
+test('the cause and errors an error was made with are its own properties', async t => {
+  await compareStrings(t, `
+export function given(): string {
+  const e = new Error('x', { cause: undefined });
+  const f = new Error('y');
+  const g = (c?: Error): string => { const made = new Error('x', { cause: c }); return String('cause' in made) + Object.hasOwn(made, 'cause'); };
+  return [String('cause' in e), Object.hasOwn(e, 'cause'), 'cause' in f, Object.hasOwn(f, 'cause'), g(), g(new Error('q'))].join();
+}
+function read(cause: unknown): string {
+  let out = '';
+  try { throw new Error('x', { cause }); } catch (e: any) {
+    for (const k of ['cause', 'errors', 'name', 'zz']) out += String(k in e) + Object.hasOwn(e, k) + String(e[k]) + ';';
+  }
+  return out;
+}
+export function dynamic(): string {
+  return [read(undefined), read(null), read(1), read('s'), read(new TypeError('in'))].join('|');
+}
+export function aggregate(): string {
+  try { throw new AggregateError([new Error('q')], 'm'); } catch (e: any) {
+    return String('errors' in e) + Object.hasOwn(e, 'errors') + e.errors.length + ('cause' in e);
+  }
+}
+`, ['given', 'dynamic', 'aggregate']);
+});

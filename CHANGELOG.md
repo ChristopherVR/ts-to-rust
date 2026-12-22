@@ -840,6 +840,8 @@ Host APIs:
 - Errors print with `console.log`, `console.error`, `util.inspect` and `util.format` as in Node.js,
   with their properties, causes and `AggregateError` errors; the stack frames are one
   `at <compiled>` line. `error.stack` can be read, stored and assigned.
+- Fixed: `'cause' in error`, `Object.hasOwn(error, 'cause')` (and `errors`) were `false`, and a computed
+  read of `cause` of a caught `any` was `undefined`.
 - Caught values can be kept as `unknown` (for example `{ error }`) where thrown objects have no
   properties of their own, and `Error` subclasses and functions can pass `options?: ErrorOptions` on
   to `super`.

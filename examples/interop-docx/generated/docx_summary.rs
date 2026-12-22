@@ -40571,6 +40571,11 @@ pub mod __tsr_dyn {
         }
     }
 
+    /// Whether `key` is the `cause` or `errors` property the constructor of the error defined.
+    fn constructor_property(reason: &Thrown, key: &[u16]) -> bool {
+        is(key, "cause") && reason.cause.is_some() || is(key, "errors") && reason.errors.is_some()
+    }
+
     /// A Node.js error's own property value (`error.code`, `error.errno`, ...).
     fn reason_property(property: &super::__tsr_error::Property) -> Value {
         use super::__tsr_error::Property;
@@ -40962,6 +40967,9 @@ pub mod __tsr_dyn {
                         if is(key, "code") && reason.is_dom_exception() { return Ok(Self::Number(reason.dom_code())); }
                         if let Some(value) = added_property(reason, key) { return Ok(value); }
                         if let Some(property) = reason.own_property(key) { return Ok(reason_property(property)); }
+                        if is(key, "cause") && let Some(cause) = &reason.cause { return Ok(reason_value(cause)); }
+                        // A new array for every read would not be the one `error.errors` is.
+                        if is(key, "errors") && reason.errors.is_some() { unsupported("reading the property", key); }
                         if is(key, "stack") && reason.is_builtin() { return Ok(Self::Text(reason.stack())); }
                         // An object of a class extending Error keeps its own stack; an error's
                         // constructor is only read for its name.
@@ -41140,6 +41148,7 @@ pub mod __tsr_dyn {
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
                 Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
+                    || constructor_property(reason, key)
                     || is(key, "code") && reason.is_dom_exception() || reason.own_property(key).is_some()
                     || added_property(reason, key).is_some(),
                 _ => {
@@ -41173,7 +41182,7 @@ pub mod __tsr_dyn {
                     }
                 }
                 Self::Text(text) => self.text_own(text, key),
-                Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack")
+                Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack") || constructor_property(reason, key)
                     || is(key, "message") && !reason.is_dom_exception() && !reason.message.is_empty()
                     || reason.own_property(key).is_some() || added_property(reason, key).is_some()),
                 Self::Function(row) => {
