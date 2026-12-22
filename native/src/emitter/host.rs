@@ -435,6 +435,7 @@ const CONSOLE: &str = "__tsr_host_console";
 const PATH: &str = "__tsr_host_path";
 const LOCALTIME: &str = "__tsr_host_localtime";
 const LOCALE: &str = "__tsr_host_locale";
+const CASE: &str = "__tsr_host_case";
 const INTL: &str = "__tsr_host_intl";
 pub(super) const ICU: &str = "__tsr_host_icu";
 const PROCESS: &str = "__tsr_host_process";
@@ -611,6 +612,16 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
                 r#"wasm32:wasm-bindgen = "=0.2.130""#,
             ],
         )],
+    ),
+    // toLocaleUpperCase / toLocaleLowerCase with the rules of the locale's language.
+    (
+        CASE,
+        concat!(
+            include_str!("../host/case.rs"),
+            "\n",
+            include_str!("../host/case_data.rs")
+        ),
+        &[],
     ),
     // Intl.NumberFormat and Intl.PluralRules with specs resolved at conversion (src/intl.mjs).
     (INTL, include_str!("../host/intl.rs"), &[]),
@@ -1654,6 +1665,42 @@ const OPS: &[Op] = &[
     ),
     op!("os.arch", OS, "arch", None, [], Returns::Type(text), false),
     op!("os.eol", OS, "eol", None, [], Returns::Type(text), false),
+    op!(
+        "case.map",
+        CASE,
+        "locale_case",
+        Some("host_case"),
+        [Text, Text, Bool],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "case.mapList",
+        CASE,
+        "locale_case_list",
+        Some("host_case"),
+        [Text, Value(texts), Text, Bool],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "case.problem",
+        CASE,
+        "tag_problem",
+        Some("host_case"),
+        [Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "case.problems",
+        CASE,
+        "tags_problem",
+        Some("host_case"),
+        [Value(texts)],
+        Returns::Type(text),
+        false
+    ),
     op!(
         "locale.default",
         LOCALE,
@@ -6592,6 +6639,7 @@ impl Emitter<'_> {
                 "host_zlib_inflate_callback" => {
                     self.require_helpers(&["host_zlib_inflate", "host_zlib_callback"]);
                 }
+                "host_case" => self.require_helpers(&["change_case", "text_vec"]),
                 "host_zlib_inflater" => self.require_helpers(&["host_zlib_inflate"]),
                 "host_zlib_compress_callback" => {
                     self.require_helpers(&["host_zlib_deflate", "host_zlib_callback"]);

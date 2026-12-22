@@ -123,8 +123,6 @@ test('library gaps match JavaScript', async t => {
 
 test('library gaps that cannot be exact fail closed', async t => {
   await rejects(t, [
-    ['a Turkish locale', 'export function f(s: string): string { return s.toLocaleLowerCase("tr"); }', /"tr" locale is unsupported/u],
-    ['a locale that is not a literal', 'export function f(s: string, l: string): string { return s.toLocaleLowerCase(l); }', /string literal locale/u],
     ['a typed callback using its array', 'export function f(b: Uint8Array): boolean { return b.every((x, i) => b[i] === x); }', /cannot use the array it iterates/u],
   ]);
 });

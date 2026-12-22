@@ -29,6 +29,7 @@ import { createCatchReach, DATA as DATA_REACHES, INSTANCE as INSTANCE_REACHES, P
 import { createBufferViews, viewKindOf } from './buffer-views.mjs';
 import { streamViewKinds } from './streams.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
+import { createStringMethods } from './string-methods.mjs';
 import { IntlUnsupported, collatorSpec, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
 
 // Node.js prints an Error with its stack trace: the absolute path of the `.ts` file where it runs,
@@ -842,6 +843,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     },
     nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf,
     boxRecords: (value, node) => boxRecords(value, node) });
+  // Methods of strings beyond the text operations (src/string-methods.mjs).
+  const strings = createStringMethods({ ts, fail, textLiteral, expression: (node, locals) => expression(node, locals),
+    stripAssertions: node => stripAssertions(node), isUndefined: node => isUndefined(node),
+    toText: (value, node) => toText(value, node), tempName: prefix => '__tsr_' + prefix + chainCount++ });
   // Local arrays with holes (src/holes.mjs).
   const holes = createHoles({ checker, fail, stripParens: node => stripParens(node), elementOf, definedOf, nullishOf, optionalOf,
     arrayOf, builtin: identifier => builtin(identifier), valueType: type => valueType(type), unshared: type => unshared(type),
@@ -14167,6 +14172,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const global = ts.isIdentifier(target) && builtin(target) ? target.text
       : ts.isPropertyAccessExpression(target) && ts.isIdentifier(target.expression) && target.expression.text === 'Number'
         && builtin(target.expression) ? 'Number.' + target.name.text : undefined;
+    if (global === 'String' && !node.arguments.length) return { type: 'text', ir: textLiteral('') };
     if (ts.isPropertyAccessExpression(target) && ts.isIdentifier(target.expression) && target.expression.text === 'Object'
         && builtin(target.expression) && target.name.text === 'is') {
       // SameValue distinguishes the two zeros and equates NaNs. All other
@@ -14542,22 +14548,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: input.type, ir };
     }
     if (receiverType !== 'text') return undefined;
-    if (name === 'toLocaleLowerCase' || name === 'toLocaleUpperCase') {
-      // Locales map case alike except Turkish, Azerbaijani and Lithuanian. A literal locale of
-      // another language is the plain mapping; without one, the host's default locale decides,
-      // so text with a character those locales map differently panics (see `locale_case`).
-      const upper = name === 'toLocaleUpperCase';
-      const input = expression(target.expression, locals);
-      if (node.arguments.length > 1) fail(node, name + ' takes at most a locale');
-      const locale = node.arguments[0] && stripParens(node.arguments[0]);
-      if (locale) {
-        // Literal locales, checked with Node to map case as the plain methods do.
-        caseLocale(node, upper);
-        return { type: 'text', ir: { kind: 'textop', op: upper ? 'upper' : 'lower', input: input.ir, args: [] } };
-      }
-      if (insideCaughtBlock(node)) fail(node, name + ' without a locale (which panics on locale-dependent text) inside a try block with a catch clause is unsupported');
-      return { type: 'text', ir: { kind: 'textop', op: upper ? 'localeupper' : 'localelower', input: input.ir, args: [] } };
-    }
+    const special = strings.method(node, name, target.expression, locals);
+    if (special) return special;
+    node = strings.withoutUndefinedTail(node, name);
     const search = { includes: 'includes', startsWith: 'startswith', endsWith: 'endswith', indexOf: 'indexof' };
     const ops = { trim: ['trim', []], trimStart: ['trimstart', []], trimEnd: ['trimend', []],
       trimLeft: ['trimstart', []], trimRight: ['trimend', []],
@@ -14585,7 +14578,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return { type: 'text', ir: acc };
     }
-    if (search[name]) {
+    if (Object.hasOwn(search, name)) {
       const input = expression(target.expression, locals);
       const [needle, position] = expectTypes(args(), ['text', 'f64']);
       if (!needle) fail(node, name + ' requires a search string');
@@ -14610,7 +14603,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         : value.ir;
       return { type: 'text', ir: { kind: 'textop', op: 'normalize', input: input.ir, args: [formIr] } };
     }
-    if (ops[name]) {
+    if (Object.hasOwn(ops, name)) {
       if (name === 'split' && (!node.arguments.length || regexOf(node.arguments[0]))) return undefined;
       // With locales or options, `Intl.Collator(locales, options).compare(text, that)`.
       if (name === 'localeCompare' && node.arguments.length > 1) {
@@ -14631,40 +14624,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type, ir: { kind: 'textop', op, input: input.ir, args: values } };
     }
     return undefined;
-  }
-
-  // `toLocaleLowerCase(locales)` / `toLocaleUpperCase(locales)` with literal locales whose case
-  // mapping is the default one (Node's, checked on every code point): language-sensitive
-  // mappings (Turkish, Azerbaijani, Lithuanian, Greek uppercase) fail.
-  const localeCases = new Map();
-  let caseSample;
-  function caseLocale(node, upper) {
-    const name = upper ? 'toLocaleUpperCase' : 'toLocaleLowerCase';
-    const plain = upper ? 'toUpperCase' : 'toLowerCase';
-    const arg = node.arguments[0] && stripParens(node.arguments[0]);
-    const literal = item => item && (ts.isStringLiteral(item) || ts.isNoSubstitutionTemplateLiteral(item));
-    let requested;
-    if (literal(arg)) requested = [arg.text];
-    else if (arg && ts.isArrayLiteralExpression(arg) && arg.elements.every(literal)) requested = arg.elements.map(item => item.text);
-    else if (arg) fail(arg, `${name} needs a string literal locale (or an array of them)`);
-    let locales;
-    try {
-      locales = Intl.getCanonicalLocales(requested);
-    } catch {
-      fail(arg, `${name} of an invalid locale throws a RangeError; unsupported`);
-    }
-    if (!locales.length) fail(node, `${name} of an empty locale list uses the host's default locale; use ${plain}`);
-    const key = (upper ? 'U:' : 'L:') + locales[0];
-    if (!localeCases.has(key)) {
-      if (!caseSample) {
-        const parts = [];
-        for (let point = 0; point < 0x110000; point++) if (point < 0xD800 || point > 0xDFFF) parts.push(String.fromCodePoint(point));
-        caseSample = parts.join(' ') + ' I\u0307 i\u0307 J\u0301 j\u0307\u0301 \u012e\u0301 I\u0300 \u03ac\u0301 \u03a3 a\u03a3 a\u03a3b';
-      }
-      localeCases.set(key, upper ? caseSample.toLocaleUpperCase(locales[0]) === caseSample.toUpperCase()
-        : caseSample.toLocaleLowerCase(locales[0]) === caseSample.toLowerCase());
-    }
-    if (!localeCases.get(key)) fail(node, `${name} with the ${JSON.stringify(locales[0])} locale is unsupported: its case mapping is language-sensitive`);
   }
 
   // `WeakMap`, `WeakSet`, `WeakRef` and `FinalizationRegistry` (native/src/weak.rs): objects

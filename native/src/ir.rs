@@ -468,11 +468,6 @@ pub(crate) enum TextOp {
     TrimEnd,
     Upper,
     Lower,
-    /// `toLocaleUpperCase()` / `toLocaleLowerCase()` in the host's default locale: the plain
-    /// mapping, which every locale shares unless the text has a character that Turkish,
-    /// Azerbaijani or Lithuanian map differently (then it panics).
-    LocaleUpper,
-    LocaleLower,
     Substring,
     /// `substr(start, length)` (Annex B).
     Substr,

@@ -7903,8 +7903,6 @@ impl<'m> Emitter<'m> {
                     | T::TrimEnd
                     | T::Upper
                     | T::Lower
-                    | T::LocaleUpper
-                    | T::LocaleLower
                     | T::ParseFloat
                     | T::ToNumber
                     | T::CodePoints
@@ -8001,7 +7999,6 @@ impl<'m> Emitter<'m> {
                         &["trim", "trimmed", "text_space", "text_vec"]
                     }
                     T::Upper | T::Lower => &["change_case", "text_vec"],
-                    T::LocaleUpper | T::LocaleLower => &["locale_case", "change_case", "text_vec"],
                     T::Substring => &["substring", "text_clamped", "text_integer", "text_vec"],
                     T::Substr => &["substr", "text_integer", "text_vec"],
                     T::PadStart | T::PadEnd => &["pad", "text_integer", "text_vec"],
@@ -8072,8 +8069,6 @@ impl<'m> Emitter<'m> {
                     T::TrimEnd => (Scalar::Text, format!("trim({view}, false, true)")),
                     T::Upper => (Scalar::Text, format!("change_case({view}, true)")),
                     T::Lower => (Scalar::Text, format!("change_case({view}, false)")),
-                    T::LocaleUpper => (Scalar::Text, format!("locale_case({view}, true)")),
-                    T::LocaleLower => (Scalar::Text, format!("locale_case({view}, false)")),
                     T::Substr => (
                         Scalar::Text,
                         format!(
