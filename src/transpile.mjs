@@ -9443,6 +9443,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (logicalValue) return logicalValue;
     const updated = accessorValue(node, locals);
     if (updated) return updated;
+    // A write used as a value through a union of classes: the write of the object's own class.
+    const unionWrite = ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) ? stripParens(node.left)
+      : (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+        && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) ? stripParens(node.operand) : undefined;
+    if (unionWrite && ts.isPropertyAccessExpression(unionWrite) && !q(unionWrite) && forcedMember?.node !== unionWrite && unionMember(unionWrite)) {
+      const union = unionDispatch(node, unionWrite, locals, () => expression(node, locals));
+      if (union) return union;
+    }
     if (ts.isBinaryExpression(node) && (assignment.has(node.operatorToken.kind) || node.operatorToken.kind === K.AsteriskAsteriskEqualsToken)) {
       const left = stripParens(node.left);
       const member = ts.isPropertyAccessExpression(left) && !q(left) && memberAt(left, true);
@@ -27136,6 +27144,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const choices = unionMember(access);
     if (!choices) return undefined;
     // An object the program computes is evaluated once, into a temporary the branches read.
+    // Only reads and calls: an update evaluates its object apart from the dispatch.
+    const readsOnly = node === access || ts.isCallExpression(node) && stripParens(node.expression) === access;
+    if (!readsOnly && !isPure(access.expression)) fail(access.expression, 'a member of a union of classes needs the object held by a name');
     let object = expression(access.expression, locals);
     let bindings;
     if (!isPure(access.expression)) {

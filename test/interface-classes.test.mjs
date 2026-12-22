@@ -195,3 +195,24 @@ test('commands held by their interface, and calls through unions made for their 
   await compareStrings(t, COMMANDS, ['history']);
   await compareStrings(t, STATEMENTS, ['statements']);
 });
+
+const WRITTEN = `
+class A { n = 1; t = "a"; }
+class B { n = 10; t = "b"; }
+const all = [new A(), new B()] as (A | B)[];
+export function written(): string {
+  const u = all[1]!;
+  const a = (u.n += 2);
+  const b = u.n++;
+  const c = --u.n;
+  u.n = 7;
+  const d = u.n;
+  const e = (u.t += "!");
+  const v = all[0]!;
+  return [a, b, c, d, e, u.n, v.n++, ++v.n, v.n, (v.n **= 2)].join(" ");
+}
+`;
+
+test('writes used as values through a union of classes reach the field of its class', async t => {
+  await compareStrings(t, WRITTEN, ['written']);
+});
