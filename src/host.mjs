@@ -18,6 +18,7 @@ import { TABLE_ENCODINGS, decodingTable } from './legacy-text.mjs';
 const K = ts.SyntaxKind;
 import { BROWSER_GLOBALS, CANVAS_TYPES, createCanvas } from './canvas.mjs';
 import { isProcessListenerMethod, lowerProcessListener } from './process-events.mjs';
+import { stepOf } from './generators.mjs';
 
 // Host objects by their standard library interface, and their members (`typeof` results).
 const HOST_TYPES = new Map([
@@ -4062,6 +4063,10 @@ export function createHost(ctx) {
   };
   const consolePrimitive = type => (ctx.unionOf(type) ?? [type])
     .every(member => ['text', 'f64', 'bool', 'symbol'].includes(member));
+  const primitiveStep = type => {
+    const parts = stepOf(type);
+    return Boolean(parts) && [parts.yields, parts.returns].every(part => part === 'void' || consolePrimitive(ctx.definedOf(part) ?? part));
+  };
   function statement(node, locals) {
     node = strip(node);
     if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isPropertyAccessExpression(node.expression)) return undefined;
@@ -4142,7 +4147,9 @@ export function createHost(ctx) {
         // The console shows an object after evaluating every argument: a later one must not
         // be able to change one an earlier argument names (a new object nothing else holds
         // cannot change).
-        const fresh = [ts.isArrayLiteralExpression, ts.isObjectLiteralExpression, ts.isNewExpression].some(is => is(strip(arg)));
+        const fresh = [ts.isArrayLiteralExpression, ts.isObjectLiteralExpression, ts.isNewExpression].some(is => is(strip(arg)))
+          // An iterator result holding primitives: nothing changes it.
+          || primitiveStep(value.type);
         const later = !fresh && inputs.slice(index + 1).find(next => ts.isSpreadElement(next) ? !ctx.isPure(strip(next.expression)) : !settled(next));
         if (later) fail(later, `${what} output of an object followed by an argument that may change it is unsupported (the object is shown after every argument runs)`);
         const read = checker.isArrayType(checker.getTypeAtLocation(arg)) ? ctx.readShared(value, arg) : value;

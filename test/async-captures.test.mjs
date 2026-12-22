@@ -2,6 +2,7 @@
 // variables they capture, as in Node.js.
 import { test } from 'node:test';
 import { compareAwaited, rejects } from './support/compare.mjs';
+import { matchesNode } from './support/host.mjs';
 
 test('async functions and callbacks share the locals that change', async t => {
   await compareAwaited(t, `
@@ -421,3 +422,27 @@ export async function run(): Promise<string> {
 }`, /changes it cannot hold this collection|cannot capture x/u],
   ]);
 });
+
+test('async callbacks share the objects they change in place', t => matchesNode(t, `
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+export async function run(): Promise<string> {
+  const results: Record<string, unknown> = {};
+  const counts: Record<string, number> = {};
+  const seen = new Map<string, number>();
+  const stats = { done: 0, names: [] as string[] };
+  let total = 0;
+  const names = ['b', 'a', 'c'];
+  const before = Object.keys(results).length;
+  await Promise.all(names.map(async (name, i) => {
+    await sleep(3 - i);
+    results[name] = i;
+    counts[name] = (counts[name] ?? 0) + i;
+    seen.set(name, i);
+    stats.done++;
+    stats.names.push(name);
+    total += i;
+  }));
+  console.log(results, counts, seen);
+  return [before, stats.done, stats.names.join(), total, Object.keys(results).join(), counts['c'] ?? -1].join(' ');
+}
+`));

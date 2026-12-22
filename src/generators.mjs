@@ -136,10 +136,9 @@ export function createGeneratorLowering(ctx) {
     return sending;
   }
 
-  // The result type of `next()`: the value or `undefined` (`optional<T>`) when the iterator
-  // returns nothing and its values are defined, else an iterator result (`step<T;R>`).
+  // The result type of `next()`: an iterator result (`step<T;R>`), never the bare value,
+  // which would be told apart from the `{ value, done }` object Node.js has.
   function resultType(yields, returns) {
-    if (returns === 'void' && !ctx.definedOf(yields) && !yields.startsWith('nullish<')) return ctx.optionalOf(yields);
     return `step<${yields};${returns}>`;
   }
 
@@ -1063,6 +1062,82 @@ export function createGeneratorLowering(ctx) {
     return { type, ir: { kind: 'generator', type, body, owns: false, bind: { name: object, type: source.type, value: source.ir } } };
   }
 
+  // How util.inspect shows an iterator result: `{ value, done }`, in that order, which is the
+  // order of generators', array iterators' and collection iterators' results. An object literal
+  // of the program that writes `done` first, or no `value`, would show another one.
+  let reordered;
+  function resultLiteralsInOrder() {
+    reordered ??= ctx.sourceFiles().some(file => {
+      let found = false;
+      (function scan(node) {
+        if (found) return;
+        if (ts.isObjectLiteralExpression(node)) {
+          const names = node.properties.map(property => property.name && (ts.isIdentifier(property.name)
+            || ts.isStringLiteral(property.name)) ? property.name.text : undefined);
+          if (names.includes('done') && names.indexOf('value') !== names.indexOf('done') - 1) {
+            const contextual = checker.getContextualType(node);
+            const members = contextual?.isUnion?.() ? contextual.types : contextual ? [contextual] : [];
+            if (members.some(member => libraryNamed(member, RESULTS))) found = true;
+          }
+        }
+        ts.forEachChild(node, scan);
+      })(file);
+      return found;
+    });
+    return !reordered;
+  }
+  function stepShape(type, irType, node, shape) {
+    const parts = stepOf(irType);
+    const members = type.isUnion() ? type.types : [type];
+    const argument = name => {
+      const member = members.find(item => (item.getSymbol?.() ?? item.symbol)?.name === name);
+      return member && checker.getTypeArguments(member)?.[0];
+    };
+    const yielded = argument('IteratorYieldResult');
+    const returned = argument('IteratorReturnResult');
+    if (!yielded || !members.every(member => libraryNamed(member, RESULTS))) {
+      fail(node, 'console output and util.inspect of this iterator result are unsupported');
+    }
+    if (!resultLiteralsInOrder()) {
+      fail(node, 'console output and util.inspect of an iterator result are unsupported in a program with a result literal that does not write value, then done');
+    }
+    return { t: 'step', v: shape(yielded, parts.yields, node),
+      ...parts.returns === 'void' ? {} : { r: shape(returned, parts.returns, node) } };
+  }
+
+  // `const { value, done } = iterator.next()`: the result is read once, then each name from it
+  // as the property read would be.
+  function stepPattern(pattern, expr, locals, bind) {
+    const parts = stepOf(expr.type);
+    const statements = [];
+    let source = expr.ir;
+    if (source.kind !== 'variable') {
+      const name = '__tsr_step_value' + loops++;
+      statements.push({ kind: 'let', name, type: expr.type, mutable: false, value: source });
+      locals.set(Symbol(name), { name, type: expr.type, mutable: false });
+      source = { kind: 'variable', name };
+    }
+    for (const item of pattern.elements) {
+      const key = item.propertyName ?? item.name;
+      if (item.dotDotDotToken || item.initializer || !ts.isIdentifier(key) || !['value', 'done'].includes(key.text)) {
+        fail(item, 'an iterator result is destructured into value and done, without defaults or a rest');
+      }
+      let read;
+      if (key.text === 'done') read = { type: 'bool', ir: { kind: 'stepdone', input: source } };
+      else {
+        const value = (part, type) => ({ type, ir: { kind: 'stepvalue', input: source, part } });
+        if (parts.returns === 'void') {
+          if (ctx.definedOf(parts.yields) || parts.yields.startsWith('nullish<')) fail(item, 'the value of this iterator result may be undefined here; read it after checking done');
+          read = value('option', ctx.optionalOf(parts.yields));
+        } else if (parts.yields === parts.returns) read = value('value', parts.yields);
+        else if (parts.returns === ctx.optionalOf(parts.yields)) read = value('either', parts.returns);
+        else fail(item, 'the value of this iterator result has two types; check done first');
+      }
+      statements.push(...bind(item.name, read));
+    }
+    return statements;
+  }
+
   // `result.done` and `result.value` of an iterator result (`step<T;R>`). TypeScript narrows
   // the result by `done`; `value` of a result that may be either needs one type for both.
   function stepRead(node, step, parts, result) {
@@ -1323,7 +1398,18 @@ export function createGeneratorLowering(ctx) {
         if (ctx.collectionType(callee.expression)) {
           return collectionInput(sharedKeyed(callee.expression, locals) ?? ctx.expression(callee.expression, locals), callee.expression);
         }
-        const parts = generatorParts(ctx.valueType(ctx.typeAt(callee.expression)) ?? '');
+        const receiver = ctx.valueType(ctx.typeAt(callee.expression)) ?? '';
+        // `array[Symbol.iterator]()` is what `values()` gives.
+        if (ctx.elementOf(ctx.sharedItems(receiver) ?? '')) {
+          const live = sharedArrayIterator(ctx.handle(callee.expression, locals));
+          return yieldedOf(live.type) ? live : undefined;
+        }
+        if (ctx.elementOf(receiver)) {
+          const value = ctx.expression(callee.expression, locals);
+          checkCopied(callee.expression, 'an array iterator');
+          return { type: generatorType({ yields: ctx.elementOf(value.type) }), ir: { kind: 'genfromarray', input: value.ir } };
+        }
+        const parts = generatorParts(receiver);
         if (parts && !parts.async) {
           const value = ctx.expression(callee.expression, locals);
           if (!ctx.elementOf(value.type)) return iterate(value);
@@ -1446,7 +1532,7 @@ export function createGeneratorLowering(ctx) {
     ];
   }
 
-  return { valueType, body, statement, expression, suspendsInside, fromArray, fromAsyncClass, reiterable, iterate, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
+  return { stepShape, stepPattern, valueType, body, statement, expression, suspendsInside, fromArray, fromAsyncClass, reiterable, iterate, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
     isGenerator, resultOf, resolvedResult, containsIterator, paramsIterator, collectionInput,
     checkSuspendedLoop };
 }

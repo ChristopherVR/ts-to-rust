@@ -7,6 +7,7 @@
 // of what they capture, which is exact only when nothing changes those locals, so captures of
 // locals that change anywhere in the enclosing function fail closed.
 import ts from 'typescript';
+import { DYN } from './dynamic.mjs';
 import { createAnyCallbacks } from './any-callbacks.mjs';
 
 const K = ts.SyntaxKind;
@@ -521,6 +522,18 @@ export function createPromiseLowering(ctx) {
     return written;
   }
 
+  // Whether the function being lowered assigns a local's name again (`x = ...`, `x++`), rather
+  // than only changing what it holds.
+  function assignedAgain(symbol) {
+    let written = false;
+    (function scan(node) {
+      if (written) return;
+      if (ts.isIdentifier(node) && ctx.referenced(node) === symbol && ts.isAssignmentTarget(node)) written = true;
+      ts.forEachChild(node, scan);
+    })(ctx.currentFunction());
+    return written;
+  }
+
   // A `for (let i = ...; ...; i++)` variable captured in the loop's body: each iteration has
   // its own binding (the update changes the next iteration's), so a copy taken in the body is
   // exact when the body does not change it.
@@ -552,11 +565,13 @@ export function createPromiseLowering(ctx) {
             ctx.failShared(node, ctx.shareableKind(local.type), `${what} cannot capture the borrowed bytes ${node.text}`);
           }
           // Stored closures (including iterator methods) share reassigned locals via cells.
-          const reassigned = !local.cell && local.mutable && changes(symbol, local) && !iterationBinding(symbol, local, fnNode);
-          const shared = ctx.sharedHandle(local.type) || local.type.startsWith('class<') || ctx.sharedRecord(local.type);
-          if (reassigned || ctx.pushedArrays().has(symbol) && !shared) {
-            // A collection changed in place (not assigned again) is shared by every closure as
-            // a handle; a reassigned variable is not.
+          const reassigned = !local.cell && local.mutable && assignedAgain(symbol) && !iterationBinding(symbol, local, fnNode);
+          // A value changed in place (not assigned again) is seen by every closure where it is
+          // held by a handle (a dynamic object or array is one); else its kind must become one.
+          const changed = ctx.pushedArrays().has(symbol) || !local.cell && local.mutable && changes(symbol, local);
+          const shared = ctx.sharedHandle(local.type) || local.type.startsWith('class<') || ctx.sharedRecord(local.type)
+            || (ctx.definedOf(local.type) ?? local.type) === DYN;
+          if (reassigned || changed && !shared && !iterationBinding(symbol, local, fnNode)) {
             const kind = !reassigned ? ctx.shareableKind(local.type) : undefined;
             ctx.failShared(node, kind, `${what} cannot capture ${node.text}, which changes (JavaScript would share the variable)`);
           }

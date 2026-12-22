@@ -234,6 +234,13 @@ pub(crate) enum InspectShape {
         null: bool,
         v: Box<InspectShape>,
     },
+    /// An iterator result: `{ value, done }`, `value` shown as `v` while not done and as `r`
+    /// once done (`undefined` without `r`).
+    Step {
+        v: Box<InspectShape>,
+        #[serde(default)]
+        r: Option<Box<InspectShape>>,
+    },
     /// An element of an array with holes (an `Option`): `None` is a hole.
     Hole {
         v: Box<InspectShape>,

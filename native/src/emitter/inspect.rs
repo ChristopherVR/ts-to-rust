@@ -211,6 +211,35 @@ impl Emitter<'_> {
                     Self::inspect_view(inner)
                 )
             }
+            InspectShape::Step { v, r } => {
+                let Some((yields, returns)) = ty.step_parts() else {
+                    return invalid("inspect iterator result shape over another value");
+                };
+                let yielded = self.inspect_build(v, yields, &next, depth + 1)?;
+                let returned = match r {
+                    Some(shape) => {
+                        let built = self.inspect_build(shape, returns, &next, depth + 1)?;
+                        format!(
+                            "{{ let {next}: &{} = {next}; {built} }}",
+                            Self::inspect_view(returns)
+                        )
+                    }
+                    None => format!("{{ let _ = {next}; {VALUE}::Undefined }}"),
+                };
+                let object = |value: &str, done: bool| {
+                    format!(
+                        "{VALUE}::Object({OBJECT} {{ id: 0, class: ::core::option::Option::None, fields: ::std::vec![({}, {value}), ({}, {VALUE}::Bool({done}))], accessors: &[] }})",
+                        key_text("value"),
+                        key_text("done")
+                    )
+                };
+                format!(
+                    "match {var} {{ self::__tsr_gen::Step::Yield({next}) => {{ let __tsr_value = {{ let {next}: &{} = {next}; {yielded} }}; {} }} self::__tsr_gen::Step::Done({next}) => {{ let __tsr_value = {returned}; {} }} }}",
+                    Self::inspect_view(yields),
+                    object("__tsr_value", false),
+                    object("__tsr_value", true)
+                )
+            }
             InspectShape::Hole { v } => {
                 let Some(inner) = ty.defined() else {
                     return invalid("inspect hole shape over a non-optional");
@@ -363,6 +392,12 @@ impl Emitter<'_> {
             InspectShape::Hole { v } | InspectShape::Array { v } => {
                 *list = true;
                 self.inspect_scan(v, seen, list, text);
+            }
+            InspectShape::Step { v, r } => {
+                self.inspect_scan(v, seen, list, text);
+                if let Some(r) = r {
+                    self.inspect_scan(r, seen, list, text);
+                }
             }
             InspectShape::Dict { v } => {
                 *text = true;

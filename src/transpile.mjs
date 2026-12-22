@@ -11581,6 +11581,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const parts = type.isUnion() ? type.types : [type];
     const defined = checker.getNonNullableType(type);
+    if (stepOf(irType)) return generators.stepShape(type, irType, node, inspectShape);
     const nullish = nullishOf(irType);
     if (nullish) return { t: 'opt', null: false, v: { t: 'opt', null: true, v: inspectShape(defined, nullish, node) } };
     if (definedOf(irType)) {
@@ -21030,6 +21031,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function destructure(pattern, expr, mutable, locals) {
     if (ts.isObjectBindingPattern(pattern)) {
       if (recordOf(expr.type) && !tupleOf(expr.type)) return objectPattern(pattern, expr, mutable, locals);
+      if (stepOf(expr.type)) return generators.stepPattern(pattern, expr, locals, (name, value) => bindTarget(name, value, mutable, locals));
       fail(pattern, 'object destructuring requires a record value');
     }
     if (tupleOf(expr.type)) return tuplePattern(pattern, expr, mutable, locals);
@@ -21732,6 +21734,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return objectPattern(decl.name, expr, mutable, locals);
       }
       if (ts.isObjectBindingPattern(decl.name) && expr.type === 'error') return errorPattern(decl.name, expr, mutable, locals);
+      if (ts.isObjectBindingPattern(decl.name) && stepOf(expr.type)) return destructure(decl.name, expr, mutable, locals);
       if (ts.isObjectBindingPattern(decl.name) && expr.type === 'host<readresult>') return readResultPattern(decl.name, expr, mutable, locals);
       if (ts.isObjectBindingPattern(decl.name) && expr.type === 'host<cryptokeypair>') return keyPairPattern(decl.name, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name)) {
