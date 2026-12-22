@@ -13772,7 +13772,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       callback.element = '__tsr_element';
       const item = { type: element, ir: { kind: 'variable', name: '__tsr_element' } };
       let value;
-      if (fnNode.text === 'Boolean') {
+      const converted = fnNode.text !== 'Boolean' && classOf(element) && elementPrimitive(fnNode, item);
+      if (converted) {
+        value = fnNode.text === 'String' ? { type: 'text', ir: toText(converted, fnNode) } : primitiveNumber(converted, fnNode);
+      } else if (fnNode.text === 'Boolean') {
         if (element === 'bool') value = item;
         else if (element === DYN) value = { type: 'bool', ir: { kind: 'dyn', op: 'truthy', args: [item.ir] } };
         // A namespace is truthy (its module's number may be 0).
@@ -18678,7 +18681,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // elements join as they are, else an array of strings made from elements that are unions of
   // strings, numbers and booleans (`[n, text]`) or arrays of joinable elements (nested), any of
   // them optional. Undefined when an element cannot convert.
-  function joinTexts(items) {
+  // `node`, the array, gives the class of elements that convert through their own members.
+  function joinTexts(items, node) {
     const element = elementOf(items.type);
     if (!element) return undefined;
     if (plainJoinable(element)) return items;
@@ -18686,6 +18690,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const read = { kind: 'variable', name };
     const comma = { kind: 'textliteral', units: [44] };
     const text = (type, ir) => {
+      if (classOf(type) && node) {
+        const declared = checker.getIndexTypeOfType(checker.getNonNullableType(typeAt(node)), ts.IndexKind.Number);
+        const primitive = declared && objectPrimitive({ type, ir }, node, 'string', undefined, checker.getNonNullableType(declared));
+        return primitive && toText(primitive, node);
+      }
       if (primitiveUnion(type)) return { kind: 'union', op: 'text', value: ir, type: 'text' };
       if (elementOf(type)) {
         const inner = joinTexts({ type, ir });
@@ -18748,7 +18757,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // separator, so converting before it is evaluated cannot be observed).
       const argument = node.arguments[0] && stripParens(node.arguments[0]);
       const joined = (!argument || ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))
-        && joinTexts(items);
+        && joinTexts(items, target.expression);
       if (joined) return joinedArray(joined, node.arguments[0], locals);
     }
     const text = (argument) => {
@@ -19267,7 +19276,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         right: { kind: 'textliteral', units: Array.from('undefined', char => char.charCodeAt(0)) } };
     }
     // An array's string is its elements joined with commas, as `join()` makes it.
-    const texts = elementOf(value.type) && joinTexts(value);
+    const texts = elementOf(value.type) && joinTexts(value, node);
     if (texts) return joinedArray(texts, undefined).ir;
     if (elementOf(definedOf(value.type) ?? '') && joinTexts({ type: definedOf(value.type), ir: null })) {
       const declared = checker.getTypeAtLocation(node);
@@ -19575,6 +19584,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // ToNumber of a value converted to a primitive (a number, string or boolean).
+  // `String` or `Number` mapped over an array of objects (`list.map(Number)`): the element's
+  // own conversion, found from the array's element type.
+  function elementPrimitive(mapper, item) {
+    const call = mapper.parent;
+    const array = ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) && call.expression.expression;
+    const element = array && checker.getIndexTypeOfType(checker.getNonNullableType(typeAt(array)), ts.IndexKind.Number);
+    return element ? objectPrimitive(item, mapper, mapper.text === 'String' ? 'string' : 'number', undefined,
+      checker.getNonNullableType(element)) : undefined;
+  }
+
   function primitiveNumber(primitive, node) {
     if (primitive.type === 'f64') return primitive;
     if (primitive.type === 'text') return { type: 'f64', ir: { kind: 'textop', op: 'tonumber', input: primitive.ir, args: [] } };

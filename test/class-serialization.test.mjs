@@ -66,3 +66,33 @@ test('serialization the copy would not reproduce', async t => {
     ['an Error subclass', 'class E extends Error {}\nexport function f(): string { return JSON.stringify(new E("x")); }', /unsupported/u],
   ]);
 });
+
+const TEXTS = `
+class Temperature {
+  constructor(private celsius: number) {}
+  valueOf(): number { return this.celsius; }
+  toString(): string { return this.celsius + 'C'; }
+}
+class Tagged { constructor(readonly tag: string) {} toString(): string { return '#' + this.tag; } }
+class Loud extends Tagged { override toString(): string { return super.toString().toUpperCase(); } }
+class Plain {}
+
+export function joined(): string {
+  const temps = [new Temperature(20), new Temperature(-5)];
+  const tags: Tagged[] = [new Tagged('a'), new Loud('b')];
+  return temps.join(' ') + '|' + tags.join() + '|' + \`\${temps}\` + '|' + [new Plain()].join();
+}
+export function mapped(): string {
+  const temps = [new Temperature(20), new Temperature(-5), new Temperature(31)];
+  const tags: Tagged[] = [new Tagged('x'), new Loud('y')];
+  return String(Math.max(...temps.map(Number))) + ' ' + temps.map(String).join(';') + tags.map(String).join(';');
+}
+export function maybe(): string {
+  const tags: Array<Tagged | undefined> = [new Tagged('a'), undefined, new Loud('z')];
+  return tags.join(',');
+}
+`;
+
+test('class instances converted to strings and numbers', async t => {
+  await compareStrings(t, TEXTS, ['joined', 'mapped', 'maybe']);
+});
