@@ -47,3 +47,14 @@ export function tree(): string {
 }
 `, ['nodes', 'tree']);
 });
+
+const AS_UNKNOWN = `
+function show(x: unknown): string { return JSON.stringify(x); }
+export function argument(): string {
+  const r = { n: 1 };
+  r.n++;
+  return show(r) + r.n;
+}
+`;
+
+test('a changing record passed as unknown is written without a warning', t => compareStrings(t, AS_UNKNOWN, ['argument']));
