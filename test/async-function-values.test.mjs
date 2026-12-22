@@ -56,3 +56,28 @@ export async function scheduled(): Promise<string> {
 }
 `, ['values', 'fields', 'handled', 'scheduled']);
 });
+
+// The type parameters of generic async helpers come from the function, promise and iterator
+// types of their arguments.
+test('generic helpers infer type parameters from functions and iterators', async t => {
+  await compareAwaited(t, `
+class Mutex {
+  private tail: Promise<void> = Promise.resolve();
+  run<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.tail.then(() => task());
+    this.tail = result.then(() => undefined, () => undefined);
+    return result;
+  }
+}
+export async function locked(): Promise<string> {
+  const m = new Mutex();
+  let out = '';
+  await Promise.all([m.run(async () => { await new Promise(r => setTimeout(r, 2)); out += 'a'; return 1; }),
+    m.run(async () => { out += 'b'; return 2; })]);
+  return out;
+}
+function* take<T>(n: number, it: Iterable<T>): Generator<T> { let i = 0; for (const x of it) { if (i++ >= n) return; yield x; } }
+function* naturals(): Generator<number> { let n = 0; while (true) yield n++; }
+export function taken(): string { return [...take(4, naturals())].join(); }
+`, ['locked', 'taken']);
+});

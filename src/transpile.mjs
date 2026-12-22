@@ -15,7 +15,7 @@ import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOpt
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { findEarlyUses } from './early-uses.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
-import { assignedWithin, constantPerIteration, iterationCells, madeInIteration, selfReadingTimer } from './captures.mjs';
+import { assignedWithin, constantPerIteration, iterationCells, madeInIteration, selfReadingTimer, bindNested } from './captures.mjs';
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteMethodValues } from './method-values.mjs';
@@ -5125,6 +5125,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (declaredSignature && resolved) {
       bindTypes(checker.getReturnTypeOfSignature(declaredSignature), checker.getReturnTypeOfSignature(resolved), subst);
     }
+    const unbound = type => !subst.has(type) && (implementation.typeParameters ?? [])
+      .some(parameter => checker.getTypeAtLocation(parameter) === type);
+    implementation.parameters.forEach((parameter, index) => {
+      const symbol = resolved?.parameters[index];
+      if (symbol) bindNested(checker, checker.getTypeAtLocation(parameter), checker.getTypeOfSymbolAtLocation(symbol, node),
+        unbound, (declared, actual) => bindTypes(declared, actual, subst));
+    });
     for (const parameter of implementation.typeParameters ?? []) {
       const type = checker.getTypeAtLocation(parameter);
       if (!subst.has(type)) fail(node, 'cannot infer a supported type for ' + parameter.name.text);
@@ -20876,6 +20883,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function updateIr(update, locals, statement = update) {
     while (ts.isParenthesizedExpression(update)) update = update.expression;
+    // `() => undefined` of a function returning nothing: a value without effects does nothing.
+    if (isUndefined(update) || update.kind === K.NullKeyword || ts.isNumericLiteral(update) || ts.isStringLiteralLike(update)) return [];
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.EqualsToken) writeLocals.set(update.right, locals);
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.CommaToken) {
       return [...updateIr(update.left, locals, statement), ...updateIr(update.right, locals, statement)];

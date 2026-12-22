@@ -80,3 +80,37 @@ export function selfReadingTimer(decl, checker, isScheduler) {
   })(callback.body);
   return read;
 }
+
+// Binds the type parameters still unknown after a call's arguments from the insides of its
+// function, promise and iterable types (`once<T>(load: () => Promise<T>)`, `take<T>(it:
+// Iterable<T>)`): `declared` against `actual`, the type TypeScript resolved. `bind` records one.
+export function bindNested(checker, declared, actual, unbound, bind, depth = 0) {
+  if (!declared || !actual || depth > 4) return;
+  if (declared.flags & ts.TypeFlags.TypeParameter) {
+    if (unbound(declared)) bind(declared, actual);
+    return;
+  }
+  const next = (from, to) => bindNested(checker, from, to, unbound, bind, depth + 1);
+  const defined = type => type.isUnion() ? type.types.filter(part => !(part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null))) : [type];
+  const [d, a] = [defined(declared), defined(actual)];
+  if (d.length !== 1 || a.length !== 1) return;
+  const signature = type => {
+    const found = type.getCallSignatures();
+    return found.length === 1 ? found[0] : undefined;
+  };
+  const [from, to] = [signature(d[0]), signature(a[0])];
+  if (from && to) {
+    next(from.getReturnType(), to.getReturnType());
+    from.parameters.forEach((parameter, index) => {
+      if (to.parameters[index]) next(checker.getTypeOfSymbol(parameter), checker.getTypeOfSymbol(to.parameters[index]));
+    });
+    return;
+  }
+  const name = type => type.symbol?.name;
+  const family = [['Promise', 'PromiseLike'], ['Iterable', 'IterableIterator', 'Iterator', 'Generator'],
+    ['AsyncIterable', 'AsyncIterableIterator', 'AsyncIterator', 'AsyncGenerator']].find(names => names.includes(name(d[0])));
+  if (!family) return;
+  const element = family[0] === 'Iterable' && checker.isArrayType(a[0]) || family.includes(name(a[0]))
+    ? checker.getTypeArguments(a[0])?.[0] : undefined;
+  next(checker.getTypeArguments(d[0])?.[0], element);
+}
