@@ -2139,7 +2139,7 @@ impl<'m> Emitter<'m> {
                     self.line(depth, &tail);
                 }
             }
-            Stmt::Unreachable => self.line(depth, UNREACHABLE),
+            Stmt::Unreachable { message } => self.unreachable(depth, message.as_deref()),
             Stmt::Expr {
                 value: Expr::Diverge { .. },
             } => self.statements(
@@ -2241,6 +2241,11 @@ impl<'m> Emitter<'m> {
         output.push_str(&"    ".repeat(depth));
         output.push_str(text);
         output.push('\n');
+    }
+
+    fn unreachable(&self, depth: usize, message: Option<&str>) {
+        let message = message.unwrap_or(UNREACHABLE);
+        self.line(depth, &format!("::core::unreachable!({message:?})"));
     }
 
     fn statement(
@@ -3562,7 +3567,7 @@ impl<'m> Emitter<'m> {
                     ),
                 );
             }
-            Stmt::Unreachable => self.line(depth, UNREACHABLE),
+            Stmt::Unreachable { message } => self.unreachable(depth, message.as_deref()),
             Stmt::BreakTo { label } => {
                 let statement = self.labeled_jump(label, true)?;
                 self.line(depth, &statement);
@@ -12577,7 +12582,7 @@ fn decided_comparisons(left: &Expr, right: &Expr, constants: &HashMap<&str, f64>
 
 const UNWRAP_MESSAGE: &str = "\"value is not undefined\"";
 
-const UNREACHABLE: &str = "::core::unreachable!(\"abstract method without an implementation\")";
+const UNREACHABLE: &str = "abstract method without an implementation";
 
 /// Whether the first of `rest` to use the local `name` sets it whole (`name = value`, at the top
 /// of the list, with a value that does not read it): then the value `name` held before is never
@@ -13450,7 +13455,7 @@ fn read_only(value: &Expr) -> bool {
 fn returns_in_tail(body: &[Stmt]) -> bool {
     match body.last() {
         Some(
-            Stmt::Return { .. } | Stmt::Throw { .. } | Stmt::Rethrow { .. } | Stmt::Unreachable,
+            Stmt::Return { .. } | Stmt::Throw { .. } | Stmt::Rethrow { .. } | Stmt::Unreachable { .. },
         ) => true,
         // A call that never returns (the block diverges).
         Some(Stmt::Expr {

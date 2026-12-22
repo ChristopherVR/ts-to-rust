@@ -2684,8 +2684,13 @@ pub(crate) enum Stmt {
         #[serde(rename = "type")]
         ty: Scalar,
     },
-    /// A point no execution reaches (an abstract method no concrete class inherits).
-    Unreachable,
+    /// A point no execution reaches (an abstract method no concrete class inherits), or one that
+    /// only a value outside its static type reaches (no case of an exhaustive switch over a
+    /// numeric enum), which panics with `message`.
+    Unreachable {
+        #[serde(default)]
+        message: Option<String>,
+    },
     /// `try { body } catch (name) { .. } finally { .. }`, with a catch clause, a finally block
     /// or both.
     Try {

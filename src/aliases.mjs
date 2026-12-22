@@ -26,6 +26,7 @@
 // their target may be. Identity uses (`===`, `!==`, `Object.is`, Map keys and Set elements,
 // `includes`/`indexOf` arguments) mark every memory their operand may be as observed.
 import ts from 'typescript';
+import { isEnumSymbol } from './enums.mjs';
 import { isNodeDeclarationFile } from './host.mjs';
 import { parameterSymbol } from './parameter-stores.mjs';
 
@@ -125,9 +126,10 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     return symbol?.getName();
   }
   // A dictionary: an object type of an index signature and no named properties (`Record<string, T>`).
+  // (An enum object is one too: src/enums.mjs.)
   const dictionary = type => type.flags & ts.TypeFlags.Object && !checker.isArrayType(type) && !checker.isTupleType(type)
-    && checker.getIndexInfosOfType(type).length > 0 && !checker.getPropertiesOfType(type).length
-    && !type.getCallSignatures().length;
+    && (isEnumSymbol(type.symbol) || checker.getIndexInfosOfType(type).length > 0 && !checker.getPropertiesOfType(type).length
+    && !type.getCallSignatures().length);
   // A type that is (or may be, through a union or a Promise) a collection the analysis follows.
   function isTracked(type, depth = 0) {
     if (!type || depth > 3) return false;
@@ -631,6 +633,7 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   const IDENTITY = new Set([K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken, K.ExclamationEqualsToken]);
   function visit(node) {
     if (skipped?.has(node)) return;
+    if (ts.isEnumDeclaration(node)) flow(fresh(node), symbolNode(checker.getSymbolAtLocation(node.name)));
     if (ts.isNamespaceImport(node)) namespaceFields(node.parent.parent.moduleSpecifier);
     else if (ts.isNamespaceExport(node)) namespaceFields(node.parent.moduleSpecifier);
     if (ts.isPropertyAccessExpression(node) && (node.name.text === 'byteOffset' || node.name.text === 'buffer')

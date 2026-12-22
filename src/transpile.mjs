@@ -7,6 +7,7 @@ import { consumerFiles, originalCalleeText, lowerPackages, originOf, packageHost
 import { domTypeEdits, domTypeNote, receiverAssertions, XMLDOM } from './dom-types.mjs';
 import { JsError } from './js-model.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
+import { createEnums, enumDeclarations, enumLiteralType, isAmbientEnum, isConstEnum, isEnumSymbol, openEnum } from './enums.mjs';
 import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
 import { findNamespaceParameters, findRuntimeNamespaces, namespaceTypeModules } from './namespace-values.mjs';
 import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './host.mjs';
@@ -844,6 +845,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const keyed = () => units ? new UnitMap(units.key) : new Map();
   // A symbol or declaration by its identity in the unit that declares it.
   const identity = units ? units.key : item => item;
+  // TypeScript enums (src/enums.mjs). Computed members take what loading the modules computes.
+  const enums = createEnums({ checker, fail, evaluate: (module, name) => {
+    evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
+    return evaluateModules(module, name);
+  } });
   // Packages kept as JavaScript (--interop-package, src/interop.mjs).
   const interop = createInterop(interopPackages, { checker, fail, isDefaultLibrary,
     expression: (node, locals) => expression(node, locals), coerce: (value, target, node) => coerce(value, target, node),
@@ -1318,6 +1324,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             if (ts.isIdentifier(declaration.name)) names.add(declaration.name.text);
           }
         }
+        // (A const enum or a declared enum has no object to export: its members are inlined.)
+        if (ts.isEnumDeclaration(statement) && !isConstEnum(statement) && !isAmbientEnum(statement)) names.add(statement.name.text);
       }
     }
     return names;
@@ -2479,6 +2487,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function plainValueType(type) {
     const F = ts.TypeFlags;
+    // An enum member's type is its value's, and an enum object is a dictionary (src/enums.mjs).
+    const enumerated = enumLiteralType(type)
+      ?? enums.objectType(type, kinds => `dict<${kinds.length === 1 ? kinds[0] : unionType(kinds)}>`);
+    if (enumerated) return enumerated;
     // A namespace object is its module's number (see runtimeNamespace).
     const namespaces = !(type.flags & F.TypeParameter) && namespaceTypeModules(checker, modules, type);
     if (namespaces) {
@@ -2576,7 +2588,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (type.types.every(part => part.flags & F.Object)) return recordType(type);
       return undefined;
     }
-    if (type.flags & (F.Number | F.NumberLiteral) && !(type.flags & F.EnumLiteral)) return 'f64';
+    if (type.flags & (F.Number | F.NumberLiteral)) return 'f64';
     if (type.flags & (F.Boolean | F.BooleanLiteral)) return 'bool';
     // (A template literal type such as `${number}`, Intl.StringNumericLiteral's, is a string.)
     if (type.flags & (F.String | F.StringLiteral | F.TemplateLiteral)) return 'text';
@@ -2856,8 +2868,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // always has each required key, independently of that option.
   function presentRead(node, receiver, read) {
     const type = checker.getNonNullableType(typeAt(receiver));
-    if (checker.getIndexInfosOfType(type).length) {
-      if (!optionsAt(node).noUncheckedIndexedAccess) {
+    // (A key of an enum object may be no key of it: a cast of any string gives `keyof typeof E`.)
+    const enumObject = isEnumSymbol(type.symbol);
+    if (checker.getIndexInfosOfType(type).length || enumObject) {
+      if (!enumObject && !optionsAt(node).noUncheckedIndexedAccess) {
         // A declared symbol property keeps its required type even when
         // unchecked reads through the open index are not narrowed.
         const key = ts.isElementAccessExpression(node) && symbolField(stripParens(node.argumentExpression));
@@ -5786,6 +5800,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       } else if (ts.isClassDeclaration(statement)) {
         // Declared above.
+      } else if (ts.isEnumDeclaration(statement)) {
+        // Declared below, with the enums declared inside functions.
+        ensureModifiers(statement, [K.ExportKeyword, K.DeclareKeyword, K.ConstKeyword]);
       } else if (ts.isFunctionDeclaration(statement) && statement.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword)) {
         // An ambient function has no run-time value (decorators are erased this way).
       } else if (ts.isFunctionDeclaration(statement) && !statement.body && overloadSignature(statement)) {
@@ -5816,6 +5833,44 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (exportedBinding && !symbols.has(exportedBinding) && !funcs.has(exportedBinding)) {
       fail(assignments[0], 'CommonJS export = does not resolve to a supported scalar binding');
+    }
+  }
+
+  // The objects of the program's enums are module data (those declared inside functions too:
+  // nothing changes an enum, so each call's object would be alike).
+  {
+    let nested = 0;
+    const exportedModule = checker.getSymbolAtLocation(source);
+    const entryExports = new Map((exportedModule ? checker.getExportsOfModule(exportedModule) : []).map(item => [item.name, canonical(item)]));
+    for (const [module, index] of modules) {
+      (function visit(node) {
+        if (ts.isEnumDeclaration(node) && !isConstEnum(node)) declareEnum(node, module, index);
+        ts.forEachChild(node, visit);
+      })(module);
+    }
+    function declareEnum(declaration, module, index) {
+      const symbol = checker.getSymbolAtLocation(declaration.name);
+      if (symbols.has(symbol) || enumDeclarations(symbol)[0] !== declaration) return;
+      const found = enums.info(symbol);
+      if (found.ambient) return;
+      const type = valueType(checker.getTypeOfSymbol(symbol));
+      const top = found.topLevel;
+      const name = moduleBindingName(declaration.name);
+      const irName = !top ? joinName('__tsr_enum' + nested++, name) : module === source ? name : joinName('__tsr_m' + index, name);
+      if (!top) checkLocalEnum(symbol, declaration);
+      // (Exported under another name, it is exported as an alias, below.)
+      symbols.set(symbol, { declaration, name: top ? name : irName, irName, module, exported: entryExports.get(name) === symbol,
+        data: true, type, enumObject: symbol });
+    }
+    // A local enum read before its declaration has run is a TypeError in Node.js.
+    function checkLocalEnum(symbol, declaration) {
+      (function visit(node) {
+        if (ts.isTypeNode(node)) return;
+        if (ts.isIdentifier(node) && node.pos < declaration.pos && canonical(checker.getSymbolAtLocation(node)) === symbol) {
+          fail(node, `enum ${symbol.name} is used before its declaration in this function; declare it first`);
+        }
+        ts.forEachChild(node, visit);
+      })(declaration.parent);
     }
   }
 
@@ -7098,7 +7153,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // A dynamically typed value is read as the static type TypeScript narrowed it to here.
+  // A constant member of an enum (`Color.Red`), its value (src/enums.mjs).
+  function enumMember(node) {
+    const read = enums.member(node);
+    if (!read) return undefined;
+    if (typeof read.value === 'string') return { type: 'text', ir: textUnits(read.value) };
+    return { type: 'f64', ir: numberIr('f64', Object.is(read.value, -0) ? '-0' : String(read.value)) };
+  }
+
   function expression(node, locals) {
+    const member_ = enumMember(node);
+    if (member_) return member_;
     const listed = namespaceKeys(node, locals);
     if (listed) return listed;
     if (ts.isCallExpression(node)) awaitedResult(node);
@@ -11025,6 +11090,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (dictOf(irType)) {
       const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String);
+      // An enum object's values are numbers and strings (src/enums.mjs).
+      if (!element && isEnumSymbol(defined.symbol)) return { t: 'dict', v: { t: unionOf(dictOf(irType)) ? 'union' : 'text' } };
       if (!element) unsupported('this dictionary');
       return { t: 'dict', v: jsonShape(element, dictOf(irType), node) };
     }
@@ -11124,6 +11191,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (dictOf(irType)) {
       const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String);
+      if (!element && isEnumSymbol(defined.symbol)) return { t: 'dict', v: { t: unionOf(dictOf(irType)) ? 'union' : 'text' } };
       if (!element) unsupported('this dictionary');
       return { t: 'dict', v: inspectShape(element, dictOf(irType), node) };
     }
@@ -22427,7 +22495,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       });
       return finish(body);
     }
-    if (!fallback && groups.length) {
+    if (!fallback && groups.length && openEnum(checker.getTypeAtLocation(subject))) {
+      // Any number may be a numeric enum's value: a switch with no default does nothing for one
+      // no member has. Where the function's end has no value to return, reaching it panics.
+      if (returnsAtEnd(node) && result !== 'void' && !definedOf(result) && !nullishOf(result)) {
+        fallback = [{ kind: 'unreachable', message: 'no case of a switch over a numeric enum matched its value,'
+          + ' and the function has no value to return (Node.js returns undefined)' }];
+        const chain = groups.reduceRight((no, group) => [{ kind: 'if', test: testIr(group.tests), yes: scoped(group.body), no }], fallback);
+        return finish(chain);
+      }
+    } else if (!fallback && groups.length) {
       const type = checker.getTypeAtLocation(subject);
       const values = (type.isUnion() ? type.types : [type]).map(part => part.isLiteral() ? part.value : undefined);
       const covered = new Set(groups.flatMap(group => group.tests).map(test => {
@@ -22443,6 +22520,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       chain = [ir];
     }
     return finish(chain ?? []);
+  }
+
+  // Whether nothing follows `node` in its function: control leaving it reaches the end.
+  function returnsAtEnd(node) {
+    for (;;) {
+      const parent = node.parent;
+      if (ts.isFunctionLike(parent)) return true;
+      if (ts.isBlock(parent) || ts.isCaseClause(parent) || ts.isDefaultClause(parent)) {
+        if (parent.statements.at(-1) !== node) return false;
+        if (ts.isBlock(parent)) node = parent;
+        else if (parent.parent.clauses.at(-1) === parent) node = parent.parent.parent;
+        else return false;
+      } else if (ts.isCatchClause(node)) node = parent;
+      else if (ts.isIfStatement(parent) || ts.isLabeledStatement(parent) || ts.isTryStatement(parent) || ts.isCatchClause(parent)) {
+        // (A `finally` block runs on the way out, so what follows its statement decides too.)
+        node = parent;
+      } else return false;
+    }
   }
 
   // `try { } catch (e) { } finally { }`. The catch binding is not a general value: it supports
@@ -24578,6 +24673,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return [{ kind: 'while', test: test.ir, body: block(node.statement, true) }];
     }
     if (ts.isSwitchStatement(node)) return switchIr(node, locals, result, inLoop);
+    // The object of an enum declared here is module data (see `declareEnum`).
+    if (ts.isEnumDeclaration(node)) return [];
     if (ts.isFunctionDeclaration(node) && node.name && node.body) return [localClosure(node.name, node, locals)];
     if (ts.isTryStatement(node)) return [tryIr(node, locals, result, inLoop)];
     if (ts.isThrowStatement(node)) {
@@ -29794,7 +29891,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (exposed.has(name) || !valueNames.has(name)) continue;
       const actual = canonical(element);
       if (!actual || !(actual.flags & ts.SymbolFlags.Value)) continue;
-      if (classBySymbol.has(actual)) continue;
+      // A const enum or a declared enum has no object: its members are inlined where read.
+      if (classBySymbol.has(actual) || isEnumSymbol(actual) && !symbols.has(actual)) continue;
       if (!NAME.test(name) || RESERVED.has(name) || name.startsWith('__tsr_m')) {
         fail(source, 'export identifier cannot be emitted as Rust: ' + name);
       }
@@ -29831,6 +29929,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // A data constant's value: lowered from its initializer, or else, when it is plain data, the
   // value Node computes for it when the modules load (see src/const-eval.mjs).
   function dataValue(binding) {
+    if (binding.enumObject) {
+      // (A dictionary the program shares is a handle holding it.)
+      const type = sharedCollectionOf(binding.type)?.sharedCollection ?? binding.type;
+      const item = dictOf(type);
+      const entries = enums.entries(binding.enumObject, binding.declaration.name).map(([key, value]) => ({
+        key: Array.from({ length: key.length }, (_, i) => key.charCodeAt(i)),
+        value: coerce(typeof value === 'string' ? { type: 'text', ir: textUnits(value) }
+          : { type: 'f64', ir: numberIr('f64', Object.is(value, -0) ? '-0' : String(value)) }, item, binding.declaration.name) }));
+      return coerce({ type, ir: { kind: 'dictliteral', type, entries } }, binding.type, binding.declaration.name);
+    }
     const initializer = binding.declaration.initializer;
     if (binding.decoder) {
       const { encoding, fatal, ignoreBOM } = binding.decoder;
@@ -30183,6 +30291,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const value = dataValue(binding);
       if (binding.exported) exposed.add(binding.irName);
       emitted.push({ kind: 'constant', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
+    }
+  }
+  // Members of an enum are compiled as constants: nothing may change the object.
+  for (const binding of emittedData) {
+    if (binding.enumObject && !aliasesOf().constant(binding.enumObject)) {
+      fail(binding.declaration.name, `changing the object of enum ${binding.enumObject.name} (through a cast or a wider type), or comparing it by identity, is unsupported`);
     }
   }
   checkEarlyUses();

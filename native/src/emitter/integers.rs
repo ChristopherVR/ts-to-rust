@@ -752,7 +752,7 @@ impl<'a> Collected<'a> {
             | Stmt::Continue
             | Stmt::BreakTo { .. }
             | Stmt::ContinueTo { .. }
-            | Stmt::Unreachable => {}
+            | Stmt::Unreachable { .. } => {}
             other => {
                 self.changed(crate::effects::assigned_names(std::slice::from_ref(other)));
                 self.changed(crate::effects::nested_names(std::slice::from_ref(other)));
