@@ -27,6 +27,7 @@
 // `includes`/`indexOf` arguments) mark every memory their operand may be as observed.
 import ts from 'typescript';
 import { isNodeDeclarationFile } from './host.mjs';
+import { parameterSymbol } from './parameter-stores.mjs';
 
 const K = ts.SyntaxKind;
 const TYPED = new Set(['Uint8Array', 'Uint8ClampedArray', 'Int8Array', 'Uint16Array', 'Int16Array', 'Uint32Array',
@@ -98,6 +99,14 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     if (id === undefined) memoryOf.set(site, id = memories++);
     const node = makeNode();
     node.pts.add(id);
+    return node;
+  }
+
+  // The view made at `site`, from `start` of its source's bytes (`mayBeWindow`).
+  const windows = new Set();
+  function windowAt(site, start) {
+    const node = fresh(site);
+    if (!(ts.isNumericLiteral(strip(start)) && Number(strip(start).text) === 0)) for (const id of node.pts) windows.add(id);
     return node;
   }
 
@@ -204,7 +213,7 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   }
 
   function params(fn) {
-    return fn.parameters.map(param => ts.isIdentifier(param.name) ? symbolNode(checker.getSymbolAtLocation(param.name)) : paramNode(param));
+    return fn.parameters.map(param => ts.isIdentifier(param.name) ? symbolNode(parameterSymbol(checker, param)) : paramNode(param));
   }
   // Arguments flowing into the parameters of `fn`.
   function passArguments(fn, args) {
@@ -307,7 +316,7 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
         const type = checker.getTypeAtLocation(first);
         const parts = type.isUnion() ? type.types : [type];
         const buffer = name === 'DataView' || parts.some(part => /ArrayBuffer/u.test(typeName(part) ?? ''));
-        if (buffer) return [expr(first), fresh(node)];
+        if (buffer) return [expr(first), node.arguments[1] ? windowAt(node, node.arguments[1]) : fresh(node)];
       }
       if (name && (TYPED.has(name) || name === 'DataView')) return [fresh(node)];
       // Map/Set consume the iterable and keep its entries, never the
@@ -335,6 +344,7 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
         // `sort`, `fill`, `set` and `add` return the receiver; `subarray` views it. Other
         // methods make a new collection, holding the receiver's elements when they are
         // collections (`items.at(0)`, `map.get(key)`).
+        if (name === 'subarray' && args.length) return [expr(receiver), windowAt(node, args[0])];
         if (SELF_METHODS.has(name)) return [expr(receiver)];
         if (FRESH_ARRAY_METHODS.has(name) && checker.isArrayType(typeAt(receiver))) return [fresh(node)];
         return elementsHoldAt(receiver) ? [heap, fresh(node)] : [fresh(node)];
@@ -610,8 +620,10 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     } else if (ts.isParameter(node)) {
       if (node.initializer && trackedAt(node.initializer)) bind(node.name, expr(node.initializer));
       if (!ts.isIdentifier(node.name)) bind(node.name, heap);
-      if (ts.isParameterPropertyDeclaration?.(node, node.parent) && ts.isIdentifier(node.name)) {
-        flow(symbolNode(checker.getSymbolAtLocation(node.name)), fieldNode(node.name.text));
+      // (`copyExact` of a parameter's own name asks what it may hold.)
+      if (ts.isIdentifier(node.name)) exprNodes.set(node.name, symbolNode(parameterSymbol(checker, node)));
+      if (ts.isParameterPropertyDeclaration(node, node.parent) && ts.isIdentifier(node.name)) {
+        flow(symbolNode(parameterSymbol(checker, node)), fieldNode(node.name.text));
       }
     } else if (ts.isPropertyDeclaration(node) && node.initializer && trackedAt(node.initializer)) {
       if (ts.isIdentifier(node.name) || ts.isPrivateIdentifier(node.name)) flow(expr(node.initializer), fieldNode(node.name.text));
@@ -866,6 +878,10 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   }
 
   return {
+    // Whether a typed array may be a view that starts after its buffer does.
+    mayBeWindow(node) {
+      return [...exprNodes.get(strip(node))?.pts ?? []].some(id => windows.has(id));
+    },
     // Whether copying the collection (or the bytes) `node` is or views is exact: no code changes
     // any memory it may be, and none compares one by identity. Copying a window also
     // resets its offset and changes the backing buffer size.

@@ -270,43 +270,43 @@ pub mod __tsr_host_fetch {
         }
 
         /// Takes the body, or fails as undici does once it has been read or a reader holds it.
-        /// The bytes, and the microtasks after which undici's read of its body stream settles.
-        fn take(&self) -> (Result<Vec<u8>, Error>, u32) {
+        /// The bytes, and when undici's read of its body stream settles.
+        fn take(&self) -> (Result<Vec<u8>, Error>, Arrival) {
             let body = lock(&self.0.body);
             let Some(stream) = body.as_ref() else {
-                return (Ok(Vec::new()), 0);
+                return (Ok(Vec::new()), Arrival::now());
             };
             let mut state = lock(&stream.0);
             if state.locked || state.disturbed {
                 return (
                     Err(type_error("Body is unusable: Body has already been read")),
-                    0,
+                    Arrival::now(),
                 );
             }
             state.locked = true;
             state.disturbed = true;
-            let jobs = read_jobs(
-                state.tee.as_ref(),
+            let arrival = Arrival::of(
+                state.tee.clone(),
                 state.bytes.is_empty(),
                 self.0.kind == "basic",
             );
             state.finish(false);
             let bytes = Arc::unwrap_or_clone(::core::mem::take(&mut state.bytes));
-            (Ok(bytes), jobs)
+            (Ok(bytes), arrival)
         }
 
         /// `response.arrayBuffer()` and `response.bytes()`.
         pub fn bytes(&self) -> Promise<Vec<u8>> {
-            let (bytes, jobs) = self.take();
-            later(jobs, bytes)
+            let (bytes, arrival) = self.take();
+            later(arrival, bytes)
         }
 
         /// `response.text()`: UTF-8 with a leading byte order mark dropped and malformed
         /// sequences replaced.
         pub fn text(&self) -> Promise<Vec<u16>> {
-            let (bytes, jobs) = self.take();
+            let (bytes, arrival) = self.take();
             later(
-                jobs,
+                arrival,
                 bytes.map(|bytes| {
                     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
                     units(&String::from_utf8_lossy(bytes))
@@ -348,8 +348,8 @@ pub mod __tsr_host_fetch {
             let bytes = ::core::mem::take(&mut old.bytes);
             let tee = tee_over(old.tee.take());
             drop(old);
-            *body = Some(BodyStream::branch(bytes.clone(), tee.clone()));
-            Some(BodyStream::branch(bytes, tee))
+            *body = Some(BodyStream::branch(bytes.clone(), (tee.clone(), false)));
+            Some(BodyStream::branch(bytes, (tee, true)))
         } else {
             None
         };
@@ -373,24 +373,53 @@ pub mod __tsr_host_fetch {
         offset: usize,
         locked: bool,
         disturbed: bool,
-        tee: Option<Arc<Mutex<Tee>>>,
+        tee: Option<Branch>,
+    }
+
+    /// A branch of a tee: whether it is the second one, which the clone reads.
+    type Branch = (Arc<Mutex<Tee>>, bool);
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    /// Reads waiting for a tee, with the branch each reads.
+    #[derive(Default)]
+    struct Waiting(Vec<(bool, Job)>);
+
+    impl ::core::fmt::Debug for Waiting {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.debug_tuple("Waiting").field(&self.0.len()).finish()
+        }
+    }
+
+    impl Waiting {
+        /// Runs the jobs in the order the tee serves its branches.
+        fn release(mut self) {
+            self.0.sort_by_key(|(second, _)| *second);
+            for (_, job) in self.0 {
+                job();
+            }
+        }
     }
 
     /// A cancelled branch waits for the source to close. The source closes
     /// when a branch reaches EOF or all branches have cancelled.
     #[derive(Debug, Default)]
     struct Tee {
-        parent: Option<Arc<Mutex<Tee>>>,
+        parent: Option<Branch>,
         closed: bool,
-        /// Whether a read has pulled the source through this tee.
+        /// Whether a read has pulled the source through this tee, and whether the chunk came.
         pulled: bool,
+        delivered: bool,
         /// Whether the microtask that starts the branches has run.
         started: bool,
+        /// Reads waiting for the chunk, and for the tee of an empty body to start.
+        waiting: Waiting,
+        closing: Waiting,
         pending: Vec<Promise<()>>,
     }
 
     /// A new tee over `parent`, whose branches start a microtask later.
-    fn tee_over(parent: Option<Arc<Mutex<Tee>>>) -> Arc<Mutex<Tee>> {
+    fn tee_over(parent: Option<Branch>) -> Arc<Mutex<Tee>> {
         let tee = Arc::new(Mutex::new(Tee {
             parent,
             ..Tee::default()
@@ -403,46 +432,111 @@ pub mod __tsr_host_fetch {
         tee
     }
 
-    /// The microtasks undici's `consumeBody` takes to read a body to its end: two for the one
-    /// chunk and the close (one for an empty body a response received), and for a cloned body
-    /// those of pulling the source through the tees no read has pulled yet, and one more
-    /// before the first tee has started.
-    fn read_jobs(tee: Option<&Arc<Mutex<Tee>>>, empty: bool, received: bool) -> u32 {
-        let mut unpulled = 0;
-        let mut root_unstarted = 0;
-        let mut source = tee.cloned();
-        let teed = source.is_some();
-        while let Some(tee) = source {
-            let mut tee = lock(&tee);
-            root_unstarted = u32::from(!tee.started);
-            unpulled += u32::from(!tee.pulled);
-            tee.pulled = true;
-            source = tee.parent.clone();
+    /// When undici's `consumeBody` has read a body to its end: two microtasks after its one
+    /// chunk came (one for an empty body a response received). The chunk of a cloned body
+    /// comes through its tees, a microtask for each no read has pulled yet and one more before
+    /// the first tee has started, to the reads of both branches at once.
+    struct Arrival(Option<Arc<Mutex<Option<Job>>>>);
+
+    impl Arrival {
+        fn now() -> Self {
+            Self(None)
         }
-        match (empty, teed) {
-            (true, false) => 2 - u32::from(received),
-            (true, true) => 1 + root_unstarted,
-            (false, _) => 2 + unpulled + root_unstarted,
+
+        fn of(branch: Option<Branch>, empty: bool, received: bool) -> Self {
+            let slot: Arc<Mutex<Option<Job>>> = Arc::default();
+            let filled = slot.clone();
+            let settle: Job = Box::new(move || {
+                let job = lock(&filled).take();
+                if let Some(job) = job {
+                    job();
+                }
+            });
+            match branch {
+                None => hop(2 - u32::from(empty && received), settle),
+                Some(branch) if empty => close(branch, Box::new(move || hop(1, settle))),
+                Some(branch) => pull(branch, Box::new(move || hop(2, settle))),
+            }
+            Self(Some(slot))
         }
     }
 
-    /// A promise that settles `jobs` microtasks from now.
-    fn later<T: Clone + Send + 'static>(jobs: u32, outcome: Result<T, Error>) -> Promise<T> {
-        if jobs == 0 {
-            return Promise::attempt(outcome);
+    /// Runs `then` once the chunk has come to a branch, pulling the source if no read has.
+    fn pull((tee, second): Branch, then: Job) {
+        let mut state = lock(&tee);
+        if state.delivered {
+            drop(state);
+            return then();
         }
+        state.waiting.0.push((second, then));
+        if ::core::mem::replace(&mut state.pulled, true) {
+            return;
+        }
+        let parent = state.parent.clone();
+        let hops = 1 + u32::from(parent.is_none() && !state.started);
+        drop(state);
+        let arrive: Job = Box::new(move || {
+            hop(
+                hops,
+                Box::new(move || {
+                    let mut state = lock(&tee);
+                    state.delivered = true;
+                    let waiting = ::core::mem::take(&mut state.waiting);
+                    drop(state);
+                    waiting.release();
+                }),
+            );
+        });
+        match parent {
+            Some(parent) => pull(parent, arrive),
+            None => arrive(),
+        }
+    }
+
+    /// Runs `then` once the tee of an empty body has started, which closes its branches.
+    fn close((mut tee, mut second): Branch, then: Job) {
+        loop {
+            let parent = lock(&tee).parent.clone();
+            match parent {
+                Some(parent) => (tee, second) = parent,
+                None => break,
+            }
+        }
+        let mut state = lock(&tee);
+        if state.started {
+            drop(state);
+            return then();
+        }
+        state.closing.0.push((second, then));
+        if state.closing.0.len() == 1 {
+            let starting = tee.clone();
+            hop(
+                1,
+                Box::new(move || {
+                    let closing = ::core::mem::take(&mut lock(&starting).closing);
+                    closing.release();
+                }),
+            );
+        }
+    }
+
+    /// A promise that settles when the body has arrived.
+    fn later<T: Clone + Send + 'static>(
+        arrival: Arrival,
+        outcome: Result<T, Error>,
+    ) -> Promise<T> {
+        let Some(slot) = arrival.0 else {
+            return Promise::attempt(outcome);
+        };
         let (promise, resolver) = Promise::with_resolvers();
-        hop(
-            jobs,
-            Box::new(move || match outcome {
-                Ok(value) => resolver.resolve(value),
-                Err(error) => resolver.reject(error),
-            }),
-        );
+        *lock(&slot) = Some(Box::new(move || match outcome {
+            Ok(value) => resolver.resolve(value),
+            Err(error) => resolver.reject(error),
+        }));
         promise
     }
 
-    fn hop(jobs: u32, settle: Box<dyn FnOnce() + Send>) {
+    fn hop(jobs: u32, settle: Job) {
         super::__tsr_async::queue_microtask(move || {
             if jobs > 1 {
                 hop(jobs - 1, settle);
@@ -457,7 +551,7 @@ pub mod __tsr_host_fetch {
         fn finish(&mut self, cancelled: bool) -> Promise<()> {
             let mut source = self.tee.take();
             let mut pending = Vec::new();
-            while let Some(tee) = source {
+            while let Some((tee, _)) = source {
                 let mut tee = lock(&tee);
                 if tee.closed {
                     break;
@@ -489,7 +583,7 @@ pub mod __tsr_host_fetch {
             })))
         }
 
-        fn branch(bytes: Arc<Vec<u8>>, tee: Arc<Mutex<Tee>>) -> Self {
+        fn branch(bytes: Arc<Vec<u8>>, tee: Branch) -> Self {
             Self(Arc::new(Mutex::new(StreamState {
                 bytes,
                 tee: Some(tee),
@@ -715,9 +809,9 @@ pub mod __tsr_host_fetch {
             .get(&units("content-type"))
             .map(|value| mime_type(&text(&value)))
             .unwrap_or_default();
-        let (bytes, jobs) = response.take();
+        let (bytes, arrival) = response.take();
         later(
-            jobs,
+            arrival,
             bytes.map(|bytes| {
                 super::__tsr_host_blob::build(
                     ::std::vec![super::__tsr_host_blob::from_bytes(bytes)],
@@ -1103,9 +1197,9 @@ pub mod __tsr_host_fetch {
     // @helper host_fetch_json
     /// `response.json()`: the body's text parsed as `JSON.parse` parses it, a dynamic value.
     pub fn response_json(response: Response) -> Promise<super::__tsr_dyn::Value> {
-        let (bytes, jobs) = response.take();
+        let (bytes, arrival) = response.take();
         later(
-            jobs,
+            arrival,
             bytes.and_then(|bytes| {
                 let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
                 super::__tsr_dyn::json_parse(&units(&String::from_utf8_lossy(bytes)))
@@ -1115,9 +1209,9 @@ pub mod __tsr_host_fetch {
 
     /// `request.json()`: the request body's text parsed as `JSON.parse` parses it.
     pub fn request_json(request: Request) -> Promise<super::__tsr_dyn::Value> {
-        let (bytes, jobs) = request.0.take();
+        let (bytes, arrival) = request.0.take();
         later(
-            jobs,
+            arrival,
             bytes.and_then(|bytes| {
                 let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
                 super::__tsr_dyn::json_parse(&units(&String::from_utf8_lossy(bytes)))
@@ -1229,19 +1323,19 @@ pub mod __tsr_host_fetch {
         body: Option<Vec<u8>>,
         body_used: Mutex<bool>,
         /// The tees of the body stream `clone` made, as a response's.
-        tee: Mutex<Option<Arc<Mutex<Tee>>>>,
+        tee: Mutex<Option<Branch>>,
         signal: Option<super::__tsr_host_abort::AbortSignal>,
         options: Vec<(String, String)>,
     }
 
     impl Outgoing {
         /// Tees the body stream: the tee both this request and its clone then read through.
-        fn tee_again(&self) -> Option<Arc<Mutex<Tee>>> {
+        fn tee_again(&self) -> Option<Branch> {
             self.body.as_ref()?;
             let mut tee = lock(&self.tee);
-            let branch = tee_over(tee.take());
-            *tee = Some(branch.clone());
-            Some(branch)
+            let made = tee_over(tee.take());
+            *tee = Some((made.clone(), false));
+            Some((made, true))
         }
 
         fn option(&self, name: &str) -> Option<&str> {
@@ -1252,20 +1346,20 @@ pub mod __tsr_host_fetch {
                 .map(|(_, value)| value.as_str())
         }
 
-        fn take(&self) -> (Result<Vec<u8>, Error>, u32) {
+        fn take(&self) -> (Result<Vec<u8>, Error>, Arrival) {
             let Some(bytes) = &self.body else {
-                return (Ok(Vec::new()), 0);
+                return (Ok(Vec::new()), Arrival::now());
             };
             let mut used = lock(&self.body_used);
             if *used {
                 return (
                     Err(type_error("Body is unusable: Body has already been read")),
-                    0,
+                    Arrival::now(),
                 );
             }
             *used = true;
-            let jobs = read_jobs(lock(&self.tee).as_ref(), bytes.is_empty(), false);
-            (Ok(bytes.clone()), jobs)
+            let arrival = Arrival::of(lock(&self.tee).clone(), bytes.is_empty(), false);
+            (Ok(bytes.clone()), arrival)
         }
     }
 
@@ -1424,9 +1518,9 @@ pub mod __tsr_host_fetch {
     }
 
     pub fn request_text(request: Request) -> Promise<Vec<u16>> {
-        let (bytes, jobs) = request.0.take();
+        let (bytes, arrival) = request.0.take();
         later(
-            jobs,
+            arrival,
             bytes.map(|bytes| {
                 let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
                 units(&String::from_utf8_lossy(bytes))
@@ -1435,8 +1529,8 @@ pub mod __tsr_host_fetch {
     }
 
     pub fn request_bytes(request: Request) -> Promise<Vec<u8>> {
-        let (bytes, jobs) = request.0.take();
-        later(jobs, bytes)
+        let (bytes, arrival) = request.0.take();
+        later(arrival, bytes)
     }
 
     pub fn request_blob(request: Request) -> Promise<super::__tsr_host_blob::Blob> {
@@ -1446,9 +1540,9 @@ pub mod __tsr_host_fetch {
             .get(&units("content-type"))
             .map(|value| mime_type(&text(&value)))
             .unwrap_or_default();
-        let (bytes, jobs) = request.0.take();
+        let (bytes, arrival) = request.0.take();
         later(
-            jobs,
+            arrival,
             bytes.map(|bytes| {
                 super::__tsr_host_blob::build(
                     ::std::vec![super::__tsr_host_blob::from_bytes(bytes)],

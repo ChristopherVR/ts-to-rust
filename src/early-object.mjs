@@ -9,14 +9,22 @@ import ts from 'typescript';
 const K = ts.SyntaxKind;
 
 // Whether `node` (a constructor statement) can only read and write fields outside `later`
-// through `this`. `lookup(name)` gives the member of the class being made by that name.
-export function seesNoneOf(node, later, lookup, above) {
+// through `this`. `lookup(name)` gives the member of the class being made by that name, and
+// `closures` the arrow functions using `this` that fields hold (see src/constructor-closures.mjs).
+export function seesNoneOf(node, later, lookup, above, closures) {
   if (!later.size) return true;
   const seen = new Set();
   const member = (found, write) => {
     if (!found) return false;
     // A subclass field's initializer or constructor overwrites what a method stores in it.
-    if (found.kind === 'field') return !later.has(found) || write === K.EqualsToken;
+    if (found.kind === 'field') {
+      if (write === K.EqualsToken) return true;
+      if (later.has(found)) return false;
+      const held = closures.get(found);
+      if (!held || seen.has(held)) return true;
+      seen.add(held);
+      return scan(held);
+    }
     const bodies = found.kind === 'method' ? [found.decl] : [write ? found.set : found.get, found.get];
     return bodies.every(decl => {
       if (!decl?.body) return found.kind === 'accessor' && !write ? true : false;

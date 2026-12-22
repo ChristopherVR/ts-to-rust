@@ -40,6 +40,7 @@ import { collectionKeyType } from './collection-keys.mjs';
 import { recordCycle } from './json-records.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
+import { parameterSymbol, storesOnce } from './parameter-stores.mjs';
 import { createReasonLocals } from './reason-locals.mjs';
 import { createUncheckedReads } from './unchecked-reads.mjs';
 import { createCatchReach, DATA as DATA_REACHES, INSTANCE as INSTANCE_REACHES, PRIMITIVE as PRIMITIVE_REACHES } from './catch-reach.mjs';
@@ -3904,6 +3905,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const declaration = symbol?.valueDeclaration;
       if (inlined || !declaration || !ts.isParameter(declaration) || declaration.parent !== currentFunction) return value;
       if (changingParams.has(symbol)) failShared(node, shareableKind(value.type), 'a parameter the function changes cannot be stored in a value (JavaScript would share it)');
+      if (!storesOnce(checker, node, declaration)) exactHeld(value.type, node);
       const index = currentFunction.parameters.indexOf(declaration);
       if (!escaping.has(currentFunction)) escaping.set(currentFunction, new Set());
       escaping.get(currentFunction).add(index);
@@ -3925,7 +3927,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (!inlined && declaration && ts.isParameter(declaration) && declaration.parent === currentFunction) {
       // A borrowed parameter copied into a value: unobservable only when every caller passes a
-      // fresh value or module data, which the call sites check once all bodies are lowered.
+      // fresh value or module data, which the call sites check once all bodies are lowered, and
+      // no other use of the parameter here could tell the copy apart (src/parameter-stores.mjs).
+      if (!storesOnce(checker, node, declaration)) exactHeld(value.type, node);
       const index = currentFunction.parameters.indexOf(declaration);
       if (!escaping.has(currentFunction)) escaping.set(currentFunction, new Set());
       escaping.get(currentFunction).add(index);
@@ -3954,11 +3958,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       failShared(node, shareableKind(value.type), 'an array captured by a closure cannot be moved into a value while the closure can still be called');
     }
     let later = false;
+    const used = ts.isParameter(declaration) && ts.isIdentifier(declaration.name) ? parameterSymbol(checker, declaration) : symbol;
     (function scan(child) {
       if (later) return;
       const referenced = ts.isShorthandPropertyAssignment(child.parent) && child.parent.name === child
         ? checker.getShorthandAssignmentValueSymbol(child.parent) : checker.getSymbolAtLocation(child);
-      if (ts.isIdentifier(child) && child.pos > node.pos && referenced === symbol) later = true;
+      if (ts.isIdentifier(child) && child.pos > node.pos && referenced === used) later = true;
       else ts.forEachChild(child, scan);
     })(currentFunction);
     // Typed arrays whose bytes nothing writes (src/aliases.mjs) are stored as a copy where
@@ -8757,6 +8762,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && !symbols.has(targetSymbol(node))) {
       const input = readShared(expression(node.expression, locals), node.expression);
       if (input.type === 'bytes' || typedOf(input.type)) {
+        if (aliasesOf().mayBeWindow(node.expression)) {
+          views.unsupported(node, [typedOf(input.type) ?? 'u8'], 'byteOffset of a typed array that may be a window of another one\'s bytes');
+        }
         return { type: 'f64', ir: { kind: 'literal', type: 'f64', value: '0' } };
       }
     }
@@ -13578,6 +13586,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const declaration = symbol.valueDeclaration;
       if (local.parameter && declaration && ts.isParameter(declaration) && declaration.parent === currentFunction
           && (isCollection(local.type) || local.type === 'bytes')) {
+        if (!storesOnce(checker, fnNode, declaration)) exactHeld(local.type, declaration.name);
         const index = currentFunction.parameters.indexOf(declaration);
         if (!escaping.has(currentFunction)) escaping.set(currentFunction, new Set());
         escaping.get(currentFunction).add(index);
@@ -28634,9 +28643,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         ? { kind: 'let', name, type: field.type, mutable: true, value: { kind: 'undefined', type: field.type } }
         : { kind: 'declare', name, type: field.type });
     }
-    // `deferred`: function fields made once the object exists; `closures`: every field that
-    // holds such a function, through which code can reach the object.
-    ctorState = { info, fieldLocals, fields, allocated: false, assigned: new Set(), deferred: new Map(), closures: new Set() };
+    // `deferred`: function fields made once the object exists; `closures`: the arrow function
+    // of every such field, through which code can reach the object.
+    ctorState = { info, fieldLocals, fields, allocated: false, assigned: new Set(), deferred: new Map(), closures: new Map() };
     let params = [];
     const unpackedCtor = [];
     try {
@@ -28846,7 +28855,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     body.push({ kind: 'assign', name: ctorState.fieldLocals.get(field), op: '=', value });
     ctorState.assigned.add(field);
     ctorState.deferred.set(field, { initializer, locals, cls, function: currentFunction });
-    ctorState.closures.add(field);
+    ctorState.closures.set(field, arrow);
     return true;
   }
 
@@ -28868,6 +28877,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (ctorState.deferred.size && decl?.initializer
             && mentionsThisField(decl.initializer, new Set([...ctorState.deferred.keys()].map(deferred => deferred.key)))) {
           fail(decl.initializer, 'a field initializer cannot read a field holding an arrow function that uses `this` (the object does not exist yet); assign it in the constructor');
+        }
+        // The object exists already: the fields still to come hold placeholders.
+        if (ctorState.allocated && decl?.initializer) {
+          const later = fieldsBelow(cls);
+          for (const item of cls.fields) if (!ctorState.assigned.has(item)) later.add(item);
+          if (!seesNone(decl.initializer, later)) {
+            fail(decl.initializer, 'this field initializer could see fields that have not been set yet (a base class constructor uses `this`); assign it in the constructor');
+          }
         }
         if (!own) {
           if (decl.initializer) assign(field, coerce(owned(expression(decl.initializer, locals), decl.initializer), field.type, decl.initializer));
@@ -28978,14 +28995,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return later;
   }
 
+  // Whether `node`, run while the object is being made, sees none of `fields` (src/early-object.mjs).
+  function seesNone(node, fields) {
+    const made = ctorState.info;
+    return seesNoneOf(node, fields, name => made.members.get(name) ?? inheritedMember(made, name),
+      use => memberAt(use.parent, true), ctorState.closures);
+  }
+
   function constructorStatements(statements, scope, body, leaf, cls) {
     statements.forEach((statement, index) => {
       if (deferredStatement(statement, scope, body)) return;
       if (!leaf && escapesThis(statement)) {
         const later = fieldsBelow(cls);
-        const made = ctorState.info;
-        const lookup = name => made.members.get(name) ?? inheritedMember(made, name);
-        if (!seesNoneOf(statement, later, lookup, (node, name) => memberAt(node.parent, true))) {
+        if (!seesNone(statement, later)) {
           fail(statement, 'here `this` can only read and assign fields: a base class constructor runs before the object exists, and this use could see fields its subclasses have not set yet');
         }
         ctorState.early = true;
@@ -29024,7 +29046,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function provePending(statements, pending, node) {
     const open = new Set(pending);
     // Fields holding the object itself: reading one reaches the unfinished object.
-    const holders = new Set(ctorState.closures);
+    const holders = new Set();
     const fieldOf = access => namedAccess(access) && !q(access)
       && stripParens(access.expression).kind === K.ThisKeyword ? memberAt(access, true) : undefined;
     for (const statement of statements) {
@@ -29041,6 +29063,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             if (!written && open.has(member)) fail(access, `field ${member.key} is read before this constructor assigns it`);
             if (!written && holders.has(member)) {
               fail(access, `this statement reads the object through field ${member.key} before every field is assigned`);
+            }
+            if (!written && ctorState.closures.has(member) && !seesNone(ctorState.closures.get(member), open)) {
+              fail(access, `this statement reads field ${member.key}, whose function uses the object, before every field is assigned`);
             }
             return;
           }
@@ -30079,7 +30104,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
   for (const check of escapingChecks) {
-    if (!escaping.get(check.declaration)?.has(check.index) || check.forward) continue;
+    if (!escaping.get(check.declaration)?.has(check.index)) continue;
+    if (check.forward) {
+      const parameter = check.forward.declaration.parameters[check.forward.index];
+      if (!storesOnce(checker, stripAssertions(check.node), parameter)) {
+        exactHeld(safeValueType(checker.getTypeAtLocation(check.node)), check.node);
+      }
+      continue;
+    }
     let argument = stripAssertions(check.node);
     const binding = ts.isIdentifier(argument) && symbols.get(canonical(checker.getSymbolAtLocation(argument)));
     const data = binding?.data && !binding.state && !returnedParams.get(check.declaration)?.has(check.index);

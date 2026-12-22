@@ -340,10 +340,14 @@ impl Emitter<'_> {
                         .typed()
                         .is_some_and(|typed| !typed.is_bigint() && typed != Typed::View)
                     {
-                        format!(
-                            "&({}).iter().map(|value| f64::from(*value)).collect::<::std::vec::Vec<f64>>()",
-                            source.rust
-                        )
+                        if source.ty.typed() == Some(Typed::F64) {
+                            format!("&({}).to_vec()", source.rust)
+                        } else {
+                            format!(
+                                "&({}).iter().map(|value| f64::from(*value)).collect::<::std::vec::Vec<f64>>()",
+                                source.rust
+                            )
+                        }
                     } else {
                         return invalid(format!("views.from of {}", source.ty));
                     };
