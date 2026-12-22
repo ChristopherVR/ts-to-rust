@@ -1723,10 +1723,9 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
         changed = false;
         for node in &nodes {
             let fails = node.fatal
-                || node
-                    .calls
-                    .iter()
-                    .any(|callee| fallible.functions.contains(callee) || waits && *callee == "__tsr_load")
+                || node.calls.iter().any(|callee| {
+                    fallible.functions.contains(callee) || waits && *callee == "__tsr_load"
+                })
                 || node
                     .invoked
                     .iter()
