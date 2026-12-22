@@ -70,6 +70,21 @@ fn shapes(item: &str) -> Vec<&'static str> {
     if item.contains("::NAN") {
         lints.push("invalid_nan_comparisons");
     }
+    // `if (x) {}`, and `return;` at the end of a branch.
+    if empty_branch(item) {
+        lints.extend(["clippy::needless_ifs", "clippy::needless_else"]);
+    }
+    if item.lines().any(|line| line.trim() == "return;") {
+        lints.push("clippy::needless_return");
+    }
+    // `x > 0 && x > 1`, `x > 1 || x == 1`, `x > 0 && x < 0`.
+    if (item.contains(" && ") || item.contains(" || ")) && repeated_comparison(item) {
+        lints.extend([
+            "clippy::double_comparisons",
+            "clippy::redundant_comparisons",
+            "clippy::impossible_comparisons",
+        ]);
+    }
     let boolean = [
         "return true",
         "return false",
@@ -127,6 +142,31 @@ fn identical_branches(item: &str) -> bool {
                 .split_whitespace()
                 .eq(item[start + 1..after].split_whitespace())
     })
+}
+
+/// Whether an `if` or `else` block is empty.
+fn empty_branch(item: &str) -> bool {
+    let lines: Vec<&str> = item.lines().map(str::trim).collect();
+    lines.windows(2).any(|pair| {
+        pair[0].ends_with('{')
+            && (pair[0].starts_with("if ") || pair[0].contains("else"))
+            && pair[1].starts_with('}')
+    })
+}
+
+/// Whether two comparisons of the function have the same name on their left.
+fn repeated_comparison(item: &str) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    [" < ", " > ", " <= ", " >= ", " == "]
+        .iter()
+        .flat_map(|op| item.match_indices(op))
+        .any(|(at, _)| {
+            let before = &item[..at];
+            let start = before
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                .map_or(0, |index| index + 1);
+            start < at && !seen.insert(&before[start..])
+        })
 }
 
 /// Whether an `else if` tests what an earlier `if` of the function tests.
