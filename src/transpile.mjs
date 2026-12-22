@@ -48,6 +48,7 @@ import { createBufferViews, viewKindOf } from './buffer-views.mjs';
 import { streamViewKinds } from './streams.mjs';
 import { zoneLabels } from './date-zone-labels.mjs';
 import { createIntlStatic } from './intl-static.mjs';
+import { createIntlRuntime } from './intl-runtime.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
 import { createStringMethods } from './string-methods.mjs';
 import { IntlUnsupported, collatorSpec, defaultExceptions, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
@@ -929,6 +930,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Intl's lists of supported values and locales (src/intl-static.mjs).
   const intlStatic = createIntlStatic({ ts, builtin, textLiteral, fail, arrayType: arrayOf,
     stripAssertions: node => stripAssertions(node) });
+  // Locales chosen when the program runs (src/intl-runtime.mjs).
+  const intlRuntime = createIntlRuntime({ ts, checker, fail, numberIr, arrayOf, optionalOf,
+    expression: (node, locals) => expression(node, locals), stripAssertions: node => stripAssertions(node),
+    isUndefined: node => isUndefined(node),
+    sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) });
   // Local arrays with holes (src/holes.mjs).
   const holes = createHoles({ checker, fail, stripParens: node => stripParens(node), elementOf, definedOf, nullishOf, optionalOf,
     arrayOf, builtin: identifier => builtin(identifier), valueType: type => valueType(type), unshared: type => unshared(type),
@@ -16105,20 +16111,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // No locale (omitted, `undefined` or `[]`) is the host's default locale, read when the
     // program runs. The program carries the formats of DEFAULT_LOCALES and stops with a
     // panic for any other default (native/src/host/locale.rs).
-    const defaultLocale = !arg || isUndefined(arg) && arg.kind !== K.NullKeyword
-      || ts.isArrayLiteralExpression(arg) && !arg.elements.length;
-    if (defaultLocale) {
-      const name = '__tsr_locale_tag' + chainCount++;
-      bindings.push({ name, value: { kind: 'host', op: 'locale.default', args: [] } });
-      for (const tag of DEFAULT_LOCALES) {
-        candidates.push({ test: { kind: 'binary', op: '===', left: { kind: 'variable', name }, right: literal(tag) }, tag });
-      }
-      const op = value ? 'intl.unsupportedDateFormat' : list ? 'locale.unsupportedList' : 'locale.unsupported';
-      candidates.unsupported = { kind: 'host', op, args: [{ kind: 'variable', name }] };
-    }
-    if (!defaultLocale && !requested.length) invalid();
-    let fallback = defaultLocale;
-    for (const item of defaultLocale ? [] : requested) {
+    // Locales known only when the program runs, and the default locale: every locale's format
+    // (src/intl-runtime.mjs).
+    const runtimeLocales = intlRuntime.isAbsent(locales) || intlRuntime.isRuntime(locales);
+    const requestedName = runtimeLocales && '__tsr_locales_requested' + chainCount++;
+    if (runtimeLocales) bindings.push({ name: requestedName, value: intlRuntime.requested(node, locales, locals) });
+    else if (!requested.length) invalid();
+    let fallback = runtimeLocales;
+    for (const item of runtimeLocales ? [] : requested) {
       if (!item || ts.isSpreadElement(item) || ts.isOmittedExpression(item)) invalid();
       const fixed = ts.isStringLiteralLike(item);
       const type = checker.getTypeAtLocation(item);
@@ -16146,7 +16146,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (!fallback) fail(node, 'Unsupported Date locale: include an available fallback after the locale choices');
     const { config, fields, optionalRecord } = dateLocaleOptions(node, locals, bindings);
-    if (bindings.length === (value ? 0 : range ? 2 : 1)) {
+    if (!runtimeLocales && bindings.length === (value ? 0 : range ? 2 : 1)) {
       const format = dateLocale(node, method, requested.map(e => e.text), config, Boolean(parts), ranges);
       const call = { kind: 'datecall', op, args: value ? [] : range ? [receiver.ir, end] : [receiver.ir], format };
       return node.constructs ? node.constructs(call) : call;
@@ -16213,10 +16213,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return choose(optionalRecord.absent, format(candidate, {}, fields.length), present);
     };
     const thrown = value || Boolean(node.constructs);
-    let result = candidates.unsupported ? thrown ? candidates.unsupported : { kind: 'conditional',
-      test: { kind: 'numbertest', op: 'nan', value: { kind: 'datecall', op: 'gettime', args: [input] } },
-      yes: invalidDate(), no: candidates.unsupported }
-      : candidates.length ? selected(candidates.pop()) : thrown ? failure('RangeError', 'Incorrect locale information provided') : invalidDate();
+    let result;
+    if (runtimeLocales) {
+      const chosen = intlRuntime.select({ node, kind: 'DateTimeFormat', requested: requestedName, leaf: tag => selected({ tag }),
+        result: value ? 'formatter' : list ? 'texts' : 'text' });
+      // A Date method of an invalid time does not read its locales.
+      result = thrown ? chosen : { kind: 'conditional',
+        test: { kind: 'numbertest', op: 'nan', value: { kind: 'datecall', op: 'gettime', args: [input] } },
+        yes: invalidDate(), no: chosen };
+    } else {
+      result = candidates.length ? selected(candidates.pop()) : thrown ? failure('RangeError', 'Incorrect locale information provided') : invalidDate();
+    }
     for (const candidate of candidates.reverse()) {
       result = choose(candidate.test, selected(candidate), result);
     }
@@ -16363,7 +16370,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (method !== 'format' && !parts) fail(node, `Intl.ListFormat.prototype.${method} is not supported; use format(list)`);
     const [arg, ...more] = node.arguments;
     if (!arg || more.length || ts.isSpreadElement(arg)) fail(node, `${method} takes one array of strings`);
-    if (construction && !isPure(arg) && !literalDateTimeFormat(construction)) {
+    // (An array of pure elements has no effect to order against the constructor's arguments.)
+    if (construction && !isPure(arg) && !(ts.isArrayLiteralExpression(arg) && arg.elements.every(element => isPure(element)))
+        && !literalDateTimeFormat(construction)) {
       fail(arg, `${method} of an Intl.ListFormat with computed arguments takes a variable or literal`);
     }
     const list = expression(arg, locals);
@@ -16755,8 +16764,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (kind === 'Segmenter') return segmenterSpec(locales, options);
     if (kind === 'RelativeTimeFormat') {
       // A formatter value (a typed spec without a unit) holds every unit's spec.
-      if (!options?.__unit) return typed ? relativeTimeValueSpec(locales, options) : { resolved: new Intl.RelativeTimeFormat(locales, options).resolvedOptions() };
-      return relativeTimeSpec(locales, options, typed);
+      if (!options?.__unit && !typed) return { resolved: new Intl.RelativeTimeFormat(locales, options).resolvedOptions() };
+      return intlRuntime.shared(kind, locales, options, [typed],
+        () => options?.__unit ? relativeTimeSpec(locales, options, typed) : relativeTimeValueSpec(locales, options));
     }
     if (kind === 'ListFormat') return listFormatSpec(locales, options);
     if (kind === 'DisplayNames') {
@@ -16766,7 +16776,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const names = new Intl.DisplayNames(locales, rest);
       return { resolved: names.resolvedOptions(), text: code === undefined ? undefined : names.of(code) };
     }
-    return kind === 'PluralRules' ? pluralRulesSpec(locales, options) : numberFormatSpec(locales, options, typed, ranges, exact);
+    return kind === 'PluralRules' ? pluralRulesSpec(locales, options) : intlRuntime.shared(kind, locales, options,
+      [typed, ranges, exact], () => numberFormatSpec(locales, options, typed, ranges, exact));
   }
   // `n.toLocaleString(locales, options)`, `Intl.NumberFormat(locales, options).format(n)` and
   // `Intl.PluralRules(locales, options).select(n)` (`node.arguments` are the locales and options,
@@ -16803,26 +16814,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const invalid = () => fail(node, `${label} requires a literal locale or a finite union of literal locales, alone or in a nonempty list`);
     const defaultLocale = !arg || isUndefined(arg) && arg.kind !== K.NullKeyword
       || ts.isArrayLiteralExpression(arg) && !arg.elements.length;
-    if (defaultLocale) {
+    // Locales known only when the program runs, and the default locale: every locale's format
+    // (src/intl-runtime.mjs). Collators and segmenters take these paths elsewhere.
+    const runtimeLocales = !icu && (defaultLocale || intlRuntime.isRuntime(locales));
+    const requestedName = runtimeLocales && '__tsr_locales_requested' + chainCount++;
+    if (runtimeLocales) bindings.push({ name: requestedName, value: intlRuntime.requested(node, locales, locals) });
+    if (defaultLocale && icu) {
       const name = '__tsr_locale_tag' + chainCount++;
       bindings.push({ name, value: { kind: 'host', op: 'locale.default', args: [] } });
       const tag = { kind: 'variable', name };
       // Collators and segmenters of the en-US default serve every default locale without
       // rules of its own (see defaultExceptions).
-      if (kind === 'Collator' || kind === 'Segmenter') {
-        const listedTag = { kind: 'host', op: 'locale.listed', args: [tag, literal(defaultExceptions(kind))] };
-        candidates.push({ test: { kind: 'unary', op: '!', value: listedTag }, tag: DEFAULT_LOCALES[0] });
-      } else {
-        for (const locale of DEFAULT_LOCALES) {
-          candidates.push({ test: { kind: 'binary', op: '===', left: tag, right: literal(locale) }, tag: locale });
-        }
-      }
+      const listedTag = { kind: 'host', op: 'locale.listed', args: [tag, literal(defaultExceptions(kind))] };
+      candidates.push({ test: { kind: 'unary', op: '!', value: listedTag }, tag: DEFAULT_LOCALES[0] });
       candidates.unsupported = { kind: 'host', op: numbered ? 'locale.unsupportedNumber' : listed ? 'locale.unsupportedList' : 'locale.unsupported',
         args: [tag] };
     }
     if (!defaultLocale && !requested.length) invalid();
-    let fallback = defaultLocale;
-    for (const item of defaultLocale ? [] : requested) {
+    let fallback = defaultLocale || runtimeLocales;
+    for (const item of defaultLocale || runtimeLocales ? [] : requested) {
       if (!item || ts.isSpreadElement(item) || ts.isOmittedExpression(item)) invalid();
       const fixed = ts.isStringLiteralLike(item);
       const type = checker.getTypeAtLocation(item);
@@ -16868,7 +16878,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fields.push({ key: '__unit', choices: members.map(t => t.value), name, optional: false });
       }
     }
-    const computed = bindings.length > (spec ? 0 : range || compare ? 2 : 1);
+    const computed = bindings.length > (spec ? 0 : range || compare ? 2 : 1) + (runtimeLocales ? 1 : 0);
     const failure = (name, message) => ({ kind: 'expect',
       value: { kind: 'undefined', type: numbered ? 'optionalnumber' : listed ? optionalOf(arrayOf('text')) : 'optionaltext', annotated: true },
       error: { kind: 'newerror', name, message: literal(message) } });
@@ -16931,7 +16941,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const present = optionalRecord.reads.reduceRight((then, binding) => ({ kind: 'bind', ...binding, then }), supplied);
       return choose(optionalRecord.absent, format(candidate, {}, fields.length), present);
     };
-    let result = candidates.unsupported ?? selected(candidates.pop());
+    let result = runtimeLocales ? intlRuntime.select({ node, kind, requested: requestedName, leaf: tag => selected({ tag }),
+      result: numbered ? 'number' : listed ? 'texts' : 'text' })
+      : candidates.unsupported ?? selected(candidates.pop());
     for (const candidate of candidates.reverse()) result = choose(candidate.test, selected(candidate), result);
     for (const { test, message } of errors.reverse()) result = choose(test, failure('RangeError', message), result);
     return bindings.reduceRight((then, binding) => ({ kind: 'bind', ...binding, then }), result);
@@ -17136,6 +17148,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const format = new Intl.DateTimeFormat(tags, config);
     if (format.format(sample) !== expected) fail(node, 'Unsupported Date locale options');
     const resolved = format.resolvedOptions();
+    // While every locale is compiled (src/intl-runtime.mjs), once for locales that format alike.
+    return intlRuntime.sharedDate(format, resolved, config, [method, parts, ranges, zone, requestedZone], () => describe());
+    function describe() {
     const rule = calendarRules.get(resolved.calendar);
     if (resolved.calendar !== 'gregory' && resolved.calendar !== 'iso8601' && !rule) {
       fail(node, 'Unsupported Date calendar: ' + resolved.calendar);
@@ -17377,6 +17392,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ...parts && { types: shape.map(p => p.type) } };
     if (ranges) result.ranges = dateRanges(node, method, tags, config, format, result);
     return result;
+    }
   }
 
   // ICU's DateIntervalFormat formats a range by the largest calendar field in which the two
@@ -30328,7 +30344,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ...(isCommonJsEntry(source, program.getCompilerOptions()) ? { commonjs: true } : {}),
     ...(environment.length ? { environment } : {}),
     ...(entryNamespaces.length ? { namespaces: { variants: namespaceVariants(), exports: entryNamespaces } } : {}),
-    ...(icuData.payloads.length || icuData.segmenters.length ? { icu: icuData } : {}) };
+    ...(icuData.payloads.length || icuData.segmenters.length ? { icu: icuData } : {}),
+    ...(intlRuntime.tables.length ? { localetables: intlRuntime.tables, localestrings: intlRuntime.strings,
+      localecolumns: intlRuntime.columns } : {}) };
   if (interopIr && sharedCollections.size && [...JSON.stringify(interopIr).matchAll(/class<([A-Za-z0-9]+)>/gu)]
     .some(match => sharedCollectionByName.has(match[1]))) {
     throw new Error(`${source.fileName}: a collection the program shares cannot cross into a package kept as JavaScript`);

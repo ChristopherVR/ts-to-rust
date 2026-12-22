@@ -201,6 +201,10 @@ pub(crate) struct Emitter<'m> {
     environment: &'m [crate::ir::EnvironmentAssumption],
     /// See `Module::icu`.
     icu: &'m crate::ir::IcuData,
+    /// See `Module::localetables`.
+    locale_tables: &'m [String],
+    /// See `Module::localestrings` and `Module::localecolumns`.
+    locale_texts: (&'m [String], &'m [Vec<u32>]),
     used_regexes: RefCell<std::collections::BTreeSet<usize>>,
     helper_fragments: RefCell<HashSet<&'static str>>,
     loop_labels: std::cell::Cell<usize>,
@@ -562,6 +566,8 @@ impl<'m> Emitter<'m> {
             data_reasons: module.datareasons || module.interop.is_some(),
             environment: &module.environment,
             icu: &module.icu,
+            locale_tables: &module.localetables,
+            locale_texts: (&module.localestrings, &module.localecolumns),
             used_regexes: RefCell::default(),
             helper_fragments: RefCell::default(),
             loop_labels: std::cell::Cell::new(0),

@@ -353,11 +353,12 @@ pub mod __tsr_host_locale_tags {
     /// ICU's canonical form of a well-formed tag (lowercase subtags).
     fn canonicalize(mut tag: Tag) -> Tag {
         // `sgn-<region>` is a sign language of its own.
-        if tag.language == "sgn" && !tag.region.is_empty() {
-            if let Some(to) = alias(aliases::SIGN_LANGUAGES, &tag.region.to_ascii_uppercase()) {
-                tag.language = String::from(to);
-                tag.region.clear();
-            }
+        if tag.language == "sgn"
+            && !tag.region.is_empty()
+            && let Some(to) = alias(aliases::SIGN_LANGUAGES, &tag.region.to_ascii_uppercase())
+        {
+            tag.language = String::from(to);
+            tag.region.clear();
         }
         // ICU takes a leading `baku1926` of a tag with neither script nor region as the script,
         // and drops the other variants.
@@ -490,10 +491,10 @@ pub mod __tsr_host_locale_tags {
     }
 
     /// ECMA-402's BestAvailableLocale over the sorted `available` entries.
-    fn best<'a>(available: &'a [(&'a str, u16)], base: &str) -> Option<(&'a str, u16)> {
+    fn best<'a>(available: &[Entry<'a>], base: &str) -> Option<Entry<'a>> {
         let mut candidate = base;
         loop {
-            if let Ok(index) = available.binary_search_by(|(tag, _)| (*tag).cmp(candidate)) {
+            if let Ok(index) = available.binary_search_by(|(tag, _, _)| (*tag).cmp(candidate)) {
                 return Some(available[index]);
             }
             let mut at = candidate.rfind('-')?;
@@ -505,29 +506,29 @@ pub mod __tsr_host_locale_tags {
     }
 
     /// A table of the formats a program carries for one `Intl` call whose locale is chosen at
-    /// run time: the `u` keys that change them, then `tag=format` entries sorted by tag
-    /// (`tag` may end in `-u-ca-x` or `-u-nu-x` for the keys' derived values).
+    /// run time: the `u` keys that change them, then `tag=format~defaults` entries sorted by
+    /// tag. `defaults` are the locale's values of the keys, separated by dots; a tag with
+    /// `-u-` keywords has an entry for each other value the program was compiled for.
     pub struct Table {
-        keys: Vec<(&'static str, Vec<&'static str>)>,
-        entries: Vec<(&'static str, u16)>,
+        keys: Vec<&'static str>,
+        entries: Vec<Entry<'static>>,
     }
+
+    /// A tag, its format's number and its default values.
+    type Entry<'a> = (&'a str, u16, &'a str);
 
     pub fn table(text: &'static str, cache: &'static OnceLock<Table>) -> &'static Table {
         cache.get_or_init(|| {
             let (keys, entries) = text.split_once('|').unwrap_or(("", text));
             Table {
-                keys: keys
-                    .split(' ')
-                    .filter(|key| !key.is_empty())
-                    .map(|key| {
-                        let (name, values) = key.split_once(':').unwrap_or((key, ""));
-                        (name, values.split(',').filter(|v| !v.is_empty()).collect())
-                    })
-                    .collect(),
+                keys: keys.split(' ').filter(|key| !key.is_empty()).collect(),
                 entries: entries
                     .split(';')
                     .filter_map(|entry| entry.split_once('='))
-                    .map(|(tag, format)| (tag, format.parse().unwrap_or_default()))
+                    .map(|(tag, value)| {
+                        let (format, defaults) = value.split_once('~').unwrap_or((value, ""));
+                        (tag, format.parse().unwrap_or_default(), defaults)
+                    })
                     .collect(),
             }
         })
@@ -551,22 +552,21 @@ pub mod __tsr_host_locale_tags {
             let lookup = |tag: &Tag| -> Option<u16> {
                 let base = tag.base();
                 let posix = tag.keyword("va") == Some("posix");
-                let (found, format) = posix
+                let (found, format, defaults) = posix
                     .then(|| best(&self.entries, &::std::format!("{base}-u-va-posix")))
                     .flatten()
-                    .filter(|(found, _)| found.ends_with("-u-va-posix"))
+                    .filter(|(found, _, _)| found.ends_with("-u-va-posix"))
                     .or_else(|| best(&self.entries, &base))?;
                 let mut extension = String::new();
-                for (key, derived) in &self.keys {
-                    let Some(value) = tag.keyword(key).filter(|value| supported(key, value)) else {
+                let mut defaults = defaults.split('.');
+                for key in &self.keys {
+                    let default = defaults.next().unwrap_or_default();
+                    let Some(value) = tag
+                        .keyword(key)
+                        .filter(|value| supported(key, value) && *value != default)
+                    else {
                         continue;
                     };
-                    if !derived.contains(&value) {
-                        ::std::panic!(
-                            "the locale {:?} names {key}-{value}, which was not compiled in for a locale chosen at run time",
-                            tag.full()
-                        );
-                    }
                     extension.push('-');
                     extension.push_str(key);
                     extension.push('-');
@@ -575,18 +575,24 @@ pub mod __tsr_host_locale_tags {
                 if extension.is_empty() {
                     return Some(format);
                 }
-                let key = ::std::format!("{found}-u{extension}");
-                Some(
-                    self.entries
-                        .binary_search_by(|(tag, _)| (*tag).cmp(key.as_str()))
-                        .map_or(format, |index| self.entries[index].1),
-                )
+                let extended = ::std::format!("{found}-u{extension}");
+                let index = self
+                    .entries
+                    .binary_search_by(|(tag, _, _)| (*tag).cmp(extended.as_str()));
+                match index {
+                    Ok(index) => Some(self.entries[index].1),
+                    Err(_) => ::std::panic!(
+                        "the locale {:?} names {:?}, which was not compiled in for a locale chosen at run time",
+                        tag.full(),
+                        extension.trim_start_matches('-')
+                    ),
+                }
             };
             requested
                 .iter()
-                .find_map(&lookup)
-                .or_else(|| parse(default).ok().as_ref().and_then(&lookup))
-                .or_else(|| parse(&[101, 110, 45, 85, 83]).ok().as_ref().and_then(&lookup))
+                .find_map(lookup)
+                .or_else(|| parse(default).ok().as_ref().and_then(lookup))
+                .or_else(|| parse(&[101, 110, 45, 85, 83]).ok().as_ref().and_then(lookup))
                 .unwrap_or_default()
         }
     }
@@ -612,6 +618,26 @@ pub mod __tsr_host_locale_tags {
         }
         let default = if tags.is_empty() { default() } else { Vec::new() };
         f64::from(table.find(&tags, &default))
+    }
+
+    /// `problem` of an owned list.
+    pub fn problem_of(requested: Vec<Vec<u16>>) -> Option<Vec<u16>> {
+        problem(&requested)
+    }
+
+    /// A locale the program has no format for stops it.
+    pub fn stop(message: &[u16]) -> Vec<u16> {
+        ::std::panic!("{}", String::from_utf16_lossy(message))
+    }
+
+    /// `stop` where the result is a list of strings.
+    pub fn stop_list(message: &[u16]) -> Vec<Vec<u16>> {
+        ::std::panic!("{}", String::from_utf16_lossy(message))
+    }
+
+    /// `stop` where the result is a number.
+    pub fn stop_number(message: &[u16]) -> f64 {
+        ::std::panic!("{}", String::from_utf16_lossy(message))
     }
 
     /// `Intl.getCanonicalLocales` of a list of well-formed tags.

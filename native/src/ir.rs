@@ -43,6 +43,16 @@ pub(crate) struct Module {
     /// The ICU4X data of the program's collators and segmenters (see `IcuData`).
     #[serde(default)]
     pub icu: IcuData,
+    /// The formats of every locale for `Intl` calls whose locale is chosen at run time
+    /// (src/intl-runtime.mjs).
+    #[serde(default)]
+    pub localetables: Vec<String>,
+    /// The texts of compiled formats that differ between locales, and for each place that
+    /// reads one, the number of each locale's format's text in `localestrings`.
+    #[serde(default)]
+    pub localestrings: Vec<String>,
+    #[serde(default)]
+    pub localecolumns: Vec<Vec<u32>>,
     /// The public `Namespace` enum and the entry-point functions that take or return it.
     #[serde(default)]
     pub namespaces: Option<EntryNamespaces>,
