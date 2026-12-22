@@ -591,8 +591,11 @@ export function analyzeSource(source, program, project, options = {}) {
     return lowerToFixpoint(source, program, project, { ...options, state });
   } catch (error) {
     if (error === NEEDS_LOAD) return lowerToFixpoint(source, program, project, { ...options, runtimeLoad: true });
-    // (An await that nothing settles stays unsettled when the program runs, too.)
-    if (!state.loadCode || /top-level await waits for something other than promise jobs/u.test(error.message)) throw error;
+    // (An await that nothing settles stays unsettled when the program runs, too. And the browser
+    // playground, which cannot evaluate at compile time, must not convert what the command line
+    // converts that way into something else.)
+    if (!state.loadCode || /top-level await waits for something other than promise jobs|needs a separate JavaScript realm/u
+      .test(error.message)) throw error;
     original = error;
   }
   try {

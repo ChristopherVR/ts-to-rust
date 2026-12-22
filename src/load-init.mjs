@@ -4,7 +4,6 @@
 // run by the compiled program instead: an `init()` function that runs the top-level code of every
 // module once, in the order Node.js evaluates them, and assigns each module binding where its
 // declaration stands. Every export runs it first (see docs/language/module-data.md).
-import vm from 'node:vm';
 import ts from 'typescript';
 
 const K = ts.SyntaxKind;
@@ -21,15 +20,13 @@ const SCHEDULING = new Set(['Promise', 'setTimeout', 'setInterval', 'setImmediat
 // The globals compile-time evaluation has: ECMAScript's own (and the encoders). Code naming any
 // other global (`console`, `process`, `fetch`, `URL`, timers) does something compiled module data
 // cannot; `Promise` needs the event loop, and `WebAssembly` is not there.
-let ecmaNames;
-function ecmaScript(name) {
-  if (!ecmaNames) {
-    ecmaNames = new Set(vm.runInNewContext('Object.getOwnPropertyNames(globalThis)'));
-    for (const extra of ['TextEncoder', 'TextDecoder']) ecmaNames.add(extra);
-    for (const missing of ['console', 'WebAssembly', 'Promise']) ecmaNames.delete(missing);
-  }
-  return ecmaNames.has(name);
-}
+// (A list, not a realm: the browser playground has no `node:vm`.)
+const ECMASCRIPT = new Set(('AggregateError Array ArrayBuffer AsyncDisposableStack Atomics BigInt BigInt64Array BigUint64Array '
+  + 'Boolean DataView Date DisposableStack Error EvalError FinalizationRegistry Float16Array Float32Array Float64Array Function '
+  + 'Infinity Int16Array Int32Array Int8Array Intl Iterator JSON Map Math NaN Number Object Proxy RangeError ReferenceError '
+  + 'Reflect RegExp Set SharedArrayBuffer String SuppressedError Symbol SyntaxError TextDecoder TextEncoder TypeError URIError '
+  + 'Uint16Array Uint32Array Uint8Array Uint8ClampedArray WeakMap WeakRef WeakSet decodeURI decodeURIComponent encodeURI '
+  + 'encodeURIComponent escape eval globalThis isFinite isNaN parseFloat parseInt undefined unescape').split(' '));
 
 // Whether `node` reads the clock or a random number: the values of compile time would differ.
 function ambientCall(node, isGlobal) {
@@ -115,7 +112,7 @@ export function findLoadEffect({ modules, checker, effects, canonical }) {
   const visit = node => {
     if (found) return;
     if (ts.isIdentifier(node)) {
-      if (node.parent && namesValue(node) && node.text !== 'undefined' && isGlobal(node) && !ecmaScript(node.text)) {
+      if (node.parent && namesValue(node) && node.text !== 'undefined' && isGlobal(node) && !ECMASCRIPT.has(node.text)) {
         // (Compile-time evaluation runs `process.nextTick` too; the rest of `process` it lacks.)
         const tick = node.text === 'process' && ts.isPropertyAccessExpression(node.parent) && node.parent.name.text === 'nextTick';
         if (SCHEDULING.has(node.text) || tick) scheduled ??= node;

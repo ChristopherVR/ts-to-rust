@@ -1,7 +1,7 @@
 // Math.random: V8's xorshift128+ seeded per thread from the OS. Its sequence cannot match
 // Node's, so the test compares properties that hold for every run.
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const SOURCE = `
 export function samples(): string {
@@ -45,8 +45,10 @@ export function mapped(): string {
 `, ['mapped']);
 });
 
-test('Math.random in module data computed at load time fails closed', async t => {
-  await rejects(t, [
-    ['module constant', 'const R = Math.random();\nexport function f(): number { return R; }\n', /module initializer only supports/u],
-  ]);
+test('Math.random at load time is drawn once, by init()', async t => {
+  await compareStrings(t, `const R = Math.random();
+export const atLoad = Math.random();
+const first: number[] = [R, atLoad];
+export function f(): string { return [R >= 0 && R < 1, atLoad < 1, R === first[0], atLoad === first[1], R !== atLoad].join(); }
+`, ['f', 'f']);
 });
