@@ -11,6 +11,7 @@ import { instantiated, rewriteNamespaces } from './namespaces.mjs';
 import { fieldAccessorBindings, fieldAccessorFunctions, implementsAbstract } from './abstract-fields.mjs';
 import { createConstructorReads } from './constructor-reads.mjs';
 import { createUnknownInstances } from './unknown-instances.mjs';
+import { rewriteMethodApplications } from './method-applications.mjs';
 import { createClassSerialization } from './class-serialization.mjs';
 import { createEnums, enumDeclarations, enumLiteralType, isAmbientEnum, isConstEnum, isEnumSymbol } from './enums.mjs';
 import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
@@ -576,6 +577,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const bound = rewriteBindings(program, source, host, errorsOf, fail);
   if (bound) {
     program = bound;
+    source = program.getSourceFile(input);
+  }
+  // `obj.m.call(obj, ...)` and `super.m.call(this, ...)` are the calls they make (src/method-applications.mjs).
+  const applied = rewriteMethodApplications(program, source, host, errorsOf);
+  if (applied) {
+    program = applied;
     source = program.getSourceFile(input);
   }
   // Object literal methods using `this` become closures over their object (src/object-methods.mjs).
@@ -10315,7 +10322,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const methodExpr = stripParens(target.expression);
         const member = ts.isPropertyAccessExpression(methodExpr) && !q(methodExpr) ? memberAt(methodExpr, true) : undefined;
         if (member?.kind === 'method' && !member.static && !member.binding.generic) {
-          const fn = dispatch(member, 'method');
+          // `super.m.bind(this)` is the base class's method, not the object's override.
+          const fn = methodExpr.expression.kind === K.SuperKeyword ? implementationOf(member, 'method') : dispatch(member, 'method');
           const boundCount = node.arguments.length - 1;
           const remaining = fn.params.slice(boundCount);
           if (!fn.rest && !fn.forwardCount && !readsCount(fn.declaration) && boundCount <= fn.params.length
