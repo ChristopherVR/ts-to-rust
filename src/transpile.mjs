@@ -12783,9 +12783,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (node.arguments.length !== 1 || ts.isSpreadElement(node.arguments[0])) {
         fail(node, 'Object.fromEntries takes an iterable of [key, value] pairs');
       }
-      const part = iterableArray(node.arguments[0], locals);
-      const pair = elementOf(part.type);
-      const fields = pair && tupleOf(pair);
+      let part = iterableArray(node.arguments[0], locals);
+      let pair = elementOf(part.type);
+      let fields = pair && tupleOf(pair);
+      // A number key names the property `String(key)`.
+      if (fields && fields.length === 2 && fields[0].type === 'f64') {
+        const name = '__tsr_pair' + chainCount++;
+        const read = { kind: 'variable', name };
+        pair = tupleFromFields([{ name: '_0', type: 'text' }, { name: '_1', type: fields[1].type }]);
+        const entry = { kind: 'recordliteral', type: pair, fields: [
+          toText({ type: 'f64', ir: recordRead(fields[0], read) }, node), recordRead(fields[1], read)] };
+        part = { type: arrayOf(pair), ir: { kind: 'arraycallback', op: 'map', input: part.ir,
+          callback: { element: name, type: pair, body: [{ kind: 'return', value: entry }] } } };
+        fields = tupleOf(pair);
+      }
       let value;
       if (fields && fields.length === 2 && fields[0].type === 'text') {
         value = fields[1].type;

@@ -195,3 +195,12 @@ export function chained(): string {
   return [a, b, c, String(d)].join('|');
 }
 `, ['chained']));
+
+test('Object.fromEntries with number keys matches Node', t => compareStrings(t, `
+export function keyed(): string {
+  const tasks = [{ id: 2, name: 'b' }, { id: 1, name: 'a' }, { id: 10, name: 'c' }];
+  const byId = Object.fromEntries(tasks.map(t => [t.id, t.name]));
+  const spread = Object.fromEntries([[1.5, true], [-1, false], [0, true]] as [number, boolean][]);
+  return [JSON.stringify(byId), Object.keys(byId).join(), JSON.stringify(spread), Object.keys(spread).join()].join(' ');
+}
+`, ['keyed']));
