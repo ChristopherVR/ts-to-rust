@@ -850,8 +850,12 @@ pub(crate) enum DatePart {
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum DateZone {
     Local,
-    Fixed { minutes: i16 },
-    Named { id: String },
+    Fixed {
+        minutes: i16,
+    },
+    Named {
+        id: String,
+    },
     /// The zone the last argument numbers (`__tsr_host_localtime::in_intl_zone`).
     Runtime,
 }

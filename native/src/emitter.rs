@@ -5992,8 +5992,7 @@ impl<'m> Emitter<'m> {
             D::SetUtcHours => 2..=5,
         };
         // A zone given at run time follows the operation's arguments.
-        let runtime_zone =
-            format.is_some_and(|f| matches!(f.zone, crate::ir::DateZone::Runtime));
+        let runtime_zone = format.is_some_and(|f| matches!(f.zone, crate::ir::DateZone::Runtime));
         if runtime_zone && args.is_empty()
             || !arity.contains(&(args.len() - usize::from(runtime_zone)))
         {
