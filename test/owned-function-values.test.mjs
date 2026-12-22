@@ -215,3 +215,19 @@ export function main(): string {
 `, ['main']);
 });
 
+
+test('closures pushed into an array keep the function parameter they call', t => compareStrings(t, `
+class Bus { handlers: Array<() => number> = []; add(handler: (n: number) => number): void { this.handlers.push(() => handler(1)); } }
+function add(list: Array<() => number>, f: (n: number) => number): void { list.push(() => f(2)); }
+export function main(): string {
+  const bus = new Bus();
+  let factor = 10;
+  bus.add(n => n + 1);
+  bus.add(n => n * factor);
+  factor = 20;
+  const list: Array<() => number> = [];
+  add(list, n => n + factor);
+  factor = 30;
+  return [bus.handlers[0]!(), bus.handlers[1]!(), list[0]!()].join();
+}
+`, ['main']));

@@ -4779,6 +4779,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return Boolean(type.flags & ts.TypeFlags.TypeParameter);
   }
 
+  // Whether a closure written as an argument is kept by its callee (`list.push(() => f())`).
+  function retainedClosure(fnNode) {
+    let node = fnNode;
+    while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+    const call = node.parent;
+    return retainsArgument(call, call.arguments.indexOf(node));
+  }
+
   // Whether a function parameter is used as a value: anything but calling it, passing it to a
   // call that does not keep it, or testing it (`if (f)`, `!f`, `typeof f`, `f === undefined`,
   // `f && ...`). Comparing it with another function needs its identity. A closure that
@@ -4798,7 +4806,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             // A nested helper used only for calls can borrow the parameter
             // for the duration of this invocation, like an inline callback.
             const kind = closureKind(outer, implementation);
-            if (kind === 'owned' || kind === 'kept' || outer.asteriskToken || promises.runsLater(outer)) escapes = true;
+            if (kind === 'owned' || kind === 'kept' || outer.asteriskToken || promises.runsLater(outer)
+                || kind === 'argument' && retainedClosure(outer)) escapes = true;
           }
         }
         let use = node;
