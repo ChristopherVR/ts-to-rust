@@ -8,6 +8,7 @@ import { domTypeEdits, domTypeNote, receiverAssertions, XMLDOM } from './dom-typ
 import { JsError } from './js-model.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { instantiated, rewriteNamespaces } from './namespaces.mjs';
+import { fieldAccessorBindings, fieldAccessorFunctions, implementsAbstract } from './abstract-fields.mjs';
 import { createEnums, enumDeclarations, enumLiteralType, isAmbientEnum, isConstEnum, isEnumSymbol } from './enums.mjs';
 import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
 import { findNamespaceParameters, findRuntimeNamespaces, namespaceTypeModules } from './namespace-values.mjs';
@@ -181,6 +182,10 @@ function splitTypes(inner) {
   return parts;
 }
 const callableHandle = type => ['date', 'regexp', 'host<buffer>'].includes(type) || Boolean(promisedOf(type));
+// Whether a value of `narrow` is stored in a slot of `wide` as one of its values.
+const holds = (wide, narrow) => Boolean(wide && narrow) && (nullishOf(wide) ? [nullishOf(wide), optionalOf(nullishOf(wide))].includes(narrow)
+  : definedOf(wide) ? definedOf(wide) === narrow || holds(definedOf(wide), narrow)
+    : Boolean(unionOf(wide)?.includes(narrow) || unionOf(narrow)?.every(member => unionOf(wide)?.includes(member))));
 const unionOf = type => {
   if (!type?.startsWith('union<') || !type.endsWith('>')) return undefined;
   const members = splitTypes(type.slice(6, -1));
@@ -26477,7 +26482,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const previous = key && inheritedMember(info, key);
         let type = previous?.kind === 'field' && ownedType(checker.getTypeOfSymbol(checker.getSymbolAtLocation(member.name)));
         if (type && member.questionToken && !definedOf(type)) type = optionalOf(type);
-        if (!type || toFunc(type) !== previous.type) {
+        if (!type || toFunc(type) !== previous.type && !holds(previous.type, toFunc(type))) {
           fail(modifier, '`declare` fields are unsupported, other than one restating the type of an inherited field (a `declare` field defines no property)');
         }
       }
@@ -26547,14 +26552,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(member, 'overriding toString on an Error subclass is unsupported');
       }
       if (ts.isPropertyDeclaration(member) && isAbstract) {
-        // `abstract readonly kind: Kind`: an abstract getter, which each concrete subclass
-        // implements with `get kind()` (a subclass field of that name fails as a redeclaration).
+        // `abstract kind: Kind`: an abstract getter (and, unless `readonly`, setter), which each
+        // concrete subclass implements (src/abstract-fields.mjs).
         const readonly = member.modifiers?.some(modifier => modifier.kind === K.ReadonlyKeyword);
-        if (!readonly || isStatic || member.initializer || member.questionToken || ts.isPrivateIdentifier(name)) {
-          fail(member, 'abstract properties must be readonly, without initializer, and implemented by getters');
+        if (isStatic || member.initializer || member.questionToken || ts.isPrivateIdentifier(name)) {
+          fail(member, 'abstract properties must be required, not static and without initializer');
         }
         if (inheritedMember(info, key)) fail(member, 'redeclaring or overriding an inherited field is unsupported: ' + key);
-        const accessor = { kind: 'accessor', key, class: info, abstract: true, get: member };
+        const accessor = { kind: 'accessor', key, class: info, abstract: true, get: member, ...!readonly && { set: member } };
         info.members.set(key, accessor);
         info.methods.push(accessor);
         memberByDecl.set(member, accessor);
@@ -26580,14 +26585,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           continue;
         }
         const previous = inheritedMember(info, key);
-        if (previous) {
+        const abstracted = implementsAbstract(previous) && !ts.isPrivateIdentifier(name);
+        if (previous && !abstracted) {
           if (previous.kind === 'field' && previous.class === errorRoot && !ts.isPrivateIdentifier(name) && type === 'text') {
             // `name = 'MyError'`: Error's own field, set when this class's fields initialize.
             info.redeclared.push({ field: previous, decl: member });
             memberByDecl.set(member, previous);
             continue;
           }
-          if (previous.kind === 'field' && previous.class !== errorRoot && !ts.isPrivateIdentifier(name) && type === previous.type
+          // A narrower type (`override value: number` over `number | string`) is stored as the
+          // inherited field's; reads through this class narrow it, as TypeScript types them.
+          if (previous.kind === 'field' && previous.class !== errorRoot && !ts.isPrivateIdentifier(name)
+              && (type === previous.type || holds(previous.type, type))
               && member.initializer && !member.exclamationToken) {
             // `override kind = 'circle'`: the inherited property, given a new value when this class's
             // fields initialize (it keeps its place among the object's properties, as in JavaScript).
@@ -26598,7 +26607,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           fail(member, 'redeclaring or overriding an inherited field is unsupported: ' + key);
         }
         const field = { kind: 'field', key, ir: fieldIrName(info, key), type, class: info, decl: member,
-          initializer: member.initializer, definite: Boolean(member.exclamationToken) };
+          initializer: member.initializer, definite: Boolean(member.exclamationToken), ...abstracted && { base: previous } };
         info.fields.push(field);
         info.members.set(key, field);
         memberByDecl.set(member, field);
@@ -26658,7 +26667,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!modifiers.length) continue;
       if (!ts.isIdentifier(param.name)) fail(param, 'parameter properties must be plain names');
       const key = param.name.text;
-      if (info.members.has(key) || inheritedMember(info, key)) fail(param, 'redeclaring or overriding an inherited field is unsupported: ' + key);
+      const previous = inheritedMember(info, key);
+      if (info.members.has(key) || previous && !implementsAbstract(previous)) {
+        fail(param, 'redeclaring or overriding an inherited field is unsupported: ' + key);
+      }
       const symbols = checker.getSymbolsOfParameterPropertyDeclaration(param, key);
       const property = symbols.find(symbol => symbol.flags & ts.SymbolFlags.Property) ?? symbols[1];
       let type = property && ownedType(checker.getTypeOfSymbol(property));
@@ -26667,7 +26679,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       type = toFunc(type);
       if (!type || hasFn(type)) fail(param, 'a function-valued field needs an owned signature');
       if (type === 'bytes' || type === 'dataview') fail(param, 'fields holding a Uint8Array or DataView are unsupported');
-      const field = { kind: 'field', key, ir: fieldIrName(info, key), type, class: info, decl: param, paramProperty: param };
+      const field = { kind: 'field', key, ir: fieldIrName(info, key), type, class: info, decl: param, paramProperty: param,
+        ...previous && { base: previous } };
       info.fields.push(field);
       info.members.set(key, field);
       memberByDecl.set(param, field);
@@ -26750,9 +26763,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const decl = member[which];
         if (!decl) continue;
         // An abstract property reads like a getter of its type.
-        const signature = ts.isPropertyDeclaration(decl)
-          ? { params: [], defaults: [], optional: [], rest: false, result: ownedType(checker.getTypeAtLocation(decl)) }
-          : signatureOf(decl);
+        const declaredType = ts.isPropertyDeclaration(decl) && ownedType(checker.getTypeAtLocation(decl));
+        const signature = !ts.isPropertyDeclaration(decl) ? signatureOf(decl)
+          : which === 'get' ? { params: [], defaults: [], optional: [], rest: false, result: declaredType }
+            : { params: [declaredType], defaults: [false], optional: [false], rest: false, result: 'void' };
         if (!signature.result || ['bytes', 'dataview'].includes(signature.result) || hasFn(signature.result)) {
           fail(decl, 'unsupported field type: ' + unsupportedType(checker.getTypeAtLocation(decl)));
         }
@@ -26763,12 +26777,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // A getter may narrow the optional result of the getter it overrides (the dispatcher
         // wraps it).
         const narrows = which === 'get' && inherited
-          && ((definedOf(inherited.result) ?? nullishOf(inherited.result)) === signature.result
+          && (holds(inherited.result, signature.result) || (definedOf(inherited.result) ?? nullishOf(inherited.result)) === signature.result
             || nullishOf(inherited.result) && optionalOf(nullishOf(inherited.result)) === signature.result);
         if (inherited && !narrows && JSON.stringify([inherited.params, inherited.result]) !== JSON.stringify([signature.params, signature.result])) {
           fail(decl, 'an overriding accessor must keep the type of the accessor it overrides');
         }
       }
+    }
+    for (const field of info.fields) {
+      if (!field.base) continue;
+      const prefixed = which => memberFnName(joinName(`${prefix}_${which}`, snake(field.key)));
+      fieldAccessorBindings(field, thisType, prefixed, fail);
     }
   }
 
@@ -27031,14 +27050,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       let link = own;
       while (link && link !== member) link = link.base;
       if (!link) continue;
-      if (which === 'method' ? own.decl?.body : own[which]?.body) found.push(own);
+      if (which === 'method' ? own.decl?.body : own[which]?.body || own.kind === 'field') found.push(own);
     }
     return found.sort((a, b) => b.class.depth - a.class.depth);
   }
 
   function implementationOf(member, which) {
     if (which === 'method') return member.decl.body ? member.binding : undefined;
-    return member[which]?.body ? member[which + 'Binding'] : undefined;
+    return member[which]?.body || member.kind === 'field' ? member[which + 'Binding'] : undefined;
   }
 
   // The function a call of `member` goes to: its implementation when nothing overrides it,
@@ -27068,7 +27087,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (fn.result !== binding.result && nullishOf(binding.result) === fn.result) return { kind: 'some', value: { kind: 'some', value: ir } };
       // `T | null` into `T | null | undefined`: null stays null.
       if (fn.result !== binding.result && nullishOf(binding.result) && optionalOf(nullishOf(binding.result)) === fn.result) return { kind: 'some', value: ir };
-      return fn.result !== binding.result && definedOf(binding.result) === fn.result ? { kind: 'some', value: ir } : ir;
+      if (fn.result !== binding.result && definedOf(binding.result) === fn.result) return { kind: 'some', value: ir };
+      // A getter of a member of the property's union.
+      return fn.result !== binding.result && holds(binding.result, fn.result)
+        ? coerce({ type: fn.result, ir }, binding.result, implementation?.declaration) : ir;
     };
     const leave = fn => binding.result === 'void'
       ? [{ kind: 'expr', value: call(fn) }, { kind: 'return', value: { kind: 'void' } }]
@@ -29453,6 +29475,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function emitClass(info) {
     if (!info.abstract) emitConstructor(info);
+    for (const field of info.fields) if (field.base) emitted.push(...fieldAccessorFunctions(field, coerce));
     for (const member of info.methods) {
       const bindings = member.kind === 'method' ? [member.decl.body && member.binding]
         : [member.get?.body && member.getBinding, member.set?.body && member.setBinding];
