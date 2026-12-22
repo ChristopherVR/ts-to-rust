@@ -635,7 +635,10 @@ declare module 'node:zlib' {
   export interface ZlibStream {
     write(chunk: string | Uint8Array, callback?: (error: Error | null) => void): boolean;
     end(callback?: (error: Error | null) => void): this;
+    // `end(resolve)`, as @types/node declares it.
+    end(callback: () => void): this;
     end(chunk: string | Uint8Array | null, callback?: (error: Error | null) => void): this;
+    end(chunk: string | Uint8Array | null, callback: () => void): this;
     on(event: 'data', listener: (chunk: Buffer) => void): this;
     on(event: 'error', listener: (error: Error) => void): this;
     on(event: 'end' | 'finish' | 'close' | 'drain' | 'pause' | 'resume', listener: () => void): this;
@@ -896,7 +899,9 @@ declare module 'node:stream' {
     write(chunk: StreamChunk<T>, callback?: (error: Error | null) => void): boolean;
     write(chunk: StreamChunk<T>, encoding: string, callback?: (error: Error | null) => void): boolean;
     end(callback?: (error: Error | null) => void): this;
+    end(callback: () => void): this;
     end(chunk: StreamChunk<T> | null, callback?: (error: Error | null) => void): this;
+    end(chunk: StreamChunk<T> | null, callback: () => void): this;
     end(chunk: StreamChunk<T>, encoding: string, callback?: (error: Error | null) => void): this;
     cork(): void;
     uncork(): void;
@@ -925,7 +930,9 @@ declare module 'node:stream' {
     write(chunk: StreamChunk<W>, callback?: (error: Error | null) => void): boolean;
     write(chunk: StreamChunk<W>, encoding: string, callback?: (error: Error | null) => void): boolean;
     end(callback?: (error: Error | null) => void): this;
+    end(callback: () => void): this;
     end(chunk: StreamChunk<W> | null, callback?: (error: Error | null) => void): this;
+    end(chunk: StreamChunk<W> | null, callback: () => void): this;
     end(chunk: StreamChunk<W>, encoding: string, callback?: (error: Error | null) => void): this;
     cork(): void;
     uncork(): void;
@@ -1034,6 +1041,8 @@ declare module 'node:events' {
     getMaxListeners(): number;
   }
   export function once(emitter: EventEmitter, event: string): Promise<any[]>;
+  export function once(emitter: import('node:stream').Readable<any> | import('node:stream').Writable<any>,
+    event: 'finish' | 'close' | 'drain' | 'end'): Promise<void[]>;
   export default EventEmitter;
 }
 

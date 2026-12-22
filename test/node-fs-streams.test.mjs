@@ -6,6 +6,7 @@ import { matchesNode } from './support/host.mjs';
 
 test('file streams read, write, pipe and fail as Node.js\'s do', t => matchesNode(t, `
   import { createReadStream, createWriteStream, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
+  import { once } from 'node:events';
   import { pipeline } from 'node:stream/promises';
   import type { Readable, Writable } from 'node:stream';
   import { createGzip, createGunzip } from 'node:zlib';
@@ -71,6 +72,30 @@ test('file streams read, write, pipe and fail as Node.js\'s do', t => matchesNod
     }
     for (const name of ['fs-out.txt', 'fs-in.txt', 'fs-log.txt', 'fs-log.gz', 'fs-log.out']) unlinkSync(name);
     return log.join('; ');
+  }
+
+  export async function step5Waiting(): Promise<string> {
+    const log: string[] = [];
+    const out = createWriteStream('fs-wait.txt');
+    out.write('a');
+    out.end();
+    await once(out, 'finish');
+    log.push('finished');
+    await once(out, 'close');
+    const second = createWriteStream('fs-wait.txt', { flags: 'a' });
+    await new Promise<void>(resolve => second.end('b', resolve));
+    const third = createWriteStream('fs-wait.txt', { flags: 'a' });
+    third.write('c');
+    await new Promise<void>(resolve => third.end(resolve));
+    log.push(readFileSync('fs-wait.txt', 'utf8'));
+    try {
+      const missing = createReadStream('fs-none.txt');
+      await once(missing, 'end');
+    } catch (error) {
+      log.push(error instanceof Error ? error.message.split(',')[0]! : 'other');
+    }
+    unlinkSync('fs-wait.txt');
+    return log.join(' ');
   }
 `));
 

@@ -272,6 +272,10 @@ export function lowerNodeEvents({ program, checker, files, fail, context }) {
     const [emitter, nameNode] = node.arguments;
     if (node.arguments.length !== 2) fail(node, 'once takes an emitter and an event name (options are unsupported)');
     const family = familyAt(emitter);
+    if (!family && isNodeStream(checker.getTypeAtLocation(emitter))) {
+      streamOnce(file, node);
+      return;
+    }
     if (!family) fail(emitter, 'once takes an EventEmitter');
     const name = literalName(nameNode);
     if (name === undefined) fail(nameNode, 'the event name of once must be a string literal');
@@ -282,6 +286,26 @@ export function lowerNodeEvents({ program, checker, files, fail, context }) {
     const discarded = ts.isAwaitExpression(use.parent) && ts.isExpressionStatement(use.parent.parent);
     event.once.push(node);
     onces.push({ file, node, family, event, discarded });
+  }
+
+  function isNodeStream(type) {
+    const symbol = type?.symbol;
+    return Boolean(symbol && ['Readable', 'Writable', 'Duplex', 'Transform', 'PassThrough'].includes(symbol.name)
+      && symbol.declarations?.some(declaration => ts.isModuleBlock(declaration.parent)
+        && /^(?:node:)?stream$/u.test(declaration.parent.parent.name.text)));
+  }
+
+  // `once(stream, event)` of a node:stream stream: the streams rewrite (src/node-streams.mjs)
+  // declares the listeners in its runtime.
+  function streamOnce(file, node) {
+    const [emitter, nameNode] = node.arguments;
+    const name = literalName(nameNode);
+    if (!['finish', 'close', 'drain', 'end'].includes(name)) {
+      fail(nameNode, 'once of a stream takes the finish, close, drain or end event');
+    }
+    const ctx = context(file);
+    ctx.helper('__tsrNodeStreamOnce', 'declare function __tsrNodeStreamOnce(stream: object, event: string): Promise<void[]>;');
+    ctx.override(node, () => `__tsrNodeStreamOnce(${ctx.textOf(emitter)}, ${ctx.textOf(nameNode)})`);
   }
 
   // ---- signatures ----

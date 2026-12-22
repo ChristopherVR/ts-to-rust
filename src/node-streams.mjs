@@ -84,6 +84,24 @@ const READLINE_RUNTIME = readFileSync(new URL('./node-streams-readline.ts', impo
   .replace(/^(?:\/\/[^\n]*\n)+/u, '').split(/^\/\/ @part (\w+)\n/mu);
 const readlineRuntime = parts => READLINE_RUNTIME[0] + READLINE_RUNTIME.slice(1).reduce((text, piece, index, pieces) =>
   index % 2 === 0 && parts.has(piece) ? text + pieces[index + 1] : text, '');
+// events.once of a stream (src/node-events.mjs leaves it): the listeners events.once adds, each
+// removing the other.
+const STREAM_ONCE = `function __tsrNodeStreamOnce<R, W>(stream: __TsrNodeStream<R, W>, event: string): Promise<void[]> {
+  const list = event === 'finish' ? stream._onFinish : event === 'close' ? stream._onClose
+    : event === 'drain' ? stream._onDrain : stream._onEnd;
+  return new Promise<void[]>((resolve, reject) => {
+    let failed = -1;
+    const done = list.add((): void => {
+      stream._onError.remove(failed);
+      resolve([]);
+    }, true, false);
+    failed = stream._onError.add((error: Error): void => {
+      list.remove(done);
+      reject(error);
+    }, true, false);
+  });
+}
+`;
 // node:zlib's stream constructors, by Node.js's mode.
 const CREATORS = new Map([
   ['createDeflate', 1], ['createInflate', 2], ['createGzip', 3], ['createGunzip', 4], ['createDeflateRaw', 5],
@@ -184,7 +202,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
   const at = afterImports(file);
   const iterate = (families.iterate ? ITERATE + '\n' : '') + (families.stdio ? STDIO : '')
     + (families.files.size ? fileRuntime(families.files) : '')
-    + (families.readline.size ? readlineRuntime(families.readline) : '');
+    + (families.readline.size ? readlineRuntime(families.readline) : '') + (families.once ? STREAM_ONCE : '');
   edits.get(file).push({ start: at, end: at, text: nodeZlibRuntime(families, web) + '\n' + iterate, order: -1 });
   return true;
 
@@ -292,6 +310,8 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     let iterate = false;
     // process.stdout or process.stderr as a pipe destination.
     let stdio = false;
+    // events.once of a stream (STREAM_ONCE).
+    let once = false;
     // The parts of the file stream and readline runtimes used.
     const fileParts = new Set();
     const readlineParts = new Set();
@@ -453,6 +473,11 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
           return;
         }
       }
+      if (ts.isFunctionDeclaration(node) && node.name?.text === '__tsrNodeStreamOnce' && !node.body) {
+        once = true;
+        overrides.set(node, () => '');
+        return;
+      }
       if (ts.isThisTypeNode?.(node)) return;
       if (node.kind === ts.SyntaxKind.ThisKeyword) {
         const self = selfOf(node);
@@ -584,7 +609,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       }
       list.push({ start: insertion.at, end: insertion.at, text: insertion.text });
     }
-    return { brotli, zlib, zstd, iterate, stdio, files: fileParts, readline: readlineParts };
+    return { brotli, zlib, zstd, iterate, stdio, once, files: fileParts, readline: readlineParts };
 
     function isAsyncIteratorAccess(access) {
       return ts.isElementAccessExpression(access) && ts.isPropertyAccessExpression(access.argumentExpression)
@@ -1400,6 +1425,15 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       if (args.some(ts.isSpreadElement)) fail(call, 'spread arguments are unsupported');
       const isFunction = arg => checker.getTypeAtLocation(arg).getCallSignatures().length > 0;
       const empty = arg => arg.kind === ts.SyntaxKind.NullKeyword || ts.isIdentifier(arg) && arg.text === 'undefined';
+      // end's callback gets Node.js's error or null: a `resolve` of a `Promise<void>`, whose
+      // parameter cannot take it, is called without one.
+      const endCallback = node => {
+        const [signature] = checker.getTypeAtLocation(node).getCallSignatures();
+        const [parameter] = signature?.getParameters() ?? [];
+        const type = parameter && checker.getTypeOfSymbolAtLocation(parameter, node);
+        const plain = type && (type.isUnion() ? type.types : [type]).some(part => part.flags & ts.TypeFlags.Void);
+        return plain ? `__tsrNodePlainCallback(${textOf(node)})` : textOf(node);
+      };
       if (name === 'write' || name === 'end' || name === 'push' || name === 'unshift') {
         const byte = name === 'push' || name === 'unshift' ? byteR(info) : byteW(info);
         let [chunk, encoding, callback] = args;
@@ -1409,7 +1443,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
         }
         if (name === 'end' && chunk && isFunction(chunk)) {
           if (args.length > 1) fail(call, 'end takes a chunk and a callback');
-          overrides.set(call, () => `${recv()}._endWith(${textOf(chunk)})`);
+          overrides.set(call, () => `${recv()}._endWith(${endCallback(chunk)})`);
           return;
         }
         if ((name === 'push' || name === 'unshift') && callback) fail(call, `${name} takes a chunk and an optional encoding`);
@@ -1426,7 +1460,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
         }
         if (chunk && empty(chunk)) {
           if (name === 'end') {
-            overrides.set(call, () => `${recv()}._endWith(${callback ? textOf(callback) : ''})`);
+            overrides.set(call, () => `${recv()}._endWith(${callback ? endCallback(callback) : ''})`);
             return;
           }
           if (name === 'write') fail(chunk, 'write of null throws in Node.js (ERR_STREAM_NULL_VALUES); write a chunk');
@@ -1434,9 +1468,9 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
           overrides.set(call, () => `${recv()}.${name}(null)`);
           return;
         }
-        const rest = callback ? `, ${textOf(callback)}` : '';
+        const rest = callback ? `, ${name === 'end' ? endCallback(callback) : textOf(callback)}` : '';
         if (!chunk) {
-          overrides.set(call, () => `${recv()}._endWith(${callback ? textOf(callback) : ''})`);
+          overrides.set(call, () => `${recv()}._endWith(${callback ? endCallback(callback) : ''})`);
           return;
         }
         let type = checker.getTypeAtLocation(chunk);
