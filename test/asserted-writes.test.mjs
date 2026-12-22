@@ -124,3 +124,36 @@ test('writes an assertion does not prove fail', t => rejects(t, [
   ['a test of another index', DENSE + 'f(i: number, j: number): void { if (this.items[j] !== undefined) { this.items[i] = 1; } } }', PAST_END],
   ['a read of another array', DENSE + 'other: number[] = [1]; f(i: number): void { const x = this.other[i]!; this.items[i] = x; } }', PAST_END],
 ]));
+
+// Writes of field array elements of any element type, with values that run code where the
+// program never gives the field another array.
+const FIELDS = `
+interface Todo { id: number; done: boolean }
+class S {
+  items = [1, 2, 3];
+  todos: Todo[] = [{ id: 1, done: false }];
+  grid: number[][] = [[0]];
+  static all: string[] = ['a'];
+  next(): number { this.items[0] = 9; return 5; }
+  put(i: number): void { if (Number.isInteger(i) && i >= 0 && i < this.items.length) this.items[i] = this.next(); }
+  flip(i: number): void {
+    if (Number.isInteger(i) && i >= 0 && i < this.todos.length) { const t = this.todos[i]!; this.todos[i] = { ...t, done: !t.done }; }
+  }
+  row(i: number): void { if (Number.isInteger(i) && i >= 0 && i < this.grid.length) this.grid[i] = [i, i + 1]; }
+  show(): string { return this.items.join() + JSON.stringify(this.todos) + JSON.stringify(this.grid) + S.all.join(); }
+}
+export function fields(): string {
+  const s = new S();
+  s.put(0); s.put(2); s.flip(0); s.flip(3); s.row(0);
+  if (S.all.length > 0) S.all[0] = 'z';
+  return s.show();
+}
+`;
+
+test('field element writes of records, arrays and computed values match Node', t => compareStrings(t, FIELDS, ['fields']));
+
+test('field element writes whose value may replace the array still fail', t => rejects(t, [
+  ['a method that assigns the field', `
+class S { items = [1]; reset(): number { this.items = [2]; return 3; } put(): void { this.items[0] = this.reset(); } }
+export function f(): number { const s = new S(); s.put(); return s.items[0]!; }`, /cannot replace the array/u],
+]));

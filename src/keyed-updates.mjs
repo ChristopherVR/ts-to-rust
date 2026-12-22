@@ -51,12 +51,19 @@ export function createKeyedUpdates(ctx) {
         if (found) return;
         if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
           const left = stripParens(node.left);
-          if (ts.isPropertyAccessExpression(left) && left.name.text === name && !inConstructor(node)) found = true;
+          if (ts.isPropertyAccessExpression(left) && left.name.text === name
+              && !(left.expression.kind === K.ThisKeyword && inConstructor(node))) found = true;
           else if (ts.isElementAccessExpression(left) && ts.isStringLiteralLike(left.argumentExpression)
               && left.argumentExpression.text === name) found = true;
           else if (ts.isIdentifier(left) && checker.getSymbolAtLocation(left) === symbol) found = true;
           else if ((ts.isArrayLiteralExpression(left) || ts.isObjectLiteralExpression(left)) && left.getText().includes(name)) found = true;
         }
+        // `Object.assign(this, patch)` and `for (this.items of lists)` assign too.
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'assign'
+            && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'Object'
+            && node.arguments.length && checker.getPropertyOfType(checker.getTypeAtLocation(node.arguments[0]), name)) found = true;
+        if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)
+            && node.initializer.getText().includes(name)) found = true;
         ts.forEachChild(node, scan);
       })(file);
     }
@@ -64,7 +71,15 @@ export function createKeyedUpdates(ctx) {
     return found;
   }
 
-  return function update(node, locals, statement) {
+  // Whether code run by `parts` could give the field `receiver` names another collection.
+  function replaceable(member, receiver, parts) {
+    const declaration = member.decl ?? checker.getSymbolAtLocation(receiver.name)?.valueDeclaration;
+    return parts.some(part => !ctx.runsNoCode(part)) && (!declaration?.name || reassignedSomewhere(declaration));
+  }
+
+  return { replaceable, update };
+
+  function update(node, locals, statement) {
     if (!ts.isExpressionStatement(statement)) return undefined;
     const found = parts(node);
     if (!found) return undefined;
@@ -189,5 +204,5 @@ export function createKeyedUpdates(ctx) {
     } finally {
       for (const expressionNode of bound) ctx.chainValues.delete(expressionNode);
     }
-  };
+  }
 }

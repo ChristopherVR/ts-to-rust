@@ -965,12 +965,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     checkFieldWrite: (left, operands) => {
       const effects = { direct: new Set(), callees: new Set() };
       for (const operand of operands) scanEffects(operand, effects);
-      if (effects.callees.size || effects.direct.has(ALL_FIELDS)) fail(left, 'changes of an array field need operands that cannot replace the array');
+      // Code the operands run cannot replace a field the program never assigns again.
+      const field = ts.isElementAccessExpression(left) && stripParens(left.expression);
+      const member = field && ts.isPropertyAccessExpression(field) && memberAt(field, true);
+      if ((effects.callees.size || effects.direct.has(ALL_FIELDS))
+          && (!member || keyedUpdates.replaceable(member, field, operands))) {
+        fail(left, 'changes of an array field need operands that cannot replace the array');
+      }
     },
     comparator: (call, locals) => type => lowerCallback(call.arguments[0], locals, { element: type, result: 'f64', owner: 'sort' }) });
   // Compound assignments and increments of dictionary entries and array field elements
   // (src/keyed-updates.mjs).
-  const keyedUpdate = createKeyedUpdates({ checker, fail, q: node => q(node), stripParens: node => stripParens(node),
+  const keyedUpdates = createKeyedUpdates({ checker, fail, q: node => q(node), stripParens: node => stripParens(node),
     get assignment() { return assignment; }, get chainValues() { return chainValues; },
     expression: (node, locals) => expression(node, locals), coerce: (value, target, node) => coerce(value, target, node),
     owned: (value, node) => owned(value, node), toText: (value, node) => toText(value, node),
@@ -21620,7 +21626,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const held = heldFieldUpdate(update, locals, statement);
     if (held) return held;
     const changed = holes.update(update, locals) ?? interop.update(update, locals) ?? symbolDictionaryUpdate(update, locals)
-      ?? symbolEntryCompound(update, locals, statement) ?? keyedUpdate(update, locals, statement)
+      ?? symbolEntryCompound(update, locals, statement) ?? keyedUpdates.update(update, locals, statement)
       ?? sharedUpdate(update, locals) ?? classUpdate(update, locals)
       ?? stateUpdate(update, locals);
     if (changed) return changed;
@@ -27273,22 +27279,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(inner, member, locals), op: 'typedset',
           args: [index.ir, value.ir] } }];
       }
-      if (member && member.kind === 'field' && ['f64', 'bool', 'text'].includes(elementOf(member.type))
+      // (An array with holes is written by src/holes.mjs, so an optional element stays refused.)
+      const element = member && elementOf(member.type);
+      if (member && (member.kind === 'field' || member.kind === 'static') && element && !definedOf(element) && !hasFn(element)
           && !tupleOf(member.type)
           && ts.isElementAccessExpression(left) && update.operatorToken.kind === K.EqualsToken
           && !ctorFieldLocal(inner.expression, member)) {
         if (insideCaughtBlock(left)) fail(left, 'an array element write inside a try block with a catch clause is unsupported');
-        // The runtime locks the field after evaluating the operands. A call
-        // or a getter could have replaced the array in the meantime.
+        // The runtime locks the field after evaluating the operands. Code run by them could
+        // have replaced the array in the meantime, where the program ever assigns the field.
         const effects = { direct: new Set(), callees: new Set() };
         scanEffects(left.argumentExpression, effects);
         scanEffects(update.right, effects);
-        if (effects.callees.size || effects.direct.has(ALL_FIELDS)) {
+        if ((effects.callees.size || effects.direct.has(ALL_FIELDS))
+            && keyedUpdates.replaceable(member, inner, [left.argumentExpression, update.right])) {
           fail(left, 'array field writes need an index and value that cannot replace the array');
         }
         const index = expression(left.argumentExpression, locals);
         if (index.type !== 'f64') fail(left, 'array writes need a numeric index');
-        const value = coerce(owned(expression(update.right, locals), update.right), elementOf(member.type), update.right);
+        const value = coerce(owned(expression(update.right, locals), update.right), element, update.right);
         return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(inner, member, locals), op: 'setindex',
           args: [index.ir, value] } }];
       }
