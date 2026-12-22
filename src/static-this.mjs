@@ -22,6 +22,46 @@ const callable = member => ts.isMethodDeclaration(member) || ts.isGetAccessorDec
 const nameOf = member => member.name && (ts.isIdentifier(member.name) || ts.isPrivateIdentifier(member.name)
   || ts.isStringLiteral(member.name)) ? member.name.text : undefined;
 
+// A `this` parameter (`static create<T>(this: new (name: string) => T, name: string): T`): what
+// TypeScript checks the class of a call against. Its copy for a class has none, and names that
+// class where the type parameter the parameter binds stood.
+function thisParameter(member) {
+  const first = ts.isMethodDeclaration(member) && member.parameters[0];
+  if (!first || !ts.isIdentifier(first.name) || first.name.text !== 'this' || !first.type) return undefined;
+  const result = ts.isConstructorTypeNode(first.type) && first.type.type;
+  const bound = result && ts.isTypeReferenceNode(result) && ts.isIdentifier(result.typeName) && !result.typeArguments
+    ? member.typeParameters?.find(item => item.name.text === result.typeName.text) : undefined;
+  return { parameter: first, bound };
+}
+
+// The edits taking `member`'s `this` parameter out for the class `name`.
+function thisParameterEdits(member, name) {
+  const found = thisParameter(member);
+  if (!found) return [];
+  const file = member.getSourceFile();
+  const { parameter, bound } = found;
+  const next = member.parameters[1];
+  const list = [{ start: parameter.getStart(file), end: next ? next.getStart(file) : member.parameters.end, text: '' }];
+  if (bound) {
+    const all = member.typeParameters;
+    if (all.length === 1) {
+      list.push({ start: all.pos - 1, end: file.text.indexOf('>', all.end) + 1, text: '' });
+    } else {
+      const index = all.indexOf(bound);
+      list.push(index ? { start: all[index - 1].end, end: bound.end, text: '' }
+        : { start: bound.getStart(file), end: all[1].getStart(file), text: '' });
+    }
+    (function visit(node) {
+      if (node === parameter || node === bound) return;
+      if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName) && node.typeName.text === bound.name.text) {
+        list.push({ start: node.getStart(file), end: node.end, text: name });
+      }
+      ts.forEachChild(node, visit);
+    })(member);
+  }
+  return list;
+}
+
 // The `this` and `super` a member's body names itself (arrow functions share them).
 function ownReceivers(member) {
   const found = [];
@@ -71,14 +111,14 @@ function collect(files, checker) {
   };
   const extended = new Set();
   for (const node of classes) for (let base = baseOf(node), seen = 0; base && seen < 100; base = baseOf(base), seen++) extended.add(base);
-  if (!extended.size) return undefined;
   // The static members naming `this` or `super` in the classes of hierarchies, and their names.
   const dependent = new Set();
   const names = new Set();
   for (const node of classes) {
-    if (!extended.has(node) && !baseOf(node)) continue;
     for (const member of node.members) {
-      if (!callable(member) || !isStatic(member) || !ownReceivers(member).length) continue;
+      if (!callable(member) || !isStatic(member)) continue;
+      if (!thisParameter(member) && (!extended.has(node) && !baseOf(node) || !ownReceivers(member).length)) continue;
+      if (thisParameter(member) && node.typeParameters) throw BAIL;
       const name = nameOf(member);
       if (name === undefined) throw BAIL;
       dependent.add(member);
@@ -159,7 +199,8 @@ function collect(files, checker) {
       }
       list.push({ start: node.getStart(file), end: node.end, text: className });
     }
-    return list;
+    // (Types naming the bound type parameter are replaced whole, around any edit inside them.)
+    return [...list, ...thisParameterEdits(member, className)];
   };
 
   // References by class name: `Child.create` names Child's copy. Any other way to the members
@@ -172,6 +213,7 @@ function collect(files, checker) {
         const found = lookup(target, node.name.text);
         if (found) {
           const name = request(found, target);
+          if (found.members.some(member => thisParameter(member)) && ts.isCallExpression(node.parent) && node.parent.typeArguments) throw BAIL;
           if (name !== node.name.text) edit(file, node.name.getStart(file), node.name.end, name);
         }
       } else if (checker.getTypeAtLocation(node.expression).getConstructSignatures().length) throw BAIL;
@@ -220,7 +262,8 @@ function collect(files, checker) {
           ts.TypeFormatFlags.NoTruncation);
         const close = member.getChildren(file).find(child => child.kind === K.CloseParenToken);
         if (!close) throw BAIL;
-        list.push({ start: close.end, end: close.end, text: `: ${result}` });
+        const bound = thisParameter(member)?.bound?.name.text;
+        list.push({ start: close.end, end: close.end, text: `: ${result === bound ? target.name.text : result}` });
       }
       let at = member.getStart(file);
       let written = '';

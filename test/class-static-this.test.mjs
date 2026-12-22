@@ -99,3 +99,31 @@ test('static this the compiler cannot reproduce still fails', async t => {
     ['an inherited static field written through this', 'class Base { static n = 0; static bump(): number { this.n++; return this.n; } }\nclass Sub extends Base {}\nexport function f(): number { return Sub.bump() + Base.n; }', /`this` in static methods is unsupported/u],
   ]);
 });
+
+const THIS_PARAMETERS = `
+class Animal {
+  static count = 0;
+  readonly id: number;
+  constructor(public name: string) { this.id = ++Animal.count; }
+  speak(): string { return this.name + " makes a sound"; }
+  static create<T extends Animal>(this: new (name: string) => T, name: string): T { return new this(name); }
+  static pair<T extends Animal>(this: new (name: string) => T, a: string, b: string): T[] { return [new this(a), new this(b)]; }
+}
+class Dog extends Animal {
+  override speak(): string { return this.name + " barks"; }
+  fetch(): string { return "ball"; }
+}
+class Registry {
+  items: string[] = [];
+  static make<R>(this: new () => R): R { return new this(); }
+}
+export function factories(): string {
+  const rex = Dog.create("Rex");
+  const list = [rex, Animal.create("Generic"), ...Dog.pair("a", "b")];
+  return [rex.fetch(), list.map(a => a.speak()).join(), list.map(a => a.id).join(), Animal.count, Registry.make().items.length].join(" ");
+}
+`;
+
+test('static methods with a this parameter run with the class each call names', async t => {
+  await compareStrings(t, THIS_PARAMETERS, ['factories']);
+});

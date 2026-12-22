@@ -10,6 +10,8 @@ import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { instantiated, rewriteNamespaces } from './namespaces.mjs';
 import { fieldAccessorBindings, fieldAccessorFunctions, implementsAbstract } from './abstract-fields.mjs';
 import { createConstructorReads } from './constructor-reads.mjs';
+import { rewriteInterfaceClasses } from './interface-classes.mjs';
+import { rewriteMethodApplications } from './method-applications.mjs';
 import { createEnums, enumDeclarations, enumLiteralType, isAmbientEnum, isConstEnum, isEnumSymbol } from './enums.mjs';
 import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
 import { findNamespaceParameters, findRuntimeNamespaces, namespaceTypeModules } from './namespace-values.mjs';
@@ -168,6 +170,9 @@ const definedOf = type => type === 'optionalnumber' ? 'f64' : type === 'optional
 const isHoleSlot = type => Boolean(type?.startsWith('optional<') && definedOf(definedOf(type)));
 // `T | null | undefined`: an optional of an optional in Rust (None is undefined, Some(None) null).
 const nullishOf = type => /^nullish<(.*)>$/u.exec(type ?? '')?.[1];
+// What the body of a function sees of a defaulted parameter passed as `type`: the value, or for a
+// parameter that may also be `null`, the value or `null`.
+const defaultedOf = type => nullishOf(type) !== undefined ? optionalOf(nullishOf(type)) : definedOf(type);
 const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
 // `union<f64;text>`: a union of `f64`, `bool`, `text` and `date`, or of the primitives and at
 // most one ordinary array, optionally alongside numeric typed arrays and Buffer.
@@ -550,6 +555,14 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     program = unwrapped;
     source = program.getSourceFile(input);
   }
+  // An interface with data members or generic methods passed class instances is their union
+  // (src/interface-classes.mjs): before classes are given for its constructor types, and after
+  // class expressions are declared.
+  const unified = rewriteInterfaceClasses(program, source, host, errorsOf);
+  if (unified) {
+    program = unified;
+    source = program.getSourceFile(input);
+  }
   // Decorated classes, `accessor` fields and mixins are written another way first (see
   // src/class-rewrite.mjs); the rewritten program must check too.
   const rewritten = rewriteClasses(program, source, host, fail, undefined, undefined, classNames);
@@ -560,6 +573,11 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     if (errors.length) {
       throw new Error(errors.map(error => formatDiagnostic(error) + ' (in the class as the compiler rewrote it for its decorators or mixins)').join('\n'));
     }
+  }
+  const implemented = rewriteInterfaceClasses(program, source, host, errorsOf);
+  if (implemented) {
+    program = implemented;
+    source = program.getSourceFile(input);
   }
   // Computed member names and access of classes are written with their names (src/computed-members.mjs).
   const computed = rewriteComputedMembers(program, source, host, errorsOf);
@@ -578,6 +596,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const bound = rewriteBindings(program, source, host, errorsOf, fail);
   if (bound) {
     program = bound;
+    source = program.getSourceFile(input);
+  }
+  // `obj.m.call(obj, ...)` and `super.m.call(this, ...)` are the calls they make (src/method-applications.mjs).
+  const applied = rewriteMethodApplications(program, source, host, errorsOf);
+  if (applied) {
+    program = applied;
     source = program.getSourceFile(input);
   }
   // Object literal methods using `this` become closures over their object (src/object-methods.mjs).
@@ -5185,11 +5209,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!type) fail(parameter, 'a stored function parameter needs an owned signature');
       }
       defaults.push(Boolean(parameter.initializer));
-      if (parameter.initializer) {
-        const external = definedOf(type) ? type : optionalOf(type);
-        if (!external || definedOf(type)) fail(parameter, 'a defaulted parameter must have a defined type');
-        return external;
-      }
+      if (parameter.initializer) return defaultedParameter(parameter, type, declared);
       return type;
     });
     const signature = checker.getSignatureFromDeclaration(implementation);
@@ -5266,6 +5286,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // call that does not keep it, or testing it (`if (f)`, `!f`, `typeof f`, `f === undefined`,
   // `f && ...`). Comparing it with another function needs its identity. A closure that
   // captures it and is not passed straight to a call uses it as a value too.
+  // The type a parameter with a default is passed as: missing (`undefined`) takes the default,
+  // and `null`, where its type has it, stays `null`.
+  function defaultedParameter(parameter, type, declared) {
+    if (nullishOf(type) !== undefined) return type;
+    const inner = definedOf(type);
+    if (inner === undefined) return optionalOf(type);
+    const parts = declared.isUnion() ? declared.types : [declared];
+    if (!parts.some(part => part.flags & ts.TypeFlags.Null)) return type;
+    if (/^(?:optional|union)</u.test(inner)) fail(parameter, 'a defaulted parameter must have a defined type');
+    return `nullish<${inner}>`;
+  }
+
   function parameterEscapes(parameter, implementation, visiting = new Set()) {
     if (visiting.has(parameter)) return false;
     visiting.add(parameter);
@@ -5742,6 +5774,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (errorRoot && unknownTypes[index] === `class<${errorRoot.name}>` && narrowsByInstance(parameter)) unknownTypes[index] = 'error';
         // An object the function tests for classes other than its own hierarchy is passed as a
         // dynamic value, which holds the object itself.
+        // (Likewise a primitive given to a function that tests with a type predicate.)
         else if (testsOtherClasses(parameter, unknownTypes[index])) unknownTypes[index] = DYN;
         return;
       }
@@ -5830,10 +5863,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (fn.instances.size >= 32) fail(node, 'too many instantiations of a generic function');
       const suffix = signature.params.map(type => type.replace(/[^A-Za-z0-9]+/gu, '_').replace(/^_|_$/gu, ''))
         .join('_') || 'unit';
-      let name = `${fn.name}_of_${suffix}`;
+      const stem = fn.name.replace(/_+$/u, '');
+      let name = `${stem}_of_${suffix}`;
       const taken = candidate => [...fn.instances.values()].some(other => other.name === candidate)
         || [...funcs.values(), ...symbols.values()].some(other => other.name === candidate) || takenFnNames.has(candidate);
-      for (let n = 2; taken(name); n++) name = `${fn.name}_of_${suffix}_${n}`;
+      for (let n = 2; taken(name); n++) name = `${stem}_of_${suffix}_${n}`;
       instance = { ...fn, ...signature, generic: false, name, exported: false, subst, unknownTypes };
       delete instance.instances;
       fn.instances.set(key, instance);
@@ -7612,6 +7646,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   function expression(node, locals) {
+    // The object of a union member read already evaluated into a temporary (see unionDispatch).
+    if (forcedObject?.node === node) return forcedObject.value;
     if (ts.isIdentifier(node) && isErrorOptions(checker.getTypeAtLocation(node))) errorOptions(node, locals);
     const member_ = enumMember(node);
     if (member_) return member_;
@@ -9597,6 +9633,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (logicalValue) return logicalValue;
     const updated = accessorValue(node, locals);
     if (updated) return updated;
+    // A write used as a value through a union of classes: the write of the object's own class.
+    const unionWrite = ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) ? stripParens(node.left)
+      : (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+        && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) ? stripParens(node.operand) : undefined;
+    if (unionWrite && ts.isPropertyAccessExpression(unionWrite) && !q(unionWrite) && forcedMember?.node !== unionWrite && unionMember(unionWrite)) {
+      const union = unionDispatch(node, unionWrite, locals, () => expression(node, locals));
+      if (union) return union;
+    }
     if (ts.isBinaryExpression(node) && (assignment.has(node.operatorToken.kind) || node.operatorToken.kind === K.AsteriskAsteriskEqualsToken)) {
       const left = stripParens(node.left);
       const member = ts.isPropertyAccessExpression(left) && !q(left) && memberAt(left, true);
@@ -10498,7 +10542,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const methodExpr = stripParens(target.expression);
         const member = ts.isPropertyAccessExpression(methodExpr) && !q(methodExpr) ? memberAt(methodExpr, true) : undefined;
         if (member?.kind === 'method' && !member.static && !member.binding.generic) {
-          const fn = dispatch(member, 'method');
+          // `super.m.bind(this)` is the base class's method, not the object's override.
+          const fn = methodExpr.expression.kind === K.SuperKeyword ? implementationOf(member, 'method') : dispatch(member, 'method');
           const boundCount = node.arguments.length - 1;
           const remaining = fn.params.slice(boundCount);
           if (!fn.rest && !fn.forwardCount && !readsCount(fn.declaration) && boundCount <= fn.params.length
@@ -11634,6 +11679,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (shape.v && jsonDynamic(shape.v, seen)) return true;
     return (shape.members ?? []).some(member => jsonDynamic(member, seen))
+      // (An object: what any class of its hierarchy holds.)
+      || (shape.classes ?? []).some(item => item.to_json && jsonDynamic(item.to_json.v, seen)
+        || item.fields.some(field => jsonDynamic(field.v, seen)))
       || [...(shape.items ?? []), ...(shape.fields ?? [])].some(field => jsonDynamic(field.v, seen));
   }
 
@@ -11705,7 +11753,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const parts = type.isUnion() ? type.types : [type];
     const defined = checker.getNonNullableType(type);
     const nullish = nullishOf(irType);
-    if (nullish) return { t: 'opt', null: false, v: { t: 'opt', null: true, v: jsonShape(defined, nullish, node) } };
+    // (A value TypeScript narrowed or declared as never `undefined` is written as `null` where empty.)
+    if (nullish) {
+      const missing = parts.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+      return { t: 'opt', null: !missing, v: { t: 'opt', null: true, v: jsonShape(defined, nullish, node) } };
+    }
     if (definedOf(irType)) {
       const undefinedPart = parts.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void));
       const nullPart = parts.some(part => part.flags & ts.TypeFlags.Null);
@@ -14044,7 +14096,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       callback.element = '__tsr_element';
       const item = { type: element, ir: { kind: 'variable', name: '__tsr_element' } };
       let value;
-      if (fnNode.text === 'Boolean') {
+      const converted = fnNode.text !== 'Boolean' && classOf(element) && elementPrimitive(fnNode, item);
+      if (converted) {
+        value = fnNode.text === 'String' ? { type: 'text', ir: toText(converted, fnNode) } : primitiveNumber(converted, fnNode);
+      } else if (fnNode.text === 'Boolean') {
         if (element === 'bool') value = item;
         else if (element === DYN) value = { type: 'bool', ir: { kind: 'dyn', op: 'truthy', args: [item.ir] } };
         // A namespace is truthy (its module's number may be 0).
@@ -18975,8 +19030,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // elements join as they are, else an array of strings made from elements that are unions of
   // strings, numbers and booleans (`[n, text]`) or arrays of joinable elements (nested), any of
   // them optional. Undefined when an element cannot convert.
-  // `node` lets tuple elements convert too (each as its own `join()`).
-  function joinTexts(items, node) {
+  // `node` lets tuple elements convert too (each as its own `join()`); `array`, the array's
+  // expression, gives the class of elements that convert through their own members.
+  function joinTexts(items, node, array) {
     const element = elementOf(items.type);
     if (!element) return undefined;
     if (plainJoinable(element)) return items;
@@ -18986,6 +19042,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const text = (type, ir) => {
       // A dynamic element joins as the one element of an array does (`''` when nullish).
       if (type === DYN) return { kind: 'dyn', op: 'join', args: [{ kind: 'dyn', op: 'array', args: [ir] }] };
+      if (classOf(type) && array) {
+        const declared = checker.getIndexTypeOfType(checker.getNonNullableType(typeAt(array)), ts.IndexKind.Number);
+        const primitive = declared && objectPrimitive({ type, ir }, array, 'string', undefined, checker.getNonNullableType(declared));
+        return primitive && toText(primitive, array);
+      }
       if (primitiveUnion(type)) return { kind: 'union', op: 'text', value: ir, type: 'text' };
       if (node && tupleOf(type)) return tupleJoin({ type, ir }, undefined, node).ir;
       if (elementOf(type)) {
@@ -19049,7 +19110,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // separator, so converting before it is evaluated cannot be observed).
       const argument = node.arguments[0] && stripParens(node.arguments[0]);
       const joined = (!argument || ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))
-        && joinTexts(items, node);
+        && joinTexts(items, node, target.expression);
       if (joined) return joinedArray(joined, node.arguments[0], locals);
     }
     const text = (argument) => {
@@ -19568,9 +19629,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         right: { kind: 'textliteral', units: Array.from('undefined', char => char.charCodeAt(0)) } };
     }
     // An array's string is its elements joined with commas, as `join()` makes it.
-    const texts = elementOf(value.type) && joinTexts(value, node);
+    const texts = elementOf(value.type) && joinTexts(value, node, node);
     if (texts) return joinedArray(texts, undefined).ir;
-    if (elementOf(definedOf(value.type) ?? '') && joinTexts({ type: definedOf(value.type), ir: null }, node)) {
+    if (elementOf(definedOf(value.type) ?? '') && joinTexts({ type: definedOf(value.type), ir: null }, node, node)) {
       const declared = checker.getTypeAtLocation(node);
       empty ??= (declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null)
         ? 'null' : 'undefined';
@@ -19876,6 +19937,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // ToNumber of a value converted to a primitive (a number, string or boolean).
+  // `String` or `Number` mapped over an array of objects (`list.map(Number)`): the element's
+  // own conversion, found from the array's element type.
+  function elementPrimitive(mapper, item) {
+    const call = mapper.parent;
+    const array = ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) && call.expression.expression;
+    const element = array && checker.getIndexTypeOfType(checker.getNonNullableType(typeAt(array)), ts.IndexKind.Number);
+    return element ? objectPrimitive(item, mapper, mapper.text === 'String' ? 'string' : 'number', undefined,
+      checker.getNonNullableType(element)) : undefined;
+  }
+
   function primitiveNumber(primitive, node) {
     if (primitive.type === 'f64') return primitive;
     if (primitive.type === 'text') return { type: 'f64', ir: { kind: 'textop', op: 'tonumber', input: primitive.ir, args: [] } };
@@ -22836,6 +22907,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A call for its effect: a function returning nothing, or a result left unused.
       const call = expression(update, locals);
       if (call.ir.kind === 'foreach') return [call.ir];
+      if (call.effect) return call.effect;
       if (!call.selectedCall && !call.patternCall && !call.instanceCall && call.ir.kind !== 'call' && call.ir.kind !== 'invoke' && call.ir.kind !== 'callfunc' && call.ir.kind !== 'mutate'
           && call.ir.kind !== 'arraypop' && call.ir.kind !== 'arraysplice' && call.ir.kind !== 'host'
           && !(call.ir.kind === 'arraycallback' && call.ir.op === 'fromiterator')
@@ -24942,9 +25014,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // type `type` (one a dynamic value can hold as it is) is never of.
   function testsOtherClasses(parameter, type) {
     const held = nullishOf(type) ?? definedOf(type) ?? type;
-    if (!['class', 'date'].includes(dynamicHosts().kindOf(held))) return false;
+    const object = ['class', 'date'].includes(dynamicHosts().kindOf(held));
+    if (!object && !['f64', 'text', 'bool', 'undefined', 'unit', 'nullunit'].includes(held)) return false;
     const symbol = checker.getSymbolAtLocation(parameter.name);
     return (function scan(node) {
+      const predicate = ts.isCallExpression(node) && node.arguments.some(argument => ts.isIdentifier(argument)
+        && checker.getSymbolAtLocation(argument) === symbol) && checker.getTypePredicateOfSignature(checker.getResolvedSignature(node));
+      if (predicate?.type && classOf(safeValueType(predicate.type))) return true;
+      if (!object) return ts.forEachChild(node, scan) === true;
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword
           && ts.isIdentifier(stripParens(node.left)) && checker.getSymbolAtLocation(stripParens(node.left)) === symbol) {
         const info = classBySymbol.get(targetSymbol(stripParens(node.right)));
@@ -27628,22 +27705,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // `x instanceof C` (the last needs no test), lowered as if `x` were that class. Every branch
   // must give one type; the receiver is read once per test, so it must be pure.
   let forcedMember;
+  let forcedObject;
   // The `e.message` read whose caught-instance dispatch is lowering its fallback (see caughtInstanceRead).
   let instanceReadBypass;
   function unionDispatch(node, access, locals, lower) {
     const choices = unionMember(access);
     if (!choices) return undefined;
-    if (!isPure(access.expression)) fail(access.expression, 'a member of a union of classes needs the object held by a name');
-    const object = expression(access.expression, locals);
+    // An object the program computes is evaluated once, into a temporary the branches read.
+    // Only reads and calls: an update evaluates its object apart from the dispatch.
+    const readsOnly = node === access || ts.isCallExpression(node) && stripParens(node.expression) === access;
+    if (!readsOnly && !isPure(access.expression)) fail(access.expression, 'a member of a union of classes needs the object held by a name');
+    let object = expression(access.expression, locals);
+    let bindings;
+    if (!isPure(access.expression)) {
+      const name = '__tsr_union_object' + chainCount++;
+      bindings = [{ kind: 'bind', name, value: object.ir }];
+      object = { type: object.type, ir: { kind: 'variable', name } };
+    }
     const branches = choices.map(({ member }) => {
-      const saved = forcedMember;
+      const saved = [forcedMember, forcedObject];
       forcedMember = { node: access, member };
+      if (bindings) forcedObject = { node: access.expression, value: object };
       try {
         return lower();
       } finally {
-        forcedMember = saved;
+        [forcedMember, forcedObject] = saved;
       }
     });
+    if (bindings && branches.every(Array.isArray)) fail(access.expression, 'a member of a union of classes needs the object held by a name');
     if (branches.every(Array.isArray)) {
       let statements = branches.at(-1);
       for (let index = choices.length - 2; index >= 0; index--) {
@@ -27660,7 +27749,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ir = { kind: 'conditional', test: { kind: 'instanceof', value: object.ir, class: choices[index].info.name },
         yes: branches[index].ir, no: ir };
     }
-    return { type: branches[0].type, ir };
+    // A call made for its effect: an `if` chain over the classes.
+    let effect;
+    if (ts.isCallExpression(node)) {
+      effect = [{ kind: 'expr', value: branches.at(-1).ir }];
+      for (let index = choices.length - 2; index >= 0; index--) {
+        effect = [{ kind: 'if', test: { kind: 'instanceof', value: object.ir, class: choices[index].info.name },
+          yes: [{ kind: 'expr', value: branches[index].ir }], no: effect }];
+      }
+      if (bindings) effect = [{ kind: 'let', name: bindings[0].name, type: object.type, mutable: false, value: bindings[0].value }, ...effect];
+    }
+    return { type: branches[0].type, ir: bindings ? wrapBindings(bindings, ir) : ir, effect };
   }
 
   // `'key' in x` of an object of a union root (classes and shared records): whether its class has
@@ -28704,10 +28803,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       };
       return presentTest(value, value.type, test);
     }
-    // A primitive is no object's instance (as in a function with an `unknown` parameter compiled
-    // for that argument type).
+    // A primitive or a plain array is no object of a class (as in a function with an `unknown`
+    // parameter compiled for that argument type).
     const present = nullishOf(value.type) ?? value.type;
-    if (['f64', 'bool', 'text', 'bigint', 'symbol', 'undefined', 'unit', 'nullunit'].includes(definedOf(present) ?? present)) {
+    const plain = definedOf(present) ?? present;
+    if (['f64', 'bool', 'text', 'bigint', 'symbol', 'undefined', 'unit', 'nullunit'].includes(plain) || /^(?:array|typed)</u.test(plain)) {
       return presentTest(value, value.type, () => FALSE);
     }
     if (!objectOf(value.type)) fail(node.left, 'instanceof requires an object of a compiled class');
@@ -30433,14 +30533,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             // A destructured constructor parameter: a hidden parameter, unpacked first.
             const name = '__tsr_param' + forOfEntries++;
             const defaulted = owner.ctorSignature.defaults[index];
-            const type = defaulted ? definedOf(owner.ctorSignature.params[index]) : owner.ctorSignature.params[index];
+            const type = defaulted ? defaultedOf(owner.ctorSignature.params[index]) : owner.ctorSignature.params[index];
             const value = defaulted ? coerce(expression(param.initializer, locals), type, param.initializer) : undefined;
             locals.set(Symbol(name), { name, type, mutable: false, parameter: true });
             unpackedCtor.push({ pattern: param.name, entry: { type, ir: { kind: 'variable', name } } });
             return value ? { name, type, default: value } : { name, type };
           }
           if (owner.ctorSignature.defaults[index]) {
-            const type = definedOf(owner.ctorSignature.params[index]);
+            const type = defaultedOf(owner.ctorSignature.params[index]);
             const value = coerce(expression(param.initializer, locals), type, param.initializer);
             const local = bindLocal(param.name, { type, parameter: true }, locals);
             bindParameterProperty(param, local, locals);
@@ -30539,7 +30639,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           let type = signature.params[index];
           let value = values[index];
           if (signature.defaults[index]) {
-            type = definedOf(type);
+            type = defaultedOf(type);
             // A missing argument is the default; one that cannot be `undefined` is itself.
             if (index >= args.length) value = coerce(expression(param.initializer, scope), type, param.initializer);
             else if (!mayBeEmpty(checker.getTypeAtLocation(argNodes[index]))) value = coerce(owned(args[index], argNodes[index]), type, argNodes[index]);
@@ -30682,6 +30782,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         else if (!field.initializer && ctorState.early && definedOf(field.type) && !field.paramProperty
             && !field.decl.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword)) {
           assign(field, { kind: 'undefined', type: field.type });
+        }
+        // (An `unknown` field may stay so.)
+        else if (!field.initializer && field.type === DYN && !field.paramProperty
+            && !field.decl?.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword)) {
+          assign(field, { kind: 'dyn', op: 'undefined', args: [] });
         }
         else if (field.initializer && deferClosure(field, field.initializer, locals, body, cls)) continue;
         else if (field.initializer) {
@@ -31468,7 +31573,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const params = implementation.parameters.map((param, index) => {
       if (!ts.isIdentifier(param.name)) {
         const name = '__tsr_param' + forOfEntries++;
-        const type = fn.defaults[index] ? definedOf(fn.params[index]) : fn.params[index];
+        const type = fn.defaults[index] ? defaultedOf(fn.params[index]) : fn.params[index];
         if (isCollection(type) && mutatedParams.get(implementation)?.has(index)) fail(param, 'a destructured parameter cannot be changed in place');
         const value = fn.defaults[index] ? coerce(expression(param.initializer, locals), type, param.initializer) : undefined;
         locals.set(Symbol(name), { name, type, mutable: false, parameter: true });
@@ -31476,7 +31581,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return value ? { name, type, default: value } : { name, type };
       }
       if (fn.defaults[index]) {
-        const type = definedOf(fn.params[index]);
+        const type = defaultedOf(fn.params[index]);
         let value = fnOf(type) ? functionDefault(param.initializer, type, locals)
           // A stored parameter defaulting to a Math function holds it in an owned value.
           : funcOf(type) && mathReference(stripParens(param.initializer))

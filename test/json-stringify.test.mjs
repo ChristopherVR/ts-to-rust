@@ -90,6 +90,13 @@ test('JSON.stringify outside the exact forms fails at conversion', async t => {
   ]);
 });
 
+test('JSON.stringify of a class instance writes its own fields', async t => {
+  await compareStrings(t, `
+class C { a = 1; #hidden = 2; b = 'x'; get c(): number { return this.#hidden; } m(): number { return this.a; } }
+export function main(): string { return JSON.stringify(new C()) + JSON.stringify([new C()], null, 2) + JSON.stringify(new C().c); }
+`, ['main']);
+});
+
 test('JSON.stringify writes each member of a union holding objects by its own shape', async t => {
   await compareStrings(t, `
 type Cell = { z: number | string | number[]; y?: boolean | number[] | null; w: (string | number)[] | string };

@@ -77,13 +77,30 @@ export function createDynamicHosts(ctx) {
   // Whether a value of the type is an object a dynamic value holds as it is.
   const isHost = type => Boolean(kindOf(type));
 
+  // Whether a type predicate's function only returns what `instanceof` of its parameter and the
+  // asserted class gives (or that and more: `o instanceof C && ...`).
+  function testsInstance(node) {
+    const fn = node.parent;
+    let result = fn.body && ts.isBlock(fn.body) ? fn.body.statements.length === 1 && ts.isReturnStatement(fn.body.statements[0])
+      && fn.body.statements[0].expression : fn.body;
+    if (!result || !ts.isTypeReferenceNode(node.type) || !ts.isIdentifier(node.parameterName)) return false;
+    result = ctx.stripParens(result);
+    while (ts.isBinaryExpression(result) && result.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+      result = ctx.stripParens(result.left);
+    }
+    if (!ts.isBinaryExpression(result) || result.operatorToken.kind !== ts.SyntaxKind.InstanceOfKeyword) return false;
+    const left = ctx.stripParens(result.left);
+    return ts.isIdentifier(left) && left.text === node.parameterName.text
+      && checker.getSymbolAtLocation(ctx.stripParens(result.right)) === checker.getSymbolAtLocation(node.type.typeName);
+  }
+
   // The classes and `Date` that type predicates of the program assert: a value TypeScript
   // narrows to one of them need not be an object of it.
   function asserted() {
     if (predicated) return predicated;
     predicated = new Set();
     const visit = node => {
-      if (ts.isTypePredicateNode(node) && node.type) {
+      if (ts.isTypePredicateNode(node) && node.type && !testsInstance(node)) {
         const type = ctx.valueType(checker.getTypeFromTypeNode(node.type));
         if (type) predicated.add(ctx.definedOf(type) ?? type);
       }

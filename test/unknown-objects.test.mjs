@@ -127,6 +127,16 @@ export async function run(): Promise<string> {
 }
 `, ['run']));
 
+test('fields declared unknown and left unset', t => compareStrings(t, `
+class H { a: unknown; b!: unknown; c?: unknown; d: string | undefined; constructor() { this.d = 'd'; } }
+export function run(): string { const h = new H(); const s = JSON.stringify(h) + String(h.a) + Object.keys(h).join() + ('a' in h); h.a = 1; return s + JSON.stringify(h); }
+`, ['run']));
+
+test('parameter properties that may be null', t => compareStrings(t, `
+class P { constructor(public home: { c: string } | null = null, public z: string | null | undefined = undefined) {} }
+export function run(): string { return JSON.stringify(new P()) + JSON.stringify(new P({ c: 'x' })) + JSON.stringify(new P().home) + JSON.stringify([new P(null, null).z ?? 'q']); }
+`, ['run']));
+
 test('a kept error whose message changes later fails at conversion', t => rejects(t, [
   ['the message', `
 class E1 extends Error { code = 7; }

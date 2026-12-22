@@ -63,3 +63,25 @@ export function main(): string {
   return s.move(['a', 'b'], 'n') + ';' + s.move([]) + ';' + f(1) + ';' + f(1, 2) + ';' + g('x') + g('x', 'y');
 }`, ['main']);
 });
+
+// A parameter that may be null takes its default only when it is missing or undefined.
+const NULLABLE = `
+class Node { constructor(public value: number, public next: Node | null = null) {} }
+class Label { constructor(readonly text: string | null = 'none') {} show(): string { return String(this.text); } }
+function greet(name: string | null = 'you'): string { return 'hi ' + name; }
+function add(a: number, b: number | undefined = 10): number { return a + b; }
+export function lists(): string {
+  const list = new Node(1, new Node(2, new Node(3)));
+  let out = '';
+  for (let n: Node | null = list; n; n = n.next) out += n.value;
+  return out;
+}
+export function labels(): string {
+  return new Label().show() + new Label(null).show() + new Label('x').show() + new Label(undefined).show()
+    + greet() + greet(null) + greet('bo') + greet(undefined) + add(1) + add(1, undefined) + add(1, 2);
+}
+`;
+
+test('defaults of parameters that may be null', async t => {
+  await compareStrings(t, NULLABLE, ['lists', 'labels']);
+});
