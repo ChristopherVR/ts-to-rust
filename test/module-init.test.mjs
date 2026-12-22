@@ -267,6 +267,27 @@ test('a script without exports runs the work its module code leaves pending', as
   assert.equal(success(runRustMain(space.read('generated.rs'), dependencies(space), main, space.root)), success(node));
 });
 
+test('a script clears the interval or timeout whose own callback names it', async t => {
+  const space = workspace(t);
+  space.write('entry.ts', `let ticks = 0;
+    const timer = setInterval(() => {
+      ticks++;
+      console.log('tick', ticks);
+      if (ticks === 3) clearInterval(timer);
+    }, 2);
+    const guard = setTimeout(() => console.log('never'), 500);
+    const done = new Promise<string>(resolve => setTimeout(() => resolve('ok'), 50));
+    done.then(value => { clearTimeout(guard); console.log(value); });
+    console.log('scheduled');
+    export {};`);
+  await build({ absWorkingDir: space.root, entryPoints: ['entry.ts'], outfile: 'bundle.mjs', bundle: true, format: 'esm',
+    platform: 'node', logLevel: 'silent' });
+  const node = spawnSync(process.execPath, ['bundle.mjs'], { cwd: space.root, encoding: 'utf8' });
+  success(space.compile());
+  const main = '#![deny(warnings)]\nmod generated;\nfn main() { generated::init(); }\n';
+  assert.equal(success(runRustMain(space.read('generated.rs'), dependencies(space), main, space.root)), success(node));
+});
+
 test('top-level await on I/O and timers', t => loadMatches(t, {
   'entry.ts': `import { readFile, writeFile } from 'node:fs/promises';
     import { value } from './dependency.js';

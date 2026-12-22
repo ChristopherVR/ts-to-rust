@@ -23,6 +23,7 @@ import { createLoadPlan, findLoadEffect, findLoadLeftover, literalInitializer, l
 import { findLoadWrites } from './load-writes.mjs';
 import { jsonHost } from './json-modules.mjs';
 import { findEarlyUses } from './early-uses.mjs';
+import { isTimerType, refusePrintedTimers } from './timer-handles.mjs';
 import { constructedName, namesConstructor, prototypeReset, stackCapture } from './error-constructors.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { assignedWithin, constantPerIteration, iterationCells, madeInIteration, selfReadingTimer, bindNested } from './captures.mjs';
@@ -2650,6 +2651,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function plainValueType(type) {
     const F = ts.TypeFlags;
     if (isErrorOptions(type)) return 'optional<error>';
+    if (isTimerType(type)) return 'f64';
     // An enum member's type is its value's, and an enum object is a dictionary (src/enums.mjs).
     const enumerated = enumLiteralType(type)
       ?? enums.objectType(type, kinds => `dict<${kinds.length === 1 ? kinds[0] : unionType(kinds)}>`);
@@ -19646,7 +19648,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       && declaration.parent.flags & ts.NodeFlags.Const && declaration.initializer && missingBuiltinMember(declaration.initializer));
   }
 
-  function hostTypeof(subject) {
+  function hostTypeof(subject, truthiness) {
     subject = stripParens(subject);
     if (missingBuiltinMember(subject) || missingBuiltinBinding(subject)) return 'undefined';
     const namespace = !ts.isMetaProperty(subject) && namespaceOf(subject);
@@ -19655,6 +19657,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (timerHandle(subject)) {
       const type = typeAt(subject);
       const nullable = type.isUnion() && type.types.some(member => member.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void));
+      // A handle that may be missing is tested as the value it is.
+      if (nullable && truthiness) return undefined;
       if (nullable) fail(subject, 'typeof of a timer id that may be undefined is unsupported (a Timeout object in Node.js)');
       return 'object';
     }
@@ -19839,7 +19843,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     while (ts.isParenthesizedExpression(node)) node = node.expression;
     // A global the target does not have (see `hostTypeof`) tests false; a host function or
     // object, true. A host value (`signal.aborted`) is tested.
-    const hosted = hostTypeof(node);
+    const hosted = hostTypeof(node, true);
     if (hosted === 'undefined') return { type: 'bool', ir: FALSE };
     if (hosted === 'function' || hosted === 'object' || host.truthy(node)) return { type: 'bool', ir: TRUE };
     const typeofIr = typeofTest(node, locals);
@@ -31475,6 +31479,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
   }
+  refusePrintedTimers({ modules: modules.keys(), checker, timerHandle, fail });
   const ir = { version: 1, records, regexes: regexPrograms, classes: [...classIr, ...sharedClassIr(), ...disposableStackClassIr()], items: emitted,
     ...(dataReasons ? { datareasons: true } : {}),
     ...(host.processEvents() ? { processevents: true } : {}),
