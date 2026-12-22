@@ -67,6 +67,10 @@ function metaBinding(statement, checker, isResolver) {
   if (!initializer) return;
   const value = ts.skipParentheses(initializer);
   if (ts.isIdentifier(name) && isResolver(value)) return { aliases: [name], text: ';' };
+  // `const meta = import.meta`: its reads are `import.meta`'s.
+  if (ts.isIdentifier(name) && ts.isMetaProperty(value) && value.keywordToken === K.ImportKeyword) {
+    return { aliases: [], meta: name, text: ';' };
+  }
   function location(id, key, type = 'string') {
     const path = moduleLocationValue(statement.getSourceFile().fileName, key);
     return `const ${id.getText()}: ${type} = ${JSON.stringify(path)};`;
@@ -221,12 +225,14 @@ export function linkConstantImports(program, host, fail) {
       // Find aliases before rewriting calls. In particular, erasing a binding
       // must not let an earlier reference silently select an outer binding.
       const resolvers = new Map();
+      const metaObjects = new Map();
       const metaStatements = new Set();
       (function collect(node) {
         if (ts.isVariableStatement(node)) {
           const binding = metaBinding(node, checker, isResolver);
           if (binding) {
             for (const alias of binding.aliases) resolvers.set(checker.getSymbolAtLocation(alias), node);
+            if (binding.meta) metaObjects.set(checker.getSymbolAtLocation(binding.meta), node);
             metaStatements.add(node);
             edits.push({ start: node.getStart(file), end: node.end, text: binding.text });
             return;
@@ -237,6 +243,8 @@ export function linkConstantImports(program, host, fail) {
       function isResolver(expression) {
         const target = ts.skipParentheses(expression);
         if (importMetaField(target) === 'resolve') return true;
+        if (ts.isPropertyAccessExpression(target) && target.name.text === 'resolve' && ts.isIdentifier(target.expression)
+            && metaObjects.has(checker.getSymbolAtLocation(target.expression))) return true;
         if (!resolvers.size || !ts.isIdentifier(target)) return false;
         const statement = resolvers.get(checker.getSymbolAtLocation(target));
         if (statement && statement.end > target.pos) fail(target, 'import.meta.resolve alias used before its declaration');
@@ -249,6 +257,21 @@ export function linkConstantImports(program, host, fail) {
             : ts.isExportSpecifier(node.parent) ? checker.getExportSpecifierLocalTargetSymbol(node.parent)
             : checker.getSymbolAtLocation(node);
           if (resolvers.has(symbol)) fail(node, 'import.meta.resolve alias cannot escape its local calls');
+        }
+        if (metaObjects.size && ts.isIdentifier(node)) {
+          const symbol = ts.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent)
+            : ts.isExportSpecifier(node.parent) ? checker.getExportSpecifierLocalTargetSymbol(node.parent)
+            : checker.getSymbolAtLocation(node);
+          const declared = metaObjects.get(symbol);
+          if (declared) {
+            const parent = node.parent;
+            if (!(ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) || parent.expression !== node) {
+              fail(node, 'an import.meta alias can only be read for url, dirname, filename, main or resolve');
+            }
+            if (declared.end > node.pos) fail(node, 'import.meta alias used before its declaration');
+            edits.push({ start: node.getStart(file), end: node.end, text: 'import.meta' });
+            return;
+          }
         }
         if (ts.isTypeOfExpression(node) && isResolver(node.expression)) {
           edits.push({ start: node.getStart(file), end: node.end, text: '("function")' });
