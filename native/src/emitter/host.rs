@@ -796,7 +796,9 @@ macro_rules! op {
     };
 }
 
-use Param::{Bits, Bool, Bytes, DataView, ErrorListener, Number, Pairs, Text, TypedBytes, Usages, Value};
+use Param::{
+    Bits, Bool, Bytes, DataView, ErrorListener, Number, Pairs, Text, TypedBytes, Usages, Value,
+};
 
 const OPS: &[Op] = &[
     op!(

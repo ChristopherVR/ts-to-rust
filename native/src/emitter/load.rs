@@ -125,7 +125,10 @@ impl Emitter<'_> {
         let waits = self.load_waits;
         // An 'uncaughtException' listener takes what the module code throws, before the jobs
         // it queued run.
-        let listens = self.helper_fragments.borrow().contains("host_process_errors")
+        let listens = self
+            .helper_fragments
+            .borrow()
+            .contains("host_process_errors")
             && self.load_error().as_deref() == Some("self::__tsr_error::Error");
         let origin = if self.commonjs {
             "uncaughtException"
