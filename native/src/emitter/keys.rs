@@ -55,21 +55,17 @@ fn union_key(name: &str, variants: &[(&str, &str)]) -> String {
         .iter()
         .map(|(variant, ty)| {
             let slot = match *ty {
-                "f64" => format!(
-                    "Self::Slot::Number(if value.is_nan() {{ f64::NAN.to_bits() }} else if *value == 0.0 {{ 0 }} else {{ value.to_bits() }})"
-                ),
-                "bool" => "Self::Slot::Boolean(*value)".to_owned(),
-                _ => "Self::Slot::String(value.clone())".to_owned(),
+                "f64" => "Self::Slot::Number(if value.is_nan() { f64::NAN.to_bits() } else if *value == 0.0 { 0 } else { value.to_bits() })",
+                "bool" => "Self::Slot::Boolean(*value)",
+                _ => "Self::Slot::String(value.clone())",
             };
             format!("            {path}::{variant}(value) => {slot},\n")
         })
         .collect();
     let normalized = if variants.iter().any(|(_, ty)| *ty == "f64") {
-        format!(
-            "        match self {{\n            Self::Number(value) => Self::Number(if value == 0.0 {{ 0.0 }} else {{ value }}),\n            other => other,\n        }}"
-        )
+        "        match self {\n            Self::Number(value) => Self::Number(if value == 0.0 { 0.0 } else { value }),\n            other => other,\n        }"
     } else {
-        "        self".to_owned()
+        "        self"
     };
     format!(
         "
@@ -110,7 +106,7 @@ pub(super) fn value_keys(output: &str) -> String {
     let optional = keyed_by(output, "::core::option::Option<");
     for (name, variants) in UNIONS {
         let path = format!("self::__tsr_union::{name}");
-        let used = keyed_by(output, &format!("{path}"))
+        let used = keyed_by(output, &path)
             || keyed_by(output, &format!("::core::option::Option<{path}"))
             || keyed_by(
                 output,
