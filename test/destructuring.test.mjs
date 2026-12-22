@@ -128,3 +128,30 @@ export function split(): string {
 
 test('a destructuring assignment initializes locals declared without a value', t =>
   compareStrings(t, LATE, ['tuple', 'record', 'rest', 'split']));
+
+// Elements of a module collection bound by a destructuring assignment are the collection's own,
+// and a module initializer may change a collection it is given.
+const MODULE_BOUND = `
+const rows: string[][] = [['x', 'y'], ['z']];
+const words: string[] = ['p', 'q'];
+const names: string[] = [];
+function register(list: string[], n: string): number { list.push(n); return list.length; }
+const A = register(names, 'a');
+const B = register(names, 'b');
+export function a(): string {
+  let first: string[] | undefined;
+  [first] = rows;
+  first!.push('q');
+  return \`\${first}|\${rows[0]}\`;
+}
+export function b(): string {
+  let head: string | undefined;
+  let rest: string[];
+  [head, ...rest] = words;
+  rest.push('r');
+  return \`\${head}|\${rest}|\${words}\`;
+}
+export function c(): string { return \`\${A}\${B}\${names.join()}\`; }
+`;
+
+test('module collections bound by destructuring, and initializers that change them', t => compareStrings(t, MODULE_BOUND, ['a', 'b', 'c']));
