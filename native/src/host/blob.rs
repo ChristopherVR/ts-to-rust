@@ -55,6 +55,12 @@ pub mod __tsr_host_blob {
         out
     }
 
+    /// The turns of the event loop a read of the Blob's stream takes, as undici reads a Blob
+    /// body: one after its first chunk, then two for each further part (none with no parts).
+    pub fn turns(blob: &Blob) -> f64 {
+        (blob.0.parts.len() * 2).saturating_sub(1) as f64
+    }
+
     pub fn raw_type(blob: &Blob) -> Vec<u16> {
         blob.0.media_type.clone()
     }

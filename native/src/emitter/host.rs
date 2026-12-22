@@ -972,6 +972,42 @@ const OPS: &[Op] = &[
         true
     ),
     op!(
+        "response.turns",
+        FETCH,
+        "response_turns",
+        None,
+        [Value(response), Value(number)],
+        Returns::Type(response),
+        false
+    ),
+    op!(
+        "requestinit.turns",
+        FETCH,
+        "init_turns",
+        None,
+        [Value(request_init), Value(number)],
+        Returns::Type(request_init),
+        false
+    ),
+    op!(
+        "fetch.blobTurns",
+        FETCH,
+        "blob_turns",
+        None,
+        [Value(blob)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "formdata.turns",
+        FORMDATA,
+        "formdata_turns",
+        None,
+        [Value(formdata)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
         "response.blob",
         FETCH,
         "response_blob",

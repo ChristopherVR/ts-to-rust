@@ -285,11 +285,14 @@ pub mod __tsr_host_fetch {
             }
             state.locked = true;
             state.disturbed = true;
-            let arrival = Arrival::of(
-                state.tee.clone(),
-                state.bytes.is_empty(),
-                self.0.kind == "basic",
-            );
+            let arrival = Arrival::blob(state.source.as_ref(), state.tee.as_ref())
+                .unwrap_or_else(|| {
+                    Arrival::of(
+                        state.tee.clone(),
+                        state.bytes.is_empty(),
+                        self.0.kind == "basic",
+                    )
+                });
             state.finish(false);
             let bytes = Arc::unwrap_or_clone(::core::mem::take(&mut state.bytes));
             (Ok(bytes), arrival)
@@ -347,9 +350,14 @@ pub mod __tsr_host_fetch {
             old.locked = true;
             let bytes = ::core::mem::take(&mut old.bytes);
             let tee = tee_over(old.tee.take());
+            let source = old.source.clone();
             drop(old);
-            *body = Some(BodyStream::branch(bytes.clone(), (tee.clone(), false)));
-            Some(BodyStream::branch(bytes, (tee, true)))
+            let first = BodyStream::branch(bytes.clone(), (tee.clone(), false));
+            lock(&first.0).source.clone_from(&source);
+            *body = Some(first);
+            let second = BodyStream::branch(bytes, (tee, true));
+            lock(&second.0).source = source;
+            Some(second)
         } else {
             None
         };
@@ -374,6 +382,43 @@ pub mod __tsr_host_fetch {
         locked: bool,
         disturbed: bool,
         tee: Option<Branch>,
+        source: Option<BlobSource>,
+    }
+
+    /// The stream a Blob body is read from, which a body and its clones share.
+    #[derive(Debug, Default)]
+    struct Source {
+        /// The event loop turns still to take before its bytes have come.
+        turns: u32,
+        reading: bool,
+        waiting: Waiting,
+    }
+
+    type BlobSource = Arc<Mutex<Source>>;
+
+    fn blob_source(turns: f64) -> Option<BlobSource> {
+        (turns > 0.0).then(|| {
+            Arc::new(Mutex::new(Source {
+                turns: turns as u32,
+                ..Source::default()
+            }))
+        })
+    }
+
+    /// Takes `turns` turns of the event loop, then releases the reads of the Blob.
+    fn turn(source: BlobSource, turns: u32) {
+        super::__tsr_async::set_immediate(Box::new(move || {
+            if turns > 1 {
+                turn(source, turns - 1);
+            } else {
+                let waiting = {
+                    let mut state = lock(&source);
+                    state.turns = 0;
+                    ::core::mem::take(&mut state.waiting)
+                };
+                waiting.release();
+            }
+        }));
     }
 
     /// A branch of a tee: whether it is the second one, which the clone reads.
@@ -441,6 +486,35 @@ pub mod __tsr_host_fetch {
     impl Arrival {
         fn now() -> Self {
             Self(None)
+        }
+
+        /// The arrival of a Blob body whose stream has not been read to its end.
+        fn blob(source: Option<&BlobSource>, branch: Option<&Branch>) -> Option<Self> {
+            let source = source?;
+            let mut state = lock(source);
+            if state.turns == 0 {
+                return None;
+            }
+            let slot: Arc<Mutex<Option<Job>>> = Arc::default();
+            let filled = slot.clone();
+            let second = branch.is_some_and(|(_, second)| *second);
+            state.waiting.0.push((
+                second,
+                Box::new(move || {
+                    let job = lock(&filled).take();
+                    if let Some(job) = job {
+                        job();
+                    }
+                }),
+            ));
+            if !::core::mem::replace(&mut state.reading, true) {
+                let (source, turns) = (source.clone(), state.turns);
+                super::__tsr_async::queue_microtask(move || {
+                    turn(source, turns);
+                    Ok(())
+                });
+            }
+            Some(Self(Some(slot)))
         }
 
         fn of(branch: Option<Branch>, empty: bool, received: bool) -> Self {
@@ -800,6 +874,20 @@ pub mod __tsr_host_fetch {
             headers: Headers::from_pairs(pairs, false),
             body: Mutex::new(has_body.then(|| BodyStream::new(Arc::new(body)))),
         })))
+    }
+
+    /// A response whose body is read from a Blob's stream, taking `turns` turns of the loop.
+    pub fn response_turns(response: Response, turns: f64) -> Response {
+        if let Some(stream) = lock(&response.0.body).as_ref() {
+            lock(&stream.0).source = blob_source(turns);
+        }
+        response
+    }
+
+    /// A `RequestInit` whose body is read from a Blob's stream.
+    pub fn init_turns(mut init: RequestInit, turns: f64) -> RequestInit {
+        init.turns = turns;
+        init
     }
 
     /// `response.blob()`: the body, typed with the response's MIME type as Fetch serializes it.
@@ -1234,6 +1322,11 @@ pub mod __tsr_host_fetch {
         super::__tsr_host_blob::contents(&blob)
     }
 
+    /// The turns of the event loop reading a Blob body takes.
+    pub fn blob_turns(blob: super::__tsr_host_blob::Blob) -> f64 {
+        super::__tsr_host_blob::turns(&blob)
+    }
+
     /// A Blob body's content type: its `type`, unless empty.
     pub fn blob_type(blob: super::__tsr_host_blob::Blob) -> Option<Vec<u16>> {
         let media_type = super::__tsr_host_blob::media_type(blob);
@@ -1271,6 +1364,8 @@ pub mod __tsr_host_fetch {
         /// The other string and boolean members (`redirect`, `credentials`, `keepalive`, ...),
         /// as strings: native requests use `redirect`, and a JavaScript host gets them all.
         options: Vec<(String, String)>,
+        /// The event loop turns reading a Blob body takes.
+        turns: f64,
     }
 
     impl PartialEq for RequestInit {
@@ -1296,6 +1391,7 @@ pub mod __tsr_host_fetch {
             method,
             headers,
             body: has_body.then_some((body, body_type)),
+            turns: 0.0,
             signal,
             options: names
                 .iter()
@@ -1324,6 +1420,8 @@ pub mod __tsr_host_fetch {
         body_used: Mutex<bool>,
         /// The tees of the body stream `clone` made, as a response's.
         tee: Mutex<Option<Branch>>,
+        /// A Blob body's stream.
+        source: Option<BlobSource>,
         signal: Option<super::__tsr_host_abort::AbortSignal>,
         options: Vec<(String, String)>,
     }
@@ -1358,7 +1456,9 @@ pub mod __tsr_host_fetch {
                 );
             }
             *used = true;
-            let arrival = Arrival::of(lock(&self.tee).clone(), bytes.is_empty(), false);
+            let tee = lock(&self.tee).clone();
+            let arrival = Arrival::blob(self.source.as_ref(), tee.as_ref())
+                .unwrap_or_else(|| Arrival::of(tee, bytes.is_empty(), false));
             (Ok(bytes.clone()), arrival)
         }
     }
@@ -1411,6 +1511,10 @@ pub mod __tsr_host_fetch {
             (None, Some(base)) => headers_copy(base.headers.clone()),
             (None, None) => Headers::new(),
         };
+        let source = match (&init.body, &base) {
+            (Some(_), _) => blob_source(init.turns),
+            (None, base) => base.as_ref().and_then(|base| base.source.clone()),
+        };
         let body = match (init.body, &base) {
             (Some((body, body_type)), _) => {
                 if let Some(body_type) = body_type
@@ -1450,6 +1554,7 @@ pub mod __tsr_host_fetch {
             body,
             body_used: Mutex::new(false),
             tee: Mutex::new(None),
+            source,
             signal: init
                 .signal
                 .or_else(|| base.and_then(|base| base.signal.clone())),
@@ -1512,6 +1617,7 @@ pub mod __tsr_host_fetch {
             body: request.0.body.clone(),
             body_used: Mutex::new(false),
             tee: Mutex::new(request.0.tee_again()),
+            source: request.0.source.clone(),
             signal: request.0.signal.clone(),
             options: request.0.options.clone(),
         })))

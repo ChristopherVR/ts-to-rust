@@ -507,7 +507,7 @@ Natively, as undici does, a request sends `accept: */*`, `accept-language: *`, `
 
 The response arrives whole before `fetch` resolves (natively and on `wasm32`); `response.body` then reads it in chunks of up to 64 KiB. Chunk boundaries differ between runs in Node.js as well, so a program cannot depend on them, but a size limit checked while reading does not stop the download early. Natively, `statusText` is the server's reason phrase and a received header value keeps trailing whitespace, as in undici (the response head is read as received, before ureq parses it). In a browser, cross-origin requests follow CORS, so a page sees only the headers the server exposes.
 
-`text()`, `arrayBuffer()`, `bytes()`, `json()` and `blob()` settle after the microtasks undici takes to read its body stream, of a clone and its original too, so output that orders them against other promise jobs matches. The body of a `Blob` is the exception (see [limitations](../limitations.md)).
+`text()`, `arrayBuffer()`, `bytes()`, `json()` and `blob()` settle after the microtasks undici takes to read its body stream, of a clone and its original too, so output that orders them against other promise jobs matches. A `Blob` body, and a `FormData` body with `Blob` fields, is read from the Blobs' streams as in Node.js, taking a turn of the event loop after the first part of each Blob and two more for each further part.
 
 Cloning locks the previous `response.body` stream and replaces it with a fresh branch. A cancellation on one branch can wait for the other branch to finish reading or cancel. Releasing a reader's lock allows another reader to continue at the same offset and preserves `bodyUsed`.
 
