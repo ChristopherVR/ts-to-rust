@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.132
+
+- Space test timers so Node.js runs them in one order on slow machines (06982f12)
+
+Built from main commit 06982f12a431a84bcc8564cc405b3d2b622f8cf3.
+
 ## Unreleased
 
 - Async functions, callbacks and generators share the variables and collections they capture or are
