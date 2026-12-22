@@ -592,9 +592,21 @@ pub mod __tsr_host_intl {
 
     /// `formatRange` of two valid times: the parts' text, unnormalized as in V8.
     pub fn date_range_with(start: f64, end: f64, format: DateTimeFormat) -> Vec<u16> {
-        date_range_parts_with(start, end, format)
+        let parts = date_range_parts_with(start, end, format);
+        // (A range shown as one time is `format`'s text: see `join_range_parts`.)
+        let single = parts
+            .iter()
+            .all(|part| part_field(2, part).into_iter().eq("shared".encode_utf16()));
+        parts
             .iter()
             .flat_map(|part| part_field(1, part))
+            .map(|unit| {
+                if single && unit == 0x202f {
+                    u16::from(b' ')
+                } else {
+                    unit
+                }
+            })
             .collect()
     }
 

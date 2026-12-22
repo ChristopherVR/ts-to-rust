@@ -6251,7 +6251,7 @@ impl<'m> Emitter<'m> {
                                         format: index,
                                         part,
                                         source,
-                                    } if *source < 3
+                                    } if *source < 4
                                         && ranges
                                             .formats
                                             .get(*index)

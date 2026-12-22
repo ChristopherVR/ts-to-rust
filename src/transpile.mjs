@@ -17393,7 +17393,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const result = { zone, parts: fields, digits: resolved.numberingSystem === 'latn' ? undefined : digits, calendar,
       ...parts && { types: shape.map(p => p.type) } };
-    if (ranges) result.ranges = dateRanges(node, method, tags, config, format, result);
+    if (ranges) result.ranges = dateRanges(node, method, tags, config, format, result, requestedZone);
     return result;
     }
   }
@@ -17406,11 +17406,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // format with those fields added, then checks the template on further pairs.
   const RANGE_CATEGORIES = ['era', 'year', 'month', 'day', 'ampm', 'hour', 'minute', 'second', 'ms', 'none'];
   const RANGE_SOURCES = ['shared', 'startRange', 'endRange'];
-  function dateRanges(node, method, tags, config, format, single) {
+  function dateRanges(node, method, tags, config, format, single, requestedZone) {
     const unsupported = reason => fail(node, 'Unsupported Intl.DateTimeFormat range: ' + reason);
     if (single.calendar || format.resolvedOptions().calendar !== 'gregory') unsupported('ranges need the Gregorian calendar');
-    if (single.types.includes('timeZoneName')) unsupported('ranges with a time zone name');
-    const formats = [{ parts: single.parts, types: single.types, intl: format }];
+    const formats = [{ parts: single.parts, types: single.types, intl: format, options: config }];
+    // The names of a range's formats are those of the zone asked for, not of the UTC of the
+    // probes (`config`).
+    const zoned = options => {
+      const out = { ...options, timeZone: requestedZone };
+      if (requestedZone === undefined) delete out.timeZone;
+      return out;
+    };
+    const names = single.types.includes('timeZoneName');
     const styled = config.dateStyle || config.timeStyle;
     const dated = ['year', 'month', 'day', 'weekday'].some(key => key in config);
     const timeOnly = { short: { hour: 'numeric', minute: '2-digit' }, medium: { hour: 'numeric', minute: '2-digit', second: '2-digit' } };
@@ -17426,10 +17433,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       for (const key of Object.keys(options)) if (options[key] === undefined) delete options[key];
       try {
         const intl = new Intl.DateTimeFormat(tags, options);
-        const aux = dateLocale(node, 'format', tags, options, true);
-        formats.push({ parts: aux.parts, types: aux.types, intl });
+        const aux = dateLocale(node, 'format', tags, names ? zoned(options) : options, true);
+        formats.push({ parts: aux.parts, types: aux.types, intl, options });
       } catch {
         // A format ICU or the compiler cannot make offers no fields.
+      }
+    }
+    // Interval patterns show the short name of a zone whose name the format spells out.
+    if (names) {
+      const options = { timeZone: 'UTC', calendar: 'gregory', numberingSystem: format.resolvedOptions().numberingSystem,
+        timeZoneName: 'short' };
+      try {
+        const aux = dateLocale(node, 'format', tags, zoned(options), true);
+        formats.push({ parts: aux.parts, types: aux.types, intl: new Intl.DateTimeFormat(tags, options), options });
+      } catch {
+        // Without it, a range that needs it fails below.
       }
     }
     const values = (intl, t) => intl.formatToParts(t);
@@ -17556,10 +17574,75 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const got = JSON.stringify(model(a, b));
       if (want !== got) unsupported(`the range of ${new Date(a).toISOString()} and ${new Date(b).toISOString()} is ${want}, but the model gives ${got}`);
     }
+    if (single.types.includes('timeZoneName')) {
+      try {
+        dateRangeZones(tags, config, formats, templates, categoryOf);
+      } catch (error) {
+        unsupported(error.message);
+      }
+    }
     return { formats: formats.map(({ parts, types }) => ({ parts, types })),
       templates: templates.map(template => template.map(part => 'literal' in part
         ? { kind: 'literal', value: part.literal, source: part.source }
-        : { kind: 'field', format: part.format, part: part.part, source: part.source })) };
+        // (Source 3: a part of both times, taken from the end.)
+        : { kind: 'field', format: part.format, part: part.part, source: part.fromEnd ? 3 : part.source })) };
+  }
+  // Which time a range's shared zone name is of, and a check of zone-named ranges across the
+  // changes of a zone's clocks, where the two times' names differ.
+  function dateRangeZones(tags, config, formats, templates, categoryOf) {
+    const options = { ...config, timeZone: 'America/New_York' };
+    const format = new Intl.DateTimeFormat(tags, options);
+    const offsets = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', timeZoneName: 'longOffset' });
+    const local = t => {
+      const [, sign, hours, minutes, seconds = 0] = /GMT(?:([+-])(\d\d):(\d\d)(?::(\d\d))?)?$/u.exec(offsets.format(t));
+      return t + (sign === '-' ? -1 : 1) * ((hours ?? 0) * 3600 + (minutes ?? 0) * 60 + Number(seconds)) * 1000;
+    };
+    const named = new Map();
+    const zoneName = (index, t) => {
+      if (!named.has(index)) {
+        named.set(index, new Intl.DateTimeFormat(tags, { ...formats[index].options, timeZone: 'America/New_York' }));
+      }
+      return named.get(index).formatToParts(t).find(part => part.type === 'timeZoneName').value;
+    };
+    // Two times of New York's clocks for each category (its clocks went forward at 07:00 UTC
+    // on 10 March 2024, and back at 06:00 UTC on 3 November).
+    const pairs = [
+      [Date.UTC(-1, 0, 15), Date.UTC(2024, 6, 15)], [Date.UTC(2023, 0, 15), Date.UTC(2024, 6, 15)],
+      [Date.UTC(2024, 0, 15), Date.UTC(2024, 6, 15)], [Date.UTC(2024, 2, 9, 15), Date.UTC(2024, 2, 11, 15)],
+      [Date.UTC(2024, 2, 10, 5), Date.UTC(2024, 2, 10, 17)], [Date.UTC(2024, 2, 10, 6, 30), Date.UTC(2024, 2, 10, 7, 30)],
+      [Date.UTC(2024, 10, 3, 5, 40), Date.UTC(2024, 10, 3, 6, 10)], [Date.UTC(2024, 10, 3, 5, 10, 10), Date.UTC(2024, 10, 3, 6, 10, 20)],
+      [Date.UTC(2024, 10, 3, 5, 10, 10, 100), Date.UTC(2024, 10, 3, 6, 10, 10, 200)],
+      [Date.UTC(2024, 10, 3, 5, 10), Date.UTC(2024, 10, 3, 6, 10)],
+    ];
+    const isZone = part => !('literal' in part) && formats[part.format].types[part.part] === 'timeZoneName';
+    for (const [a, b] of pairs) {
+      const shared = format.formatRangeToParts(a, b).find(part => part.type === 'timeZoneName' && part.source === 'shared');
+      if (!shared) continue;
+      for (const part of templates[RANGE_CATEGORIES.indexOf(categoryOf(local(a), local(b)))].filter(isZone)) {
+        if (part.source === 0 && zoneName(part.format, a) !== shared.value && zoneName(part.format, b) === shared.value) part.fromEnd = true;
+      }
+    }
+    const model = (a, b) => templates[RANGE_CATEGORIES.indexOf(categoryOf(local(a), local(b)))].map(part => {
+      if ('literal' in part) return { type: 'literal', value: part.literal, source: RANGE_SOURCES[part.source] };
+      const t = part.source === 2 || part.fromEnd ? b : a;
+      const { intl, types } = formats[part.format];
+      const type = types[part.part];
+      // (An era ICU adds to a format is that of the local year.)
+      const value = type === 'timeZoneName' ? zoneName(part.format, t) : intl.formatToParts(local(t))[part.part].value;
+      return { type, value, source: RANGE_SOURCES[part.source] };
+    });
+    const near = [];
+    for (const change of [Date.UTC(2024, 2, 10, 7), Date.UTC(2024, 10, 3, 6), Date.UTC(1969, 9, 26, 6)]) {
+      for (const before of [1, 1800000, 5400000, 86400000]) {
+        for (const after of [0, 600000, 1800000, 3600000, 90000000]) near.push([change - before, change + after]);
+      }
+      near.push([change, change + 600000], [change - 3600000, change - 1800000], [change + 600000, change - 600000]);
+    }
+    for (const [a, b] of [...pairs.slice(1), ...near]) {
+      const want = JSON.stringify(format.formatRangeToParts(a, b).map(({ type, value, source }) => ({ type, value, source })));
+      const got = JSON.stringify(model(a, b));
+      if (want !== got) throw new Error(`the range of ${new Date(a).toISOString()} and ${new Date(b).toISOString()} in New York is ${want}, but the model gives ${got}`);
+    }
   }
   // Capture the handle, not the time. Evaluating the right operand (including
   // a property getter) can mutate the Date or replace the original reference.

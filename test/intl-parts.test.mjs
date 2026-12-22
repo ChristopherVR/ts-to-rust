@@ -400,11 +400,36 @@ export function calendars(): string {
 `, ['looked', 'calendars']);
 });
 
+// Zone names in ranges are those of each time (and a range shown as one time is format's text).
+test('date ranges with time zone names match Node.js across clock changes', async t => {
+  await compareStrings(t, `
+const zoned = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', timeZoneName: 'short', timeZone: 'America/New_York' });
+const long = new Intl.DateTimeFormat('de-DE', { dateStyle: 'medium', timeStyle: 'long', timeZone: 'Europe/London' });
+const host = new Intl.DateTimeFormat('en-GB', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'long', timeZone: 'Europe/Dublin' });
+const offset = new Intl.DateTimeFormat('fr-FR', { timeStyle: 'short', timeZoneName: undefined, timeZone: 'Australia/Lord_Howe' });
+const ja = new Intl.DateTimeFormat('zh-CN', { hour: 'numeric', timeZoneName: 'shortOffset', timeZone: 'America/New_York' });
+export function ranges(): string {
+  const times: number[] = [Date.UTC(2024, 2, 10, 6, 30), Date.UTC(2024, 2, 10, 7, 30), Date.UTC(2024, 10, 3, 5, 30), Date.UTC(2024, 10, 3, 6, 30),
+    Date.UTC(2024, 0, 1), Date.UTC(2024, 6, 1), Date.UTC(1800, 5, 5), Date.UTC(2024, 2, 31, 0, 30), Date.UTC(2024, 2, 31, 2, 30), Date.UTC(2024, 3, 6, 14), Date.UTC(2024, 3, 6, 16)];
+  const out: string[] = [];
+  for (const a of times) for (const b of times) {
+    for (const f of [zoned, long, host, offset, ja]) out.push(f.formatRange(a, b));
+    out.push(zoned.formatRangeToParts(a, b).map(p => p.type + ':' + p.value + ':' + p.source).join());
+  }
+  return out.join('|').replace(/[^ -~]/g, c => '#' + c.charCodeAt(0));
+}
+const plain = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'America/New_York' });
+export function single(): string {
+  return [plain.formatRange(0, 0), plain.formatRange(0, 1), plain.formatRange(0, 3600000), plain.formatRange(0, 60000),
+    new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' }).formatRange(0, 1000)].join('|').replace(/[^ -~]/g, c => '#' + c.charCodeAt(0));
+}
+`, ['ranges', 'single']);
+});
+
 test('Intl formats that cannot match ICU fail at conversion', async t => {
   await rejects(t, [
     ['display language code', "export function f(a: string): string { return new Intl.DisplayNames('en', { type: 'language' }).of(a) ?? ''; }\n",
       /the names of language codes known only at run time are unbounded/u],
-    ['date range time zone name', "export function f(a: number, b: number): string { return new Intl.DateTimeFormat('en', { timeZoneName: 'short', timeZone: 'UTC' }).formatRange(a, b); }\n", /ranges with a time zone name/u],
     ['date range calendar', "export function f(a: number, b: number): string { return new Intl.DateTimeFormat('en-u-ca-japanese', { timeZone: 'UTC' }).formatRange(a, b); }\n", /ranges need the Gregorian calendar/u],
   ]);
 });
