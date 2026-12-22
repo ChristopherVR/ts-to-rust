@@ -88,9 +88,6 @@ export function main(): string { return run(false) + '/' + run(true); }
 test('sharing that compiled objects cannot reproduce fails closed', async t => {
   const prefix = 'interface G { name: string; titles: string[]; note?: string }\n';
   await rejects(t, [
-    ['iterating a field the loop changes',
-      'export function f(g: G): number { for (const t of g.titles) g.titles.push(t); return g.titles.length; }',
-      /reading field titles copies its array/u],
     ['module data',
       'const DEFAULT: G = { name: "d", titles: [] };\nexport function f(): string { DEFAULT.name = "x"; return DEFAULT.name; }',
       /module data|cannot change/u],
@@ -118,3 +115,53 @@ export function main(): string {
 test('fields of narrowed optional objects change in place', async t => {
   await compareStrings(t, NARROWED, ['main']);
 });
+
+test('a loop over a field it changes, itself or through a callback, reads the field live', t => compareStrings(t, `
+interface G { name: string; titles: string[] }
+type Listener = (value: number) => void;
+class Emitter {
+  private listeners = new Set<Listener>();
+  private handlers = new Map<string, Array<(data: string) => void>>();
+  private queue: string[] = [];
+  seen: string[] = [];
+  on(listener: Listener): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+  emit(value: number): void { for (const listener of this.listeners) listener(value); }
+  subscribe(name: string, handler: (data: string) => void): void {
+    const list = this.handlers.get(name) ?? [];
+    list.push(handler);
+    this.handlers.set(name, list);
+  }
+  publish(name: string): void { for (const handler of this.handlers.get(name) ?? []) handler(name); }
+  push(item: string): void { this.queue.push(item); }
+  drain(): void {
+    for (const item of this.queue) {
+      this.seen.push(item);
+      if (item.length < 3) this.push(item + '!');
+    }
+  }
+  get count(): number { return this.listeners.size; }
+}
+export function listened(): string {
+  const emitter = new Emitter();
+  const first: Listener = v => emitter.seen.push('a' + v);
+  const off = emitter.on(first);
+  emitter.on(v => { emitter.seen.push('b' + v); if (v === 1) emitter.on(w => emitter.seen.push('c' + w)); });
+  emitter.on(first);
+  emitter.emit(1);
+  off();
+  emitter.emit(2);
+  emitter.subscribe('x', d => { emitter.seen.push('1' + d); emitter.subscribe('x', e => emitter.seen.push('2' + e)); });
+  emitter.publish('x');
+  emitter.push('q');
+  emitter.drain();
+  return emitter.seen.join() + emitter.count;
+}
+export function grown(): string {
+  const g: G = { name: 'n', titles: ['a', 'b'] };
+  for (const t of g.titles) if (g.titles.length < 5) g.titles.push(t + t);
+  return g.titles.join() + g.name;
+}
+`, ['listened', 'grown']));

@@ -29571,7 +29571,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         + 'is in use; read it in a separate statement, or copy it explicitly');
     }
     if (effects.has(effectKey(member)) || effects.has(ALL_FIELDS)) {
-      failShared(node, member.state ? shareableKind(member.type) : undefined, `reading ${member.state ? 'module state' : 'field'} ${member.key} copies its ${elementOf(member.type) ? 'array' : 'collection'}, but the surrounding `
+      failShared(node, shareableKind(member.type), `reading ${member.state ? 'module state' : 'field'} ${member.key} copies its ${elementOf(member.type) ? 'array' : 'collection'}, but the surrounding `
         + 'statement may change that field in place while the copy is in use (JavaScript would share it); '
         + 'read it in a separate statement, or copy it explicitly');
     }
