@@ -2154,8 +2154,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const relativePart = union.aliasSymbol?.name === 'RelativeTimeFormatPart' && union.aliasSymbol.parent?.name === 'Intl'
       && isDefaultLibrary(union.aliasSymbol.declarations[0].getSourceFile());
     // Without one, the members are interfaces and type literals of plain data.
-    if (!discriminant && !relativePart && !(loose && members.every(member => !classInstance(member)
-        && checker.getPropertiesOfType(member).length))) return undefined;
+    // (A class instance, also of a class not yet lowered, stays a handle.)
+    if (!discriminant && !relativePart && !(loose && members.every(member => !(member.symbol?.flags & ts.SymbolFlags.Class)
+        && !classInstance(member) && checker.getPropertiesOfType(member).length))) return undefined;
     const fields = new Map();
     for (const member of members) {
       if (member.getCallSignatures().length || checker.getIndexInfosOfType(member).length) return undefined;
