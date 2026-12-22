@@ -338,6 +338,58 @@ export function createGeneratorLowering(ctx) {
     return known;
   }
 
+  // Whether the value sent to a generator is one of a wider union the delegate is sent.
+  function widens(from, to) {
+    const [value, wider] = [ctx.definedOf(from), ctx.definedOf(to)];
+    const members = wider && ctx.unionAt(wider)?.members;
+    return Boolean(value && members) && (ctx.unionAt(value)?.members ?? [value]).every(member => members.includes(member));
+  }
+
+  // Whether `yield* expression` delegates to a generator that a `return(value)` passes through
+  // unchanged: a call of a generator function (every method of that name) with no `return` or
+  // `yield` inside a `finally` block, delegating only to such calls, arrays and strings.
+  const passing = new Map();
+  function passesReturn(expression) {
+    const node = ctx.stripParens(expression);
+    const type = checker.getTypeAtLocation(node);
+    if (checker.isArrayType(type) || checker.isTupleType(type) || type.flags & F.StringLike) return true;
+    if (!ts.isCallExpression(node)) return false;
+    const declaration = checker.getResolvedSignature(node)?.declaration;
+    if (!declaration?.asteriskToken || !declaration.body) return false;
+    if (!ts.isMethodDeclaration(declaration)) return passesThrough(declaration);
+    // An override could be the method called.
+    const name = declaration.name.getText();
+    return ctx.sourceFiles().every(file => {
+      let all = true;
+      (function scan(child) {
+        if (!all) return;
+        if ((ts.isMethodDeclaration(child) || ts.isPropertyAssignment(child) || ts.isPropertyDeclaration(child))
+            && child.name.getText() === name && !(ts.isMethodDeclaration(child) && child.asteriskToken
+              && (!child.body || passesThrough(child)))) all = false;
+        else ts.forEachChild(child, scan);
+      })(file);
+      return all;
+    });
+  }
+  function passesThrough(fn) {
+    if (passing.has(fn)) return passing.get(fn);
+    // A recursive delegation passes a return on if the rest of the body does.
+    passing.set(fn, true);
+    let passes = true;
+    (function scan(node, cleaning) {
+      if (!passes || ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+      if (cleaning && (ts.isReturnStatement(node) || ts.isYieldExpression(node))) passes = false;
+      else if (ts.isYieldExpression(node) && node.asteriskToken && !passesReturn(node.expression)) passes = false;
+      else if (ts.isTryStatement(node)) {
+        scan(node.tryBlock, cleaning);
+        if (node.catchClause) scan(node.catchClause, cleaning);
+        if (node.finallyBlock) scan(node.finallyBlock, true);
+      } else ts.forEachChild(node, child => scan(child, cleaning));
+    })(fn.body, false);
+    passing.set(fn, passes);
+    return passes;
+  }
+
   // The iterator (or array) a `yield*` delegates to.
   function delegated(node, locals) {
     const { yields, returns, sent, async } = bodyType(node);
@@ -367,10 +419,11 @@ export function createGeneratorLowering(ctx) {
     if (!inner || inner.async !== async || inner.yields !== yields) {
       fail(node.expression, `yield* needs an iterator or array of ${yields}, got ${input.type}`);
     }
-    if (returns !== 'void' && inner.returns !== 'void' && inner.returns !== returns) {
-      fail(node.expression, `yield* of an iterator returning ${inner.returns} in a generator returning ${returns} is unsupported`);
+    // `return(value)` passes through the delegate, and `value` has this generator's type.
+    if (returns !== 'void' && inner.returns !== 'void' && inner.returns !== returns && !passesReturn(node.expression)) {
+      fail(node.expression, `yield* of an iterator returning ${inner.returns} in a generator returning ${returns} needs a call of a generator function that cannot override or suspend a return() (no return or yield in a finally block)`);
     }
-    if (inner.sent !== 'unit' && sent !== 'unit' && inner.sent !== sent) {
+    if (inner.sent !== 'unit' && sent !== 'unit' && inner.sent !== sent && !widens(sent, inner.sent)) {
       fail(node.expression, `yield* of an iterator sent ${inner.sent} in a generator sent ${sent} is unsupported`);
     }
     return input;

@@ -643,6 +643,8 @@ impl Emitter<'_> {
 
     /// A delegate returning void receives no typed value, but an unmodified return
     /// completion still carries the outer caller's value. An explicit return overrides it.
+    /// A delegate returning another type is one the front end has shown to pass a return
+    /// completion on unchanged, so the outer generator returns its caller's value.
     fn delegated_return(
         &self,
         returns: Scalar,
@@ -650,12 +652,13 @@ impl Emitter<'_> {
     ) -> (&'static str, String, &'static str, String) {
         let valued = returns != Scalar::Void;
         let binding = if valued { "__tsr_returned" } else { "()" };
-        let argument = if valued && inner != Scalar::Void {
+        let same = returns == inner;
+        let argument = if valued && same {
             binding.to_owned()
         } else {
             undefined(inner)
         };
-        let done = if valued && inner != Scalar::Void {
+        let done = if valued && same {
             binding
         } else {
             "_"
@@ -729,7 +732,32 @@ impl Emitter<'_> {
         if outer == Scalar::unit() {
             return Ok(undefined(inner));
         }
+        if let Some(wider) = Self::widened(outer, inner, value) {
+            return Ok(wider);
+        }
         invalid(format!("yield* sends {outer} to an iterator sent {inner}"))
+    }
+
+    /// An optional sent value as the optional of a wider union the delegate is sent.
+    fn widened(outer: Scalar, inner: Scalar, value: &str) -> Option<String> {
+        let (from, to) = (outer.defined()?, inner.defined()?);
+        let Some(members) = from.union_members() else {
+            return Some(format!("{value}.map({to}::{})", to.union_variant(from)?));
+        };
+        let arms = members
+            .into_iter()
+            .map(|member| {
+                let variant = from.union_variant(member)?;
+                let wider = to.union_variant(member)?;
+                Some(format!(
+                    "{from}::{variant}(__tsr_member) => {to}::{wider}(__tsr_member)"
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(format!(
+            "{value}.map(|__tsr_wider| match __tsr_wider {{ {} }})",
+            arms.join(", ")
+        ))
     }
 
     /// V8 sends a rejected return's reason to the yield* delegate's next method.
@@ -930,11 +958,7 @@ impl Emitter<'_> {
         let (yields, returns, sent, _) = any_parts(self.body_type()?)?;
         let (input_ty, inner) = self.async_source(input, scope, true)?;
         let (inner_yields, inner_returns, inner_sent, _) = any_parts(input_ty)?;
-        if inner_yields != yields
-            || (returns != inner_returns
-                && returns != Scalar::Void
-                && inner_returns != Scalar::Void)
-        {
+        if inner_yields != yields {
             return invalid(format!("yield* of {input_ty} in a generator of {yields}"));
         }
         // The delegate moves into the frame with the body's locals while the body waits or
@@ -1018,12 +1042,8 @@ impl Emitter<'_> {
         if inner_yields != yields {
             return invalid(format!("yield* of {input_ty} in a generator of {yields}"));
         }
-        // `return(value)` is forwarded to the inner iterator, whose result is the outer one's.
-        if returns != inner_returns && returns != Scalar::Void && inner_returns != Scalar::Void {
-            return invalid(format!(
-                "yield* of {input_ty} in a generator returning {returns}"
-            ));
-        }
+        // `return(value)` is forwarded to the inner iterator, whose result is the outer one's
+        // (see `delegated_return`).
         let inner = self.expression(input, scope)?.rust;
         // The delegate moves into the frame with the body's locals while the body is
         // suspended (see `spills`).

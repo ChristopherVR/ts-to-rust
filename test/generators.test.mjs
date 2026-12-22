@@ -350,6 +350,99 @@ export async function asyncVoidYieldStar(): Promise<string> {
 `, ['basicVoidResult', 'stringAndReturnPropagation', 'throwForwarding', 'asyncVoidYieldStar']);
 });
 
+// A delegate can return another type, or be sent a wider one.
+test('yield* between differing return and sent types matches Node', async t => {
+  await compareStrings(t, `
+function* inner(): Generator<number, string> { yield 1; return 'done'; }
+function* outer(): Generator<number, number> { const s: string = yield* inner(); yield s.length; return s.length; }
+export function returned(): string {
+  const it = outer();
+  const out: string[] = [];
+  let r = it.next();
+  while (!r.done) { out.push(String(r.value)); r = it.next(); }
+  return out.join(',') + '|' + String(r.value);
+}
+
+class Log { text = ''; put(s: string): void { this.text += s; } }
+function* cleanup(log: Log, n: number): Generator<number, string> {
+  try { yield n; yield n + 1; } finally { log.put('f' + n); }
+  return 'r' + n;
+}
+function* twice(log: Log): Generator<number, number> {
+  const a: string = yield* cleanup(log, 1);
+  log.put(a);
+  const b = yield* cleanup(log, 5);
+  return b.length;
+}
+export function early(): string {
+  const log = new Log();
+  const it = twice(log);
+  const r: string[] = [String(it.next().value)];
+  r.push(String(it.next().value), String(it.next().value));
+  const closed = it.return(99);
+  r.push(String(closed.value), String(closed.done), String(it.next().done));
+  return r.join() + log.text;
+}
+export function thrown(): string {
+  const log = new Log();
+  const it = twice(log);
+  it.next();
+  let message = '';
+  try { it.throw(new Error('bad')); } catch (e) { message = (e as Error).message; }
+  return message + log.text + it.next().done;
+}
+export function loopBreak(): string {
+  const log = new Log();
+  let out = '';
+  for (const v of twice(log)) { out += v; if (v === 5) break; }
+  return out + log.text;
+}
+class Tree {
+  constructor(private readonly items: string[]) {}
+  *walk(): Generator<string, number> { for (const item of this.items) yield item; return this.items.length; }
+  *all(): Generator<string, boolean> { const n = yield* this.walk(); yield 'n' + n; return n > 1; }
+}
+export function methods(): string {
+  const it = new Tree(['a', 'b']).all();
+  let out = '';
+  for (let r = it.next(); ; r = it.next()) { out += String(r.value) + ';'; if (r.done) break; }
+  return out;
+}
+async function* asyncInner(): AsyncGenerator<number, string> { yield 1; return 'x'; }
+async function* asyncOuter(): AsyncGenerator<number, number> { const s = yield* asyncInner(); return s.length + 10; }
+export async function asynchronous(): Promise<string> {
+  const it = asyncOuter();
+  const a = await it.next();
+  const b = await it.next();
+  const other = asyncOuter();
+  await other.next();
+  const c = await other.return(7);
+  return String(a.value) + String(b.value) + String(b.done) + String(c.value) + String(c.done);
+}
+function* sentInner(): Generator<number, void, string | number> { const a = yield 1; yield String(a).length; }
+function* sentOuter(): Generator<number, void, string> { yield* sentInner(); const n = yield 9; yield n.length; }
+export function sent(): string {
+  const it = sentOuter();
+  const out: string[] = [];
+  out.push(String(it.next().value));
+  out.push(String(it.next('hey').value));
+  out.push(String(it.next('x').value));
+  out.push(String(it.next('12345').value));
+  return out.join(',');
+}
+function* wideInner(): Generator<number, void, string | number | boolean> { for (;;) { const v = yield 0; yield String(v).length; } }
+function* narrowOuter(): Generator<number, void, string | number> { yield* wideInner(); }
+export function unions(): string {
+  const it = narrowOuter();
+  it.next();
+  const out = [String(it.next(12).value)];
+  it.next();
+  out.push(String(it.next('abcd').value));
+  return out.join();
+}
+`, ['returned', 'early', 'thrown', 'loopBreak', 'methods', 'asynchronous', 'sent', 'unions'], {}, true);
+});
+
 test('generator features outside the supported subset fail at conversion', async t => {
   const gen = 'function* g(): Generator<number> { yield 1; }\n';
   await rejects(t, [
@@ -357,9 +450,13 @@ test('generator features outside the supported subset fail at conversion', async
       + 'export function f(): number { return [...g()].length; }', /the value of yield is unsupported where the generator type sends nothing/u],
     ['next(value) where nothing is sent', gen + 'export function f(): boolean { return g().next(1).done === true; }',
       /next\(value\) of an iterator whose type sends nothing/u],
-    ['yield* returning another type', 'function* g(): Generator<number, string> { yield 1; return "x"; }\n'
+    ['yield* of a generator returning another type from a finally block', 'function* g(): Generator<number, string> {\n'
+      + '  try { yield 1; } finally { return "y"; } }\n'
       + 'function* h(): Generator<number, number> { yield* g(); return 1; }\n'
-      + 'export function f(): number { return [...h()].length; }', /yield\* of an iterator returning optionaltext in a generator returning optionalnumber/u],
+      + 'export function f(): number { return [...h()].length; }', /needs a call of a generator function that cannot override or suspend a return\(\)/u],
+    ['yield* of a stored generator returning another type', 'function* g(): Generator<number, string> { yield 1; return "x"; }\n'
+      + 'function* h(): Generator<number, number> { const it = g(); yield* it; return 1; }\n'
+      + 'export function f(): number { return [...h()].length; }', /needs a call of a generator function/u],
     ['an argument changed later', 'function* g(xs: number[]): Generator<number> { yield* xs; }\n'
       + 'export function f(): number { const xs = [1]; const it = g(xs); xs.push(2); return [...it].length; }',
     /a generator keeps a copy of xs, which changes later/u],
