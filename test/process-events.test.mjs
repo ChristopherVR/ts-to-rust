@@ -218,3 +218,24 @@ test('promise jobs an exit listener queues run at the end of the loop, not after
       process.on('exit', () => { void Promise.reject(new Error('late')); console.log('exit'); });
     }`);
 });
+
+// An ES module's evaluation is a promise: Node.js reports its rejection among the promise jobs
+// the module queued, before its ticks and timers.
+test("an 'uncaughtException' listener takes what module code throws, in Node.js's order", async t => {
+  const chain = "let jobs: Promise<void> = Promise.resolve();\nfor (let i = 0; i < 9; i++) jobs = jobs.then(() => console.log('job', i));\n";
+  const listen = "process.on('uncaughtException', (error, origin) => { console.log('caught', error.message, origin); });\nprocess.nextTick(() => console.log('tick'));\nsetTimeout(() => console.log('timer'), 1);\n";
+  const failing = "if (Date.now() > 5) throw new Error('top');\nexport {};\n";
+  for (const source of [listen + chain + failing, `${listen}await null;\n${chain}${failing}`,
+    `process.on('unhandledRejection', reason => console.log('rejected', String(reason)));\n${listen}void Promise.reject(new Error('one'));\n${failing}`]) {
+    const space = workspace(t);
+    space.write('entry.ts', source);
+    await build({ absWorkingDir: space.root, entryPoints: ['entry.ts'], outfile: 'bundle.mjs', bundle: true,
+      platform: 'node', format: 'esm', logLevel: 'silent' });
+    const node = space.run(process.execPath, [join(space.root, 'bundle.mjs')]);
+    success(space.compile());
+    const rust = runRustMain(space.read('generated.rs'), dependencies(space),
+      "#![deny(warnings)]\n#[allow(dead_code, unused_imports)]\nmod generated;\nfn main() {\n    generated::init().expect(\"the listener takes the error\");\n}\n", space.root);
+    assert.equal(rust.stdout.replace(/\r\n/gu, '\n'), node.stdout, rust.stderr + node.stderr);
+    assert.equal(rust.status, node.status, rust.stderr + node.stderr);
+  }
+});

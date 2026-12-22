@@ -247,3 +247,11 @@ function g(): void {
 g();
 export function done(): string { return 'ok'; }
 `));
+
+test('a logical assignment stays in place where something else is evaluated first', t => rejects(t, [
+  ['the receiver of the call', `interface State { log: number[] }
+const state: State = { log: [] };
+const memo: Record<string, number> = {};
+function reset(): number { state.log = [100]; return 7; }
+export function f(): string { state.log.push(memo['k'] ??= reset()); return state.log.join(); }`, /unsupported binary operator/u],
+]));

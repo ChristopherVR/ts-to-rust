@@ -52,3 +52,13 @@ test('a module imported whole is only used for its members', t => rejects(t, [
   ['named imports of process', "import { env } from 'node:process'; export function f(): string { return env['A'] ?? ''; }",
     /import process from 'node:process' as a whole/u],
 ]));
+
+test('process imported whole reads and calls what the global does', t => matchesNode(t, `import process from 'node:process';
+export function run(): Promise<string> {
+  return new Promise(resolve => {
+    const order: string[] = [];
+    process.nextTick(() => { order.push('tick'); resolve(order.join() + process.hrtime().length + typeof process.cwd()); });
+    process.stdout.write('written\\n', () => order.push('never read'));
+    order.push('sync');
+  });
+}`));

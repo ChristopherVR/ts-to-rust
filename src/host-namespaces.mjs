@@ -7,10 +7,16 @@ import ts from 'typescript';
 const MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises', 'node:os', 'os', 'node:url', 'url',
   'node:crypto', 'crypto', 'node:buffer', 'buffer', 'node:zlib', 'zlib']);
 
-export const HOST_NAMESPACE_IMPORT = /\bimport\s+(?:type\s+)?(?:\*\s*as\s+[\w$]+|[\w$]+\s*(?:,\s*\{[^}]*\}\s*)?)\s*from\s*['"](?:node:)?(?:fs(?:\/promises)?|os|url|crypto|buffer|zlib)['"]/u;
+export const HOST_NAMESPACE_IMPORT = /\bimport\s+(?:type\s+)?(?:\*\s*as\s+[\w$]+|[\w$]+\s*(?:,\s*\{[^}]*\}\s*)?)\s*from\s*['"](?:node:)?(?:fs(?:\/promises)?|os|url|crypto|buffer|zlib|process)['"]/u;
 
 export function lowerHostNamespaces({ checker, file, override }) {
   for (const statement of file.statements) {
+    // `import process from 'node:process'` names the global: without it, `process` is the same.
+    if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier) && /^(?:node:)?process$/u.test(statement.moduleSpecifier.text)
+        && statement.importClause?.name?.text === 'process' && !statement.importClause.namedBindings && !statement.attributes) {
+      override(statement, () => 'export {};');
+      continue;
+    }
     if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)
         || !MODULES.has(statement.moduleSpecifier.text) || statement.attributes) continue;
     const clause = statement.importClause;
@@ -35,7 +41,10 @@ export function lowerHostNamespaces({ checker, file, override }) {
             && access.parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
             && access.parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
           || ts.isDeleteExpression(access.parent));
-        if (!access || written) {
+        // (A function read without calling it is refused under the name the program gives it.)
+        const called = access && (ts.isQualifiedName(access) || !checker.getTypeAtLocation(access).getCallSignatures().length
+          || ts.isCallExpression(access.parent) && access.parent.expression === access);
+        if (!called || written) {
           other = true;
           return;
         }

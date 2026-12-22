@@ -34,7 +34,7 @@ function literalValue(node) {
 }
 
 // Whether an expression is the options argument of a formatting call.
-function optionsPosition(node) {
+function optionsPosition(node, checker) {
   const at = wrapped(node);
   const call = at.parent;
   if (!call || !(ts.isCallExpression(call) || ts.isNewExpression(call))) return false;
@@ -44,7 +44,9 @@ function optionsPosition(node) {
   if (!ts.isPropertyAccessExpression(callee)) return false;
   const owner = strip(callee.expression);
   if (ts.isIdentifier(owner) && owner.text === 'Intl') return index === 1;
-  return METHODS.get(callee.name.text) === index;
+  // (A method of the program could keep or change the object it is given.)
+  return METHODS.get(callee.name.text) === index
+    && Boolean(checker.getResolvedSignature(call)?.declaration?.getSourceFile().isDeclarationFile);
 }
 
 export function rewriteIntlOptions(program, entry, host, errorsOf) {
@@ -135,13 +137,13 @@ function editsOf(file, checker) {
     const uses = references.get(symbol);
     if (!properties || !initializedFirst(declaration, uses)) continue;
     const passed = uses.every(use => {
-      if (optionsPosition(use)) return true;
+      if (optionsPosition(use, checker)) return true;
       const spread = wrapped(use).parent;
       if (!spread || !ts.isSpreadAssignment(spread)) return false;
       const literal = spread.parent;
       // (Spread into another such variable, or into an object passed as options whose other
       // properties are literals.)
-      if (optionsPosition(literal)) return true;
+      if (optionsPosition(literal, checker)) return true;
       const holder = wrapped(literal).parent;
       return ts.isVariableDeclaration(holder) && found.includes(holder);
     });
@@ -155,7 +157,7 @@ function editsOf(file, checker) {
         const spread = wrapped(use).parent;
         if (!spread || !ts.isSpreadAssignment(spread)) return false;
         const literal = spread.parent;
-        if (optionsPosition(literal)) return !merged(literal);
+        if (optionsPosition(literal, checker)) return !merged(literal);
         return !inlined.has(checker.getSymbolAtLocation(wrapped(literal).parent.name));
       });
       if (kept) {
@@ -177,11 +179,11 @@ function editsOf(file, checker) {
     const declaration = symbol.valueDeclaration;
     replace(declaration.parent.parent, ';');
     for (const use of references.get(symbol)) {
-      if (optionsPosition(use)) replace(use, written(properties));
+      if (optionsPosition(use, checker)) replace(use, written(properties));
       else {
         const literal = wrapped(use).parent.parent;
         // (In another variable's initializer: that declaration is removed.)
-        if (optionsPosition(literal)) replace(literal, written(merged(literal)));
+        if (optionsPosition(literal, checker)) replace(literal, written(merged(literal)));
       }
     }
   }

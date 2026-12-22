@@ -514,9 +514,13 @@ pub mod __tsr_async {
     /// (`cfg(test)`) it panics with that line instead, so a test harness reports it rather
     /// than exiting.
     fn uncaught(error: &Error) {
+        uncaught_as(error, "uncaughtException");
+    }
+
+    fn uncaught_as(error: &Error, origin: &str) {
         if ERROR_EVENTS
             .get()
-            .is_some_and(|(uncaught, _)| uncaught(error, "uncaughtException"))
+            .is_some_and(|(uncaught, _)| uncaught(error, origin))
         {
             return;
         }
@@ -570,6 +574,37 @@ pub mod __tsr_async {
             }
             other => other,
         }
+    }
+
+    /// Runs `report` in the last of `jobs` promise jobs, each queued by the one before.
+    fn after_jobs(jobs: u32, report: Job) {
+        if jobs == 0 {
+            report();
+        } else {
+            enqueue(Box::new(move || after_jobs(jobs - 1, report)));
+        }
+    }
+
+    /// `caught_load` of an ES module: Node.js reports the rejection of its evaluation four
+    /// promise jobs later, among the jobs the module queued.
+    pub fn caught_module(result: Result<(), Error>) -> Result<(), Error> {
+        match result {
+            Err(error) if ERROR_EVENTS.get().is_some() => {
+                after_jobs(4, Box::new(move || uncaught_as(&error, "unhandledRejection")));
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    /// `caught_module` of a module with a top-level `await`.
+    pub fn caught_evaluation(module: Promise<()>) -> Promise<()> {
+        let (promise, resolver) = Promise::with_resolvers();
+        module.subscribe(Box::new(move |outcome| match caught_module(outcome) {
+            Ok(()) => resolver.resolve(()),
+            Err(error) => resolver.reject(error),
+        }));
+        promise
     }
 
     static PROCESS_EVENTS: ::std::sync::OnceLock<ProcessEvents> = ::std::sync::OnceLock::new();

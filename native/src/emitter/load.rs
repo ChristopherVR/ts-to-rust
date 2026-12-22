@@ -123,34 +123,35 @@ impl Emitter<'_> {
         let entry = if self.commonjs { "Task" } else { "PromiseJob" };
         // Module code with a top-level `await`: a promise the loop runs until it settles.
         let waits = self.load_waits;
-        // An 'uncaughtException' listener takes what the module code throws, before the jobs
-        // it queued run.
+        // An 'uncaughtException' listener takes what the module code throws: at once for a
+        // CommonJS module, and as the rejection of an ES module's evaluation.
         let listens = self
             .helper_fragments
             .borrow()
             .contains("host_process_errors")
-            && self.load_error().as_deref() == Some("self::__tsr_error::Error");
+            && (waits || self.load_error().as_deref() == Some("self::__tsr_error::Error"));
         let origin = if self.commonjs {
             "uncaughtException"
         } else {
             "unhandledRejection"
         };
-        let body = if listens && event_loop && !waits {
+        let body = if !listens || !event_loop && !waits {
+            format!("self::{BODY}")
+        } else if waits {
+            format!("|| self::__tsr_async::caught_evaluation(self::{BODY}())")
+        } else if self.commonjs {
             format!("|| self::__tsr_async::caught_load(self::{BODY}(), \"{origin}\")")
         } else {
-            format!("self::{BODY}")
+            format!("|| self::__tsr_async::caught_module(self::{BODY}())")
         };
         let run = if waits {
-            format!("self::__tsr_async::run_in(self::__tsr_async::Entry::{entry}, self::{BODY})")
+            format!("self::__tsr_async::run_in(self::__tsr_async::Entry::{entry}, {body})")
         } else if event_loop {
             format!("self::__tsr_async::run_sync_in(self::__tsr_async::Entry::{entry}, {body})")
+        } else if listens {
+            format!("self::__tsr_async::caught_load({body}(), \"{origin}\")")
         } else {
-            format!("self::{BODY}()")
-        };
-        let run = if listens && (waits || !event_loop) {
-            format!("self::__tsr_async::caught_load({run}, \"{origin}\")")
-        } else {
-            run
+            format!("{body}()")
         };
         let run = if exports && (waits || event_loop) {
             format!("self::__tsr_async::loading(|| {run})")

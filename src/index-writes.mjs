@@ -196,7 +196,7 @@ function plan(program, checker, files) {
   // Every use of each holder's array: the reads that need the properties, and whether anything
   // else could see them.
   const holders = new Map();
-  for (const write of writes) holders.set(write.holder, holders.get(write.holder) ?? { writes: [], reads: [], assigns: [], creations: [], seen: false,
+  for (const write of writes) holders.set(write.holder, holders.get(write.holder) ?? { writes: [], reads: [], assigns: [], seen: false,
     holes: !mayBeUndefined(write.element) });
   for (const write of writes) holders.get(write.holder).writes.push(write);
   for (const file of files) {
@@ -353,14 +353,28 @@ function plan(program, checker, files) {
       && Boolean(checker.getTypeAtLocation(node.arguments[0]).flags & ts.TypeFlags.NumberLike) ? node : undefined;
   };
 
+  const typeText = (type, at) => checker.typeToString(type, at, ts.TypeFormatFlags.NoTruncation);
+  const nameable = text => !/[<{(]|import\(|typeof /u.test(text) || /^\(?[\w |]+\)?$/u.test(text);
+  // A value that is the same before and after the gap below its index is filled.
+  const settled = node => {
+    node = strip(node);
+    return ts.isIdentifier(node) || ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)
+      || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(node.kind)
+      || ts.isPrefixUnaryExpression(node) && ts.isNumericLiteral(node.operand);
+  };
+
   const edits = new Map();
   const editsOf = file => edits.get(file) ?? (edits.set(file, []), edits.get(file));
   let counter = 0;
   for (const [holder, state] of holders) {
+    // An array another name holds as well (`const b = a`, a field given module data) would show
+    // the properties and the filled gaps there.
+    if (holder.initializer && !fresh(holder.initializer)) continue;
     // A hole reads as a stored `undefined` where the elements admit it and nothing tells them
     // apart: the array stays dense, a write past its end first filling the gap.
     const filled = !state.holes && !(ts.isPropertyDeclaration(holder) && shown(holder));
     if (!filled) state.writes = state.writes.filter(write => !write.index);
+    if (filled && state.writes.some(write => !settled(write.node.right) && (state.assigns.length || !nameable(typeText(write.element, holder))))) continue;
     if (!state.writes.length || state.seen || (ts.isVariableDeclaration(holder) ? state.assigns.length : shown(holder))) continue;
     // An element of the array read on the way into its own write keeps its place.
     if (state.reads.some(read => state.writes.some(write => read.pos >= write.node.pos && read.end <= write.node.end))) continue;
@@ -370,8 +384,8 @@ function plan(program, checker, files) {
     let name;
     if (kept) {
       // The dictionary's element type, as the field or local can name it.
-      const type = checker.typeToString(element, holder, ts.TypeFormatFlags.NoTruncation);
-      if (/[<{(]|import\(|typeof /u.test(type) && !/^\(?[\w |]+\)?$/u.test(type)) continue;
+      const type = typeText(element, holder);
+      if (!nameable(type)) continue;
       name = (field ? '#' : '') + `__tsr_properties${++counter}`;
       if (field) {
         // Only the class can reach a `#private` field.
@@ -408,7 +422,13 @@ function plan(program, checker, files) {
         key = temporary;
       }
       const target = access.expression.getText();
-      const value = node.right.getText();
+      let value = node.right.getText();
+      // Filling the gap comes after the value: it may read the array, or throw.
+      if (filled && !settled(node.right)) {
+        const temporary = `__tsr_value${++counter}`;
+        before += `const ${temporary}: ${typeText(element, holder)} = ${value}; `;
+        value = temporary;
+      }
       const otherwise = kept ? ` else ${companion(access.expression)}[String(${key})] = ${value};`
         : pure(node.right) ? '' : ` else { ${value}; }`;
       const gap = filled ? `while (${target}.length < ${key}) { ${target}.push(undefined); } ` : '';

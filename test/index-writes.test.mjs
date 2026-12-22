@@ -291,3 +291,34 @@ test('writes past an index that changed after its test stay refused', t => rejec
 test('rows of different lengths do not bound a column', t => rejects(t, [
   ['widening rows', 'function f(): string { const grid: number[][] = []; for (let i = 0; i < 3; i++) { const w = 2 * i + 1; grid.push(new Array<number>(w).fill(0)); for (let j = w - 1; j >= 0; j--) grid[0]![j] = w; } return JSON.stringify(grid); }\nexport function g(): string { return f(); }', REFUSED],
 ]));
+
+test('gaps are filled after the value is evaluated, and loop headers prove no count', t => compareStrings(t, `
+class Ring {
+  private b: (number | undefined)[] = [];
+  put(i: number): void { this.b[i] = this.b.length; }
+  spread(i: number): void { this.b[i] = [...this.b].length; }
+  at(i: number): string { return String(this.b[i]) + '/' + this.b.length; }
+}
+export function gaps(): string {
+  const r = new Ring();
+  r.put(3); r.put(5); r.put(-1); r.spread(9);
+  return [r.at(0), r.at(3), r.at(5), r.at(-1), r.at(9)].join();
+}
+function drop(k: number): string {
+  const data: number[] = [1, 2];
+  let top = 2;
+  if (top === 0) return '';
+  for (; k > 0; top--) { k--; }
+  data[top] = 3;
+  return data.join() + top + String(data[-2]);
+}
+export function headers(): string { return drop(1) + ' ' + drop(2) + ' ' + drop(4); }
+`, ['gaps', 'headers']));
+
+test('an array another name holds is not written at any index', t => rejects(t, [
+  ['a local naming another local', `export function f(i: number): string { const a: (number | undefined)[] = [1]; const b = a; b[i] = 5; return String(a[i]); }`, /may be past the end|holes/u],
+  ['a local naming a field', `class B { items: (number | undefined)[] = [1, 2]; put(i: number): void { const xs = this.items; xs[i] = 5; } get(i: number): string { return String(this.items[i]); } }
+export function f(i: number): string { const b = new B(); b.put(i); return b.get(i); }`, /may be past the end|holes/u],
+  ['a local given what a call returns', `const D: (number | undefined)[] = [1, 2]; function d(): (number | undefined)[] { return D; }
+export function f(i: number): string { const b = d(); b[i] = 5; return String(d()[i]); }`, /may be past the end|holes/u],
+]));

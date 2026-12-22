@@ -607,8 +607,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     if (!guarded) throw error;
     try {
       return analyze(guarded.getSourceFile(input), guarded);
-    } catch (again) {
-      if (process.env.XDEBUG) console.error('RETRY', again.message);
+    } catch {
       throw error;
     }
   }
@@ -26724,9 +26723,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function firstEvaluated(node) {
     const inert = item => ts.isStringLiteralLike(item) || ts.isNumericLiteral(item)
       || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(item.kind);
-    // A function no assignment replaces: a declaration or `const`, a built-in, or a method of one.
+    // A function no assignment replaces: a declaration or `const`, a built-in, or a method of one
+    // (not of what a property holds, which JavaScript reads before the arguments).
     const stable = callee => {
-      while (ts.isPropertyAccessExpression(callee) && !q(callee)) callee = callee.expression;
+      if (ts.isPropertyAccessExpression(callee) && !q(callee)) {
+        const member = checker.getSymbolAtLocation(callee.name);
+        if (!member || !(member.flags & ts.SymbolFlags.Method) && !builtin(callee.expression)) return false;
+        callee = callee.expression;
+      }
       const declaration = ts.isIdentifier(callee) && checker.getSymbolAtLocation(callee)?.valueDeclaration;
       return Boolean(declaration) && (ts.isFunctionDeclaration(declaration) || builtin(callee)
         || ts.isVariableDeclaration(declaration) && Boolean(declaration.parent.flags & ts.NodeFlags.Const));
@@ -26735,6 +26739,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (ts.isParenthesizedExpression(node) || ts.isAwaitExpression(node) || ts.isNonNullExpression(node)
           || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression;
       else if (ts.isBinaryExpression(node) && !ts.isAssignmentOperator(node.operatorToken.kind)) {
+        // (The right of `'' && x` may not run.)
+        if (inert(node.left) && [K.AmpersandAmpersandToken, K.BarBarToken, K.QuestionQuestionToken].includes(node.operatorToken.kind)) return node;
         node = inert(node.left) ? node.right : node.left;
       } else if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !q(node)) node = node.expression;
       else if (ts.isPrefixUnaryExpression(node) && node.operator !== K.PlusPlusToken && node.operator !== K.MinusMinusToken) node = node.operand;

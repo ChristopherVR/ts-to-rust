@@ -335,6 +335,8 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
         if (target) {
           const at = strip(target);
           if (ts.isPropertyAccessExpression(at) ? at.name.text === name : ts.isIdentifier(at) && at.text === name) found = true;
+          // (`this['top'] = 0`; a numeric key is an array element.)
+          if (ts.isElementAccessExpression(at) && !(checker.getTypeAtLocation(at.argumentExpression).flags & ts.TypeFlags.NumberLike)) found = true;
           if (ts.isArrayLiteralExpression(at) || ts.isObjectLiteralExpression(at)) found = true;
         }
         if (ts.isCallExpression(each) || ts.isNewExpression(each) || ts.isAwaitExpression(each) || ts.isYieldExpression(each)
@@ -367,7 +369,8 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     };
     let at = write;
     while (at.parent && !ts.isStatement(at)) at = at.parent;
-    if (changes(at, write.pos)) return false;
+    // (A step in a loop's own header runs again and again after the test.)
+    if (ts.isIterationStatement(at, false) || changes(at, write.pos)) return false;
     for (let parent = at.parent; parent; at = parent, parent = at.parent) {
       if (ts.isBlock(parent)) {
         for (let index = parent.statements.indexOf(at) - 1; index >= 0; index--) {
