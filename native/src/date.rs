@@ -614,7 +614,7 @@ pub mod __tsr_date {
 
     pub fn format_locale(
         instant: f64,
-        to_zone: fn(f64) -> f64,
+        to_zone: impl Fn(f64) -> f64 + Copy,
         parts: &[Part],
         digits: &[char; 10],
         calendar: Option<&Calendar>,
@@ -635,7 +635,7 @@ pub mod __tsr_date {
     /// formatToParts throws, a single part with no type and the text `format` gives.
     pub fn format_locale_parts(
         instant: f64,
-        to_zone: fn(f64) -> f64,
+        to_zone: impl Fn(f64) -> f64 + Copy,
         parts: &[Part],
         digits: &[char; 10],
         calendar: Option<&Calendar>,
@@ -682,7 +682,7 @@ pub mod __tsr_date {
     pub fn format_locale_range_parts(
         start: f64,
         end: f64,
-        to_zone: fn(f64) -> f64,
+        to_zone: impl Fn(f64) -> f64 + Copy,
         formats: &[RangeFormat],
         digits: &[char; 10],
         calendar: Option<&Calendar>,
@@ -764,7 +764,7 @@ pub mod __tsr_date {
     /// whole text replaces the parts).
     fn render(
         instant: f64,
-        to_zone: fn(f64) -> f64,
+        to_zone: impl Fn(f64) -> f64 + Copy,
         parts: &[Part],
         digits: &[char; 10],
         calendar: Option<&Calendar>,

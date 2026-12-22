@@ -1708,6 +1708,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "time.intlZone",
+        LOCALTIME,
+        "intl_zone",
+        None,
+        [Text],
+        Returns::Type(number),
+        false
+    ),
+    op!(
         "time.zoneId",
         LOCALTIME,
         "time_zone_id",

@@ -912,7 +912,6 @@ export function choices(): string {
 test('Intl.DateTimeFormat outside format fails at conversion', async t => {
   await rejects(t, [
     ['resolved options of a value', 'export function g(z: "UTC" | "+01:00"): string { const f = new Intl.DateTimeFormat("en-US", { timeZone: z }); return f.resolvedOptions().timeZone; }', /needs a const formatter with literal locales/u],
-    ['choice that can be invalid', 'export function g(d: Date, z: "UTC" | "Mars/Base"): string { return new Intl.DateTimeFormat("en-US", { timeZone: z }).format(d); }', /valid for every choice/u],
     ['exported', 'export const f = new Intl.DateTimeFormat("en-US");', /cannot be exported/u],
     ['invalid option', 'const f = new Intl.DateTimeFormat("en-US", { timeZone: "Mars/Base" });\nexport function g(d: Date): string { return f.format(d); }', /Invalid Date locale options/u],
   ]);
@@ -929,8 +928,6 @@ test('Date operations requiring other locales or options fail at conversion', as
     ['unknown zone', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "Asia/Unknown" }); }', /Invalid Date locale options/u],
     ['invalid offset', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "+24:00" }); }', /Invalid Date locale options/u],
     ['SystemV zone', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "SystemV/PST8" }); }', /SystemV|Invalid Date locale options/u],
-    ['unbounded time zone', 'export function f(d: Date, zone: string): string { return d.toLocaleString("en-GB", { timeZone: zone }); }', /literal values/u],
-    ['unbounded record zone', 'export function f(d: Date, opts: {timeZone: string}): string { return d.toLocaleString("en-GB", opts); }', /literal values/u],
     ['generic zone name', 'export function f(d: Date): string { return d.toLocaleString("en-US", { timeZone: "Europe/Paris", timeZoneName: "shortGeneric" }); }', /time zone names require/u],
     ['local zone name', 'export function f(d: Date): string { return d.toLocaleTimeString("en-US", { timeStyle: "long" }); }', /time zone names require/u],
     ['ISO 8601 calendar', 'export function f(d: Date): string { return d.toLocaleString("ja-JP", { calendar: "iso8601" }); }', /Unsupported Date calendar/u],
@@ -1180,4 +1177,70 @@ export function zone(): string {
 }
 `, ['US/Pacific', 'Asia/Kolkata', 'Europe/Kyiv', 'Etc/UTC', 'GMT', 'UTC', 'EST', 'PST', 'GMT+5:30', 'GMT-0330', 'Foo/Bar', 'asia/tokyo', undefined]
     .map(TZ => ({ TZ })));
+});
+
+test('time zones given at run time are checked and formatted as in Node', async t => {
+  await matchesNodeIn(t, `
+const zones: string[] = ['America/New_York', 'europe/london', 'ASIA/KOLKATA', 'US/Pacific', '+05:30', '-0330', '+05', '−05:00', 'utc', 'GMT0', 'PST', 'pst',
+  'US/Pacific-New', 'Etc/GMT+5', 'Europe/Kyiv', 'Asia/Calcutta', 'EST', 'GMT+5', 'Z', '05:30', '+24:00', '+5:30', '', 'UTC ', 'Factory', 'Etc/Unknown', 'Mars/Base', 'etc/gmt+05', 'Australia/Lord_Howe'];
+interface User { zone?: string }
+function show(d: Date, timeZone: string): string {
+  try {
+    return d.toLocaleString('en-US', { timeZone, timeZoneName: 'longOffset' });
+  } catch (error) {
+    return (error as Error).name + ': ' + (error as Error).message;
+  }
+}
+function optional(d: Date, user: User): string {
+  return d.toLocaleDateString('de-DE', { timeZone: user.zone, hour: 'numeric' });
+}
+let trace = '';
+function pick(zone: string): string { trace += '<' + zone + '>'; return zone; }
+export function main(): string {
+  const out: string[] = [];
+  for (const zone of zones) {
+    for (const t of [0, Date.UTC(2024, 6, 1, 13), -5e12]) out.push(show(new Date(t), zone));
+  }
+  out.push(optional(new Date(0), {}), optional(new Date(0), { zone: 'Asia/Tokyo' }), optional(new Date(NaN), { zone: 'nope' }), show(new Date(NaN), 'nope'));
+  const date = new Date(0);
+  out.push(date.toLocaleTimeString('en-GB', { timeZone: pick('Asia/Tokyo') }), date.toLocaleString(undefined, { timeZone: pick('Europe/Paris') }), trace);
+  const zone = zones[3];
+  const format = new Intl.DateTimeFormat('en-US', { timeZone: zone, hour: 'numeric', timeZoneName: 'shortOffset' });
+  out.push(format.format(date), format.format(1e12), format.formatToParts(0).map(p => p.value).join('|'));
+  out.push(new Intl.DateTimeFormat('en-US', { timeZone: zone, day: 'numeric', month: 'short' }).formatRange(0, 1e9));
+  try {
+    const bad = new Intl.DateTimeFormat("en-US", { timeZone: pick("Nowhere"), dateStyle: "full" });
+    out.push(bad.format(0));
+  } catch (error) {
+    out.push((error as Error).message);
+  }
+  for (const d of [new Date(0)]) out.push([...zones.slice(0, 3)].map(z => d.toLocaleDateString('en-US', { timeZone: z })).join(';'));
+  return out.join('\\n').replaceAll('\\u202f', ' ').replaceAll('\\u2009', ' ');
+}
+export function inline(): string {
+  const out: string[] = [];
+  for (const zone of ['Asia/Tokyo', 'Nope', 'Europe/Paris']) {
+    for (const t of [0, NaN]) {
+      try {
+        out.push(new Intl.DateTimeFormat('en-US', { timeZone: zone, hour: '2-digit' }).format(t));
+      } catch (error) {
+        out.push((error as Error).message);
+      }
+    }
+  }
+  return out.join('\\n').replaceAll('\\u202f', ' ');
+}
+export function choice(): string {
+  const out: string[] = [];
+  const zones: ('UTC' | 'Mars/Base')[] = ['UTC', 'Mars/Base'];
+  for (const z of zones) {
+    try {
+      out.push(new Intl.DateTimeFormat('en-US', { timeZone: z }).format(0));
+    } catch (error) {
+      out.push((error as Error).message);
+    }
+  }
+  return out.join('\\n');
+}
+`, [{ TZ: 'Australia/Brisbane' }, { TZ: 'America/St_Johns' }]);
 });

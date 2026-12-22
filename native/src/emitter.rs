@@ -5991,7 +5991,12 @@ impl<'m> Emitter<'m> {
             D::SetUtcMonth | D::SetUtcSeconds => 2..=3,
             D::SetUtcHours => 2..=5,
         };
-        if !arity.contains(&args.len()) {
+        // A zone given at run time follows the operation's arguments.
+        let runtime_zone =
+            format.is_some_and(|f| matches!(f.zone, crate::ir::DateZone::Runtime));
+        if runtime_zone && args.is_empty()
+            || !arity.contains(&(args.len() - usize::from(runtime_zone)))
+        {
             return invalid(format!(
                 "wrong number of arguments for Date operation {op:?}"
             ));
@@ -6070,6 +6075,19 @@ impl<'m> Emitter<'m> {
                     }
                     DateZone::Fixed { .. } => return invalid("invalid Date time zone offset"),
                     DateZone::Named { id } => format!("|t| {LOCAL}::in_zone(t, {id:?})"),
+                    DateZone::Runtime => format!("|t| {LOCAL}::in_intl_zone(t, __tsr_zone)"),
+                };
+                let zoned = |result: (Scalar, String)| -> Result<(Scalar, String)> {
+                    if !runtime_zone {
+                        return Ok(result);
+                    }
+                    let zone = self
+                        .expression(&args[args.len() - 1], scope)?
+                        .expect(Scalar::F64, "Date time zone")?;
+                    Ok((
+                        result.0,
+                        format!("{{ let __tsr_zone = {zone}; {} }}", result.1),
+                    ))
                 };
                 let render = |parts: &[P]| -> Result<String> {
                     Ok(parts
@@ -6206,7 +6224,7 @@ impl<'m> Emitter<'m> {
                     let end = date_time(&args[1])?;
                     let call =
                         format!("{module}::format_locale_range_parts({time}, {end}, {arguments})");
-                    return Ok(if op == D::FormatRange {
+                    return zoned(if op == D::FormatRange {
                         (Scalar::Text, format!("{module}::join_range_parts(&{call})"))
                     } else {
                         (
@@ -6226,23 +6244,25 @@ impl<'m> Emitter<'m> {
                     if op == D::NewFormatter {
                         let value = match range_arguments()? {
                             Some(arguments) => format!(
-                                "self::__tsr_host_intl::DateTimeFormat::ranged(|time| {call}, |start, end| {module}::format_locale_range_parts(start, end, {arguments}))"
+                                "self::__tsr_host_intl::DateTimeFormat::ranged(move |time| {call}, move |start, end| {module}::format_locale_range_parts(start, end, {arguments}))"
                             ),
                             None => {
-                                format!("self::__tsr_host_intl::DateTimeFormat::new(|time| {call})")
+                                format!(
+                                    "self::__tsr_host_intl::DateTimeFormat::new(move |time| {call})"
+                                )
                             }
                         };
-                        return Ok((Scalar::host(crate::types::Host::DateTimeFormat), value));
+                        return zoned((Scalar::host(crate::types::Host::DateTimeFormat), value));
                     }
                     let ty = Scalar::array(Scalar::Text).expect("an array of strings");
-                    return Ok((ty, call));
+                    return zoned((ty, call));
                 }
-                (
+                zoned((
                     Scalar::Text,
                     format!(
                         "{module}::format_locale({time}, {to_zone}, &[{parts}], {digits}, {calendar})"
                     ),
-                )
+                ))?
             }
             D::NewLocal => (
                 Scalar::date(),

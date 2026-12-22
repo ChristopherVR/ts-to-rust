@@ -119,6 +119,12 @@ pub mod __tsr_host_localtime {
         Some(sign * ((hours * 60 + minutes) * 60 + seconds) * 1000)
     }
 
+    /// Names ICU knows that are links the time zone database has dropped.
+    const RETIRED: &[(&str, &str)] = &[
+        ("Canada/East-Saskatchewan", "America/Regina"),
+        ("US/Pacific-New", "America/Los_Angeles"),
+    ];
+
     /// The ICU zone with this ID, as `TimeZone::createSystemTimeZone` finds it: an IANA name or
     /// link, matched exactly, or one of ICU's aliases.
     fn system_zone(id: &str) -> Option<::jiff::tz::TimeZone> {
@@ -127,15 +133,21 @@ pub mod __tsr_host_localtime {
                 "the time zone {id:?} is not supported by compiled code (ICU's SystemV zones)"
             );
         }
-        let name = ALIASES
-            .iter()
-            .find(|(alias, _)| *alias == id)
-            .map_or(id, |(_, name)| name);
+        let name = linked(id);
         match ::jiff::tz::TimeZone::get(name) {
             // ICU matches names exactly, the database ignoring case.
             Ok(zone) if zone.iana_name() == Some(name) && name != "Factory" => Some(zone),
             _ => None,
         }
+    }
+
+    /// The database name of an ICU alias or retired link.
+    fn linked(id: &str) -> &str {
+        ALIASES
+            .iter()
+            .chain(RETIRED)
+            .find(|(alias, _)| *alias == id)
+            .map_or(id, |(_, name)| name)
     }
 
     /// The zone of an ID given to ICU's `TimeZone::createTimeZone`: a system zone or a custom
@@ -156,10 +168,7 @@ pub mod __tsr_host_localtime {
             return String::from("+00:00");
         }
         if system_zone(id).is_some() {
-            let name = ALIASES
-                .iter()
-                .find(|(alias, _)| *alias == id)
-                .map_or(id, |(_, name)| name);
+            let name = linked(id);
             return String::from(
                 IDS.binary_search_by_key(&name, |&(from, _)| from)
                     .map_or(name, |index| IDS[index].1),
@@ -179,6 +188,83 @@ pub mod __tsr_host_localtime {
             text.push_str(&::std::format!(":{:02}", seconds % 60));
         }
         text
+    }
+
+    /// The zones `Intl.DateTimeFormat` has been given at run time, by the name given.
+    static REQUESTED: ::std::sync::Mutex<Vec<(String, Zone)>> = ::std::sync::Mutex::new(Vec::new());
+
+    /// A `timeZone` option: -1 for one `Intl.DateTimeFormat` rejects (a `RangeError`),
+    /// otherwise the number `in_intl_zone` takes. Names match ignoring ASCII case, unlike `TZ`.
+    pub fn intl_zone(name: &[u16]) -> f64 {
+        let Ok(name) = String::from_utf16(name) else {
+            return -1.0;
+        };
+        let mut requested = REQUESTED.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(index) = requested.iter().position(|entry| entry.0 == name) {
+            return index as f64;
+        }
+        let Some(zone) = offset_zone(&name).or_else(|| named_zone(&name)) else {
+            return -1.0;
+        };
+        requested.push((name, zone));
+        (requested.len() - 1) as f64
+    }
+
+    /// `+hh`, `+hhmm` or `+hh:mm`, the sign also U+2212.
+    fn offset_zone(name: &str) -> Option<Zone> {
+        let (sign, rest) = match name.strip_prefix('+') {
+            Some(rest) => (1, rest),
+            None => (-1, name.strip_prefix(['-', '\u{2212}'])?),
+        };
+        let (hours, minutes) = match rest.len() {
+            2 => (rest, "00"),
+            4 => rest.split_at_checked(2)?,
+            5 => (rest.get(..2)?, rest.get(2..)?.strip_prefix(':')?),
+            _ => return None,
+        };
+        let number = |text: &str, most: i64| {
+            (text.len() == 2 && text.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| text.parse::<i64>().ok())
+                .flatten()
+                .filter(|&value| value <= most)
+        };
+        let minutes = number(hours, 23)? * 60 + number(minutes, 59)?;
+        Some(Zone::Fixed(sign * minutes * 60_000))
+    }
+
+    fn named_zone(name: &str) -> Option<Zone> {
+        if name.to_ascii_lowercase().starts_with("systemv/") {
+            ::std::panic!(
+                "the time zone {name:?} is not supported by compiled code (ICU's SystemV zones)"
+            );
+        }
+        let name = ALIASES
+            .iter()
+            .chain(RETIRED)
+            .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+            .map_or(name, |(_, name)| name);
+        if name.eq_ignore_ascii_case("Factory") || name.eq_ignore_ascii_case("Etc/Unknown") {
+            return None;
+        }
+        let zone = ::jiff::tz::TimeZone::get(name).ok()?;
+        zone.iana_name()
+            .is_some_and(|found| found.eq_ignore_ascii_case(name))
+            .then_some(Zone::Named(zone))
+    }
+
+    /// The local time in the zone `intl_zone` numbered.
+    pub fn in_intl_zone(time: f64, zone: f64) -> f64 {
+        if !time.is_finite() {
+            return f64::NAN;
+        }
+        if zone < 0.0 {
+            return local(time);
+        }
+        let requested = REQUESTED.lock().unwrap_or_else(|error| error.into_inner());
+        match &requested[zone as usize].1 {
+            Zone::Fixed(offset) => time + *offset as f64,
+            Zone::Named(zone) => time + named_offset(zone, time as i64) as f64,
+        }
     }
 
     /// The host's zone, and the ID `Intl.DateTimeFormat().resolvedOptions().timeZone` gives for

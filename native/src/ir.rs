@@ -852,6 +852,8 @@ pub(crate) enum DateZone {
     Local,
     Fixed { minutes: i16 },
     Named { id: String },
+    /// The zone the last argument numbers (`__tsr_host_localtime::in_intl_zone`).
+    Runtime,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]

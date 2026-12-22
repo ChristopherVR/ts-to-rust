@@ -97,6 +97,14 @@ const ICU_CONSTRUCTORS = ['Collator', 'Segmenter'];
 const DATE_OPTIONS = { label: 'Date locale', keys: ['year', 'month', 'day', 'hour', 'minute', 'second', 'weekday', 'era',
   'fractionalSecondDigits', 'dayPeriod', 'hour12', 'hourCycle', 'dateStyle', 'timeStyle', 'timeZone', 'timeZoneName',
   'formatMatcher', 'calendar', 'numberingSystem'], bool: ['hour12'], number: ['fractionalSecondDigits'] };
+// A `timeZone` option read when the program runs: its number there and its text.
+class RuntimeZone {
+  constructor(zone, text) {
+    this.zone = zone;
+    this.text = text;
+  }
+}
+
 const DIGIT_OPTIONS = ['minimumIntegerDigits', 'minimumFractionDigits', 'maximumFractionDigits', 'minimumSignificantDigits',
   'maximumSignificantDigits', 'roundingIncrement'];
 const NUMBER_OPTIONS = { label: 'Number locale', keys: ['localeMatcher', 'style', 'currency', 'currencyDisplay',
@@ -15389,20 +15397,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const receiver = formattedDate(arg, locals);
     const name = '__tsr_format_date' + chainCount++;
     const date = { kind: 'variable', name };
-    const args = Object.create(construction, { arguments: { value: construction.arguments ?? [] } });
-    const formatted = dateLocaleCall(args, 'format', { type: 'date', ir: date }, locals, parts);
-    // The constructor throws for an invalid choice before format checks the time, which the
-    // Date methods' order (time first) would not reproduce.
-    if (JSON.stringify(formatted).includes('"kind":"newerror"')) {
-      fail(construction, 'an Intl.DateTimeFormat with computed locales or options must be valid for every choice');
-    }
-    // format throws for an invalid time, where the Date methods give 'Invalid Date'.
+    // format throws for an invalid time, where the Date methods give 'Invalid Date'. The
+    // constructor runs first, so its own errors come before (see `constructs` in dateLocaleCall).
     const error = { kind: 'newerror', name: 'RangeError',
       message: { kind: 'textliteral', units: [...'Invalid time value'].map(c => c.charCodeAt(0)) } };
-    const ir = { kind: 'conditional',
+    const checked = call => ({ kind: 'conditional',
       test: { kind: 'numbertest', op: 'nan', value: { kind: 'datecall', op: 'gettime', args: [date] } },
       yes: { kind: 'expect', value: { kind: 'undefined', type: parts ? optionalOf(arrayOf('text')) : 'optionaltext', annotated: true }, error },
-      no: parts ? icuParts(formatted) : formatted };
+      no: call });
+    const args = Object.create(construction, { arguments: { value: construction.arguments ?? [] }, constructs: { value: checked } });
+    const formatted = dateLocaleCall(args, 'format', { type: 'date', ir: date }, locals, parts);
+    const ir = parts ? icuParts(formatted) : formatted;
     const bound = { kind: 'bind', name, value: receiver, then: ir };
     return parts ? partRecords(node, bound) : { type: 'text', ir: bound };
   }
@@ -15613,12 +15618,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const { config, fields, optionalRecord } = dateLocaleOptions(node, locals, bindings);
     if (bindings.length === (value ? 0 : range ? 2 : 1)) {
       const format = dateLocale(node, method, requested.map(e => e.text), config, Boolean(parts), ranges);
-      return { kind: 'datecall', op, args: value ? [] : range ? [receiver.ir, end] : [receiver.ir], format };
+      const call = { kind: 'datecall', op, args: value ? [] : range ? [receiver.ir, end] : [receiver.ir], format };
+      return node.constructs ? node.constructs(call) : call;
     }
     const failure = (name, message) => {
-      const error = { kind: 'newerror', name, message: literal(message) };
+      const error = { kind: 'newerror', name, message: typeof message === 'string' ? literal(message) : message };
       const thrown = { kind: 'expect', value: { kind: 'undefined', type: optionalOf(resultType), annotated: true }, error };
-      if (value) return thrown;
+      // A constructor throws whatever time it goes on to format; a Date method checks the time first.
+      if (value || node.constructs) return thrown;
       const test = { kind: 'numbertest', op: 'nan', value: { kind: 'datecall', op: 'gettime', args: [input] } };
       return { kind: 'conditional', test, yes: invalidDate(), no: thrown };
     };
@@ -15634,14 +15641,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return choose({ kind: 'variable', name: list[index].name }, yes, no);
       }
       if (index === list.length) {
+        const runtime = options.timeZone instanceof RuntimeZone ? options.timeZone : undefined;
         if (fields.length) {
           try {
-            localeFormat(method, 0, tag, options);
+            localeFormat(method, 0, tag, runtime ? { ...options, timeZone: 'UTC' } : options);
           } catch (error) {
             return failure(error.name, error.message);
           }
         }
-        return { kind: 'datecall', op, args, format: dateLocale(node, method, [tag], options, Boolean(parts), ranges) };
+        const formatted = { kind: 'datecall', op, args: runtime ? [...args, runtime.zone] : args,
+          format: dateLocale(node, method, [tag], options, Boolean(parts), ranges) };
+        const call = node.constructs ? node.constructs(formatted) : formatted;
+        if (!runtime) return call;
+        // ECMA-402 checks the zone before the options that follow it.
+        const invalid = { kind: 'binary', op: '===', left: runtime.zone, right: numberIr('f64', '-1') };
+        const message = { kind: 'textconcat', left: literal('Invalid time zone specified: '), right: runtime.text };
+        return choose(invalid, failure('RangeError', message), call);
       }
       const { key, choices, name, optional } = list[index];
       const variable = { kind: 'variable', name };
@@ -15667,10 +15682,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const present = optionalRecord.reads.reduceRight((then, binding) => ({ kind: 'bind', ...binding, then }), supplied);
       return choose(optionalRecord.absent, format(candidate, {}, fields.length), present);
     };
-    let result = candidates.unsupported ? value ? candidates.unsupported : { kind: 'conditional',
+    const thrown = value || Boolean(node.constructs);
+    let result = candidates.unsupported ? thrown ? candidates.unsupported : { kind: 'conditional',
       test: { kind: 'numbertest', op: 'nan', value: { kind: 'datecall', op: 'gettime', args: [input] } },
       yes: invalidDate(), no: candidates.unsupported }
-      : candidates.length ? selected(candidates.pop()) : value ? failure('RangeError', 'Incorrect locale information provided') : invalidDate();
+      : candidates.length ? selected(candidates.pop()) : thrown ? failure('RangeError', 'Incorrect locale information provided') : invalidDate();
     for (const candidate of candidates.reverse()) {
       result = choose(candidate.test, selected(candidate), result);
     }
@@ -16128,21 +16144,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const [start, end] = names.map(name => ({ kind: 'variable', name }));
     const parts = method === 'formatRangeToParts';
     const time = date => ({ kind: 'datecall', op: 'gettime', args: [date] });
-    let formatted;
-    if (construction) {
-      const ctor = Object.create(construction, { arguments: { value: construction.arguments ?? [] } });
-      formatted = dateLocaleCall(ctor, 'format', { type: 'date', ir: start }, locals, parts ? 'rangeParts' : 'range', end);
-      if (JSON.stringify(formatted).includes('"kind":"newerror"')) {
-        fail(construction, 'an Intl.DateTimeFormat with computed locales or options must be valid for every choice');
-      }
-    } else {
-      formatted = { kind: 'host', op: parts ? 'intl.dateRangePartsWith' : 'intl.dateRangeWith', args: [time(start), time(end), formatter] };
-    }
     const error = { kind: 'newerror', name: 'RangeError',
       message: { kind: 'textliteral', units: [...'Invalid time value'].map(c => c.charCodeAt(0)) } };
     const thrown = { kind: 'expect', value: { kind: 'undefined', type: parts ? optionalOf(arrayOf('text')) : 'optionaltext', annotated: true }, error };
     const nan = date => ({ kind: 'numbertest', op: 'nan', value: time(date) });
-    const checked = { kind: 'conditional', test: nan(start), yes: thrown, no: { kind: 'conditional', test: nan(end), yes: thrown, no: formatted } };
+    const guard = call => ({ kind: 'conditional', test: nan(start), yes: thrown, no: { kind: 'conditional', test: nan(end), yes: thrown, no: call } });
+    let checked;
+    if (construction) {
+      // The constructor runs, and throws, before formatRange checks its times.
+      const ctor = Object.create(construction, { arguments: { value: construction.arguments ?? [] }, constructs: { value: guard } });
+      checked = dateLocaleCall(ctor, 'format', { type: 'date', ir: start }, locals, parts ? 'rangeParts' : 'range', end);
+    } else {
+      checked = guard({ kind: 'host', op: parts ? 'intl.dateRangePartsWith' : 'intl.dateRangeWith', args: [time(start), time(end), formatter] });
+    }
     const ir = names.reduceRight((then, name, index) => ({ kind: 'bind', name, value: dates[index], then }), checked);
     return parts ? partRecords(node, ir) : { type: 'text', ir };
   }
@@ -16415,6 +16429,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const parts = Array.isArray(type) ? type.flatMap(t => t.isUnion() ? t.types : [t]) : type.isUnion() ? type.types : [type];
       const optional = optionalProperty || parts.some(t => t.flags & ts.TypeFlags.Undefined);
       const present = parts.filter(t => !(t.flags & ts.TypeFlags.Undefined));
+      // Any string as the time zone: the program checks it and reads the zone when it runs.
+      if (schema === DATE_OPTIONS && key === 'timeZone' && (arg.type === 'text' || definedOf(arg.type) === 'text')
+          && present.length && present.some(t => !t.isStringLiteral())) {
+        const name = '__tsr_locale_option' + chainCount++;
+        const reads = optionalRecord?.reads ?? bindings;
+        reads.push({ name, value: arg.ir });
+        const variable = { kind: 'variable', name };
+        const read = { kind: 'host', op: 'time.intlZone', args: [arg.type === 'text' ? variable : { kind: 'unwrap', value: variable }] };
+        // The zone's number in the running program: -1 for an invalid one, -2 for undefined.
+        const zone = name + '_zone';
+        reads.push({ name: zone, value: arg.type === 'text' ? read : { kind: 'conditional',
+          test: { kind: 'isundefined', value: variable, negate: false }, yes: numberIr('f64', '-2'), no: read } });
+        fields.push({ key, choices: [new RuntimeZone({ kind: 'variable', name: zone },
+          arg.type === 'text' ? variable : { kind: 'unwrap', value: variable })], name });
+        return;
+      }
       const expected = schema.number.includes(key) ? 'f64' : schema.bool.includes(key)
         && present.every(t => t.flags & ts.TypeFlags.BooleanLiteral) ? 'bool' : 'text';
       const invalid = () => fail(value, `${schema.label} options require literal values or finite choices of the expected type`);
@@ -16552,8 +16582,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const config = { ...values };
     const date = ['year', 'month', 'day'];
     const time = ['hour', 'minute', 'second'];
-    const zone = dateZone(options, config.timeZone);
-    const requestedZone = config.timeZone;
+    const runtimeZone = config.timeZone instanceof RuntimeZone;
+    const zone = runtimeZone ? { kind: 'runtime' } : dateZone(options, config.timeZone);
+    const requestedZone = runtimeZone ? undefined : config.timeZone;
     config.timeZone = 'UTC';
     // The single-digit fields distinguish padded output. September distinguishes Sep and Sept.
     const sample = Date.UTC(2024, 8, 3, 3, 4, 5, 678);
@@ -16674,7 +16705,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           // A named zone's names over time; the host's zone is not known until the program runs.
           // Generic names also change for the hours around the transitions of other zones,
           // which sampling this one does not find.
-          const table = zone.kind !== 'local' && !config.timeZoneName?.endsWith('Generic')
+          const table = (zone.kind === 'named' || zone.kind === 'fixed') && !config.timeZoneName?.endsWith('Generic')
             && zoneLabels(tags, config, requestedZone, normalize);
           if (!table) {
             fail(node, 'Date time zone names require UTC, a nonzero fixed offset, or a short or long name in a literal time zone; use shortOffset or longOffset otherwise');
