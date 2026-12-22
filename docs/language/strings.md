@@ -143,7 +143,7 @@ ICU4X was measured against Node.js on random text (`scripts/icu-check.mjs`; `tes
 - The `emoji` collation (`-u-co-emoji`) fails at conversion: ICU4X orders some emoji sequences differently (628 of 537,600 pairs differed).
 - A `numeric: true` collator stops the program when it compares a string with a decimal digit outside ASCII (Arabic-Indic, Devanagari, fullwidth and other digits): ICU4C's numeric order of those depends on the locale, and 114 of 6,511 such pairs differed. With ASCII digits only, 716,800 random pairs matched.
 - Any collator stops the program when it compares a string with an unpaired surrogate: ICU4X orders one as U+FFFD, ICU4C as an unassigned code point. Segmenters handle unpaired surrogates as Node.js does.
-- `Intl.Collator.supportedLocalesOf`, `Intl.Segmenter.supportedLocalesOf` and a segmenter's `[Symbol.iterator]` called directly are not supported.
+- A segmenter's `[Symbol.iterator]` called directly is not supported. `Intl.Collator.supportedLocalesOf`, `Intl.Segmenter.supportedLocalesOf` and the other [`Intl` lists](numbers.md#intl-lists) take literal arguments.
 
 To regenerate the data (`native/src/host/icu_data.bin` and `src/icu-data.mjs`) after a Node.js upgrade, run `node scripts/icu-data.mjs` with the `icu4x-datagen` that matches Node.js's ICU version.
 

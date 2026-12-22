@@ -74,6 +74,10 @@ For a code of type `string`, and for an `Intl.DisplayNames` held as a value, the
 
 Fails at conversion: locales or option values of type `string`, formats whose output spells a number out (French and Italian compact long `mille`, Arabic `يوم` for one day), plural-dependent formats of locales whose rules the table lacks, scientific formats whose unit or currency name depends on the plural form, ranges of scientific formats whose exponent has a direction mark (Arabic, Persian), `Intl.PluralRules`' `select` of a string or `bigint`, and an `Intl.DisplayNames` of type `language` or `calendar` with a `string` code or as a value. [`Intl.Collator` and `Intl.Segmenter`](strings.md#intlcollator-and-intlsegmenter) are described with strings.
 
+### `Intl` lists
+
+`Intl.supportedValuesOf(key)`, `Intl.getCanonicalLocales(tags)` and each constructor's `supportedLocalesOf(tags)` take literal strings (or an array of literals) and no options. The lists are those of the compiler's Node.js, as compiled formats are. A computed argument fails at conversion.
+
 ## Integer operators
 
 JavaScript integer operators `&`, `|`, `^`, `<<`, `>>`, `>>>` and `~`, plus their compound assignments, convert operands with ECMAScript ToInt32 (ToUint32 for the left side of `>>>`), mask shift counts to five bits and return a number. NaN, infinities, fractions, negative zero and values beyond 2^53 match JavaScript bit for bit.

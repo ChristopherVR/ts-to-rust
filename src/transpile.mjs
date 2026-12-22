@@ -29,6 +29,7 @@ import { createCatchReach, DATA as DATA_REACHES, INSTANCE as INSTANCE_REACHES, P
 import { createBufferViews, viewKindOf } from './buffer-views.mjs';
 import { streamViewKinds } from './streams.mjs';
 import { zoneLabels } from './date-zone-labels.mjs';
+import { createIntlStatic } from './intl-static.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
 import { createStringMethods } from './string-methods.mjs';
 import { IntlUnsupported, collatorSpec, defaultExceptions, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
@@ -856,6 +857,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const strings = createStringMethods({ ts, fail, textLiteral, expression: (node, locals) => expression(node, locals),
     stripAssertions: node => stripAssertions(node), isUndefined: node => isUndefined(node),
     toText: (value, node) => toText(value, node), tempName: prefix => '__tsr_' + prefix + chainCount++ });
+  // Intl's lists of supported values and locales (src/intl-static.mjs).
+  const intlStatic = createIntlStatic({ ts, builtin, textLiteral, fail, arrayType: arrayOf,
+    stripAssertions: node => stripAssertions(node) });
   // Local arrays with holes (src/holes.mjs).
   const holes = createHoles({ checker, fail, stripParens: node => stripParens(node), elementOf, definedOf, nullishOf, optionalOf,
     arrayOf, builtin: identifier => builtin(identifier), valueType: type => valueType(type), unshared: type => unshared(type),
@@ -9367,6 +9371,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(node, 'optional and generic calls are not supported');
       }
       const target = node.expression;
+      const listed = intlStatic(node);
+      if (listed) return listed;
       if (ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'encode'
           && (isEncoder(target.expression) || ts.isIdentifier(stripParens(target.expression))
             && encoders.has(checker.getSymbolAtLocation(stripParens(target.expression))))) {
