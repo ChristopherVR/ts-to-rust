@@ -164,6 +164,19 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
   // The members of namespaces each file reads through an imported name.
   const readThrough = new Map();
   const { aliases, bindings, removed } = namespaceAliases(checker, files, namespaces, resolved);
+  const keyReads = new Set();
+  const keysOf = node => {
+    if (!ts.isCallExpression(node) || node.arguments.length !== 1 || !ts.isPropertyAccessExpression(node.expression)
+        || node.expression.name.text !== 'keys' || !ts.isIdentifier(node.expression.expression)
+        || node.expression.expression.text !== 'Object' || !checker.getSymbolAtLocation(node.expression.expression)
+          ?.declarations?.every(item => item.getSourceFile().isDeclarationFile)) return undefined;
+    const at = node.arguments[0];
+    const symbol = (ts.isIdentifier(at) || ts.isPropertyAccessExpression(at))
+      && resolved(checker.getSymbolAtLocation(ts.isIdentifier(at) ? at : at.name));
+    if (!symbol || !namespaceAt(symbol) || !symbol.declarations.every(ts.isModuleDeclaration)) return undefined;
+    const names = exportedNames(symbol.declarations);
+    return names && { at: ts.isIdentifier(at) ? at : at.name, names };
+  };
 
   function rewrite(file) {
     (function visit(node) {
@@ -171,6 +184,13 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
       // `const u = Util;` and `const { a } = Util;` read the members (see namespaceAliases).
       if (removed.has(node)) {
         replace(file, node.getStart(file), node.end, node.getText(file).replace(/[^\r\n]/gu, ' ').replace(/^ /u, ';'));
+        return;
+      }
+      // `Object.keys(Util)` lists the names the blocks export, in the order they assign them.
+      const listed = keysOf(node);
+      if (listed) {
+        keyReads.add(listed.at);
+        replace(file, node.getStart(file), node.end, `([${listed.names.map(name => JSON.stringify(name)).join(', ')}] as string[])`);
         return;
       }
       if (ts.isPropertyAccessExpression(node) || ts.isQualifiedName(node)) {
@@ -322,7 +342,7 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
     }
   }
 
-  checkOrder(checker, files, namespaces, renamed, fail);
+  checkOrder(checker, files, namespaces, renamed, fail, keyReads);
 
   const changed = new Map([...edits].filter(([, list]) => list.length));
   const evaluated = new Map(evaluatedTextsOf(program) ?? []);
@@ -336,6 +356,37 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
     fail(blocks[0], 'this use of a namespace is unsupported: ' + ts.flattenDiagnosticMessageText(error.messageText, ' '));
   }
   return next;
+}
+
+// The keys of the object the blocks of a namespace fill, or undefined when they depend on what
+// runs (an exported `let` without a value) or the compiler does not know the form.
+function exportedNames(declarations) {
+  const names = new Set();
+  for (const declaration of declarations) {
+    let body = declaration.body;
+    if (!body) return undefined;
+    if (ts.isModuleDeclaration(body)) {
+      if (instantiated(body)) names.add(body.name.text);
+      continue;
+    }
+    for (const statement of body.statements) {
+      if (!has(statement, K.ExportKeyword) || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) continue;
+      if (ts.isVariableStatement(statement)) {
+        for (const item of statement.declarationList.declarations) {
+          if (!item.initializer || !ts.isIdentifier(item.name)) return undefined;
+          names.add(item.name.text);
+        }
+      } else if (namespaceDeclaration(statement)) {
+        if (instantiated(statement)) names.add(statement.name.text);
+      } else if (ts.isFunctionDeclaration(statement) && statement.name) {
+        if (statement.body) names.add(statement.name.text);
+      } else if (ts.isClassDeclaration(statement) && statement.name
+          || ts.isEnumDeclaration(statement) && !has(statement, K.ConstKeyword)) {
+        names.add(statement.name.text);
+      } else return undefined;
+    }
+  }
+  return [...names];
 }
 
 // Constants naming a namespace (`const u = Util;`), used only for its members (`u.clamp`), and
@@ -418,7 +469,7 @@ function namespaceAliases(checker, files, namespaces, resolved) {
 
 // Code that runs as a module loads must not reach a namespace that has not run yet: Node.js
 // throws a TypeError there, and the rewritten declarations (functions above all) would not.
-function checkOrder(checker, files, namespaces, renamed, fail) {
+function checkOrder(checker, files, namespaces, renamed, fail, keyReads) {
   const declarationsOf = node => {
     let symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
       ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
@@ -448,6 +499,10 @@ function checkOrder(checker, files, namespaces, renamed, fail) {
             const block = renamed.has(declaration) || ts.isModuleDeclaration(declaration) ? blockOf(declaration) : undefined;
             if (block && block.getSourceFile() === file && position.get(block) > index) {
               fail(node, `code that runs while the module loads reaches namespace ${block.name.getText()} before its block has run (Node.js throws a TypeError); declare the namespace first`);
+            }
+            // While the block runs, the object holds only the names assigned so far.
+            if (block && keyReads.has(node) && position.get(block) === index) {
+              fail(node, `code that runs while namespace ${block.name.getText()} is being filled lists its names; call it after the block`);
             }
             const body = ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration) ? declaration
               : ts.isVariableDeclaration(declaration) && declaration.initializer && ts.isFunctionLike(declaration.initializer)

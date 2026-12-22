@@ -92,7 +92,8 @@ export function run(): string {
 
 test('uses of a namespace that would see its object, or see it too early, are refused', async t => {
   await rejects(t, [
-    ['the object as a value', 'namespace N { export const a = 1; }\nexport function f(): string { return Object.keys(N).join(); }', /using the namespace N as a value is unsupported/u],
+    ['the object as a value', 'namespace N { export const a = 1; }\nexport function f(): string { return Object.values(N).join(); }', /using the namespace N as a value is unsupported/u],
+    ['the keys of a namespace whose block is running', 'function names(): string { return Object.keys(N).join(); }\nnamespace N { export const a = 1; export const b = names(); }\nexport function f(): string { return N.b; }', /is being filled lists its names/u],
     ['a merged function as a value', 'function g(): void {}\nnamespace g { export const a = 1; }\nexport function f(): string { const h = g; return String(h.a); }', /g is declared with a namespace too/u],
     ['a load-time use before the block', 'const early = use();\nfunction use(): number { return N.a(); }\nnamespace N { export function a(): number { return 1; } }\nexport function f(): string { return String(early); }', /reaches namespace N before its block has run/u],
   ]);
@@ -113,6 +114,11 @@ namespace Geometry {
 import Shapes = Geometry.Shapes;
 const G = Geometry;
 
+export function listed(): string {
+  const keys = Object.keys(Geometry);
+  keys.push('x');
+  return [keys.join(), Object.keys(Geometry).join(), Object.keys(Geometry.Shapes).join()].join(' ');
+}
 export function destructured(): string {
   const { toMeters, Unit, scale: s } = Geometry;
   return [toMeters(10, Unit.Foot), s, Shapes.distance(new Shapes.Point(), new Shapes.Point(3, 4))].join(' ');
@@ -128,5 +134,5 @@ export function aliased(): string {
 `;
 
 test('constants naming a namespace or its members', async t => {
-  await compareStrings(t, ALIASED, ['destructured', 'aliased']);
+  await compareStrings(t, ALIASED, ['listed', 'destructured', 'aliased']);
 });
