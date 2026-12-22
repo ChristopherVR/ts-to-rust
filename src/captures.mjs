@@ -62,3 +62,21 @@ export function iterationCells(declarations) {
         kind: 'cellnew', value: { kind: 'cellget', cell: { kind: 'variable', name: statement.name } } } };
     });
 }
+
+// `const id = setInterval(() => { ... clearInterval(id) }, ms)`: a timer's handle that its own
+// callback reads. The callback runs after the handle is assigned, so it is a cell.
+export function selfReadingTimer(decl, checker, isScheduler) {
+  const init = decl.initializer;
+  if (!init || !ts.isIdentifier(decl.name) || !ts.isCallExpression(init) || !ts.isIdentifier(init.expression)
+      || !['setTimeout', 'setInterval', 'setImmediate'].includes(init.expression.text) || !isScheduler(init.expression)) return false;
+  const callback = init.arguments[0];
+  if (!callback || !(ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) return false;
+  const symbol = checker.getSymbolAtLocation(decl.name);
+  let read = false;
+  (function scan(node) {
+    if (read) return;
+    if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol) read = true;
+    ts.forEachChild(node, scan);
+  })(callback.body);
+  return read;
+}

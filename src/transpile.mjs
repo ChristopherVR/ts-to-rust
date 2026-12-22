@@ -15,7 +15,7 @@ import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOpt
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { findEarlyUses } from './early-uses.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
-import { assignedWithin, constantPerIteration, iterationCells, madeInIteration } from './captures.mjs';
+import { assignedWithin, constantPerIteration, iterationCells, madeInIteration, selfReadingTimer } from './captures.mjs';
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteMethodValues } from './method-values.mjs';
@@ -1135,6 +1135,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return invokeIr({ type, ir: ownedFunction(closure, type, fn) }, args, call, locals);
     },
     checker, fail, isDefaultLibrary, hasFn, elementOf, definedOf, optionalOf,
+    shareableKind: type => shareableKind(type), failShared: (node, kind, message) => failShared(node, kind, message),
+    sharedHandle: type => Boolean(sharedCollectionOf(definedOf(type) ?? type)),
     isComposite: type => isCollection(type) || Boolean(recordOf(type)),
     valueType: type => valueType(type), ownedType: type => ownedType(type),
     coerce: (value, target, node) => coerce(value, target, node), owned: (value, node) => owned(value, node),
@@ -4778,6 +4780,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const index = parent.arguments.indexOf(use);
           const target = checker.getResolvedSignature(parent)?.declaration;
           const next = target?.parameters[index];
+          if (target && !target.body && keepsArgument(target, index)) escapes = true;
           if (target?.body && next && !next.initializer && !next.dotDotDotToken
               && parameterEscapes(next, target, visiting)) escapes = true;
         }
@@ -4786,6 +4789,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ts.forEachChild(node, scan);
     })(implementation.body);
     return escapes;
+  }
+
+  // Whether a library method takes the argument as a value of a type parameter (`list.push(f)`,
+  // `map.set(key, f)`): it keeps the function rather than calling it.
+  function keepsArgument(target, index) {
+    const declared = target.parameters[index] ?? (target.parameters.at(-1)?.dotDotDotToken ? target.parameters.at(-1) : undefined);
+    if (!declared) return false;
+    let type = checker.getTypeAtLocation(declared);
+    if (declared.dotDotDotToken) type = checker.getIndexTypeOfType(type, ts.IndexKind.Number) ?? type;
+    return Boolean(type.flags & ts.TypeFlags.TypeParameter);
   }
 
   // Whether a function returns a function value it cannot return as a plain `fn` pointer: a
@@ -20259,6 +20272,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!mutable && promises.defineThenable(decl)) return [];
       const capability = !mutable && promises.withResolvers(decl, locals);
       if (capability) return capability;
+      if (selfReadingTimer(decl, checker, name => host.isGlobalFunction(name))) {
+        const local = bindLocal(decl.name, { type: 'f64', mutable: false, cell: true }, locals);
+        const cell = { kind: 'variable', name: local.name };
+        const made = coerce(expression(decl.initializer, locals), 'f64', decl.initializer);
+        return [{ kind: 'let', name: local.name, type: 'cell<f64>', mutable: false,
+          value: { kind: 'cellnew', value: { kind: 'literal', type: 'f64', value: '0' } } },
+        { kind: 'expr', value: { kind: 'cellset', cell, value: made } }];
+      }
       const imported = decl.initializer && awaitedImport(decl.initializer);
       const module = !mutable && decl.initializer && (ts.isObjectBindingPattern(decl.name) || hasImportChoices && ts.isIdentifier(decl.name))
         && namespaceOf(decl.initializer);

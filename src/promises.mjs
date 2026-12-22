@@ -444,7 +444,10 @@ export function createPromiseLowering(ctx) {
         const local = symbol && locals.get(symbol);
         if (local && !local.caught && !local.resolver) {
           if (ctx.hasFn(local.type)) fail(node, `${what} cannot capture the function value ${node.text}`);
-          if (local.type === 'bytes' || local.type === 'dataview') fail(node, `${what} cannot capture the borrowed bytes ${node.text}`);
+          // Borrowed bytes would be a copy: the program's byte arrays are shared handles instead.
+          if (local.type === 'bytes' || local.type === 'dataview') {
+            ctx.failShared(node, ctx.shareableKind(local.type), `${what} cannot capture the borrowed bytes ${node.text}`);
+          }
           // Stored closures (including iterator methods) share reassigned locals via cells.
           const reassigned = !local.cell && local.mutable && changes(symbol, local) && !iterationBinding(symbol, local, fnNode);
           const shared = ctx.sharedHandle(local.type) || local.type.startsWith('class<');

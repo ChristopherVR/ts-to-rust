@@ -274,6 +274,33 @@ export async function awaited(): Promise<string> {
 `, ['filled', 'fields', 'counted', 'parameters', 'awaited']);
 });
 
+test('captured bytes and timer handles are shared', async t => {
+  await compareAwaited(t, `
+function size(data: Uint8Array): Promise<number> { return Promise.resolve().then(() => data.length + data[0]!); }
+export async function parameter(): Promise<string> {
+  const bytes = new Uint8Array([5, 6]);
+  const p = size(bytes);
+  bytes[0] = 9;
+  return String(await p);
+}
+export async function iterated(): Promise<string> {
+  const bytes = new Uint8Array([1, 2, 3]);
+  function* g() { for (let i = 0; i < 3; i++) yield bytes[i]!; }
+  let out = '';
+  for (const v of g()) { out += v; bytes[2] = 7; }
+  return out;
+}
+export async function handles(): Promise<string> {
+  const id = setInterval(() => { clearInterval(id); }, 1);
+  let n = 0;
+  await new Promise<void>(resolve => { const t = setInterval(() => { if (++n === 3) { clearInterval(t); resolve(); } }, 1); });
+  const once = setTimeout(() => { clearTimeout(once); n += 10; }, 1);
+  await new Promise(r => setTimeout(r, 4));
+  return 'ok' + n;
+}
+`, ['parameter', 'iterated', 'handles']);
+});
+
 test('captures that cannot be shared still fail', async t => {
   await rejects(t, [
     ['a union local', `

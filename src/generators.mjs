@@ -14,7 +14,7 @@
 import ts from 'typescript';
 import { DYN } from './dynamic.mjs';
 import { promisedOf } from './promises.mjs';
-import { constantPerIteration, madeInIteration } from './captures.mjs';
+import { assignedWithin, constantPerIteration, madeInIteration } from './captures.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -555,8 +555,14 @@ export function createGeneratorLowering(ctx) {
         const local = symbol && locals.get(symbol);
         if (local && !local.cell && !local.caught) {
           if (ctx.hasFn(local.type)) fail(node, `a generator cannot capture the function value ${node.text}`);
-          if (local.type === 'bytes' || local.type === 'dataview') fail(node, `a generator cannot capture the borrowed bytes ${node.text}`);
-          if (changes(symbol, local) && !(madeInIteration(symbol, fnNode) && constantPerIteration(symbol, ctx.referenced))) {
+          // Borrowed bytes would be a copy: the program's byte arrays are shared handles instead.
+          if (local.type === 'bytes' || local.type === 'dataview') {
+            ctx.failShared(node, ctx.shareableKind(local.type), `a generator cannot capture the borrowed bytes ${node.text}`);
+          }
+          // A shared handle changed in place (not assigned again) is the same collection.
+          const changed = ctx.sharedHandle(local.type) ? assignedWithin(ctx.currentFunction(), symbol, ctx.referenced)
+            : changes(symbol, local);
+          if (changed && !(madeInIteration(symbol, fnNode) && constantPerIteration(symbol, ctx.referenced))) {
             fail(node, `a generator cannot capture ${node.text}, which changes (JavaScript would share the variable)`);
           }
           const declaration = symbol.valueDeclaration;
