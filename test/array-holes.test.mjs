@@ -802,7 +802,7 @@ test('arrays with holes outside the exact forms fail at conversion', async t => 
     ['a field returned', 'class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } all(): number[] { return this.xs; } }\nexport function g(): string { const k = new K(); k.put(3); return k.all().join(); }',
       /it cannot be stored, passed or returned/u],
     ['a field destructured', 'class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }\nexport function g(): string { const k = new K(); k.put(3); const { xs } = k; return xs.join(); }',
-      /can only be read and changed through its property/u],
+      /it cannot be stored, passed or returned/u],
     ['a field read through optional chaining', 'class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }\nexport function g(): string { const k: K | undefined = new K(); k.put(3); return String(k?.xs.length); }',
       /can only be read and changed through its property/u],
     ['a field sorted as a value', 'class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }\nexport function g(): string { const k = new K(); k.put(3); return k.xs.sort().join(); }',
