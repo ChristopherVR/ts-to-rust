@@ -508,6 +508,45 @@ export function createGeneratorLowering(ctx) {
     return ts.isForOfStatement(loop) && Boolean(enclosingGenerator(loop)) && yieldsIn(loop.statement);
   }
 
+  // Whether nothing in the program changes an array in place that could be the one `node` gives:
+  // then a copy of it reads the same as the array itself. An array of an element type assignable
+  // to or from this one (a wider or narrower view of the same array) counts.
+  const MUTATORS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin']);
+  let mutatedElements;
+  function neverChanged(node) {
+    const elementOfType = type => {
+      const defined = type && checker.getNonNullableType(type);
+      return defined && (checker.isArrayType(defined) ? checker.getTypeArguments(defined)[0] : undefined);
+    };
+    const element = elementOfType(ctx.typeAt(node));
+    if (!element) return false;
+    if (!mutatedElements) {
+      mutatedElements = [];
+      const note = receiver => {
+        const type = checker.getNonNullableType(checker.getTypeAtLocation(receiver));
+        const parts = type.isUnion() ? type.types : [type];
+        for (const part of parts) {
+          if (checker.isArrayType(part)) mutatedElements.push(checker.getTypeArguments(part)[0]);
+          else if (part.flags & (F.Any | F.Unknown)) mutatedElements.push(part);
+        }
+      };
+      for (const file of ctx.sourceFiles()) {
+        (function scan(child) {
+          if (ts.isPropertyAccessExpression(child)) {
+            const parent = child.parent;
+            if (MUTATORS.has(child.name.text) && ts.isCallExpression(parent) && parent.expression === child
+                || child.name.text === 'length' && ts.isAssignmentTarget(child)) note(child.expression);
+          } else if (ts.isElementAccessExpression(child)
+              && (ts.isAssignmentTarget(child) || ts.isDeleteExpression(child.parent))) {
+            note(child.expression);
+          }
+          ts.forEachChild(child, scan);
+        })(file);
+      }
+    }
+    return !mutatedElements.some(other => checker.isTypeAssignableTo(element, other) || checker.isTypeAssignableTo(other, element));
+  }
+
   // A loop over a collection in a generator body: when the collection is a field or module
   // state and the body yields, code running while the generator is suspended could change it,
   // which JavaScript's live iteration would see (the compiled loop reads it once).
@@ -515,7 +554,7 @@ export function createGeneratorLowering(ctx) {
     if (!enclosingGenerator(loop) || ctx.readsLive(loop)) return;
     let ir = input.ir;
     while (ir && ['unwrap', 'group', 'some'].includes(ir.kind)) ir = ir.value;
-    if (ir?.kind !== 'load' || !yieldsIn(loop.statement)) return;
+    if (ir?.kind !== 'load' || !yieldsIn(loop.statement) || neverChanged(loop.expression)) return;
     // As a shared handle the collection is read live, as JavaScript reads it.
     const message = 'iterating a field or module state across a yield is unsupported (JavaScript would see changes made while the generator is suspended); iterate a copy (for example [...x])';
     ctx.failShared(loop.expression, ctx.shareableKind(input.type), message);

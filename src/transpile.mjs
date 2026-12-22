@@ -2029,7 +2029,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       recordList.push(record);
     }
     if (table) indexedRecords.set(record.name, table);
-    if (recursiveRecords.has(record.name)) shareRecord(record.name);
+    // (A recursive record is an object only for its Rust type: whether code changes it is found by
+    // findSharedRecords.)
+    if (recursiveRecords.has(record.name)) shareRecord(record.name, undefined, { mutated: false });
     pending.name = record.name;
     const result = 'record<' + record.name + '>';
     recordsByType.set(type, result);

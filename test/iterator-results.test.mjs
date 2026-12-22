@@ -60,3 +60,39 @@ class C implements Iterable<number> {
 }
 export function f(): void { console.log(new C()[Symbol.iterator]().next()); }`, /does not write value, then done/u],
 ]));
+
+// `const [a, b] = iterator` takes the values the pattern needs, then calls `return()` unless the
+// iterator was done; generators walk module trees and records' arrays.
+test('destructured iterators and generator tree walks match Node', t => matchesNode(t, `
+interface TreeNode { value: number; children: TreeNode[] }
+const leaf = (value: number): TreeNode => ({ value, children: [] });
+const tree: TreeNode = { value: 1, children: [{ value: 2, children: [leaf(4), leaf(5)] }, leaf(3)] };
+function* walk(node: TreeNode): Generator<number> {
+  yield node.value;
+  for (const child of node.children) yield* walk(child);
+}
+function* traced(log: string[]): Generator<number> {
+  try { log.push('a'); yield 1; log.push('b'); yield 2; log.push('c'); yield 3; log.push('d'); }
+  finally { log.push('closed'); }
+}
+function* fib(): Generator<number> { let [a, b] = [0, 1]; for (;;) { yield a; [a, b] = [b, a + b]; } }
+function* live(box: { items: string[] }): Generator<string> { yield* box.items; }
+export function destructured(): string {
+  const log: string[] = [];
+  const [first, second] = traced(log);
+  const [, , third, fourth = 9] = traced(log);
+  const [x, ...others] = traced([]);
+  const [p, q, r] = fib();
+  const keys = new Map([['k', 1], ['j', 2]]);
+  const [key] = keys.keys();
+  return [first, second, third, fourth, x, others.join(), p, q, r, key, log.join()].join(' ');
+}
+export function walked(): string {
+  const [head, next] = walk(tree);
+  const box = { items: ['a'] };
+  const it = live(box);
+  const start = it.next().value;
+  box.items.push('b');
+  return [...walk(tree)].join() + ' ' + head + next + ' ' + start + [...it].join();
+}
+`));
