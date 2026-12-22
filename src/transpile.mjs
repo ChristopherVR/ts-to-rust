@@ -355,6 +355,7 @@ function numberIr(type, value) {
 }
 
 function fail(node, message) {
+  if (!node) throw new Error(message);
   const source = node.getSourceFile();
   // Typed modules lowered from a JavaScript package report their JavaScript position.
   const origin = originOf(source, node.getStart(source));
@@ -2687,11 +2688,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // Generic code holds a Uint8Array argument as owned bytes, wherever it appears.
       return argument === 'bytes' ? 'typed<u8>' : argument;
     }
-    // `F['kind']` of a substituted type parameter: that property of the type it stands for.
-    if (type.flags & F.IndexedAccess && type.objectType.flags & F.TypeParameter && type.indexType.isStringLiteral?.()) {
-      const source = typeSources.get(typeSubst)?.get(type.objectType);
-      const property = source && checker.getPropertyOfType(source, type.indexType.value);
-      return property ? valueType(checker.getTypeOfSymbol(property)) : undefined;
+    // `F['kind']`, `T[K]` of substituted type parameters: that property (or those, when they
+    // have one type) of the type they stand for.
+    if (type.flags & F.IndexedAccess && typeSubst.size) {
+      const object = substituted(type.objectType);
+      const names = literalNames(substituted(type.indexType));
+      // An entry of a `Record<K, V>` the instance holds as a dictionary.
+      if (object.aliasSymbol?.name === 'Record' && !names) return valueType(object.aliasTypeArguments[1]);
+      if (object.flags & F.TypeParameter || !names) return undefined;
+      const values = new Set(names.map(name => {
+        const property = checker.getPropertyOfType(object, name);
+        return property && valueType(checker.getTypeOfSymbol(property));
+      }));
+      return values.size === 1 ? [...values][0] : undefined;
+    }
+    // `Record<K, V>` in generic code, where `K` stands for `string` or `number`: a dictionary.
+    if (typeSubst.size && type.aliasSymbol?.name === 'Record' && type.aliasTypeArguments?.[0]?.flags & F.TypeParameter
+        && type.aliasSymbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
+      const key = substituted(type.aliasTypeArguments[0]);
+      if (key.flags & (F.String | F.Number)) {
+        const value = toFunc(ownedType(type.aliasTypeArguments[1]));
+        return value && value !== 'bytes' && value !== 'dataview' ? `dict<${value}>` : undefined;
+      }
     }
     // WeakKey includes object, which by itself would select a dynamic value.
     if (type.isUnion() && type.types.some(part => part.flags & F.ESSymbolLike)
@@ -4952,7 +4970,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (chainValues.has(node)) return true;
     node = stripAssertions(node);
     if (ts.isIdentifier(node) || ts.isLiteralExpression(node) || node.kind === K.TrueKeyword
-        || node.kind === K.FalseKeyword || node.kind === K.NullKeyword) return true;
+        || node.kind === K.FalseKeyword || node.kind === K.NullKeyword || node.kind === K.ThisKeyword) return true;
     if (ts.isPropertyAccessExpression(node)) return isPure(node.expression);
     if (ts.isNonNullExpression(node)) return isPure(node.expression);
     if (ts.isPrefixUnaryExpression(node)) {
@@ -5513,6 +5531,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     typeSources.get(subst).set(parameter, source);
   }
 
+  // The TypeScript type a type parameter stands for in the instance being lowered (`K` of
+  // `get(id, 'name')` is `"name"`).
+  function substituted(type) {
+    for (let depth = 0; depth < 8 && type.flags & ts.TypeFlags.TypeParameter && !type.isThisType; depth++) {
+      const source = typeSources.get(typeSubst)?.get(type);
+      if (!source || source === type) break;
+      type = source;
+    }
+    return type;
+  }
+  // The property names a key type names, when it is a string literal or a union of them.
+  function literalNames(type) {
+    const parts = type.isUnion() ? type.types : [type];
+    return parts.every(part => part.isStringLiteral()) ? parts.map(part => part.value) : undefined;
+  }
+
   function inheritedSubst(...maps) {
     const subst = new Map();
     for (const map of maps) {
@@ -5538,7 +5572,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(undefined, 'a type parameter is used with two different types in one call');
       }
       subst.set(declared, type);
-      typeSource(subst, declared, actual);
+      // A union of keys the call site infers stays when one argument gives one of them.
+      const known = typeSources.get(subst)?.get(declared);
+      if (!(known?.isUnion() && known.types.includes(actual))) typeSource(subst, declared, actual);
       return;
     }
     const strip = type => type.isUnion() ? type.types.filter(part => !(part.flags & (F.Undefined | F.Null))) : [type];
@@ -5695,7 +5731,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // `f<string>(box: Box<string>)` from `f<number>(box: Box<number>)`.
     const typeArguments = (implementation.typeParameters ?? []).map(parameter => {
       const type = subst.get(checker.getTypeAtLocation(parameter));
-      return typeof type === 'string' ? type : JSON.stringify(type ?? null);
+      // (A key's literal names too: `get(id, 'name')` reads another field than `get(id, 'x')`.)
+      const source = typeSources.get(subst)?.get(checker.getTypeAtLocation(parameter));
+      const names = source && literalNames(source);
+      return (typeof type === 'string' ? type : JSON.stringify(type ?? null)) + (names ? ':' + names.join() : '');
     });
     const key = JSON.stringify([signature.params, signature.result, typeArguments]);
     let instance = fn.instances.get(key);
@@ -25820,12 +25859,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const args = references.slice(0, info.typeParams.length)
       .map(argument => valueType(argument) ?? (argument.flags & ts.TypeFlags.Void ? valueType(checker.getUndefinedType()) : undefined));
     if (args.some(argument => !argument)) return undefined;
-    return genericInstance(info, args, node);
+    return genericInstance(info, args, node, references);
   }
 
   // The class compiled from a generic class for value types `args`: its fields, members and
   // signatures are those of the template with each type parameter replaced by its argument.
-  function genericInstance(template, args, node) {
+  function genericInstance(template, args, node, sources = []) {
     // (A Uint8Array argument is owned bytes in generic code; see `plainValueType`.)
     args = args.map(heldMember);
     const key = JSON.stringify(args);
@@ -25841,19 +25880,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const suffix = args.map(type => type.split(/[^A-Za-z0-9]+/u).filter(Boolean)
       .map(part => part[0].toUpperCase() + part.slice(1)).join('')).join('');
     const own = new Map(template.typeParams.map((parameter, index) => [parameter, args[index]]));
+    // The TypeScript types too: `T[K]` of a member reads a property of the argument.
+    template.typeParams.forEach((parameter, index) => { if (sources[index]) typeSource(own, parameter, sources[index]); });
     const info = { node: template.node, symbol: template.symbol, tsName: template.tsName,
       name: className(template.tsName + 'Of' + suffix), moduleIndex: template.moduleIndex, exported: false,
       abstract: template.abstract, fields: [], members: new Map(), statics: new Map(), redeclared: [], methods: [],
       template, typeArgs: args, memberByDecl: new Map(), subst: own };
     template.instances.set(key, info);
     const saved = typeSubst;
-    typeSubst = new Map([...saved, ...own]);
+    typeSubst = inheritedSubst(saved, own);
     try {
       resolveBase(info);
     } finally {
       typeSubst = saved;
     }
-    info.subst = new Map([...(info.base?.subst ?? []), ...own]);
+    info.subst = inheritedSubst(info.base?.subst, own);
     classList.push(info);
     placeClass(info);
     if (membersReady) finishClass(info);
@@ -26458,7 +26499,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (indexedRecords.has(recordOf(record)) && safeValueType(checker.getTypeAtLocation(key)) === 'symbol') return undefined;
     const symbol = symbolField(key);
     if (symbol) return [symbol];
-    const type = checker.getTypeAtLocation(key);
+    let type = substituted(checker.getTypeAtLocation(key));
+    // Outside an instance (the analysis of what a program writes), a `K extends keyof T` may
+    // name any of the constraint's keys.
+    if (type.flags & ts.TypeFlags.TypeParameter) type = checker.getBaseConstraintOfType(type) ?? type;
     const parts = type.isUnion() ? type.types : [type];
     if (parts.every(part => part.isStringLiteral())) return parts.map(part => part.value);
     if (!parts.every(part => part.flags & ts.TypeFlags.UniqueESSymbol)) return undefined;
@@ -29684,7 +29728,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const saved = typeSubst;
     typeSubst = info.subst ?? new Map();
     try {
-      emitConstructorBody(info);
+      isolatedBody(() => emitConstructorBody(info));
     } finally {
       typeSubst = saved;
     }
@@ -30731,10 +30775,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     typeSubst = fn.subst ?? new Map();
     reasonParameters = new Set(implementation.parameters.filter((_, index) => fn.unknownTypes?.[index] === 'error'));
     try {
-      emitCallableBody(fn, implementation);
+      isolatedBody(() => emitCallableBody(fn, implementation));
     } finally {
       typeSubst = saved;
       reasonParameters = savedReasons;
+    }
+  }
+  // What lowering one body settles (a `??=` run before its statement, a value held for a later
+  // read) is its own: another instance of a generic function lowers the same nodes again.
+  function isolatedBody(lower) {
+    const settled = [...settledLogical];
+    const chains = [...chainValues];
+    try {
+      lower();
+    } finally {
+      settledLogical.clear();
+      for (const node of settled) settledLogical.add(node);
+      chainValues.clear();
+      for (const [node, value] of chains) chainValues.set(node, value);
     }
   }
   function emitCallableBody(fn, implementation) {

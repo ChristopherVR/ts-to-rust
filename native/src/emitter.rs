@@ -4647,7 +4647,7 @@ impl<'m> Emitter<'m> {
             );
             return Ok((Scalar::Void, rust));
         }
-        let (result, method) = if value.ty.defined().is_some() {
+        let (result, mut method) = if value.ty.defined().is_some() {
             (value.ty, "and_then")
         } else {
             let Some(result) = Scalar::optional(value.ty) else {
@@ -4655,7 +4655,16 @@ impl<'m> Emitter<'m> {
             };
             (result, "map")
         };
-        let body = &value.rust;
+        let mut body = &value.rust;
+        // `and_then(|x| Some(y))` is `map(|x| y)` (clippy::bind_instead_of_map).
+        let wrapped;
+        if method == "and_then"
+            && let Some(inner) = lints::sole_argument(body, "::core::option::Option::Some(")
+        {
+            wrapped = inner.to_owned();
+            body = &wrapped;
+            method = "map";
+        }
         // A fallible operation can propagate with ? or jump to the active
         // catch block. Neither can cross an Option::map closure boundary.
         let needs_match = body.contains('?')

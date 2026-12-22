@@ -37,6 +37,23 @@ pub(super) fn allow_source_shapes(output: &str) -> String {
     result
 }
 
+/// `x` of the text `call x )` where the closing parenthesis ends the whole text.
+pub(super) fn sole_argument<'a>(text: &'a str, call: &str) -> Option<&'a str> {
+    let inner = text.strip_prefix(call)?.strip_suffix(')')?;
+    let mut depth = 0_i32;
+    for byte in inner.bytes() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    (depth == 0).then_some(inner)
+}
+
 fn is_function(line: &str) -> bool {
     let line = ["pub(crate) ", "pub(super) ", "pub "]
         .iter()
