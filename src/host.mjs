@@ -988,7 +988,7 @@ export function createHost(ctx) {
         }
         ts.forEachChild(child, scan);
       })(scope ?? source.getSourceFile());
-      if (uses !== 1) fail(source, 'a view of an ArrayBuffer read more than once would share its memory; view it once');
+      if (uses !== 1) ctx.viewsOnly(source, 'a view of an ArrayBuffer read more than once would share its memory; view it once');
       // Each binding of the buffer is viewed once: no loop or closure between the view and the
       // declaration (a declaration inside the loop is a fresh binding each time).
       const contains = at => at.pos <= declaration.pos && declaration.end <= at.end;
@@ -3522,7 +3522,7 @@ export function createHost(ctx) {
         const array = strip(node.arguments[0]);
         if (!ts.isNewExpression(array) || !ts.isIdentifier(array.expression) || !TYPED.has(array.expression.text)
             && !FLOAT_TYPED.has(array.expression.text)) {
-          fail(node, 'crypto.getRandomValues as a value needs a fresh typed array (new Uint8Array(n)); fill a local as a statement');
+          ctx.viewsOnly(node, 'crypto.getRandomValues as a value needs a fresh typed array (new Uint8Array(n)); fill a local as a statement');
         }
         const value = ctx.expression(array, locals);
         return host('getRandomValues', [crypto, value.ir], value.type);
@@ -4022,7 +4022,7 @@ export function createHost(ctx) {
     if (!array) return undefined;
     const target = changeableLocal(array, 'getRandomValues', locals);
     if (!target || ![...TYPED.values(), ...FLOAT_TYPED.values()].includes(target.local.type)) {
-      fail(array, 'getRandomValues fills a local typed array (or a parameter the function changes)');
+      ctx.viewsOnly(array, 'getRandomValues fills a local typed array (or a parameter the function changes)');
     }
     const crypto = lower(node.expression.expression, locals, 'host<crypto>', 'the crypto object');
     return [{ kind: 'hostupdate', op: 'getRandomValues', name: target.local.name, args: [crypto] }];

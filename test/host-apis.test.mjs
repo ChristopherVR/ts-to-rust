@@ -771,9 +771,6 @@ export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
     ['a runtime algorithm object for importKey', `export async function f(name: string): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', new Uint8Array(16), { name }, false, ['encrypt']);
 }`, /algorithm name must be a string literal/u],
-    ['an array that is neither fresh nor a local', `export function f(rows: Uint8Array[]): number {
-  return crypto.getRandomValues(rows[0]!).length;
-}`, /needs a fresh typed array/u],
     ['a class instance', `class Box { value = 1; }
 export function f(): number { return structuredClone(new Box()).value; }`, /structuredClone cannot copy/u],
     ['two views of one buffer', `export async function f(): Promise<number> {

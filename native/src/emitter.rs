@@ -4253,8 +4253,7 @@ impl<'m> Emitter<'m> {
         &self,
         input: &Expr,
         callback: Option<&Callback>,
-        reverse: bool,
-        defined: bool,
+        (reverse, defined, typed): (bool, bool, bool),
         scope: &Scopes,
     ) -> Result<(Scalar, String)> {
         let ty = self.expression_type(input, scope)?;
@@ -4344,7 +4343,7 @@ impl<'m> Emitter<'m> {
         let left = format!("__tsr_left_{label}");
         let right = format!("__tsr_right_{label}");
         let reference = if element.is_owned() { "&" } else { "" };
-        // V8's TimSort calls the comparator as `compare(x, y)` on two element positions.
+        // V8 calls the comparator as `compare(x, y)` on two element positions.
         let mut prologue = Vec::new();
         for (name, position) in [(&callback.element, &left), (&callback.other, &right)] {
             let Some(name) = name.as_ref().filter(|name| used.contains(name.as_str())) else {
@@ -4404,14 +4403,19 @@ impl<'m> Emitter<'m> {
                 "match {order} {{ ::core::result::Result::Ok(order) => order, ::core::result::Result::Err(never) => match never {{}} }}"
             )
         };
-        self.require_helpers(&["array_timsort"]);
+        let (helper, sort) = if typed {
+            ("array_merge_sort", "merge_sort")
+        } else {
+            ("array_timsort", "timsort")
+        };
+        self.require_helpers(&[helper]);
         let module = self.array_module();
         let prologue: String = prologue
             .iter()
             .map(|line| format!("        {line}\n"))
             .collect();
         let text = format!(
-            "{{\n    let {items}: {ty} = {values};\n    let {order} = self::{module}::timsort({items}.len(), &mut |{left}: usize, {right}: usize| -> ::core::result::Result<f64, {error}> {{\n{prologue}        ::core::result::Result::Ok({labeled}{{\n{body}        }})\n    }});\n    let {order} = {sorted};\n    let mut {items}: ::std::vec::Vec<::core::option::Option<{element}>> = {items}.into_iter().map(::core::option::Option::Some).collect();\n    {order}.iter().map(|&position| {items}[position].take().expect(\"each position appears once\")).collect::<{ty}>()\n}}"
+            "{{\n    let {items}: {ty} = {values};\n    let {order} = self::{module}::{sort}({items}.len(), &mut |{left}: usize, {right}: usize| -> ::core::result::Result<f64, {error}> {{\n{prologue}        ::core::result::Result::Ok({labeled}{{\n{body}        }})\n    }});\n    let {order} = {sorted};\n    let mut {items}: ::std::vec::Vec<::core::option::Option<{element}>> = {items}.into_iter().map(::core::option::Option::Some).collect();\n    {order}.iter().map(|&position| {items}[position].take().expect(\"each position appears once\")).collect::<{ty}>()\n}}"
         );
         Ok((ty, text))
     }
@@ -9322,7 +9326,8 @@ impl<'m> Emitter<'m> {
                 callback,
                 reverse,
                 defined,
-            } => self.array_sort(input, callback.as_deref(), *reverse, *defined, scope)?,
+                typed,
+            } => self.array_sort(input, callback.as_deref(), (*reverse, *defined, *typed), scope)?,
             Expr::ArrayPop { name, nullable } => {
                 let Some(local) = scope.get(name).filter(|local| local.mutable) else {
                     return invalid(format!("pop requires a mutable array: {name}"));

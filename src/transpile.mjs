@@ -547,6 +547,21 @@ export function analyzeSource(source, program, project, options = {}) {
   // Properties records keep beyond their declared types (see `keepHiddenFields`), by the
   // record's declared structure: each restart adds some the last lowering found dropped.
   const hiddenFields = new Map();
+  // The failure the owned model reported where the program was tried with views instead
+  // (`views.otherwise`): it is what a program the view model cannot follow either reports.
+  let owned = null;
+  // A view is a handle already: its kind needs no sharing.
+  const addViews = kinds => {
+    for (const kind of kinds) viewKinds.add(kind);
+    for (const kind of viewKinds) shared.delete(kind);
+  };
+  const explain = error => {
+    // A failure after sharing names why each kind was shared: that is often the change to make.
+    if (shared.size && error instanceof Error) {
+      error.message += [...shared].map(([kind, reason]) => `\n  (${kind} values are shared because of ${reason})`).join('');
+    }
+    return error;
+  };
   for (;;) {
     try {
       return analyzeSharing(source, program, project, { ...options, hiddenFields }, new Set(shared.keys()), reasonBindings, dataReasons, indexedViews,
@@ -557,7 +572,7 @@ export function analyzeSource(source, program, project, options = {}) {
         if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`views ${views.join(', ')}: ${error.message}`);
         // The owned model's ArrayBuffer idioms are Uint8Arrays and DataViews over its bytes: with
         // ArrayBuffers as handles, both kinds are views as well.
-        for (const kind of [...views, 'typed<u8>', 'typed<view>']) viewKinds.add(kind);
+        addViews([...views, 'typed<u8>', 'typed<view>']);
         continue;
       }
       if (error === PRIMITIVE_REASONS && !primitiveReasons) {
@@ -584,11 +599,17 @@ export function analyzeSource(source, program, project, options = {}) {
       }
       const kind = error?.shareKind;
       if (!kind || shared.has(kind) || shared.size >= MAX_SHARED_KINDS) {
-        // A failure after sharing names why each kind was shared: that is often the change to make.
-        if (shared.size && error instanceof Error) {
-          error.message += [...shared].map(([kind, reason]) => `\n  (${kind} values are shared because of ${reason})`).join('');
+        // Sharing typed arrays is a part of JavaScript's model of them; views are all of it.
+        const fallback = [...error?.viewFallback ?? [], ...shared.keys(), ...kind ? [kind] : []]
+          .filter(kind => /^typed<\w+>$/u.test(kind) && !viewKinds.has(kind));
+        if (error instanceof Error && fallback.length) {
+          if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`views instead of ${error.message}`);
+          owned ??= explain(error);
+          addViews([...fallback, 'typed<u8>', 'typed<view>']);
+          continue;
         }
-        throw error;
+        if (owned && process.env.TS_TO_RUST_TRACE_SHARING) console.error(`with views: ${error.message}`);
+        throw owned ?? explain(error);
       }
       if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`sharing ${kind}: ${error.message}`);
       shared.set(kind, error.message);
@@ -801,6 +822,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     errorValue: (node, locals) => promises.errorValue(node, locals, 'throw'),
     // Bytes a host function reads: a shared Uint8Array is read from its handle.
     readShared: (value, node) => readShared(value, node),
+    // A use of an ArrayBuffer that only views of it can follow (src/buffer-views.mjs).
+    viewsOnly: (node, message) => views.unsupported(node, ['u8'], message),
     transferClone: (node, locals) => transferClone(node, locals),
     consumeShared: value => consumeShared(value),
     rawBytes: value => isRawBufferMember(value.type) ? { type: 'typed<u8>', ir: rawBufferBytes(value.ir) } : value,
@@ -827,6 +850,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     expression: (node, locals) => expression(node, locals), builtin: identifier => builtin(identifier),
     ownedTyped: (node, locals) => newTyped(node, locals), coerce: (value, target, node) => coerce(value, target, node),
     condition: (node, locals) => condition(node, locals), insideCaughtBlock: node => insideCaughtBlock(node),
+    comparator: (node, locals, element) => lowerCallback(node, locals, { element, result: 'f64', owner: 'sort' }),
+    randomFillTarget: node => host.randomFillTarget(node),
     plainLink: node => plainLinks.has(node), bigintOperation: (op, left, right) => bigintOperation(op, left, right),
     sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) });
   // Dynamically typed values (src/dynamic.mjs).
@@ -3064,7 +3089,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // when nothing writes those bytes while both are in use (see src/aliases.mjs).
       const valueNode = node && (ts.isShorthandPropertyAssignment(node) ? node.name : ts.isPropertyAssignment(node) ? node.initializer : node);
       if (!valueNode || !ts.isExpression(valueNode) || !aliasesOf().copyExact(valueNode)) {
-        fail(node, 'a Uint8Array view of bytes the program shares and writes is unsupported; pass a copy (slice) instead');
+        views.unsupported(node, ['u8'], 'a Uint8Array view of bytes the program shares and writes is unsupported; pass a copy (slice) instead');
       }
       const made = { kind: 'objnew', class: sharing.name, fields: [{ kind: 'typednew', type: 'typed<u8>', source: value.ir }] };
       return definedOf(target) ? { kind: 'some', value: made } : made;
@@ -3215,7 +3240,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const valueNode = node && (ts.isShorthandPropertyAssignment(node) ? node.name : ts.isPropertyAssignment(node) ? node.initializer : node);
     if (value.type === 'bytes' && (target === 'typed<u8>' || definedOf(target) === 'typed<u8>') && valueNode && ts.isExpression(valueNode)) {
       if (!aliasesOf().copyExact(valueNode)) {
-        fail(node, 'storing this Uint8Array view copies its bytes, but the program may write them (or the bytes it views) while both are in use, which JavaScript would show through both; store a copy (slice) instead');
+        views.unsupported(node, ['u8'], 'storing this Uint8Array view copies its bytes, but the program may write them (or the bytes it views) while both are in use, which JavaScript would show through both; store a copy (slice) instead');
       }
       const copy = { kind: 'typednew', type: 'typed<u8>', source: value.ir };
       return target === 'typed<u8>' ? copy : { kind: 'some', value: copy };
@@ -7067,6 +7092,35 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return false;
   }
 
+  const typedBytes = parameter => Boolean(views.kindAt(parameter.name));
+
+  // Whether bytes reached through `x.buffer` or `x.subarray()` are only read: measured, read by a
+  // `get*` or an element, or kept in a `const` whose uses all are.
+  function bytesOnlyRead(node) {
+    let at = node;
+    while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent)) at = at.parent;
+    const parent = at.parent;
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === at) {
+      const name = parent.name.text;
+      if (['byteLength', 'length', 'byteOffset'].includes(name) || /^get[A-Z]/u.test(name)) return true;
+      if (name === 'buffer') return bytesOnlyRead(parent);
+      return name === 'subarray' && ts.isCallExpression(parent.parent) && bytesOnlyRead(parent.parent);
+    }
+    if (ts.isElementAccessExpression(parent) && parent.expression === at) return readsCollection(at);
+    if (ts.isNewExpression(parent) && parent.arguments?.[0] === at) {
+      // A typed array made from a typed array copies it; a view of a buffer shares it.
+      return !/ArrayBuffer(?:Like)?$/u.test(checker.typeToString(checker.getTypeAtLocation(at))) || bytesOnlyRead(parent);
+    }
+    if (ts.isCallExpression(parent) && parent.arguments[0] === at && ts.isPropertyAccessExpression(parent.expression)
+        && parent.expression.name.text === 'set') return true;
+    if (!ts.isVariableDeclaration(parent) || !ts.isIdentifier(parent.name)
+        || !(parent.parent.flags & ts.NodeFlags.Const)) return false;
+    const symbol = checker.getSymbolAtLocation(parent.name);
+    const scan = child => ts.isIdentifier(child) && child !== parent.name && checker.getSymbolAtLocation(child) === symbol
+      ? bytesOnlyRead(child) : !ts.forEachChild(child, inner => !scan(inner) || undefined);
+    return scan(parent.parent.parent.parent);
+  }
+
   // Whether a function's parameter only reads the collection it is given: every use reads it
   // (an element, a reading method, iteration) or passes it to another such parameter, so the
   // function neither changes nor keeps it.
@@ -7119,7 +7173,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         let at = child;
         while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent)) at = at.parent;
         const parent = at.parent;
-        if (ts.isPropertyAccessExpression(parent) && parent.expression === at && !CHANGING_METHODS.has(parent.name.text)) return;
+        // `x.buffer` and `x.subarray()` give the callee the same bytes under another name, so it
+        // may write them through it.
+        if (ts.isPropertyAccessExpression(parent) && parent.expression === at && !CHANGING_METHODS.has(parent.name.text)
+            && !(['buffer', 'subarray'].includes(parent.name.text) && typedBytes(parameter) && !bytesOnlyRead(at))) return;
         if (ts.isElementAccessExpression(parent) && parent.expression === at && readsCollection(child)) return;
         if (readsCollection(child) && !ts.isPropertyAccessExpression(parent)) return;
         if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.right === at
@@ -8401,7 +8458,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           ? { kind: 'host', op: 'buffer.length', args: [member.ir] } : byteLengthIr(member)) };
       }
       if (target !== node.expression && input.type === 'dataview' && input.ir.kind !== 'dataview') {
-        fail(node, 'the backing buffer length of a DataView parameter is unsupported');
+        views.unsupported(node, ['view'], 'the backing buffer length of a DataView parameter is unsupported');
       }
       if (target !== node.expression && input.type === 'bytes') {
         const effects = [];
@@ -8528,7 +8585,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           views.request(node, [typedOf(input.type), 'view'],
             'new DataView(x.buffer) of a typed array other than a Uint8Array needs both kinds to be views of a shared buffer');
         }
-        if (input.type !== 'typed<u8>') fail(node, 'new DataView(x.buffer) requires an owned Uint8Array (a borrowed one may be a window of a larger buffer)');
+        if (input.type !== 'typed<u8>') views.unsupported(node, ['u8'], 'new DataView(x.buffer) requires an owned Uint8Array (a borrowed one may be a window of a larger buffer)');
         return { type: 'dataview', ir: { kind: 'dataview', input: { kind: 'byteview', input: input.ir } } };
       }
       const window = dataViewWindow(node);
@@ -8538,7 +8595,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const input = expression(window.bytes, locals);
         if (input.type !== 'bytes' && input.type !== 'typed<u8>') fail(window.bytes, 'DataView requires a Uint8Array');
         if (!window.relative && !window.buffer && input.type !== 'typed<u8>') {
-          fail(node, 'a DataView offset into a borrowed Uint8Array must add its byteOffset (x.byteOffset + offset)');
+          views.unsupported(node, ['u8'], 'a DataView offset into a borrowed Uint8Array must add its byteOffset (x.byteOffset + offset)');
         }
         const number = arg => {
           const value = expression(arg, locals);
@@ -8554,12 +8611,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (node.typeArguments || args.length !== properties.length ||
           args.some((arg, index) => !ts.isPropertyAccessExpression(arg) || q(arg) ||
              arg.name.text !== properties[index] || !ts.isIdentifier(arg.expression))) {
-        fail(node, 'DataView requires a Uint8Array backing buffer and its exact byteOffset and byteLength');
+        views.unsupported(node, ['u8'], 'DataView requires a Uint8Array backing buffer and its exact byteOffset and byteLength');
       }
       const inputNode = args[0].expression;
       const symbol = checker.getSymbolAtLocation(inputNode);
       if (!symbol || args.some(arg => checker.getSymbolAtLocation(arg.expression) !== symbol))
-        fail(node, 'DataView requires properties from the same Uint8Array');
+        views.unsupported(node, ['u8'], 'DataView requires properties from the same Uint8Array');
       const input = expression(inputNode, locals);
       if (input.type === 'typed<u8>') return { type: 'dataview', ir: { kind: 'dataview', input: { kind: 'byteview', input: input.ir } } };
       if (input.type !== 'bytes') fail(inputNode, 'DataView requires a Uint8Array');
@@ -9082,14 +9139,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
       }
       if (strictEquality.has(operator)) {
-        if ([left.type, right.type].includes('dataview')) fail(node, 'DataView identity is not supported');
+        if ([left.type, right.type].includes('dataview')) views.unsupported(node, ['view'], 'DataView identity is not supported');
         for (const kind of ['weakkey', 'module']) {
           if (![left.type, right.type].some(type => (definedOf(type) ?? type) === kind)) continue;
           const type = definedOf(left.type) || definedOf(right.type) ? optionalOf(kind) : kind;
           return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
             left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
         }
-        if (left.type === 'bytes' || right.type === 'bytes') fail(node, 'Uint8Array identity is not supported');
+        if (left.type === 'bytes' || right.type === 'bytes') views.unsupported(node, ['u8'], 'Uint8Array identity is not supported');
+        // A typed array the owned model keeps is its elements, which have no identity.
+        const typed = typedOf(definedOf(left.type) ?? left.type) ?? typedOf(definedOf(right.type) ?? right.type);
+        if (typed) views.unsupported(node, [typed], 'typed array identity is not supported');
         // A view of a shared buffer, or the buffer, compared with one of the same kind that may
         // be undefined (`h.views[0] === first`): both sides optional, compared by identity.
         const handleType = type => definedOf(type) ?? type;
@@ -9659,7 +9719,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           };
           const safeSharedSubarray = sharedCollectionAt(receiver) && (immediateCopy || readOnlyLocalSubarray() || snapshotWindow(node));
           if (sharedCollectionAt(receiver) && !safeSharedSubarray && !aliasesOf().copyExact(node)) {
-            fail(node, 'a subarray of a Uint8Array the program shares and writes is unsupported; use slice for a copy');
+            views.unsupported(node, ['u8'], 'a subarray of a Uint8Array the program shares and writes is unsupported; use slice for a copy');
           }
           let input = expression(receiver, locals);
           if (input.type === 'typed<u8>') input = { type: 'bytes', ir: coerce(input, 'bytes', receiver) };
@@ -9667,7 +9727,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             // The source of `set` is read in full before it writes: a copy taken at once is exact.
             const setSource = ts.isCallExpression(node.parent) && ts.isPropertyAccessExpression(node.parent.expression)
               && !q(node.parent.expression) && node.parent.expression.name.text === 'set' && node.parent.arguments[0] === node;
-            if (!setSource && !aliasesOf().copyExact(node, { window: true })) fail(node, 'cannot copy a typed array subarray with observable storage or backing buffer');
+            if (!setSource && !aliasesOf().copyExact(node, { window: true })) views.unsupported(node, [typedOf(safeValueType(typeAt(receiver))) ?? 'u8'], 'cannot copy a typed array subarray with observable storage or backing buffer');
             const ir = { kind: 'arrayslice', input: input.ir, start: args[0]?.ir ?? { kind: 'literal', type: 'f64', value: '0' } };
             if (args[1]) ir.end = args[1].ir;
             return { type: input.type, ir };
@@ -12436,7 +12496,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       let root = stripParens(target.expression);
       while (ts.isCallExpression(root) && ts.isPropertyAccessExpression(root.expression)) root = stripParens(root.expression.expression);
       const symbol = ts.isIdentifier(root) && checker.getSymbolAtLocation(root);
-      if (!symbol && !typedMap) fail(target.expression, 'a typed array callback method needs the array held by a name');
+      if (!symbol && !typedMap && !viewKindOf(held)) fail(target.expression, 'a typed array callback method needs the array held by a name');
       // A view of a shared buffer is a handle: its callback may use it (see `views.snapshot`).
       const viewed = viewKindOf(held);
       for (const arg of viewed ? [] : node.arguments) {
@@ -14456,10 +14516,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!reverse && node.arguments.length > 1) fail(node, 'toSorted takes at most a comparator');
       const input = expression(target.expression, locals);
       const outType = readType === 'bytes' ? 'typed<u8>' : readType;
-      if (!reverse && node.arguments.length) {
-        if (bigTyped(readType)) fail(node.arguments[0], 'toSorted with a comparator on a BigInt64Array or BigUint64Array is unsupported');
-        const callback = lowerCallback(node.arguments[0], locals, { element: 'f64', result: 'f64', owner: 'sort' });
-        const sorted = { kind: 'arraysort', input: { kind: 'typedtoarray', input: input.ir }, callback };
+      if (!reverse && node.arguments.length && !isUndefined(node.arguments[0])) {
+        const callback = lowerCallback(node.arguments[0], locals, { element: bigTyped(readType) ? 'bigint' : 'f64', result: 'f64', owner: 'sort' });
+        const sorted = { kind: 'arraysort', input: { kind: 'typedtoarray', input: input.ir }, callback, typed: true };
         return { type: outType, ir: { kind: 'typednew', type: outType, source: sorted } };
       }
       return { type: outType, ir: { kind: 'typedreordercopy', input: input.ir, sort: !reverse } };
@@ -19246,7 +19305,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const buffer = expression(args[0], locals);
       if (buffer.type === 'bytes') return buffer;
       if (buffer.type !== 'typed<u8>') fail(args[0], 'expected an ArrayBuffer');
-      return owned(buffer, args[0]);
+      return views.otherwise(['u8'], () => owned(buffer, args[0]));
     }
     if (checker.getTypeAtLocation(args[0]).flags & ts.TypeFlags.NumberLike) {
       const length = expression(args[0], locals);
@@ -19587,7 +19646,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!array || !(rawArrayType === 'typed<u8>' || numericTyped(rawArrayType))) return undefined;
     if (array.parameter || array.loopBorrow || array.viewOf || array.cell || array.lent || array.reassignable
         || symbols.get(canonical(arraySymbol))?.data) {
-      fail(decl, 'a window written through must view a typed array local this function owns');
+      views.unsupported(decl, [typedOf(rawArrayType) ?? 'u8'], 'a window written through must view a typed array local this function owns');
     }
     if (init.arguments.length > 2 || init.arguments.some(ts.isSpreadElement)) fail(init, 'subarray takes at most two numbers');
     const inClosure = node => {
@@ -19607,23 +19666,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ts.forEachChild(node, scan);
     })(currentFunction);
     for (const use of windowUses) {
-      if (inClosure(use)) fail(use, 'a window written through cannot be used by a closure');
-      if (windowUse(use) === 'escape') fail(use, 'a window written through can only be indexed, measured, read or passed to calls (JavaScript would share it)');
+      if (inClosure(use)) views.unsupported(use, [typedOf(rawArrayType)], 'a window written through cannot be used by a closure');
+      if (windowUse(use) === 'escape') views.unsupported(use, [typedOf(rawArrayType)], 'a window written through can only be indexed, measured, read or passed to calls (JavaScript would share it)');
     }
     const last = Math.max(decl.end, ...windowUses.map(use => use.end));
     // A borrow cannot be held across a suspension of an async function or a generator.
     (function scan(node) {
       if ((ts.isAwaitExpression(node) || ts.isYieldExpression(node) || ts.isForOfStatement(node) && node.awaitModifier)
-          && node.pos >= decl.end && node.pos < last) fail(node, 'a window written through cannot be in use across an await or a yield');
+          && node.pos >= decl.end && node.pos < last) views.unsupported(node, [typedOf(rawArrayType)], 'a window written through cannot be in use across an await or a yield');
       if (!ts.isFunctionLike(node) || node === currentFunction) ts.forEachChild(node, scan);
     })(currentFunction);
     for (const use of arrayUses) {
-      if (inClosure(use)) fail(use, 'a typed array viewed by a window written through cannot be used by a closure');
-      if (use.pos < last) fail(use, 'a typed array cannot be used while a window written through it is in use');
+      if (inClosure(use)) views.unsupported(use, [typedOf(rawArrayType)], 'a typed array viewed by a window written through cannot be used by a closure');
+      if (use.pos < last) views.unsupported(use, [typedOf(rawArrayType)], 'a typed array cannot be used while a window written through it is in use');
       for (let parent = use.parent; parent && parent !== currentFunction; parent = parent.parent) {
         if (ts.isIterationStatement(parent, false) && windowUses.some(w => w.pos >= parent.pos && w.end <= parent.end)
             && !(decl.pos >= parent.pos && decl.end <= parent.end)) {
-          fail(use, 'a typed array cannot be used in a loop that also uses a window written through it');
+          views.unsupported(use, [typedOf(rawArrayType)], 'a typed array cannot be used in a loop that also uses a window written through it');
         }
       }
     }
@@ -19631,24 +19690,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const args = init.arguments.map(arg => expression(arg, locals));
     if (args.some(arg => arg.type !== 'f64')) fail(init, 'subarray takes at most two numbers');
     if (sharedArray) {
-      // A full-buffer window (`o.subarray(0, o.length)`) on a shared typed array shares the same
-      // handle `o`, so writes through `w` land directly in `o`. Guard at runtime that the window
-      // covers the full buffer.
-      const lenExpr = { kind: 'arraylength', input: { kind: 'load', target: { kind: 'field', object: { kind: 'variable', name: array.name }, field: 'items' } } };
-      const checks = [];
-      if (args[0]) {
-        checks.push({ kind: 'binary', op: '!=', left: args[0].ir, right: { kind: 'literal', type: 'f64', value: '0' } });
-      }
-      if (args[1]) {
-        checks.push({ kind: 'binary', op: '!=', left: args[1].ir, right: lenExpr });
-      }
-      const guard = checks.length ? [{
-        kind: 'if',
-        test: checks.length === 2 ? { kind: 'binary', op: '||', left: checks[0], right: checks[1] } : checks[0],
-        yes: [{ kind: 'throw', value: { kind: 'newerror', name: 'RangeError', message: { kind: 'textliteral', units: Array.from('partial subarray window on shared typed array is unsupported', c => c.charCodeAt(0)) } } }],
-      }] : [];
+      // A full-buffer window (`o.subarray(0, o.length)`) on a shared typed array is the same
+      // array, so `w` is `o`'s handle. Other bounds need views of the buffer.
+      const [start, end] = init.arguments;
+      const full = (!start || ts.isNumericLiteral(start) && Number(start.text) === 0)
+        && (!end || ts.isPropertyAccessExpression(end) && end.name.text === 'length'
+          && ts.isIdentifier(end.expression) && checker.getSymbolAtLocation(end.expression) === arraySymbol);
+      if (!full) views.unsupported(decl, [typedOf(rawArrayType)], 'partial subarray window on shared typed array is unsupported');
       const local = bindLocal(decl.name, { type: array.type, mutable: false }, locals);
-      return [...guard, { kind: 'let', name: local.name, type: array.type, mutable: false, value: { kind: 'variable', name: array.name } }];
+      return [{ kind: 'let', name: local.name, type: array.type, mutable: false, value: { kind: 'variable', name: array.name } }];
     }
     const local = bindLocal(decl.name, { type: array.type, mutable: true, window: array }, locals);
     return [{ kind: 'let', name: local.name, type: array.type, mutable: true,
@@ -20426,7 +20476,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A new typed array of a kind whose values are views of shared buffers is held as one.
       if (viewKinds.size && typedOf(expr.type) && ts.isIdentifier(decl.name)) {
         const declared = valueType(checker.getTypeAtLocation(decl.name));
-        if (viewKindOf(declared)) expr = { type: declared, ir: coerce(expr, declared, decl.initializer) };
+        if (viewKindOf(declared) || declared === 'host<arraybuffer>') expr = { type: declared, ir: coerce(expr, declared, decl.initializer) };
       }
       // Collection bindings otherwise take the source array's storage before
       // the dynamic destination type is considered.
@@ -20472,7 +20522,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const until = expr.type === 'dataview' ? blobSnapshotEnd(decl) : Infinity;
         for (const [symbol, local] of locals) {
           if (typeof symbol !== 'symbol' && viewed.has(local.name) && (changedAfter(symbol, decl.end, until) || local.reassignable && assignedAfter(symbol, decl))) {
-            fail(decl, 'a view of a typed array that changes later would show the change in JavaScript; copy it with slice()');
+            views.unsupported(decl, ['u8'], 'a view of a typed array that changes later would show the change in JavaScript; copy it with slice()');
           }
         }
       }
@@ -21237,7 +21287,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!local || local.viewOf) return undefined;
     if (symbols.get(canonical(symbol))?.data) fail(receiver, `module data cannot change (${what})`);
     if (borrowedElement(local, symbol)) failShared(receiver, shareableKind(local.type), `${what}: a value read from another collection cannot change (JavaScript would share it)`);
-    if (local.parameter && !local.changes) failShared(receiver, shareableKind(local.type), `${what}: a borrowed parameter cannot change; copy it into a local first`);
+    if (local.parameter && !local.changes) {
+      views.otherwise([views.kindAt(receiver)], () => failShared(receiver, shareableKind(local.type), `${what}: a borrowed parameter cannot change; copy it into a local first`));
+    }
     const target = byteAlias(receiver);
     if (iterating.has(symbol) || target && iterating.has(checker.getSymbolAtLocation(target))) {
       fail(receiver, `${what}: an array cannot change while for...of iterates it`);
@@ -21530,7 +21582,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const symbol = ts.isIdentifier(view) && checker.getSymbolAtLocation(view);
         const viewLocal = symbol && locals.get(symbol);
         const inline = ts.isNewExpression(view) && viewBacking(view);
-        if (inline && dataViewWindow(view)) fail(view, 'DataView writes through a window of the bytes are unsupported');
+        if (inline && dataViewWindow(view)) views.unsupported(view, ['view'], 'DataView writes through a window of the bytes are unsupported');
         if (inline && expression(view, locals).type !== 'dataview') fail(view, 'unsupported DataView');
         const backing = viewLocal?.viewOf || inline ? viewBacking(view) : view;
         const sharedView = handleAt(view, locals)?.sharedCollection === 'typed<view>' && expression(view, locals);
@@ -21542,9 +21594,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           })();
         const shared = sharedView || sharedBacking;
         const sharedType = sharedView ? 'typed<view>' : 'typed<u8>';
-        if (!shared) target = changeableLocal(backing, 'DataView write', locals);
+        if (!shared) target = views.otherwise(['view'], () => changeableLocal(backing, 'DataView write', locals));
         if (!shared && (!target || !['typed<u8>', 'typed<view>'].includes(target.local.type))) {
-          fail(view, 'DataView writes need a DataView over the whole buffer of a local Uint8Array');
+          views.unsupported(view, ['view'], 'DataView writes need a DataView over the whole buffer of a local Uint8Array');
         }
         const setter = /^set(?:(Big)?(Uint|Int)(8|16|32|64)|(Float)(16|32|64))$/u.exec(method);
         if (!setter) fail(update, `DataView.${method} is unsupported`);
@@ -21572,7 +21624,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       target = changeableLocal(receiver, method, locals);
     }
-    if (!target || !(numericTyped(target.local.type) || bigTyped(target.local.type))) fail(receiver, `${method} changes a typed array in place: use a local typed array or a parameter the function changes`);
+    if (!target || !(numericTyped(target.local.type) || bigTyped(target.local.type))) {
+      views.unsupported(receiver, [views.kindAt(receiver)], `${method} changes a typed array in place: use a local typed array or a parameter the function changes`);
+    }
     const big = bigTyped(target.local.type);
     // `x.set(x)` and `x.set(x.subarray(...))` copy from the same array, which JavaScript reads
     // in full before writing (as from a copy).
@@ -21587,7 +21641,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       (function scan(node) {
         if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === target.symbol
             && !copyingRead(node) && !selfSource(node)) {
-          fail(node, `the typed array ${method} changes can only be read by copying in its arguments`);
+          views.unsupported(node, [views.kindAt(receiver)], `the typed array ${method} changes can only be read by copying in its arguments`);
         }
         ts.forEachChild(node, scan);
       })(argument);
@@ -21622,11 +21676,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (method === 'copyWithin') {
       return [{ kind: 'typedcopywithin', name: target.local.name, positions: copyWithinPositions(update, locals) }];
     }
-    if ((method === 'reverse' || method === 'sort') && !args.length) {
+    if ((method === 'reverse' || method === 'sort') && (!args.length || method === 'sort' && isUndefined(args[0]))) {
       // As a statement: the result (the same typed array) is not used.
       return [{ kind: 'typedreorder', name: target.local.name, sort: method === 'sort' }];
     }
-    fail(update, `typed array ${method} is unsupported`);
+    if (method === 'sort' && args.length === 1) {
+      // V8 merge-sorts a copy of the elements and writes them back.
+      const type = arrayOf(big ? 'bigint' : 'f64');
+      const callback = lowerCallback(args[0], locals, { element: big ? 'bigint' : 'f64', result: 'f64', owner: 'sort' });
+      const name = '__tsr_sorted_elements' + chainCount++;
+      locals.set(Symbol(name), { name, type, mutable: false });
+      return [{ kind: 'let', name, type, mutable: false, value: { kind: 'arraysort', typed: true, callback,
+        input: { kind: 'typedtoarray', input: { kind: 'variable', name: target.local.name } } } },
+      { kind: 'typedcopy', name: target.local.name, source: { kind: 'variable', name } }];
+    }
+    views.unsupported(update, [views.kindAt(receiver)], `typed array ${method} is unsupported`);
   }
 
   // Whether `node` names the binding `symbol` anywhere.
@@ -26540,7 +26604,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         // `set(source, offset?)` and `fill(v, start?, end?)` under the handle's lock (the source
         // is read first: it may be the same array).
-        if (op !== 'set' && op !== 'fill') fail(update, `typed array ${op} on a shared typed array is unsupported`);
+        if (op !== 'set' && op !== 'fill') views.unsupported(update, [typedOf(type)], `typed array ${op} on a shared typed array is unsupported`);
         const lowered = args.map(arg => expression(arg, locals));
         if (op === 'set') {
           if (!args.length || args.length > 2) fail(update, 'set takes a source and an optional offset');
@@ -26789,7 +26853,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (op === 'sort' || op === 'reverse') {
       if (args.length > (op === 'sort' ? 1 : 0)) fail(node, `unsupported ${op} arguments`);
       const snapshot = { kind: 'typedtoarray', input: { kind: 'load', target } };
-      const reordered = { kind: 'arraysort', input: snapshot };
+      const reordered = { kind: 'arraysort', input: snapshot, typed: true };
       if (op === 'reverse') {
         reordered.reverse = true;
       } else if (args.length && !isUndefined(args[0])) {
@@ -26810,7 +26874,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: resultType, ir: { kind: 'bind', name, value: value.ir,
         ...finish({ kind: 'mutate', target, op: 'copywithin', args: copyWithinPositions(node, locals) }) } };
     }
-    fail(node, `typed array ${op} on a shared typed array is unsupported`);
+    views.unsupported(node, [typedOf(type)], `typed array ${op} on a shared typed array is unsupported`);
   }
 
   // `pop()`, `shift()`, `unshift(...items)`, `splice(start?, count?, ...items)`,
@@ -28419,6 +28483,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const declaration = symbol?.valueDeclaration;
     if (!declaration || !ts.isParameter(declaration) || declaration.parent !== currentFunction || closureStack.length) return ir;
     const type = valueType(checker.getTypeAtLocation(declaration));
+    // A parameter the function changes is the caller's array, and so is the result.
+    if (type === 'bytes' && !assignedIn(symbol, currentFunction)) {
+      views.unsupported(node, ['u8'], 'returning a Uint8Array parameter the function changes shares it with the caller; return a copy');
+    }
     if (!isCollection(type)) return ir;
     // Callers outside the program cannot be made to pass fresh values: the result is the
     // caller's own collection, a shared handle.

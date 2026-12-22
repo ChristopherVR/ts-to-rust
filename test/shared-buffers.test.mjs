@@ -471,7 +471,6 @@ export function f(): number {
   const b = new ArrayBuffer(4); const u = new Uint8Array(b); b.transfer(8);
   const w = new Uint16Array(new ArrayBuffer(4)); let n = 0; w.forEach(x => { u[0] = 1; n += x; }); return n;
 }`, /detach or shrink/u],
-    ['sort with a comparator', 'export function f(): number { const f = new Float32Array(new ArrayBuffer(8)); f.sort((a, b) => b - a); return f[0] ?? 0; }', /comparator/u],
     ['Atomics.waitAsync', `/// <reference lib="es2024.sharedmemory" />
 export function f(): boolean {
   const i = new Int32Array(new SharedArrayBuffer(4)); Atomics.waitAsync(i, 0, 1); return true;

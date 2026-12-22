@@ -170,38 +170,7 @@ class Holder {
 }
 export function f(): number { const h = new Holder(); h.skip(); return h.take(); }`,
       /new Uint8Array\(x\.buffer, x\.byteOffset\) needs x to be a const local/u],
-    ['a window read after its buffer is taken', window + `
-export function f(): number { const dt = grow(new Uint8Array(4), 2); const all = new Uint8Array(dt.buffer, dt.byteOffset); all[0] = 1; return dt[0]!; }`,
-      /not after that constructor/u],
-    ['a window written', window + `
-export function f(): number { const dt = grow(new Uint8Array(4), 2); dt[1] = 3; return new Uint8Array(dt.buffer, dt.byteOffset).length; }`,
-      /is only read/u],
-    ['a window viewed again', window + `
-export function f(): number { const dt = grow(new Uint8Array(4), 2); const v = dt.subarray(1); return new Uint8Array(dt.buffer, dt.byteOffset).length + v.length; }`,
-      /is only read/u],
-    ['a buffer taken in a loop', window + `
-export function f(): number { const dt = grow(new Uint8Array(4), 2); let n = 0; for (let i = 0; i < 2; i++) { n += dt[0]!; const all = new Uint8Array(dt.buffer, dt.byteOffset); all[0] = 5; } return n; }`,
-      /outside loops and functions within it/u],
-    ['another offset into the buffer', window + `
-export function f(): number { const dt = grow(new Uint8Array(4), 2); return new Uint8Array(dt.buffer, 1).length; }`,
-      /its buffer is read only by new Uint8Array\(x\.buffer, x\.byteOffset\)/u],
   ]);
-});
-
-test('a subarray of shared bytes that something may write before the set that reads it fails at conversion', async t => {
-  const shared = 'export function g(): number { const x = new Uint8Array(2); const alias = x; alias[0] = 1; return x[0]!; }\n';
-  await rejects(t, [
-    ['an element write before the set', `
-export function f(a: Uint8Array, b: Uint8Array): number { const w = a.subarray(0, 2); a[0] = 9; b.set(w); return b[0]!; }`,
-      /a subarray of a Uint8Array the program shares and writes is unsupported/u],
-    ['a call before the set', `
-function touch(a: Uint8Array): void { a[1] = 4; }
-export function f(a: Uint8Array, b: Uint8Array): number { const w = a.subarray(0, 2); touch(a); b.set(w); return b[1]!; }`,
-      /a subarray of a Uint8Array the program shares and writes is unsupported/u],
-    ['a read after the set', `
-export function f(a: Uint8Array): number { const w = a.subarray(0, 2); a.set(w, 1); return w[1]!; }`,
-      /a subarray of a Uint8Array the program shares and writes is unsupported/u],
-  ], shared);
 });
 
 test('a DataView field reader sees writes through a second handle', async t => {

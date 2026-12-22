@@ -68,6 +68,22 @@ export function createBufferViews(ctx) {
     }
   }
 
+  // Runs an owned-model lowering that may find JavaScript's sharing of bytes it cannot follow. If
+  // it fails and sharing cannot help, the program is tried again with `kinds` as views, and keeps
+  // this failure if that fails too.
+  function otherwise(kinds, lower) {
+    try {
+      return lower();
+    } catch (error) {
+      const missing = kinds.filter(kind => kind && kind !== 'buffer' && !viewKinds.has(viewKindName(kind)));
+      if (missing.length && error instanceof Error && !error.viewKinds) {
+        error.viewFallback = [...error.viewFallback ?? [], ...missing.map(viewKindName)];
+      }
+      throw error;
+    }
+  }
+  const unsupported = (node, kinds, message) => otherwise(kinds, () => fail(node, message));
+
   const library = type => type?.symbol?.declarations?.every(decl => ctx.isDefaultLibrary(decl.getSourceFile()));
   const isBufferName = name => name === 'ArrayBuffer' || name === 'SharedArrayBuffer';
   // The typed array kind (`f32`, `view` for a DataView) of a checked type, or `buffer` for an
@@ -261,7 +277,7 @@ export function createBufferViews(ctx) {
     // `Object.prototype.toString.call(x)` reads the handle's tag.
     if (callee && ts.isPropertyAccessExpression(callee) && callee.name.text === 'call') return value;
     if (callee && ts.isPropertyAccessExpression(callee)
-        && (callee.name.text === 'set' && isView(kindAt(callee.expression))
+        && (callee.name.text === 'set' && isView(kindAt(callee.expression)) || ctx.randomFillTarget(call)
           || ts.isIdentifier(callee.expression) && callee.expression.text === 'Atomics' && ATOMICS.has(callee.name.text))) return value;
     // What runs between the copy and the read: nothing for a spread or a template (read where
     // they stand); the later arguments of a call; a method's arguments.
@@ -526,8 +542,9 @@ export function createBufferViews(ctx) {
       }
       return undefined;
     }
-    if (ts.isElementAccessExpression(node) && !node.questionDotToken) {
-      const kind = kindAt(node.expression);
+    const link = ts.isElementAccessExpression(node) && node.questionDotToken && ctx.plainLink?.(node);
+    if (ts.isElementAccessExpression(node) && (!node.questionDotToken || link)) {
+      const kind = link ? kindOfType(checker.getNonNullableType(checker.getTypeAtLocation(node.expression))) : kindAt(node.expression);
       if (!isView(kind) || kind === 'view') return undefined;
       const view = handle(node.expression, locals, viewType(kind), 'the typed array');
       return host('views.get', [view, number(node.argumentExpression, locals, 'a typed array index')],
@@ -539,6 +556,8 @@ export function createBufferViews(ctx) {
   // A method call on a view or an ArrayBuffer, or an `Atomics` function.
   function call(node, locals) {
     if (!enabled) return undefined;
+    const filled = ctx.randomFillTarget(node);
+    if (filled && isView(kindAt(filled))) return randomFill(node, kindAt(filled), locals);
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(strip(node.expression)) && !node.questionDotToken) {
       const callee = strip(node.expression);
       if (ts.isIdentifier(callee.expression) && callee.expression.text === 'Atomics' && ctx.builtin(callee.expression)) {
@@ -588,8 +607,20 @@ export function createBufferViews(ctx) {
         return host('views.copy_within', [view(), number(args[0], locals, 'the target'),
           args[1] ? number(args[1], locals, 'the start') : literal(0), optional(args[2], locals, 'the end')], viewType(kind));
       }
+      if (method === 'sort' && args.length === 1 && !(ts.isIdentifier(strip(args[0])) && strip(args[0]).text === 'undefined')) {
+        // V8 reads every element, merge-sorts them with the comparator, then writes them back
+        // over the elements the view still has.
+        const bindings = [];
+        const target = bind(bindings, view());
+        const big = BIG.has(kind);
+        const values = host(`views.${big ? 'bigints' : 'numbers'}:%TypedArray%.prototype.sort`, [target],
+          `array<${elementType(kind)}>`).ir;
+        const sorted = { kind: 'arraysort', input: values, typed: true,
+          callback: ctx.comparator(args[0], locals, elementType(kind)) };
+        return { type: viewType(kind), ir: wrap(bindings, host('views.write_back', [target, sorted], viewType(kind)).ir) };
+      }
       if (method === 'reverse' || method === 'sort') {
-        if (args.length) fail(node, `${name}.prototype.sort with a comparator on a typed array that shares its ArrayBuffer is unsupported`);
+        if (method === 'reverse' && args.length) fail(node, 'reverse takes no arguments');
         return host('views.' + method, [view()], viewType(kind));
       }
       if (method === 'set') {
@@ -619,12 +650,28 @@ export function createBufferViews(ctx) {
     return undefined;
   }
 
+  // `crypto.getRandomValues(view)`: as many random bytes as the view covers, written into it.
+  function randomFill(node, kind, locals) {
+    if (kind === 'view' || /^f/u.test(kind)) {
+      fail(node, 'getRandomValues fills an integer typed array (Node.js throws a TypeMismatchError)');
+    }
+    const bindings = [];
+    const crypto = ctx.expression(strip(node.expression).expression, locals);
+    if (crypto.type !== 'host<crypto>') fail(node, 'expected the crypto object');
+    const view = bind(bindings, handle(node.arguments[0], locals, viewType(kind), 'the typed array'));
+    const length = host('views.byte_length', [view], 'f64').ir;
+    const bytes = host('getRandomValues', [crypto.ir, { kind: 'typednew', type: 'typed<u8>', length }], 'typed<u8>').ir;
+    return { type: viewType(kind), ir: wrap(bindings, host('views.write_bytes', [view, bytes], viewType(kind)).ir) };
+  }
+
   // Conversions: a new owned typed array where a view is kept, and a view's bytes where a host
   // function reads bytes.
   function coerce(value, target, node) {
     if (!enabled) return undefined;
     const kind = viewKindOf(target);
     if (kind && value.type === `typed<${kind}>`) return fromValue(kind, value, node).ir;
+    // An ArrayBuffer a host function returned (Web Crypto's) is its bytes: a new buffer of them.
+    if (target === BUFFER && value.type === 'typed<u8>') return host('views.buffer_from', [value.ir], BUFFER).ir;
     if ((target === 'bytes' || target === 'typed<u8>') && (value.type === BUFFER || viewKindOf(value.type))) {
       const call = node && ts.findAncestor(node, ancestor => ts.isCallExpression(ancestor) || ts.isNewExpression(ancestor));
       if (!call || mayWrite(call)) {
@@ -666,5 +713,5 @@ export function createBufferViews(ctx) {
     };
   }
 
-  return { valueType, expression, statement, coerce, snapshot, kindOfType, request, forOf };
+  return { valueType, expression, statement, coerce, snapshot, kindOfType, kindAt, request, otherwise, unsupported, forOf };
 }

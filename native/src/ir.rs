@@ -1855,6 +1855,10 @@ pub(crate) enum Expr {
         /// them): the comparator sees each one.
         #[serde(default)]
         defined: bool,
+        /// The elements of a typed array: V8 merge-sorts them, calling the comparator in
+        /// another order than for an Array.
+        #[serde(default)]
+        typed: bool,
     },
     /// The arguments of `items.push(...)` are collected before inserting them.
     ArrayPush {
