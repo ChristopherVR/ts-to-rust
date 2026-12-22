@@ -19,6 +19,7 @@ import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteMethodValues } from './method-values.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
+import { rewriteStaticThis } from './static-this.mjs';
 import { placeholderFunction, thisArrow } from './constructor-closures.mjs';
 import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
@@ -489,6 +490,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     if (errors.length) {
       throw new Error(errors.map(error => formatDiagnostic(error) + ' (in the class as the compiler rewrote it for its decorators or mixins)').join('\n'));
     }
+  }
+  // `this` in static members of extended classes is the class each call names (src/static-this.mjs).
+  const statics = rewriteStaticThis(program, source, host, errorsOf);
+  if (statics) {
+    program = statics;
+    source = program.getSourceFile(input);
   }
   // `var` declarations, destructuring assignments and loop heads assigning existing targets are
   // written as the forms the lowering takes (see src/binding-rewrite.mjs).

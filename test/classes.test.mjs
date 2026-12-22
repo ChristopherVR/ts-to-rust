@@ -605,7 +605,6 @@ test('classes fail closed where Rust would differ from JavaScript', t => {
     [counter + 'export function f(): number { const c = new Counter(); const k = "count"; return c[k]; }', /computed member access on objects is unsupported/u],
     ['function keep(a: A): number { return 1; }\nclass A { x = 0; constructor() { keep(this); } }\nclass B extends A {}\nexport function f(): number { return new B().x; }', /a base class constructor runs before the object exists/u],
     ['function keep(a: A): number { return 1; }\nclass A { x: number; constructor() { keep(this); this.x = 1; } }\nexport function f(): number { return new A().x; }', /uses `this` before field x is assigned/u],
-    ['class A { static x = 1; static make(): number { return this.x; } }\nclass B extends A {}\nexport function f(): number { return B.make(); }', /`this` in static methods is unsupported/u],
     [counter + 'export function f(): number { const c = new Counter(); c.add(1); for (const n of c.items) c.add(n); return c.items.length; }', /may change that field in place/u],
     // Returning or storing a collection field shares it (test/shared-collections.test.mjs).
 
