@@ -150,9 +150,6 @@ test('sharing the copies would expose fails closed', async t => {
   const prefix = 'interface T { kind: string; values: number[] }\nconst DATA = [1, 2];\n'
     + 'function same(values: number[]): number[] { return values; }\n';
   await rejects(t, [
-    ['a destructured field the loop changes',
-      'export function f(ts: T[]): number { let n = 0; for (const { values } of ts) { ts[0]!.values.push(1); n += values.length; } return n; }',
-      /destructuring a collection field of an object whose fields change/u],
     ['a view of shared bytes the program writes',
       'export function f(): number { const a = new Uint8Array(3); const b = a; b[0] = 1; const v = a.subarray(1); a[1] = 5; return v[0]!; }',
       /subarray of a Uint8Array the program shares and writes/u],

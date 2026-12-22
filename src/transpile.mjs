@@ -8225,10 +8225,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (property === node.properties[0]) leadingSpread = input;
           const sourceFields = recordFields(input.type);
           if (!sourceFields) fail(spread, 'only records can be spread into a record');
-          if (sharedRecordOf(input.type) && sourceFields.some(field => isCollection(definedOf(field.type) ?? field.type))) {
-            // JavaScript copies the fields the object has now, sharing its collections and
-            // skipping a missing optional field.
-            fail(spread, 'spreading an object whose fields change is unsupported when a field is an array, dictionary, Map or Set');
+          if (sharedRecordOf(input.type)) {
+            // JavaScript copies the fields the object has now, sharing its collections (which
+            // shared handles do) and skipping a missing optional field.
+            for (const field of sourceFields) {
+              const held = definedOf(field.type) ?? field.type;
+              if (isCollection(held)) failShared(spread, shareableKind(held), 'spreading an object whose fields change is unsupported when a field is an array, dictionary, Map or Set');
+            }
           }
           const sourceType = checker.getNonNullableType(checker.getTypeAtLocation(spread));
           noteFlow(input.type, type, spread);
@@ -20022,8 +20025,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // would share an array, object or function field with it).
         const plain = type => ['f64', 'text', 'bool', 'bigint'].includes(definedOf(type) ?? nullishOf(type) ?? type);
         if (table) for (const field of restFields) shareSymbolCollection(field.type, item);
+        // A handle (an object, or a shared collection) is shared by the copy, as JavaScript does.
+        const handle = type => { const held = definedOf(type) ?? type; return Boolean(sharedCollectionOf(held) || sharedRecordOf(held) || objectOf(held)); };
+        if (sharedRecordOf(expr.type) || sharedRecordOf(restType)) {
+          for (const field of restFields) {
+            const held = definedOf(field.type) ?? field.type;
+            if (field.name !== table?.key && isCollection(held)) failShared(item, shareableKind(held), 'object rest of an object whose fields change shares its collections');
+          }
+        }
         if ((sharedRecordOf(expr.type) || sharedRecordOf(restType)) && !restFields.every(field =>
-          field.name === table?.key || plain(field.type) || table && sharedCollectionOf(definedOf(field.type) ?? field.type))) {
+          field.name === table?.key || plain(field.type) || handle(field.type))) {
           fail(item, 'object rest of an object whose fields change is unsupported where a rest field holds an array, object or function (JavaScript shares it)');
         }
         noteFlow(expr.type, restType, item, pattern.elements.filter(other => other !== item)
@@ -20070,7 +20081,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const member = sharedRecords.get(sharedRecordOf(expr.type)).members.get(field.name);
         const symbol = checker.getSymbolAtLocation(item.name);
         if (mutable || hasFn(field.type) || !member || pushedArrays.has(symbol) || !stableFieldCopy(item, symbol, member)) {
-          fail(item, 'destructuring a collection field of an object whose fields change is unsupported (JavaScript shares it); read the field');
+          failShared(item, !hasFn(field.type) && shareableKind(definedOf(field.type) ?? field.type), 'destructuring a collection field of an object whose fields change is unsupported (JavaScript shares it); read the field');
         }
         // A const binding that nothing changes, read while nothing can change the field: a copy
         // reads what the shared collection holds. It cannot be stored or returned.
