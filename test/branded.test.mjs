@@ -35,10 +35,11 @@ test('branded primitives, Math.sign, || and && values, and explicit type argumen
   await compareStrings(t, SOURCE, ['brandedValues']);
 });
 
-test('mixed-type || values and branded objects fail closed', async t => {
+test('number || string is the number or the string', t => compareStrings(t, `function f(n: number): string { return String(n || 'none'); }
+export function a(): string { return f(0) + f(NaN) + f(-0) + f(3); }`, ['a']));
+
+test('branded objects fail closed', async t => {
   await rejects(t, [
-    ['number || string', "export function f(n: number): string { return String(n || 'none'); }",
-      /unsupported operand types for \|\||cannot be converted|String/u],
     ['brand with a method', 'type B = number & { m(): void };\nexport function f(b: B): number { return b; }',
       /unsupported parameter type/u],
   ]);
