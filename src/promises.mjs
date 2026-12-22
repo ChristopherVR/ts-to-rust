@@ -1564,7 +1564,12 @@ export function createPromiseLowering(ctx) {
       if (promisedOf(value.type)) return value;
       const settled = settleUnion(value, node, false);
       if (settled) return settled;
-      const type = valueType(ctx.typeAt(node));
+      let type = valueType(ctx.typeAt(node));
+      // Where a promise of a wider value is expected (`Promise<unknown>`, a union), this new
+      // promise holds the wider type: TypeScript infers the argument's own type.
+      const expected = !node.typeArguments && checker.getContextualType(node);
+      const wider = expected && promisedOf(valueType(expected));
+      if (wider && wider !== promisedOf(type) && (wider === 'dyn' || ctx.unionAt(wider))) type = `promise<${wider}>`;
       if (!type) fail(node, 'unsupported promise type');
       if (promisedOf(type) === 'void') return { type, ir: { kind: 'promiseof', value: voidArgument(value) ?? { kind: 'void' } } };
       return { type, ir: { kind: 'promiseof', value: ctx.coerce(ctx.owned(value, arg), promisedOf(type), arg) } };
@@ -1851,7 +1856,9 @@ export function createPromiseLowering(ctx) {
     // A dynamic value is data: it holds no promise, and no thenable where the program defines none.
     if (value?.type === 'dyn' && !definesThen()) return value;
     // Nor does a primitive an `unknown` parameter was given in this copy of the function.
-    if (['f64', 'text', 'bool', 'bigint'].includes(value?.type)) return value;
+    if (['f64', 'text', 'bool', 'bigint', 'symbol'].includes(value?.type)) return value;
+    // (An `unknown` given `null` or `undefined` is still an `unknown`, which holds which it was.)
+    if (value?.type === 'undefined') return { type: 'dyn', ir: ctx.coerce(value, 'dyn', node) };
     if (!promisedOf(value?.type)) fail(node, 'awaiting a thenable that is not a Promise is unsupported');
     return value;
   }

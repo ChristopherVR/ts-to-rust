@@ -112,3 +112,30 @@ export async function run(): Promise<string> {
   return out.join('|');
 }
 `));
+
+test('Promise.resolve where a promise of a wider type is expected holds the wider type', async t => {
+  await compareStrings(t, `
+type Job = { name: string; run: () => Promise<unknown> };
+export async function run(): Promise<string> {
+  const jobs: Job[] = [
+    { name: 'a', run: () => Promise.resolve([3]) },
+    { name: 'b', run: () => Promise.resolve('two') },
+  ];
+  const either = (n: number): Promise<number | string> => Promise.resolve(n);
+  const out: string[] = [];
+  for (const job of jobs) out.push(job.name + JSON.stringify(await job.run()));
+  out.push(String(await either(4)));
+  return out.join();
+}
+`, ['run'], {}, true);
+});
+
+test('an unknown parameter given null or undefined can be awaited', t => compareStrings(t, `
+async function load(value: unknown): Promise<string> {
+  const x = await value;
+  return String(x) + (x === null) + (x === undefined);
+}
+export async function run(): Promise<string> {
+  return [await load(1), await load(null), await load(undefined), await load('s')].join();
+}
+`, ['run'], {}, true));

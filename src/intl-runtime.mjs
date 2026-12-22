@@ -446,18 +446,96 @@ export function createIntlRuntime({ ts, checker, expression, fail, stripAssertio
     return codes;
   }
 
+  // With a locale also known only at run time, a locale's currencies are a table: the specs of
+  // the layouts its currencies use, with U+0011 where the symbol stands, and for each code that
+  // does not show as itself in the first layout, its layout and symbol (see
+  // native/src/host/intl.rs's `currency_table_spec`). Codes share a layout when the text of
+  // some values is the same apart from the symbol, which covers digits and spacing.
+  let currencyCodes;
+  const currencyTables = new Map();
+  const currencyTemplates = new Map();
+  const symbolOf = format => format.formatToParts(1).find(part => part.type === 'currency')?.value ?? '';
+  const layoutOf = (format, symbol) => [-1234567.5, 1, NaN].map(value => format.format(value).split(symbol).join('\u0011')).join('\u0012');
+  // The layouts of the codes ICU knows in the locale `tag`.
+  function currencyLayouts(tag, options) {
+    const key = JSON.stringify([tag, options]);
+    if (currencyTables.has(key)) return currencyTables.get(key);
+    const format = code => new Intl.NumberFormat(tag, { ...options, currency: code });
+    const unknown = format('XQQ');
+    const pattern = layoutOf(unknown, symbolOf(unknown));
+    // Symbols are the locale's whatever digits it writes: a numbering system whose pattern is
+    // the locale's own has the locale's layouts.
+    const base = tag.replace(/-u-nu-[a-z0-9]+$/u, '');
+    let layouts;
+    if (base !== tag) {
+      const plain = new Intl.NumberFormat(base, { ...options, currency: 'XQQ' });
+      const digits = text => text.replace(/\p{Nd}/gu, '0');
+      if (digits(layoutOf(plain, symbolOf(plain))) === digits(pattern)) layouts = currencyLayouts(base, options);
+    }
+    if (!layouts) {
+      const byShape = new Map();
+      const entries = [];
+      for (const code of ['XQQ', ...currencyCodes]) {
+        const made = code === 'XQQ' ? unknown : format(code);
+        const symbol = symbolOf(made);
+        const shape = layoutOf(made, symbol);
+        if (!byShape.has(shape)) byShape.set(shape, { index: byShape.size, code, symbol });
+        const layout = byShape.get(shape).index;
+        if (code !== 'XQQ' && (layout || symbol !== code)) entries.push([code, layout, symbol].join('\u0014'));
+      }
+      layouts = { shapes: [...byShape.values()], entries: entries.join('\u0015') };
+    }
+    currencyTables.set(key, layouts);
+    return layouts;
+  }
+  // The codes ICU has data for in any locale (those it names in English): every code with a
+  // symbol or a number of digits of its own somewhere.
+  function namedCurrencies() {
+    const names = new Intl.DisplayNames('en', { type: 'currency', fallback: 'none' });
+    const codes = new Set(Intl.supportedValuesOf('currency'));
+    for (const a of letters) for (const b of letters) for (const c of letters) {
+      if (names.of(a + b + c) !== undefined) codes.add(a + b + c);
+    }
+    codes.delete('XQQ');
+    return [...codes].sort();
+  }
+  function currencyTable(tag, options, compile) {
+    if (options.currencyDisplay === 'name' || options.notation === 'compact') {
+      throw new IntlUnsupported('currency names and compact notation need a literal currency code or a literal locale');
+    }
+    currencyCodes ??= namedCurrencies();
+    const rest = { ...options, currency: undefined };
+    const layouts = currencyLayouts(tag, rest);
+    const templates = layouts.shapes.map(({ code, symbol }) => {
+      // Locales whose formats differ only in the symbol have one template.
+      const chosen = { ...options, currency: code };
+      const key = JSON.stringify(rest) + numberSignature(tag, chosen).split(`"currency":"${code}"`).join('').split(symbol).join('\u0011');
+      let text = currencyTemplates.get(key);
+      if (text === undefined) {
+        text = compile(chosen).split('currency\u0004' + symbol).join('currency\u0004\u0011');
+        if (/currency\u0004(?!\u0011)/u.test(text)) throw new IntlUnsupported('this currency format needs a literal currency code or locale');
+        currencyTemplates.set(key, text);
+      }
+      return text;
+    });
+    return templates.join('\u0012') + '\u0013' + layouts.entries;
+  }
+
   // A currency NumberFormat of the locale `tag` whose code is known only at run time: the spec
   // of each currency ICU knows and one for the others, chosen by the program. `compile(options)`
   // gives a spec's text; `spec` in the result is the chosen spec's IR and `problem` the
   // RangeError message of a code that is not well formed.
-  function withCurrency(node, tag, options, compile, runtimeLocales) {
+  function withCurrency(node, tag, options, compile, typedCompile) {
     const currency = options.currency;
     if (!(currency instanceof RuntimeCurrency)) return undefined;
-    if (runtimeLocales) throw new IntlUnsupported('a currency code known only at run time needs a literal locale (or a finite union)');
     if (Object.entries(options).some(([key, value]) => key !== 'currency' && typeof value === 'object')) {
       throw new IntlUnsupported('a currency code known only at run time needs literal digit options');
     }
     if (options.style !== 'currency') return { spec: literal(compile({ ...options, currency: undefined })), problem: currencyProblem(currency.ir) };
+    if (typedCompile) {
+      const table = literal(currencyTable(tag, options, typedCompile));
+      return { spec: host('intl.currencyTableSpec', table, currency.ir), problem: currencyProblem(currency.ir) };
+    }
     const codes = knownCurrencies(tag, options);
     const column = [...codes, 'XQQ'].map(code => intern(compile({ ...options, currency: code })));
     let number = columns.findIndex(other => other.join() === column.join());

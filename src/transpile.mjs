@@ -29,6 +29,7 @@ import { assignedWithin, constantPerIteration, iterationCells, madeInIteration, 
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
+import { rewriteIntlOptions } from './intl-options-inline.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
 import { createDictLogical } from './dict-logical.mjs';
@@ -577,6 +578,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const receivers = rewriteObjectMethods(program, source, host, errorsOf);
   if (receivers) {
     program = receivers;
+    source = program.getSourceFile(input);
+  }
+  // Intl options held in a variable are written where they are passed (src/intl-options-inline.mjs).
+  const intlOptions = rewriteIntlOptions(program, source, host, errorsOf);
+  if (intlOptions) {
+    program = intlOptions;
     source = program.getSourceFile(input);
   }
   // Methods passed as callbacks without their object, and the `name` and `length` of declared
@@ -17469,7 +17476,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         try {
           const compile = chosen => intlSpec(kind, tag, chosen, Boolean(parts), range || spec && kind === 'NumberFormat' && numberRanges(),
             exact || spec && kind === 'NumberFormat' && exactNumbers()).text;
-          digits = kind === 'NumberFormat' && (intlRuntime.withCurrency(node, tag, options, compile, runtimeLocales)
+          const typed = runtimeLocales && (chosen => intlSpec(kind, tag, chosen, true, range || spec && kind === 'NumberFormat' && numberRanges(),
+            exact || spec && kind === 'NumberFormat' && exactNumbers()).text);
+          digits = kind === 'NumberFormat' && (intlRuntime.withCurrency(node, tag, options, compile, typed)
             || intlRuntime.withDigits(node, options, compile));
           text = digits ? undefined : compile(options);
         } catch (error) {
@@ -22257,6 +22266,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.CommaToken) {
       return [...updateIr(update.left, locals, statement), ...updateIr(update.right, locals, statement)];
     }
+    if (ts.isCallExpression(update)) {
+      // `log(cache[key] ??= value)`: the assignment first, then the call reading the entry.
+      const settled = settleLogical(update, locals);
+      if (settled.length) return [...settled, ...updateIr(update, locals, statement)];
+    }
     const chained = optionalChange(update, locals, statement);
     if (chained) return chained;
     const promised = promises.statement(update, locals);
@@ -26653,11 +26667,48 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: result, ir: constantOf(test) === true ? assigned : { kind: 'conditional', test, yes: assigned, no: view(read) } };
   }
 
+  // The expression `node` evaluates before anything else that could run code or change a value:
+  // operands, receivers and first arguments, past literals and the names of functions.
+  function firstEvaluated(node) {
+    const inert = item => ts.isStringLiteralLike(item) || ts.isNumericLiteral(item)
+      || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(item.kind);
+    // A function no assignment replaces: a declaration or `const`, a built-in, or a method of one.
+    const stable = callee => {
+      while (ts.isPropertyAccessExpression(callee) && !q(callee)) callee = callee.expression;
+      const declaration = ts.isIdentifier(callee) && checker.getSymbolAtLocation(callee)?.valueDeclaration;
+      return Boolean(declaration) && (ts.isFunctionDeclaration(declaration) || builtin(callee)
+        || ts.isVariableDeclaration(declaration) && Boolean(declaration.parent.flags & ts.NodeFlags.Const));
+    };
+    for (;;) {
+      if (ts.isParenthesizedExpression(node) || ts.isAwaitExpression(node) || ts.isNonNullExpression(node)
+          || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression;
+      else if (ts.isBinaryExpression(node) && !ts.isAssignmentOperator(node.operatorToken.kind)) {
+        node = inert(node.left) ? node.right : node.left;
+      } else if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !q(node)) node = node.expression;
+      else if (ts.isPrefixUnaryExpression(node) && node.operator !== K.PlusPlusToken && node.operator !== K.MinusMinusToken) node = node.operand;
+      else if (ts.isTemplateExpression(node)) node = node.templateSpans[0].expression;
+      else if (ts.isCallExpression(node) && !q(node)) {
+        const callee = stripParens(node.expression);
+        const argument = node.arguments.find(item => !inert(item));
+        if (stable(callee)) {
+          if (!argument || ts.isSpreadElement(argument)) return node;
+          node = argument;
+        } else if (ts.isPropertyAccessExpression(callee) && !q(callee)) node = callee.expression;
+        else return node;
+      } else return node;
+    }
+  }
+
   // The statements of every settled `??=` an expression starts from (`(o.f ??= v)[k]`).
   function settleLogical(node, locals) {
     // (`await (x ??= v)` evaluates the assignment first.)
     let inner = node;
     while (ts.isParenthesizedExpression(inner) || ts.isAwaitExpression(inner)) inner = inner.expression;
+    // (So does one of an entry or a field that is the first thing the expression evaluates:
+    // `String(memo[key] ??= 4)`.)
+    const first = firstEvaluated(inner);
+    if (first !== inner && ts.isBinaryExpression(first) && LOGICAL_ASSIGNMENTS.has(first.operatorToken.kind)
+        && !ts.isIdentifier(stripParens(first.left))) inner = first;
     // (An assignment that may write another place than a second read of its target reads is not
     // settled: a field's is then an expression of its own, and others fail. A dictionary key
     // that runs code is read once, into a local.)
