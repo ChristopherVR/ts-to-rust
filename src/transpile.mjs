@@ -2093,9 +2093,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Anonymous object members (type literals, distributed intersections) of union records, by
   // type id: the record of the one union holding each, or null when several unions do.
   const unionOfMember = new Map();
+  // The variants each union record was made of, by its name.
+  const unionMembersOf = new Map();
   const anonymousMember = member => member.isIntersection()
     ? !member.aliasSymbol : !member.aliasSymbol && (!member.symbol || member.symbol.name === '__type');
-  function unionRecordType(union, members) {
+  // `loose`: also a union no literal tells apart (`{ x } | { y }`), read with `'x' in value`.
+  function unionRecordType(union, members, loose = false) {
     const fulfilled = members.filter(member => libraryResult(member, 'PromiseFulfilledResult'));
     if (fulfilled.length && fulfilled.length === members.length - 1
         && members.some(member => libraryResult(member, 'PromiseRejectedResult'))) {
@@ -2109,7 +2112,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // them per instance: no cache by the type itself.
     const open = generic && union.aliasTypeArguments.some(arg => arg.flags & ts.TypeFlags.TypeParameter);
     const key = generic ? union : union.aliasSymbol ?? union;
-    if (!open && recordsByType.has(key)) return recordsByType.get(key);
+    if (!open && recordsByType.has(key) && (recordsByType.get(key) || !loose)) return recordsByType.get(key);
     // `T | undefined` lists the same object members as `T`: one record serves both.
     const memberKey = members.map(member => member.id).sort((a, b) => a - b).join(',');
     if (!open && unionRecordsByMembers.has(memberKey)) {
@@ -2118,16 +2121,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return known;
     }
     if (!open) recordsByType.set(key, undefined);
-    else if (openUnions.has(union)) return undefined;
-    if (open) openUnions.add(union);
+    if (openUnions.has(union)) return undefined;
+    openUnions.add(union);
     try {
-      return unionRecordFields(union, members, generic, open, key, memberKey);
+      return unionRecordFields(union, members, generic, open, key, memberKey, loose);
     } finally {
       openUnions.delete(union);
     }
   }
   const openUnions = new Set();
-  function unionRecordFields(union, members, generic, open, key, memberKey) {
+  function unionRecordFields(union, members, generic, open, key, memberKey, loose) {
     // A property every member has with a literal type: a string, number or boolean (`ok: true`).
     const discriminant = checker.getPropertiesOfType(members[0]).find(property => members.every(member => {
       const own = checker.getPropertyOfType(member, property.name);
@@ -2138,7 +2141,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // no literal discriminant: its `type` tells the variants apart.
     const relativePart = union.aliasSymbol?.name === 'RelativeTimeFormatPart' && union.aliasSymbol.parent?.name === 'Intl'
       && isDefaultLibrary(union.aliasSymbol.declarations[0].getSourceFile());
-    if (!discriminant && !relativePart) return undefined;
+    // Without one, the members are interfaces and type literals of plain data.
+    if (!discriminant && !relativePart && !(loose && members.every(member => !classInstance(member)
+        && checker.getPropertiesOfType(member).length))) return undefined;
     const fields = new Map();
     for (const member of members) {
       if (member.getCallSignatures().length || checker.getIndexInfosOfType(member).length) return undefined;
@@ -2184,6 +2189,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     recordNames.add(name);
     recordList.push({ name, fields: list });
     unionRecordNames.add(name);
+    unionMembersOf.set(name, members);
     const result = 'record<' + name + '>';
     if (!open) {
       recordsByType.set(key, result);
@@ -2740,7 +2746,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           for (let i = 1; i < defined.length; i++) if (valueType(defined[i]) !== only) return undefined;
           return only;
         };
-        const record = unionRecordType(type, defined) ?? alike();
+        const record = unionRecordType(type, defined) ?? alike() ?? unionRecordType(type, defined, true);
         if (!record) return undefined;
         return !empty ? record : optionalOf(record);
       }
@@ -3425,7 +3431,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!src || !dst || src === dst || tupleOf(from) || tupleOf(to)
         || sharedRecords.has(src) || sharedRecords.has(dst)
         || indexedRecords.has(src) || indexedRecords.has(dst)
-        || unionRecordNames.has(src) || unionRecordNames.has(dst)) return false;
+        // (A union's record holds any member's: the fields of the others are missing.)
+        || unionRecordNames.has(src)) return false;
     const key = src + '->' + dst;
     if (seen.has(key)) return false;
     seen.add(key);
@@ -10490,7 +10497,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (table) return { type: arrayOf('symbol'), ir: { kind: 'mapkeys', input: { kind: 'load', target: symbolTarget(table, input) } } };
     const fields = recordFields(input.type).filter(field => symbolNames.has(field.name) === symbols);
     const source = checker.getNonNullableType(typeAt(node.arguments[0]));
-    const optional = field => field.hidden || Boolean(recordProperty(source, field.name)?.flags & ts.SymbolFlags.Optional);
+    // A field of only some variants of a union record is listed where the object has it.
+    const variantOnly = field => unionRecordNames.has(recordOf(input.type)) && !recordProperty(source, field.name);
+    const optional = field => field.hidden || variantOnly(field)
+      || Boolean(recordProperty(source, field.name)?.flags & ts.SymbolFlags.Optional);
     const sparse = fields.some(optional);
     let type = keysOnly ? arrayOf(symbols ? 'symbol' : 'text') : valueType(checker.getTypeAtLocation(node));
     // A direct literal with a symbol key can select the fallback any[] overload.
@@ -10521,8 +10531,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         ? { kind: 'load', target: { kind: 'field', object, field: shared.members.get(field.name).ir } }
         : recordRead(field, object);
       // A hidden field is read only where the object has it.
-      const held = field.hidden && !definedOf(value) && !nullishOf(value);
-      if (!keysOnly && held && (nullishOf(field.type) || mayHoldUndefined(field))) {
+      const held = (field.hidden || variantOnly(field) && definedOf(field.type)) && !definedOf(value) && !nullishOf(value);
+      if (!keysOnly && held && (nullishOf(field.type) || (field.hidden ? mayHoldUndefined(field)
+          : (source.isUnion() ? source.types : [source]).some(member => {
+            const own = checker.getPropertyOfType(member, field.name);
+            const type = own && checker.getTypeOfSymbol(own);
+            return own && (own.flags & ts.SymbolFlags.Optional || (type.isUnion() ? type.types : [type])
+              .some(part => part.flags & ts.TypeFlags.Undefined));
+          })))) {
         fail(node, `${operation} of an object with a property ${field.name} its type does not declare, which may be null or undefined, is unsupported; give the type that property`);
       }
       const itemValue = !keysOnly && coerce(held ? { type: definedOf(field.type), ir: { kind: 'unwrap', value: read } }
@@ -10808,6 +10824,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     visit(type);
     return nested;
   }
+  // The property of a field that only some variants of a union record have, where every variant
+  // having it gives it the same type, without `null` (which a missing field could not be told
+  // from).
+  // (A value narrowed to one variant still holds a record of the union.)
+  function variantProperty(type, record, name) {
+    const members = unionMembersOf.get(record) ?? (type.isUnion() ? type.types : undefined);
+    if (!unionRecordNames.has(record) || !members) return undefined;
+    const own = members.map(member => checker.getPropertyOfType(member, name)).filter(Boolean);
+    const types = own.map(property => checker.getTypeOfSymbol(property));
+    const nullable = part => (part.isUnion() ? part.types : [part]).some(piece => piece.flags & ts.TypeFlags.Null);
+    if (!own.length || types.some(nullable) || new Set(types.map(part => valueType(part))).size !== 1) return undefined;
+    return own[0];
+  }
   // The shape of a record (or an array of records) that becomes a dynamic value.
   function boxedShape(irType, type, node, table) {
     const shape = jsonShape(type, irType, node);
@@ -11076,7 +11105,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // JSON.stringify leaves functions out.
         if (field.hidden && funcOf(definedOf(field.type))) continue;
         if (hasFn(field.type)) fail(node, `JSON.stringify of a record with the function field ${field.name} is unsupported`);
-        const property = checker.getPropertyOfType(defined, field.name);
+        const property = checker.getPropertyOfType(defined, field.name) ?? variantProperty(defined, record, field.name);
         if (!property && /^tsrOwn\d/u.test(field.name)) continue;
         // A field of an object with identity is read by its member's name.
         const ir = shared ? { ir: shared.members.get(field.name).ir } : {};
@@ -11088,7 +11117,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const propertyType = checker.getTypeOfSymbolAtLocation(property, node);
         let shape = jsonShape(propertyType, field.type, node);
         // A missing optional property is `undefined`, which JSON.stringify skips.
-        if (shape.t === 'opt' && property.flags & ts.SymbolFlags.Optional) shape = { ...shape, null: false };
+        if (shape.t === 'opt' && (property.flags & ts.SymbolFlags.Optional || !checker.getPropertyOfType(defined, field.name))) {
+          shape = { ...shape, null: false };
+        }
         entry.shape.fields.push({ field: field.name, v: shape, ...ir });
       }
       return { t: 'ref', id: entry.id };
@@ -11182,7 +11213,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && recordFields(irType).some(field => checker.getPropertyOfType(defined, field.name)?.flags & ts.SymbolFlags.Optional);
       for (const field of recordFields(irType)) {
         if (symbolNames.has(field.name)) unsupported('a record with symbol keys');
-        const property = checker.getPropertyOfType(defined, field.name);
+        const property = checker.getPropertyOfType(defined, field.name) ?? variantProperty(defined, recordOf(irType), field.name);
         if (!property && /^tsrOwn/u.test(field.name)) continue;
         // A field of an object with identity is read by its member's name.
         const ir = shared ? { ir: shared.members.get(field.name).ir } : {};
@@ -11194,7 +11225,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         if (hasFn(field.type)) unsupported(`a record with the function field ${field.name}`);
         const shape = inspectShape(checker.getTypeOfSymbolAtLocation(property, node), field.type, node);
-        entry.shape.fields.push({ field: field.name, v: shape, ...property.flags & ts.SymbolFlags.Optional ? { optional: true } : {}, ...ir });
+        const optional = property.flags & ts.SymbolFlags.Optional || !checker.getPropertyOfType(defined, field.name);
+        entry.shape.fields.push({ field: field.name, v: shape, ...optional ? { optional: true } : {}, ...ir });
       }
       return { t: 'ref', id: entry.id };
     }
