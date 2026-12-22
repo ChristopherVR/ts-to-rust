@@ -22230,6 +22230,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return simpleTarget(target, locals) && (ts.isIdentifier(stripParens(target)) || memberAt(stripParens(target), true)?.kind === 'field');
   }
 
+  // `xs.forEach(...)` as a statement, of an array, Map, Set and the like.
+  function forEachStatement(call, locals) {
+    if (!ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression)
+        || call.expression.name.text !== 'forEach') return undefined;
+    if (!q(call.expression) && !q(call) && collectionType(call.expression.expression, true)) {
+      const lowered = mapForEach(call, locals);
+      liveUnsupported(call);
+      return lowered;
+    }
+    const bound = heldCallbacks.statement(call, locals, () => callbackCall(call, locals));
+    const lowered = bound ? undefined : callbackCall(call, locals);
+    liveUnsupported(call);
+    return bound || (lowered ? [lowered.ir] : undefined);
+  }
+
   // A collection changed through an optional chain, as a statement (`map.get(k)?.set(a, b)`,
   // `obj.list?.push(x)`, `owner?.items.push(x)`): the base is evaluated once and, when it is
   // present, the rest runs as the statement it would be on the defined value. The change must
@@ -22246,14 +22261,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const receiver = update.expression.expression;
     const changed = valueType(checker.getNonNullableType(checker.getTypeAtLocation(receiver)));
     if (!changed || !(shareableKind(changed) || sharedCollectionOf(changed))) return undefined;
+    // (`forEach` changes nothing: it runs on the value present.)
+    const reads = update.expression.name.text === 'forEach';
     let base = expression(link.expression, locals);
     if (!definedOf(base.type) && nullishOf(base.type)) {
       base = { type: optionalOf(nullishOf(base.type)), ir: { kind: 'nullish', op: 'flatten', value: base.ir } };
     }
     const defined = definedOf(base.type);
-    if (!defined) return undefined;
+    if (!defined) {
+      // (A `?.` after a value that is always there.)
+      if (!reads) return undefined;
+      plainLinks.add(link);
+      try {
+        return forEachStatement(update, locals);
+      } finally {
+        plainLinks.delete(link);
+      }
+    }
     if (link === update.expression) {
-      if (!sharedCollectionOf(defined) && shareableKind(defined)) {
+      if (!reads && !sharedCollectionOf(defined) && shareableKind(defined)) {
         failShared(link.expression, shareableKind(defined),
           'changing a collection through an optional chain changes the stored collection; JavaScript would share it');
       }
@@ -22266,7 +22292,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     chainValues.set(link.expression, { type: defined, ir: { kind: 'unwrap', value: { kind: 'variable', name } } });
     let body;
     try {
-      body = updateIr(update, locals, statement);
+      body = reads && forEachStatement(update, locals) || updateIr(update, locals, statement);
     } finally {
       chainValues.delete(link.expression);
       plainLinks.delete(link);
@@ -25096,21 +25122,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const fallback = fallbackCall(call, locals, true);
       if (fallback) return [fallback.statement];
-      if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
-          && call.expression.name.text === 'forEach' && !q(call.expression) && !q(call)
-          && collectionType(call.expression.expression, true)) {
-        const lowered = mapForEach(call, locals);
-        liveUnsupported(call);
-        return lowered;
-      }
-      if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
-          && call.expression.name.text === 'forEach') {
-        const bound = heldCallbacks.statement(call, locals, () => callbackCall(call, locals));
-        const lowered = bound ? undefined : callbackCall(call, locals);
-        liveUnsupported(call);
-        if (bound) return bound;
-        if (lowered) return [lowered.ir];
-      }
+      const each = forEachStatement(call, locals);
+      if (each) return each;
       // `new X();`: the object is made (its constructor runs) and dropped.
       if (ts.isNewExpression(call)) {
         const made = expression(call, locals);

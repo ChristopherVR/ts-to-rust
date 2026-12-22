@@ -154,3 +154,32 @@ export function registered(): string {
   return [names.join(), removed, widget.id, map.size].join();
 }
 `, ['registered']));
+
+test('forEach through an optional chain runs on the collection present', t => compareStrings(t, `
+type Handler = (payload: string) => void;
+class Emitter {
+  private handlers = new Map<string, Set<Handler>>();
+  on(name: string, h: Handler): () => void {
+    let set = this.handlers.get(name);
+    if (!set) this.handlers.set(name, (set = new Set()));
+    set.add(h);
+    return () => set!.delete(h);
+  }
+  emit(name: string, payload: string): number {
+    const set = this.handlers.get(name);
+    set?.forEach(h => h(payload));
+    this.handlers.get(name)?.forEach(h => h(payload + '!'));
+    return set?.size ?? 0;
+  }
+}
+export function emitted(): string {
+  const log: string[] = [];
+  const e = new Emitter();
+  const off = e.on('a', p => log.push('1' + p));
+  e.on('a', p => log.push('2' + p));
+  e.emit('a', 'x');
+  off();
+  const n = e.emit('a', 'y') + e.emit('b', 'z');
+  return log.join() + n;
+}
+`, ['emitted']));
