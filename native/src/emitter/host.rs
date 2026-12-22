@@ -185,6 +185,19 @@ fn abort_listener() -> Scalar {
     Scalar::func(vec![], Scalar::Void).expect("an abort listener")
 }
 
+/// A `process` listener taking the exit code.
+fn code_listener() -> Scalar {
+    Scalar::func(vec![Scalar::F64], Scalar::Void).expect("a process listener")
+}
+
+fn async_listener() -> Scalar {
+    Scalar::func(vec![], promised_void()).expect("an async process listener")
+}
+
+fn async_code_listener() -> Scalar {
+    Scalar::func(vec![Scalar::F64], promised_void()).expect("an async process listener")
+}
+
 fn signals() -> Scalar {
     Scalar::array(abort_signal()).expect("an array of abort signals")
 }
@@ -2290,6 +2303,69 @@ const OPS: &[Op] = &[
         None,
         [Value(optional_number)],
         Returns::Type(never),
+        false
+    ),
+    op!(
+        "process.exitWith",
+        PROCESS,
+        "exit_with",
+        None,
+        [Value(optional_number)],
+        Returns::Type(never),
+        false
+    ),
+    op!(
+        "process.listen",
+        PROCESS,
+        "listen",
+        Some("host_process_events"),
+        [Bool, Value(abort_listener), Bool, Bool],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.listenCode",
+        PROCESS,
+        "listen_code",
+        Some("host_process_events"),
+        [Bool, Value(code_listener), Bool, Bool],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.listenAsync",
+        PROCESS,
+        "listen_async",
+        Some("host_process_events"),
+        [Bool, Value(async_listener), Bool, Bool],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.listenAsyncCode",
+        PROCESS,
+        "listen_async_code",
+        Some("host_process_events"),
+        [Bool, Value(async_code_listener), Bool, Bool],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.unlisten",
+        PROCESS,
+        "unlisten",
+        Some("host_process_events"),
+        [Bool, Value(abort_listener)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.unlistenCode",
+        PROCESS,
+        "unlisten_code",
+        Some("host_process_events"),
+        [Bool, Value(code_listener)],
+        Returns::Type(void),
         false
     ),
     op!(

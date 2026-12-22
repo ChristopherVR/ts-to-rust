@@ -390,10 +390,26 @@ Node.js's `process` global (from `@types/node`, or the compiler's own declaratio
 | `process.version` | `'v24.14.1'`, the Node.js release the host layer is verified against. |
 | `process.versions.NAME` | Node.js 24.14.1's versions (`node`, `v8`, `uv`, `unicode`, `tz`, ...), read by name. |
 | `process.exitCode` | Reads, and `process.exitCode = code` (a number or `undefined`). Node.js's validation: a code that is not a safe integer throws its `RangeError` (`The value of "code" is out of range. ...`), and the code is kept as a 32-bit integer (`2 ** 32 + 5` reads as 5). |
-| `process.exit(code?)` | Flushes standard output and ends the process with the code, or without one with `process.exitCode` (or 0). A code that is not a safe integer panics (Node.js throws its `RangeError`). Pending timers and promises do not run, as in Node.js. |
+| `process.exit(code?)` | Sets `process.exitCode` to `code` when given (`process.exit(undefined)` clears it), emits [`'exit'`](#exit-events), flushes standard output and ends the process with `process.exitCode` (or 0). A code that is not a safe integer panics (Node.js throws its `RangeError`). Pending timers and promises do not run, as in Node.js. |
+| `process.on(event, listener)`, `once`, `addListener`, `prependListener`, `prependOnceListener`, `off`, `removeListener` | Of the [`'beforeExit'` and `'exit'` events](#exit-events), named by a literal. |
 | `process.getBuiltinModule(name)` | A literal name of a module above (`'node:fs'`, `'path'`, `'node:url'`, ...), called directly (`process.getBuiltinModule('node:path').join(a, b)`) or bound to a `const` whose functions are called; the module is resolved as an import of it is. Other names fail at conversion (Node.js would return the module). |
 
-On Windows the strings are the operating system's UTF-16 exactly; elsewhere they are decoded from UTF-8 with U+FFFD for malformed bytes, as Node.js decodes them. See [Async functions and promises](async.md#built-ins) for `process.nextTick`. Other members (`process.on`, `process.memoryUsage`, ...) fail at conversion.
+On Windows the strings are the operating system's UTF-16 exactly; elsewhere they are decoded from UTF-8 with U+FFFD for malformed bytes, as Node.js decodes them. See [Async functions and promises](async.md#built-ins) for `process.nextTick`. Other members (`process.memoryUsage`, `process.emit`, ...) fail at conversion, and so do listeners of other events (`'uncaughtException'`, `'unhandledRejection'`, `'SIGINT'`, ...).
+
+### Exit events
+
+`process.on('beforeExit', listener)` and `process.on('exit', listener)` follow Node.js. When the event loop runs out of work, `'beforeExit'` listeners run with `process.exitCode` (or 0), then the microtasks and `process.nextTick` callbacks they queued; if they queued work that keeps the loop running, it goes on, and `'beforeExit'` comes again when it runs out. Otherwise `'exit'` listeners run once, followed by the promise jobs they queued (not `process.nextTick` callbacks or timers); a rejection they leave unhandled ends the program. `process.exit()` emits `'exit'` without `'beforeExit'` and runs nothing queued. An uncaught error (also an unhandled rejection) sets `process.exitCode` to 1 and emits `'exit'` before it is reported, and a listener may change the status. A listener that calls `process.exit` ends the program at once. A listener is a function of the exit code or of nothing, sync or async (an async listener's promise is ignored, so its rejection is unhandled; removing an async listener fails at conversion).
+
+A converted module cannot know which of the calls a Rust program makes is its last. It takes a program's **end** to be the end of the event loop run of one export: every export of a program that listens runs in the event loop, and when a run ends with listeners registered, the events are emitted and a later run panics (`a run after the process's 'exit'`). So call one entry export, and end `main` as for `process.exitCode`:
+
+```rust
+fn main() {
+    generated::main();
+    std::process::exit(generated::__tsr_host_process::exit_status());
+}
+```
+
+Node.js also warns when more than ten listeners of one event are added (`MaxListenersExceededWarning`, on stderr); compiled code does not.
 
 A program that returns normally ends with `process.exitCode` in Node.js. Compiled code runs inside a Rust program whose `main` decides how it ends, so the generated module offers that status: end `main` with `std::process::exit(generated::__tsr_host_process::exit_status())` to end as Node.js would.
 

@@ -30322,6 +30322,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   holes.prepare();
   const ir = { version: 1, records, regexes: regexPrograms, classes: [...classIr, ...sharedClassIr(), ...disposableStackClassIr()], items: emitted,
     ...(dataReasons ? { datareasons: true } : {}),
+    ...(host.processEvents() ? { processevents: true } : {}),
     ...(jsonTable.length ? { json: jsonTable } : {}),
     ...(inspectTable.length ? { inspect: inspectTable } : {}),
     ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size ? { typeonly: true } : {}),

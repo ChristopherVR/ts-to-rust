@@ -17,6 +17,7 @@ import { TABLE_ENCODINGS, decodingTable } from './legacy-text.mjs';
 
 const K = ts.SyntaxKind;
 import { BROWSER_GLOBALS, CANVAS_TYPES, createCanvas } from './canvas.mjs';
+import { isProcessListenerMethod, lowerProcessListener } from './process-events.mjs';
 
 // Host objects by their standard library interface, and their members (`typeof` results).
 const HOST_TYPES = new Map([
@@ -270,6 +271,8 @@ const TEXT_ENCODINGS = new Map([['utf8', false], ['utf-8', false], ['latin1', tr
 
 export function createHost(ctx) {
   const { checker, fail, isDefaultLibrary } = ctx;
+  // Whether the program listens for `process`'s 'exit' or 'beforeExit'.
+  let processEvents = false;
   const strip = node => ctx.stripAssertions(node);
   // The host's globals: with `--target browser` also `document`, `window` and the canvas classes.
   const globals = ctx.browser ? new Map([...HOST_GLOBALS, ...BROWSER_GLOBALS]) : HOST_GLOBALS;
@@ -2480,9 +2483,15 @@ export function createHost(ctx) {
         return host('process.chdir', [lower(args[0], locals, 'text', 'the directory')], 'void');
       }
       if (method === 'exit' && args.length <= 1 && !args.some(ts.isSpreadElement)) {
-        const code = args.length ? ctx.expression(strip(args[0]), locals) : { type: 'optionalnumber', ir: { kind: 'undefined', type: 'optionalnumber' } };
+        const code = args.length && !ctx.isUndefined(strip(args[0])) ? ctx.expression(strip(args[0]), locals)
+          : { type: 'optionalnumber', ir: { kind: 'undefined', type: 'optionalnumber' } };
         if (code.type !== 'f64' && code.type !== 'optionalnumber') fail(args[0], 'process.exit takes a number');
-        return host('process.exit', [ctx.coerce(code, 'optionalnumber', args[0] ?? node)], 'never');
+        // `process.exit(undefined)` clears `process.exitCode`; `process.exit()` keeps it.
+        return host(args.length ? 'process.exitWith' : 'process.exit', [ctx.coerce(code, 'optionalnumber', args[0] ?? node)], 'never');
+      }
+      if (isProcessListenerMethod(method)) {
+        processEvents = true;
+        return lowerProcessListener(node, method, locals, { ctx, fail, host, strip });
       }
       fail(node, `process.${method} is not supported by the host layer`);
     }
@@ -2585,8 +2594,9 @@ export function createHost(ctx) {
   // A call that keeps a function it is passed (an AbortSignal's event listener), which is
   // therefore an owned function value.
   const storesCallback = call => ts.isPropertyAccessExpression(call.expression)
-    && ['addEventListener', 'removeEventListener'].includes(call.expression.name.text)
-    && interfaceAt(call.expression.expression) === 'AbortSignal';
+    && (['addEventListener', 'removeEventListener'].includes(call.expression.name.text)
+      && interfaceAt(call.expression.expression) === 'AbortSignal'
+      || isProcessListenerMethod(call.expression.name.text) && isProcess(call.expression.expression));
 
   // `signal?.throwIfAborted()`: a host call for its effect on a receiver that may be undefined.
   function optionalCall(node, locals) {
@@ -4324,5 +4334,5 @@ export function createHost(ctx) {
       || isDefaultLibrary(decl.getSourceFile()));
   };
 
-  return { isAbsentGlobal, storesCallback, coerce: coerceFetch, assignment, bufferUpdate, bufferCopyTarget, numericWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, noTransfer, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
+  return { isAbsentGlobal, processEvents: () => processEvents, storesCallback, coerce: coerceFetch, assignment, bufferUpdate, bufferCopyTarget, numericWindow, bufferBacking, isBlobConstructor: node => globalName(node) === 'Blob', moduleBinding, pathReference, isGlobal, isGlobalFunction, domException, isSignalReason, signalReason, optionalCall, typeofPath, memberTypeof, truthy, valueType, expression, update, statement, randomFillTarget, noTransfer, literalEncoding, decodeSingleByte, copyBuffer, bufferText };
 }

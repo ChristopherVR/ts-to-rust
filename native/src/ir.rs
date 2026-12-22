@@ -36,6 +36,10 @@ pub(crate) struct Module {
     /// Timers run on a virtual clock instead of the wall clock (`--virtual-clock`).
     #[serde(default)]
     pub virtualclock: bool,
+    /// The program listens for `process`'s 'exit' or 'beforeExit': its exports run in the
+    /// event loop, which emits them when it runs out of work.
+    #[serde(default)]
+    pub processevents: bool,
     /// Environment variables JavaScript packages read while loading, which were compiled as
     /// unset: the program checks them before its exported functions run.
     #[serde(default)]

@@ -869,6 +869,7 @@ impl<'m> Emitter<'m> {
             || host_runtimes.contains("super::__tsr_async::")
             || uses_agen
             || emitter.interop.is_some()
+            || module.processevents
         {
             if emitter.uses_global_name("__tsr_async") {
                 return invalid("module binding conflicts with the promise runtime");
@@ -1129,7 +1130,16 @@ impl<'m> Emitter<'m> {
                 return invalid("module binding conflicts with the uncaught error helper");
             }
             output.push('\n');
-            output.push_str(include_str!("uncaught.rs"));
+            let uncaught = include_str!("uncaught.rs");
+            if module.processevents {
+                // Node.js emits 'exit' before it reports an uncaught error.
+                output.push_str(&uncaught.replace(
+                    "::std::process::exit(1)",
+                    "::std::process::exit(super::__tsr_host_process::fatal_exit())",
+                ));
+            } else {
+                output.push_str(uncaught);
+            }
         }
         // The JavaScript host of a `wasm32` build (clock, console, timers), for the runtimes
         // that use it; empty on other targets.

@@ -206,6 +206,207 @@ pub mod __tsr_host_process {
         .expect("a 32-bit value"))
     }
 
+    // @helper host_process_events
+    /// A listener of `process`'s 'beforeExit' or 'exit': the identity of its function (what
+    /// `removeListener` matches) and its call with the exit code.
+    struct Registration {
+        before_exit: bool,
+        id: u64,
+        identity: usize,
+        once: bool,
+        call: Listener,
+    }
+
+    type Listener = ::std::sync::Arc<
+        dyn Fn(f64) -> Result<(), super::__tsr_error::Error> + Send + Sync,
+    >;
+
+    struct Listeners {
+        list: Vec<Registration>,
+        last: u64,
+        /// 'exit' is being or has been emitted (`process._exiting`).
+        exiting: bool,
+        /// The program ran to its end with listeners.
+        ended: bool,
+    }
+
+    static LISTENERS: ::std::sync::Mutex<Listeners> = ::std::sync::Mutex::new(Listeners {
+        list: Vec::new(),
+        last: 0,
+        exiting: false,
+        ended: false,
+    });
+
+    fn listeners() -> ::std::sync::MutexGuard<'static, Listeners> {
+        LISTENERS
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+    }
+
+    fn register(before_exit: bool, identity: usize, once: bool, prepend: bool, call: Listener) {
+        ON_EXIT.get_or_init(|| emit_exit_for_exit);
+        super::__tsr_async::listen_process(super::__tsr_async::ProcessEvents {
+            before_exit: emit_before_exit,
+            exit: finish,
+            fatal: fatal_exit,
+            ended: has_ended,
+        });
+        let mut state = listeners();
+        state.last += 1;
+        let registration = Registration {
+            before_exit,
+            id: state.last,
+            identity,
+            once,
+            call,
+        };
+        if prepend {
+            state.list.insert(0, registration);
+        } else {
+            state.list.push(registration);
+        }
+    }
+
+    /// `process.removeListener(event, listener)`: the last registration of the function.
+    fn remove(before_exit: bool, identity: usize) {
+        let mut state = listeners();
+        if let Some(index) = state
+            .list
+            .iter()
+            .rposition(|entry| entry.before_exit == before_exit && entry.identity == identity)
+        {
+            state.list.remove(index);
+        }
+    }
+
+    /// `process.emit(event, code)`: the listeners registered when it starts, in order.
+    fn emit(before_exit: bool, code: f64) -> Result<(), super::__tsr_error::Error> {
+        let current: Vec<(u64, bool, Listener)> = listeners()
+            .list
+            .iter()
+            .filter(|entry| entry.before_exit == before_exit)
+            .map(|entry| (entry.id, entry.once, ::std::sync::Arc::clone(&entry.call)))
+            .collect();
+        for (id, once, call) in current {
+            if once {
+                listeners().list.retain(|entry| entry.id != id);
+            }
+            call(code)?;
+        }
+        Ok(())
+    }
+
+    /// The loop ran out of work: 'beforeExit', with `process.exitCode` (or 0).
+    fn emit_before_exit() -> Result<(), super::__tsr_error::Error> {
+        emit(true, f64::from(exit_status()))
+    }
+
+    /// 'exit', once: whether this call is the one that emits it.
+    fn start_exiting() -> bool {
+        !::std::mem::replace(&mut listeners().exiting, true)
+    }
+
+    /// The end of the program's run: 'exit'. A program that listens for its end runs once.
+    fn finish() -> Result<(), super::__tsr_error::Error> {
+        if listeners().list.is_empty() {
+            return Ok(());
+        }
+        listeners().ended = true;
+        if start_exiting() {
+            emit(false, f64::from(exit_status()))?;
+        }
+        Ok(())
+    }
+
+    fn has_ended() -> bool {
+        listeners().ended
+    }
+
+    /// `process.exit`'s 'exit' event.
+    fn emit_exit_for_exit() {
+        if start_exiting()
+            && let Err(error) = emit(false, f64::from(exit_status()))
+        {
+            super::__tsr_async::report_uncaught(&error);
+        }
+    }
+
+    /// An uncaught error: `process.exitCode` is 1 and 'exit' is emitted before the error is
+    /// reported; the status the process then ends with.
+    pub fn fatal_exit() -> i32 {
+        if start_exiting() {
+            *stored() = Some(1);
+            if let Err(error) = emit(false, 1.0) {
+                ::std::eprintln!("{}", error.uncaught_line());
+            }
+        }
+        stored().unwrap_or(1)
+    }
+
+    type Plain = super::__tsr_func::Func<
+        dyn Fn() -> Result<(), super::__tsr_error::Error> + Send + Sync,
+    >;
+    type Coded = super::__tsr_func::Func<
+        dyn Fn(f64) -> Result<(), super::__tsr_error::Error> + Send + Sync,
+    >;
+    type PlainAsync = super::__tsr_func::Func<
+        dyn Fn() -> Result<super::__tsr_async::Promise<()>, super::__tsr_error::Error>
+            + Send
+            + Sync,
+    >;
+    type CodedAsync = super::__tsr_func::Func<
+        dyn Fn(f64) -> Result<super::__tsr_async::Promise<()>, super::__tsr_error::Error>
+            + Send
+            + Sync,
+    >;
+
+    pub fn listen(before_exit: bool, listener: Plain, once: bool, prepend: bool) {
+        let identity = listener.identity();
+        let call = move |_| {
+            // The whole listener, not only its function: its environment must stay alive.
+            let listener = &listener;
+            (listener.0)()
+        };
+        register(before_exit, identity, once, prepend, ::std::sync::Arc::new(call));
+    }
+
+    pub fn listen_code(before_exit: bool, listener: Coded, once: bool, prepend: bool) {
+        let identity = listener.identity();
+        let call = move |code| {
+            let listener = &listener;
+            (listener.0)(code)
+        };
+        register(before_exit, identity, once, prepend, ::std::sync::Arc::new(call));
+    }
+
+    /// An async listener's promise is ignored: its rejection is unhandled.
+    pub fn listen_async(before_exit: bool, listener: PlainAsync, once: bool, prepend: bool) {
+        let identity = listener.identity();
+        let call = move |_| {
+            let listener = &listener;
+            (listener.0)().map(|_| ())
+        };
+        register(before_exit, identity, once, prepend, ::std::sync::Arc::new(call));
+    }
+
+    pub fn listen_async_code(before_exit: bool, listener: CodedAsync, once: bool, prepend: bool) {
+        let identity = listener.identity();
+        let call = move |code| {
+            let listener = &listener;
+            (listener.0)(code).map(|_| ())
+        };
+        register(before_exit, identity, once, prepend, ::std::sync::Arc::new(call));
+    }
+
+    pub fn unlisten(before_exit: bool, listener: Plain) {
+        remove(before_exit, listener.identity());
+    }
+
+    pub fn unlisten_code(before_exit: bool, listener: Coded) {
+        remove(before_exit, listener.identity());
+    }
+    // @end-helper
+
     /// Reading `process.exitCode`.
     pub fn exit_code() -> Option<f64> {
         stored().map(f64::from)
@@ -231,9 +432,21 @@ pub mod __tsr_host_process {
         stored().unwrap_or(0)
     }
 
+    /// Emits the 'exit' event for `process.exit` (set by `process.on`).
+    static ON_EXIT: ::std::sync::OnceLock<fn()> = ::std::sync::OnceLock::new();
+
+    /// `process.exit(code)` with an argument: `process.exitCode = code` first, so `undefined`
+    /// clears it.
+    pub fn exit_with(code: Option<f64>) -> ! {
+        if code.is_none() {
+            *stored() = None;
+        }
+        exit(code)
+    }
+
     /// `process.exit(code)`: standard output is flushed, then the process ends with the code,
-    /// or without one with `process.exitCode` (or 0). A code that is not a safe integer is
-    /// Node.js's RangeError, a panic here.
+    /// or without one with `process.exitCode` (or 0), after the 'exit' listeners. A code that
+    /// is not a safe integer is Node.js's RangeError, a panic here.
     pub fn exit(code: Option<f64>) -> ! {
         if let Some(code) = code {
             match exit_code_of(code) {
@@ -242,6 +455,9 @@ pub mod __tsr_host_process {
                     "RangeError [ERR_OUT_OF_RANGE]: {message}"
                 )),
             }
+        }
+        if let Some(emit) = ON_EXIT.get() {
+            emit();
         }
         // A `wasm32` program has no process to end: the instance stops.
         #[cfg(target_arch = "wasm32")]

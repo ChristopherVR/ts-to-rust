@@ -53,7 +53,7 @@ pub(super) fn exported_promises<'m>(
             ..
         } = item
             && (result.promised().is_some()
-                || module.interop.is_some() && *result != Scalar::never())
+                || (module.interop.is_some() || module.processevents) && *result != Scalar::never())
         {
             let public = emitted[name.as_str()].clone();
             let mut internal = format!("__tsr_async_{public}");

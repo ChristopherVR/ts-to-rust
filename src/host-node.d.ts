@@ -132,6 +132,13 @@ interface NodeProcess {
   /** The code the process ends with when nothing gives one (`process.exit()`). */
   exitCode: number | undefined;
   exit(code?: number): never;
+  on(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
+  once(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
+  addListener(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
+  prependListener(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
+  prependOnceListener(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
+  off(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
+  removeListener(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
   getBuiltinModule(id: 'node:fs' | 'fs'): typeof import('node:fs');
   getBuiltinModule(id: 'node:fs/promises' | 'fs/promises'): typeof import('node:fs/promises');
   getBuiltinModule(id: 'node:path' | 'path'): typeof import('node:path');
