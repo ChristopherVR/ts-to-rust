@@ -32,7 +32,7 @@ export function createClassSerialization({ checker, classes, classOf, classByTyp
   // The concrete classes an object of the static class `info` may have, deepest first.
   function variants(info, node) {
     const found = classes().filter(other => other.root === info.root && !other.abstract && !other.template
-      && (other === info || extendsClass(other, info)));
+      && (other === info || info.unionRoot || extendsClass(other, info)));
     for (const variant of found) {
       for (let current = variant; current; current = current.base) {
         if (current.error || current.synthetic) fail(node, 'serializing an object of a class extending Error is unsupported');

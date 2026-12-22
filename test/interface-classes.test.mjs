@@ -216,3 +216,22 @@ export function written(): string {
 test('writes used as values through a union of classes reach the field of its class', async t => {
   await compareStrings(t, WRITTEN, ['written']);
 });
+
+const SERIALIZED = `
+interface Item { id: number; title: string; summary(): string; }
+class Book implements Item { pages = 10; constructor(public id: number, public title: string) {} summary(): string { return this.title + " (" + this.pages + "p)"; } }
+class Film implements Item { id: number; title: string; minutes = 90; constructor(title: string) { this.title = title; this.id = 2; } summary(): string { return this.title; } }
+export function serialized(): string {
+  const items: Item[] = [new Book(1, "B"), new Film("F")];
+  const byId = new Map<number, Item>();
+  for (const item of items) byId.set(item.id, item);
+  const found = byId.get(2);
+  const titles = items.map(i => i.title);
+  const sorted = [...items].sort((a, b) => b.title.localeCompare(a.title)).map(i => i.summary());
+  return [JSON.stringify(items), found?.summary(), titles.join(), sorted.join(), Object.keys(items[0]!).join()].join(" ");
+}
+`;
+
+test('values of an interface union serialize and list as the classes they are', async t => {
+  await compareStrings(t, SERIALIZED, ['serialized']);
+});
