@@ -2161,6 +2161,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "locale.listed",
+        LOCALE,
+        "listed",
+        None,
+        [Text, Text],
+        Returns::Type(|| Scalar::Bool),
+        false
+    ),
+    op!(
         "locale.unsupported",
         LOCALE,
         "unsupported",

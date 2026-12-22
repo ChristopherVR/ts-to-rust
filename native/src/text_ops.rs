@@ -1061,42 +1061,6 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
-    // @helper locale_compare
-    /// `a.localeCompare(b)` without locales or options: ICU's root collation (CLDR root, the
-    /// default tertiary strength, punctuation not ignored), implemented for ASCII text only.
-    /// Each character's primary weight is its rank below (0: ignorable control characters);
-    /// strings compare by primary weights, then by case (lowercase first). Secondary weights
-    /// of ASCII characters are all equal. Other text panics: its collation is not implemented.
-    pub(super) fn locale_compare(a: &[u16], b: &[u16]) -> f64 {
-        const PRIMARY: [u8; 128] = [
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 12, 16, 28, 38, 29, 27, 15, 17, 18, 24, 32, 9, 8, 14, 25, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 11, 10, 33, 34, 35, 13, 23, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 19, 26, 20, 31, 7, 30, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 21, 36, 22, 37, 0
-        ];
-        fn weights(text: &[u16]) -> (Vec<u8>, Vec<bool>) {
-            let mut primary = Vec::with_capacity(text.len());
-            let mut upper = Vec::with_capacity(text.len());
-            for &unit in text {
-                assert!(
-                    unit < 128,
-                    "localeCompare is only supported for ASCII strings (ICU collation of other characters is not implemented)"
-                );
-                let weight = PRIMARY[usize::from(unit)];
-                if weight != 0 {
-                    primary.push(weight);
-                    upper.push((65..=90).contains(&unit));
-                }
-            }
-            (primary, upper)
-        }
-        let (a_primary, a_upper) = weights(a);
-        let (b_primary, b_upper) = weights(b);
-        match a_primary.cmp(&b_primary).then_with(|| a_upper.cmp(&b_upper)) {
-            ::core::cmp::Ordering::Less => -1.0,
-            ::core::cmp::Ordering::Equal => 0.0,
-            ::core::cmp::Ordering::Greater => 1.0,
-        }
-    }
-
-    // @end-helper
     // @helper is_well_formed
     /// `text.isWellFormed()`: true iff `text` contains no lone UTF-16 surrogates.
     pub(super) fn is_well_formed(text: &[u16]) -> bool {

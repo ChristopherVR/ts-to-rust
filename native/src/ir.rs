@@ -509,8 +509,6 @@ pub(crate) enum TextOp {
     /// The string's iteration (`for...of`, spread, `Array.from`): its code points, each a
     /// string; a lone surrogate is one element.
     CodePoints,
-    /// `a.localeCompare(b)` without locales or options, for ASCII strings (ICU root collation).
-    LocaleCompare,
 }
 
 impl TextOp {

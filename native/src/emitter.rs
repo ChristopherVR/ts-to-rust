@@ -7913,7 +7913,7 @@ impl<'m> Emitter<'m> {
                     | T::IsWellFormed
                     | T::ToWellFormed
                     | T::RegExpEscape => 0,
-                    T::Repeat | T::Index | T::LocaleCompare | T::At | T::Normalize => 1,
+                    T::Repeat | T::Index | T::At | T::Normalize => 1,
                     _ => 2,
                 };
                 if args.len() > arity {
@@ -8024,7 +8024,6 @@ impl<'m> Emitter<'m> {
                     | T::ReplaceWith
                     | T::ReplaceAllWith => &[],
                     T::ToNumber => &["to_number", "text_space"],
-                    T::LocaleCompare => &["locale_compare", "text_vec"],
                 };
                 if matches!(op, T::Repeat | T::PadStart | T::PadEnd)
                     && self.catches
@@ -8125,13 +8124,6 @@ impl<'m> Emitter<'m> {
                         format!("parse_int({view}, {})", number(0, "0.0_f64")?),
                     ),
                     T::ParseFloat => (Scalar::F64, format!("parse_float({view})")),
-                    T::LocaleCompare => (
-                        Scalar::F64,
-                        format!(
-                            "locale_compare({view}, {})",
-                            text(0, "&[117, 110, 100, 101, 102, 105, 110, 101, 100]")?
-                        ),
-                    ),
                     T::Index => (
                         Scalar::OptionalText,
                         format!("index_at({view}, {})", number(0, "0.0_f64")?),

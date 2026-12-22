@@ -78,6 +78,23 @@ pub mod __tsr_host_locale {
             .unwrap_or_else(|| String::from("en-US"))
     }
 
+    /// Whether `tag` or a leading part of it (`sr-Latn-RS`, `sr-Latn`, `sr`) is one of the
+    /// tags of the space-separated `list`: the default locales with rules of their own.
+    pub fn listed(tag: &[u16], list: &[u16]) -> bool {
+        let tag = String::from_utf16_lossy(tag);
+        let list = String::from_utf16_lossy(list);
+        let mut prefix = tag.as_str();
+        loop {
+            if list.split(' ').any(|item| item == prefix) {
+                return true;
+            }
+            match prefix.rfind('-') {
+                Some(at) => prefix = &prefix[..at],
+                None => return false,
+            }
+        }
+    }
+
     /// The default locale is not one the program was compiled for: stop rather than format
     /// the date or number differently from Node.js.
     pub fn unsupported(tag: &[u16]) -> Vec<u16> {
@@ -97,7 +114,7 @@ pub mod __tsr_host_locale {
 
     fn stop(tag: &[u16]) -> ! {
         ::std::panic!(
-            "Locale formatting without a locale was compiled for the en-US default locale, but the host's default locale is {:?}; pass a locale",
+            "Formatting, comparing or segmenting without a locale was compiled for the en-US default locale, but the host's default locale is {:?}; pass a locale",
             String::from_utf16_lossy(tag)
         )
     }

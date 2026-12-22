@@ -30,7 +30,7 @@ import { createBufferViews, viewKindOf } from './buffer-views.mjs';
 import { streamViewKinds } from './streams.mjs';
 import { optimizeNumericLoops } from './numeric-loops.mjs';
 import { createStringMethods } from './string-methods.mjs';
-import { IntlUnsupported, collatorSpec, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
+import { IntlUnsupported, collatorSpec, defaultExceptions, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
 
 // Node.js prints an Error with its stack trace: the absolute path of the `.ts` file where it runs,
 // and frames inside Node.js whose names and line numbers change between versions. A compiled
@@ -14557,7 +14557,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       toUpperCase: ['upper', []], toLowerCase: ['lower', []], substring: ['substring', ['f64', 'f64']],
       substr: ['substr', ['f64', 'f64']], padStart: ['padstart', ['f64', 'text']], padEnd: ['padend', ['f64', 'text']], repeat: ['repeat', ['f64']],
       lastIndexOf: ['lastindexof', ['text', 'f64']], split: ['split', ['text', 'f64']],
-      localeCompare: ['localecompare', ['text']], at: ['at', ['f64']],
+      at: ['at', ['f64']],
       isWellFormed: ['iswellformed', []], toWellFormed: ['towellformed', []] };
     if (name === 'concat') {
       const input = expression(target.expression, locals);
@@ -14603,12 +14603,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         : value.ir;
       return { type: 'text', ir: { kind: 'textop', op: 'normalize', input: input.ir, args: [formIr] } };
     }
-    if (Object.hasOwn(ops, name)) {
+    if (Object.hasOwn(ops, name) || name === 'localeCompare') {
       if (name === 'split' && (!node.arguments.length || regexOf(node.arguments[0]))) return undefined;
-      // With locales or options, `Intl.Collator(locales, options).compare(text, that)`.
-      if (name === 'localeCompare' && node.arguments.length > 1) {
+      // `Intl.Collator(locales, options).compare(text, that)`.
+      if (name === 'localeCompare') {
         const [that, ...rest] = node.arguments;
-        if (node.arguments.some(ts.isSpreadElement)) fail(node, 'localeCompare takes a string, locales and options');
+        if (!that || node.arguments.some(ts.isSpreadElement)) fail(node, 'localeCompare takes a string, locales and options');
         const input = expression(target.expression, locals);
         const other = expression(that, locals);
         if (other.type !== 'text') fail(that, 'localeCompare takes a string');
@@ -14619,7 +14619,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const input = expression(target.expression, locals);
       const values = expectTypes(name === 'substring' || name === 'substr' ? stringRange(args()) : args(), types);
       if ((name === 'lastIndexOf' || name === 'repeat') && !values.length) fail(node, name + ' requires an argument');
-      const type = name === 'lastIndexOf' || name === 'localeCompare' ? 'f64' : name === 'split' ? arrayOf('text')
+      const type = name === 'lastIndexOf' ? 'f64' : name === 'split' ? arrayOf('text')
         : name === 'at' ? 'optionaltext' : name === 'isWellFormed' ? 'bool' : 'text';
       return { type, ir: { kind: 'textop', op, input: input.ir, args: values } };
     }
@@ -16249,11 +16249,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (defaultLocale) {
       const name = '__tsr_locale_tag' + chainCount++;
       bindings.push({ name, value: { kind: 'host', op: 'locale.default', args: [] } });
-      for (const tag of DEFAULT_LOCALES) {
-        candidates.push({ test: { kind: 'binary', op: '===', left: { kind: 'variable', name }, right: literal(tag) }, tag });
+      const tag = { kind: 'variable', name };
+      // Collators and segmenters of the en-US default serve every default locale without
+      // rules of its own (see defaultExceptions).
+      if (kind === 'Collator' || kind === 'Segmenter') {
+        const listedTag = { kind: 'host', op: 'locale.listed', args: [tag, literal(defaultExceptions(kind))] };
+        candidates.push({ test: { kind: 'unary', op: '!', value: listedTag }, tag: DEFAULT_LOCALES[0] });
+      } else {
+        for (const locale of DEFAULT_LOCALES) {
+          candidates.push({ test: { kind: 'binary', op: '===', left: tag, right: literal(locale) }, tag: locale });
+        }
       }
       candidates.unsupported = { kind: 'host', op: numbered ? 'locale.unsupportedNumber' : listed ? 'locale.unsupportedList' : 'locale.unsupported',
-        args: [{ kind: 'variable', name }] };
+        args: [tag] };
     }
     if (!defaultLocale && !requested.length) invalid();
     let fallback = defaultLocale;
