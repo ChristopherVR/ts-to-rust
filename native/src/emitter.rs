@@ -9149,6 +9149,22 @@ impl<'m> Emitter<'m> {
                             .expect(element, "search value")?,
                         "|_, _| false",
                     ),
+                    // `(T | undefined)[]`: the value, `undefined` or `null` sought as held.
+                    _ if element.defined().is_some() => {
+                        let value = self
+                            .owned_value(needle, scope)?
+                            .expect(element, "search value")?;
+                        let same_nan = match element.defined() {
+                            Some(Scalar::F64) => {
+                                "|item: &::core::option::Option<f64>, needle: &::core::option::Option<f64>| item.is_some_and(f64::is_nan) && needle.is_some_and(f64::is_nan)"
+                            }
+                            Some(inner) if inner.defined() == Some(Scalar::F64) => {
+                                "|item: &::core::option::Option<::core::option::Option<f64>>, needle: &::core::option::Option<::core::option::Option<f64>>| item.flatten().is_some_and(f64::is_nan) && needle.flatten().is_some_and(f64::is_nan)"
+                            }
+                            _ => "|_, _| false",
+                        };
+                        (value, same_nan)
+                    }
                     _ => {
                         return invalid(format!(
                             "{op} searches arrays of numbers, strings, booleans or symbols"

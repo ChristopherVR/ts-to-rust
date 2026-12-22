@@ -8154,7 +8154,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       });
       if (index.type === 'symbol' && mapOf(input.type)?.[0] === 'symbol' && symbolDictionary(node.expression)) {
         const value = mapOf(input.type)[1];
-        return presentRead(node, node.expression, { type: definedOf(value) ? value : optionalOf(value),
+        return presentRead(node, node.expression, { type: definedOf(value) || nullishOf(value) ? value : optionalOf(value),
           ir: { kind: 'mapget', input: input.ir, key: index.ir } });
       }
       if (tupleOf(input.type)) {
@@ -12286,7 +12286,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const input = readShared(definedReceiver(expression(target.expression, locals), target.expression), target.expression);
         const k = coerce(expression(node.arguments[0], locals), key, node.arguments[0]);
         if (name === 'has') return { type: 'bool', ir: { kind: 'maphas', input: input.ir, key: k } };
-        return { type: definedOf(value) ? value : optionalOf(value), ir: { kind: 'mapget', input: input.ir, key: k } };
+        return { type: definedOf(value) || nullishOf(value) ? value : optionalOf(value), ir: { kind: 'mapget', input: input.ir, key: k } };
       }
       case 'delete': {
         // The result is used: only where nothing else can observe the collection meanwhile.
@@ -15038,10 +15038,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return sorted ? { type: found.type, ir: { kind: 'bind', name: held.ir.name, value: input.ir, then: found.ir } } : found;
       }
       const element = elementOf(input.type);
-      if (!collectionKeys.has(element) && element !== 'bigint' && !funcOf(element)) {
+      // `(T | undefined)[]` and `(T | null)[]` search for the value or the empty one held.
+      const held = element && (definedOf(element) ?? nullishOf(element)
+        ?? (element === 'optionalnumber' ? 'f64' : element === 'optionaltext' ? 'text' : undefined));
+      if (!collectionKeys.has(held ?? element) && element !== 'bigint' && !funcOf(element)) {
         fail(node, name + ' searches arrays of numbers, strings, booleans, bigints, symbols or functions');
       }
       let needle = expression(node.arguments[0], locals);
+      if (held && needle.type !== element) needle = { type: element, ir: coerce(needle, element, node.arguments[0]) };
       if (funcOf(element)) {
         // A function is found by its identity, as `===` compares it.
         functionComparisons.push(node);
@@ -18472,6 +18476,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     if (value.type === 'text') return value.ir;
+    // A shared array, which the string holds no handle of, converts as a copy of its elements.
+    if (node && sharedCollections.size && sharedCollectionOf(definedOf(value.type) ?? value.type)) {
+      const info = sharedCollectionOf(definedOf(value.type) ?? value.type);
+      if (elementOf(info.sharedCollection) && !definedOf(value.type)) value = readShared(value, node);
+      else if (elementOf(info.sharedCollection)) {
+        const name = '__tsr_chain' + chainCount++;
+        const then = toText({ type: definedOf(value.type), ir: { kind: 'variable', name } }, node);
+        const declared = checker.getTypeAtLocation(node);
+        empty ??= (declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null)
+          ? 'null' : 'undefined';
+        return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then },
+          right: { kind: 'textliteral', units: Array.from(empty, char => char.charCodeAt(0)) } };
+      }
+    }
     // A view of a shared buffer converts as a copy of its elements (see `views.snapshot`).
     if (viewKindOf(value.type) && node) {
       const copied = views.snapshot(value, node);
