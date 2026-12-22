@@ -67,6 +67,13 @@ impl Emitter<'_> {
                 "    // @uncaught-data-end\n",
             );
         }
+        // The program lists the own properties of the objects it throws.
+        if let Some(view) = self.emitted_globals.get("__tsr_caught_view") {
+            source = source.replace(
+                "        // @caught-view\n        Value::Undefined\n",
+                &format!("        super::{view}(_reason.clone())\n"),
+            );
+        }
         // Only loose comparisons need the bigint runtime for caught bigint reasons.
         if self.output.borrow().contains(".loose_equals(") {
             source.push_str(include_str!("../dyn_equality.rs"));

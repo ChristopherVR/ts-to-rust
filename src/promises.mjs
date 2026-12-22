@@ -654,7 +654,8 @@ export function createPromiseLowering(ctx) {
       } else {
         const lowered = ctx.expression(errsNode, locals);
         if (lowered.type !== 'array<error>') fail(args[0], 'AggregateError errors must be an array of errors');
-        errorsIr = lowered.ir;
+        // The constructor makes its own array of the elements.
+        errorsIr = { kind: 'arrayconcat', type: 'array<error>', parts: [lowered.ir] };
       }
       const message = args.length >= 2 && !ctx.isUndefined(args[1])
         ? ctx.expression(args[1], locals)

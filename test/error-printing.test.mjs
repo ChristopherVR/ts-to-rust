@@ -222,16 +222,6 @@ export function arrays(): string {
 }
 `, ['arrays', 'stack']));
 
-test('keeping a caught value as unknown is refused where thrown objects have fields', t => rejects(t, [
-  ['an error class with a field', `
-class Coded extends Error { status = 1; }
-export function f(): string {
-  const list: unknown[] = [];
-  try { throw new Coded('x'); } catch (e) { list.push(e); }
-  return JSON.stringify(list);
-}`, /classes with their own properties/u],
-]));
-
 test('the errors of a caught AggregateError', t => comparePrinted(t, `
 export async function print(): Promise<void> {
   await Promise.any([Promise.reject(new Error('a')), Promise.reject(new TypeError('b'))])

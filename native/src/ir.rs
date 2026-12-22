@@ -377,6 +377,9 @@ pub(crate) struct Class {
     /// The root of the `Error` hierarchy: its `name` and `message` fields describe a throw.
     #[serde(default)]
     pub error: bool,
+    /// Its objects have members a dynamic value of a caught one does not give.
+    #[serde(default)]
+    pub members: bool,
     /// The fields this class declares (names are unique within the hierarchy).
     pub fields: Vec<Field>,
 }

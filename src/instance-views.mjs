@@ -52,8 +52,12 @@ export function createInstanceViews(ctx) {
     return root && info.root === root ? ctx.errorOwnFields(info, node, own) : ctx.ownFields(info);
   }
 
-  const presenceTest = (field, object) => field.presence
-    && { kind: 'load', target: { kind: 'field', object, field: field.presence.ir } };
+  const presenceTest = (field, object) => {
+    if (!field.presence) return undefined;
+    const read = { kind: 'load', target: { kind: 'field', object, field: field.presence.ir } };
+    // (A `bool` field records it, or an optional field holds the value.)
+    return field.presence.type === 'bool' ? read : { kind: 'isundefined', value: read, negate: true };
+  };
 
   const invoke = (name, value) => ({ kind: 'call', name, args: [value] });
 
@@ -113,6 +117,30 @@ export function createInstanceViews(ctx) {
     const stated = checker.getTypeAtLocation(node);
     if (stated.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || ctx.valueType(stated) !== 'error') return value;
     return { type: 'error', ir: held };
+  }
+
+  // `key in value` of a class instance: its own properties (declared fields are defined even
+  // while undefined), its methods and accessors, and `Object.prototype`'s members.
+  const INHERITED = ['constructor', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable', 'toString', 'toLocaleString',
+    'valueOf', '__proto__', '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__'];
+  function has(node, key, object) {
+    if (key.type !== 'text') return undefined;
+    const classes = variants(object.type, checker.getTypeAtLocation(node.right));
+    if (!classes) return undefined;
+    const name = helper(`in:${classes.map(info => info.name)}`, { kind: 'in', classes, errors: false, node });
+    // (The key is read before the object.)
+    return { type: 'bool', ir: { kind: 'call', name, args: [object.ir, key.ir] } };
+  }
+
+  function inherited(info) {
+    const names = new Set(INHERITED);
+    for (let current = info; current && current !== ctx.errorRoot(); current = current.base) {
+      for (const [name, member] of current.members) {
+        if (member.kind !== 'field' && !name.startsWith('#') && !name.startsWith('@@')) names.add(name);
+      }
+    }
+    if (ctx.errorRoot() && info.root === ctx.errorRoot()) for (const name of ['name', 'message']) names.add(name);
+    return names;
   }
 
   function errorClasses() {
@@ -227,12 +255,15 @@ export function createInstanceViews(ctx) {
   }
 
   function keysOf(info, object, node) {
-    const list = fields(info, node, false).filter(field => !field.hidden);
-    const array = items => ({ kind: 'arrayliteral', type: 'array<text>', items: items.map(field => textUnits(field.key)) });
-    const conditional = list.find(field => field.presence);
-    if (!conditional) return array(list);
-    return { kind: 'conditional', test: presenceTest(conditional, object), yes: array(list),
-      no: array(list.filter(field => field !== conditional)) };
+    // A property only some objects have: one list with it, one without.
+    const split = list => {
+      const conditional = list.find(field => field.presence);
+      if (!conditional) return { kind: 'arrayliteral', type: 'array<text>', items: list.map(field => textUnits(field.key)) };
+      return { kind: 'conditional', test: presenceTest(conditional, object),
+        yes: split(list.map(field => field === conditional ? { ...field, presence: undefined } : field)),
+        no: split(list.filter(field => field !== conditional)) };
+    };
+    return split(fields(info, node, false).filter(field => !field.hidden));
   }
 
   function valuesOf(info, object, node) {
@@ -255,12 +286,21 @@ export function createInstanceViews(ctx) {
     return list.length ? list.map(equals).reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) : FALSE;
   }
 
+  function inOf(info, object, node) {
+    const key = { kind: 'variable', name: 'key' };
+    const own = hasOf(info, object, node);
+    const found = [...inherited(info)].map(name => ({ kind: 'binary', op: '===', left: key, right: textUnits(name) }))
+      .reduce((left, right) => ({ kind: 'binary', op: '||', left, right }));
+    return own === FALSE ? found : { kind: 'binary', op: '||', left: own, right: found };
+  }
+
   function emitHelper(found) {
     const { name, kind, classes, errors, node } = found;
-    const body = kind === 'json' || kind === 'jsonerror' ? jsonText : kind === 'keys' ? keysOf : kind === 'has' ? hasOf : valuesOf;
+    const body = kind === 'json' || kind === 'jsonerror' ? jsonText : kind === 'keys' ? keysOf : kind === 'has' ? hasOf
+      : kind === 'in' ? inOf : valuesOf;
     const statements = [];
     const params = [{ name: 'value', type: errors ? 'error' : `class<${classes[0].root.name}>` }];
-    if (kind === 'has') params.push({ name: 'key', type: 'text' });
+    if (kind === 'has' || kind === 'in') params.push({ name: 'key', type: 'text' });
     const test = info => errors ? { kind: 'caughtis', name: 'value', class: info.name }
       : { kind: 'instanceof', value: self, class: info.name };
     const object = info => errors ? { kind: 'caughtobject', name: 'value', type: ctx.classType(info) } : self;
@@ -272,7 +312,7 @@ export function createInstanceViews(ctx) {
         : { kind: 'if', test: test(info), yes: [statement] });
     }
     let result = kind === 'json' ? 'text' : kind === 'jsonerror' ? 'optionaltext' : kind === 'keys' ? 'array<text>'
-      : kind === 'has' ? 'bool' : 'dyn';
+      : kind === 'has' || kind === 'in' ? 'bool' : 'dyn';
     if (errors) {
       // Any other reason reads as an Error does.
       const data = { kind: 'errorpart', value: self, part: 'data' };
@@ -284,9 +324,52 @@ export function createInstanceViews(ctx) {
     ctx.emitFunction(name, params, result, statements);
   }
 
+  // Whether the own properties of an object of `info` can be listed for its dynamic value:
+  // primitives and copies nothing can tell apart, with no `toJSON` to call in their place.
+  function listable(info, node) {
+    if (toJson(info) || info.index) return false;
+    try {
+      return fields(info, node, false).every(field => field.hidden || ctx.unboxable(field.type));
+    } catch (error) {
+      // (A conversion diagnostic: a constructor whose properties are not known.)
+      if (!(error instanceof Error) || Object.keys(error).length) throw error;
+      return false;
+    }
+  }
+
+  // The own enumerable properties of the object a caught value holds, which the dynamic runtime
+  // reads for an `unknown` value of it; `undefined` where they cannot be listed.
+  let viewed = false;
+  function caughtView() {
+    if (viewed || !ctx.dataReasons()) return false;
+    const classes = ctx.thrownClasses();
+    if (!classes.some(info => ctx.ownMembers(info))) return false;
+    viewed = true;
+    const node = ctx.source();
+    const value = { kind: 'variable', name: 'value' };
+    const undefinedValue = { kind: 'dyn', op: 'undefined', args: [] };
+    // The object of own properties; in an array where the class also has methods or accessors,
+    // so that a name it does not hold need not be `undefined`.
+    const view = info => {
+      if (!listable(info, node)) return undefinedValue;
+      const own = ctx.instanceSnapshot(info, { kind: 'caughtobject', name: value.name, type: ctx.classType(info) }, node).ir;
+      for (let current = info; current && current !== ctx.errorRoot(); current = current.base) {
+        if ([...current.members].some(([name, member]) => member.kind !== 'field' && member.kind !== 'static' && !name.startsWith('#'))) {
+          return { kind: 'dyn', op: 'array', args: [own] };
+        }
+      }
+      return own;
+    };
+    const statements = classes.map(info => ({ kind: 'if', test: { kind: 'caughtis', name: 'value', class: info.name },
+      yes: [{ kind: 'return', value: view(info) }] }));
+    statements.push({ kind: 'return', value: undefinedValue });
+    ctx.emitFunction('__tsr_caught_view', [{ name: value.name, type: 'error' }], 'dyn', statements);
+    return true;
+  }
+
   // Emits the functions the lowering asked for (and those they ask for in turn).
   function emit() {
-    let any = false;
+    let any = caughtView();
     for (let pending = [...helpers.values()].filter(found => !found.emitted); pending.length;
       pending = [...helpers.values()].filter(found => !found.emitted)) {
       for (const found of pending) {
@@ -297,5 +380,5 @@ export function createInstanceViews(ctx) {
     return any;
   }
 
-  return { call, asError, jsonShape, emit };
+  return { call, has, asError, jsonShape, emit };
 }

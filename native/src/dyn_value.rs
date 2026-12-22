@@ -515,12 +515,45 @@ pub mod __tsr_dyn {
 
     /// The own enumerable properties of a caught error (Node.js's `code`, `errno`, ...).
     /// (Then the properties the program added; setting one it has keeps its place.)
-    fn reason_properties(reason: &Thrown) -> Vec<(Vec<u16>, Value)> {
-        if reason.reason().is_some() {
-            return Vec::new();
+    /// The own enumerable properties of the object of a class a caught value holds: an object,
+    /// in an array where its class also has methods or accessors; `undefined` where the program
+    /// cannot list them.
+    fn caught_view(_reason: &Thrown) -> Value {
+        // @caught-view
+        Value::Undefined
+    }
+
+    /// The properties `caught_view` gives, and whether no other name is on the prototype.
+    fn viewed(reason: &Thrown) -> Option<(Value, bool)> {
+        match caught_view(reason) {
+            view @ Value::Object(_) => Some((view, true)),
+            Value::Array(items) => Some((read(&items.slots).first()?.clone()?, false)),
+            _ => None,
         }
-        let mut properties: Vec<(Vec<u16>, Value)> =
-            reason.own_properties().iter().map(|(key, value)| (units(key), reason_property(value))).collect();
+    }
+
+    /// The own property `key` of a viewed object: `Some(None)` where reading it gives what an
+    /// object without it gives, `None` where the view cannot tell.
+    fn view_property(reason: &Thrown, key: &[u16]) -> Option<Option<Value>> {
+        let (Value::Object(object), complete) = viewed(reason)? else { return None };
+        match read(&object).get(key) {
+            Some(value) => Some(Some(value.clone())),
+            None => complete.then_some(None),
+        }
+    }
+
+    fn reason_properties(reason: &Thrown) -> Vec<(Vec<u16>, Value)> {
+        let mut properties: Vec<(Vec<u16>, Value)> = if reason.is_opaque() {
+            let Some((Value::Object(object), _)) = viewed(reason) else {
+                panic!("listing the properties of a caught object of this class as unknown is unsupported; narrow it with instanceof first");
+            };
+            let object = read(&object);
+            object.order().into_iter().map(|at| (object.keys[at].clone(), object.values[at].clone())).collect()
+        } else if reason.reason().is_some() {
+            return Vec::new();
+        } else {
+            reason.own_properties().iter().map(|(key, value)| (units(key), reason_property(value))).collect()
+        };
         for (key, value) in added(reason) {
             // An assigned `message` keeps the enumerability of the one the constructor defined.
             // Without one it defines none, and the assignment makes an enumerable property.
@@ -884,6 +917,19 @@ pub mod __tsr_dyn {
                     if let Some(read) = FOREIGN.get().and_then(|foreign| (foreign.get)(reason, key)) {
                         return read;
                     }
+                    // An object of a class: an Error's `name`, `message` and `cause`, and its own
+                    // properties. Another name may be a method or getter.
+                    if reason.is_opaque()
+                        && !(reason.reason().is_none()
+                            && (is(key, "name") || is(key, "message") || is(key, "cause") && reason.cause.is_some()))
+                    {
+                        match view_property(reason, key) {
+                            Some(Some(value)) => return Ok(value),
+                            // (Then read as of any object without the property.)
+                            Some(None) => {}
+                            None => unsupported("reading the property of a caught object of a class as unknown (narrow it with instanceof):", key),
+                        }
+                    }
                     if reason.reason().is_none() {
                         if is(key, "message") { return Ok(Self::Text(reason.message())); }
                         if is(key, "name") { return Ok(Self::Text(reason.name())); }
@@ -1082,6 +1128,16 @@ pub mod __tsr_dyn {
             }
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
+                Self::Reason(reason) if reason.is_opaque() => {
+                    if reason.reason().is_none() && (is(key, "name") || is(key, "message") || is(key, "stack")) {
+                        true
+                    } else {
+                        match view_property(reason, key) {
+                            Some(found) => found.is_some(),
+                            None => unsupported("testing for the property of a caught object of a class:", key),
+                        }
+                    }
+                }
                 Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
                     || constructor_property(reason, key)
                     || is(key, "code") && reason.is_dom_exception() || reason.own_property(key).is_some()
@@ -1117,6 +1173,14 @@ pub mod __tsr_dyn {
                     }
                 }
                 Self::Text(text) => self.text_own(text, key),
+                Self::Reason(reason) if reason.is_opaque() => {
+                    let Some((Value::Object(object), _)) = viewed(reason) else {
+                        unsupported("testing for the property of a caught object of a class:", key);
+                    };
+                    read(&object).get(key).is_some()
+                        || reason.reason().is_none() && (is(key, "stack") || constructor_property(reason, key)
+                            || is(key, "message") && reason.has_own_message() || added_property(reason, key).is_some())
+                }
                 Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack") || constructor_property(reason, key)
                     || is(key, "message") && !reason.is_dom_exception() && reason.has_own_message()
                     || reason.own_property(key).is_some() || added_property(reason, key).is_some()),
@@ -1560,6 +1624,9 @@ pub mod __tsr_dyn {
         fn primitive_text(&self) -> Vec<u16> {
             match self {
                 Self::Undefined => units("undefined"),
+                Self::Reason(reason) if reason.is_opaque() && reason.reason().is_some() => {
+                    panic!("String() of a caught object of a class as unknown is unsupported; narrow it with instanceof first")
+                }
                 Self::Reason(reason) => reason.to_text(),
                 Self::Null => units("null"),
                 Self::Bool(value) => units(if *value { "true" } else { "false" }),
