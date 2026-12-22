@@ -4,6 +4,7 @@ mod bigints;
 mod buffers;
 mod classes;
 mod dynamic;
+mod dynamic_host;
 mod error_inspect;
 mod errors;
 mod generators;
@@ -12,6 +13,7 @@ mod inspect;
 mod integers;
 pub(crate) mod interop;
 mod json;
+mod json_instance;
 mod keys;
 mod lints;
 mod load;
@@ -175,6 +177,8 @@ pub(crate) struct Emitter<'m> {
     function_identities: RefCell<Vec<String>>,
     /// The functions making dynamic objects of records, by their json table entry.
     box_functions: RefCell<std::collections::BTreeMap<usize, String>>,
+    /// The Rust types of the objects dynamic values may hold.
+    host_types: std::collections::BTreeSet<String>,
     /// The records and class hierarchies `util.inspect` shows, and the functions generated
     /// for them.
     inspect_shapes: &'m [crate::ir::InspectShape],
@@ -563,6 +567,7 @@ impl<'m> Emitter<'m> {
             json_functions: RefCell::default(),
             function_identities: RefCell::default(),
             box_functions: RefCell::default(),
+            host_types: std::collections::BTreeSet::new(),
             inspect_shapes: &module.inspect,
             inspect_functions: RefCell::default(),
             shows_added: std::cell::Cell::default(),
@@ -649,6 +654,11 @@ impl<'m> Emitter<'m> {
             capture_buffers: RefCell::default(),
             entry_read: std::cell::Cell::new(None),
         };
+        emitter.host_types = module
+            .hosts
+            .iter()
+            .map(|host| host.ty.to_string())
+            .collect();
         for record in &module.records {
             emitter.record(&record.name, &mut Vec::new())?;
         }
@@ -657,6 +667,7 @@ impl<'m> Emitter<'m> {
             emitter.item(item)?;
         }
         emitter.namespace_enum(module)?;
+        emitter.host_objects(&module.hosts)?;
         for function in emitter.json_functions.borrow().values() {
             emitter.output.borrow_mut().push_str(function);
         }
@@ -4164,6 +4175,16 @@ impl<'m> Emitter<'m> {
                     format!("let mut {out}: {array} = ::std::vec::Vec::new();"),
                     array,
                     Box::new(move |value: &str, _: &str| format!("{out}.push({value});")),
+                )
+            }
+            CallbackOp::FlatMap if result == Scalar::dynamic() => {
+                let array = Scalar::array(result).expect("an array of dynamic values");
+                (
+                    format!("let mut {out}: {array} = ::std::vec::Vec::new();"),
+                    array,
+                    Box::new(move |value: &str, _: &str| {
+                        format!("({value}).flatten_into(&mut {out});")
+                    }),
                 )
             }
             CallbackOp::FlatMap => {
@@ -13036,6 +13057,8 @@ pub mod __tsr_error {
         ::core::sync::atomic::AtomicBool,
         /// A thrown object with members a dynamic value of it does not give.
         ::core::sync::atomic::AtomicBool,
+        /// The address of the object of a class extending `Error`, or 0.
+        ::core::sync::atomic::AtomicUsize,
     );
 
     /// The frame `error.stack` shows where Node.js lists the frames of the running program.
@@ -13172,7 +13195,9 @@ pub mod __tsr_error {
             match (self.reason(), other.reason()) {
                 (Some(Primitive::BigInt), Some(Primitive::BigInt)) | (Some(Primitive::String), Some(Primitive::String)) => self.message == other.message,
                 (Some(a), Some(b)) => a == b,
-                (None, None) => ::std::sync::Arc::ptr_eq(&self.identity, &other.identity),
+                (None, None) => {
+                    ::std::sync::Arc::ptr_eq(&self.identity, &other.identity) || self.object_address() != 0 && self.object_address() == other.object_address()
+                }
                 _ => false,
             }
         }
@@ -13216,6 +13241,17 @@ pub mod __tsr_error {
         pub fn opaque(self) -> Self {
             self.identity.3.store(true, ::core::sync::atomic::Ordering::Relaxed);
             self
+        }
+
+        /// The object of the program this is, by its address: each use of the object makes an
+        /// error of its own.
+        pub fn at(self, address: usize) -> Self {
+            self.identity.4.store(address, ::core::sync::atomic::Ordering::Relaxed);
+            self
+        }
+
+        fn object_address(&self) -> usize {
+            self.identity.4.load(::core::sync::atomic::Ordering::Relaxed)
         }
 
         pub fn is_opaque(&self) -> bool {

@@ -38,11 +38,24 @@ A lock is held only while a field is read, written or changed in place: argument
 - `x.constructor.name` and `x.constructor === C` (or `!==`, or compared with another object's `constructor`) of class instances: the object's own class, as in JavaScript.
 - Classes imported as types only (`import type { C }`): the class's module is compiled with the program, since its instances' methods and accessors live there.
 - `this` in methods, accessors, constructors and arrow functions inside them.
+- `JSON.stringify`, `Object.keys`, `Object.values`, `Object.entries` and `'key' in object` of class instances (see [Own properties](#own-properties)).
 - `object.n++` (and `--`, prefix or postfix) of a number field as a value.
 - Fields holding function values (owned function values, see [functions](functions.md#owned-function-values)): called directly, after a test (`b.onClick ? b.onClick() : x`, `if (b.onClick) b.onClick()`) or with `?.()`, and holding a module function that changes an array, dictionary, `Map` or `Set` parameter in place (`step: Step = push`), which callers lend their collection to as for function-typed parameters. A closure that changes a parameter in place, and function types taking functions, fail at conversion.
 - `new C(args)`.
 - One numeric index signature `[index: number]: T | undefined` per hierarchy, stored as a dictionary keyed by the index converted to a property name, read and written with `object[i]`; `delete list[i]` removes the key.
 - Interface members declared as methods, implemented by a class instance (`implements` or structurally), when an instance is passed, stored or returned as the interface: a record whose function values call the instance's methods, sharing the instance. Any expression of the class works: a name is captured as is, and another value (`new Square(2)`, a call's result) is evaluated once and passed to a generated helper that builds the record. See [owned function values](functions.md#owned-function-values).
+
+## Own properties
+
+An object's own properties are the fields its class and base classes declare, in the order JavaScript defines them: each class's parameter properties, then its declared fields, base classes first. `private` and `protected` fields are ordinary properties; `#private` fields, methods, accessors and static members are not.
+
+- `JSON.stringify` writes them, leaving out functions, symbols and `undefined`, for the object's class at run time. A class with a `toJSON` method is written as what the method returns. A structure holding itself throws V8's `TypeError`.
+- `Object.keys`, `Object.values` and `Object.entries` list every declared field, also one holding `undefined`. TypeScript types the values of a class instance `any`: they are the fields' own types, or a union of them.
+- `{ ...object }` copies these properties into a record, sharing the object's collections. It fails at conversion where the record's type leaves one out (a `private` or `protected` field that no later property replaces), and where the classes of a hierarchy have different fields. A getter is not copied.
+- `'key' in object` with a literal key finds fields, methods, accessors and the names every object inherits from `Object.prototype`.
+- An `Error` subclass lists what Node.js lists: its fields, and `name` or `message` where a constructor assigns one (`message` given to `super` is not enumerable).
+
+Fail at conversion: these operations on a class with an index signature, a computed field name, or objects that stand for classes; a `toJSON` that takes a parameter, is not a method, may return `undefined`, `null`, a `Date` or a class instance, or assigns a property or changes a collection it did not make (the value being written could change under it); `toJSON` that can throw; and `Object.values` or `entries` where a field holds an array, `Map`, `Set`, dictionary or function, which the list would have to share.
 
 ## Generic classes
 
@@ -78,7 +91,7 @@ A constructor whose `this` escapes before every field is assigned (xmldom's `Doc
 
 An indexed assignment to an instance field such as `this.cells[i] = value` can replace or append a number, boolean or string. As with local arrays, use an existing index or the current length. Writes in a caught block and writes whose operands could replace the array are unsupported.
 
-Reading an array, dictionary, Map or Set held in a field copies it, so a read that the surrounding statement (a whole `for...of`, or a callback) may change in place, and storing or returning such a read (JavaScript would share it), fail at conversion. A read consumed at once by an element read or by `join`, `slice`, `indexOf`, `lastIndexOf`, `includes` or `at` only needs its index or arguments not to change the field. `size`, `length`, and a Map's or Set's `get` and `has` copy nothing: the key is evaluated first, then the lookup runs on the stored collection under the object's lock (no program code runs while it is held), so `this.counts.get(word)` in a hot loop costs a hash lookup, not a copy of the map.
+Reading an array, dictionary, Map or Set held in a field copies it. Where that copy could be observed (the surrounding statement, a whole `for...of` or a callback, may change the field in place, or the read is stored or returned), the program holds collections of that kind as [shared handles](sharing.md) instead, which loops and callback methods read live; a read that still cannot be reproduced fails at conversion. A read consumed at once by an element read or by `join`, `slice`, `indexOf`, `lastIndexOf`, `includes` or `at` only needs its index or arguments not to change the field. `size`, `length`, and a Map's or Set's `get` and `has` copy nothing: the key is evaluated first, then the lookup runs on the stored collection under the object's lock (no program code runs while it is held), so `this.counts.get(word)` in a hot loop costs a hash lookup, not a copy of the map.
 
 A method returning an array field (`guides(): string[] { return this.lines; }`) returns a copy when the sharing cannot be observed: the class is not exported and has no base or subclass, its instances are only receivers, arguments of compiled functions and `const` locals holding a `new` object (never stored, returned or aliased), and every call is the last use of such a local in its function, outside closures and outside any loop that does not also create it.
 

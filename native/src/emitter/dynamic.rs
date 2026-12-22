@@ -25,6 +25,13 @@ pub(super) fn throws(op: DynOp) -> bool {
             | D::CallMissing
             | D::Keys
             | D::Iterate
+            | D::ExpectArray
+            | D::ExpectText
+            | D::ExpectNumber
+            | D::ExpectSequence
+            | D::Add
+            | D::Compare
+            | D::Numeric
             | D::LooseEquals
             | D::Fill
             | D::CopyWithin
@@ -162,6 +169,8 @@ impl Emitter<'_> {
             D::Array | D::Object => 0..=usize::MAX,
             D::Concat => 1..=usize::MAX,
             D::Box | D::Join => 1..=2,
+            D::IsHost | D::Numeric => 1..=1,
+            D::Add | D::Compare => 2..=2,
             D::IndexOf | D::LastIndexOf | D::Includes => 2..=3,
             D::Slice => 1..=3,
             D::Parse => 1..=2,
@@ -240,6 +249,17 @@ impl Emitter<'_> {
                 };
                 let rendered = self.dyn_value(&args[0], scope)?;
                 (target, self.unboxed(&rendered, target, null)?)
+            }
+            // `value instanceof Date`, `Map`, `Set` or a class of the hierarchy `type`.
+            D::IsHost => {
+                let test = match (name, ty) {
+                    (Some(constructor), _) => format!("{}.is_host({constructor:?})", receiver()?),
+                    (None, Some(held)) => {
+                        format!("{}.host_object::<{held}>().is_some()", receiver()?)
+                    }
+                    (None, None) => return invalid("ishost needs a type or a name"),
+                };
+                (Scalar::Bool, test)
             }
             D::Undefined => (value, format!("{module}::Value::Undefined")),
             D::Null => (value, format!("{module}::Value::Null")),
@@ -419,6 +439,49 @@ impl Emitter<'_> {
                     value,
                     format!("{target}.concat(::std::vec![{}])", items.join(", ")),
                 )
+            }
+            D::ExpectArray | D::ExpectText | D::ExpectNumber | D::ExpectSequence => {
+                let Some(name) = name else {
+                    return invalid("a method test needs the method's name");
+                };
+                let (method, callee) = match name.split_once('\n') {
+                    Some((method, callee)) => (method, Some(callee)),
+                    None => (name, None),
+                };
+                let (kind, result) = match op {
+                    D::ExpectArray => ("array", value),
+                    D::ExpectSequence => ("sequence", value),
+                    D::ExpectText => ("text", Scalar::Text),
+                    _ => ("number", Scalar::F64),
+                };
+                let call = self.dyn_throwing(
+                    format!(
+                        "{}.expect_{kind}({method:?}, {})",
+                        receiver()?,
+                        Self::callee_text(callee)
+                    ),
+                    propagate,
+                );
+                (result, call)
+            }
+            D::Add => {
+                let target = receiver()?;
+                let other = self.dyn_value(&args[1], scope)?;
+                let call = format!("{target}.add(&{other})");
+                (value, self.dyn_throwing(call, propagate))
+            }
+            D::Compare => {
+                let Some(name) = name else {
+                    return invalid("a comparison needs its operator");
+                };
+                let target = receiver()?;
+                let other = self.dyn_value(&args[1], scope)?;
+                let call = format!("{target}.compare(&{other}, {name:?})");
+                (Scalar::Bool, self.dyn_throwing(call, propagate))
+            }
+            D::Numeric => {
+                let call = format!("{}.numeric()", receiver()?);
+                (Scalar::F64, self.dyn_throwing(call, propagate))
             }
             D::Snapshot | D::Iterate => {
                 let target = receiver()?;
@@ -759,6 +822,13 @@ impl Emitter<'_> {
             _ if ty == Scalar::unit() => {
                 format!("{{ let _: () = {value}; {module}::Value::{empty} }}")
             }
+            // The object itself (see `host_objects`).
+            _ if ty == Scalar::date() || ty.class_name().is_some() => {
+                if !self.host_types.contains(&ty.to_string()) {
+                    return invalid(format!("a {ty} value cannot become a dynamic value"));
+                }
+                format!("{module}::Value::Host(::std::sync::Arc::new({value}))")
+            }
             _ => {
                 let item = format!("__tsr_box_{depth}");
                 if let Some(inner_ty) = ty.defined() {
@@ -931,6 +1001,9 @@ impl Emitter<'_> {
             Scalar::F64 => format!("{value}.as_number()"),
             Scalar::Bool => format!("{value}.as_bool()"),
             Scalar::Text => format!("{value}.as_text()"),
+            _ if ty == Scalar::date() || ty.class_name().is_some() => {
+                format!("{value}.as_host::<{ty}>()")
+            }
             _ if ty == Scalar::unit() => format!("{{ let _ = {value}; }}"),
             _ => {
                 if let Some(inner) = ty.defined() {

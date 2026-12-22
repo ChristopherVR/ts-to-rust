@@ -34,7 +34,7 @@ The record of the narrower type then carries the property as a further optional 
 
 ### Optional fields and spreads
 
-A spread skips a missing field and copies an explicit `undefined`. The compiler checks how each field is initialized across modules, package units and module constants. If a program needs to distinguish the two states, the generated Rust record carries a boolean alongside the optional value. This also works across packages with different `exactOptionalPropertyTypes` settings.
+A spread skips a missing field and copies an explicit `undefined`. The compiler checks how each field is initialized across modules, package units and module constants. If a program needs to distinguish the two states, the generated Rust record carries a boolean alongside the optional value. This also works across packages with different `exactOptionalPropertyTypes` settings. The source is a side-effect-free read, or any expression when it is the literal's first property. A field that a later property of the literal replaces is not copied, so the replacement may have another type (`{ ...state, seen: [...state.seen] }` turns a Map field into an array of entries).
 
 ```ts
 type Options = { count?: number | undefined };
@@ -165,4 +165,4 @@ export function lookup(useTag: boolean): string {
 
 **Symbol lifetime differs from object lifetime.** Compiled code keeps symbol IDs valid for the entire program. A symbol reference continues to return the symbol across jobs. Entries keyed by symbols keep their values until deletion or until the collection is dropped. A registry never schedules cleanup for a symbol target, so its held value remains until unregistration or until the registry is dropped. Node may collect fresh symbols once they become unreachable.
 
-Unsupported cases include a `WeakRef<object>` (`deref()` would have no concrete type), tuples and unions of unrelated object types as keys, held values that are collections, symbol keys built from entries that are not an array literal, and `register` used as a value.
+Unsupported cases include a `WeakRef<object>` (`deref()` would have no concrete type), tuples and unions of unrelated object types as keys, held values that are typed arrays (other collections a registry holds become [shared](sharing.md)), symbol keys built from entries that are not an array literal, and `register` used as a value.

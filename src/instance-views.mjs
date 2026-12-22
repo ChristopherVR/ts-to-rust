@@ -81,6 +81,8 @@ export function createInstanceViews(ctx) {
     if (stated.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return undefined;
     const compiled = ctx.valueType(stated);
     if (compiled !== 'error' && !(classOf(compiled) && ctx.classInstance(checker.getNonNullableType(stated)))) return undefined;
+    // (Objects of other classes are listed with their static types: src/instance-properties.mjs.)
+    if (compiled !== 'error' && classOf(compiled) !== ctx.errorRoot()?.name && method !== 'hasOwn') return undefined;
     if (compiled === 'error' && !errorClasses().length) {
       // A built-in Error: the dynamic value it reads as has its own properties.
       const value = ctx.expression(args[0], locals);
@@ -169,7 +171,7 @@ export function createInstanceViews(ctx) {
     if (!list) return undefined;
     for (const info of list) cycle(info, new Set(), node);
     const name = helper(`json:${irType}:${list.map(info => info.name)}`, { kind: 'json', classes: list, errors: false, node });
-    return { t: 'instance', helper: name };
+    return { t: 'viewed', helper: name };
   }
 
   // JSON.stringify throws a TypeError for an object that holds itself; the generated writer

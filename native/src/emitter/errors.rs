@@ -1058,6 +1058,8 @@ impl Emitter<'_> {
                             .is_some_and(|root| root.error);
                         let object = if error {
                             Self::caught_object(caught, &root)
+                        } else if self.data_reasons {
+                            format!("self::__tsr_dyn::reason_object::<{root}>(&{caught})")
                         } else {
                             format!("{caught}.instance_object::<{root}>()")
                         };
@@ -1097,6 +1099,14 @@ impl Emitter<'_> {
                 };
                 let object = match self.classes.get(root.as_str()) {
                     Some(info) if info.error => Self::caught_object(caught, &root),
+                    Some(_) if self.data_reasons => {
+                        return Ok((
+                            *ty,
+                            format!(
+                                "self::__tsr_dyn::reason_object::<{root}>(&{caught}).expect(\"the caught error is an instance of the narrowed class\")"
+                            ),
+                        ));
+                    }
                     Some(_) => format!("{caught}.instance_object::<{root}>()"),
                     None => return invalid(format!("unknown class {root}")),
                 };

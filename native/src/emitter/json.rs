@@ -221,7 +221,7 @@ impl Emitter<'_> {
     }
 
     /// Whether a shape writes a dynamic value somewhere (through the records it names).
-    fn json_dynamic(&self, shape: &JsonShape, seen: &mut Vec<usize>) -> Result<bool> {
+    pub(super) fn json_dynamic(&self, shape: &JsonShape, seen: &mut Vec<usize>) -> Result<bool> {
         Ok(match shape {
             JsonShape::Dyn | JsonShape::Reason { .. } => true,
             JsonShape::Opt { v, .. }
@@ -252,15 +252,29 @@ impl Emitter<'_> {
                 };
                 self.json_dynamic(inner, seen)?
             }
+            JsonShape::Instance { classes, .. } => {
+                let mut any = false;
+                for class in classes {
+                    for field in &class.fields {
+                        any |= self.json_dynamic(&field.v, seen)?;
+                    }
+                    if let Some(method) = &class.to_json {
+                        any |= self.json_dynamic(&method.v, seen)?;
+                    }
+                }
+                any
+            }
             _ => false,
         })
     }
 
     /// Whether writing a shape may meet an object already being written: a record that may
     /// hold itself, through the records it names.
-    fn json_cyclic(&self, shape: &JsonShape, seen: &mut Vec<usize>) -> Result<bool> {
+    pub(super) fn json_cyclic(&self, shape: &JsonShape, seen: &mut Vec<usize>) -> Result<bool> {
         Ok(match shape {
-            JsonShape::Record { cyclic: true, .. } => true,
+            JsonShape::Record { cyclic: true, .. } | JsonShape::Instance { cyclic: true, .. } => {
+                true
+            }
             JsonShape::Opt { v, .. }
             | JsonShape::Array { v }
             | JsonShape::Dict { v }
@@ -289,12 +303,24 @@ impl Emitter<'_> {
                 };
                 self.json_cyclic(inner, seen)?
             }
+            JsonShape::Instance { classes, .. } => {
+                let mut any = false;
+                for class in classes {
+                    for field in &class.fields {
+                        any |= self.json_cyclic(&field.v, seen)?;
+                    }
+                    if let Some(method) = &class.to_json {
+                        any |= self.json_cyclic(&method.v, seen)?;
+                    }
+                }
+                any
+            }
             _ => false,
         })
     }
 
     /// The type a written value is borrowed as: slices for strings, arrays and typed arrays.
-    fn json_view(ty: Scalar) -> String {
+    pub(super) fn json_view(ty: Scalar) -> String {
         if ty == Scalar::Text {
             return String::from("[u16]");
         }
@@ -311,7 +337,7 @@ impl Emitter<'_> {
     }
 
     /// Statements writing `var` (a `&json_view(ty)`) into `out`.
-    fn json_write(
+    pub(super) fn json_write(
         &self,
         shape: &JsonShape,
         ty: Scalar,
@@ -393,6 +419,7 @@ impl Emitter<'_> {
                 }
                 code.push_str("} ");
             }
+            JsonShape::Null => code.push_str(&format!("let _ = {var}; {NULL} ")),
             JsonShape::Empty => {
                 code.push_str(&format!(
                     "let _ = {var}; out.extend_from_slice(&[123, 125]); "
@@ -447,6 +474,10 @@ impl Emitter<'_> {
             }
             JsonShape::Tuple { items } => {
                 let fields = self.json_fields(ty)?;
+                let cyclic = self.json_cyclic(shape, &mut Vec::new())?;
+                if cyclic {
+                    code.push_str("if let ::core::option::Option::Some(__tsr_json_open) = self::__tsr_object::JsonOpen::new(0, \"Array\") { ");
+                }
                 code.push_str("out.push(91); ");
                 for (index, item) in items.iter().enumerate() {
                     let Some((_, rust, field_ty)) =
@@ -457,6 +488,11 @@ impl Emitter<'_> {
                     if index > 0 {
                         code.push_str("out.push(44); ");
                     }
+                    if cyclic && self.json_cyclic(&item.v, &mut Vec::new())? {
+                        code.push_str(&format!(
+                            "self::__tsr_object::json_key(self::__tsr_object::JsonKey::Index({index})); "
+                        ));
+                    }
                     code.push_str(&format!(
                         "{{ let {next}: &{} = &{var}.{rust}; ",
                         Self::json_view(*field_ty)
@@ -465,8 +501,11 @@ impl Emitter<'_> {
                     code.push_str("} ");
                 }
                 code.push_str("out.push(93); ");
+                if cyclic {
+                    code.push_str("} ");
+                }
             }
-            JsonShape::Record { .. } => {
+            JsonShape::Record { .. } | JsonShape::Instance { .. } => {
                 return invalid("a JSON record shape must be named by the json table");
             }
             JsonShape::Ref { id } => {
@@ -480,7 +519,7 @@ impl Emitter<'_> {
                 // `undefined` in an array is written as null.
                 code.push_str(&format!("if !{var}.json_nested(out) {{ {NULL} }} "));
             }
-            JsonShape::Instance { helper } => {
+            JsonShape::Viewed { helper } => {
                 if !ty.is_class() {
                     return invalid("JSON instance shape over a value that is not a handle");
                 }
@@ -551,7 +590,7 @@ impl Emitter<'_> {
 
     /// An object member: skipped when its value is `undefined`, else a comma (unless first),
     /// the key (written by `key`) and the value.
-    fn json_member(
+    pub(super) fn json_member(
         &self,
         shape: &JsonShape,
         ty: Scalar,
@@ -614,13 +653,18 @@ impl Emitter<'_> {
         if self.json_functions.borrow().contains_key(&id) {
             return Ok(name);
         }
-        let Some(JsonShape::Record {
-            name: record,
-            fields: order,
-            cyclic,
-        }) = self.json_shapes.get(id)
-        else {
-            return invalid(format!("missing JSON record shape {id}"));
+        let (record, order, cyclic) = match self.json_shapes.get(id) {
+            Some(JsonShape::Record {
+                name,
+                fields,
+                cyclic,
+            }) => (name, fields, cyclic),
+            Some(JsonShape::Instance {
+                root,
+                classes,
+                cyclic,
+            }) => return self.json_instance_function(id, ty, root, classes, *cyclic),
+            _ => return invalid(format!("missing JSON record shape {id}")),
         };
         // An object with identity: its fields are read by their member names under its lock.
         let shared = ty.class_name().filter(|_| ty.record_name().is_none());
@@ -714,10 +758,13 @@ impl Emitter<'_> {
         if ranked {
             body.push_str("_ => ::core::unreachable!(), } } ");
         }
-        let open = if shared.is_some() && *cyclic {
+        // A record without identity on the way to a circle is named in the message.
+        let open = if !*cyclic {
+            ""
+        } else if shared.is_some() {
             "let ::core::option::Option::Some(__tsr_json_open) = self::__tsr_object::JsonOpen::new(__tsr_json_0.address(), \"Object\") else { return; }; "
         } else {
-            ""
+            "let ::core::option::Option::Some(__tsr_json_open) = self::__tsr_object::JsonOpen::new(0, \"Object\") else { return; }; "
         };
         let function = format!(
             "\nfn {name}(out: &mut ::std::vec::Vec<u16>, __tsr_json_0: &{ty}) {{\n    {open}out.push(123); {body}out.push(125);\n}}\n"
@@ -728,7 +775,7 @@ impl Emitter<'_> {
 }
 
 /// A JSON string literal of `text` (QuoteJSONString), as UTF-16 code units.
-fn json_quote_units(text: &str, out: &mut Vec<u16>) {
+pub(super) fn json_quote_units(text: &str, out: &mut Vec<u16>) {
     out.push(34);
     for unit in text.encode_utf16() {
         match unit {

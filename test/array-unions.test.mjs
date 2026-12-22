@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 import { matchesNodeIn } from './support/host.mjs';
 
 test('an array guard lets the remaining tags flow into a different union', async t => {
@@ -211,10 +211,35 @@ test('unions of primitives and an array match JavaScript', async t => {
   await compareStrings(t, SOURCE, ['paths', 'narrowing', 'numbers']);
 });
 
-test('array unions fail closed where the enum cannot reproduce JavaScript', async t => {
-  await rejects(t, [
-    ['returning the array of a parameter', "export function f(x: string | string[]): string[] { return Array.isArray(x) ? x : [x]; }", /returning a borrow is unsupported/u],
-  ]);
+test('returning the array a union holds matches JavaScript', async t => {
+  await compareStrings(t, `function normalize(v: string | string[]): string[] {
+  if (typeof v === 'string') return [v];
+  return v;
+}
+function wrap(v: number | number[]): number[] {
+  const list = Array.isArray(v) ? v : [v];
+  return list;
+}
+function last(v: number | number[] | undefined): number[] | undefined {
+  if (Array.isArray(v)) return v;
+  return undefined;
+}
+class Box {
+  items: string[] = [];
+  only(v: string | string[]) { if (Array.isArray(v)) this.items = v; return this; }
+}
+export function returned(): string {
+  const tags = ['a'];
+  const out = normalize(tags);
+  out.push('b');
+  const box = new Box().only(tags);
+  tags.push('c');
+  const shared = [1];
+  wrap(shared).push(2);
+  const n = [3];
+  last(n)?.push(4);
+  return [tags.join(), box.items.join(), normalize('z').join(), shared.join(), wrap(3).join(), n.join(), String(last(5))].join(' ');
+}`, ['returned']);
 });
 
 // An array wrapped in a union and used again is a copy where nothing changes it (src/aliases.mjs);

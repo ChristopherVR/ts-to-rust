@@ -2017,11 +2017,21 @@ impl<'m> Emitter<'m> {
             }
             Err(_) => String::new(),
         };
+        // A dynamic value of the object is compared by its address.
+        let (address, at) = if self.data_reasons {
+            (
+                format!("let __tsr_address = {temp}.address(); "),
+                ".at(__tsr_address)",
+            )
+        } else {
+            (String::new(), "")
+        };
         let error = format!(
-            "self::__tsr_error::Error::object({temp}.with(|o| o.ref_{name}().clone()), {temp}.with(|o| o.ref_{message}().clone()), {temp}){opaque}"
+            "self::__tsr_error::Error::object({temp}.with(|o| o.ref_{name}().clone()), {temp}.with(|o| o.ref_{message}().clone()), {temp}){at}{opaque}"
         );
-        Ok(if cause.is_empty() {
-            format!("{{ let {temp} = {value}; {error} }}")
+        let cause = format!("{address}{cause}");
+        Ok(if cause == address {
+            format!("{{ let {temp} = {value}; {address}{error} }}")
         } else {
             format!(
                 "{{ let {temp} = {value}; {cause}let __tsr_error = {error}; match __tsr_cause {{ ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error }} }}"

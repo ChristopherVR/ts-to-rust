@@ -100,8 +100,17 @@ test('the own properties of objects of classes, also behind a base type or an Er
 `, ['instances', 'nested', 'errors', 'caught']));
 
 test('refuses objects JSON.stringify would write differently', t => rejects(t, [
-  ['a class holding its own kind', `class Node { constructor(public next?: Node) {} }
-    export function run(): string { return JSON.stringify(new Node(new Node())); }`, /may hold themselves/u],
   ['values of an object holding an array', `class Box { constructor(public items: number[]) {} }
-    export function run(): string { return JSON.stringify(Object.values(new Box([1]))); }`, /holds an object/u],
+    export function run(): string { return JSON.stringify(Object.values(new Box([1]))); }`, /would share it/u],
+  ['an error class holding its own kind', `class Node extends Error { next?: Node; }
+    export function run(): string { return JSON.stringify(new Node('a')); }`, /may hold themselves/u],
 ]));
+
+test('JSON.stringify of a class holding its own kind', t => compareStrings(t, `
+class Node { constructor(public next?: Node) {} }
+export function run(): string {
+  const last = new Node(); const first = new Node(new Node(last)); const out = [JSON.stringify(first)];
+  last.next = first;
+  try { out.push(JSON.stringify(first)); } catch (e) { out.push(e instanceof TypeError ? e.message : ''); }
+  return out.join('|');
+}`, ['run']));

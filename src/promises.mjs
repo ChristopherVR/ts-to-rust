@@ -804,7 +804,8 @@ export function createPromiseLowering(ctx) {
     if (!boxed) {
       refuse('only strings, numbers, booleans, and records and arrays of them that the program does not share and change can be read as any');
     }
-    if (!ctx.dynamicPrimitive(value.type)) {
+    // (A dynamic value holds a class instance or a Date itself: nothing is copied.)
+    if (!ctx.dynamicPrimitive(value.type) && !ctx.dynamicHeld(value.type)) {
       const problem = anyCallbacks.copyProblem(fnNode, param, received);
       if (problem) refuse(`the callback ${problem}, and JavaScript would share the object`);
     }

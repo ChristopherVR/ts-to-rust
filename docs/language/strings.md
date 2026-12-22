@@ -65,7 +65,7 @@ The replacement string or callback goes directly to the method. The method decid
 ## Conversions
 
 - `Number(text)` is StringToNumber: surrounding white space is ignored, the empty string is 0, `0x`/`0o`/`0b` integers round once to the nearest double, a signed `Infinity`, otherwise a whole decimal literal or NaN. `Number(b)` of a boolean is 0 or 1.
-- `String(x)` and template literals convert numbers, booleans, optional values (`"undefined"` when missing), `null`, primitive unions and caught errors as JavaScript does. Arrays convert as `join()` joins them, with commas: arrays of strings, numbers, booleans, dates and bigints, arrays of unions of strings, numbers and booleans (`[n, text]`), arrays of such arrays, any of them optional (`String(result.value)` of a read result after `done` is `"undefined"`). `join` takes the same arrays (`[n, n + 1, text].join(' ')`).
+- `String(x)` and template literals convert numbers, booleans, optional values (`"undefined"` when missing), `null`, primitive unions and caught errors as JavaScript does. Arrays convert as `join()` joins them, with commas: arrays of strings, numbers, booleans, dates and bigints, arrays of unions of strings, numbers and booleans (`[n, text]`), arrays of such arrays, arrays of tuples, any of them optional (`String(result.value)` of a read result after `done` is `"undefined"`). `join` takes the same arrays (`[n, n + 1, text].join(' ')`).
 
 ## JSON.stringify
 
@@ -103,7 +103,7 @@ Regular expressions follow ECMAScript semantics: a backtracking matcher over UTF
 - A capture group read (`m[1]`, `m[i]` with a computed index, `m.groups.name`) stays optional, whatever `noUncheckedIndexedAccess` says: check it with `??` or `!`. Reads also work through optional chains (`s.match(re)?.index`, `m?.[1]`, `m?.groups?.name`).
 - `m.groups` is a dictionary whose values are strings or `undefined` (for a group that did not take part), `undefined` itself without named groups; `m.groups.name` and `m.groups['name']` read one group.
 - With the `d` flag, `m.indices[i]` and `m.indices.groups.name` are `[start, end]` pairs (`undefined` for a group that did not take part) and `m.indices.length` counts them. Without the flag `m.indices` is `undefined`: `m.indices?.[i]` gives `undefined`, and `m.indices![i]` fails like any non-null assertion of `undefined`.
-- An assignment can be used as a value, as in `while ((m = re.exec(s)) !== null)`: of a mutable local, of a local shared with closures, or of a local array, dictionary, `Map` or `Set` whose value is then only read in place (`(row = next()).length`, `(list = map.get(k)) !== undefined`), where a copy of it is the same object as far as the program can tell. Of a function local, or a collection used any other way, it fails at conversion.
+- An assignment can be used as a value, as in `while ((m = re.exec(s)) !== null)`: of a mutable local, of a local shared with closures, or of a local array, dictionary, `Map` or `Set`. A collection value that is only read in place (`(row = next()).length`, `(list = map.get(k)) !== undefined`) is a copy; one kept or changed (`const b = (a = [1]); b.push(2)`) makes the program hold collections of that kind as [shared handles](sharing.md). Of a function local it fails at conversion.
 
 ### RegExp objects
 

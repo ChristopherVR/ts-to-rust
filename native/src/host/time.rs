@@ -200,7 +200,7 @@ pub mod __tsr_host_time {
     fn detail_of(detail: super::__tsr_dyn::Value) -> super::__tsr_dyn::Value {
         match detail {
             super::__tsr_dyn::Value::Undefined => super::__tsr_dyn::Value::Null,
-            detail => detail,
+            detail => detail.structured_clone(&mut ::std::collections::HashMap::new()),
         }
     }
 

@@ -5,6 +5,9 @@ use std::fmt;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Module {
     pub version: u32,
+    /// The types whose objects dynamic values hold (src/instance-dynamic.mjs).
+    #[serde(default)]
+    pub hosts: Vec<Host>,
     #[serde(default)]
     pub records: Vec<Record>,
     #[serde(default)]
@@ -142,6 +145,88 @@ pub(crate) struct EnvironmentAssumption {
     pub origin: String,
 }
 
+/// A type whose objects dynamic values hold: the dynamic value holds the object itself.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Host {
+    #[serde(rename = "type")]
+    pub ty: Scalar,
+    pub kind: HostKind,
+    /// The concrete classes of a class hierarchy.
+    #[serde(default)]
+    pub classes: Vec<HostClass>,
+    /// The json table entry ordering the properties of a record whose fields change.
+    #[serde(default)]
+    pub record: Option<usize>,
+    /// What `JSON.stringify` writes, where the program uses it.
+    #[serde(default)]
+    pub json: Option<JsonShape>,
+    /// What `console.log` shows, where the program prints dynamic values.
+    #[serde(default)]
+    pub inspect: Option<InspectShape>,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum HostKind {
+    Class,
+    Record,
+    Date,
+    Map,
+    Set,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct HostClass {
+    pub class: String,
+    pub label: String,
+    /// The own string-keyed properties, in order.
+    #[serde(default)]
+    pub keys: Vec<HostKey>,
+    /// The methods and accessors of the prototypes.
+    #[serde(default)]
+    pub inherited: Vec<String>,
+    #[serde(default, rename = "toString")]
+    pub to_string: Option<String>,
+    #[serde(default, rename = "toJson")]
+    pub to_json: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct HostKey {
+    pub key: String,
+    pub field: String,
+}
+
+/// How `JSON.stringify` writes an object of one concrete class: its own fields, or what its
+/// `toJSON` method returns.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JsonClass {
+    pub class: String,
+    /// The constructor's name, for the message of a circular structure.
+    pub label: String,
+    pub fields: Vec<JsonProperty>,
+    #[serde(default)]
+    pub to_json: Option<JsonMethod>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JsonProperty {
+    /// The field's name in the module.
+    pub field: String,
+    /// The property's name in JavaScript.
+    pub key: String,
+    pub v: JsonShape,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JsonMethod {
+    pub function: String,
+    pub v: Box<JsonShape>,
+}
+
 /// How `JSON.stringify` writes a value, from its checked type.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase", deny_unknown_fields)]
@@ -166,6 +251,8 @@ pub(crate) enum JsonShape {
     },
     /// A `Map` or `Set`: no own enumerable properties, so `{}`.
     Empty,
+    /// A value that can only be `null`.
+    Null,
     /// A typed array: an object of its indexes.
     Typed,
     /// An `Option`: `None` is `null`, or `undefined` (skipped as an object property, `null`
@@ -196,15 +283,23 @@ pub(crate) enum JsonShape {
     Shared {
         v: Box<JsonShape>,
     },
+    /// A class instance, of the concrete class the object has.
+    Instance {
+        root: String,
+        classes: Vec<JsonClass>,
+        /// Whether an object of the hierarchy may hold itself.
+        #[serde(default)]
+        cyclic: bool,
+    },
     /// The record shape at this index of the module's `json` table.
     Ref {
         id: usize,
     },
     /// A dynamically typed value (`dyn`), written by its runtime tag.
     Dyn,
-    /// An object of a compiled class, written by the generated function `helper`, which tests
-    /// its concrete class.
-    Instance {
+    /// An object of a class extending `Error`, written by the generated function `helper`,
+    /// which tests its concrete class.
+    Viewed {
         helper: String,
     },
     /// A thrown or held `Error`: `helper` writes an object of a class extending `Error` (and
@@ -706,6 +801,8 @@ pub(crate) enum DynOp {
     /// The static value (`type`) TypeScript proved a `dyn` value is; a value of another kind
     /// panics. `null`: an optional target's `None` is `null`.
     Unbox,
+    /// `value instanceof` a `Date`, `Map`, `Set` (`name`) or a class hierarchy (`type`).
+    IsHost,
     /// `undefined` and `null` as `dyn` values.
     Undefined,
     Null,
@@ -750,6 +847,17 @@ pub(crate) enum DynOp {
     /// `value[key]()` where the property is not a function (`[value, key]`, `name`: the
     /// callee as V8 prints it): the `TypeError` JavaScript throws.
     CallMissing,
+    /// The receiver of a method call on an `any` value, tested for having the method (`name`:
+    /// the method, then on a second line the callee as V8 prints it): an array, a string, a
+    /// number, or an array or string.
+    ExpectArray,
+    /// `a + b`, `a < b` (`name`: the operator) and ToNumber of a dynamic value's arithmetic.
+    Add,
+    Compare,
+    Numeric,
+    ExpectText,
+    ExpectNumber,
+    ExpectSequence,
     /// The elements of a `dyn` array as an array of `dyn` values, for the array methods that
     /// read it.
     Snapshot,
