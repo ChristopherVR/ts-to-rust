@@ -308,11 +308,11 @@ pub mod __tsr_host_intl {
     /// An `Intl.DateTimeFormat` held as a value: the parts of a valid time, as `formatToParts`
     /// gives them (each part's type and text separated by U+0001).
     #[derive(Clone)]
-    pub struct DateTimeFormat(fn(f64) -> Vec<Vec<u16>>, Option<RangeParts>);
+    pub struct DateTimeFormat(Format, Option<RangeParts>);
 
     impl PartialEq for DateTimeFormat {
         fn eq(&self, other: &Self) -> bool {
-            ::core::ptr::fn_addr_eq(self.0, other.0)
+            ::std::sync::Arc::ptr_eq(&self.0, &other.0)
         }
     }
 
@@ -323,16 +323,23 @@ pub mod __tsr_host_intl {
     }
 
     /// The parts of the range of two valid times.
-    type RangeParts = fn(f64, f64) -> Vec<Vec<u16>>;
+    type Format = ::std::sync::Arc<dyn Fn(f64) -> Vec<Vec<u16>> + Send + Sync>;
+    type RangeParts = ::std::sync::Arc<dyn Fn(f64, f64) -> Vec<Vec<u16>> + Send + Sync>;
 
     impl DateTimeFormat {
-        pub fn new(parts: fn(f64) -> Vec<Vec<u16>>) -> Self {
-            DateTimeFormat(parts, None)
+        pub fn new(parts: impl Fn(f64) -> Vec<Vec<u16>> + Send + Sync + 'static) -> Self {
+            DateTimeFormat(::std::sync::Arc::new(parts), None)
         }
 
         /// A formatter that also formats ranges (each part's type, value and source).
-        pub fn ranged(parts: fn(f64) -> Vec<Vec<u16>>, ranges: RangeParts) -> Self {
-            DateTimeFormat(parts, Some(ranges))
+        pub fn ranged(
+            parts: impl Fn(f64) -> Vec<Vec<u16>> + Send + Sync + 'static,
+            ranges: impl Fn(f64, f64) -> Vec<Vec<u16>> + Send + Sync + 'static,
+        ) -> Self {
+            DateTimeFormat(
+                ::std::sync::Arc::new(parts),
+                Some(::std::sync::Arc::new(ranges)),
+            )
         }
     }
 

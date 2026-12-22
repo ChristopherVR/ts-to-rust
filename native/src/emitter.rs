@@ -980,7 +980,9 @@ impl<'m> Emitter<'m> {
             output.push('\n');
             output.push_str(include_str!("normalize_unicode.rs"));
         }
-        if emitter.output.borrow().contains("self::__tsr_date::") {
+        if emitter.output.borrow().contains("self::__tsr_date::")
+            || host_runtimes.contains("super::__tsr_date::")
+        {
             if emitter.uses_global_name("__tsr_date") {
                 return invalid("module binding conflicts with the Date helper");
             }
@@ -6039,7 +6041,11 @@ impl<'m> Emitter<'m> {
             D::SetUtcMonth | D::SetUtcSeconds => 2..=3,
             D::SetUtcHours => 2..=5,
         };
-        if !arity.contains(&args.len()) {
+        // A zone given at run time follows the operation's arguments.
+        let runtime_zone = format.is_some_and(|f| matches!(f.zone, crate::ir::DateZone::Runtime));
+        if runtime_zone && args.is_empty()
+            || !arity.contains(&(args.len() - usize::from(runtime_zone)))
+        {
             return invalid(format!(
                 "wrong number of arguments for Date operation {op:?}"
             ));
@@ -6118,6 +6124,19 @@ impl<'m> Emitter<'m> {
                     }
                     DateZone::Fixed { .. } => return invalid("invalid Date time zone offset"),
                     DateZone::Named { id } => format!("|t| {LOCAL}::in_zone(t, {id:?})"),
+                    DateZone::Runtime => format!("|t| {LOCAL}::in_intl_zone(t, __tsr_zone)"),
+                };
+                let zoned = |result: (Scalar, String)| -> Result<(Scalar, String)> {
+                    if !runtime_zone {
+                        return Ok(result);
+                    }
+                    let zone = self
+                        .expression(&args[args.len() - 1], scope)?
+                        .expect(Scalar::F64, "Date time zone")?;
+                    Ok((
+                        result.0,
+                        format!("{{ let __tsr_zone = {zone}; {} }}", result.1),
+                    ))
                 };
                 let render = |parts: &[P]| -> Result<String> {
                     Ok(parts
@@ -6139,6 +6158,24 @@ impl<'m> Emitter<'m> {
                                 P::Weekday { names } => format!("Weekday(&{names:?})"),
                                 P::Period { names } => format!("Period(&{names:?})"),
                                 P::Flexible { names } => format!("Flexible(&{names:?})"),
+                                P::ZoneName {
+                                    labels,
+                                    starts,
+                                    offsets,
+                                    until,
+                                } => {
+                                    if starts.is_empty()
+                                        || starts
+                                            .iter()
+                                            .chain(offsets)
+                                            .any(|entry| entry.1 >= labels.len())
+                                    {
+                                        return invalid("invalid Date time zone names");
+                                    }
+                                    format!(
+                                        "ZoneName(&{labels:?}, &{starts:?}, &{offsets:?}, {until})"
+                                    )
+                                }
                                 P::Offset {
                                     labels,
                                     long,
@@ -6236,7 +6273,7 @@ impl<'m> Emitter<'m> {
                     let end = date_time(&args[1])?;
                     let call =
                         format!("{module}::format_locale_range_parts({time}, {end}, {arguments})");
-                    return Ok(if op == D::FormatRange {
+                    return zoned(if op == D::FormatRange {
                         (Scalar::Text, format!("{module}::join_range_parts(&{call})"))
                     } else {
                         (
@@ -6256,23 +6293,25 @@ impl<'m> Emitter<'m> {
                     if op == D::NewFormatter {
                         let value = match range_arguments()? {
                             Some(arguments) => format!(
-                                "self::__tsr_host_intl::DateTimeFormat::ranged(|time| {call}, |start, end| {module}::format_locale_range_parts(start, end, {arguments}))"
+                                "self::__tsr_host_intl::DateTimeFormat::ranged(move |time| {call}, move |start, end| {module}::format_locale_range_parts(start, end, {arguments}))"
                             ),
                             None => {
-                                format!("self::__tsr_host_intl::DateTimeFormat::new(|time| {call})")
+                                format!(
+                                    "self::__tsr_host_intl::DateTimeFormat::new(move |time| {call})"
+                                )
                             }
                         };
-                        return Ok((Scalar::host(crate::types::Host::DateTimeFormat), value));
+                        return zoned((Scalar::host(crate::types::Host::DateTimeFormat), value));
                     }
                     let ty = Scalar::array(Scalar::Text).expect("an array of strings");
-                    return Ok((ty, call));
+                    return zoned((ty, call));
                 }
-                (
+                zoned((
                     Scalar::Text,
                     format!(
                         "{module}::format_locale({time}, {to_zone}, &[{parts}], {digits}, {calendar})"
                     ),
-                )
+                ))?
             }
             D::NewLocal => (
                 Scalar::date(),
@@ -7955,8 +7994,6 @@ impl<'m> Emitter<'m> {
                     | T::TrimEnd
                     | T::Upper
                     | T::Lower
-                    | T::LocaleUpper
-                    | T::LocaleLower
                     | T::ParseFloat
                     | T::ToNumber
                     | T::CodePoints
@@ -7967,7 +8004,7 @@ impl<'m> Emitter<'m> {
                     | T::IsWellFormed
                     | T::ToWellFormed
                     | T::RegExpEscape => 0,
-                    T::Repeat | T::Index | T::LocaleCompare | T::At | T::Normalize => 1,
+                    T::Repeat | T::Index | T::At | T::Normalize => 1,
                     _ => 2,
                 };
                 if args.len() > arity {
@@ -8053,7 +8090,6 @@ impl<'m> Emitter<'m> {
                         &["trim", "trimmed", "text_space", "text_vec"]
                     }
                     T::Upper | T::Lower => &["change_case", "text_vec"],
-                    T::LocaleUpper | T::LocaleLower => &["locale_case", "change_case", "text_vec"],
                     T::Substring => &["substring", "text_clamped", "text_integer", "text_vec"],
                     T::Substr => &["substr", "text_integer", "text_vec"],
                     T::PadStart | T::PadEnd => &["pad", "text_integer", "text_vec"],
@@ -8079,7 +8115,6 @@ impl<'m> Emitter<'m> {
                     | T::ReplaceWith
                     | T::ReplaceAllWith => &[],
                     T::ToNumber => &["to_number", "text_space"],
-                    T::LocaleCompare => &["locale_compare", "text_vec"],
                 };
                 if matches!(op, T::Repeat | T::PadStart | T::PadEnd)
                     && self.catches
@@ -8124,8 +8159,6 @@ impl<'m> Emitter<'m> {
                     T::TrimEnd => (Scalar::Text, format!("trim({view}, false, true)")),
                     T::Upper => (Scalar::Text, format!("change_case({view}, true)")),
                     T::Lower => (Scalar::Text, format!("change_case({view}, false)")),
-                    T::LocaleUpper => (Scalar::Text, format!("locale_case({view}, true)")),
-                    T::LocaleLower => (Scalar::Text, format!("locale_case({view}, false)")),
                     T::Substr => (
                         Scalar::Text,
                         format!(
@@ -8182,13 +8215,6 @@ impl<'m> Emitter<'m> {
                         format!("parse_int({view}, {})", number(0, "0.0_f64")?),
                     ),
                     T::ParseFloat => (Scalar::F64, format!("parse_float({view})")),
-                    T::LocaleCompare => (
-                        Scalar::F64,
-                        format!(
-                            "locale_compare({view}, {})",
-                            text(0, "&[117, 110, 100, 101, 102, 105, 110, 101, 100]")?
-                        ),
-                    ),
                     T::Index => (
                         Scalar::OptionalText,
                         format!("index_at({view}, {})", number(0, "0.0_f64")?),

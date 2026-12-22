@@ -987,6 +987,41 @@ function splitLocale(locale) {
 // scripts/icu-check.mjs).
 const KSHA_TAILORED = new Set(['as', 'kok', 'mr', 'or']);
 
+// The default locales under which a collator or segmenter without a locale cannot be the
+// en-US one the program carries: the tags (matched by any leading part) whose collation is
+// tailored, or whose sentence breaks are. Node.js canonicalizes a host's tag (`tl` is `fil`),
+// so aliases of those languages are listed too.
+const exceptions = new Map();
+export function defaultExceptions(kind) {
+  if (!exceptions.has(kind)) {
+    const requests = entry => entry[''].split(';').map(request => request.split(',')[0] + ',' + request.split(',')[3]).join();
+    const root = requests(COLLATION['en-US']);
+    const tags = new Set(kind === 'Collator'
+      ? Object.keys(COLLATION).filter(tag => requests(COLLATION[tag]) !== root)
+      : Object.keys(SENTENCE_TAILORING));
+    const listed = tag => tag.split('-').some((_, i, parts) => tags.has(parts.slice(0, i + 1).join('-')));
+    const letters = 'abcdefghijklmnopqrstuvwxyz';
+    const alias = code => {
+      let canonical;
+      try {
+        [canonical] = Intl.getCanonicalLocales(code);
+      } catch {
+        return;
+      }
+      if (canonical !== code && listed(canonical)) tags.add(code);
+    };
+    for (const a of letters) {
+      for (const b of letters) {
+        alias(a + b);
+        for (const c of letters) alias(a + b + c);
+      }
+    }
+    // A tag whose leading part is already listed adds nothing.
+    exceptions.set(kind, [...tags].filter(tag => !tag.includes('-') || !listed(tag.slice(0, tag.lastIndexOf('-')))).join(' '));
+  }
+  return exceptions.get(kind);
+}
+
 // `new Intl.Collator(locales, options)` (and `localeCompare(that, locales, options)`).
 export function collatorSpec(locales, options) {
   const resolved = new Intl.Collator(locales, options).resolvedOptions();

@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 // at, String.raw, normalize and toLocale*Case with a locale-independent mapping.
 const BT = '`';
@@ -73,10 +73,104 @@ test('isWellFormed and toWellFormed match JavaScript', async t => {
   await compareStrings(t, WELL_FORMED_SOURCE, ['wellFormed'], { 'tsconfig.json': tsconfig });
 });
 
-test('locale-dependent case mapping fails at conversion', t => {
-  rejects(t, [
-    ['Turkish', 'export function f(s: string): string { return s.toLocaleUpperCase("tr"); }', /language-sensitive/u],
-    ['Greek uppercase', 'export function f(s: string): string { return s.toLocaleUpperCase("el"); }', /language-sensitive/u],
-    ['a computed locale', 'export function f(s: string, l: string): string { return s.toLocaleLowerCase(l); }', /string literal locale/u],
-  ]);
+// toLocale*Case with the rules of the locale's language (Turkish, Azerbaijani, Lithuanian and
+// Greek), chosen at conversion, at run time or by the host's default locale.
+const LOCALE_PIECES = ['i', 'I', 'j', 'J', 'į', 'Į', 'Ì', 'Í', 'Ĩ', 'İ', 'ı', '\u0307', '\u0301', '\u0300', '\u0323', '\u0308',
+  '\u0344', '\u0342', '\u0345', '\u0313', 'a', 'A', 'α', 'ά', 'Α', 'η', 'ή', 'ἤ', 'ι', 'ί', 'ϊ', 'ΐ', 'υ', 'ύ', 'ῃ', 'ῇ', 'ᾴ', 'ο', 'ό',
+  'ω', 'ώ', 'σ', 'ς', 'Σ', 'β', 'ρ', 'ῥ', ' ', '.', "'", '\u00ad', 'ß', 'ﬁ', '😀', '\ud800', '\u0f73', '\u1e2d'];
+const LOCALE_SOURCE = String.raw`
+function codes(s: string): string {
+  const out: string[] = [];
+  for (let i = 0; i < s.length; i++) out.push(s.charCodeAt(i).toString(16));
+  return out.join(' ');
+}
+const PIECES = ${JSON.stringify(LOCALE_PIECES)};
+let state = 5;
+function random(n: number): number {
+  state = (Math.imul(state, 1103515245) + 12345) | 0;
+  return (state >>> 8) % n;
+}
+function text(): string {
+  let out = '';
+  const length = 1 + random(8);
+  for (let i = 0; i < length; i++) out += PIECES[random(PIECES.length)] ?? '';
+  return out;
+}
+
+export function fuzz(): string {
+  const lines: string[] = [];
+  for (let i = 0; i < 400; i++) {
+    const s = text();
+    lines.push([s.toLocaleUpperCase('tr'), s.toLocaleLowerCase('tr-TR'), s.toLocaleUpperCase('lt'), s.toLocaleLowerCase(['lt-LT', 'en']),
+      s.toLocaleUpperCase('el'), s.toLocaleLowerCase('el'), s.toLocaleUpperCase('az'), s.toLocaleLowerCase('en-GB')].map(codes).join('|'));
+  }
+  return lines.join('\n');
+}
+
+export function byDefault(): string {
+  const s = 'hi IJ İstanbul ǰ ß ά ΟΔΟΣ';
+  return [s.toLocaleUpperCase(), s.toLocaleLowerCase(), s.toLocaleUpperCase(undefined), s.toLocaleLowerCase([])].map(codes).join('\n');
+}
+
+function upper(s: string, locale: string): string {
+  try {
+    return codes(s.toLocaleUpperCase(locale));
+  } catch (error) {
+    return error instanceof RangeError ? 'RangeError: ' + error.message : 'other';
+  }
+}
+function lower(s: string, locales: string[]): string {
+  try {
+    return codes(s.toLocaleLowerCase(locales));
+  } catch (error) {
+    return error instanceof RangeError ? 'RangeError: ' + error.message : 'other';
+  }
+}
+function optional(s: string, locale?: string): string {
+  return s.toLocaleUpperCase(locale);
+}
+
+const TAGS = ['tr', 'TR', 'tr-TR', 'tur', 'aze', 'az-Latn-AZ', 'azj', 'lit', 'lt-u-ca-gregory', 'el', 'ell', 'gre-GR', 'en', 'de-CH',
+  'und', 'zh-Hant-TW', 'sl-rozaj', 'en-u-ab-a1', 'en-u-ca-ca-a1', 'en-u-1a', 'x', '', 'en_US', 'é', 'en-é', 'en-x-é', 'abcd', 'root', 'en-',
+  'en--US', 'en-a', 'en-a-bb', 'en-a-bb-a-cc', 'en-x-a', 'en-t-h0', 'en-t-en', 'en-t-h0-hybrid', 'sl-rozaj-rozaj', 'en-US-US', 'en-12',
+  'en-123', 'x-private', 'i-klingon', 'art-lojban', 'en-u-attr-attr', 'tr-u-co-x', 'de-DE-1901', 'en-GB-oed', 'lt-x-a-b'];
+
+export function runtime(): string {
+  const lines = TAGS.map(tag => upper('iI\u0307ά ß', tag) + ' / ' + lower('IÌΣ', [tag]));
+  lines.push(lower('I', ['tr', 'en']), lower('I', ['en', 'tr']), lower('I', ['en', 'x']), lower('I', []), upper('x', 'tr'));
+  lines.push(codes(optional('i')), codes(optional('i', undefined)), codes(optional('i', 'tr')));
+  return lines.join('\n');
+}
+`;
+
+test('locale case mapping with Turkish, Lithuanian, Greek, runtime and default locales', async t => {
+  await compareStrings(t, LOCALE_SOURCE, ['fuzz', 'byDefault', 'runtime']);
+});
+
+const METHOD_SOURCE = String.raw`
+let order = '';
+function note(value: string): string { order += value; return value; }
+
+export function identity(): string {
+  const s = 'a\ud800b';
+  const same = [s.toString(), s.valueOf(), s.toLocaleString()].map(text => [text === s, text.length, text.charCodeAt(1)].join(' '));
+  return [...same, String(), 'x'.toString()].join(',');
+}
+
+export function html(): string {
+  order = '';
+  const parts = [note('t').anchor(note('n"a"<>&')), 'x'.big(), 'x'.blink(), 'x'.bold(), 'x'.fixed(), 'x'.fontcolor('"red"'),
+    'x'.fontsize(7), 'x'.italics(), 'x'.link('http://a?b="c"'), 'x'.small(), 'x'.strike(), 'x'.sub(), 'x'.sup()];
+  return parts.join('') + order;
+}
+
+export function omitted(): string {
+  const s = 'hello world';
+  return [s.indexOf('o', undefined), s.lastIndexOf('o', undefined), s.includes('h', undefined), s.startsWith('h', undefined),
+    s.endsWith('d', undefined), s.split('o', undefined).join('|'), s.padStart(14, undefined), s.padEnd(13, undefined)].join(',');
+}
+`;
+
+test('identity, HTML and omitted-argument string methods match JavaScript', async t => {
+  await compareStrings(t, METHOD_SOURCE, ['identity', 'html', 'omitted']);
 });

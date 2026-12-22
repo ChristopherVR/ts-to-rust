@@ -488,11 +488,6 @@ pub(crate) enum TextOp {
     TrimEnd,
     Upper,
     Lower,
-    /// `toLocaleUpperCase()` / `toLocaleLowerCase()` in the host's default locale: the plain
-    /// mapping, which every locale shares unless the text has a character that Turkish,
-    /// Azerbaijani or Lithuanian map differently (then it panics).
-    LocaleUpper,
-    LocaleLower,
     Substring,
     /// `substr(start, length)` (Annex B).
     Substr,
@@ -534,8 +529,6 @@ pub(crate) enum TextOp {
     /// The string's iteration (`for...of`, spread, `Array.from`): its code points, each a
     /// string; a lone surrogate is one element.
     CodePoints,
-    /// `a.localeCompare(b)` without locales or options, for ASCII strings (ICU root collation).
-    LocaleCompare,
 }
 
 impl TextOp {
@@ -858,6 +851,14 @@ pub(crate) enum DatePart {
     Flexible {
         names: Box<[[String; 4]; 24]>,
     },
+    ZoneName {
+        labels: Vec<String>,
+        /// The label in effect from each instant (ms), up to `until`.
+        starts: Vec<(i64, usize)>,
+        /// The label of each offset (seconds) from `until` on.
+        offsets: Vec<(i64, usize)>,
+        until: i64,
+    },
     Offset {
         labels: [String; 3],
         long: bool,
@@ -869,8 +870,14 @@ pub(crate) enum DatePart {
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum DateZone {
     Local,
-    Fixed { minutes: i16 },
-    Named { id: String },
+    Fixed {
+        minutes: i16,
+    },
+    Named {
+        id: String,
+    },
+    /// The zone the last argument numbers (`__tsr_host_localtime::in_intl_zone`).
+    Runtime,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]

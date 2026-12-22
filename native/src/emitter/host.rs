@@ -435,6 +435,7 @@ const CONSOLE: &str = "__tsr_host_console";
 const PATH: &str = "__tsr_host_path";
 const LOCALTIME: &str = "__tsr_host_localtime";
 const LOCALE: &str = "__tsr_host_locale";
+const CASE: &str = "__tsr_host_case";
 const INTL: &str = "__tsr_host_intl";
 pub(super) const ICU: &str = "__tsr_host_icu";
 const PROCESS: &str = "__tsr_host_process";
@@ -612,6 +613,16 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
             ],
         )],
     ),
+    // toLocaleUpperCase / toLocaleLowerCase with the rules of the locale's language.
+    (
+        CASE,
+        concat!(
+            include_str!("../host/case.rs"),
+            "\n",
+            include_str!("../host/case_data.rs")
+        ),
+        &[],
+    ),
     // Intl.NumberFormat and Intl.PluralRules with specs resolved at conversion (src/intl.mjs).
     (INTL, include_str!("../host/intl.rs"), &[]),
     // Intl.Collator and Intl.Segmenter on ICU4X, with the data the front end chose (followed
@@ -654,6 +665,10 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
         concat!(
             include_str!("../host/localtime.rs"),
             "\n",
+            include_str!("../host/windows_zones.rs"),
+            "\n",
+            include_str!("../host/zone_ids.rs"),
+            "\n",
             include_str!("../host/date_names.rs")
         ),
         &[
@@ -662,6 +677,8 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
                 &[
                     r#"jiff = { version = "=0.2.22", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }"#,
                     r#"jiff-tzdb = "=0.1.5""#,
+                    // The registry, for ICU's Windows time zone detection.
+                    r#"native:windows-registry = "=0.6.1""#,
                 ],
             ),
             (
@@ -1655,6 +1672,60 @@ const OPS: &[Op] = &[
     op!("os.arch", OS, "arch", None, [], Returns::Type(text), false),
     op!("os.eol", OS, "eol", None, [], Returns::Type(text), false),
     op!(
+        "case.map",
+        CASE,
+        "locale_case",
+        Some("host_case"),
+        [Text, Text, Bool],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "case.mapList",
+        CASE,
+        "locale_case_list",
+        Some("host_case"),
+        [Text, Value(texts), Text, Bool],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "case.problem",
+        CASE,
+        "tag_problem",
+        Some("host_case"),
+        [Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "case.problems",
+        CASE,
+        "tags_problem",
+        Some("host_case"),
+        [Value(texts)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "time.intlZone",
+        LOCALTIME,
+        "intl_zone",
+        None,
+        [Text],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "time.zoneId",
+        LOCALTIME,
+        "time_zone_id",
+        None,
+        [],
+        Returns::Type(text),
+        false
+    ),
+    op!(
         "locale.default",
         LOCALE,
         "default_tag",
@@ -2111,6 +2182,15 @@ const OPS: &[Op] = &[
         None,
         [Number, Text],
         Returns::Type(text),
+        false
+    ),
+    op!(
+        "locale.listed",
+        LOCALE,
+        "listed",
+        None,
+        [Text, Text],
+        Returns::Type(|| Scalar::Bool),
         false
     ),
     op!(
@@ -6592,6 +6672,7 @@ impl Emitter<'_> {
                 "host_zlib_inflate_callback" => {
                     self.require_helpers(&["host_zlib_inflate", "host_zlib_callback"]);
                 }
+                "host_case" => self.require_helpers(&["change_case", "text_vec"]),
                 "host_zlib_inflater" => self.require_helpers(&["host_zlib_inflate"]),
                 "host_zlib_compress_callback" => {
                     self.require_helpers(&["host_zlib_deflate", "host_zlib_callback"]);

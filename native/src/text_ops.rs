@@ -405,29 +405,6 @@ mod __tsr_text_ops {
     }
 
     // @end-helper
-    // @helper locale_case
-    /// `toLocaleUpperCase()` / `toLocaleLowerCase()` with the host's default locale, which
-    /// compiled code does not know. Every locale maps case as `toUpperCase` / `toLowerCase`
-    /// do except Turkish, Azerbaijani and Lithuanian, which differ only for the characters
-    /// below; text holding one of them panics instead of guessing the locale.
-    pub(super) fn locale_case(text: &[u16], upper: bool) -> Vec<u16> {
-        // I, J, Ì, Í, Ĩ, Į, İ and the combining dot above (lower); i and the dot (upper).
-        let sensitive: &[u16] = if upper {
-            &[0x69, 0x307]
-        } else {
-            &[0x49, 0x4a, 0xcc, 0xcd, 0x128, 0x12e, 0x130, 0x307]
-        };
-        if text.iter().any(|unit| sensitive.contains(unit)) {
-            ::core::panic!(
-                "toLocale{}Case depends on the host locale for this text; use to{}Case or pass a locale",
-                if upper { "Upper" } else { "Lower" },
-                if upper { "Upper" } else { "Lower" }
-            );
-        }
-        change_case(text, upper)
-    }
-
-    // @end-helper
     // @helper substring
     pub(super) fn substring(text: &[u16], start: f64, end: f64) -> Vec<u16> {
         let a = clamped(text, start.max(0.0));
@@ -1081,42 +1058,6 @@ mod __tsr_text_ops {
     /// The gap of a string `space`: its first 10 code units.
     pub(super) fn json_gap_text(space: &[u16]) -> Vec<u16> {
         space[..space.len().min(10)].to_vec()
-    }
-
-    // @end-helper
-    // @helper locale_compare
-    /// `a.localeCompare(b)` without locales or options: ICU's root collation (CLDR root, the
-    /// default tertiary strength, punctuation not ignored), implemented for ASCII text only.
-    /// Each character's primary weight is its rank below (0: ignorable control characters);
-    /// strings compare by primary weights, then by case (lowercase first). Secondary weights
-    /// of ASCII characters are all equal. Other text panics: its collation is not implemented.
-    pub(super) fn locale_compare(a: &[u16], b: &[u16]) -> f64 {
-        const PRIMARY: [u8; 128] = [
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 12, 16, 28, 38, 29, 27, 15, 17, 18, 24, 32, 9, 8, 14, 25, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 11, 10, 33, 34, 35, 13, 23, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 19, 26, 20, 31, 7, 30, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 21, 36, 22, 37, 0
-        ];
-        fn weights(text: &[u16]) -> (Vec<u8>, Vec<bool>) {
-            let mut primary = Vec::with_capacity(text.len());
-            let mut upper = Vec::with_capacity(text.len());
-            for &unit in text {
-                assert!(
-                    unit < 128,
-                    "localeCompare is only supported for ASCII strings (ICU collation of other characters is not implemented)"
-                );
-                let weight = PRIMARY[usize::from(unit)];
-                if weight != 0 {
-                    primary.push(weight);
-                    upper.push((65..=90).contains(&unit));
-                }
-            }
-            (primary, upper)
-        }
-        let (a_primary, a_upper) = weights(a);
-        let (b_primary, b_upper) = weights(b);
-        match a_primary.cmp(&b_primary).then_with(|| a_upper.cmp(&b_upper)) {
-            ::core::cmp::Ordering::Less => -1.0,
-            ::core::cmp::Ordering::Equal => 0.0,
-            ::core::cmp::Ordering::Greater => 1.0,
-        }
     }
 
     // @end-helper
