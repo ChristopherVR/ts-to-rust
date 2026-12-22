@@ -69,6 +69,8 @@ A union may also have one array member (`string | readonly string[]`, `number | 
 - An array flows into such a union as the array does into any value: a fresh array, or a local at its last use (`f(xs)` followed by `xs.length` fails, since JavaScript would share it).
 - `===` compares such a union only with a primitive (or `undefined`): two arrays compare by identity, which the enum cannot reproduce. `String()`, template literals and `+` of such a union fail at conversion (JavaScript would join the array).
 
+A union of one array and one class or record member (`Item | Item[]`, also with primitives) is such an enum too: `Array.isArray` tells them apart. A union with an array member cannot be returned as that array from a parameter (`Array.isArray(v) ? v : [v]` fails at conversion).
+
 A union may instead have one class member (`LiteElement | string`, also optional, also as array elements): a generic Rust enum (`StringOrObject<T>`) holding the object's handle. `typeof` (`"object"`), `instanceof` (of a pure operand) and narrowing tell the members apart; `===` compares a held object by identity and a primitive by value, as JavaScript does. The collector traces the objects such unions hold. `String()`, template literals and `+` of such a union fail at conversion (JavaScript would call the object's `toString`).
 - An array literal (also `[]`) where such a union is expected is its array member.
 

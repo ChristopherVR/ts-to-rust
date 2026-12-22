@@ -209,6 +209,9 @@ const unionOf = type => {
   const extra = members.filter(member => !UNION_ORDER.includes(member));
   const typed = members.filter(numericTyped);
   if (extra.length > 1 && extra.every(member => member.startsWith('class<')) && !members.includes('date') && !typed.length) return members;
+  // One object or many (`R | R[]`): an array and a class handle.
+  if (extra.length === 2 && extra[0].startsWith('array<') && heldObject(extra[0]) && /^(class|record)</u.test(extra[1])
+      && !members.includes('date') && !typed.length && !members.includes('host<buffer>')) return members;
   if (members.length < 2 || extra.length > 1
       || (members.includes('host<buffer>') || typed.length || extra.length) && members.includes('date')) return undefined;
   if (extra.length && (members.at(-1) !== extra[0] || !heldObject(extra[0]))) return undefined;
@@ -218,8 +221,10 @@ const unionOf = type => {
 const unionWrapOp = member => member === 'module' ? 'wrapmodule' : 'wrap';
 const unionType = members => {
   const order = members.some(member => member?.startsWith('func<')) ? UNION_PRIMITIVES : UNION_ORDER;
-  return `union<${[...order.filter(member => members.includes(member)),
-    ...members.filter(member => !order.includes(member))].join(';')}>`;
+  const rest = members.filter(member => !order.includes(member));
+  // (The array before the object.)
+  if (rest.length === 2 && rest[1].startsWith('array<')) rest.reverse();
+  return `union<${[...order.filter(member => members.includes(member)), ...rest].join(';')}>`;
 };
 // Array.isArray and array literals select the ordinary array when both occur.
 const unionArray = type => unionOf(type)?.findLast(member => member.startsWith('array<') || member.startsWith('typed<'));

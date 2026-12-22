@@ -82,6 +82,15 @@ function f(v: B): string { if ('x' in v) return String(v.x); return v.y; }
 export function a(): string { return f({ x: 1 }) + f({ y: 'b' }); }
 `;
 
+const ONE_OR_MANY = `
+type R = { x: number };
+function f(v: R | R[]): string { return Array.isArray(v) ? v.map(r => r.x).join() : String(v.x); }
+function g(v: R | R[] | string): string { if (typeof v === 'string') return v; return Array.isArray(v) ? 'L' + v.length : 'O' + v.x; }
+function h(v: R | R[]): string { const all = Array.isArray(v) ? v.length : [v].length; return String(all); }
+export function a(): string { return f({x:1}) + f([{x:2}, {x:3}]) + g('s') + g({x:4}) + g([{x:5}]); }
+export function b(): string { const one: R = { x: 7 }; return h(one) + h([one, { x: 8 }]) + one.x; }
+`;
+
 test('enumerating a union record lists only the variant it holds', t => compareStrings(t, KEYS, ['a', 'b', 'c', 'd']));
 test('JSON.stringify writes only the variant a union record holds', t => compareStrings(t, JSON_UNION, ['a']));
 test("'in' tells variants without a literal apart", t => compareStrings(t, SHAPES, ['a']));
@@ -91,3 +100,4 @@ test('a named variant passed as the union', t => compareStrings(t, NAMED, ['a'])
 test('a named variant of a discriminated union passed as the union', t => compareStrings(t, NAMED_DISCRIMINATED, ['a']));
 test('interfaces told apart by a property', t => compareStrings(t, INTERFACES, ['a']));
 test('type aliases of variants', t => compareStrings(t, ALIASES, ['a']));
+test('one object or many of them', t => compareStrings(t, ONE_OR_MANY, ['a', 'b']));
