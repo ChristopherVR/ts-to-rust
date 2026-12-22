@@ -1,239 +1,207 @@
-// Code that runs while the modules load (module constant initializers, static field
-// initializers, top-level statements) may, through the functions, constructors and methods it
-// runs, change static fields and module data: `const first = new Counter()` where the constructor
-// does `Counter.count++`. Module data is built lazily, so those changes would come late (or never):
-// the values must instead be the ones the loading leaves (computed at compile time).
+// What code that runs while the modules load (module initializers, static initializers and
+// top-level statements) may reach, over-approximated: the module declarations it names, followed
+// through the functions, constructors, methods, getters and stored function values it may call,
+// and whether it may write them.
+//
+// Module data and state are built lazily, or take their initial values from the initializers,
+// while JavaScript runs all of this as the modules load. Anything a load may change therefore has
+// to start with the value the compile-time evaluation leaves (src/const-eval.mjs).
 import ts from 'typescript';
 
 const K = ts.SyntaxKind;
-const MUTATORS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin',
-  'set', 'add', 'delete', 'clear']);
 
+// Array, Map, Set, DataView and typed array methods that change their receiver.
+const MUTATORS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'set', 'add', 'delete',
+  'clear', 'copyWithin', 'setInt8', 'setUint8', 'setInt16', 'setUint16', 'setInt32', 'setUint32', 'setFloat16', 'setFloat32',
+  'setFloat64', 'setBigInt64', 'setBigUint64', 'getOrInsert', 'getOrInsertComputed']);
+// Methods the language itself calls (conversions, serialization).
+const IMPLICIT = new Set(['toString', 'valueOf', 'toJSON']);
+
+// How strongly code uses a declaration: `copy` only passes the value on (outside any call).
+const RANK = { copy: 1, read: 2, call: 3, maybe: 4, write: 5 };
+
+const isAsync = node => Boolean(node.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword));
 const isStatic = node => Boolean(node.modifiers?.some(modifier => modifier.kind === K.StaticKeyword));
+const isAccessor = node => ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
+const memberName = node => node.name && (ts.isIdentifier(node.name) || ts.isStringLiteralLike(node.name)
+  || ts.isPrivateIdentifier(node.name)) ? node.name.text : undefined;
 
-function strip(node) {
-  while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node)
-    || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) node = node.expression;
-  return node;
+// How code uses the value `reference` names: 'write' when it certainly changes it (or a part of
+// it), 'maybe' when it hands the value on (another name for it, or an argument), 'call' when it
+// calls a method of it (which may change it), else undefined.
+export function writeKind(reference) {
+  let node = reference;
+  if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) node = node.parent;
+  let last;
+  for (;;) {
+    const parent = node.parent;
+    if (ts.isPropertyAccessExpression(parent) && parent.expression === node) last = parent.name.text;
+    else if (ts.isElementAccessExpression(parent) && parent.expression === node) last = undefined;
+    else if (!(ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isAsExpression(parent)
+        || ts.isSatisfiesExpression(parent))) break;
+    node = parent;
+  }
+  // A destructuring assignment target: `[a, b] = ...`, `({ x: a.b } = ...)`.
+  let target = node;
+  for (;;) {
+    const parent = target.parent;
+    if (ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent) || ts.isSpreadElement(parent)
+        || ts.isSpreadAssignment(parent) || ts.isShorthandPropertyAssignment(parent)
+        || ts.isPropertyAssignment(parent) && parent.initializer === target) {
+      target = parent;
+      continue;
+    }
+    if (ts.isBinaryExpression(parent) && ts.isAssignmentOperator(parent.operatorToken.kind) && parent.left === target) return 'write';
+    if ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === target) return 'write';
+    break;
+  }
+  const parent = node.parent;
+  if ((ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+      && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken)) return 'write';
+  if (ts.isDeleteExpression(parent)) return 'write';
+  if (ts.isCallExpression(parent) && parent.expression === node) {
+    if (last !== undefined) return MUTATORS.has(last) ? 'write' : 'call';
+    return undefined;
+  }
+  // Handed on, or another name for it.
+  if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)
+      || ts.isVariableDeclaration(parent) && parent.initializer === node
+      || ts.isPropertyAssignment(parent) && parent.initializer === node || ts.isShorthandPropertyAssignment(parent)
+      || ts.isArrayLiteralExpression(parent) || ts.isReturnStatement(parent)
+      || ts.isArrowFunction(parent) && parent.body === node) return 'maybe';
+  return undefined;
 }
 
-/**
- * `changed`: the declarations (static fields, module variables) that loading changes, each with
- * the code that does. `initializers`: the declarations whose initializers change or read one.
- */
-export function findLoadEffects({ modules, checker }) {
-  const changed = new Map();
-  const inModules = node => modules.has(node.getSourceFile());
-  const symbolOf = node => {
-    let symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
-      ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
-    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
-    return symbol;
-  };
-  const moduleVariable = declaration => ts.isVariableDeclaration(declaration) && inModules(declaration)
-    && ts.isVariableStatement(declaration.parent.parent) && ts.isSourceFile(declaration.parent.parent.parent);
-  const staticField = node => {
-    const declaration = symbolOf(node)?.valueDeclaration;
-    return declaration && ts.isPropertyDeclaration(declaration) && isStatic(declaration) && inModules(declaration)
-      ? declaration : undefined;
-  };
-  // Whether a value of `node` can be changed through another name of it.
-  const holdsObject = node => Boolean(checker.getTypeAtLocation(node).flags
-    & (ts.TypeFlags.Object | ts.TypeFlags.Union | ts.TypeFlags.Intersection));
+// Whether `node` runs as part of a call made between it and `root`.
+function underCall(node, root) {
+  for (let parent = node.parent; parent && node !== root; node = parent, parent = parent.parent) {
+    if (ts.isCallExpression(parent) || ts.isNewExpression(parent) || ts.isTaggedTemplateExpression(parent)) return true;
+  }
+  return false;
+}
 
-  // The functions held by each member name: a call through a base class, an interface or an
-  // object may run any of them.
-  let named;
-  const implementations = name => {
-    if (!named) {
-      named = new Map();
-      const add = (member, body) => {
-        if (body && ts.isFunctionLike(body) && body.body) named.set(member, [...named.get(member) ?? [], body]);
-      };
-      const held = value => {
-        value = strip(value);
-        if (!ts.isIdentifier(value)) return value;
-        const declaration = symbolOf(value)?.valueDeclaration;
-        return declaration && ts.isVariableDeclaration(declaration) && declaration.initializer
-          ? strip(declaration.initializer) : declaration;
+export function createLoadEffects({ checker, modules, canonical }) {
+  // Every class member and object literal member of the modules, by name: a call through an
+  // interface, a base class or a structural type may run any of them.
+  let members;
+  function membersNamed(name) {
+    if (!members) {
+      members = new Map();
+      const add = node => {
+        const key = memberName(node);
+        if (key === undefined) return;
+        if (!members.has(key)) members.set(key, []);
+        members.get(key).push(node);
       };
       for (const module of modules.keys()) {
         (function scan(node) {
-          if (node.name && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))) {
-            if (ts.isMethodDeclaration(node)) add(node.name.text, node);
-            else if ((ts.isPropertyDeclaration(node) || ts.isPropertyAssignment(node)) && node.initializer) {
-              add(node.name.text, held(node.initializer));
-            } else if (ts.isShorthandPropertyAssignment(node)) add(node.name.text, held(node.name));
-          }
+          if (ts.isClassLike(node)) node.members.forEach(add);
+          if (ts.isObjectLiteralExpression(node)) node.properties.forEach(add);
           ts.forEachChild(node, scan);
         })(module);
       }
     }
-    return named.get(name) ?? [];
-  };
-
-  // The static field or module variable whose value `node` reads or writes into. `env` maps
-  // locals and parameters (and `this`) to the ones they hold.
-  function rootOf(node, env) {
-    node = strip(node);
-    if (node.kind === K.ThisKeyword) return env.get('this');
-    if (ts.isIdentifier(node)) {
-      const declaration = symbolOf(node)?.valueDeclaration;
-      if (!declaration) return undefined;
-      return moduleVariable(declaration) ? declaration : env.get(declaration);
-    }
-    if (ts.isPropertyAccessExpression(node)) return staticField(node.name) ?? rootOf(node.expression, env);
-    if (ts.isElementAccessExpression(node)) return rootOf(node.expression, env);
-    return undefined;
+    return members.get(name) ?? [];
   }
 
-  const underCall = node => {
-    for (let parent = node.parent; parent && !ts.isStatement(parent); parent = parent.parent) {
-      if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) return true;
+  // What running `root` may reach: `references` (declaration -> 'write', 'maybe', 'call',
+  // 'read' or 'copy') and `asynchronous`, the first async function it may run.
+  function reach(root) {
+    const references = new Map();
+    const seen = new Set();
+    let asynchronous;
+    const note = (declaration, kind) => {
+      if (RANK[kind] > (RANK[references.get(declaration)] ?? 0)) references.set(declaration, kind);
+    };
+    function run(node) {
+      if (!node || seen.has(node) || !modules.has(node.getSourceFile())) return;
+      seen.add(node);
+      if (isAsync(node)) asynchronous ??= node;
+      visit(node, false);
     }
-    return false;
-  };
-
-  // Walks what `start` runs, collecting the writes (`writes`) and the roots read (`reads`).
-  function run(start, writes, reads) {
-    const seen = new Map();
-    const enter = (body, env) => {
-      const key = [...env.values()].map(value => value.pos).join();
-      const known = seen.get(body) ?? seen.set(body, new Set()).get(body);
-      if (known.has(key)) return;
-      known.add(key);
-      visit(body, env, false);
-    };
-    const bind = (parameters, args, env) => {
-      const inner = new Map();
-      parameters.forEach((parameter, index) => {
-        const argument = args?.[index];
-        const root = argument && holdsObject(argument) && rootOf(argument, env);
-        if (root) inner.set(parameter, root);
-      });
-      return inner;
-    };
-    const construct = (declaration, args, env) => {
-      for (const member of declaration.members) {
-        if (ts.isPropertyDeclaration(member) && !isStatic(member) && member.initializer) enter(member.initializer, new Map());
-        if (ts.isConstructorDeclaration(member) && member.body) enter(member.body, bind(member.parameters, args, env));
+    // Constructing a class runs its constructor, field initializers and base classes, and the
+    // methods the language calls on its own.
+    function construct(node) {
+      if (seen.has(node) || !modules.has(node.getSourceFile())) return;
+      seen.add(node);
+      for (const clause of node.heritageClauses ?? []) {
+        if (clause.token !== K.ExtendsKeyword) continue;
+        for (const type of clause.types) {
+          visit(type.expression, false);
+          const symbol = canonical(checker.getSymbolAtLocation(type.expression));
+          for (const declaration of symbol?.declarations ?? []) if (ts.isClassLike(declaration)) construct(declaration);
+        }
       }
-      const base = declaration.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
-      const found = base && ts.isIdentifier(base.expression) && symbolOf(base.expression)?.valueDeclaration;
-      if (found && ts.isClassLike(found) && inModules(found)) construct(found, args, env);
-    };
-    // Every body a call of `name` may run.
-    const call = (name, args, env, receiver) => {
-      const symbol = symbolOf(name);
-      const member = ts.isPropertyAccessExpression(name.parent) && name.parent.name === name
-        && symbol?.declarations?.some(inModules);
-      const bodies = member ? [...implementations(name.text)] : [];
-      for (const declaration of member ? [] : symbol?.declarations ?? []) {
-        if (!inModules(declaration)) continue;
-        if ((ts.isFunctionDeclaration(declaration) || ts.isMethodDeclaration(declaration)) && declaration.body) bodies.push(declaration);
-        else if ((ts.isVariableDeclaration(declaration) || ts.isPropertyDeclaration(declaration)) && declaration.initializer
-            && ts.isFunctionLike(strip(declaration.initializer))) bodies.push(strip(declaration.initializer));
+      for (const member of node.members) {
+        if (ts.isConstructorDeclaration(member)) run(member);
+        else if (ts.isPropertyDeclaration(member) && !isStatic(member) && member.initializer) visit(member.initializer, false);
+        else if (!isStatic(member) && (isAccessor(member) || ts.isMethodDeclaration(member)
+            && (ts.isComputedPropertyName(member.name) || IMPLICIT.has(memberName(member))))) run(member);
       }
-      for (const body of bodies) {
-        const inner = bind(body.parameters, args, env);
-        const root = receiver && rootOf(receiver, env);
-        if (root) inner.set('this', root);
-        enter(body.body, inner);
-      }
-    };
-    const write = (target, env, node) => {
-      target = strip(target);
-      if (!ts.isPropertyAccessExpression(target) && !ts.isElementAccessExpression(target)) {
-        // `count = 1`: the variable itself.
-        const declaration = ts.isIdentifier(target) && symbolOf(target)?.valueDeclaration;
-        if (declaration && moduleVariable(declaration)) writes.set(declaration, node);
+    }
+    // A declaration that code may call, or read a function or an object from.
+    function call(declaration) {
+      if (ts.isClassLike(declaration)) return construct(declaration);
+      if (ts.isFunctionLike(declaration)) {
+        if (declaration.body) run(declaration);
         return;
       }
-      const root = rootOf(target, env);
-      if (root) writes.set(root, node);
-    };
-    const visit = (node, env, top) => {
-      if (ts.isTypeNode(node)) return;
-      // A function the initializer only stores does not run while it is built.
-      if (top && ts.isFunctionLike(node) && !(ts.isCallExpression(node.parent) || ts.isNewExpression(node.parent)
-        || ts.isParenthesizedExpression(node.parent))) return;
-      if (ts.isClassLike(node)) return;
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind >= K.FirstAssignment
-          && node.operatorToken.kind <= K.LastAssignment) write(node.left, env, node);
-      if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken)) write(node.operand, env, node);
-      if (ts.isDeleteExpression(node)) write(node.expression, env, node);
-      // `const all = Registry.all;`
-      if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name) && holdsObject(node.name)) {
-        const root = rootOf(node.initializer, env);
-        if (root && !moduleVariable(node)) env.set(node, root);
-      }
-      if (ts.isCallExpression(node)) {
-        const callee = strip(node.expression);
-        if (ts.isPropertyAccessExpression(callee)) {
-          const root = rootOf(callee.expression, env);
-          if (root && MUTATORS.has(callee.name.text)) writes.set(root, node);
-          call(callee.name, node.arguments, env, callee.expression.kind === K.SuperKeyword ? undefined : callee.expression);
-        } else if (ts.isIdentifier(callee)) call(callee, node.arguments, env);
-      }
-      if (ts.isNewExpression(node) && ts.isIdentifier(strip(node.expression))) {
-        const declaration = symbolOf(strip(node.expression))?.valueDeclaration;
-        if (declaration && ts.isClassLike(declaration) && inModules(declaration)) construct(declaration, node.arguments, env);
-      }
-      if (ts.isPropertyAccessExpression(node)) {
-        const field = staticField(node.name);
-        if (field) reads.add(field);
-        for (const accessor of symbolOf(node.name)?.declarations ?? []) {
-          if ((ts.isGetAccessorDeclaration(accessor) || ts.isSetAccessorDeclaration(accessor)) && accessor.body
-              && inModules(accessor)) enter(accessor.body, new Map());
-        }
-      }
-      if (ts.isIdentifier(node)) {
-        const declaration = symbolOf(node)?.valueDeclaration;
-        if (declaration && moduleVariable(declaration)) reads.add(declaration);
-        // A function passed on (`run(bump)`) may be called by what it is passed to.
-        const called = ts.isCallExpression(node.parent) && node.parent.expression === node;
-        if (!called && underCall(node)) call(node, undefined, env);
-      }
-      ts.forEachChild(node, child => visit(child, env, top));
-    };
-    visit(start, new Map(), true);
-  }
-
-  const roots = [];
-  for (const module of modules.keys()) {
-    for (const statement of module.statements) {
-      if (ts.isVariableStatement(statement)) {
-        for (const declaration of statement.declarationList.declarations) {
-          if (declaration.initializer) roots.push({ declaration, code: declaration.initializer });
-        }
-      } else if (ts.isExportAssignment(statement)) roots.push({ code: statement.expression });
-      else if (ts.isClassDeclaration(statement)) {
-        for (const member of statement.members) {
-          if (ts.isPropertyDeclaration(member) && isStatic(member) && member.initializer) {
-            roots.push({ declaration: member, code: member.initializer });
-          } else if (ts.isClassStaticBlockDeclaration(member)) roots.push({ code: member.body });
-        }
-      } else if (!ts.isFunctionDeclaration(statement) && !ts.isImportDeclaration(statement) && !ts.isExportDeclaration(statement)
-          && !ts.isInterfaceDeclaration(statement) && !ts.isTypeAliasDeclaration(statement)) {
-        roots.push({ code: statement });
+      if ((ts.isVariableDeclaration(declaration) || ts.isPropertyDeclaration(declaration)
+          || ts.isPropertyAssignment(declaration)) && declaration.initializer) {
+        run(declaration.initializer);
+      } else if (ts.isShorthandPropertyAssignment(declaration)) {
+        const symbol = canonical(checker.getShorthandAssignmentValueSymbol(declaration));
+        for (const value of symbol?.declarations ?? []) if (!seen.has(value) && modules.has(value.getSourceFile())) call(value);
+      } else if (ts.isBindingElement(declaration)) {
+        let holder = declaration;
+        while (holder && !ts.isVariableDeclaration(holder) && !ts.isParameter(holder)) holder = holder.parent;
+        if (holder?.initializer) run(holder.initializer);
       }
     }
+    function refer(node, symbol, top) {
+      const declarations = symbol?.declarations ?? [];
+      const called = !top || underCall(node, root);
+      for (const declaration of declarations) {
+        if (!modules.has(declaration.getSourceFile())) continue;
+        const state = ts.isVariableDeclaration(declaration)
+          || ts.isPropertyDeclaration(declaration) && isStatic(declaration);
+        if (state) {
+          const parent = node.parent;
+          const into = (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node;
+          note(declaration, !called && !into ? 'copy' : writeKind(node) ?? 'read');
+        }
+        if (ts.isGetAccessorDeclaration(declaration) || ts.isSetAccessorDeclaration(declaration)) run(declaration);
+        else if (called) call(declaration);
+        // A member read through an interface or a base class may be an override elsewhere.
+        const name = (ts.isClassElement(declaration) || ts.isTypeElement(declaration) || ts.isObjectLiteralElementLike(declaration))
+          && memberName(declaration);
+        if (name !== undefined && name !== false) {
+          for (const member of membersNamed(name)) {
+            if (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) run(member);
+            else if (called) call(member);
+          }
+        }
+      }
+    }
+    function visit(node, top) {
+      if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return;
+      if (top && node !== root && ts.isFunctionLike(node) && !underCall(node, root)) return;
+      if (!top && ts.isFunctionLike(node) && isAsync(node)) asynchronous ??= node;
+      if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) {
+        const parent = node.parent;
+        const symbol = parent && ts.isShorthandPropertyAssignment(parent) && parent.name === node
+          ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(node);
+        // A declaration's own name is not a use of it.
+        if (!(parent && (ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent)) && parent.name === node)) {
+          refer(node, canonical(symbol), top);
+        }
+      } else if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {
+        refer(node.argumentExpression, checker.getSymbolAtLocation(node.argumentExpression), top);
+      }
+      ts.forEachChild(node, child => visit(child, top));
+    }
+    visit(root, true);
+    return { references, asynchronous };
   }
-  for (const root of roots) {
-    const writes = new Map();
-    root.reads = new Set();
-    run(root.code, writes, root.reads);
-    root.writes = writes;
-    // A static field's own initializer building it is not a change.
-    for (const [target, node] of writes) if (target !== root.declaration) changed.set(target, node);
-  }
-  const initializers = new Map();
-  for (const { declaration, writes, reads } of roots) {
-    if (!declaration) continue;
-    const effect = [...writes].find(([target]) => target !== declaration)?.[1]
-      ?? [...reads].filter(target => target !== declaration).map(target => changed.get(target)).find(Boolean);
-    if (effect) initializers.set(declaration, effect);
-  }
-  return { changed, initializers };
+  return { reach };
 }

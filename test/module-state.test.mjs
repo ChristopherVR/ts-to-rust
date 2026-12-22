@@ -308,11 +308,45 @@ test('mutable module state fails closed where sharing or timing would differ', a
       + 'export function f(): number { g(); const c = T; return c[0]!; }', /can only be read by element or length/u],
     ['escaping an array updated through a non-null assertion', 'const T = new Uint8Array(1);\n'
       + 'export function f(): Uint8Array { T[0]!++; return T; }', /can only be read by element or length/u],
-    ['an initializer reaching state', 'let n = 0;\nfunction next(): number { n += 1; return n; }\n'
-      + 'const A = [next()];\nexport function f(): number { return A[0]! + n; }', /module initializer that uses mutable module state/u],
     ['an array write that might create holes in a caught block', 'const xs = [1];\n'
       + 'export function f(i: number): void { try { xs[i] = 2; } catch {} }', /array element write inside a try|an element write whose index may be past the end|needs an element write whose index is an integer from 0/u],
     ['reassigning a typed array', 'let T = new Uint32Array(2);\nexport function f(): number { T = new Uint32Array(1); return T.length; }',
       /a typed array constant cannot be reassigned/u],
   ]);
+});
+
+test('a function of another module that only a parameter default calls is kept', async t => {
+  await compareStrings(t, `import { f } from './m';
+export function run(): string { return f(); }`, ['run'], {
+    'm.ts': `function next(): number { count++; return count; }
+function h(a: number = next()): number { return a; }
+let count: number = 0;
+export function f(): string { return [h(), h(10), h()].join(); }`,
+  });
+});
+
+test('lazily assigned module state returned after its test', async t => {
+  await compareStrings(t, `import { f } from './m';
+export function run(): string { return f() + f(); }`, ['run'], {
+    'm.ts': `class Service { n = 0; hit() { return ++this.n; } }
+type Config = { n: number };
+let service: Service | undefined;
+let config: Config | null = null;
+let names: string[] | undefined;
+function getService(): Service { if (!service) service = new Service(); return service; }
+function getConfig(): Config { if (config === null) config = { n: 1 }; return config; }
+function getNames(): string[] { if (!names) { names = ['a']; } return names; }
+export function f(): string {
+  getService().hit();
+  getConfig().n++;
+  getNames().push('b');
+  return [getService().hit(), getConfig().n, getNames().join()].join(' ');
+}`,
+  });
+});
+
+test('lazily assigned module state in an entry module function that is not exported', async t => {
+  await compareStrings(t, `let names: string[] | undefined;
+function getNames(): string[] { if (!names) { names = ['a']; } return names; }
+export function run(): string { getNames().push('b'); return getNames().join(); }`, ['run']);
 });

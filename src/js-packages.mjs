@@ -10,10 +10,16 @@ import { basename, dirname, extname, join, relative, resolve, sep } from 'node:p
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { insideDirectory, selectExport } from './package-resolution.mjs';
+import { esmToCommonJs } from './js-esm.mjs';
+import { accessorNames, rewriteClassDeclarations, usesForIn } from './js-classes.mjs';
+import { lowerSource } from './js-rewrites.mjs';
 
 const packageName = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/u;
 const requireConditions = new Set(['require', 'node', 'node-addons']);
 if (process.features.require_module) requireConditions.add('module-sync');
+// An `import` of an ES module (or a package with no CommonJS entry) uses the `import` condition.
+const importConditions = new Set(['import', 'node', 'node-addons']);
+if (process.features.require_module) importConditions.add('module-sync');
 
 export function packageNameOf(specifier) {
   const parts = specifier.split('/');
@@ -35,22 +41,22 @@ function exportTarget(data, subpath, name, conditions = requireConditions) {
   if (data.exports === undefined) return;
   const key = subpath ? './' + subpath : '.';
   const target = selectExport(data.exports, key, conditions, message => { throw packageError(name, message); });
-  if (typeof target !== 'string') throw packageError(name, `the package has no CommonJS entry for ${key}`);
+  if (typeof target !== 'string') throw packageError(name, `the package has no entry for ${key}`);
   return target;
 }
 
 // Node's CommonJS file resolution for a relative request inside a package: the exact file,
-// then `.js` and `.cjs`, then a directory's `index.js`. JSON, native addons and `main` fields
-// of nested directories are not modules this compiler accepts.
+// then `.js`, `.json` and `.cjs`, then a directory's `index.js` or `index.json`. Native addons
+// and `main` fields of nested directories are not modules this compiler accepts.
 function resolveRelative(from, request, folder, name, exported = false) {
   const base = exported ? fileURLToPath(new URL(request, pathToFileURL(from))) : resolve(dirname(from), request);
-  const candidates = exported ? [base] : [base, base + '.js', base + '.cjs', join(base, 'index.js')];
+  const candidates = exported ? [base] : [base, base + '.js', base + '.json', base + '.cjs', join(base, 'index.js'), join(base, 'index.json')];
   const found = candidates.find(regularFile);
   if (!found) throw packageError(name, `cannot resolve require('${request}') from ${relative(folder, from)}`);
   const exact = realpathSync.native(found);
   if (!inside(folder, exact)) throw packageError(name, `require('${request}') escapes the package`);
   if (relative(folder, exact).split(sep).includes('node_modules')) throw packageError(name, `require('${request}') reaches a nested package`);
-  if (!['.js', '.cjs'].includes(extname(exact))) throw packageError(name, `require('${request}') must load a .js or .cjs module`);
+  if (!['.js', '.cjs', '.mjs', '.json'].includes(extname(exact))) throw packageError(name, `require('${request}') must load a .js, .cjs, .mjs or .json module`);
   return exact;
 }
 
@@ -136,16 +142,37 @@ function locatePackage(name, fromDirectory, projectRoot, describe) {
   const folder = realpathSync.native(dirname(manifest));
   const data = JSON.parse(readFileSync(manifest, 'utf8'));
   if (data.name !== name) throw packageError(name, 'package metadata name does not match');
-  if (data.type === 'module') throw packageError(name, 'only CommonJS packages can be compiled from JavaScript source');
   // A legacy `browser` field remaps files for browser bundles; Node ignores it, and so does a
   // native target.
   return { folder, data };
 }
 
-// The CommonJS file a package request (`name` or `name/sub`) loads.
-function packageFile(found, name, subpath) {
+// Whether Node.js loads a file of the package at `folder` as an ES module: `.mjs`, or `.js` whose
+// nearest `package.json` says `"type": "module"`.
+function isModuleFile(file, folder) {
+  if (file.endsWith('.mjs')) return true;
+  if (!file.endsWith('.js')) return false;
+  for (let directory = dirname(file); insideDirectory(folder, directory); directory = dirname(directory)) {
+    const manifest = join(directory, 'package.json');
+    if (regularFile(manifest)) return JSON.parse(readFileSync(manifest, 'utf8')).type === 'module';
+    if (directory === folder) break;
+  }
+  return false;
+}
+
+// The file a package request (`name` or `name/sub`) loads, by `require` or, with
+// `esm`, by an ES module's `import`. A package that only offers `import` is loaded that way.
+function packageFile(found, name, subpath, esm = false) {
   const { folder, data } = found;
-  let main = exportTarget(data, subpath, name);
+  let conditions = esm ? importConditions : requireConditions;
+  if (!esm && data.exports !== undefined) {
+    try {
+      exportTarget(data, subpath, name);
+    } catch {
+      conditions = importConditions;
+    }
+  }
+  let main = exportTarget(data, subpath, name, conditions);
   if (main === undefined) main = subpath ? './' + subpath : data.main ?? 'index.js';
   if (!main.startsWith('.')) main = './' + main;
   return resolveRelative(join(folder, 'package.json'), main, folder, name, data.exports !== undefined);
@@ -174,15 +201,78 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
   const packages = new Map([[folder, name]]);
   const modules = new Map();
   let usesBuffer = false;
+  let classFiles = false;
+  const instanceFields = [];
+  const accessors = new Set();
+  let forIn;
   // `bound`: the directory package lookups stay inside (none for the compiler's own packages).
   const pending = [{ file: entry, folder, name, bound: projectRoot }];
+  // The module a specifier of the ES module at `from` loads, described for the rewrite (and
+  // queued for loading).
+  const describe = ({ file: from, folder: home, name: owner, bound }) => specifier => {
+    let next;
+    if (specifier.startsWith('./') || specifier.startsWith('../')) {
+      next = { file: resolveRelative(from, specifier, home, owner, true), folder: home, name: owner, bound };
+    } else {
+      const builtin = builtinModuleName(specifier);
+      const mapped = builtin && builtinPackages.get(builtin);
+      if (builtin && !mapped) return { file: specifier, esm: false, builtin, specifier };
+      const spec = mapped ? { name: mapped, subpath: '' } : packageNameOf(specifier);
+      if (!spec) throw new Error(`${from}: unsupported import '${specifier}'`);
+      let found;
+      let within = bound;
+      try {
+        if (mapped) {
+          try {
+            found = locatePackage(spec.name, compilerDirectory, undefined, 'package is not installed');
+            within = undefined;
+          } catch {
+            found = locatePackage(spec.name, dirname(from), projectRoot, 'package is not installed');
+            within = projectRoot;
+          }
+        } else found = locatePackage(spec.name, dirname(from), dependencyScope(home, bound), 'package is not installed');
+      } catch (error) {
+        throw new Error(`${from}: package dependency ${specifier} cannot be compiled: ${error.message}`);
+      }
+      const known = packages.get(found.folder);
+      if (known === undefined) packages.set(found.folder, spec.name);
+      next = { file: packageFile(found, spec.name, spec.subpath, true), folder: found.folder, name: spec.name, bound: within };
+    }
+    const esm = isModuleFile(next.file, next.folder);
+    return { ...next, esm, specifier, source: () => ts.createSourceFile(next.file, readFileSync(next.file, 'utf8'), ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS),
+      target: describe(next) };
+  };
   while (pending.length) {
-    const { file, folder: home, name: owner, bound } = pending.pop();
+    const item = pending.pop();
+    const { file, folder: home, name: owner, bound } = item;
     if (modules.has(file)) continue;
     const original = readFileSync(file, 'utf8');
-    const unwrapped = unwrapModule(ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
-    const declared = functionVars(ts.createSourceFile(file, unwrapped ?? original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
-    const text = declared?.text ?? unwrapped ?? original;
+    if (file.endsWith('.json')) {
+      modules.set(file, { file, requires: new Map(), builtins: new Map(), folder: home, package: owner, text: jsonModule(file, original) });
+      continue;
+    }
+    // An ES module is read as the CommonJS module it behaves as (src/js-esm.mjs).
+    const esm = isModuleFile(file, home);
+    const imported = new Map();
+    let commonJs = original;
+    if (esm) {
+      const resolver = describe(item);
+      commonJs = esmToCommonJs(file, ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS), specifier => {
+        const found = resolver(specifier);
+        imported.set(specifier, found);
+        return found;
+      });
+    }
+    const unwrapped = esm ? undefined : unwrapModule(ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
+    // Classes are read as constructor functions (src/js-classes.mjs).
+    const classes = rewriteClassDeclarations(file, ts.createSourceFile(file, unwrapped ?? commonJs, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS), instanceFields);
+    accessorNames(ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS), accessors);
+    classFiles ||= classes !== undefined;
+    forIn ??= usesForIn(ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS)) ? file : undefined;
+    // Object patterns and inline exported functions (src/js-rewrites.mjs).
+    const lowered = lowerSource(file, classes ?? unwrapped ?? commonJs) ?? classes ?? unwrapped;
+    const declared = functionVars(ts.createSourceFile(file, lowered ?? commonJs, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
+    const text = declared?.text ?? lowered ?? commonJs;
     usesBuffer ||= /\bBuffer\b/u.test(text);
     const source = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
     const requires = new Map();
@@ -193,6 +283,15 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
         return `${file}:${line + 1}:${character + 1}`;
       };
       if (call.specifier === undefined) throw new Error(`${at()}: require needs one string literal argument`);
+      if (esm) {
+        const found = imported.get(call.specifier);
+        if (found.builtin) builtins.set(call.specifier, found.builtin);
+        else {
+          requires.set(call.specifier, found.file);
+          pending.push({ file: found.file, folder: found.folder, name: found.name, bound: found.bound });
+        }
+        continue;
+      }
       if (call.specifier.startsWith('./') || call.specifier.startsWith('../')) {
         const target = resolveRelative(file, call.specifier, home, owner);
         requires.set(call.specifier, target);
@@ -235,11 +334,57 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
       requires.set(call.specifier, target);
       pending.push({ file: target, folder: found.folder, name: spec.name, bound: within });
     }
-    modules.set(file, { file, requires, builtins, folder: home, package: owner, ...(text === original ? {} : { text }),
+    modules.set(file, { file, requires, builtins, folder: home, package: owner, ...(esm ? { esm } : {}), ...(text === original ? {} : { text }),
       ...(declared ? { functionVars: declared.positions } : {}) });
+  }
+  checkModuleGraph(name, modules);
+  const shadowing = instanceFields.find(field => accessors.has(field.name));
+  if (shadowing) {
+    throw packageError(name, `the class field ${shadowing.name} at ${shadowing.at} has the name of an accessor of the package, which is unsupported`);
+  }
+  if (classFiles && forIn) {
+    throw packageError(name, `for...in in ${forIn} is unsupported in a package with classes (it would list their prototype methods)`);
   }
   usesBuffer ||= Boolean(types && /\bBuffer\b/u.test(readFileSync(types, 'utf8')));
   return { name, folder, entry, types: types && realpathSync.native(types), modules, packages, usesBuffer };
+}
+
+// A JSON module as the CommonJS module Node.js makes of it.
+function jsonModule(file, text) {
+  const source = text.replace(/^\uFEFF/u, '');
+  try {
+    JSON.parse(source, (key, value) => {
+      // A `__proto__` key is an ordinary property in JSON, and sets the prototype in an object literal.
+      if (key === '__proto__') throw new Error('a `__proto__` key is unsupported');
+      return value;
+    });
+  } catch (error) {
+    throw new Error(`${file}: ${error.message}`);
+  }
+  return `module.exports = (${source});\n`;
+}
+
+// What an ES module cannot do in the CommonJS form the lane reads: take part in an import cycle
+// (whose bindings are live and hoisted), or be loaded by `require`.
+function checkModuleGraph(name, modules) {
+  const state = new Map();
+  const stack = [];
+  (function visit(file) {
+    state.set(file, 'loading');
+    stack.push(file);
+    const module = modules.get(file);
+    for (const target of module.requires.values()) {
+      if (!module.esm && modules.get(target)?.esm) {
+        throw packageError(name, `require() of the ES module ${target} from the CommonJS module ${file} is unsupported`);
+      }
+      if (state.get(target) === 'loading') {
+        const cycle = stack.slice(stack.indexOf(target));
+        if (cycle.some(member => modules.get(member).esm)) throw packageError(name, `an import cycle through an ES module is unsupported: ${cycle.join(', ')}`);
+      } else if (!state.has(target)) visit(target);
+    }
+    stack.pop();
+    state.set(file, 'loaded');
+  })([...modules.keys()][0]);
 }
 
 // Resolve the declaration branch independently, with the same ordering
@@ -406,14 +551,29 @@ export function functionVars(source) {
   const edits = [];
   const positions = new Set();
   for (const statement of source.statements) {
-    if (!ts.isVariableStatement(statement) || statement.declarationList.flags & ts.NodeFlags.BlockScoped || statement.modifiers?.length) continue;
+    if (!ts.isVariableStatement(statement) || statement.modifiers?.length) continue;
+    const flags = statement.declarationList.flags & ts.NodeFlags.BlockScoped;
+    if (flags && flags !== ts.NodeFlags.Const) continue;
     const [declaration, ...others] = statement.declarationList.declarations;
     if (others.length || !ts.isIdentifier(declaration.name) || !declaration.initializer) continue;
     const name = declaration.name.text;
     const fn = stripParens(declaration.initializer);
-    if (!ts.isFunctionExpression(fn) || fn.name || fn.asteriskToken || fn.modifiers?.length || fn.typeParameters) continue;
+    const arrow = ts.isArrowFunction(fn) && !usesArrowScope(fn);
+    if (!(ts.isFunctionExpression(fn) && !fn.name && !fn.asteriskToken || arrow) || fn.modifiers?.length || fn.typeParameters) continue;
     if (counts.get(name) !== 1 || changed.has(name)) continue;
     const start = statement.getStart(source);
+    if (arrow) {
+      // `const f = x => x + 1` binds what `function f(x) { return x + 1 }` does, when the arrow
+      // does not read the `this` or `arguments` around it.
+      const parameters = fn.parameters.length ? text.slice(fn.parameters[0].getStart(source), fn.parameters.at(-1).end) : '';
+      const body = text.slice(fn.body.getStart(source), fn.body.end);
+      const written = `function ${name}(${parameters}) ${ts.isBlock(fn.body) ? body : `{ return ${body}; }`}`;
+      const lines = value => value.split('\n').length;
+      if (lines(written) > lines(text.slice(start, statement.end))) continue;
+      edits.push({ from: start, to: statement.end, text: written + '\n'.repeat(lines(text.slice(start, statement.end)) - lines(written)) });
+      positions.add(start);
+      continue;
+    }
     const open = fn.parameters.pos - 1; // the parameter list's '('
     const head = `function ${name}`;
     if (text[open] !== '(' || open - start < head.length) continue;
@@ -425,7 +585,7 @@ export function functionVars(source) {
   let result = '';
   let cursor = 0;
   for (const edit of edits) {
-    result += text.slice(cursor, edit.from) + edit.text + blank(edit.from + edit.text.length, edit.to);
+    result += text.slice(cursor, edit.from) + edit.text + blank(Math.min(edit.from + edit.text.length, edit.to), edit.to);
     cursor = edit.to;
   }
   return { text: result + text.slice(cursor), positions };
@@ -434,4 +594,16 @@ export function functionVars(source) {
 function stripParens(node) {
   while (node && ts.isParenthesizedExpression(node)) node = node.expression;
   return node;
+}
+
+// Whether an arrow function reads the `this`, `arguments`, `super` or `new.target` around it.
+function usesArrowScope(arrow) {
+  let found = false;
+  (function visit(node) {
+    if (found || node !== arrow && ts.isFunctionLike(node) && !ts.isArrowFunction(node) || ts.isClassLike(node)) return;
+    if (node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword || ts.isMetaProperty(node)
+        || ts.isIdentifier(node) && node.text === 'arguments') found = true;
+    else ts.forEachChild(node, visit);
+  })(arrow);
+  return found;
 }

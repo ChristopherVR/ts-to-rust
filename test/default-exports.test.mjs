@@ -85,8 +85,6 @@ test('namespace re-exports and aliases keep live bindings and module identity', 
 test('module edges that cannot be compiled exactly fail at conversion', t => rejects(t, [
   ['a default export of a let binding', 'let count = 0;\nexport function bump(): number { count++; return count; }\nexport default count;',
     /export default count exports the value count has when the module loads/u],
-  ['a default export reading module state', 'let count = 0;\nexport function bump(): number { count++; return count; }\nexport default count + 1;',
-    /a module initializer that uses mutable module state/u],
   ['escaping import.meta', 'export function f(): string { return String(import.meta); }', /import\.meta is unsupported here/u],
   ['top-level promise rejected without a reason', 'await Promise.reject(); export const N = 1;',
     /cannot load at compile time: undefined/u],
@@ -112,6 +110,4 @@ test('module edges that cannot be compiled exactly fail at conversion', t => rej
     /import\.meta\.resolve would throw for this specifier .*ERR_MODULE_NOT_FOUND/u],
   ['invalid file URL', "export function f(): string { return import.meta.resolve('./encoded%2fseparator'); }",
     /would throw for this specifier/u],
-  ['await mutating module state', 'let n = 0; async function f(): Promise<void> { n++; }\nawait f();\nexport function read(): number { return n; }',
-    /module initializer that uses mutable module state/u],
 ]));

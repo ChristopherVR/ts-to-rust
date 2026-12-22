@@ -972,11 +972,13 @@ test('JavaScript packages fail closed at their JavaScript source position', t =>
   }
 });
 
-test('ESM packages and missing packages are rejected', t => {
-  const { write, compile } = workspace(t, [{ esm: { 'package.json': JSON.stringify({ name: 'esm', type: 'module', main: 'index.js' }),
-    'index.js': 'export const x = 1;\n' } }]);
-  write('entry.ts', "import { x } from 'esm';\nexport function g(): number { return x; }\n");
-  assert.match(compile('--compile-package', 'esm').stderr, /only CommonJS packages can be compiled from JavaScript source/u);
+test('an ES module package without declarations compiles from its source', t => matchesNode(t, [{ esm: {
+  'package.json': JSON.stringify({ name: 'esm', type: 'module', main: 'index.js' }), 'index.js': 'export const x = 1;\n' } }],
+"import { x } from 'esm';\nexport function main(): number { return x; }\n", ['--compile-package', 'esm']));
+
+test('missing packages are rejected', t => {
+  const { write, compile } = workspace(t, []);
+  write('entry.ts', "export function g(): number { return 1; }\n");
   assert.match(compile('--compile-package', 'absent').stderr, /--compile-package absent: package is not installed/u);
 });
 
@@ -6885,4 +6887,222 @@ test('fallbacks to unset option fields and getter-only accessor overrides match 
     "\treturn quiet.parse('x') + ',' + loud.parse('y') + ',' + loud.parse('<a/>') + ',' + seen.join(';') + ',' + lists();",
     '}',
   ].join('\n') + '\n', ['--compile-package', 'parsing']);
+});
+
+test('a package requires JSON files', t => matchesNode(t, [{ kit: {
+  'package.json': JSON.stringify({ name: 'kit', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': 'export function f(n: number): string; export function info(): string;',
+  'index.js': `var data = require('./data.json');
+    var table = require('./table');
+    exports.f = function f(n) { return String(data.base + n + table.names.length); };
+    exports.info = function info() { return data.label + '/' + data.list.join('-') + table.names[1]; };`,
+  'data.json': '{"base": 10, "label": "lbl", "list": [1, 2, 3]}',
+  'table/index.json': '{"names": ["a", "b"]}',
+} }], `import { f, info } from 'kit';
+export function main(): string { return f(3) + ':' + info(); }`, ['--compile-package', 'kit']));
+
+// ES modules of a package are read as the CommonJS modules they behave as (src/js-esm.mjs).
+const esmKit = (files, types, manifest = {}) => ({ kit: {
+  'package.json': JSON.stringify({ name: 'kit', version: '1.0.0', type: 'module', main: 'index.js', types: 'index.d.ts', ...manifest }),
+  'index.d.ts': types, ...files,
+} });
+
+test('an ES module package loads its modules in import order', t => matchesNode(t, [esmKit({
+  'index.js': `export { words } from './words.js';
+import { log } from './log.js';
+import twice, { K, scale } from './math.js';
+log.push('index');
+import './later.js';
+import * as math from './math.js';
+export const limit = K * 2;
+export default function run(n) { return log.join(' ') + ' ' + twice(n) + ' ' + scale(n) + ' ' + math.K + ' ' + limit; }
+let count = 0;
+export function next() { count++; return count; }`,
+  'log.js': 'export const log = [];',
+  'words.js': `import { log } from './log.js';
+log.push('words');
+export function words() { return 'w'; }`,
+  'math.js': `import { log } from './log.js';
+log.push('math');
+export const K = 3;
+export const scale = (n) => n * K;
+export default function twice(n) { return n * 2; }`,
+  'later.js': `import { log } from './log.js';
+log.push('later');`,
+}, `declare function run(n: number): string;
+export default run;
+export declare const limit: number;
+export declare function words(): string;
+export declare function next(): number;`)], `import run, { limit, next, words } from 'kit';
+export function main(): string { return run(2) + ' ' + run(3) + ' ' + next() + next() + limit + words(); }`, ['--compile-package', 'kit']));
+
+test('an ES module package imports a CommonJS module, star exports and an .mjs entry', t => matchesNode(t, [{
+  kit: {
+    'package.json': JSON.stringify({ name: 'kit', version: '1.0.0', exports: { '.': { types: './index.d.mts', import: './index.mjs' } } }),
+    'index.d.mts': 'export declare function a(n: number): number; export declare function b(n: number): number; export declare function c(n: number): number;',
+    'index.mjs': `export * from './a.mjs';
+export { b, default as c } from './b.mjs';`,
+    'a.mjs': `import add from './add.cjs';
+export function a(n) { return add(n); }`,
+    'b.mjs': 'export function b(n) { return n + 2; }\nexport default function (n) { return n + 3; }',
+    'add.cjs': 'module.exports = function add(n) { return n + 9; };',
+  },
+}], `import { a, b, c } from 'kit';
+export function main(): string { return [a(1), b(1), c(1)].join(); }`, ['--compile-package', 'kit']));
+
+test('ES modules that a require() cannot reproduce fail closed', async t => {
+  const cases = [
+    ['a reassigned export', { 'index.js': 'export let v = 1;\nexport function f(n) { v = n; return v; }' }, /exported binding v is reassigned by a function/u],
+    ['an import cycle', { 'index.js': "import { g } from './g.js';\nexport function f(n) { return g(n); }",
+      'g.js': "import { f } from './index.js';\nexport function g(n) { return n; }" }, /import cycle through an ES module/u],
+    ['this at the top level', { 'index.js': 'export function f(n) { return n; }\nconst self = this;' }, /`this` is undefined at the top level/u],
+    ['require in an ES module', { 'index.js': "const x = require('./x.js');\nexport function f(n) { return n; }" }, /require is not defined in an ES module/u],
+    ['a named import of a CommonJS module', { 'index.js': "import { g } from './g.cjs';\nexport function f(n) { return g(n); }",
+      'g.cjs': 'exports.g = function (n) { return n; };' }, /named import of the CommonJS module/u],
+    ['top-level await', { 'index.js': 'await 0;\nexport function f(n) { return n; }' }, /top-level await is unsupported/u],
+    ['an assigned import', { 'index.js': "import { K } from './k.js';\nexport function f(n) { K = n; return K; }",
+      'k.js': 'export const K = 1;' }, /assignment to the import K/u],
+  ];
+  for (const [label, files, expected] of cases) {
+    await t.test(label, child => {
+      const { write, compile } = workspace(child, [esmKit(files, 'export declare function f(n: number): number;')]);
+      write('entry.ts', "import { f } from 'kit';\nexport function main(): number { return f(1); }");
+      const result = compile('--compile-package', 'kit');
+      assert.notEqual(result.status, 0, 'expected a conversion error');
+      assert.match(result.stderr, expected);
+    });
+  }
+});
+
+test('a package keeps an environment variable it read while loading in a constant', t => matchesNode(t, [{ kit: {
+  'package.json': JSON.stringify({ name: 'kit', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': 'export function f(n: number): string;',
+  'index.js': "const mode = process.env.TSR_TEST_UNSET_MODE; exports.f = function f(n) { return n + ':' + (mode === 'production'); };",
+} }], `import { f } from 'kit';
+export function main(): string { return f(1); }`, ['--compile-package', 'kit']));
+
+// Classes of a package are read as constructor functions (src/js-classes.mjs).
+const classKit = (source, types, extra = {}) => ({ kit: {
+  'package.json': JSON.stringify({ name: 'kit', version: '1.0.0', main: 'index.js', types: 'index.d.ts', ...extra }),
+  'index.d.ts': types, 'index.js': source,
+} });
+
+test('class declarations in a package keep their fields, accessors, statics and inheritance', t => matchesNode(t, [classKit(`class A {
+  count = 0;
+  static made = 0;
+  constructor(x) {
+    this.x = x;
+    A.made++;
+  }
+  get() { this.count++; return this.x + this.count; }
+  get twice() { return this.x * 2; }
+  set twice(v) { this.x = v / 2; }
+  static make(n) { return new A(n); }
+}
+class B extends A {
+  y = 2;
+  constructor(x) {
+    super(x);
+    this.y = this.y + x;
+  }
+  get() { return this.x + this.y; }
+}
+class C extends B {}
+exports.f = function f(n) {
+  const a = A.make(n); const b = new B(n); const c = new C(n + 1);
+  a.twice = 10;
+  return [a.get(), a.twice, b.get(), c.get(), A.made, c instanceof A, b instanceof C].join();
+};
+`, 'export function f(n: number): string;')], `import { f } from 'kit';
+export function main(): string { return f(1) + ' ' + f(4); }`, ['--compile-package', 'kit']));
+
+test('exported classes of an ES module package', t => matchesNode(t, [classKit(`export class Counter {
+  constructor(start) { this.value = start; }
+  bump() { return ++this.value; }
+  static zero() { return new Counter(0); }
+}
+export default class Box {
+  static label = 'box';
+  constructor(v) { this.v = v; }
+  show() { return '[' + this.v + ']'; }
+}
+`, `export declare class Counter { constructor(start: number); value: number; bump(): number; static zero(): Counter; }
+declare class Box { static label: string; v: string; constructor(v: string); show(): string; }
+export default Box;`, { type: 'module' })], `import Box, { Counter } from 'kit';
+export function main(): string {
+  const counter = new Counter(5);
+  counter.bump();
+  const box = new Box('a');
+  return counter.bump() + ':' + counter.value + ':' + Counter.zero().value + box.show() + Box.label;
+}`, ['--compile-package', 'kit']));
+
+test('classes a constructor function cannot reproduce fail closed', async t => {
+  const cases = [
+    ['a call without new', 'class A {}\nexports.f = function f(n) { A(); return n; };', /calling the class A without new/u],
+    ['super.method', 'class A { m() { return 1; } }\nclass B extends A { m() { return super.m() + 1; } }\nexports.f = function f(n) { return new B().m(); };',
+      /super\.member is unsupported/u],
+    ['a static read through a subclass', 'class A { static s() { return 1; } }\nclass B extends A {}\nexports.f = function f(n) { return B.s(); };',
+      /static member through the subclass B/u],
+    ['a field with the name of an accessor', 'class A { set x(v) { this.y = v; } }\nclass B extends A { x = 1; }\nexports.f = function f(n) { return new B().x; };',
+      /class field x .* has the name of an accessor/u],
+    ['for...in', 'class A { m() {} }\nexports.f = function f(n) { var s = 0; for (var k in new A()) s++; return s; };', /for\.\.\.in in .* is unsupported in a package with classes/u],
+    ['use before the declaration', 'var a = new A();\nclass A {}\nexports.f = function f(n) { return n; };', /class A is used before its declaration/u],
+    ['extending a built-in', 'class E extends Error {}\nexports.f = function f(n) { return n; };', /extending Error, which is not a constructor of the package/u],
+    ['a private member', 'class A { #x = 1; get() { return this.#x; } }\nexports.f = function f(n) { return new A().get(); };',
+      /computed and private class members are unsupported/u],
+    ['a generator method', 'class A { *m() { yield 1; } }\nexports.f = function f(n) { return n; };', /generator, accessor and decorated class members/u],
+  ];
+  for (const [label, source, expected] of cases) {
+    await t.test(label, child => {
+      const { write, compile } = workspace(child, [classKit(source, 'export declare function f(n: number): number;')]);
+      write('entry.ts', "import { f } from 'kit';\nexport function main(): number { return f(1); }");
+      const result = compile('--compile-package', 'kit');
+      assert.notEqual(result.status, 0, 'expected a conversion error');
+      assert.match(result.stderr, expected);
+    });
+  }
+});
+
+// Parameter defaults, object patterns and inline exported functions of a package.
+test('parameter defaults in a package apply when the argument is undefined', t => matchesNode(t, [classKit(`var count = 0;
+function next() { count++; return count; }
+function g(a, b = 3) { return a + ':' + b; }
+function h(a = next()) { return a; }
+class A { constructor(x = 2) { this.x = x; } get(y = this.x + 1) { return this.x * 10 + y; } }
+exports.g = g;
+exports.f = function f(n) {
+  return [g(n), g(n, undefined), g(n, 1), h(), h(10), h(), new A().get(), new A(n).get(7),
+    new A(undefined).get(undefined)].join();
+};
+`, 'export function f(n: number): string; export function g(a: number, b?: number): string;')], `import { f, g } from 'kit';
+export function main(): string { const u: number | undefined = undefined; return f(1) + ' ' + g(1, u) + g(2, 5) + g(3); }`,
+['--compile-package', 'kit']));
+
+test('object patterns and inline exported functions in a package', t => matchesNode(t, [{ kit: {
+  'package.json': JSON.stringify({ name: 'kit', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': `export declare function a(o: { a: number; b?: number }): number;
+export declare function b(o: { a: number; b?: string }, c: number): string;
+export declare function c(n: number): string;
+export declare function d(n: number): string;`,
+  'index.js': `const { twice, K } = require('./u');
+function mk() { return { p: { q: 'x', r: 2 }, s: 3 }; }
+class P { constructor({ x, y = 1 }) { this.x = x; this.y = y; } sum({ z } = { z: 3 }) { return this.x + this.y + z; } }
+module.exports = {
+  a(o) { var { a, b = 2 } = o; return twice(a) + b + K; },
+  b({ a, b = 'z' }, c) { return a + b + c; },
+  c: function (n) { const { p: { q, r }, s: t } = mk(); return [{ v: n }].map(({ v }) => v + 1).join() + q + r + t; },
+  d: (n) => { var p = new P({ x: n }); return p.sum() + ',' + p.sum({ z: 1 }); },
+};`,
+  'u.js': 'exports.twice = function twice(n) { return n * 2; };\nexports.K = 5;',
+} }], `import { a, b, c, d } from 'kit';
+export function main(): string { return [a({ a: 1 }), a({ a: 3, b: 4 }), b({ a: 1 }, 2), b({ a: 1, b: 'q' }, 3), c(1), d(1)].join(' '); }`,
+['--compile-package', 'kit']));
+
+test('destructuring a value that may be undefined fails closed', t => {
+  const { write, compile } = workspace(t, [classKit('function g({ a }) { return a; }\nexports.f = function f(o) { try { return g(o); } catch (e) { return String(e.message); } };',
+    'export declare function f(o?: { a: string }): string;')]);
+  write('entry.ts', "import { f } from 'kit';\nexport function main(): string { return f({ a: 'x' }) + f(); }");
+  const result = compile('--compile-package', 'kit');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /destructuring a value that may be undefined or null is unsupported/u);
 });

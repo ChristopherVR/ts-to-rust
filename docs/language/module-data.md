@@ -7,7 +7,7 @@ title: Module data and state
 ## Exports
 
 - Exported number/boolean constants and named functions or module-level `const` arrows with explicit parameter and return types.
-- Constant initializers can use checked constants and finite numeric arithmetic directly; anything else is computed at compile time (below).
+- Constant initializers can use checked constants and finite numeric arithmetic directly; anything else is computed at compile time (below). A constant may be `undefined` or `null`, also with a wider type (`const fallback: string | undefined = undefined;`, `const port: number | null = 80`).
 - A module that only declares, imports and re-exports types (interfaces, type aliases, `export type { ... }`) has no run-time part: TypeScript erases it, and it compiles to an empty Rust module. Any other module must export at least one supported item.
 - Default exports of declarations, names and expressions (an expression is a module constant named `default`); see [Default exports](../modules/resolution.md#default-exports).
 
@@ -59,6 +59,10 @@ A `let` holding a whole collection (`let names: Set<string> | undefined`) is ass
 
 Module constants may hold function values: `export const twice = double` (another name for a module function, compiled as a function with the same body), and records or dictionaries of functions with shorthand properties (`{ double, triple }`).
 
-The compiler rejects exported `let` bindings (live bindings), returning a `let` collection that is changed in place or as a mutable type (a copy would not be shared), copying out a typed array held in a static cell, and module initializers that read the state or call a function that may reach it. Module data is built lazily in Rust and at load time in JavaScript. A function the initializer only stores (`{ sha1, md5 }` of module functions, an arrow in a table) does not run while the data is built, so it may use module state. An initializer that reads a [shared](sharing.md) collection the program changes (`const copy = [...list, 2]`) takes its value from evaluating the modules while converting; it fails at conversion when that value cannot be rebuilt, and so does an initializer that changes another collection of module data.
+The compiler rejects exported `let` bindings (live bindings), returning a `let` collection that is changed in place or as a mutable type (a copy would not be shared), and copying out a typed array held in a static cell. Module data is built lazily in Rust and at load time in JavaScript, so whatever loading may change starts with what loading leaves (below). ### Code that changes state while loading
+
+A module initializer, static field initializer or top-level statement may change module state, static fields or module data: a constructor that numbers its instances (`const first = new Item()`), a function that fills a registry (`const id = register('a')`). The compiler follows what such code may reach, through calls, constructors, methods (also those a call through an interface or a base class may run), getters and stored function values, and gives everything it may change, and whatever is computed from state, the value compile-time evaluation leaves: state starts with it, and `new Item()` in a function goes on from there. That value must be plain data or objects the compiler can rebuild; state holding functions that loading changes fails at conversion (`... could not be computed at compile time`). So does a call to an async function while the modules load, outside a graph with [top-level await](../modules/resolution.md#top-level-await), since what follows its first `await` runs after the modules load, and initialization of a module that `import()` loads that changes state of a module loaded before it.
+
+An initializer that reads a [shared](sharing.md) collection the program changes (`const copy = [...list, 2]`) takes its value from evaluating the modules while converting; it fails at conversion when that value cannot be rebuilt, and so does an initializer that changes another collection of module data.
 
 Static class fields are lazily initialized shared cells too (see [Classes](classes.md)).
