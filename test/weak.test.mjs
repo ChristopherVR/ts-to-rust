@@ -428,6 +428,27 @@ export function more(): string {
 `, ['more']);
 });
 
+// Entries built elsewhere are added in iteration order; a later value of a key replaces an earlier.
+test('weak collections built from arrays, Sets and Maps match JavaScript', async t => {
+  await compareStrings(t, `
+class Node { constructor(public name: string) {} }
+function pairs(a: Node, b: Node): [Node, number][] { return [[a, 1], [b, 2], [a, 3]]; }
+export function built(): string {
+  const a = new Node('a'); const b = new Node('b'); const c = new Node('c');
+  const list = pairs(a, b);
+  const fromArray = new WeakMap(list);
+  list.push([c, 4]);
+  const fromMap = new WeakMap<Node, string>(new Map([[b, 'x'], [c, 'y']]));
+  const nodes = [a, b, a];
+  const set = new WeakSet(nodes);
+  const fromSet = new WeakSet(new Set([c]));
+  nodes.push(c);
+  return [fromArray.get(a), fromArray.get(b), fromArray.has(c), fromMap.get(a), fromMap.get(c),
+    set.has(a), set.has(c), fromSet.has(c), fromSet.has(b), list.length].join();
+}
+`, ['built']);
+});
+
 test('weak collections outside the exact subset fail at conversion', async t => {
   const NODE = 'class Node { name = ""; }\n';
   await rejects(t, [
@@ -435,8 +456,6 @@ test('weak collections outside the exact subset fail at conversion', async t => 
       /FinalizationRegistry held values cannot be arrays, Maps, Sets, dictionaries or typed arrays/u],
     ['a WeakRef to object', 'export function f(n: Node): boolean { const r = new WeakRef<object>(n); return r.deref() !== undefined; }',
       /a WeakRef target must be a class instance or an object type, not object/u],
-    ['entries that are not a literal', 'export function f(n: Node): boolean { const pairs: [Node, number][] = [[n, 1]]; const m = new WeakMap<Node, number>(pairs); return m.has(n); }',
-      /new WeakMap\(entries\) needs an array literal of \[key, value\] pairs/u],
     ['a dynamic value as a key', 'const m = new WeakMap<object, number>();\nfunction g(o: object | undefined): boolean { return o ? m.has(o) : false; }\n'
       + 'export function f(): boolean { return g(undefined); }',
       /a dynamic value \(from unknown, object or JSON.parse\) as a weak key or target is unsupported/u],

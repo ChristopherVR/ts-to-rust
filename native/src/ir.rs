@@ -772,6 +772,8 @@ pub(crate) enum WeakOp {
     KeyType,
     /// `new WeakMap()`, `new WeakSet()`.
     New,
+    /// `new WeakSet(array)`, `new WeakMap(pairs)` of an array that is not a literal.
+    NewFrom,
     /// `new WeakRef(target)`.
     NewRef,
     /// `new FinalizationRegistry(cleanup)`: the cleanup is an owned function value.

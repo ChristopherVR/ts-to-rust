@@ -15575,10 +15575,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // `new WeakMap([[key, value], ..])`, `new WeakSet([key, ..])`: an array literal, whose
         // entries are evaluated before any is added (as the iteration of the array does).
         const entries = args.length ? stripAssertions(args[0]) : undefined;
-        if (entries && !(ts.isArrayLiteralExpression(entries) && !entries.elements.some(ts.isSpreadElement))) {
-          fail(args[0], `new ${name}(entries) needs an array literal of ${kind === 'weakmap' ? '[key, value] pairs' : 'objects'}`);
-        }
         const [key, value] = kind === 'weakmap' ? split(inner) : [inner];
+        if (entries && !(ts.isArrayLiteralExpression(entries) && !entries.elements.some(ts.isSpreadElement))) {
+          // Entries built elsewhere (an array, a Set, a Map): each is added in iteration order.
+          const source = readShared(iterableArray(entries, locals), entries);
+          const element = elementOf(source.type);
+          const fields = element && tupleOf(element);
+          const taken = held => held === key || key === 'object' && Boolean(classOf(held) || recordOf(held) && !tupleOf(held));
+          const fits = key !== 'symbol' && key !== 'weakkey' && element
+            && (kind === 'weakset' ? taken(element) : fields?.length === 2 && taken(fields[0].type) && fields[1].type === value);
+          if (!fits) fail(entries, `new ${name}(entries) of ${source.type} needs ${kind === 'weakmap' ? '[object, value] tuples of its types' : 'its object type'}`);
+          return { type, ir: { kind: 'weakcall', op: 'newfrom', type, args: [source.ir], symbolcheck: false } };
+        }
         const lowered = (entries?.elements ?? []).flatMap(element => {
           if (kind === 'weakset') return [object(element, key)];
           const pair = stripAssertions(element);
