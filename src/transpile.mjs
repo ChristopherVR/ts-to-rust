@@ -23,6 +23,7 @@ import { rewriteStaticThis } from './static-this.mjs';
 import { rewriteComputedMembers } from './computed-members.mjs';
 import { placeholderFunction, thisArrow } from './constructor-closures.mjs';
 import { seesNoneOf } from './early-object.mjs';
+import { findLoadEffects } from './load-effects.mjs';
 import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
@@ -5574,6 +5575,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
+  // Loading that changes static fields or module data (src/load-effects.mjs): those, and what
+  // the code doing it makes, take the values the whole loading leaves.
+  const loadEffects = findLoadEffects({ modules, checker });
+  const loadTargets = new Map([...loadEffects.changed, ...loadEffects.initializers]);
+
   // Module data is built lazily on first use, while JavaScript builds it as the module loads,
   // so an initializer that reads mutable module state, or calls a function that may reach it,
   // would observe (or make) changes at a different time.
@@ -5700,14 +5706,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (changes) fail(changes, 'a module initializer that changes a collection of module data is unsupported (module data is built lazily, so the change would come late)');
     };
     for (const binding of symbols.values()) {
-      if (binding.data && binding.declaration?.initializer && !ts.isFunctionLike(stripAssertions(binding.declaration.initializer))) {
+      if (binding.data && binding.declaration?.initializer && !ts.isFunctionLike(stripAssertions(binding.declaration.initializer))
+          && !loadTargets.has(binding.declaration)) {
         visitReads(binding.declaration.initializer, binding);
       }
     }
     for (const module of modules.keys()) for (const statement of module.statements) {
       if (!ts.isClassDeclaration(statement)) continue;
       for (const member of statement.members) {
-        if (ts.isPropertyDeclaration(member) && member.initializer && isStaticMember(member)) visitReads(member.initializer);
+        if (ts.isPropertyDeclaration(member) && member.initializer && isStaticMember(member) && !loadTargets.has(member)) {
+          visitReads(member.initializer);
+        }
       }
     }
   }
@@ -5909,6 +5918,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     loadsEarly = loaded.error ? undefined : loaded.early !== 0;
   }
+  if (loadEffects.changed.size) {
+    evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
+    const loaded = evaluateModules.earlyUses();
+    if (loaded.error) failEffect(loadTargets.keys().next().value, loaded.error);
+    loadsEarly = true;
+  }
+  function failEffect(declaration, error) {
+    fail(loadTargets.get(declaration), 'code that runs while the modules load changes static fields or module data here, and'
+      + ` what the loading leaves in ${declaration.name.getText()} could not be computed at compile time`
+      + (error ? ': ' + error : '') + '; make the change in a function the program calls');
+  }
   // The compile-time load cannot tell what happens there (it uses node:fs, the time...).
   function checkEarlyUses() {
     if (loadsEarly !== undefined) return;
@@ -5925,6 +5945,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const result = read();
     const value = !result.error && materialize(result.value, type, declaration);
     if (!value && earlyUses.has(declaration)) failEarly(earlyUses.get(declaration).node, result.error);
+    if (!value && loadTargets.has(declaration)) failEffect(declaration, result.error);
     return value || undefined;
   }
   for (const binding of constants.values()) if (!binding.data && !binding.regex) checkedConstant(binding);
@@ -28354,7 +28375,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(block, `a static block runs when the modules load at compile time, and static field ${field.key} could not be computed from it`
           + (result.error ? ': ' + result.error : ''));
       }
-    } else if (!initializer) {
+    } else if (!initializer && !loadTargets.has(field.decl)) {
       if (!definedOf(field.type)) fail(field.decl, 'a static field needs an initializer');
       value = { kind: 'undefined', type: field.type };
     } else if ((value = loadedValue(field.decl, field.type, () => evaluateModules.left(field.class.node.getSourceFile(), ts.isPrivateIdentifier(field.decl.name)
