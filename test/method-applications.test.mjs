@@ -50,3 +50,50 @@ export function applied(): string {
 test('call, apply and bind of methods, and of super methods', async t => {
   await compareStrings(t, SOURCE, ['counters', 'formatting', 'applied']);
 });
+
+const EMITTER = `
+type Events = { data: string; error: Error; close: undefined };
+class Emitter {
+  private handlers = new Map<string, Array<(arg: string) => void>>();
+  on(event: string, handler: (arg: string) => void): this {
+    const list = this.handlers.get(event) ?? [];
+    list.push(handler);
+    this.handlers.set(event, list);
+    return this;
+  }
+  off(event: string, handler: (arg: string) => void): void {
+    this.handlers.set(event, (this.handlers.get(event) ?? []).filter(h => h !== handler));
+  }
+  emit(event: string, arg: string): void {
+    this.handlers.get(event)?.forEach(h => h(arg));
+  }
+}
+class Recorder {
+  seen: string[] = [];
+  constructor(readonly name: string) {}
+  handle = (arg: string): void => { this.seen.push(this.name + ":" + arg); };
+  onClose(arg: string): void { this.seen.push("close " + arg); }
+}
+export function emitter(): string {
+  const e = new Emitter();
+  const r = new Recorder("r");
+  e.on("data", r.handle).on("close", r.onClose.bind(r));
+  e.emit("data", "1");
+  e.emit("close", "now");
+  e.off("data", r.handle);
+  e.emit("data", "2");
+  return r.seen.join();
+}
+export function subscribe(): string {
+  const e = new Emitter();
+  const log: string[] = [];
+  const once = (x: string): void => { log.push(x); e.off("t", once); };
+  e.on("t", once);
+  e.emit("t", "a"); e.emit("t", "b");
+  return log.join();
+}
+`;
+
+test('a field arrow function passed to the program is the same function each time', async t => {
+  await compareStrings(t, EMITTER, ['emitter', 'subscribe']);
+});

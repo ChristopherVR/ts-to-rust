@@ -304,6 +304,22 @@ function contextualCount(context, node) {
 // Declared parameters of a function declaration, without a `this` parameter.
 const ownParameters = declaration => declaration.parameters.filter(parameter => !(ts.isIdentifier(parameter.name) && parameter.name.text === 'this'));
 
+// Whether `node` reads a property initialized with an arrow function whose parameter and result
+// types are those of the function type expected of it.
+function passedAsIs(checker, node) {
+  const declaration = checker.getSymbolAtLocation(node.name)?.valueDeclaration;
+  const value = declaration && ts.isPropertyDeclaration(declaration) && declaration.initializer;
+  const expected = checker.getContextualType(node);
+  if (!value || !ts.isArrowFunction(value) || !expected) return false;
+  const [own, ...others] = checker.getTypeAtLocation(node).getCallSignatures();
+  const [wanted, ...more] = checker.getNonNullableType(expected).getCallSignatures();
+  if (!own || !wanted || others.length || more.length || own.parameters.length !== wanted.parameters.length) return false;
+  const text = type => checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation);
+  const parameter = item => text(checker.getTypeOfSymbolAtLocation(item, node));
+  return text(own.getReturnType()) === text(wanted.getReturnType())
+    && own.parameters.every((item, index) => parameter(item) === parameter(wanted.parameters[index]));
+}
+
 // `recv.method` (or a built-in function name) as a callback argument.
 function methodArgument(context, node) {
   const { checker, fail } = context;
@@ -398,6 +414,9 @@ function methodArgument(context, node) {
   }
   const supplied = contextualCount(context, node);
   if (supplied === undefined) return false;
+  // A field's arrow function of the very type a function of the program takes is passed as it
+  // is, the same function each time (so `off(handler)` finds the one `on(handler)` kept).
+  if (ts.isPropertyAccessExpression(node) && !place.lib && !once && passedAsIs(checker, node)) return false;
   const names = Array.from({ length: Math.min(parameters, supplied) }, () => context.fresh());
   if (once) {
     // A function declared at the end of the module takes the object and makes the arrow function.
