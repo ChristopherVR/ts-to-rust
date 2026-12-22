@@ -1290,14 +1290,21 @@ impl<'m> Emitter<'m> {
                 return invalid("module binding conflicts with the function value helper");
             }
             // Without classes no closure captures objects: the environment is empty.
-            let (environment, copy, default) = if self.class_order.is_empty() {
-                ("()", "()", "()")
+            let [environment, copy, weak, weaken, upgrade] = if self.class_order.is_empty() {
+                ["()", "()", "()", "()", "*__environment"]
             } else {
-                (
+                [
                     "super::__tsr_object::Env",
                     "self.1.clone()",
-                    "::core::default::Default::default()",
-                )
+                    "super::__tsr_object::WeakEnv",
+                    "self.1.downgrade()",
+                    "__environment.upgrade()",
+                ]
+            };
+            let default = if self.class_order.is_empty() {
+                "()"
+            } else {
+                "::core::default::Default::default()"
             };
             // Only programs using a module function as a value need its constructor.
             let constructor = if self.function_identities.borrow().is_empty() {
@@ -1308,6 +1315,9 @@ impl<'m> Emitter<'m> {
             self.output.borrow_mut().push_str(
                 &FUNC_MODULE
                     .replace("__TSR_MODULE_CONSTRUCTOR", constructor)
+                    .replace("__TSR_ENV_WEAKEN", weaken)
+                    .replace("__TSR_ENV_UPGRADE", upgrade)
+                    .replace("__TSR_WEAK_ENV", weak)
                     .replace("__TSR_ENV_CLONE", copy)
                     .replace("__TSR_ENV_DEFAULT", default)
                     .replace("__TSR_ENV", environment),
@@ -12081,25 +12091,28 @@ pub mod __tsr_func {
             if self.2 == 0 { ::std::sync::Arc::as_ptr(&self.0).cast::<()>() as usize } else { self.2 }
         }
 
-__TSR_MODULE_CONSTRUCTOR        /// The slot a closure that refers to itself reads its function value from, holding a
-        /// weak reference so the function value does not keep itself alive.
-        pub fn slot() -> ::std::sync::Arc<::std::sync::OnceLock<::std::sync::Weak<F>>> {
+__TSR_MODULE_CONSTRUCTOR        /// The slot a closure that refers to itself reads its function value from, holding
+        /// weak references so the function value does not keep itself alive.
+        pub fn slot() -> ::std::sync::Arc<Slot<F>> {
             ::std::sync::Arc::new(::std::sync::OnceLock::new())
         }
 
         /// Fills `slot` with this function value, once it is made.
-        pub fn fill(self, slot: &::std::sync::OnceLock<::std::sync::Weak<F>>) -> Self {
-            let _ = slot.set(::std::sync::Arc::downgrade(&self.0));
+        pub fn fill(self, slot: &Slot<F>) -> Self {
+            let _ = slot.set((::std::sync::Arc::downgrade(&self.0), __TSR_ENV_WEAKEN));
             self
         }
 
         /// The function value from its slot, read by its own closure (which runs only while it
-        /// is alive).
-        pub fn from_slot(slot: &::std::sync::OnceLock<::std::sync::Weak<F>>) -> Self {
-            let function = slot.get().and_then(::std::sync::Weak::upgrade).expect(\"a function value runs while it is alive\");
-            Self(function, __TSR_ENV_DEFAULT, 0)
+        /// is alive), with its environment: the value may be kept past the call.
+        pub fn from_slot(slot: &Slot<F>) -> Self {
+            let (function, __environment) = slot.get().expect(\"a slot is filled before its function runs\");
+            let function = function.upgrade().expect(\"a function value runs while it is alive\");
+            Self(function, __TSR_ENV_UPGRADE, 0)
         }
     }
+
+    pub type Slot<F> = ::std::sync::OnceLock<(::std::sync::Weak<F>, __TSR_WEAK_ENV)>;
 
     impl<F: ?Sized> Clone for Func<F> {
         fn clone(&self) -> Self {
