@@ -4648,6 +4648,33 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "blob.streamEntries",
+        BLOB,
+        "stream_entries",
+        Some("host_blob_stream"),
+        [Value(blob)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "blob.streamGap",
+        BLOB,
+        "stream_gap",
+        Some("host_blob_stream"),
+        [Value(blob), Number],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "blob.streamPart",
+        BLOB,
+        "stream_part",
+        Some("host_blob_stream"),
+        [Value(blob), Number],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
         "blob.size",
         BLOB,
         "size",

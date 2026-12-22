@@ -186,7 +186,9 @@ export async function read(): Promise<string> {
 - `size` counts bytes. `type` lowercases printable ASCII and becomes empty for a value containing other characters. `slice(start?, end?, contentType?)` selects bytes, accepts negative offsets from the end and defaults to an empty media type.
 - `text()` decodes UTF-8 with replacement and consumes an initial UTF-8 BOM. `arrayBuffer()` and `bytes()` return promises for independent copies. A direct `await blob.bytes()` gives a mutable copy. Keep a reused promise's result read-only because multiple consumers can observe it.
 
-Blob streams and file-backed sources are unsupported.
+- `stream()` gives a byte stream of the [streams runtime](#streams) (BYOB readers, `tee()` and `pipeThrough` included) with Node's chunks: one per part of the Blob, each a turn of the event loop apart, as Node's reader visits them. Its chunk type is `Uint8Array`; a stream annotated `ReadableStream<Uint8Array<ArrayBuffer>>` does not take it.
+
+File-backed sources are unsupported.
 
 ## Node.js Buffer
 

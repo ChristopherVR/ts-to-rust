@@ -61,6 +61,70 @@ const withoutByob = text => text.replace(/^[ \t]*\/\/ @byob-begin\n[\s\S]*?^[ \t
 // The runtime with it, without the marks.
 const withByob = text => text.replace(/^[ \t]*\/\/ @byob-(?:begin|end)\n/gmu, '').replace(/ \/\/ @byob$/gmu, '')
   .replace(/^[^\n]*\/\/ @no-byob\n/gmu, '');
+// Blob.stream: Node.js's createBlobReaderStream over the Blob's parts, a byte stream that reads
+// on: each read of its reader takes a turn of the event loop.
+const BLOB_STREAM = `
+declare function __tsrBlobEntries(blob: Blob): number;
+declare function __tsrBlobGap(blob: Blob, entry: number): boolean;
+declare function __tsrBlobPart(blob: Blob, entry: number): Uint8Array;
+
+class __TsrBlobPull {
+  resolve: () => void;
+  constructor(resolve: () => void) { this.resolve = resolve; }
+}
+
+function __tsrBlobStream(blob: Blob): __TsrReadableStream<Uint8Array> {
+  const count = __tsrBlobEntries(blob);
+  let entry = 0;
+  // Between a part and the next, the reader takes a turn to leave the part.
+  let leaving = false;
+  let pending: __TsrBlobPull[] = [];
+  return new __TsrReadableStream<Uint8Array>({ bytes: true,
+    fromBytes: (view: Uint8Array): Uint8Array => view, // @byob
+    toBytes: (chunk: Uint8Array): Uint8Array => chunk, // @byob
+    pullAsync: (controller: __TsrReadableStreamDefaultController<Uint8Array>): Promise<void> =>
+      new Promise<void>(resolve => {
+        pending.push(new __TsrBlobPull(resolve));
+        const readNext = (): void => {
+          if (pending.length === 0) return;
+          if (entry >= count) {
+            controller.close();
+            controller.byobRequest?.respond(0); // @byob
+            pending.shift()!.resolve();
+            return;
+          }
+          if (leaving) {
+            leaving = false;
+            entry++;
+          } else if (__tsrBlobGap(blob, entry)) {
+            entry++;
+            if (entry >= count) {
+              readNext();
+              return;
+            }
+          } else {
+            const chunk = __tsrBlobPart(blob, entry);
+            if (chunk.byteLength !== 0) controller.enqueue(chunk);
+            if (entry === count - 1) entry++;
+            else leaving = true;
+          }
+          setImmediate((): void => {
+            if (controller.desiredSize! < 0) {
+              pending.shift()?.resolve();
+              return;
+            }
+            readNext();
+          });
+        };
+        readNext();
+      }),
+    cancelAsync: (_reason: unknown): Promise<void> => {
+      for (const pull of pending) pull.resolve();
+      pending = [];
+      return Promise.resolve();
+    } }, { highWaterMark: 0 });
+}
+`;
 // The typed arrays a BYOB reader may read into besides Uint8Array, by element size.
 const ELEMENT_SIZES = new Map([['Int8Array', 1], ['Uint8ClampedArray', 1], ['Int16Array', 2], ['Uint16Array', 2], ['Float16Array', 2],
   ['Int32Array', 4], ['Uint32Array', 4], ['Float32Array', 4], ['Float64Array', 8], ['BigInt64Array', 8], ['BigUint64Array', 8]]);
@@ -136,7 +200,7 @@ export function streamViewKinds(program) {
 // Whether a file may use streams: name one, tee or BYOB-read `response.body` (which the
 // runtime does, not the host layer), or read a body (`request.body` is the runtime's).
 export function hasStreams(text) {
-  return /\b(?:ReadableStream|WritableStream|TransformStream|DecompressionStream|CompressionStream)\b|\.tee\s*\(|\bmode\s*:\s*['"]byob['"]|\.body\b/u.test(text);
+  return /\b(?:ReadableStream|WritableStream|TransformStream|DecompressionStream|CompressionStream)\b|\.tee\s*\(|\bmode\s*:\s*['"]byob['"]|\.body\b|\.stream\s*\(\s*\)/u.test(text);
 }
 
 // Whether `symbol` is the standard library's (or Node.js's declarations of the same globals).
@@ -273,6 +337,15 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     return undefined;
   };
 
+  // `blob.stream()` of a Blob or File.
+  const blobStreamCall = node => {
+    if (!ts.isCallExpression(node) || node.arguments.length || !ts.isPropertyAccessExpression(node.expression)
+        || node.expression.name.text !== 'stream') return false;
+    const owner = checker.getTypeAtLocation(node.expression.expression)?.getNonNullableType().symbol;
+    return Boolean(owner && ['Blob', 'File'].includes(owner.name) && libraryOnly(program, owner));
+  };
+  let blobStreams = false;
+
   // First the uses: does the program construct streams at all?
   const users = new Set();
   let constructs = false;
@@ -286,6 +359,11 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     if (!hasStreams(file.text) && !/\b(?:Request|Response)\b/u.test(file.text)) continue;
     (function visit(node) {
       if (ts.isIdentifier(node) && libraryName(node)) users.add(file);
+      if (blobStreamCall(node)) {
+        if (node.questionDotToken || node.expression.questionDotToken) fail(node, 'optional Blob.stream is unsupported; test the Blob first');
+        constructs = blobStreams = true;
+        users.add(file);
+      }
       if ((ts.isNewExpression(node) && libraryName(node.expression))
           || (ts.isPropertyAccessExpression(node) && libraryName(node.expression) === 'ReadableStream' && node.name.text === 'from')) {
         constructs = true;
@@ -476,6 +554,7 @@ export function lowerStreams({ program, checker, files, fail, edits }) {
     }
     if (!zlibHome) runtime += '\n' + nodeZlibRuntime({ zlib: true, brotli: brotliStreams || brotliDecoderStreams, zstd: false }, true);
   }
+  if (blobStreams) runtime += '\n' + (byob ? withByob : withoutByob)(BLOB_STREAM);
   for (const name of exported) runtime = runtime.replace(new RegExp(`^((?:class|interface|type|function) ${name}\\b)`, 'mu'), 'export $1');
   const homeList = edits.get(home);
   homeList.push({ start: afterImports(home), end: afterImports(home), text: runtime + '\n', order: -1 });
@@ -1016,6 +1095,12 @@ async function* ${helper}_wrap(iterator: ${runtimeText(typeText(iterator, node))
   };
 
   (function visit(node) {
+    if (blobStreamCall(node)) {
+      insert(node.getStart(file), '__tsrBlobStream(', 1);
+      list.push({ start: node.expression.expression.end, end: node.end, text: ')' });
+      visit(node.expression.expression);
+      return;
+    }
     // A byte stream's controller is used through its members, or kept where its own type is
     // declared, so each enqueue is checked as a byte stream's (a default controller's type also
     // fits it).

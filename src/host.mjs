@@ -1451,6 +1451,10 @@ export function createHost(ctx) {
     ['__tsrEmptyBody', ['fetch.empty', [], 'typed<u8>']],
     ['__tsrBodyArrayBufferOf', ['fetch.bytesBuffer', ['bytes'], 'typed<u8>']],
     ['__tsrBodyBlobOf', ['fetch.blobOf', ['bytes', 'text'], 'host<blob>']],
+    // Blob.stream's reader (src/streams.mjs).
+    ['__tsrBlobEntries', ['blob.streamEntries', ['host<blob>'], 'f64']],
+    ['__tsrBlobGap', ['blob.streamGap', ['host<blob>', 'f64'], 'bool']],
+    ['__tsrBlobPart', ['blob.streamPart', ['host<blob>', 'f64'], 'typed<u8>']],
     ['__tsrRequestHasBody', ['request.hasBody', ['host<request>'], 'bool']],
     ['__tsrRequestBodyBytes', ['request.bodyBytes', ['host<request>'], 'typed<u8>']],
     ['__tsrRequestMimeType', ['request.mimeType', ['host<request>'], 'text']],
