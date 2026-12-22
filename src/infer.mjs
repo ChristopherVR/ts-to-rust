@@ -1485,7 +1485,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
             if (owner) add(propertySlot(owner, property.name), fromType(type, info, undefined, true));
           }
         }
-      } else if (runtime.kind === 'function' && target.flags & ts.SymbolFlags.Function) {
+      // A function declared as such, or as a constant of a function type (`declare const f: (x) => y`).
+      } else if (runtime.kind === 'function' && target.flags & (ts.SymbolFlags.Function | ts.SymbolFlags.Variable)) {
         const signatures = checker.getTypeOfSymbol(target).getCallSignatures();
         if (!signatures.length) continue;
         seedOverloads(signatures, runtime.decl);

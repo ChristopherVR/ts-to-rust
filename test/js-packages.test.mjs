@@ -7122,3 +7122,40 @@ test('destructuring a value that may be undefined fails closed', t => {
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /destructuring a value that may be undefined or null is unsupported/u);
 });
+
+test('array patterns, and functions exported as constants, in a package', t => matchesNode(t, [{ kit: {
+  'package.json': JSON.stringify({ name: 'kit', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': `export declare function pair(list: number[]): string;
+export declare function swap(): string;
+export declare function first(entry: string[]): string;
+export declare function nested(rows: number[][]): string;
+export declare const shout: (text: string) => string;`,
+  'index.js': `function pair(list) { const [a, b = 7] = list; return a + ':' + b; }
+function swap() { var x = 1, y = 2; var [p, , q = 9] = [y, 0]; return p + ',' + q + ',' + x; }
+function first([k, v]) { return k + '=' + v; }
+function nested(rows) { let [a, ...rest] = rows; return a.length + '/' + rest.length + '/' + rest.map(([b = 0]) => b).join(); }
+exports.pair = pair;
+exports.swap = swap;
+exports.first = first;
+exports.nested = nested;
+exports.shout = (text) => text.toUpperCase() + '!';`,
+} }], `import { pair, swap, first, nested, shout } from 'kit';
+export function main(): string {
+  return [pair([1, 2]), pair([3]), swap(), first(['n', 'v']), nested([[1], [2], [3]]), shout('hi')].join(' ');
+}`, ['--compile-package', 'kit']));
+
+test('a function exported as the default of an ES module package', t => matchesNode(t, [{ esm: {
+  'package.json': JSON.stringify({ name: 'esm', version: '1.0.0', type: 'module', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': 'declare const shout: (text: string) => string;\nexport default shout;',
+  'index.js': "const shout = (text) => text.toUpperCase() + '!';\nexport default shout;",
+} }], `import shout from 'esm';
+export function main(): string { return shout('hi'); }`, ['--compile-package', 'esm']));
+
+test('an array pattern of a string fails closed', t => {
+  const { write, compile } = workspace(t, [classKit('exports.f = function f(s) { const [a] = s; return a; };',
+    'export declare function f(s: string): string;')]);
+  write('entry.ts', "import { f } from 'kit';\nexport function main(): string { return f('ab'); }");
+  const result = compile('--compile-package', 'kit');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /an array pattern of a value not proved to be an array is unsupported/u);
+});
