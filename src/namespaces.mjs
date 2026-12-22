@@ -1,0 +1,360 @@
+// TypeScript `namespace` blocks that hold values, written as module-level declarations.
+//
+// TypeScript emits `namespace Geo { export const tau = 6; export function area() { .. } }` as an
+// object that the block's code fills, in place, as the module runs, and reads its exports through
+// that object. A program that only reads members of the object (`Geo.tau`, `Geo.area()`) behaves
+// the same as one declaring `Geo_tau` and `Geo_area` where the block stands, so that is how the
+// blocks are rewritten: the statements keep their order, references become the new names, and
+// importers import those. Uses that would see the object itself fail, as do load-time uses
+// before the block has run (a TypeError in Node.js).
+import ts from 'typescript';
+import { projectModules } from './class-rewrite.mjs';
+import { rebuild } from './binding-rewrite.mjs';
+import { applyEdits } from './source-edits.mjs';
+import { evaluatedTextsOf } from './const-eval.mjs';
+
+const K = ts.SyntaxKind;
+
+const has = (node, kind) => Boolean(node.modifiers?.some(modifier => modifier.kind === kind));
+const namespaceDeclaration = node => ts.isModuleDeclaration(node) && ts.isIdentifier(node.name)
+  && !(node.flags & ts.NodeFlags.GlobalAugmentation);
+
+// Whether a namespace has code of its own: anything but types (and namespaces of types).
+export function instantiated(declaration) {
+  const body = declaration.body;
+  if (!body) return false;
+  if (ts.isModuleDeclaration(body)) return instantiated(body);
+  return body.statements.some(statement => !(ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)
+    || namespaceDeclaration(statement) && !instantiated(statement)
+    || ts.isImportDeclaration(statement) || ts.isEmptyStatement(statement)));
+}
+
+export function rewriteNamespaces(program, entry, host, errorsOf, fail) {
+  if (!program.getSourceFiles().some(file => !file.isDeclarationFile && /\bnamespace\b|\bmodule\s+[\p{ID_Start}_$]/u.test(file.text))) {
+    return undefined;
+  }
+  const checker = program.getTypeChecker();
+  const files = [...projectModules(program, checker, program.getSourceFile(entry.fileName))];
+  const blocks = [];
+  for (const file of files) {
+    for (const statement of file.statements) {
+      if (namespaceDeclaration(statement) && !has(statement, K.DeclareKeyword) && instantiated(statement)) blocks.push(statement);
+    }
+  }
+  if (!blocks.length) return undefined;
+
+  const taken = new Set();
+  for (const file of files) {
+    (function scan(node) {
+      if (ts.isIdentifier(node)) taken.add(node.text);
+      ts.forEachChild(node, scan);
+    })(file);
+  }
+  const unused = base => {
+    let name = base;
+    for (let n = 2; taken.has(name); n++) name = `${base}_${n}`;
+    taken.add(name);
+    return name;
+  };
+
+  const edits = new Map(files.map(file => [file, []]));
+  const replace = (file, start, end, text) => edits.get(file).push({ start, end, text });
+  // Each declaration a namespace holds, by its new name.
+  const renamed = new Map();
+  // The declarations of each namespace symbol, and the new names of what it exports.
+  const namespaces = new Map();
+  const nameNode = node => node.name && ts.isIdentifier(node.name) ? node.name : undefined;
+
+  function declare(declaration, path, exported) {
+    const file = declaration.getSourceFile();
+    const symbol = checker.getSymbolAtLocation(declaration.name);
+    const own = [...path, declaration.name.text];
+    let members = namespaces.get(symbol);
+    if (!members) namespaces.set(symbol, members = []);
+    let body = declaration.body;
+    if (ts.isModuleDeclaration(body)) {
+      // `namespace A.B { }`: B is A's export.
+      replace(file, declaration.getStart(file), body.name.getStart(file), '');
+      declare(body, own, exported);
+      return;
+    }
+    // The braces and what precedes them go; the statements stay where they are.
+    replace(file, declaration.getStart(file), body.getStart(file) + 1, ';');
+    replace(file, body.end - 1, body.end, ';');
+    for (const statement of body.statements) {
+      const visible = has(statement, K.ExportKeyword);
+      const modifier = statement.modifiers?.find(item => item.kind === K.ExportKeyword);
+      if (has(statement, K.DeclareKeyword)) fail(statement, 'a declare inside a namespace with values is unsupported');
+      if (has(statement, K.DefaultKeyword)) fail(statement, 'export default inside a namespace is unsupported');
+      // Exported from the module only when the whole chain is.
+      // (A nested namespace's modifiers go with its opening brace.)
+      if (modifier && !exported && !namespaceDeclaration(statement)) replace(file, modifier.getStart(file), modifier.end, '');
+      if (namespaceDeclaration(statement)) {
+        if (instantiated(statement)) declare(statement, own, exported && visible);
+        else fail(statement, 'a namespace of types inside a namespace with values is unsupported; declare it outside');
+        continue;
+      }
+      let declared = [];
+      if (ts.isVariableStatement(statement)) {
+        for (const item of statement.declarationList.declarations) {
+          if (!ts.isIdentifier(item.name)) fail(item, 'destructuring declarations in a namespace are unsupported');
+          declared.push(item);
+        }
+      } else if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)
+          || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) {
+        declared = [statement];
+      } else if (ts.isImportEqualsDeclaration(statement) || ts.isExportDeclaration(statement) || ts.isExportAssignment(statement)) {
+        fail(statement, 'import and export declarations in a namespace with values are unsupported');
+      }
+      for (const item of declared) {
+        const name = nameNode(item);
+        if (!name) fail(item, 'a declaration without a name in a namespace is unsupported');
+        const held = checker.getSymbolAtLocation(name);
+        // Merged declarations of a name (overloads, parts of an enum) keep one new name.
+        let next = held?.declarations?.map(other => renamed.get(other)).find(Boolean);
+        next ??= unused([...own, name.text].join('_'));
+        renamed.set(item, next);
+        if (visible) members.push({ name: name.text, declaration: item });
+      }
+    }
+  }
+  for (const block of blocks) declare(block, [], has(block, K.ExportKeyword));
+
+  const resolved = symbol => symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+  const symbolOf = node => resolved(ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+    ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node));
+  // The new name of the namespace member a symbol is.
+  const memberName = symbol => {
+    for (const declaration of symbol?.declarations ?? []) {
+      const next = renamed.get(declaration);
+      if (next) return next;
+    }
+    // A nested namespace declaration is no member with a name of its own.
+    return undefined;
+  };
+  // A namespace with values (rewritten away): `Geo`, or `lib.Geo`.
+  const namespaceAt = symbol => symbol && namespaces.has(symbol) ? symbol : undefined;
+
+  const typePosition = node => {
+    for (let at = node; at; at = at.parent) {
+      if (ts.isTypeNode(at) && !ts.isExpressionWithTypeArguments(at)) return true;
+      if (ts.isStatement(at) || ts.isExpression(at) && !ts.isIdentifier(at) && !ts.isPropertyAccessExpression(at)) return false;
+    }
+    return false;
+  };
+
+  // A declaration merged with a namespace (a function, class or enum with extra members) may
+  // only be called, constructed, or read by member: as a value it would show those members.
+  function checkMerged(node, symbol) {
+    if (!symbol || !namespaces.has(symbol) || symbol.declarations.every(ts.isModuleDeclaration)) return;
+    let at = node;
+    if (ts.isPropertyAccessExpression(at.parent) && at.parent.name === at) at = at.parent;
+    const parent = at.parent;
+    if (typePosition(at) || (ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === at
+        || (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === at
+        || ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.InstanceOfKeyword && parent.right === at
+        || ts.isExpressionWithTypeArguments(parent)
+        || symbol.declarations.includes(parent) || ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)) return;
+    fail(node, `${symbol.name} is declared with a namespace too; using it as a value (which would show the namespace's members) is unsupported`);
+  }
+
+  // The members of namespaces each file reads through an imported name.
+  const readThrough = new Map();
+
+  function rewrite(file) {
+    (function visit(node) {
+      if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return;
+      if (ts.isExportAssignment(node) && namespaceAt(resolved(checker.getSymbolAtLocation(node.expression)))) {
+        fail(node, 'exporting a namespace as the default is unsupported');
+      }
+      // `Geo.tau`, `lib.Geo.tau`, and the type `Geo.Point`.
+      const access = ts.isPropertyAccessExpression(node) ? { object: node.expression, name: node.name }
+        : ts.isQualifiedName(node) ? { object: node.left, name: node.right } : undefined;
+      if (access) {
+        const owner = namespaceAt(resolved(checker.getSymbolAtLocation(ts.isPropertyAccessExpression(access.object)
+          || ts.isQualifiedName(access.object) ? access.object.name ?? access.object.right : access.object)));
+        if (owner) {
+          const symbol = resolved(checker.getSymbolAtLocation(access.name));
+          const next = memberName(symbol);
+          if (next) {
+            if (node.questionDotToken) fail(node, 'optional chaining on a namespace is unsupported');
+            // `lib.Geo.tau` reads the new name from `lib`; `Geo.tau` reads it alone.
+            let base = access.object;
+            while (ts.isPropertyAccessExpression(base) || ts.isQualifiedName(base)) {
+              const inner = ts.isPropertyAccessExpression(base) ? base.expression : base.left;
+              const named = ts.isPropertyAccessExpression(base) ? base.name : base.right;
+              if (!namespaceAt(resolved(checker.getSymbolAtLocation(named)))) break;
+              base = inner;
+            }
+            const through = ts.isIdentifier(base) && checker.getSymbolAtLocation(base);
+            const isModule = through && resolved(through)?.declarations?.some(ts.isSourceFile);
+            const prefix = isModule ? base.getText(file) + '.' : '';
+            const shorthand = ts.isShorthandPropertyAssignment(node.parent);
+            replace(file, node.getStart(file), node.end, (shorthand ? access.name.text + ': ' : '') + prefix + next);
+            if (through && !isModule && through.flags & ts.SymbolFlags.Alias) {
+              if (!readThrough.has(through)) readThrough.set(through, new Set());
+              readThrough.get(through).add(next);
+            }
+            return;
+          }
+          // A nested namespace is handled with the member read of it, and a member of the
+          // function, class or enum a namespace merges with reads as usual.
+          if (!namespaceAt(symbol) && owner.declarations.every(ts.isModuleDeclaration)) {
+            fail(node, `${access.name.text} of namespace ${owner.name} is unsupported here`);
+          }
+        }
+      }
+      if (ts.isIdentifier(node)) {
+        const parent = node.parent;
+        const declarationName = parent.name === node && (renamed.has(parent) || ts.isModuleDeclaration(parent));
+        if (declarationName) {
+          if (renamed.has(parent)) replace(file, node.getStart(file), node.end, renamed.get(parent));
+          return;
+        }
+        if ((ts.isPropertyAccessExpression(parent) && parent.name === node)
+            || ts.isQualifiedName(parent) && parent.right === node
+            || parent.name === node && !ts.isShorthandPropertyAssignment(parent)) return;
+        const symbol = symbolOf(node);
+        const next = memberName(symbol);
+        if (next) {
+          checkMerged(node, symbol);
+          const shorthand = ts.isShorthandPropertyAssignment(parent) && parent.name === node;
+          replace(file, node.getStart(file), node.end, (shorthand ? node.text + ': ' : '') + next);
+          return;
+        }
+        if (namespaceAt(symbol)) {
+          checkMerged(node, symbol);
+          if (symbol.declarations.every(ts.isModuleDeclaration)) {
+            let at = node;
+            while ((ts.isPropertyAccessExpression(at.parent) || ts.isQualifiedName(at.parent))
+                && namespaceAt(resolved(checker.getSymbolAtLocation(at.parent.name ?? at.parent.right)))) at = at.parent;
+            const use = at.parent;
+            const member = (ts.isPropertyAccessExpression(use) && use.expression === at)
+              || ts.isQualifiedName(use) && use.left === at;
+            if (!member) fail(node, `using the namespace ${symbol.name} as a value is unsupported; read its members (${symbol.name}.name)`);
+          }
+        }
+        return;
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
+  for (const file of files) rewrite(file);
+
+  // Imports and re-exports of a namespace name its members instead.
+  const all = (owner, out = []) => {
+    for (const item of namespaces.get(owner)) out.push(renamed.get(item.declaration));
+    for (const [other] of namespaces) if (other.parent === owner) all(other, out);
+    return out;
+  };
+  for (const file of files) {
+    // Names the file already imports (two imports may reach one namespace).
+    const imported = new Set();
+    // Imported namespaces the file exports again: their importers may read any member.
+    const passedOn = new Set(file.statements.flatMap(statement => ts.isExportDeclaration(statement) && !statement.moduleSpecifier
+      && statement.exportClause && ts.isNamedExports(statement.exportClause)
+      ? statement.exportClause.elements.map(element => checker.getExportSpecifierLocalTargetSymbol(element)) : []));
+    for (const statement of file.statements) {
+      const clause = ts.isImportDeclaration(statement) ? statement.importClause?.namedBindings
+        : ts.isExportDeclaration(statement) ? statement.exportClause : undefined;
+      if (ts.isImportDeclaration(statement) && statement.importClause?.name
+          && namespaceAt(resolved(checker.getSymbolAtLocation(statement.importClause.name)))) {
+        fail(statement, 'a default import of a namespace is unsupported');
+      }
+      if (!clause || !(ts.isNamedImports(clause) || ts.isNamedExports(clause))) continue;
+      const elements = [];
+      let changed = false;
+      for (const element of clause.elements) {
+        const symbol = ts.isExportSpecifier(element)
+          ? resolved(statement.moduleSpecifier ? checker.getSymbolAtLocation(element.propertyName ?? element.name)
+            : checker.getExportSpecifierLocalTargetSymbol(element))
+          : resolved(checker.getSymbolAtLocation(element.name));
+        const next = memberName(symbol);
+        if (next && !namespaceAt(symbol)) fail(element, 'importing a namespace member by another name is unsupported');
+        if (!namespaceAt(symbol)) {
+          elements.push(element.getText(file));
+          continue;
+        }
+        changed = true;
+        // A function, class or enum of the same name stays; the members come beside it.
+        if (!symbol.declarations.every(ts.isModuleDeclaration)) elements.push(element.getText(file));
+        else if ((element.propertyName ?? element.name).text !== element.name.text) {
+          if (ts.isExportSpecifier(element)) fail(element, 'exporting a namespace under another name is unsupported');
+        }
+        const local = ts.isImportSpecifier(element) && checker.getSymbolAtLocation(element.name);
+        const names = local && !passedOn.has(local) ? [...readThrough.get(local) ?? []] : all(symbol);
+        for (const name of names) {
+          if (ts.isImportSpecifier(element)) {
+            if (imported.has(name)) continue;
+            imported.add(name);
+          }
+          elements.push(name);
+        }
+      }
+      if (changed) replace(file, clause.getStart(file), clause.end, `{ ${[...new Set(elements)].join(', ')} }`);
+    }
+  }
+
+  checkOrder(checker, files, namespaces, renamed, fail);
+
+  const changed = new Map([...edits].filter(([, list]) => list.length));
+  const evaluated = new Map(evaluatedTextsOf(program) ?? []);
+  // The blocks run at compile time as they are rewritten, so their values have the new names.
+  for (const [file, list] of changed) evaluated.set(file.fileName, applyEdits(file.text, list).text);
+  for (const file of files) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
+  const next = rebuild(program, host, changed, evaluated);
+  const errors = errorsOf(next);
+  if (errors.length) {
+    const [error] = errors;
+    fail(blocks[0], 'this use of a namespace is unsupported: ' + ts.flattenDiagnosticMessageText(error.messageText, ' '));
+  }
+  return next;
+}
+
+// Code that runs as a module loads must not reach a namespace that has not run yet: Node.js
+// throws a TypeError there, and the rewritten declarations (functions above all) would not.
+function checkOrder(checker, files, namespaces, renamed, fail) {
+  const declarationsOf = node => {
+    let symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+      ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+    return symbol?.declarations ?? [];
+  };
+  const blockOf = declaration => {
+    let found;
+    for (let at = declaration; at; at = at.parent) if (ts.isModuleDeclaration(at)) found = at;
+    return found;
+  };
+  for (const file of files) {
+    const statements = file.statements;
+    const position = new Map(statements.map((statement, index) => [statement, index]));
+    for (const [index, statement] of statements.entries()) {
+      if (ts.isFunctionDeclaration(statement) || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)
+          || ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) continue;
+      const seen = new Set();
+      (function visit(node) {
+        if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return;
+        // The bodies of functions written here run when something calls them; a call of a
+        // named function is followed below.
+        // (A declaration's own name reaches nothing.)
+        if (ts.isIdentifier(node) && (node.parent.name !== node || ts.isShorthandPropertyAssignment(node.parent)
+            || ts.isPropertyAccessExpression(node.parent))) {
+          for (const declaration of declarationsOf(node)) {
+            const block = renamed.has(declaration) || ts.isModuleDeclaration(declaration) ? blockOf(declaration) : undefined;
+            if (block && block.getSourceFile() === file && position.get(block) > index) {
+              fail(node, `code that runs while the module loads reaches namespace ${block.name.getText()} before its block has run (Node.js throws a TypeError); declare the namespace first`);
+            }
+            const body = ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration) ? declaration
+              : ts.isVariableDeclaration(declaration) && declaration.initializer && ts.isFunctionLike(declaration.initializer)
+                ? declaration.initializer : undefined;
+            if (body && declaration.name !== node && !seen.has(body) && files.includes(body.getSourceFile())) {
+              seen.add(body);
+              visit(body);
+            }
+          }
+        }
+        ts.forEachChild(node, visit);
+      })(statement);
+    }
+  }
+}

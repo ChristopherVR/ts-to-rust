@@ -7,6 +7,7 @@ import { consumerFiles, originalCalleeText, lowerPackages, originOf, packageHost
 import { domTypeEdits, domTypeNote, receiverAssertions, XMLDOM } from './dom-types.mjs';
 import { JsError } from './js-model.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
+import { instantiated, rewriteNamespaces } from './namespaces.mjs';
 import { createEnums, enumDeclarations, enumLiteralType, isAmbientEnum, isConstEnum, isEnumSymbol, openEnum } from './enums.mjs';
 import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
 import { findNamespaceParameters, findRuntimeNamespaces, namespaceTypeModules } from './namespace-values.mjs';
@@ -507,6 +508,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     source = program.getSourceFile(input);
     const errors = errorsOf(program);
     if (errors.length) throw new Error(errors.map(formatDiagnostic).join('\n'));
+  }
+  // Namespaces with values are written as module-level declarations (src/namespaces.mjs).
+  const unwrapped = rewriteNamespaces(program, source, host, errorsOf, fail);
+  if (unwrapped) {
+    program = unwrapped;
+    source = program.getSourceFile(input);
   }
   // Decorated classes, `accessor` fields and mixins are written another way first (see
   // src/class-rewrite.mjs); the rewritten program must check too.
@@ -5632,6 +5639,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && statement.declarationList.declarations.every(declaration => missingBuiltinBinding(declaration.name))) continue;
       if (ts.isImportDeclaration(statement) || ts.isExportAssignment(statement)
           || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
+      // A declared namespace, or one of types only, has no code.
+      if (ts.isModuleDeclaration(statement) && ts.isIdentifier(statement.name)
+          && (statement.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword) || !instantiated(statement))) continue;
       if (ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.Using) {
         // `using r = ...` at module level: JavaScript disposes it when the module finishes
         // loading. Like other top-level code it runs at compile time (src/const-eval.mjs), so the
