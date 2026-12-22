@@ -29341,7 +29341,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (top.right) scanEffects(top.right, into);
       }
     } else {
-      scanEffects(context, into);
+      // (`xs.sort()` and the like have changed `xs` before the array they return is read.)
+      const made = stripAssertions(read);
+      const inPlace = ts.isCallExpression(made) && ts.isPropertyAccessExpression(stripParens(made.expression))
+        && ['sort', 'reverse', 'fill', 'copyWithin'].includes(stripParens(made.expression).name.text);
+      scanEffects(context, into, inPlace ? made : undefined);
     }
     const effects = effectsOf(into);
     if ((effects.has(effectKey(member)) || effects.has(ALL_FIELDS)) && member.class?.sharedCollection
@@ -29560,7 +29564,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // What a piece of code may change in place: fields it changes directly (`ALL_FIELDS` for a
   // call of an unknown function value) and the functions, methods, accessors and class
   // constructions it calls.
-  function scanEffects(root, into) {
+  // `done`: a subtree that has run before the point the effects are asked about.
+  function scanEffects(root, into, done) {
     // A callback that runs as a later job (`p.then(cb)`, `setTimeout(cb)`) runs after `root`
     // unless `root` awaits or yields in between.
     let suspends = false;
@@ -29578,7 +29583,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && ['then', 'catch', 'finally', 'setTimeout', 'setInterval', 'queueMicrotask'].includes(name.text);
     };
     (function scan(node) {
-      if (laterJob(node)) return;
+      if (node === done || laterJob(node)) return;
       if (ts.isCallExpression(node)) {
         const callee = stripParens(node.expression);
         let known = false;
