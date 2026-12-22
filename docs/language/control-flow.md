@@ -56,6 +56,7 @@ The checker rejects a jump to a label that does not enclose it (and one that cro
 
 - `===` and `!==` compare as JavaScript does, also an object that may be `undefined` with a defined one (`blobs[0] === blob` under `noUncheckedIndexedAccess`, for class instances and host objects such as `Blob`, `Response` and `Headers`).
 - `==` and `!=` between a number, string or boolean and a value of the same kind or an empty one are `===` and `!==` (no conversion applies).
+- Arrays, dictionaries, `Map`s and `Set`s compare by identity (`next !== items`): a program that compares a kind of them holds it in [shared handles](sharing.md). Owned typed arrays cannot be compared.
 
 ## Unions of primitives
 
@@ -67,7 +68,7 @@ A union may also have one array member (`string | readonly string[]`, `number | 
 
 - A narrowed read can borrow the array in place. An indexed write through a narrowed local uses shared storage so aliases see the update. A union holding both a shared typed array and a class instance keeps a separate tag for each.
 - An array flows into such a union as the array does into any value: a fresh array, or a local at its last use (`f(xs)` followed by `xs.length` fails, since JavaScript would share it).
-- `===` compares such a union only with a primitive (or `undefined`): two arrays compare by identity, which the enum cannot reproduce. `String()`, template literals and `+` of such a union fail at conversion (JavaScript would join the array).
+- `===` compares arrays in such a union by identity, as JavaScript does (the array's kind becomes [shared](sharing.md)); typed arrays in a union still cannot be compared with each other. `String()`, template literals and `+` of such a union fail at conversion (JavaScript would join the array).
 
 A union of one array and one class or record member (`Item | Item[]`, also with primitives) is such an enum too: `Array.isArray` tells them apart. A union with an array member cannot be returned as that array from a parameter (`Array.isArray(v) ? v : [v]` fails at conversion).
 

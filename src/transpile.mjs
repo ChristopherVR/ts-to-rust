@@ -9510,6 +9510,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         fail(node, 'comparing function values is unsupported');
       }
+      // Two collections compare by identity: their kind becomes a shared handle.
+      if (strictEquality.has(operator)) {
+        const kinds = [left, right].map(side => shareableKind(side.type));
+        if (kinds.every(kind => kind && !numericTyped(kind) && kind !== 'typed<u8>')) {
+          failShared(node, kinds[0], 'comparing arrays, dictionaries, Maps or Sets by identity needs a shared collection');
+        }
+        // A new collection compared with a shared one (never equal): a handle of its own.
+        const [first, second] = [left, right].map(side => sharedCollectionOf(definedOf(side.type) ?? side.type));
+        if (first && !second && kinds[1] === first.sharedCollection) {
+          return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator), left: left.ir,
+            right: coerce(right, definedOf(left.type) ?? left.type, node.right) } };
+        }
+        if (second && !first && kinds[0] === second.sharedCollection) {
+          return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
+            left: coerce(left, definedOf(right.type) ?? right.type, node.left), right: right.ir } };
+        }
+      }
       if (strictEquality.has(operator) && (left.type === DYN || right.type === DYN)) {
         const ir = { kind: 'dyn', op: 'equals', args: [dynamic.box(left, node.left).ir, dynamic.box(right, node.right).ir] };
         return { type: 'bool', ir: operator === K.ExclamationEqualsEqualsToken ? { kind: 'unary', op: '!', value: ir } : ir };
@@ -9522,9 +9539,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // An array compares by identity, which the enum (a value) cannot: one side must be a
         // primitive (or `undefined`).
         const primitive = type => type === 'undefined' || ['f64', 'bool', 'text', 'date'].includes(definedOf(type) ?? type);
+        const array = unionArray(union.type);
+        if (array && !primitive(left.type) && !primitive(right.type) && shareableKind(array) && !numericTyped(array)) {
+          failShared(node, shareableKind(array), 'comparing arrays by identity needs a shared array');
+        }
         if ([left.type, right.type].some(type => nullishOf(type) || unionAt(type) && unionAt(type).type !== union.type
             || !unionAt(type) && type !== 'undefined' && !union.members.includes(definedOf(type) ?? type))
-            || unionArray(union.type) && !primitive(left.type) && !primitive(right.type)) {
+            || array && !primitive(left.type) && !primitive(right.type)) {
           fail(node, 'unsupported operand types for ' + strictEquality.get(operator));
         }
         const type = optional ? optionalOf(union.type) : union.type;
