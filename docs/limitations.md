@@ -20,7 +20,7 @@ The compiler's contract is that a converted program behaves as it does in Node.j
 | `throw`, `try`/`catch`/`finally` | Supported |
 | `async`/`await`, promises, `setTimeout`, `setInterval`, `queueMicrotask` | Supported with Node's job order, including [async generators and `for await`](language/async.md#async-generators-and-for-await) and `process.nextTick` |
 | `Date` | UTC and local time, ISO and legacy parsing, UTC and ISO formatting, selected locale formats, the `en-US` default locale, `Intl.DateTimeFormat`'s `format`, `formatToParts`, `formatRange` and `resolvedOptions()` |
-| Modules, path aliases, package exports, import cycles, default exports | [Static imports and dynamic imports with finite paths](modules/resolution.md), namespace access, source locations and deterministic top-level `await` |
+| Modules, path aliases, package exports, import cycles, default exports | [Static imports and dynamic imports with finite paths](modules/resolution.md), JSON modules, namespace access, source locations and deterministic top-level `await` |
 | TypeScript packages from source (`--package-source`) | [Package graphs](modules/typescript-packages.md) with explicit package selection |
 | JavaScript packages from source (`--compile-package`) | CommonJS packages including [xmldom’s parser, DOM and serializer](modules/javascript-packages.md) |
 | Interop mode (`--interop-package`) | Synchronous APIs and [promise results](modules/interop.md#promises-and-the-event-loop) |

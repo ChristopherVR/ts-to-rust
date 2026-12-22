@@ -6886,3 +6886,15 @@ test('fallbacks to unset option fields and getter-only accessor overrides match 
     '}',
   ].join('\n') + '\n', ['--compile-package', 'parsing']);
 });
+
+test('a package requires JSON files', t => matchesNode(t, [{ kit: {
+  'package.json': JSON.stringify({ name: 'kit', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': 'export function f(n: number): string; export function info(): string;',
+  'index.js': `var data = require('./data.json');
+    var table = require('./table');
+    exports.f = function f(n) { return String(data.base + n + table.names.length); };
+    exports.info = function info() { return data.label + '/' + data.list.join('-') + table.names[1]; };`,
+  'data.json': '{"base": 10, "label": "lbl", "list": [1, 2, 3]}',
+  'table/index.json': '{"names": ["a", "b"]}',
+} }], `import { f, info } from 'kit';
+export function main(): string { return f(3) + ':' + info(); }`, ['--compile-package', 'kit']));

@@ -16,7 +16,7 @@ Nothing in the package is run or ported. The compiler loads the package entry (`
 
 ### Dependencies and the Node build
 
-- A relative `require('./x')` loads a file of the same package (`x`, `x.js`, `x.cjs`, `x/index.js`).
+- A relative `require('./x')` loads a file of the same package (`x`, `x.js`, `x.json`, `x.cjs`, `x/index.js`, `x/index.json`). A JSON file is a module whose `module.exports` is its value (an object or array; a `__proto__` key fails closed).
 - A bare `require('other')` or `require('other/sub')` loads another installed package, found from the requiring module as Node's `require` finds it (each ancestor's `node_modules`, nested ones first) and entered through its `exports` (the same conditions) or `main`. The dependency is compiled from its own source together with the package: one module graph, one inference, so a value flows across the packages as within one. Packages selected together cannot yet share a dependency, or be one another's (`--compile-package kit --compile-package kit-core`): that fails closed. A package installed outside the project through a link (as bun and pnpm install from a store, `node_modules/.bun/name@version/node_modules/name`) finds its dependencies from its real location, as Node does. The search stops at the folder holding the outermost `node_modules` of that location. A dependency that is not installed fails (`package dependency other cannot be compiled: --compile-package other: package is not installed`), as do ESM dependencies.
 - Package `exports` support exact subpaths, wildcard patterns and ordered target arrays. Exact keys win, followed by the most specific matching pattern. An invalid target or an unmatched condition can fall through to a later array element. Once a file is selected it must exist at that exact path.
 - Conditions follow manifest order. The compiler recognizes `node`, `require`, `node-addons`, `default` and, on Node versions with synchronous module loading, `module-sync`. The legacy `browser` field is ignored. Declaration lookup also enables `types` to seed inference.
@@ -44,7 +44,7 @@ A mapped package stands in for the built-in only where it behaves the same for w
 - The npm `buffer` package (`--builtin-package buffer=buffer`) tests at load time whether a `Uint8Array` can be given another prototype (its `Buffer` is a `Uint8Array` subclass made that way), which load-time evaluation does not model: its initialization fails closed. Node.js's `buffer` module, the default, is opaque: load-time feature tests see its members (`Buffer.from && Buffer.alloc` in `safe-buffer`).
 - `util` 0.10's `debuglog` reads `process.env.NODE_DEBUG`, state of the machine the program runs on: a package calling it at load time (`readable-stream`) is compiled with `NODE_DEBUG` unset, and the program checks that it is (see [Environment variables](#environment-variables-read-while-loading)).
 
-Dynamic `require`, ESM packages and JSON modules fail closed. An imported value that cannot be lowered, such as a closure returned by a factory during initialization, fails before inference.
+Dynamic `require` and ESM packages fail closed. An imported value that cannot be lowered, such as a closure returned by a factory during initialization, fails before inference.
 
 The lane runs in four steps (`src/js-lane.mjs`), described below. Nothing in it is a hand-written port: the package's own source is the input.
 

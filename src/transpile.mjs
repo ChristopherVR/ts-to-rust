@@ -14,6 +14,7 @@ import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { createLoadEffects } from './load-effects.mjs';
+import { jsonHost } from './json-modules.mjs';
 import { findEarlyUses } from './early-uses.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { isolateExports } from './isolated-exports.mjs';
@@ -424,7 +425,8 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   // src/package-units.mjs).
   const units = packageSources.length ? loadUnits(packageSources, baseHost) : undefined;
   if (units?.owner(resolve(input))) throw new Error('Input belongs to a package compiled from source: ' + input);
-  let host = units ? units.wrapHost(baseHost(options), options) : baseHost(options);
+  const programHost = () => jsonHost(units ? units.wrapHost(baseHost(options), options) : baseHost(options), options);
+  let host = programHost();
   let program = ts.createProgram({ rootNames: hostRoots(input, options), options, host });
   let source = program.getSourceFile(input);
   if (!source) throw new Error('Input TypeScript file could not be loaded: ' + input);
@@ -451,7 +453,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
       lowered.edits.get(file.source).push({ start: position, end: position, text: '!' });
     }
     lowered.consumers = consumerFiles(lowered.edits);
-    host = units ? units.wrapHost(baseHost(options), options) : baseHost(options);
+    host = programHost();
     program = ts.createProgram({ rootNames: hostRoots(input, options), options, host });
     source = program.getSourceFile(input);
     diagnostics = errorsOf(program);

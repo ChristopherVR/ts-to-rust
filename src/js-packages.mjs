@@ -40,17 +40,17 @@ function exportTarget(data, subpath, name, conditions = requireConditions) {
 }
 
 // Node's CommonJS file resolution for a relative request inside a package: the exact file,
-// then `.js` and `.cjs`, then a directory's `index.js`. JSON, native addons and `main` fields
-// of nested directories are not modules this compiler accepts.
+// then `.js`, `.json` and `.cjs`, then a directory's `index.js` or `index.json`. Native addons
+// and `main` fields of nested directories are not modules this compiler accepts.
 function resolveRelative(from, request, folder, name, exported = false) {
   const base = exported ? fileURLToPath(new URL(request, pathToFileURL(from))) : resolve(dirname(from), request);
-  const candidates = exported ? [base] : [base, base + '.js', base + '.cjs', join(base, 'index.js')];
+  const candidates = exported ? [base] : [base, base + '.js', base + '.json', base + '.cjs', join(base, 'index.js'), join(base, 'index.json')];
   const found = candidates.find(regularFile);
   if (!found) throw packageError(name, `cannot resolve require('${request}') from ${relative(folder, from)}`);
   const exact = realpathSync.native(found);
   if (!inside(folder, exact)) throw packageError(name, `require('${request}') escapes the package`);
   if (relative(folder, exact).split(sep).includes('node_modules')) throw packageError(name, `require('${request}') reaches a nested package`);
-  if (!['.js', '.cjs'].includes(extname(exact))) throw packageError(name, `require('${request}') must load a .js or .cjs module`);
+  if (!['.js', '.cjs', '.json'].includes(extname(exact))) throw packageError(name, `require('${request}') must load a .js, .cjs or .json module`);
   return exact;
 }
 
@@ -180,6 +180,10 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
     const { file, folder: home, name: owner, bound } = pending.pop();
     if (modules.has(file)) continue;
     const original = readFileSync(file, 'utf8');
+    if (file.endsWith('.json')) {
+      modules.set(file, { file, requires: new Map(), builtins: new Map(), folder: home, package: owner, text: jsonModule(file, original) });
+      continue;
+    }
     const unwrapped = unwrapModule(ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
     const declared = functionVars(ts.createSourceFile(file, unwrapped ?? original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
     const text = declared?.text ?? unwrapped ?? original;
@@ -240,6 +244,21 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
   }
   usesBuffer ||= Boolean(types && /\bBuffer\b/u.test(readFileSync(types, 'utf8')));
   return { name, folder, entry, types: types && realpathSync.native(types), modules, packages, usesBuffer };
+}
+
+// A JSON module as the CommonJS module Node.js makes of it.
+function jsonModule(file, text) {
+  const source = text.replace(/^\uFEFF/u, '');
+  try {
+    JSON.parse(source, (key, value) => {
+      // A `__proto__` key is an ordinary property in JSON, and sets the prototype in an object literal.
+      if (key === '__proto__') throw new Error('a `__proto__` key is unsupported');
+      return value;
+    });
+  } catch (error) {
+    throw new Error(`${file}: ${error.message}`);
+  }
+  return `module.exports = (${source});\n`;
 }
 
 // Resolve the declaration branch independently, with the same ordering

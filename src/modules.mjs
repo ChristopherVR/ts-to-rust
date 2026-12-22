@@ -3,6 +3,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
+import { jsonAttributes, jsonOrigin } from './json-modules.mjs';
 import { importMetaField, moduleLocationValue, namedImportsOnly } from './host.mjs';
 import { isCompiledPackageFile, setRewrittenOrigin } from './js-lane.mjs';
 import { applyEdits } from './source-edits.mjs';
@@ -389,7 +390,17 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       else visit(target);
       return;
     }
-    if (target && isCompiledPackageFile(target)) {
+    const json = target && jsonOrigin(target.fileName);
+    if (json) {
+      // A JSON module (src/json-modules.mjs): a file of the project.
+      if (!relative && !Object.keys(paths ?? {}).some(pattern => matchesAlias(name, pattern))) {
+        reject('a JSON module is imported by a relative path or a tsconfig paths alias');
+      }
+      if (json.split(/[\\/]/u).includes('node_modules') || rootPath && !insideDirectory(rootPath, realpathSync(json))) {
+        reject('dependency resolves outside the selected project');
+      }
+      if (require || dynamic) reject('only a static import declaration loads a JSON module');
+    } else if (target && isCompiledPackageFile(target)) {
       // A JavaScript package compiled from source (--compile-package), already checked.
       if (!(relative && isCompiledPackageFile(owner.getSourceFile())) && !compilePackages.includes(name)) {
         reject('compiled JavaScript packages are imported by their package name');
@@ -657,7 +668,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
           if (importsClass(clause)) visitDependency(statement.moduleSpecifier, statement);
           continue;
         }
-        if (statement.attributes) fail(statement, 'module attributes are unsupported');
+        checkAttributes(statement);
         // A bare import still visits the dependency and checks its initialization.
         const bindings = clause?.namedBindings;
         if (bindings && ts.isNamespaceImport(bindings)) {
@@ -667,12 +678,19 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         }
         visitDependency(statement.moduleSpecifier, statement);
       } else if (ts.isExportDeclaration(statement) && !statement.isTypeOnly) {
-        if (statement.attributes) fail(statement, 'module attributes are unsupported');
+        checkAttributes(statement);
         if (statement.moduleSpecifier) visitDependency(statement.moduleSpecifier, statement);
       }
     }
     pending.delete(module);
     stack.pop();
+  }
+
+  // The only import attributes compiled are those Node.js requires of a JSON module.
+  function checkAttributes(statement) {
+    if (!statement.attributes) return;
+    const file = statement.moduleSpecifier && checker.getSymbolAtLocation(statement.moduleSpecifier)?.declarations?.find(ts.isSourceFile);
+    if (!file || !jsonOrigin(file.fileName) || !jsonAttributes(statement.attributes)) fail(statement, 'module attributes are unsupported');
   }
 
   function importsClass(clause) {
