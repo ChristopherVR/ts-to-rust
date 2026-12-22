@@ -31,7 +31,7 @@ export async function workers(): Promise<string> {
   let active = 0, peak = 0;
   const worker = async (id: number) => {
     active++; peak = Math.max(peak, active);
-    await new Promise(r => setTimeout(r, 6 - id * 2));
+    await new Promise(r => setTimeout(r, 160 - id * 50));
     log += id; active--;
   };
   await Promise.all([1, 2, 3].map(worker));

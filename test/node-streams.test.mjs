@@ -780,8 +780,8 @@ export async function iterating(): Promise<string> {
   });
   for await (const chunk of bytes) log.push(chunk.toString() + String(chunk.length));
   const through = new PassThrough();
-  setImmediate(() => through.write('x'));
-  setTimeout(() => through.end('y'), 1);
+  // Nested, as Node.js does not order an immediate and a 1 ms timer started together.
+  setImmediate(() => { through.write('x'); setTimeout(() => through.end('y'), 1); });
   const ticks = tick('p');
   for await (const chunk of through) log.push(chunk.toString());
   await ticks;
