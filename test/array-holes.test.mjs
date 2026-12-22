@@ -897,8 +897,6 @@ test('element writes shown to stay inside the array keep it dense, and other wri
 test('writes that may land past the end of arrays that cannot hold holes fail at conversion', async t => {
   const message = /an element write whose index may be past the end of the array is unsupported/u;
   await rejects(t, [
-    ['module data at a parameter index', 'const M: number[] = [];\nexport function g(i: number): string { M[i] = 1; return M.join(); }',
-      /module data that may have holes \(a write at an index that may be past the end\) needs an element write whose index is an integer from 0/u],
     ['a field made another way', 'class K { xs?: number[] = []; put(i: number): void { if (this.xs && Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }\nexport function g(): string { const k = new K(); k.put(3); return String(k.xs?.join()); }', message],
     ['a guarded write after a pop', 'export function g(a: number[]): string { for (let i = 0; i < a.length; i++) { a.pop(); a[i] = 1; } return a.join(); }', message],
     ['a fraction', 'export function g(a: number[]): string { const i = a.length / 2; if (i < a.length) a[i] = 1; return a.join(); }', message],
@@ -1077,6 +1075,9 @@ export function stored(): string { const k = new U(); k.put(3); return k.xs.join
 export function negative(): string { const a: number[] = []; for (let i = 0; i < 3; i++) a[i - 1] = i; return a.join() + a.length; }
 function at(i: number): string { const a: number[] = []; a[i] = 1; return a.join() + a.length; }
 export function parameter(): string { return [at(2), at(-2), at(0.5), at(NaN)].join(' '); }
+const M: number[] = [];
+function set(i: number): string { M[i] = 1; return M.join() + M.length; }
+export function moduleData(): string { return [set(1), set(-1), set(3)].join(' '); }
 `;
 
-test('element writes at any index match Node', t => compareStrings(t, ANY_INDEX, ['field', 'stored', 'negative', 'parameter']));
+test('element writes at any index match Node', t => compareStrings(t, ANY_INDEX, ['field', 'stored', 'negative', 'parameter', 'moduleData']));
