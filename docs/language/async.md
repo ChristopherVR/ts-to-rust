@@ -19,6 +19,7 @@ A thread-local loop with a microtask queue (promise jobs, `queueMicrotask`), a t
 `Promise<T>` is an `Arc<Mutex<..>>` handle (`Send + Sync`, `T: Clone + Send`) with JavaScript's states (pending, fulfilled, rejected), reaction lists and spec'd resolution:
 
 - `await` of a native promise takes one job;
+- `await` of a dynamic value (`unknown` or `any`, as `await task()` of a `task: () => unknown` given functions that are not async) gives the value after one job: a dynamic value holds no promise. In a program that gives some object or class a member named `then` (or one with a computed name other than a `Symbol` one), it fails at conversion, as awaiting a thenable.
 - resolving a promise with another promise takes two more (NewPromiseResolveThenableJob, then the `then`);
 - `Promise.resolve(p)` returns `p`.
 - Resolving a promise with a `Uint8Array` retains the array. Writes through the original binding or a previous `await` are visible on the next `await`.

@@ -1783,6 +1783,29 @@ export function createPromiseLowering(ctx) {
         && isPromiseType(checker.getNonNullableType(checker.getTypeAtLocation(callee.expression)));
   }
 
+  // Whether any object or class of the program has a member named `then`.
+  let thenDefined;
+  function definesThen() {
+    if (thenDefined !== undefined) return thenDefined;
+    const named = name => name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) && name.text === 'then'
+      || Boolean(name) && ts.isComputedPropertyName(name)
+        // (A well-known symbol is no string key.)
+        && !(ts.isPropertyAccessExpression(name.expression) && name.expression.expression.getText() === 'Symbol');
+    thenDefined = ctx.sourceFiles().some(file => {
+      let found = false;
+      (function scan(node) {
+        if (found) return;
+        if ((ts.isMethodDeclaration(node) || ts.isPropertyAssignment(node) || ts.isPropertyDeclaration(node)
+              || ts.isShorthandPropertyAssignment(node) || ts.isGetAccessorDeclaration(node)) && named(node.name)
+            || ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken
+              && ts.isPropertyAccessExpression(node.left) && node.left.name.text === 'then') found = true;
+        else ts.forEachChild(node, scan);
+      })(file);
+      return found;
+    });
+    return thenDefined;
+  }
+
   // Both explicit await and an async generator's implicit awaits read then
   // immediately and queue its invocation before suspending the body.
   // Await results of a new promise made by assimilating a thenable.
@@ -1804,6 +1827,8 @@ export function createPromiseLowering(ctx) {
     }
     const either = value && promiseOrThenable(node, value);
     if (either) return either;
+    // A dynamic value is data: it holds no promise, and no thenable where the program defines none.
+    if (value?.type === 'dyn' && !definesThen()) return value;
     if (!promisedOf(value?.type)) fail(node, 'awaiting a thenable that is not a Promise is unsupported');
     return value;
   }
