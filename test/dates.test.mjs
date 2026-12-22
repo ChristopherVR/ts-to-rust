@@ -1162,16 +1162,28 @@ export function names(): string {
 `, [{ TZ: 'Australia/Brisbane' }]);
 });
 
+// `TZ` values that are not IANA names as ICU matches them.
+const UNNAMED = ['PST', 'Foo/Bar', 'asia/tokyo'];
+
 test('the host time zone ID of resolvedOptions() matches Node', async t => {
-  await matchesNodeIn(t, `
+  const space = await matchesNodeIn(t, `
 export function zone(): string {
   const id: string = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const { timeZone } = new Intl.DateTimeFormat().resolvedOptions();
   const options = Intl.DateTimeFormat('en-US').resolvedOptions();
   return [id, timeZone, options.timeZone, options.locale, new Date(0).getTimezoneOffset()].join(' ');
 }
-`, ['US/Pacific', 'Asia/Kolkata', 'Europe/Kyiv', 'Etc/UTC', 'GMT', 'UTC', 'EST', 'PST', 'GMT+5:30', 'GMT-0330', 'Foo/Bar', 'asia/tokyo', undefined]
-    .map(TZ => ({ TZ })));
+`, ['US/Pacific', 'Asia/Kolkata', 'Europe/Kyiv', 'Etc/UTC', 'GMT', 'UTC', 'EST', 'GMT+5:30', 'GMT-0330', undefined,
+    ...(process.platform === 'win32' ? UNNAMED : [])].map(TZ => ({ TZ })));
+  if (process.platform === 'win32') return;
+  // Elsewhere ICU makes a zone of its own from the C library's offset for these, whose ID compiled
+  // code does not know: reading it stops the program, and the offset alone still matches.
+  const runs = runRust(space.read('generated.rs'), dependencies(space), ['zone'], space.root, UNNAMED.map(TZ => ({ TZ })));
+  for (const [index, { status, stderr }] of runs.entries()) {
+    assert.notEqual(status, 0, UNNAMED[index]);
+    assert.match(stderr, /the ID of this host time zone is not known to compiled code; set TZ/u, UNNAMED[index]);
+  }
+  await matchesNodeIn(t, 'export const offset = (): number => new Date(0).getTimezoneOffset();', UNNAMED.map(TZ => ({ TZ })));
 });
 
 test('time zones given at run time are checked and formatted as in Node', async t => {
