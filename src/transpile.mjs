@@ -28,6 +28,7 @@ import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { assignedWithin, constantPerIteration, iterationCells, madeInIteration, selfReadingTimer, bindNested } from './captures.mjs';
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
+import { rewriteDestructuring } from './destructuring-forms.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
@@ -571,6 +572,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const bound = rewriteBindings(program, source, host, errorsOf, fail);
   if (bound) {
     program = bound;
+    source = program.getSourceFile(input);
+  }
+  // Object destructuring of class instances is written as property reads (src/destructuring-forms.mjs).
+  const unpacked = rewriteDestructuring(program, source, host, errorsOf);
+  if (unpacked) {
+    program = unpacked;
     source = program.getSourceFile(input);
   }
   // Object literal methods using `this` become closures over their object (src/object-methods.mjs).
@@ -4177,6 +4184,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return node;
   }
   // A constant of a record, array or dictionary type, whatever builds it (for example a call).
+  // `const tag = make('#')`: a constant holding a function value a call makes is module state,
+  // as one a factory makes in `init()` is (see `loadedBinding`).
+  function madeFunction(declaration) {
+    const initializer = declaration.initializer && stripAssertions(declaration.initializer);
+    if (!initializer || !ts.isCallExpression(initializer)) return false;
+    const type = ownedType(checker.getTypeAtLocation(declaration.name));
+    return Boolean(type && hasFn(type) && (fnOf(definedOf(type) ?? type) || funcOf(definedOf(type) ?? type)));
+  }
   function isComposite(declaration) {
     const initializer = declaration.initializer && stripAssertions(declaration.initializer);
     if (!initializer || !(ts.isCallExpression(initializer) || ts.isAwaitExpression(initializer))) return false;
@@ -5988,6 +6003,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           // holding a shared handle is data: the handle never changes, and changes of the
           // collection go through it.
           if (state || declaration.initializer && isClassConstructor(stripAssertions(declaration.initializer))
+              || madeFunction(declaration)
               || changedByFunctions.has(declaration) && declaration.initializer
               && (isTypedConstructor(stripAssertions(declaration.initializer)) || stateCollection(declaration))
               && !sharedCollectionOf(ownedType(checker.getTypeAtLocation(declaration.name)))) {
@@ -9106,6 +9122,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && !awaitedImport(node.expression)
         && (recordOf(valueType(typeAt(node.expression)) ?? '') || settledVariant(typeAt(node.expression)))) {
       const input = expression(node.expression, locals);
+      // A tuple's length, when its type has one (no optional or rest elements).
+      if (node.name.text === 'length' && tupleOf(input.type) && typeAt(node).isNumberLiteral()) {
+        const length = { kind: 'literal', type: 'f64', value: String(typeAt(node).value) };
+        return { type: 'f64', ir: input.ir.kind === 'variable' ? length
+          : { kind: 'bind', name: '__tsr_tuple' + chainCount++, value: input.ir, then: length } };
+      }
       const field = recordFields(input.type)?.find(candidate => candidate.name === node.name.text);
       if (!field) fail(node, 'unknown record field ' + node.name.text);
       const read = recordRead(field, input.ir);
@@ -13757,7 +13779,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isIdentifier(fnNode) || bound) {
       // A named callback can use any prefix of the supplied arguments.
       // arguments.length still counts the full list, even for a zero-argument function.
-      const local = bound ?? locals.get(checker.getSymbolAtLocation(fnNode));
+      // A module constant holding a function value a call made (`const tag = make('#')`): the
+      // callback reads the constant, which never changes.
+      const made = !bound && !locals.get(checker.getSymbolAtLocation(fnNode)) && symbols.get(targetSymbol(fnNode));
+      const held = made && (made.data || made.state && hasFn(made.type ?? ''))
+        ? expression(fnNode, locals) : undefined;
+      const local = bound ?? (held && { type: held.type, ir: held.ir }) ?? locals.get(checker.getSymbolAtLocation(fnNode));
       const localOwned = local && funcOf(local.type);
       const localSig = local && (localOwned ?? fnOf(local.type));
       let fn = bound ? undefined : funcs.get(targetSymbol(fnNode));
@@ -13795,7 +13822,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { kind: 'variable', name };
       });
       const call = localSig
-        ? { kind: localOwned ? 'callfunc' : 'invoke', callee: { kind: 'variable', name: local.name }, args }
+        ? { kind: localOwned ? 'callfunc' : 'invoke', callee: local.ir ?? { kind: 'variable', name: local.name }, args }
         : { kind: 'call', name: callName(fn, supplied), args };
       callback.body = [isVoid ? { kind: 'expr', value: call } : { kind: 'return', value: referenceResult(signature.result, call) }];
       return callback;
@@ -21109,7 +21136,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     pattern.elements.forEach((item, position) => {
       if (ts.isOmittedExpression(item) || skip.has(position)) return;
-      if (item.dotDotDotToken || !fields[position]) fail(item, 'tuple destructuring supports names, nested patterns and defaults, without rest');
+      if (item.dotDotDotToken) {
+        statements.push(...bindTarget(item.name, tupleRest(item, fields.slice(position), source), mutable, locals));
+        return;
+      }
+      if (!fields[position]) fail(item, 'tuple destructuring supports names, nested patterns and defaults, without rest');
       const read = { type: fields[position].type, ir: { kind: 'field', input: source, name: fields[position].name } };
       if (hasImportChoices && ts.isIdentifier(item.name) && namespaceImports.get(checker.getSymbolAtLocation(item.name))?.choices) {
         // A computed import is typed as any, but this tuple field carries
@@ -21126,6 +21157,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       statements.push(...bindTarget(item.name, value, mutable, locals));
     });
     return statements;
+  }
+
+  // `[a, ...rest]` of a tuple: a new tuple (or array) of the elements from there on. An element
+  // that is a collection would be shared by the two, so only values copy.
+  function tupleRest(item, rest, source) {
+    const type = ownedType(checker.getTypeAtLocation(item.name));
+    const values = rest.map(field => ({ type: field.type, ir: { kind: 'field', input: source, name: field.name } }));
+    if (values.some(value => isCollection(definedOf(value.type) ?? value.type))) {
+      fail(item, 'tuple rest over a collection element is unsupported (JavaScript shares it); read the element');
+    }
+    const parts = type && tupleOf(type);
+    if (parts?.length === values.length) {
+      return { type, ir: recordLiteral(type, values.map((value, index) => coerce(value, parts[index].type, item))) };
+    }
+    if (type && elementOf(type)) {
+      return { type, ir: { kind: 'arrayliteral', type, items: values.map(value => coerce(value, elementOf(type), item)) } };
+    }
+    fail(item, 'unsupported tuple rest type: ' + typeName(checker.getTypeAtLocation(item.name)));
   }
 
   // `const { a, b: c, d = 1, e: { f } } = record`: one local per field, read from the record
