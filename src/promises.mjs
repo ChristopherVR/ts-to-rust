@@ -386,6 +386,9 @@ export function createPromiseLowering(ctx) {
       }
     }
     if (result === 'void') return ctx.updateIr(body, scope);
+    // `id => cache[id] ??= load(id)`: the assignment, then the value.
+    const settled = ctx.settleLogical(body, scope);
+    if (settled.length) return [...settled, { kind: 'return', value: ctx.coerce(ctx.returned(ctx.expression(body, scope), body), result, body) }];
     const adopted = returnedThenable(body, scope, result);
     if (adopted) return [{ kind: 'return', value: adopted }];
     if (promisedOf(result) === 'void' && !isPromiseType(ctx.typeAt(body))) {

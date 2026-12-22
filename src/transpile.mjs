@@ -26,6 +26,7 @@ import { rewriteBindings } from './binding-rewrite.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
+import { createDictLogical } from './dict-logical.mjs';
 import { rewriteStaticThis } from './static-this.mjs';
 import { rewriteComputedMembers } from './computed-members.mjs';
 import { mentionsThisField, placeholderFunction, thisArrow } from './constructor-closures.mjs';
@@ -1200,6 +1201,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     failShared: (node, kind, message) => failShared(node, kind, message),
     valueType: type => valueType(type), coerce: (value, target, node) => coerce(value, target, node),
     owned: (value, node) => owned(value, node), returned: (value, node) => returned(value, node),
+    settleLogical: (node, locals) => settleLogical(node, locals),
     expression: (node, locals) => expression(node, locals), lowerList: (list, locals, result) => lowerList(list, locals, result),
     updateIr: (node, locals) => updateIr(node, locals), bindLocal: (node, value, locals) => bindLocal(node, value, locals),
     typeAt: node => typeAt(node), stripParens: node => stripParens(node), referenced: node => referenced(node),
@@ -4121,7 +4123,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!ts.isFunctionLike(child)) ts.forEachChild(child, scan);
       })(context);
       const consumed = ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node
-        && ['length', 'size'].includes(node.parent.name.text);
+        && ['length', 'size'].includes(node.parent.name.text)
+        // `await (dict[key] ??= load())` reads one entry, before it awaits (src/dict-logical.mjs).
+        || ts.isElementAccessExpression(node.parent) && node.parent.expression === node && ts.isBinaryExpression(node.parent.parent)
+          && node.parent.parent.left === node.parent && LOGICAL_ASSIGNMENTS.has(node.parent.parent.operatorToken.kind);
       if (awaits && !consumed) {
         failShared(node, shareableKind(binding.type), `reading module state ${binding.key} copies it, but the surrounding statement awaits, and other code may change it meanwhile (JavaScript would share it); read it in a separate statement`);
       }
@@ -7951,12 +7956,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (chained) return chained;
     }
     if (settledLogical.has(node) && ts.isIdentifier(stripParens(node.left))) {
-      // `(x ??= v)` of module state whose statements already ran: the state, now set.
-      const binding = symbols.get(targetSymbol(stripParens(node.left)));
-      const read = stateRead(stripParens(node.left), binding);
+      // `(x ??= v)` of a local or module state whose statements already ran: it is set now.
+      const local = locals.get(checker.getSymbolAtLocation(stripParens(node.left)));
+      const read = local ? { type: local.type, ir: localRead(local) }
+        : stateRead(stripParens(node.left), symbols.get(targetSymbol(stripParens(node.left))));
+      // `&&=` of an empty value keeps it, whatever the checker's type of the assignment says.
+      if (node.operatorToken.kind === K.AmpersandAmpersandEqualsToken) return read;
       if (nullishOf(read.type)) return { type: nullishOf(read.type), ir: { kind: 'unwrap', value: { kind: 'unwrap', value: read.ir } } };
       return definedOf(read.type) ? { type: definedOf(read.type), ir: { kind: 'unwrap', value: read.ir } } : read;
     }
+    if (settledLogical.has(node) && dictLogical.handles(node, locals)) return dictLogical.value(node, locals);
     if (settledLogical.has(node) && ts.isElementAccessExpression(stripParens(node.left))) {
       // `(arr[i] ??= v)` whose statements already ran: the element, now set.
       const read = expression(stripParens(node.left), locals);
@@ -8987,7 +8996,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: local.type, ir: { kind: 'assignvalue', name: local.name, value, cell: !!local.cell } };
       }
     }
-    const logicalValue = logicalFieldValue(node, locals);
+    const logicalValue = logicalFieldValue(node, locals) ?? logicalBindingValue(node, locals);
     if (logicalValue) return logicalValue;
     const updated = accessorValue(node, locals);
     if (updated) return updated;
@@ -14421,7 +14430,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       } else if (result === 'void') {
         body = updateIr(fnNode.body, scope);
       } else {
-        body = [{ kind: 'return', value: coerce(returned(expression(fnNode.body, scope), fnNode.body), result, fnNode.body) }];
+        const settled = settleLogical(fnNode.body, scope);
+        body = [...settled, { kind: 'return', value: coerce(returned(expression(fnNode.body, scope), fnNode.body), result, fnNode.body) }];
       }
       body.unshift(...prologueValues, ...prologue);
     } finally {
@@ -25612,6 +25622,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // value as an expression (`const b = (o.f ??= {})`, `(o.f ??= {})[k] = x`) is read after these
   // statements run: the caller emits them first and marks the node settled.
   const settledLogical = new Set();
+  const LOGICAL_ASSIGNMENTS = new Set([K.QuestionQuestionEqualsToken, K.BarBarEqualsToken, K.AmpersandAmpersandEqualsToken]);
+  const dictLogical = createDictLogical({ checker, fail, stripParens, q, isPure: node => isPure(node), dictOf, definedOf, optionalOf,
+    expression: (node, locals) => expression(node, locals), coerce: (value, target, node) => coerce(value, target, node),
+    owned: (value, node) => owned(value, node), valueType: type => valueType(type), chainValues,
+    memberAt: node => memberAt(node, true), fieldTarget: (node, member, locals) => fieldTarget(node, member, locals),
+    ctorFieldLocal: (receiver, member) => ctorFieldLocal(receiver, member),
+    logicalCondition: (op, read, node) => logicalCondition(op, read, node), constantOf: ir => constantOf(ir),
+    stateBinding: node => {
+      const binding = symbols.get(targetSymbol(node));
+      if (!binding?.state) return undefined;
+      usedData.add(binding);
+      return binding;
+    } });
   function logicalCondition(op, read, node) {
     if (op === K.QuestionQuestionEqualsToken) {
       if (nullishOf(read.type)) return { kind: 'nullish', op: 'isempty', value: read.ir };
@@ -25686,6 +25709,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
     }
+    const entry = dictLogical.statements(node, locals);
+    if (entry) return { statements: entry, node };
     if (!ts.isPropertyAccessExpression(left) || q(left) || !isPure(left.expression)) return undefined;
     const member = memberAt(left);
     if (member?.kind === 'accessor') {
@@ -25731,9 +25756,50 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     fail(node, 'a logical assignment of this field as a value is unsupported; assign it in a statement first');
   }
 
+  // `x ??= v` (`||=`, `&&=`) of a local or module state as a value (`return (pending ??= load())`):
+  // the value read, or the one assigned.
+  function logicalBindingValue(node, locals) {
+    const op = ts.isBinaryExpression(node) && node.operatorToken.kind;
+    if (![K.QuestionQuestionEqualsToken, K.BarBarEqualsToken, K.AmpersandAmpersandEqualsToken].includes(op)
+        || settledLogical.has(node)) return undefined;
+    const left = stripParens(node.left);
+    if (!ts.isIdentifier(left)) return undefined;
+    const local = locals.get(checker.getSymbolAtLocation(left));
+    const state = !local && symbols.get(targetSymbol(left));
+    let type, read, assign;
+    if (local && (local.mutable || local.cell) && !local.viewOf) {
+      type = local.type;
+      read = localRead(local);
+      assign = value => ({ kind: 'assignvalue', name: local.name, value, cell: !!local.cell });
+    } else if (state?.state) {
+      usedData.add(state);
+      const target = { kind: 'static', name: state.irName };
+      type = state.type;
+      read = { kind: 'load', target };
+      assign = value => ({ kind: 'mutate', target, op: 'setfield', args: [value] });
+    } else return undefined;
+    // A collection's value is the object itself, which a copy would not be.
+    if (hasFn(type) || isCollection(definedOf(type) ?? nullishOf(type) ?? type)) return undefined;
+    // (`&&=` can keep an `undefined` the checker's type of the assignment leaves out.)
+    const result = op === K.AmpersandAmpersandEqualsToken ? type : valueType(checker.getTypeAtLocation(node));
+    const view = ir => {
+      if (result === type) return ir;
+      if (definedOf(type) === result) return { kind: 'unwrap', value: ir };
+      if (nullishOf(type) === result) return { kind: 'unwrap', value: { kind: 'unwrap', value: ir } };
+      fail(node, 'this logical assignment used as a value is unsupported; assign in a statement first');
+    };
+    const test = logicalCondition(op, { type, ir: read }, left);
+    if (constantOf(test) === false) return { type: result, ir: view(read) };
+    const assigned = view(assign(coerce(owned(expression(node.right, locals), node.right), type, node.right)));
+    return { type: result, ir: constantOf(test) === true ? assigned : { kind: 'conditional', test, yes: assigned, no: view(read) } };
+  }
+
   // The statements of every settled `??=` an expression starts from (`(o.f ??= v)[k]`).
   function settleLogical(node, locals) {
-    const found = logicalAssignment(node, locals);
+    // (`await (x ??= v)` evaluates the assignment first.)
+    let inner = node;
+    while (ts.isParenthesizedExpression(inner) || ts.isAwaitExpression(inner)) inner = inner.expression;
+    const found = logicalAssignment(inner, locals);
     if (!found) return [];
     settledLogical.add(found.node);
     return found.statements;
@@ -28126,7 +28192,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       && ['join', 'slice', 'subarray', 'indexOf', 'lastIndexOf', 'includes', 'at'].includes(parent.name.text)
       && ts.isCallExpression(parent.parent) && parent.parent.expression === parent ? parent.parent.arguments
       : ts.isElementAccessExpression(parent) && parent.expression === read && !(ts.isBinaryExpression(parent.parent)
-        && ts.isAssignmentOperator(parent.parent.operatorToken.kind) && parent.parent.left === parent)
+        && ts.isAssignmentOperator(parent.parent.operatorToken.kind) && parent.parent.left === parent
+        // (A logical assignment reads a dictionary entry before its value runs: src/dict-logical.mjs.)
+        && !(dictOf(member.type) && LOGICAL_ASSIGNMENTS.has(parent.parent.operatorToken.kind)))
         && !ts.isDeleteExpression(parent.parent) && !ts.isPrefixUnaryExpression(parent.parent) && !ts.isPostfixUnaryExpression(parent.parent)
         ? [parent.argumentExpression]
         : undefined;
