@@ -930,6 +930,47 @@ declare module 'stream/promises' {
   export * from 'node:stream/promises';
 }
 
+declare module 'node:assert' {
+  function assert(value: unknown, message?: string | Error): asserts value;
+  namespace assert {
+    function ok(value: unknown, message?: string | Error): asserts value;
+    function equal(actual: unknown, expected: unknown, message?: string | Error): void;
+    function notEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+    function strictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+    function notStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+    function deepEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+    function deepStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+    function notDeepStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+    function fail(message?: string | Error): never;
+    function ifError(value: unknown): void;
+    function match(value: string, regExp: RegExp, message?: string | Error): void;
+    function doesNotMatch(value: string, regExp: RegExp, message?: string | Error): void;
+    function throws(block: () => unknown, message?: string): void;
+    function throws(block: () => unknown, error: object, message?: string): void;
+    function doesNotThrow(block: () => unknown, message?: string): void;
+    function rejects(block: (() => Promise<unknown>) | Promise<unknown>, message?: string): Promise<void>;
+    function rejects(block: (() => Promise<unknown>) | Promise<unknown>, error: object, message?: string): Promise<void>;
+    function doesNotReject(block: (() => Promise<unknown>) | Promise<unknown>, message?: string): Promise<void>;
+    const strict: typeof assert;
+  }
+  export = assert;
+}
+
+declare module 'assert' {
+  import assert = require('node:assert');
+  export = assert;
+}
+
+declare module 'node:assert/strict' {
+  import assert = require('node:assert');
+  export = assert;
+}
+
+declare module 'assert/strict' {
+  import assert = require('node:assert');
+  export = assert;
+}
+
 declare module 'node:events' {
   // The type arguments of EventEmitter (an event map, as @types/node declares it) are not used:
   // each event's arguments come from the listeners and emits of the program.

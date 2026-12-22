@@ -5,17 +5,18 @@
 import ts from 'typescript';
 import { afterImports } from './rewrite-imports.mjs';
 import { emitNode } from './source-edits.mjs';
+import { lowerAssert } from './node-assert.mjs';
 import { lowerNodeEvents } from './node-events.mjs';
 import { lowerTimerPromises } from './node-timers.mjs';
 import { lowerStdioCallbacks } from './stdio-callbacks.mjs';
 
-const MODULES = /['"](?:node:)?(?:events|timers\/promises)['"]|process\s*\.\s*std(?:out|err)\s*\.\s*write/u;
+const MODULES = /['"](?:node:)?(?:events|timers\/promises|assert(?:\/strict)?)['"]|process\s*\.\s*std(?:out|err)\s*\.\s*write/u;
 
 export const hasNodeModules = text => MODULES.test(text);
 
 // Parts over the whole program, then parts over one module at a time.
 const PROGRAM_PARTS = [lowerNodeEvents];
-const FILE_PARTS = [lowerTimerPromises, lowerStdioCallbacks];
+const FILE_PARTS = [lowerTimerPromises, lowerStdioCallbacks, lowerAssert];
 
 export function lowerNodeModules({ program, checker, files, fail, edits }) {
   const users = [...files].filter(file => !file.isDeclarationFile && !program.isSourceFileDefaultLibrary(file)
