@@ -14,7 +14,7 @@
 // array index is written to read it for such an index. Where no read can, there is nothing to keep:
 // the property is never seen, and only the value is evaluated.
 //
-// The array is a class field or a `const` local of a function whose every use is one of these:
+// The array is a class field or a `const` local or module constant whose every use is one of these:
 // an element access, `.length`, a method that neither returns the array itself nor hands it to a
 // callback, `for...of`, a spread, `Array.from` or `JSON.stringify`. Anything else (storing or
 // passing the array, `in`, `Object.keys`, console output of it or of an object holding it) could
@@ -120,7 +120,7 @@ function plan(program, checker, files) {
   };
 
   // The declaration that holds the array an expression names: a class field (`this.items`,
-  // `box.items`) or a `const` local of a function.
+  // `box.items`), a `const` local of a function or a module's own `const`.
   function holderOf(node) {
     node = strip(node);
     if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
@@ -131,8 +131,11 @@ function plan(program, checker, files) {
     if (!ts.isIdentifier(node)) return undefined;
     const declaration = symbolOf(node)?.valueDeclaration;
     if (!declaration || !ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name) || !declaration.initializer
-        || !(declaration.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(declaration.parent.parent)
-        || !ts.isBlock(declaration.parent.parent.parent)) return undefined;
+        || !(declaration.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(declaration.parent.parent)) return undefined;
+    // Or module data other modules are not given.
+    const statement = declaration.parent.parent;
+    if (!ts.isBlock(statement.parent)
+        && !(ts.isSourceFile(statement.parent) && !statement.modifiers?.some(m => m.kind === K.ExportKeyword))) return undefined;
     return declaration;
   }
   const elementType = node => {

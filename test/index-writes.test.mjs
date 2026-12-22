@@ -256,3 +256,24 @@ export function run(): string {
 `;
 
 test('loops appending from an offset or to a row match Node', t => compareStrings(t, APPENDS, ['run']));
+
+// Module data written at any index keeps its properties beside it.
+const MODULE = `
+const table: number[] = [];
+const names: (string | undefined)[] = [];
+let next = 0;
+function put(i: number, v: number): void { table[i] = v; }
+function name(n: string): void { names[next++] = n; }
+for (const key of [0, -1, 1.5]) put(key, key + 10);
+export function run(): string {
+  put(1, 4); put(4, 2); put(NaN, 1);
+  name('a'); name('b');
+  return [table.join(), table.length, table[-1], table[1.5], table[NaN], table[9], table[1], names.join(), next].map(String).join(' ');
+}
+`;
+
+test('module data written at any index matches Node', t => compareStrings(t, MODULE, ['run']));
+test('module data other modules get keeps writes at any index refused', t => rejects(t, [
+  ['exported', 'export const M: number[] = [];\nexport function f(i: number): void { M[i] = 1; }', REFUSED],
+  ['exported by name', 'const M: number[] = [];\nexport { M };\nexport function f(i: number): void { M[i] = 1; }', REFUSED],
+]));

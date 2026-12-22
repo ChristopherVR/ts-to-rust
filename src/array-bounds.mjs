@@ -686,6 +686,7 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
   // Infinity when it may be a fraction, NaN or an infinity.
   function bitsOf(node) {
     node = strip(node);
+    if (stepping(node)) return bitsOf(node.operand);
     const value = literal(node);
     if (value !== undefined) return Number.isInteger(value) ? Math.ceil(Math.log2(Math.abs(value) + 1)) : Infinity;
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'length' && hasLength(node.expression)) return 32;
