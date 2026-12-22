@@ -54,6 +54,13 @@ const BOX = `class Box<T> {
 }
 `;
 
+test('a class assigned to a property while the modules load, through a function', t => compareStrings(t, `${CLASSES}
+const registry = { M };
+function install(): number { registry.M = Sub; return 1; }
+const done = install();
+export function read(): string { return new registry.M().hi() + done; }
+`, ['read']));
+
 test('assigning a class to a property of a module-level object', t => compareStrings(t, `${CLASSES}
 import { shared, make } from './shared';
 import { Second } from './classes';
@@ -238,10 +245,6 @@ export function f(): string { other.M = Sub; return new registry.M().hi(); }`, /
 export function f(): string { registry.inner = { M: Sub }; return new registry.inner.M().hi(); }`, /holds an object whose fields change/u],
   ['a written registry whose keys are listed', `const registry = { M };
 export function f(): string { registry.M = Sub; return Object.keys(registry).join() + new registry.M().hi(); }`, /holds an object whose fields change/u],
-  ['written while the modules load, through a function', `const registry = { M };
-function install(): number { registry.M = Sub; return 1; }
-const done = install();
-export function f(): string { return new registry.M().hi() + done; }`, /uses mutable module state/u],
   ['Object.assign', `const registry = { M };
 export function f(): string { Object.assign(registry, { M: Sub }); return new registry.M().hi(); }`, /unsupported call.*Object\.assign/u],
   ['passed to a function assigning it', `const registry = { M };

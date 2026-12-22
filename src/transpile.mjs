@@ -13,6 +13,7 @@ import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './ho
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
+import { createLoadEffects } from './load-effects.mjs';
 import { findEarlyUses } from './early-uses.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { isolateExports } from './isolated-exports.mjs';
@@ -3946,7 +3947,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // TypeScript's narrowing of the binding is not trusted: any call may change it.
   function stateRead(node, binding) {
     let function_ = node.parent;
-    while (function_ && !ts.isFunctionLike(function_)) function_ = function_.parent;
+    // An instance field's initializer runs in the constructor.
+    while (function_ && !ts.isFunctionLike(function_) && !(ts.isPropertyDeclaration(function_) && !isStaticMember(function_))) {
+      function_ = function_.parent;
+    }
     if (!function_) fail(node, 'module initializers cannot read mutable module state');
     usedData.add(binding);
     const ir = { kind: 'load', target: { kind: 'static', name: binding.irName } };
@@ -5536,67 +5540,91 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
-  // Module data is built lazily on first use, while JavaScript builds it as the module loads,
-  // so an initializer that reads mutable module state, or calls a function that may reach it,
-  // would observe (or make) changes at a different time.
-  if ([...symbols.values()].some(binding => binding.state)) {
-    // A function the initializer only stores (`{ sha1: sha1 }`, `[() => count]`) does not run
-    // while it is built; one under a call (`xs.map(f)`, `f()`) may.
-    const underCall = (node, root) => {
-      for (let parent = node.parent; parent && node !== root; node = parent, parent = parent.parent) {
-        if (ts.isCallExpression(parent) || ts.isNewExpression(parent) || ts.isTaggedTemplateExpression(parent)) return true;
+  // Module data is built lazily on first use, while JavaScript builds it as the module loads.
+  // Whatever a load may change, or computes from what it may change, starts with the value the
+  // compile-time evaluation of the modules leaves (`loadValues`, see src/load-effects.mjs).
+  const loadValues = new Map();
+  {
+    const need = (declaration, required) => {
+      if (required || !loadValues.has(declaration)) loadValues.set(declaration, required);
+    };
+    const effects = createLoadEffects({ checker, modules, canonical });
+    for (const { node, owner, module } of loadRoots()) {
+      const { references, asynchronous } = effects.reach(node);
+      if (asynchronous && !asyncStatements.size) {
+        fail(node, 'module initialization that calls an async function is unsupported: what follows its first await runs after '
+          + 'the modules load');
       }
-      return false;
-    };
-    const reachesState = start => {
-      const seen = new Set();
-      let found = false;
-      (function visit(node, top) {
-        if (found) return;
-        if (top && node !== start && ts.isFunctionLike(node) && !underCall(node, start)) return;
-        if (ts.isIdentifier(node)) {
-          const symbol = canonical(checker.getSymbolAtLocation(node));
-          const binding = symbols.get(symbol);
-          // A `const` holding an object, used as a value (not read into): its handle never changes.
-          const handle = binding?.state && handleOf(binding.type) && binding.declaration.parent.flags & ts.NodeFlags.Const
-            && !((ts.isPropertyAccessExpression(node.parent) || ts.isElementAccessExpression(node.parent)) && node.parent.expression === node);
-          if (binding?.state && !handle) found = binding;
-          for (const declaration of top && !underCall(node, start) ? [] : symbol?.declarations ?? []) {
-            if (found || seen.has(declaration) || !modules.has(declaration.getSourceFile())) continue;
-            const body = ts.isFunctionLike(declaration) ? declaration
-              : ts.isVariableDeclaration(declaration) && declaration.initializer
-                && ts.isFunctionLike(stripAssertions(declaration.initializer)) ? declaration.initializer : undefined;
-            if (body) {
-              seen.add(declaration);
-              visit(body, false);
-            }
-          }
-        }
-        ts.forEachChild(node, child => visit(child, top));
-      })(start, true);
-      return found;
-    };
-    for (const module of modules.keys()) {
-      for (const statement of module.statements) {
-        const initializers = ts.isVariableStatement(statement)
-          ? statement.declarationList.declarations.map(declaration => declaration.initializer)
-          : ts.isExportAssignment(statement) && !statement.isExportEquals ? [statement.expression]
-          : ts.isClassDeclaration(statement)
-            ? statement.members.filter(member => ts.isPropertyDeclaration(member)
-              && member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword)).map(member => member.initializer)
-            : asyncStatements.has(statement) ? [statement] : [];
-        for (const initializer of initializers) {
-          const reached = initializer && !ts.isFunctionLike(stripAssertions(initializer)) && reachesState(initializer);
-          if (reached) {
-            // A `const` collection functions change holds the same collection all along: as a
-            // shared handle it is data that every reference reads alike, lazily or not.
-            const constant = (reached.declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const;
-            failShared(initializer, constant && !numericTyped(reached.type) ? shareableKind(reached.type) : undefined,
+      let changeable = false;
+      for (const [declaration, use] of references) {
+        const isStatic = ts.isPropertyDeclaration(declaration);
+        const binding = !isStatic && ts.isIdentifier(declaration.name) && symbols.get(canonical(checker.getSymbolAtLocation(declaration.name)));
+        if (!isStatic && !binding?.data) continue;
+        const constant = !isStatic && (declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const;
+        if (binding?.state) {
+          // A `const` holding an object, only passed on: its handle never changes.
+          if (use === 'copy' && constant && handleOf(binding.type)) continue;
+          // Another name for the value, which the value compile-time evaluation leaves would not
+          // share. A class instance keeps one identity however it is reached (`materialize`). A
+          // `const` collection given another name holds the same collection all along: as a
+          // shared handle it is data that every reference reads alike, lazily or not.
+          if ((use === 'maybe' || use === 'copy') && !handleOf(binding.type) && !primitiveState(binding.type)) {
+            failShared(node, constant && !numericTyped(binding.type) ? shareableKind(binding.type) : undefined,
               'a module initializer that uses mutable module state, directly or through a function, is unsupported (module data is built lazily)');
           }
+          changeable = true;
+          need(declaration, true);
+        } else if (isStatic) {
+          if (!declaration.modifiers?.some(modifier => modifier.kind === K.ReadonlyKeyword)) changeable = true;
+          if (use === 'write' || use === 'call' || use === 'maybe') need(declaration, use === 'write');
+        } else if (use === 'write' || use === 'maybe' && sharedCollectionOf(binding.type)) {
+          // (A shared collection keeps one identity however it is reached, as `materialize`
+          // rebuilds it.)
+          need(declaration, use === 'write');
+        }
+        if (use !== 'read' && use !== 'copy' && staticModules && !staticModules.has(module)
+            && staticModules.has(declaration.getSourceFile()) && (binding?.state || isStatic)) {
+          fail(node, 'initialization of a module that import() loads may change state of a module loaded before it, '
+            + 'which is unsupported: it happens when the import loads the module');
         }
       }
+      // What was computed from state that can change holds what it was as the modules loaded.
+      if (owner && changeable) need(owner, true);
     }
+  }
+
+  // Whether a state type holds only primitives, which have no identity to share.
+  function primitiveState(type) {
+    const inner = definedOf(type) ?? nullishOf(type) ?? type;
+    return (unionOf(inner) ?? [inner]).every(member => ['f64', 'bool', 'text', 'bigint', 'unit'].includes(member));
+  }
+
+  // Code that runs while the modules load: initializers, static initializers and top-level
+  // statements. `owner`: the declaration that keeps the code's value.
+  function loadRoots() {
+    const roots = [];
+    for (const module of modules.keys()) {
+      const add = (node, owner) => {
+        if (node && !ts.isFunctionLike(stripAssertions(node))) roots.push({ node, owner, module });
+      };
+      (function classes(node) {
+        if (ts.isClassLike(node)) {
+          for (const member of node.members) {
+            if (ts.isPropertyDeclaration(member) && isStaticMember(member)) add(member.initializer, member);
+            if (ts.isClassStaticBlockDeclaration(member)) add(member.body);
+          }
+        }
+        if (!ts.isFunctionLike(node)) ts.forEachChild(node, classes);
+      })(module);
+      for (const statement of module.statements) {
+        if (ts.isVariableStatement(statement)) {
+          for (const declaration of statement.declarationList.declarations) add(declaration.initializer, declaration);
+        } else if (ts.isExportAssignment(statement) && !statement.isExportEquals) add(statement.expression, statement);
+        else if (ts.isEnumDeclaration(statement)) for (const member of statement.members) add(member.initializer);
+        if (asyncStatements.has(statement) || topLevelCode.includes(statement) && !ts.isVariableStatement(statement)) add(statement);
+      }
+    }
+    return roots;
   }
 
   // The same for a collection the program shares: a handle to it is the same whenever it is made,
@@ -5697,7 +5725,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (ts.isIdentifier(node)) {
         const referenced = symbols.get(canonical(checker.getSymbolAtLocation(node)));
-        if (!referenced || binding.pattern && (referenced.state || referenced.data || referenced.regex || referenced.pattern)) {
+        if (!referenced || referenced.state || binding.pattern && (referenced.data || referenced.regex || referenced.pattern)) {
           fail(node, 'module initializer requires another checked scalar constant');
         }
         if (referenced.module === binding.module && referenced.declaration.pos >= owner.pos) {
@@ -5821,7 +5849,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       } catch (error) {
         // A scalar Node computes when the modules load (see src/const-eval.mjs).
         evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
-        const result = ts.isIdentifier(owner.name) ? evaluateModules(binding.module, owner.name.text) : { error: 'pattern' };
+        const result = owner.defaultExport ? evaluateModules(binding.module, 'default', true)
+          : ts.isIdentifier(owner.name) ? evaluateModules(binding.module, owner.name.text) : { error: 'pattern' };
         const value = result.value;
         if (typeof value === 'number' && Number.isFinite(value)) {
           literal = { type: 'f64', value: Object.is(value, -0) ? '-0' : String(value) };
@@ -28236,6 +28265,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(block, `a static block runs when the modules load at compile time, and static field ${field.key} could not be computed from it`
           + (result.error ? ': ' + result.error : ''));
       }
+    } else if (loadValues.has(field.decl) && (value = leftByLoading(field.decl, field.type, field.class.node.getSourceFile(),
+      ts.isPrivateIdentifier(field.decl.name)
+        ? `${field.class.tsName}.${PRIVATE_STATIC_READER}(${JSON.stringify(field.decl.name.text)})`
+        : `${field.class.tsName}.${field.key}`))) {
+      // What loading left in a field it may change.
     } else if (!initializer) {
       if (!definedOf(field.type)) fail(field.decl, 'a static field needs an initializer');
       value = { kind: 'undefined', type: field.type };
@@ -28780,6 +28814,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       || Boolean(binding.exported);
     const affectedByTopLevel = topLevelCode.length > 0
       && (exportedFromModule || topLevelCode.some(node => node.getSourceFile() === binding.module));
+    if (loadValues.has(binding.declaration)) {
+      const value = leftByLoading(binding.declaration, binding.type, binding.module, constantName(binding),
+        binding.declaration.defaultExport);
+      if (value) return value;
+    }
     if (affectedByTopLevel || binding.atLoad) {
       // Top-level code may have changed this module data after its initializer ran.
       evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
@@ -28820,6 +28859,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (sharedCollections.size && aliasesOf().namesOtherData(checker.getSymbolAtLocation(binding.declaration.name), initializer)) throw error;
       return literal;
     }
+  }
+
+  // The value `declaration` (module data, state or a static field) holds once the modules have
+  // loaded, which loading may change (see `loadValues`). Fails when it must be that value and
+  // cannot be computed; undefined when its initializer still describes it.
+  function leftByLoading(declaration, type, module, name, defaultExport) {
+    evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
+    const result = evaluateModules(module, name, defaultExport);
+    const saved = staticCollections;
+    // State in a static cell (and a static field) holds a `Map` or `Set` rebuilt from its entries;
+    // module data that a load changes does not, since other names for it would hold copies.
+    staticCollections ||= ts.isPropertyDeclaration(declaration)
+      || symbols.get(canonical(checker.getSymbolAtLocation(declaration.name)))?.state === true;
+    let value;
+    try {
+      value = !result.error && materialize(result.value, type, declaration.initializer ?? declaration);
+    } finally {
+      staticCollections = saved;
+    }
+    if (!value && loadValues.get(declaration)) {
+      fail(declaration.initializer ?? declaration, 'a module initializer that uses mutable module state, directly or through a function, '
+        + `needs the value ${declaration.name?.getText() ?? 'it makes'} holds once the modules have loaded, which could not be computed at `
+        + 'compile time' + (result.error ? ': ' + result.error : ''));
+    }
+    return value || undefined;
   }
 
   // Whether an initializer makes objects, or reads a module constant holding one (so the value
@@ -29065,8 +29129,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       changed = true;
       currentFunction = binding.declaration;
       if (binding.state) {
-        const value = binding.declaration.initializer || topLevelCode.length ? dataValue(binding)
-          : { kind: 'undefined', type: binding.type };
+        const value = binding.declaration.initializer || topLevelCode.length || loadValues.has(binding.declaration)
+          ? dataValue(binding) : { kind: 'undefined', type: binding.type };
         if (binding.exported) exposed.add(binding.irName);
         emitted.push({ kind: 'static', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
         continue;
