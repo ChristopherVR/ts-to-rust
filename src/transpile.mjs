@@ -26527,9 +26527,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const scan = node => Boolean(
       ts.isBinaryExpression(node) && equality.has(node.operatorToken.kind)
         && holds(node.left) && holds(node.right)
-      || ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-        && ['includes', 'indexOf', 'lastIndexOf', 'is'].includes(node.expression.name.text)
+      || ts.isCallExpression(node)
+        && /^(includes|indexOf|lastIndexOf|is)$|equal/iu.test((node.expression.name ?? node.expression).text ?? '')
         && node.arguments.some(holds)
+      || ts.isSwitchStatement(node) && holds(node.expression)
       || ts.forEachChild(node, scan));
     return [...modules.keys()].some(module => scan(module));
   }
