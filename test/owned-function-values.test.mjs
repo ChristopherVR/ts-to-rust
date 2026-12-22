@@ -231,3 +231,16 @@ export function main(): string {
   return [bus.handlers[0]!(), bus.handlers[1]!(), list[0]!()].join();
 }
 `, ['main']));
+
+test('a function parameter passed to an interface method that keeps it is kept', t => compareStrings(t, `
+interface Sink { put(f: () => number): void }
+class Box implements Sink { fs: Array<() => number> = []; put(f: () => number): void { this.fs.push(f); } }
+function send(sink: Sink, f: () => number): void { sink.put(f); }
+export function main(): string {
+  const box = new Box();
+  let k = 2;
+  send(box, () => k);
+  k = 3;
+  return String(box.fs[0]!());
+}
+`, ['main']));

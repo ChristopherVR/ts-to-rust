@@ -4835,15 +4835,37 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const index = parent.arguments.indexOf(use);
           const target = checker.getResolvedSignature(parent)?.declaration;
           const next = target?.parameters[index];
-          if (target?.body && next && !next.initializer && !next.dotDotDotToken
-              && parameterEscapes(next, target, visiting)) escapes = true;
-          if (target && !target.body && retainsArgument(parent, index)) escapes = true;
+          if (target?.body && next && !next.dotDotDotToken && parameterEscapes(next, target, visiting)) escapes = true;
+          if (target && !target.body && (retainsArgument(parent, index) || implementationsRetain(target, index, visiting))) escapes = true;
         }
         if (!tested && !called) escapes = true;
       }
       ts.forEachChild(node, scan);
     })(implementation.body);
     return escapes;
+  }
+
+  // Whether a method of an interface or abstract class (or a function-typed property) of the
+  // program has an implementation of its name that keeps the parameter at `index`.
+  function implementationsRetain(target, index, visiting) {
+    if (target.getSourceFile().isDeclarationFile) return false;
+    const name = ts.isFunctionTypeNode(target) && ts.isPropertySignature(target.parent) ? target.parent.name : target.name;
+    if (!name || !ts.isIdentifier(name)) return false;
+    let retains = false;
+    for (const module of modules.keys()) {
+      (function scan(node) {
+        if (retains) return;
+        const value = ts.isMethodDeclaration(node) ? node
+          : (ts.isPropertyAssignment(node) || ts.isPropertyDeclaration(node)) && node.initializer && stripParens(node.initializer);
+        if (value && (ts.isMethodDeclaration(value) || isFunctionValue(value)) && value.body
+            && ts.isIdentifier(node.name) && node.name.text === name.text) {
+          const next = value.parameters[index];
+          if (next && !next.dotDotDotToken && parameterEscapes(next, value, visiting)) retains = true;
+        }
+        ts.forEachChild(node, scan);
+      })(module);
+    }
+    return retains;
   }
 
   // Whether a function returns a function value it cannot return as a plain `fn` pointer: a
