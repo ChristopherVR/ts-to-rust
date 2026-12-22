@@ -1089,6 +1089,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     tupleOf: type => tupleOf(type), arrayElements, definedOf, scheduler: node => host.isGlobalFunction(node),
     settledType: type => settledTypes.get(type),
     checker, fail, isDefaultLibrary, hasFn, elementOf, domException: (node, locals) => host.domException(node, locals),
+    toFunc: type => toFunc(type),
     isComposite: type => isCollection(type) || Boolean(recordOf(type)),
     // A collection kind sharing would let several closures change (see `failShared`), and
     // whether a type is already a shared handle, which closures capture by reference.
@@ -8421,6 +8422,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const symbol = targetSymbol(node);
       const local = locals.get(symbol);
       if (local?.viewOf) return viewValue(local);
+      // A resolving function used as a value (see `resolverFunction`).
+      if (local?.valueName) return { type: local.valueType, ir: { kind: 'variable', name: local.valueName } };
       if (local) {
         const read = { type: local.type, ir: local.cell ? { kind: 'cellget', cell: { kind: 'variable', name: local.name } }
           : { kind: 'variable', name: local.name } };

@@ -800,6 +800,22 @@ export function createPromiseLowering(ctx) {
           value: { kind: 'resolverof', value: { kind: 'variable', name } } });
       }
     }
+    if (packet) {
+      // `const { promise, resolve } = d` and `queue.push(d.resolve)`.
+      const symbol = checker.getSymbolAtLocation(decl.name);
+      const reads = referencesTo(symbol, ctx.currentFunction() ?? decl.getSourceFile())
+        .filter(use => ts.isPropertyAccessExpression(use.parent) && use.parent.expression === use);
+      for (const [key, entry] of fields) {
+        if (key === 'promise') continue;
+        statements.push(...resolverFunction(entry, reads.map(use => use.parent).filter(use => use.name.text === key), locals));
+      }
+    } else {
+      for (const part of decl.name.elements) {
+        const symbol = checker.getSymbolAtLocation(part.name);
+        const entry = locals.get(symbol);
+        if (entry?.resolver) statements.push(...resolverFunction(entry, referencesTo(symbol, ctx.currentFunction() ?? decl.getSourceFile()), locals));
+      }
+    }
     return statements;
   }
 
@@ -814,6 +830,80 @@ export function createPromiseLowering(ctx) {
       : capability(node, locals)?.capability.get(node.name.text);
   }
 
+  // Whether this reference to a resolving function is one of the forms lowered in place: a
+  // call, or a callback of a scheduling function or of a promise.
+  function calledResolver(node) {
+    let use = node;
+    while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+    const parent = use.parent;
+    if (!ts.isCallExpression(parent)) return false;
+    if (parent.expression === use) return true;
+    const callee = parent.expression;
+    if (parent.arguments[0] === use && (isGlobalCall(parent, 'setTimeout') || isGlobalCall(parent, 'setInterval')
+        || isGlobalCall(parent, 'setImmediate') || isGlobalCall(parent, 'queueMicrotask') || isNextTick(callee))) return true;
+    return parent.arguments.includes(use) && ts.isPropertyAccessExpression(callee) && ['then', 'catch'].includes(callee.name.text)
+      && isPromiseType(checker.getNonNullableType(checker.getTypeAtLocation(callee.expression)));
+  }
+
+  // A resolving function used as a value (`release = resolve`, `waiting.push(resolve)`): a
+  // function value that settles the promise, made once where the resolving function is, so that
+  // every read is the same function. `uses`: the references to it. Returns its statement, if
+  // any, and records its name on the resolver's local.
+  function resolverFunction(local, uses, locals) {
+    const values = uses.filter(use => !calledResolver(use));
+    if (!values.length) return [];
+    const reject = local.resolver === 'reject';
+    const promised = promisedOf(local.type.replace(/^resolver</u, 'promise<'));
+    const typeOf = use => {
+      let node = use;
+      while (ts.isParenthesizedExpression(node.parent) || ts.isNonNullExpression(node.parent)) node = node.parent;
+      const expected = checker.getContextualType(node);
+      let type = expected && ctx.valueType(checker.getNonNullableType(expected));
+      type = ctx.definedOf(type) ?? type;
+      return type && (ctx.funcOf(type) ? type : ctx.toFunc(type));
+    };
+    const type = typeOf(values[0]);
+    const signature = type && ctx.funcOf(type);
+    const what = 'resolve and reject can only be called, passed as a callback or stored as a function returning nothing of one value';
+    if (!signature || signature.result !== 'void' || signature.params.length > 1) fail(values[0], what);
+    for (const use of values.slice(1)) {
+      if (typeOf(use) !== type) fail(use, 'a resolving function stored as two different function types would be two functions; give both the same type');
+    }
+    const [param] = signature.params;
+    const name = ctx.receiverName();
+    const input = { kind: 'variable', name: name + '_value' };
+    const settled = { kind: 'settle', name: local.name, reject };
+    if (reject) {
+      if (param === undefined) settled.value = errorValue(undefined, locals);
+      else if (param === 'error') settled.value = input;
+      else if (['text', 'f64', 'bool', 'bigint', 'symbol'].includes(param)) settled.value = primitiveReason(param, input);
+      else if (ctx.errorRoot() && param === `class<${ctx.errorRoot().name}>`) settled.value = { kind: 'errorobject', value: input };
+      else fail(values[0], 'a stored reject function needs a reason typed as an Error, a primitive or nothing');
+    } else if (param === undefined) {
+      if (!acceptsUndefined(promised)) fail(values[0], 'a resolve function taking no value needs a Promise<void>');
+      if (promised !== 'void') settled.value = { kind: 'undefined', type: promised };
+    } else if (promised !== 'void') {
+      settled.value = param === promised || promisedOf(param) === promised ? input
+        : ctx.coerce({ type: param, ir: input }, promised, values[0]);
+    }
+    local.valueName = name;
+    local.valueType = type;
+    return [{ kind: 'let', name, type, mutable: false, value: { kind: 'func', type, value: {
+      kind: 'closure', type: ctx.fnFromFunc(type), params: param === undefined ? [] : [{ name: input.name }],
+      body: [{ kind: 'expr', value: settled }] } } }];
+  }
+
+  // The references to `symbol` within `scope`, other than its declaration.
+  function referencesTo(symbol, scope) {
+    const uses = [];
+    (function scan(node) {
+      if (ts.isIdentifier(node) && ctx.referenced(node) === symbol && node.parent.name !== node
+          || ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node && ctx.referenced(node) === symbol) uses.push(node);
+      ts.forEachChild(node, scan);
+    })(scope);
+    return uses;
+  }
+
   // Timers and nextTick can pass a settlement value. queueMicrotask has no arguments.
   function resolverValue(node, locals, params, result, adoptAs) {
     const bare = ctx.stripParens(node);
@@ -825,7 +915,7 @@ export function createPromiseLowering(ctx) {
     const promised = promisedOf(local.type.replace(/^resolver</u, 'promise<'));
     const reject = local.resolver === 'reject';
     if (params.length) {
-      if (params.length !== 1 || (reject ? !['text', 'f64', 'bool', 'bigint', 'symbol'].includes(params[0])
+      if (params.length !== 1 || (reject ? !['text', 'f64', 'bool', 'bigint', 'symbol', 'error'].includes(params[0])
         : params[0] !== promised && promisedOf(params[0]) !== promised)) {
         fail(bare, reject ? 'a scheduled reject needs one string, number, boolean, bigint or symbol' : 'a scheduled resolve needs a matching value or promise');
       }
@@ -833,7 +923,7 @@ export function createPromiseLowering(ctx) {
       const arg = { kind: 'variable', name };
       return { kind: 'detached', params: [{ name, type: params[0] }], result: 'void',
         body: [{ kind: 'expr', value: { kind: 'settle', name: local.name, reject,
-          value: reject ? primitiveReason(params[0], arg) : arg } }] };
+          value: !reject ? arg : params[0] === 'error' ? { kind: 'caughterror', name } : primitiveReason(params[0], arg) } }] };
     }
     if (reject) {
       return { kind: 'detached', params: [], result: 'void',
@@ -1084,20 +1174,11 @@ export function createPromiseLowering(ctx) {
     const resolver = `resolver<${promisedOf(type)}>`;
     const [resolve, reject] = fnNode.parameters.map((param, index) =>
       ctx.bindLocal(param.name, { type: resolver, resolver: index ? 'reject' : 'resolve', mutable: false }, scope).name);
-    // Resolving functions may only be called (or captured by callbacks that call them).
-    for (const param of fnNode.parameters) {
+    // A resolving function used as a value is a function value made before the body.
+    const functions = fnNode.parameters.flatMap(param => {
       const symbol = checker.getSymbolAtLocation(param.name);
-      (function scan(child) {
-        if (ts.isIdentifier(child) && child !== param.name && ctx.referenced(child) === symbol
-            && !(ts.isCallExpression(child.parent) && child.parent.expression === child)
-            && !(ts.isCallExpression(child.parent) && child.parent.arguments[0] === child
-              && (isGlobalCall(child.parent, 'setTimeout') || isGlobalCall(child.parent, 'setInterval') || isGlobalCall(child.parent, 'setImmediate')
-                || isGlobalCall(child.parent, 'queueMicrotask') || isNextTick(child.parent.expression)))) {
-          fail(child, 'resolve and reject can only be called, or passed as a timer or microtask callback');
-        }
-        ts.forEachChild(child, scan);
-      })(fnNode.body);
-    }
+      return resolverFunction(scope.get(symbol), referencesTo(symbol, fnNode.body), scope);
+    });
     // Executor and then method return values are ignored. An async body runs
     // independently and may call a resolving function after a suspension.
     let body;
@@ -1108,7 +1189,7 @@ export function createPromiseLowering(ctx) {
     } else {
       body = bodyStatements(fnNode, scope, 'void');
     }
-    const ir = { kind: 'promisenew', type, body };
+    const ir = { kind: 'promisenew', type, body: [...functions, ...body] };
     if (resolve) ir.resolve = resolve;
     if (reject) ir.reject = reject;
     return { type, ir };
@@ -1246,8 +1327,9 @@ export function createPromiseLowering(ctx) {
     if (rest.length || method === 'catch' && second) fail(node, `${method} takes too many arguments`);
     const callbacks = method === 'catch' ? [undefined, first] : [first, second];
     // Every callback returns the value (or every one returns a promise, adopted).
-    const adopt = callbacks.some(callback => present(callback) && adopts(plainFunction(callback, `a ${method} callback`))
-      || present(callback) && isAsync(ctx.stripParens(callback)));
+    // A resolving function passed as a callback returns nothing.
+    const adopt = callbacks.some(callback => present(callback) && !resolverLocal(ctx.stripParens(callback), locals)?.resolver
+      && (adopts(plainFunction(callback, `a ${method} callback`)) || isAsync(ctx.stripParens(callback))));
     // A direct rejection has no fulfillment to pass through. Give it the
     // recovery type without inserting another reaction into the queue.
     const source = !present(callbacks[0]) && input.ir.kind === 'promisereject'
@@ -1706,6 +1788,8 @@ export function createPromiseLowering(ctx) {
     if (ts.isNewExpression(node) && isPromiseGlobal(node.expression)) return newPromise(node, locals);
     const packet = capability(node, locals);
     if (packet && node.name.text === 'promise') return { type: packet.type, ir: { kind: 'variable', name: packet.name } };
+    const stored = packet?.capability.get(node.name.text);
+    if (stored?.valueName) return { type: stored.valueType, ir: { kind: 'variable', name: stored.valueName } };
     if (ts.isIdentifier(node) && locals.get(checker.getSymbolAtLocation(node))?.capability) {
       fail(node, 'only promise, resolve and reject reads on a Promise.withResolvers binding are supported');
     }

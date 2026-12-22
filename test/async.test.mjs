@@ -2589,7 +2589,7 @@ export async function sleeping(): Promise<string> {
 }`, /needs a Promise<void>/u);
   rejects(t, `export async function f(): Promise<void> {
   return new Promise<void>(resolve => { const r = resolve; r(); });
-}`, /can only be called, or passed as a timer/u);
+}`, /resolve and reject can only be called/u);
 });
 
 test('timer callback arguments are evaluated once and delivered on every invocation', async t => {
