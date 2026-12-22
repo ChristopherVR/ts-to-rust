@@ -132,8 +132,63 @@ test('uncaught errors emit exit before they end the program', async t => {
     }`);
 });
 
+test('uncaughtException and unhandledRejection listeners take the errors nothing else does', async t => {
+  await sameEnd(t, `
+    export function main(): void {
+      let count = 0;
+      process.on('uncaughtException', (error: Error, origin) => {
+        count++;
+        console.log('caught', count, String(error.name), String(error.message), origin);
+      });
+      const note = (error: Error): void => console.log('first only', String(error.message));
+      process.once('uncaughtException', note);
+      process.prependListener('uncaughtException', () => console.log('before'));
+      process.on('exit', code => console.log('exit', code, count));
+      process.nextTick(() => { throw new Error('tick error'); });
+      process.nextTick(() => console.log('second tick'));
+      queueMicrotask(() => { throw new RangeError('micro error'); });
+      queueMicrotask(() => console.log('second micro'));
+      setImmediate(() => { throw new TypeError('immediate error'); });
+      setTimeout(() => console.log('timer after', count), 10);
+      Promise.reject(new TypeError('rejected'));
+      Promise.reject(42);
+    }`);
+  await sameEnd(t, `
+    export async function main(): Promise<void> {
+      process.on('unhandledRejection', (reason: unknown) => {
+        console.log('rejection', reason instanceof Error ? reason.message : String(reason));
+        process.nextTick(() => console.log('tick from listener'));
+        Promise.resolve().then(() => console.log('then from listener'));
+      });
+      process.on('uncaughtException', error => console.log('uncaught', error.message));
+      const fail = async (message: string): Promise<void> => { throw new Error(message); };
+      fail('one');
+      Promise.reject('two');
+      setTimeout(() => { throw new Error('three'); }, 1);
+      await new Promise<void>(resolve => setTimeout(resolve, 5));
+      const late = Promise.reject(new Error('handled in time'));
+      late.catch((error: Error) => console.log('handled', error.message));
+      console.log('end of main');
+    }`);
+});
+
+test('an error a listener throws ends the program with status 7', async t => {
+  const { stderr } = await sameEnd(t, `
+    export function main(): void {
+      process.on('uncaughtException', () => { throw new Error('inside the listener'); });
+      setTimeout(() => { throw new Error('first'); }, 1);
+    }`);
+  assert.match(stderr, /Error: inside the listener/u);
+});
+
 test('the events are refused where they are not compiled', async t => {
   await rejects(t, [
+    ['removing an error listener', `export function f(): void {
+      const listener = (error: Error): void => console.log(error.message);
+      process.on('uncaughtException', listener);
+      process.off('uncaughtException' as 'exit', listener as unknown as (code: number) => void);
+    }`, /removing a listener of 'uncaughtException' is unsupported|must be an arrow function/u],
+    ['the rejected promise', "export function f(): void { process.on('unhandledRejection', (reason: unknown, promise: Promise<unknown>) => {}); }", /too many parameters|not assignable|No overload/u],
     ['another event', "export function f(): void { process.on('SIGINT', () => {}); }", /process listeners are supported for the 'exit' and 'beforeExit'|Argument of type/u],
     ['a used result', "export function f(): void { const p = process.on('exit', () => {}); console.log(p === process); }", /the process object process.on returns/u],
     ['an event chosen at run time', "export function f(e: 'exit' | 'beforeExit'): void { process.on(e, () => {}); }", /named by a literal/u],

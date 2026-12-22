@@ -1116,7 +1116,7 @@ impl Emitter<'_> {
 
     /// A callback that runs later: `move |params| -> Result<returns, Error> { .. }`, owning
     /// copies of what it captures. A rejection callback's parameter is a caught error.
-    fn detached(
+    pub(super) fn detached(
         &self,
         callback: &Expr,
         scope: &Scopes,

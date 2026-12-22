@@ -41,6 +41,9 @@ fn console_wrapper(ty: Scalar) -> Result<String> {
 /// How an operation's argument is passed to its runtime function.
 #[derive(Clone, Copy)]
 enum Param {
+    /// A `process` listener of errors nothing else handles: a callback of the error, with
+    /// `true` of its origin too.
+    ErrorListener(bool),
     /// An owned value of the type (cloned from a place).
     Value(fn() -> Scalar),
     /// A string, borrowed as `&[u16]`.
@@ -793,7 +796,7 @@ macro_rules! op {
     };
 }
 
-use Param::{Bits, Bool, Bytes, DataView, Number, Pairs, Text, TypedBytes, Usages, Value};
+use Param::{Bits, Bool, Bytes, DataView, ErrorListener, Number, Pairs, Text, TypedBytes, Usages, Value};
 
 const OPS: &[Op] = &[
     op!(
@@ -2600,6 +2603,24 @@ const OPS: &[Op] = &[
         None,
         [Value(optional_number)],
         Returns::Type(never),
+        false
+    ),
+    op!(
+        "process.onUncaught",
+        PROCESS,
+        "on_uncaught",
+        Some("host_process_errors"),
+        [ErrorListener(true), Bool, Bool],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.onRejection",
+        PROCESS,
+        "on_rejection",
+        Some("host_process_errors"),
+        [ErrorListener(false), Bool, Bool],
+        Returns::Type(void),
         false
     ),
     op!(
@@ -6970,6 +6991,13 @@ impl Emitter<'_> {
 
     fn host_argument(&self, param: Param, arg: &Expr, scope: &Scopes) -> Result<String> {
         match param {
+            Param::ErrorListener(origin) => {
+                let mut params = vec![Scalar::error()];
+                if origin {
+                    params.push(Scalar::Text);
+                }
+                self.detached(arg, scope, &params, Scalar::Void)
+            }
             Param::Value(ty) => {
                 // A local array is copied (a parameter is borrowed).
                 if let Expr::Variable { name } = arg

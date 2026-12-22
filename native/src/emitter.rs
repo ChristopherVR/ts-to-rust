@@ -1176,7 +1176,7 @@ impl<'m> Emitter<'m> {
             }
             output.push('\n');
             let uncaught = include_str!("uncaught.rs");
-            if module.processevents {
+            if module.processevents && output.contains("fn fatal_exit(") {
                 // Node.js emits 'exit' before it reports an uncaught error.
                 output.push_str(&uncaught.replace(
                     "::std::process::exit(1)",

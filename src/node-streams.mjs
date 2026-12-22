@@ -46,6 +46,28 @@ const RUNTIME = readFileSync(new URL('./node-streams-runtime.ts', import.meta.ur
 // `Readable.from` and streams' async iterators, for the programs that use them.
 const ITERATE = readFileSync(new URL('./node-streams-iterate.ts', import.meta.url), 'utf8')
   .replace(/^(?:\/\/[^\n]*\n)+/u, '');
+// process.stdout and process.stderr as pipe destinations: a Writable that writes as
+// Node.js's do when redirected to a file (synchronously), and that keeps working once a
+// pipeline has ended it.
+const STDIO = `const __tsrNodeStdioStreams = new Map<number, __TsrNodeStream<Buffer, Buffer>>();
+function __tsrNodeStdio(descriptor: number): __TsrNodeStream<Buffer, Buffer> {
+  const found = __tsrNodeStdioStreams.get(descriptor);
+  if (found && !found.destroyed && !found.writableFinished) return found;
+  // In Node.js a second pipeline() into a standard stream that one has ended never completes,
+  // and leaves the stream ended: writing to it, as console.log does, then fails.
+  if (found) throw new Error('ts-to-rust: a second pipeline() into process.stdout or process.stderr is unsupported: it never completes in Node.js, and breaks the stream');
+  const options = new __TsrNodeOptions<Buffer, Buffer>(2, __tsrNodeByteOps(), __tsrNodeByteOps())._emitClose(false).writeFn(
+    (_self: __TsrNodeStream<Buffer, Buffer>, chunk: Buffer, _encoding: string, callback: __TsrNodeCb<Buffer, Buffer>): void => {
+      if (descriptor === 1) process.stdout.write(chunk);
+      else process.stderr.write(chunk);
+      callback.ok();
+    });
+  const stream = new __TsrNodeStream<Buffer, Buffer>(options);
+  __tsrNodeStdioStreams.set(descriptor, stream);
+  return stream;
+}
+`;
+
 const ZLIB_MODULES = new Set(['node:zlib', 'zlib']);
 const STREAM_MODULES = new Set(['node:stream', 'stream']);
 const STREAM_PROMISES_MODULES = new Set(['node:stream/promises', 'stream/promises']);
@@ -147,7 +169,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     families.brotli = true;
   }
   const at = afterImports(file);
-  const iterate = families.iterate ? ITERATE + '\n' : '';
+  const iterate = (families.iterate ? ITERATE + '\n' : '') + (families.stdio ? STDIO : '');
   edits.get(file).push({ start: at, end: at, text: nodeZlibRuntime(families, web) + '\n' + iterate, order: -1 });
   return true;
 
@@ -217,6 +239,8 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     let zstd = false;
     // `Readable.from` or an async iterator of a stream (src/node-streams-iterate.ts).
     let iterate = false;
+    // process.stdout or process.stderr as a pipe destination.
+    let stdio = false;
     // The callback parameters of hooks: symbol → { info, data } (data: `_transform` or `_flush`'s
     // callback, which takes a chunk too).
     const callbacks = new Map();
@@ -312,10 +336,10 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       if (info?.typesNode) fail(node, `streams the program builds need the compiler's node:stream declarations, which take the chunk type as a type argument; @types/node types chunks as any (remove @types/node from the program, ${NOT_COMPILED})`);
       return info;
     };
-    const byteR = info => info.zlib || isBuffer(info.R);
-    const byteW = info => info.zlib || isBuffer(info.W);
-    const rText = info => info.zlib ? 'Buffer' : typeName(info.R);
-    const wText = info => info.zlib ? 'Buffer' : typeName(info.W);
+    const byteR = info => info.zlib || info.stdio || isBuffer(info.R);
+    const byteW = info => info.zlib || info.stdio || isBuffer(info.W);
+    const rText = info => info.zlib || info.stdio ? 'Buffer' : typeName(info.R);
+    const wText = info => info.zlib || info.stdio ? 'Buffer' : typeName(info.W);
     const streamText = info => `__TsrNodeStream<${rText(info)}, ${wText(info)}>`;
     const cbText = info => `__TsrNodeCb<${rText(info)}, ${wText(info)}>`;
     const hasR = info => info.zlib || info.cls !== 'Writable';
@@ -462,7 +486,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       }
       list.push({ start: insertion.at, end: insertion.at, text: insertion.text });
     }
-    return { brotli, zlib, zstd, iterate };
+    return { brotli, zlib, zstd, iterate, stdio };
 
     function isAsyncIteratorAccess(access) {
       return ts.isElementAccessExpression(access) && ts.isPropertyAccessExpression(access.argumentExpression)
@@ -1043,6 +1067,20 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       return (checker.getBaseTypes?.(type.target ?? type) ?? []).some(isErrorType);
     }
 
+    // `process.stdout` or `process.stderr` as a pipe destination: a Writable of its own
+    // (`__tsrNodeStdio`), and its stream info.
+    function stdioDestination(node) {
+      const bare = ts.skipParentheses(node);
+      if (!ts.isPropertyAccessExpression(bare) || bare.questionDotToken || !ts.isIdentifier(bare.expression)
+          || bare.expression.text !== 'process' || (bare.name.text !== 'stdout' && bare.name.text !== 'stderr')) return undefined;
+      const declarations = checker.getSymbolAtLocation(bare.expression)?.declarations;
+      if (!declarations?.every(decl => decl.getSourceFile().isDeclarationFile)) return undefined;
+      stdio = true;
+      overrides.set(node, () => `__tsrNodeStdio(${bare.name.text === 'stdout' ? 1 : 2})`);
+      skipped.add(node);
+      return { cls: 'Writable', stdio: true };
+    }
+
     // `createGzip(options)`.
     function created(call, name) {
       const mode = CREATORS.get(name);
@@ -1059,17 +1097,20 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       const args = [...call.arguments];
       const callback = flavor === 'callback' ? args.pop() : undefined;
       if (args.length < 2) fail(call, 'pipeline takes at least two streams' + (callback ? ' and a callback' : ''));
+      const last = args.at(-1);
+      const output = stdioDestination(last);
+      const infoOf = arg => arg === last && output ? output : streamAt(arg);
       for (const arg of args) {
-        if (!streamAt(arg)) {
+        if (!infoOf(arg)) {
           fail(arg, `pipeline of ${checker.typeToString(checker.getTypeAtLocation(arg))} is unsupported: pipeline takes node:stream and node:zlib streams (${NOT_COMPILED})`);
         }
       }
       // Whether each stream after the first takes strings converted to Buffers.
       const texts = [];
       for (let i = 0; i + 1 < args.length; i++) {
-        if (!hasR(streamAt(args[i]))) fail(args[i], 'a Writable cannot be piped from: it can only be the last stream of a pipeline');
-        if (!hasW(streamAt(args[i + 1]))) fail(args[i + 1], 'a Readable cannot be piped to: it can only be the first stream of a pipeline');
-        texts.push(pipedText(streamAt(args[i]), streamAt(args[i + 1]), args[i + 1]));
+        if (!hasR(infoOf(args[i]))) fail(args[i], 'a Writable cannot be piped from: it can only be the last stream of a pipeline');
+        if (!hasW(infoOf(args[i + 1]))) fail(args[i + 1], 'a Readable cannot be piped to: it can only be the first stream of a pipeline');
+        texts.push(pipedText(infoOf(args[i]), infoOf(args[i + 1]), args[i + 1]));
       }
       if (callback && checker.getTypeAtLocation(callback).getCallSignatures().length === 0) {
         fail(callback, 'the last argument of pipeline must be its callback (options are unsupported)');
@@ -1246,7 +1287,8 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       }
       if (name === 'pipe') {
         if (args.length < 1 || args.length > 2) fail(call, `pipe of ${what} takes the destination and optional options`);
-        const dest = streamAt(args[0]);
+        const output = stdioDestination(args[0]);
+        const dest = output ?? streamAt(args[0]);
         if (!dest) {
           fail(args[0], `piping ${what} to ${checker.typeToString(checker.getTypeAtLocation(args[0]))} is unsupported: the destination must be a node:stream or node:zlib stream (${NOT_COMPILED})`);
         }
@@ -1260,6 +1302,12 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
             fail(args[1], 'the options of pipe must be { end: true } or { end: false }');
           }
           end = !options.properties.some(prop => prop.initializer.kind === ts.SyntaxKind.FalseKeyword);
+        }
+        // Node.js never ends process.stdout and process.stderr from pipe(), and gives them
+        // back, to listen to for instance.
+        if (output) {
+          if (!ts.isExpressionStatement(call.parent)) fail(call, 'the process stream pipe() returns cannot be used; call pipe as a statement');
+          end = false;
         }
         if (text) overrides.set(call, () => `__tsrNodePipeText(${recv()}, ${textOf(args[0])}, ${end})`);
         else if (!end || args[1]) overrides.set(call, () => `${recv()}.${end ? 'pipe' : '_pipeNoEnd'}(${textOf(args[0])})`);

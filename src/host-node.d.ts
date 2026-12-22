@@ -115,8 +115,8 @@ declare module 'node:buffer' {
 
 /** `process.stdout` and `process.stderr`: the members compiled code provides. */
 interface NodeStdioStream {
-  write(chunk: string | Uint8Array, callback?: (error?: Error | null) => void): boolean;
-  write(chunk: string, encoding?: 'utf8' | 'utf-8', callback?: (error?: Error | null) => void): boolean;
+  write(chunk: string | Uint8Array, callback?: (error: Error | null) => void): boolean;
+  write(chunk: string, encoding?: 'utf8' | 'utf-8', callback?: (error: Error | null) => void): boolean;
   readonly isTTY: boolean | undefined;
   readonly columns: number | undefined;
   readonly rows: number | undefined;
@@ -150,6 +150,16 @@ interface NodeProcess {
   prependOnceListener(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
   off(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
   removeListener(event: 'exit' | 'beforeExit', listener: (code: number) => void): this;
+  on(event: 'uncaughtException', listener: (error: Error, origin: 'uncaughtException' | 'unhandledRejection') => void): this;
+  once(event: 'uncaughtException', listener: (error: Error, origin: 'uncaughtException' | 'unhandledRejection') => void): this;
+  addListener(event: 'uncaughtException', listener: (error: Error, origin: 'uncaughtException' | 'unhandledRejection') => void): this;
+  prependListener(event: 'uncaughtException', listener: (error: Error, origin: 'uncaughtException' | 'unhandledRejection') => void): this;
+  prependOnceListener(event: 'uncaughtException', listener: (error: Error, origin: 'uncaughtException' | 'unhandledRejection') => void): this;
+  on(event: 'unhandledRejection', listener: (reason: unknown) => void): this;
+  once(event: 'unhandledRejection', listener: (reason: unknown) => void): this;
+  addListener(event: 'unhandledRejection', listener: (reason: unknown) => void): this;
+  prependListener(event: 'unhandledRejection', listener: (reason: unknown) => void): this;
+  prependOnceListener(event: 'unhandledRejection', listener: (reason: unknown) => void): this;
   getBuiltinModule(id: 'node:fs' | 'fs'): typeof import('node:fs');
   getBuiltinModule(id: 'node:fs/promises' | 'fs/promises'): typeof import('node:fs/promises');
   getBuiltinModule(id: 'node:path' | 'path'): typeof import('node:path');
@@ -748,7 +758,7 @@ declare module 'node:stream' {
   export interface WritableSide<T> {
     write(chunk: StreamChunk<T>, callback?: (error: Error | null) => void): boolean;
   }
-  type AnyStream = Readable<any> | Writable<any> | ZlibStream;
+  type AnyStream = Readable<any> | Writable<any> | ZlibStream | NodeStdioStream;
   interface StreamOptions {
     highWaterMark?: number;
     objectMode?: boolean;
@@ -921,7 +931,7 @@ declare module 'stream' {
 declare module 'node:stream/promises' {
   import type { ZlibStream } from 'node:zlib';
   import type { Readable, Writable } from 'node:stream';
-  type AnyStream = Readable<any> | Writable<any> | ZlibStream;
+  type AnyStream = Readable<any> | Writable<any> | ZlibStream | NodeStdioStream;
   export function pipeline(...streams: [AnyStream, AnyStream, ...AnyStream[]]): Promise<void>;
   export function finished(stream: AnyStream): Promise<void>;
 }

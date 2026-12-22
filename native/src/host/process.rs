@@ -243,7 +243,8 @@ pub mod __tsr_host_process {
             .unwrap_or_else(::std::sync::PoisonError::into_inner)
     }
 
-    fn register(before_exit: bool, identity: usize, once: bool, prepend: bool, call: Listener) {
+    /// Has the event loop call the listeners.
+    fn listen_events() {
         ON_EXIT.get_or_init(|| emit_exit_for_exit);
         super::__tsr_async::listen_process(super::__tsr_async::ProcessEvents {
             before_exit: emit_before_exit,
@@ -251,6 +252,10 @@ pub mod __tsr_host_process {
             fatal: fatal_exit,
             ended: has_ended,
         });
+    }
+
+    fn register(before_exit: bool, identity: usize, once: bool, prepend: bool, call: Listener) {
+        listen_events();
         let mut state = listeners();
         state.last += 1;
         let registration = Registration {
@@ -404,6 +409,120 @@ pub mod __tsr_host_process {
 
     pub fn unlisten_code(before_exit: bool, listener: Coded) {
         remove(before_exit, listener.identity());
+    }
+    // @end-helper
+
+    // @helper host_process_errors
+    /// A listener of 'uncaughtException' (`rejection` false) or 'unhandledRejection'.
+    struct Handler {
+        rejection: bool,
+        id: u64,
+        once: bool,
+        call: ErrorCall,
+    }
+
+    type ErrorCall = ::std::sync::Arc<
+        dyn Fn(super::__tsr_error::Error, Vec<u16>) -> Result<(), super::__tsr_error::Error>
+            + Send
+            + Sync,
+    >;
+
+    static HANDLERS: ::std::sync::Mutex<(u64, Vec<Handler>)> =
+        ::std::sync::Mutex::new((0, Vec::new()));
+
+    fn handlers() -> ::std::sync::MutexGuard<'static, (u64, Vec<Handler>)> {
+        HANDLERS
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner)
+    }
+
+    fn handle(rejection: bool, once: bool, prepend: bool, call: ErrorCall) {
+        super::__tsr_async::listen_errors(catch_uncaught, catch_rejection);
+        let mut state = handlers();
+        state.0 += 1;
+        let handler = Handler {
+            rejection,
+            id: state.0,
+            once,
+            call,
+        };
+        if prepend {
+            state.1.insert(0, handler);
+        } else {
+            state.1.push(handler);
+        }
+    }
+
+    pub fn on_uncaught<F>(listener: F, once: bool, prepend: bool)
+    where
+        F: FnOnce(super::__tsr_error::Error, Vec<u16>) -> Result<(), super::__tsr_error::Error>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+    {
+        let call = move |error, origin| listener.clone()(error, origin);
+        handle(false, once, prepend, ::std::sync::Arc::new(call));
+    }
+
+    pub fn on_rejection<F>(listener: F, once: bool, prepend: bool)
+    where
+        F: FnOnce(super::__tsr_error::Error) -> Result<(), super::__tsr_error::Error>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+    {
+        let call = move |error, _| listener.clone()(error);
+        handle(true, once, prepend, ::std::sync::Arc::new(call));
+    }
+
+    /// Calls the listeners of one of the two events, if there are any.
+    fn dispatch(rejection: bool, error: &super::__tsr_error::Error, origin: &str) -> bool {
+        let current: Vec<(u64, bool, ErrorCall)> = handlers()
+            .1
+            .iter()
+            .filter(|entry| entry.rejection == rejection)
+            .map(|entry| (entry.id, entry.once, ::std::sync::Arc::clone(&entry.call)))
+            .collect();
+        let handled = !current.is_empty();
+        for (id, once, call) in current {
+            if once {
+                handlers().1.retain(|entry| entry.id != id);
+            }
+            // An error a listener throws ends the process with status 7.
+            if let Err(thrown) = call(error.clone(), origin.encode_utf16().collect()) {
+                ::std::eprintln!("{}", thrown.uncaught_line());
+                ::std::process::exit(7);
+            }
+        }
+        handled
+    }
+
+    fn catch_uncaught(error: &super::__tsr_error::Error, origin: &str) -> bool {
+        dispatch(false, error, origin)
+    }
+
+    /// An unhandled rejection goes to 'unhandledRejection' listeners, or else to
+    /// 'uncaughtException' ones, as an `UnhandledPromiseRejection` for a reason that is not
+    /// an Error.
+    fn catch_rejection(error: &super::__tsr_error::Error) -> bool {
+        if dispatch(true, error, "") {
+            return true;
+        }
+        match error.rejection_line() {
+            Some(line) => {
+                let message = line
+                    .strip_prefix("UnhandledPromiseRejection: ")
+                    .unwrap_or(&line);
+                let wrapped = super::__tsr_error::Error::new(
+                    "UnhandledPromiseRejection",
+                    message.encode_utf16().collect(),
+                );
+                dispatch(false, &wrapped, "unhandledRejection")
+            }
+            None => dispatch(false, error, "unhandledRejection"),
+        }
     }
     // @end-helper
 

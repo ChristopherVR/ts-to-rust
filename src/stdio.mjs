@@ -47,6 +47,10 @@ export function lowerStdio(node, locals, { isProcess, host, ctx, fail, checker }
       fail(encoding, `${name}.write takes the utf8 encoding of a string, or none (convert with Buffer.from)`);
     }
     if (value.type === 'text') return host('process.write', [number(descriptor), value.ir], 'bool');
+    if (value.type === 'host<buffer>') {
+      return host('process.writeBytes', [number(descriptor), ctx.coerce(host('buffer.bytes', [value.ir], 'typed<u8>'), 'bytes', chunk)], 'bool');
+    }
+    if (value.type === 'typed<u8>') return host('process.writeBytes', [number(descriptor), ctx.coerce(value, 'bytes', chunk)], 'bool');
     if (value.type === 'bytes' || value.type === 'nodebuffer') return host('process.writeBytes', [number(descriptor), value.ir], 'bool');
     fail(chunk, `${name}.write takes a string, a Uint8Array or a Buffer, not ${checker.typeToString(checker.getTypeAtLocation(chunk))}`);
   }
