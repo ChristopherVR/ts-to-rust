@@ -1004,6 +1004,9 @@ export function displayNamesValueSpec(locales, options) {
     script: () => words(4, LETTERS, lower),
     currency: () => words(3, LETTERS, LETTERS),
     dateTimeField: () => DATE_TIME_FIELDS,
+    // (ICU names the calendars of its data, under their BCP 47 identifiers.)
+    calendar: () => [...new Set([...Intl.supportedValuesOf('calendar'), 'ethioaa', 'ethiopic-amete-alem', 'islamic', 'islamicc',
+      'islamic-rgsa'])],
   }[type];
   if (!codes) unsupported(`the names of ${type} codes known only at run time are unbounded; pass a literal code or a finite union of literal codes`);
   const entries = [];

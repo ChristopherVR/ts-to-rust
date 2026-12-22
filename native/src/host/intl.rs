@@ -489,6 +489,12 @@ pub mod __tsr_host_intl {
             // (V8 takes an empty script code, which has no name.)
             "script" => code.is_empty() || letters(4),
             "currency" => letters(3),
+            "calendar" => code.split(|unit| *unit == u16::from(b'-')).all(|part| {
+                (3..=8).contains(&part.len())
+                    && part
+                        .iter()
+                        .all(|unit| u8::try_from(*unit).is_ok_and(|b| b.is_ascii_alphanumeric()))
+            }),
             _ => {
                 const FIELDS: [&str; 12] = [
                     "era",

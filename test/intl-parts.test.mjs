@@ -379,14 +379,31 @@ export function looked(): string {
   }
   return ascii(out.join('|'));
 }
-`, ['looked']);
+export function calendars(): string {
+  const codes: string[] = ['gregory', 'GREGORY', 'Gregory', 'gregorian', 'japanese', 'buddhist', 'roc', 'persian', 'hebrew', 'chinese',
+    'dangi', 'coptic', 'ethiopic', 'ethioaa', 'ethiopic-amete-alem', 'indian', 'iso8601', 'islamic', 'islamicc', 'islamic-civil',
+    'islamic-rgsa', 'islamic-tbla', 'islamic-umalqura', 'abc', 'abc-def', 'ab', 'abcdefghi', 'abc_def', 'true', 'a-b', '', 'abc-', 'é12'];
+  const out: string[] = [];
+  const formats = [new Intl.DisplayNames('en', { type: 'calendar' }), new Intl.DisplayNames(['de'], { type: 'calendar', fallback: 'none' }),
+    new Intl.DisplayNames('ja', { type: 'calendar', style: 'short' })];
+  for (const code of codes) {
+    for (const format of formats) {
+      try {
+        out.push(format.of(code) ?? '-');
+      } catch (error) {
+        out.push(String(error));
+      }
+    }
+  }
+  return ascii(out.join('|'));
+}
+`, ['looked', 'calendars']);
 });
 
 test('Intl formats that cannot match ICU fail at conversion', async t => {
   await rejects(t, [
     ['display language code', "export function f(a: string): string { return new Intl.DisplayNames('en', { type: 'language' }).of(a) ?? ''; }\n",
       /the names of language codes known only at run time are unbounded/u],
-    ['display calendar value', "export function f(): Intl.DisplayNames { return new Intl.DisplayNames('en', { type: 'calendar' }); }\n", /the names of calendar codes known only at run time are unbounded/u],
     ['date range time zone name', "export function f(a: number, b: number): string { return new Intl.DateTimeFormat('en', { timeZoneName: 'short', timeZone: 'UTC' }).formatRange(a, b); }\n", /ranges with a time zone name/u],
     ['date range calendar', "export function f(a: number, b: number): string { return new Intl.DateTimeFormat('en-u-ca-japanese', { timeZone: 'UTC' }).formatRange(a, b); }\n", /ranges need the Gregorian calendar/u],
   ]);
