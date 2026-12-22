@@ -9,6 +9,8 @@ Host APIs are the parts of a JavaScript runtime that ECMAScript does not define:
 
 Packages are not part of this layer: they are compiled from source (see [Modules and packages](../modules/index.md)).
 
+A built-in module can be imported by name (`import { readFileSync } from 'node:fs'`) or whole, by default, namespace or `import x = require` (`import * as fs from 'node:fs'`, `import os from 'os'`, `import { promises as fsp } from 'node:fs'`, `fs.promises`): a module imported whole is only used for its members, as if each were imported by name. `node:process` is imported whole (`import process from 'node:process'`, the global `process`). Using the module object itself as a value (passing it on, or reading a function of it without calling it) fails at conversion.
+
 ## How it works
 
 `src/host.mjs` recognizes each supported form by the standard library declaration the type checker resolves it to (not by name alone), and lowers it to a `host` operation of the IR. The emitter (`native/src/emitter/host.rs`) calls the operation's runtime function and embeds the runtime fragment it needs. Each fragment names the crates it needs, at exact versions; the generated module lists them in its header and the command line writes them to `<output>.deps.toml` (see [Generated code](../generated-code.md#cargo-dependencies)). A program that uses no host API, or only std-only ones, needs no crate.

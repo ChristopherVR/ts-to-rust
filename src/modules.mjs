@@ -4,7 +4,7 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { jsonAttributes, jsonOrigin } from './json-modules.mjs';
-import { importMetaField, moduleLocationValue, namedImportsOnly } from './host.mjs';
+import { importMetaField, moduleLocationValue, wholeImportsOnly } from './host.mjs';
 import { isCompiledPackageFile, setRewrittenOrigin } from './js-lane.mjs';
 import { applyEdits } from './source-edits.mjs';
 import { allowlistedPackages, insideDirectory, splitPackage } from './package-resolution.mjs';
@@ -670,9 +670,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         // functions lower to host operations where they are called.
         const clause = statement.importClause;
         if (!clause?.isTypeOnly && statement.attributes) fail(statement, 'import attributes of a Node.js module are unsupported');
-        if (!clause?.isTypeOnly && namedImportsOnly(statement.moduleSpecifier.text)
-            && (!clause?.namedBindings || clause.name || !ts.isNamedImports(clause.namedBindings))) {
-          fail(statement, `import named functions of ${statement.moduleSpecifier.text} (import { readFileSync } from 'node:fs')`);
+        if (!clause?.isTypeOnly && wholeImportsOnly(statement.moduleSpecifier.text)
+            && clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+          fail(statement, `import ${statement.moduleSpecifier.text.replace(/^node:/u, '')} from '${statement.moduleSpecifier.text}' as a whole`);
         }
         continue;
       } else if ((ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
