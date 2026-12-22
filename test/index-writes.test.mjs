@@ -277,3 +277,14 @@ test('module data other modules get keeps writes at any index refused', t => rej
   ['exported', 'export const M: number[] = [];\nexport function f(i: number): void { M[i] = 1; }', REFUSED],
   ['exported by name', 'const M: number[] = [];\nexport { M };\nexport function f(i: number): void { M[i] = 1; }', REFUSED],
 ]));
+
+// A variable changed between the test and the write proves nothing.
+test('writes past an index that changed after its test stay refused', t => rejects(t, [
+  ['offset index', 'function f(n: number): string { const a = new Array<number>(n + 2).fill(0); let i = 0; while (i <= n) { i += 5; a[i + 1] = i; } return a.join(); }\nexport function g(): string { return f(3); }', REFUSED],
+  ['count reset before the decrement', 'class K { private a = new Array<number>(4).fill(0); private top = 0; push(x: number): void { if (this.top < 4) this.a[this.top++] = x; } clear(): void { this.top = 0; } pop(): string { if (this.top === 0) return ""; this.clear(); this.a[--this.top] = 0; return this.a.join(); } }\nexport function g(): string { const k = new K(); k.push(1); return k.pop(); }', REFUSED],
+]));
+
+// Rows made with a length computed anew for each have no one length.
+test('rows of different lengths do not bound a column', t => rejects(t, [
+  ['widening rows', 'function f(): string { const grid: number[][] = []; for (let i = 0; i < 3; i++) { const w = 2 * i + 1; grid.push(new Array<number>(w).fill(0)); for (let j = w - 1; j >= 0; j--) grid[0]![j] = w; } return JSON.stringify(grid); }\nexport function g(): string { return f(); }', REFUSED],
+]));

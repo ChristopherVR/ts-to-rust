@@ -1185,11 +1185,32 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
   }
 
   // The length a local array is made with: a literal count, or the length expression.
+  // Whether every name an expression reads was declared around the grid and is never assigned.
+  function sameForEveryRow(node, grid) {
+    let same = true;
+    (function scan(each) {
+      if (ts.isIdentifier(each) && !(ts.isPropertyAccessExpression(each.parent) && each.parent.name === each)) {
+        const declaration = declarationOf(each);
+        if (!declaration || isLibrary(declaration.getSourceFile())) return;
+        let scope = declaration.parent;
+        while (scope && !ts.isBlock(scope) && !ts.isSourceFile(scope) && !ts.isFunctionLike(scope) && !ts.isForStatement(scope)
+            && !ts.isForOfStatement(scope) && !ts.isForInStatement(scope) && !ts.isModuleBlock(scope) && !ts.isCaseClause(scope)) scope = scope.parent;
+        const around = scope && (scope.getSourceFile() !== grid.getSourceFile() ? ts.isSourceFile(scope) : contains(scope, grid));
+        if (!around || !isConst(declaration) && writesOf(declaration).length) same = false;
+      }
+      ts.forEachChild(each, scan);
+    })(node);
+    return same;
+  }
+
   function madeLength(path, site) {
     // A row of an array of arrays (src/row-lengths.mjs).
     if (path.length === 2 && isIndexPart(path[1]) && path[0] !== 'this') {
       const rows = rowsOf(path[0].valueDeclaration);
-      return rows && { from: undefined, ...rows };
+      if (!rows) return undefined;
+      // Rows made one by one have one length only where it is not computed anew for each.
+      const length = rows.length && sameForEveryRow(rows.length, path[0].valueDeclaration) ? rows.length : undefined;
+      return length || rows.count !== undefined ? { from: undefined, ...rows, length } : undefined;
     }
     if (path.length !== 1 || path[0] === 'this') return undefined;
     const declaration = rootOf(path[0].valueDeclaration);
@@ -1506,8 +1527,10 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     index = counted(index);
     const declaration = ts.isIdentifier(index) ? declarationOf(index) : undefined;
     let upper;
-    // An index variable must hold, at the write, what the guard tested.
-    const unchanged = regions => !declaration || isConst(declaration) || !assignedIn(regions, declaration, site);
+    // An index variable must hold, at the write, what the guard tested (also the `i` of `i + c`).
+    const added = offset(index);
+    const moving = declaration ?? (added && declarationOf(added.base));
+    const unchanged = regions => !moving || isConst(moving) || !assignedIn(regions, moving, site);
     let integral = isIntegral(index);
     let lower = integral && isNonNegative(index);
     // An integral value may still be NaN, which only a test read as true (or a finite value)
