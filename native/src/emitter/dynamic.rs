@@ -40,7 +40,7 @@ pub(super) const MODULE: &str = "self::__tsr_dyn";
 
 impl Emitter<'_> {
     /// Marks the runtime as used: it formats numbers and strings with the shared helpers.
-    fn dyn_runtime(&self) -> &'static str {
+    pub(super) fn dyn_runtime(&self) -> &'static str {
         self.require_helpers(&[
             "number_text",
             "to_number",
@@ -247,6 +247,9 @@ impl Emitter<'_> {
                 )
             }
             D::IsArray => (Scalar::Bool, format!("{}.is_array()", receiver()?)),
+            D::IsInstance | D::IsError | D::AsInstance => {
+                self.dyn_instance(op, &receiver()?, ty, name)?
+            }
             D::IsNullish => (Scalar::Bool, format!("{}.is_nullish()", receiver()?)),
             D::Truthy => (Scalar::Bool, format!("{}.truthy()", receiver()?)),
             D::Equals => {

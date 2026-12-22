@@ -219,7 +219,7 @@ export function createDynamic(ctx) {
     if (value.type === 'error') return { type: DYN, ir: { kind: 'errorpart', value: value.ir, part: 'data' } };
     if (value.type === 'undefined') return { type: DYN, ir: dyn(value.null ? 'null' : 'undefined') };
     if (!boxable(value.type)) {
-      const boxed = node && ctx.boxRecords(value, node);
+      const boxed = node && (ctx.boxInstance(value, node) ?? ctx.boxRecords(value, node));
       if (boxed) return boxed;
       fail(node, `a ${value.type} value cannot become a dynamically typed value (only primitives, records, `
         + 'arrays of them and other dynamic values do: a class instance has methods and a prototype the dynamic value would not have)');
@@ -236,6 +236,8 @@ export function createDynamic(ctx) {
   function unbox(value, target, node, declared = node && checker.getTypeAtLocation(node)) {
     if (target === DYN) return value;
     if (!unboxable(target)) {
+      const instance = ctx.readInstance(value, target, node);
+      if (instance) return instance;
       fail(node, `a dynamically typed value cannot be used as ${target}: only primitives (and optionals and unions of them) `
         + 'are read out of a dynamic value; a record or array type keeps it dynamic only in locals, property reads and callbacks '
         + '(keep it unknown or Record<string, unknown> where it is passed or returned)');
@@ -255,7 +257,8 @@ export function createDynamic(ctx) {
     const declared = checker.getTypeAtLocation(node);
     if (declared.flags & F.Any) return value;
     const target = ctx.valueType(declared);
-    if (!target || target === DYN || !unboxable(target)) return value;
+    if (!target || target === DYN) return value;
+    if (!unboxable(target)) return ctx.readInstance(value, target, node) ?? value;
     return unbox(value, target, node, declared);
   }
 
@@ -740,7 +743,9 @@ export function createDynamic(ctx) {
       if (value.type !== DYN) return undefined;
       const right = ctx.stripParens(node.right);
       if (ts.isIdentifier(right) && right.text === 'Array' && ctx.builtin(right)) return { type: 'bool', ir: dyn('isarray', [value.ir]) };
-      fail(node, 'instanceof of a dynamically typed value is supported only for Array');
+      const test = ctx.instanceTest(value.ir, right);
+      if (test) return test;
+      fail(node, 'instanceof of a dynamically typed value is supported only for Array, the program\'s classes and Error');
     }
     const constructorIs = constructorTest(node, locals);
     if (constructorIs) return constructorIs;
@@ -758,7 +763,7 @@ export function createDynamic(ctx) {
         ir = dyn('isnullish', [left.type === DYN ? left.ir : right.ir]);
       } else {
         for (const [side, sideNode] of [[left, node.left], [right, node.right]]) {
-          if (side.type !== DYN && side.type !== 'undefined' && !unboxable(side.type)) {
+          if (side.type !== DYN && side.type !== 'undefined' && !unboxable(side.type) && !ctx.boxInstance(side, sideNode)) {
             fail(sideNode, `comparing a dynamically typed value with ${side.type} is unsupported`);
           }
         }

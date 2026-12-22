@@ -693,6 +693,12 @@ pub(crate) enum DynOp {
     TypeIs,
     /// `Array.isArray(value)`.
     IsArray,
+    /// `value instanceof C` of a class of the program (`name`), and of a built-in error
+    /// constructor (`name`).
+    IsInstance,
+    IsError,
+    /// The object of the class `type` a `dyn` value holds; another value panics.
+    AsInstance,
     /// `value == null`.
     IsNullish,
     /// ToBoolean.

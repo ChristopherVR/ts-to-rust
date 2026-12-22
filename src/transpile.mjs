@@ -10,6 +10,7 @@ import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { instantiated, rewriteNamespaces } from './namespaces.mjs';
 import { fieldAccessorBindings, fieldAccessorFunctions, implementsAbstract } from './abstract-fields.mjs';
 import { createConstructorReads } from './constructor-reads.mjs';
+import { createUnknownInstances } from './unknown-instances.mjs';
 import { createEnums, enumDeclarations, enumLiteralType, isAmbientEnum, isConstEnum, isEnumSymbol } from './enums.mjs';
 import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
 import { findNamespaceParameters, findRuntimeNamespaces, namespaceTypeModules } from './namespace-values.mjs';
@@ -992,7 +993,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: local.type, ir: localRead(local) };
     },
     nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf,
-    boxRecords: (value, node) => boxRecords(value, node) });
+    boxRecords: (value, node) => boxRecords(value, node),
+    boxInstance: (value, node) => unknownInstances.box(value, node),
+    readInstance: (value, target, node) => unknownInstances.read(value, target, node),
+    instanceTest: (value, right) => unknownInstances.test(value, right) });
+  // Class instances behind `unknown` parameters (src/unknown-instances.mjs).
+  const unknownInstances = createUnknownInstances({ checker, builtin: identifier => builtin(identifier),
+    sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)),
+    isDynamicType: type => valueType(type) === DYN, classes: () => classList, classOfType: type => classOf(type),
+    classNamed: identifier => {
+      const info = classBySymbol.get(targetSymbol(identifier));
+      // A generic class's instantiations are not all known while lowering.
+      return info && !info.generic ? [info] : [];
+    },
+    definedOf: type => definedOf(type), interop: () => interopPackages.length > 0, fail,
+    fresh: () => '__tsr_instance' + chainCount++ });
   // Methods of strings beyond the text operations (src/string-methods.mjs).
   const strings = createStringMethods({ ts, fail, textLiteral, expression: (node, locals) => expression(node, locals),
     stripAssertions: node => stripAssertions(node), isUndefined: node => isUndefined(node),
@@ -5604,6 +5619,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (holdsRecords(unknownTypes[index]) && !(declared.flags & ts.TypeFlags.Never) && !(recordOf(unknownTypes[index]) && !ts.isObjectLiteralExpression(stripParens(argument))
             && readOnlyUnknown.staticParameter(parameter))) unknownTypes[index] = DYN;
         if (!unknownTypes[index]) fail(argument, 'unsupported argument type: ' + typeName(checker.getTypeAtLocation(argument)));
+        // A function testing the class of what it is given takes the object itself.
+        if (unknownInstances.takesDynamic(parameter, unknownTypes[index], argument)) unknownTypes[index] = DYN;
         return;
       }
       if (objectParameter(declared)) {
@@ -5688,10 +5705,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (fn.instances.size >= 32) fail(node, 'too many instantiations of a generic function');
       const suffix = signature.params.map(type => type.replace(/[^A-Za-z0-9]+/gu, '_').replace(/^_|_$/gu, ''))
         .join('_') || 'unit';
-      let name = `${fn.name}_of_${suffix}`;
+      const stem = fn.name.replace(/_+$/u, '');
+      let name = `${stem}_of_${suffix}`;
       const taken = candidate => [...fn.instances.values()].some(other => other.name === candidate)
         || [...funcs.values(), ...symbols.values()].some(other => other.name === candidate) || takenFnNames.has(candidate);
-      for (let n = 2; taken(name); n++) name = `${fn.name}_of_${suffix}_${n}`;
+      for (let n = 2; taken(name); n++) name = `${stem}_of_${suffix}_${n}`;
       instance = { ...fn, ...signature, generic: false, name, exported: false, subst, unknownTypes };
       delete instance.instances;
       fn.instances.set(key, instance);
@@ -28047,6 +28065,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           right: { kind: 'instanceof', value: { kind: 'union', op: 'get', value: ir, type: unionHandle }, class: info.name } };
       };
       return presentTest(value, value.type, test);
+    }
+    // A primitive or a plain array is no object of a class (an `unknown` parameter's instance for
+    // such an argument).
+    const plain = definedOf(value.type) ?? value.type;
+    if (['f64', 'text', 'bool', 'bigint', 'symbol', 'unit', 'nullunit', 'undefined'].includes(plain)
+        || /^(?:array|typed)</u.test(plain)) {
+      if (isPure(node.left)) return { type: 'bool', ir: FALSE };
+      return { type: 'bool', ir: { kind: 'bind', name: '__tsr_instance_input' + chainCount++, value: value.ir, then: FALSE } };
     }
     if (!objectOf(value.type)) fail(node.left, 'instanceof requires an object of a compiled class');
     if (info.generic) {

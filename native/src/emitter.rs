@@ -22,6 +22,7 @@ mod promises;
 mod regexp;
 mod spills;
 mod strings;
+mod unknown_instances;
 mod views;
 mod weak;
 
