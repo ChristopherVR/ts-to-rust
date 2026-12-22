@@ -222,3 +222,20 @@ export function spreads(): string {
   return JSON.stringify(counts) + JSON.stringify(copy) + JSON.stringify(doc) + JSON.stringify(other) + JSON.stringify(merged) + JSON.stringify(alias);
 }
 `, ['spreads']));
+
+test('a read a callback leaves unused still runs', t => compareStrings(t, `
+class Box { reads = 0; items = [1, 2]; get size(): number { this.reads++; return this.items.length; } }
+export function unused(): string {
+  const box = new Box();
+  const boxes = [box];
+  boxes.forEach(b => b.size);
+  boxes.forEach(b => b.items[0]);
+  const names = new Set(['a']);
+  names.forEach(n => n.length);
+  let message = '';
+  const none: { a?: { b: number } } = {};
+  try { boxes.forEach(() => none.a!.b); } catch (e) { message = (e as Error).message; }
+  box.size;
+  return String(box.reads) + message;
+}
+`, ['unused']));

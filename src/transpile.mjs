@@ -22624,6 +22624,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (call.type === 'never') return [{ kind: 'expr', value: { kind: 'diverge', value: call.ir, type: 'void' } }];
       return [{ kind: 'expr', value: call.ir }];
     }
+    // A read left unused (`held => held.length` as a callback returning nothing) still runs:
+    // it may throw, and a getter may do anything.
+    if (ts.isPropertyAccessExpression(update) || ts.isElementAccessExpression(update)) {
+      const read = expression(update, locals);
+      if (['f64', 'bool', 'text'].includes(definedOf(read.type) ?? read.type)) {
+        return [{ kind: 'expr', value: { kind: 'bind', name: '__tsr_unused' + chainCount++, value: read.ir, then: TRUE } }];
+      }
+    }
     if (!ts.isBinaryExpression(update)) fail(statement, 'unsupported statement: ' + K[statement.kind]);
     const hostAssigned = host.assignment(update, locals);
     if (hostAssigned) return hostAssigned;
