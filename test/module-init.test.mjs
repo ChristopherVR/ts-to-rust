@@ -397,6 +397,13 @@ test('a promise kept in a constant and awaited by a later statement of the modul
     export function run(): string { return [u, p, a, b, message].join(); }`,
 }, ['run']));
 
+test('forEach of a host collection runs its callback while the module loads', t => loadMatches(t, {
+  'entry.ts': `const keys: string[] = [];
+    new URLSearchParams('a=1&b=2').forEach((value, key) => keys.push(key + value));
+    console.log(keys.join());
+    export function run(): string { return keys.join(); }`,
+}, ['run']));
+
 test('module code that init() cannot reproduce fails conversion', t => rejects(t, [
   ['an unawaited promise', `async function work(): Promise<void> { console.log('w'); }
     void work();

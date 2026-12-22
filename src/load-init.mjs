@@ -260,8 +260,9 @@ export function findLoadLeftover({ modules, checker, effects }) {
     if (!host) return;
     if (['listen', 'createServer', 'createReadStream', 'createWriteStream', 'connect', 'request', 'watch', 'spawn', 'exec', 'execFile', 'fork']
       .includes(name)) return report(`${name} leaves work pending`);
-    // (`console` and EventEmitter call what they are given at once or not at all.)
-    if (callbacks.some(signatures => signatures.length) && !/[\\/](events|console)\.d\.ts$/u.test(host)) {
+    // (`console` and EventEmitter call what they are given at once or not at all, as `forEach`
+    // of a host collection such as URLSearchParams does.)
+    if (callbacks.some(signatures => signatures.length) && name !== 'forEach' && !/[\\/](events|console)\.d\.ts$/u.test(host)) {
       report('the host may call this after the modules have loaded');
     }
   };
