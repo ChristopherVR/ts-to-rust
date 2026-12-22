@@ -4707,6 +4707,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The type expected of the value `node` makes. Where an async function returns it or a `then`
   // callback does, TypeScript expects `T | PromiseLike<T>`: a literal without a `then` is a `T`.
   function valueContext(node) {
+    // `Object.keys({ a: 1 })`: the parameter is any `object`, so the literal keeps its own type.
+    const call = node.parent;
+    if (ts.isObjectLiteralExpression(node) && ts.isCallExpression(call) && call.arguments[0] === node
+        && ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === 'keys'
+        && ts.isIdentifier(call.expression.expression) && call.expression.expression.text === 'Object'
+        && builtin(call.expression.expression)) return undefined;
     const type = checker.getContextualType(node);
     if (!type?.isUnion()) return type;
     const like = type.types.filter(part => part.symbol?.name === 'PromiseLike'

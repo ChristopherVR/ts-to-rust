@@ -821,6 +821,11 @@ export function createDynamic(ctx) {
   // is, or (with no type expected, as inside a literal typed `unknown`) a property or element of
   // a dynamic literal.
   function dynamicLiteral(node) {
+    // `Object.keys({ a: 1 })` lists the literal's own fields: it needs no dynamic value.
+    const call = node.parent;
+    if (ts.isObjectLiteralExpression(node) && ts.isCallExpression(call) && call.arguments[0] === node
+        && ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === 'keys'
+        && ts.isIdentifier(call.expression.expression) && call.expression.expression.text === 'Object') return false;
     const contextual = checker.getContextualType(node);
     const expected = contextual ? ctx.valueType(contextual) : ctx.valueType(checker.getTypeAtLocation(node));
     if (expected === DYN) return true;
