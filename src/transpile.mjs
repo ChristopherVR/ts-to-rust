@@ -6946,8 +6946,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!target) throw error;
       live = true;
     }
-    if (target && (live || liveLoops.has(target))) liveLoops.set(target, value);
+    if (target && (live || liveLoops.has(target) || takesCollection(target))) liveLoops.set(target, value);
     return consumeShared(value, info);
+  }
+
+  // Whether a loop call's callback takes the collection it iterates: the handle, which it
+  // may change, so the collection is read live.
+  function takesCollection(call) {
+    const callback = ts.isCallExpression(call) && call.arguments[0] && stripParens(call.arguments[0]);
+    if (!callback || !(ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) return false;
+    return callback.parameters.length > (call.expression.name.text.startsWith('reduce') ? 3 : 2);
   }
 
   // Whether `items.map(callback)` reads a shared array its callback may change (see readShared),
@@ -12168,6 +12176,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // `map.forEach((value, key) => ...)` and `set.forEach(value => ...)`.
+  // The collection argument of a callback reading a shared collection live is the handle the
+  // loop reads, named by a local the callback cannot assign: each step reads it again, as
+  // JavaScript's callback reads its array, Map or Set.
+  function passHandle(callback, call, live, locals, what) {
+    if (!callback.other) return;
+    const receiver = stripParens(call.expression.expression);
+    const owner = ts.isIdentifier(receiver) && locals.get(checker.getSymbolAtLocation(receiver));
+    if (live.ir.kind !== 'variable' || !owner || owner.name !== live.ir.name || owner.reassignable || owner.cell) {
+      fail(call.arguments[0], `a callback that changes the shared ${what} it iterates can take the ${what} as an argument only when a const local names it`);
+    }
+    if (JSON.stringify(callback.body).includes(JSON.stringify(callback.other))) {
+      callback.body.unshift({ kind: 'let', name: callback.other, type: live.type, mutable: false, value: live.ir });
+    }
+    delete callback.other;
+  }
+
   function mapForEach(call, locals) {
     const receiver = call.expression.expression;
     const type = collectionType(receiver, true);
@@ -12184,12 +12208,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     try {
       const callback = lowerCallback(call.arguments[0], locals, { element: mapOf(type)?.[1] ?? keyOf(type),
         result: 'optionalnumber', void: true, index: keyOf(type),
-        owner: setOf(type) ? 'Set' : 'Map', ownerType: type });
+        // The third argument of a shared Map or Set is its handle.
+        owner: setOf(type) ? 'Set' : 'Map', ownerType: liveLoops.get(call)?.type ?? type });
       const live = liveLoops.get(call);
       if (live) {
         // A shared Map or Set the callback may change, read live as `for...of` reads it.
         liveLoops.delete(call);
-        if (callback.other) fail(call.arguments[0], `a callback that changes the shared ${setOf(type) ? 'Set' : 'Map'} it iterates cannot take it as an argument`);
+        passHandle(callback, call, live, locals, `${setOf(type) ? 'Set' : 'Map'}`);
         return [{ kind: 'foreach', input: consumeShared(live).ir, callback, live: true }];
       }
       return [{ kind: 'foreach', input: input.ir, callback }];
@@ -12626,19 +12651,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A shared array the callback may change: the length is read once and each element when
       // its turn comes, skipping indices past the current end, as JavaScript's methods do.
       liveLoops.delete(node);
-      if (callback.other) {
-        // The array argument is the handle the loop reads, named by a local the callback
-        // cannot assign: each step reads it again, as JavaScript's callback reads its array.
-        const receiver = stripParens(target.expression);
-        const owner = ts.isIdentifier(receiver) && locals.get(checker.getSymbolAtLocation(receiver));
-        if (live.ir.kind !== 'variable' || !owner || owner.name !== live.ir.name || owner.reassignable || owner.cell) {
-          fail(node.arguments[0], 'a callback that changes the shared array it iterates can take the array as an argument only when a const local names it');
-        }
-        if (JSON.stringify(callback.body).includes(JSON.stringify(callback.other))) {
-          callback.body.unshift({ kind: 'let', name: callback.other, type: live.type, mutable: false, value: live.ir });
-        }
-        delete callback.other;
-      }
+      passHandle(callback, node, live, locals, 'array');
       const ir = { kind: op === 'foreach' ? 'foreach' : 'arraycallback', input: consumeShared(live).ir, callback, live: true };
       if (op === 'foreach') return { type: 'void', ir };
       ir.op = op;
