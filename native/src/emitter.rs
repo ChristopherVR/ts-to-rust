@@ -4161,6 +4161,14 @@ impl<'m> Emitter<'m> {
                     Box::new(move |value: &str, _: &str| format!("{out}.push({value});")),
                 )
             }
+            CallbackOp::FlatMap if result == Scalar::dynamic() => {
+                let array = Scalar::array(result).expect("an array of dynamic values");
+                (
+                    format!("let mut {out}: {array} = ::std::vec::Vec::new();"),
+                    array,
+                    Box::new(move |value: &str, _: &str| format!("({value}).flatten_into(&mut {out});")),
+                )
+            }
             CallbackOp::FlatMap => {
                 if result.element().is_none() {
                     return invalid("flatMap callback must return an array");

@@ -13707,6 +13707,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (element === DYN && (op === 'map' ? !elementOf(callType) : !callType)) callType = { map: arrayOf(DYN), reduce: DYN, reduceright: DYN }[op];
     // (TypeScript types the results over an `any` receiver `any` too.)
     if (element === DYN) callType ??= { some: 'bool', every: 'bool', findindex: 'f64', findlastindex: 'f64' }[op];
+    // `flatMap` over dynamic elements whose callback may give one value or an array of them:
+    // which it is shows when it runs.
+    let flattened = false;
+    if (element === DYN && op === 'flatmap') {
+      const callback = stripParens(node.arguments[0]);
+      const signature = isFunctionValue(callback) && checker.getSignatureFromDeclaration(callback);
+      const returned = signature && checker.getReturnTypeOfSignature(signature);
+      if (returned && !checker.isArrayType(returned) && !checker.isTupleType(returned)) {
+        callType = arrayOf(DYN);
+        flattened = true;
+      }
+    }
     // (An accumulator the callback declares a type for holds that type.)
     const accumulator = reduce && element === DYN && dynamic.anyArray(target.expression)
       && stripParens(node.arguments[0]).parameters?.[0];
@@ -13757,11 +13769,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (writeGuard) iterating.add(receiverSymbol);
     let callback;
     try {
-      callback = lowerCallback(node.arguments[0], locals, { element: liveFind ? optionalOf(element) : element, result, reduce, source: input.ir,
+      callback = lowerCallback(node.arguments[0], locals, { element: liveFind ? optionalOf(element) : element,
+        result: flattened ? DYN : result, reduce, source: input.ir,
         // A callback reading a shared array live sees the array itself (its handle) as its third argument.
         ownerType: liveLoops.get(node)?.type ?? (isArrayish(receiverType) && !snapshot ? input.type : undefined), ownerHoles: holey?.holes,
         truthy: result === 'bool' && op !== 'map' && !reduce && op !== 'flatmap', void: op === 'foreach',
-        spread: op === 'flatmap' });
+        spread: op === 'flatmap' && !flattened });
     } finally {
       if (writeGuard) iterating.delete(receiverSymbol);
     }

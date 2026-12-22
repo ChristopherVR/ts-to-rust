@@ -102,8 +102,8 @@ export function createDynamic(ctx) {
   // `any` (or `any[]`, what `Array.isArray` narrows `unknown` to) of a value that was dynamic.
   const anyLike = type => Boolean(type.flags & F.Any) || checker.isArrayType(type) && anyLike(checker.getTypeArguments(type)[0])
     || type.isIntersection() && type.types.some(anyLike);
-  const ANY_RESULTS = new Set(['at', 'concat', 'every', 'filter', 'find', 'findIndex', 'findLast', 'findLastIndex', 'map', 'reduce',
-    'slice', 'some']);
+  const ANY_RESULTS = new Set(['at', 'concat', 'copyWithin', 'every', 'fill', 'filter', 'find', 'findIndex', 'findLast', 'findLastIndex',
+    'flatMap', 'map', 'pop', 'reduce', 'reverse', 'shift', 'slice', 'some', 'splice']);
   function declaredDynamic(node) {
     node = ctx.stripParens(node);
     while (ts.isAsExpression(node) || ts.isNonNullExpression(node) || ts.isParenthesizedExpression(node)
@@ -857,7 +857,10 @@ export function createDynamic(ctx) {
     const choice = { [K.QuestionQuestionToken]: 'coalesce', [K.BarBarToken]: 'or', [K.AmpersandAmpersandToken]: 'and' }[op];
     if (choice) {
       const left = lower(node.left, locals);
-      const right = lower(node.right, locals);
+      // `data.tags ?? []`: the fallback literal is a dynamic value too.
+      const fallback = ctx.stripParens(node.right);
+      const literal = left.type === DYN && (ts.isArrayLiteralExpression(fallback) || ts.isObjectLiteralExpression(fallback));
+      const right = literal ? dataReason(fallback, locals) : lower(node.right, locals);
       if (left.type !== DYN && right.type !== DYN) return undefined;
       return { type: DYN, ir: dyn(choice, [box(left, node.left).ir, box(right, node.right).ir]) };
     }

@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 test('array and string methods of any values match Node', t => compareStrings(t, String.raw`
 export function called(): string {
@@ -51,7 +51,40 @@ export function operated(): string {
 }
 `, ['operated']));
 
-test('flatMap of an any value is refused', t => rejects(t, [
-  ['flatMap of an any value', `export function f(): string { const d: any = JSON.parse('[[1]]'); return String(d.flatMap((x: any) => x)); }`,
-    /unsupported/u],
-]));
+test('flatMap, fallback literals and chains on the results of any values match Node', t => compareStrings(t, `
+export function flattened(): string {
+  const data: unknown = JSON.parse('[[1,[2]],3,[]]');
+  if (!Array.isArray(data)) return '';
+  const flat = data.flatMap((u: unknown) => u);
+  return JSON.stringify(flat);
+}
+export function fallback(): string {
+  const data: any = JSON.parse('{"users":[{"langs":["ts"]},{"name":"bo"}]}');
+  const langs: string[] = data.users.flatMap((u: any) => u.langs ?? []);
+  return langs.join();
+}
+`, ['flattened', 'fallback']));
+
+test('changing methods of any arrays give values the chain goes on with', t => compareStrings(t, `
+export function changed(): string {
+  const data: any = JSON.parse('{"list":[1,2,3,4,5],"rows":[[2,1],[3]]}');
+  const a = data.list.reverse().join('+');
+  const b = data.list.splice(1, 2).join() + data.list.join();
+  const c = data.list.fill(0, 2).join() + data.list.copyWithin(0, 1).join();
+  const d = String(data.list.pop().toFixed(1)) + data.list.shift().toFixed(2);
+  const e = data.rows.flatMap((r: any) => r).join('/') + data.rows.map((r: any) => r).reverse().join(';');
+  return [a, b, c, d, e, data.list.join()].join(' ');
+}
+`, ['changed']));
+
+test('callbacks over any arrays may give any values', t => compareStrings(t, `
+export function chained(): string {
+  const data: any = JSON.parse('{"users":[{"a":"q","l":[1]},{"a":"r","l":[2,[3]]}]}');
+  const names = data.users.map((u: any) => u.a);
+  const found = data.users.find((u: any) => u.a === 'r');
+  const flat = data.users.flatMap((u: any) => u.l);
+  const picked = data.users.map((u: any) => u.l ?? []);
+  const sorted = data.users.map((u: any) => u.a).reverse().join('+');
+  return [names.join(), String(JSON.stringify(found)), String(JSON.stringify(flat)), String(JSON.stringify(picked)), sorted].join(" ");
+}
+`, ['chained']));
