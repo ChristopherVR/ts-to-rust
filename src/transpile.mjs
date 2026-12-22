@@ -23,6 +23,7 @@ import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { createDynamic, DYN } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
+import { unionShape } from './json-shapes.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
 import { createCatchReach, DATA as DATA_REACHES, INSTANCE as INSTANCE_REACHES, PRIMITIVE as PRIMITIVE_REACHES } from './catch-reach.mjs';
@@ -10357,7 +10358,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const shape = jsonShape(type, irType, node);
     const seen = new Set();
     (function check(part) {
-      if (['number', 'bool', 'text', 'union', 'dyn'].includes(part.t)) return;
+      if (['number', 'bool', 'text', 'dyn'].includes(part.t)) return;
+      if (part.t === 'union') return (part.members ?? []).forEach(check);
       if (part.t === 'opt' || part.t === 'array') return check(part.v);
       if (part.t === 'ref') {
         if (seen.has(part.id)) return;
@@ -10499,7 +10501,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return jsonDynamic(jsonTable[shape.id], seen);
     }
     if (shape.v && jsonDynamic(shape.v, seen)) return true;
-    return [...(shape.items ?? []), ...(shape.fields ?? [])].some(field => jsonDynamic(field.v, seen));
+    return (shape.members ?? []).some(member => jsonDynamic(member, seen))
+      || [...(shape.items ?? []), ...(shape.fields ?? [])].some(field => jsonDynamic(field.v, seen));
   }
 
   // The runtime passes the holder before the key and value. An ordinary
@@ -10561,7 +10564,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return { t: 'union', namespace: namespaceJsonHelper(type, node) };
     }
-    if (unionOf(irType)) return { t: 'union' };
+    if (unionOf(irType)) return unionShape({ ts, checker, unionOf, valueType, heldMember, jsonShape, unsupported }, type, irType, node);
     const parts = type.isUnion() ? type.types : [type];
     const defined = checker.getNonNullableType(type);
     const nullish = nullishOf(irType);

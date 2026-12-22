@@ -134,10 +134,13 @@ pub(crate) enum JsonShape {
     /// A `Date`: its ISO string, or `null` for an invalid date (`toJSON`).
     Date,
     /// A union of primitives, and possibly a module namespace: `namespace` names the generated
-    /// function that writes a namespace's JSON from its module's number.
+    /// function that writes a namespace's JSON from its module's number. A union holding
+    /// objects has each member's own shape in `members`, in the union type's order.
     Union {
         #[serde(default)]
         namespace: Option<String>,
+        #[serde(default)]
+        members: Vec<JsonShape>,
     },
     /// A module namespace (its module's number), written by the generated function `helper`.
     Module {

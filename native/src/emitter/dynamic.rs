@@ -745,11 +745,16 @@ impl Emitter<'_> {
                     }
                 } else if let Some(members) = ty.union_members() {
                     let mut arms = Vec::new();
-                    for member in members {
+                    for (index, member) in members.into_iter().enumerate() {
                         let Some(variant) = ty.union_variant(member) else {
                             return invalid("unsupported union member");
                         };
-                        let boxed = self.boxed(&item, member, false, depth + 1, None)?;
+                        let member_shape = match shape {
+                            Some(JsonShape::Union { members, .. }) => members.get(index),
+                            _ => None,
+                        };
+                        let boxed =
+                            self.boxed(&item, member, false, depth + 1, member_shape)?;
                         arms.push(format!(
                             "{}::{variant}({item}) => {boxed}",
                             super::union_path(ty)

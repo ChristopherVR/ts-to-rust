@@ -191,6 +191,13 @@ impl Emitter<'_> {
             JsonShape::Opt { v, .. } | JsonShape::Array { v } | JsonShape::Dict { v } => {
                 self.json_dynamic(v, seen)?
             }
+            JsonShape::Union { members, .. } => {
+                let mut any = false;
+                for member in members {
+                    any |= self.json_dynamic(member, seen)?;
+                }
+                any
+            }
             JsonShape::Tuple { items: fields } | JsonShape::Record { fields, .. } => {
                 let mut any = false;
                 for field in fields {
@@ -275,15 +282,24 @@ impl Emitter<'_> {
                 let helper = self.namespace_json_helper(helper)?;
                 code.push_str(&format!("out.extend({helper}(*{var})); "));
             }
-            JsonShape::Union { namespace } => {
+            JsonShape::Union { namespace, members: shapes } => {
                 let Some(members) = ty.union_members() else {
                     return invalid("JSON union shape over a non-union");
                 };
+                if !shapes.is_empty() && shapes.len() != members.len() {
+                    return invalid("a JSON union shape needs one shape for each member");
+                }
                 code.push_str(&format!("match {var} {{ "));
-                for member in members {
+                for (index, member) in members.into_iter().enumerate() {
                     let Some(variant) = ty.union_variant(member) else {
                         return invalid("unsupported union member");
                     };
+                    code.push_str(&format!("{}::{variant}({next}) => {{ ", super::union_path(ty)));
+                    if let Some(shape) = shapes.get(index) {
+                        self.json_write(shape, member, &next, depth + 1, code)?;
+                        code.push_str("} ");
+                        continue;
+                    }
                     let inner = match member {
                         Scalar::F64 => JsonShape::Number,
                         Scalar::Bool => JsonShape::Bool,
@@ -295,9 +311,9 @@ impl Emitter<'_> {
                                 helper: helper.clone(),
                             }
                         }
-                        _ => JsonShape::Text,
+                        Scalar::Text => JsonShape::Text,
+                        _ => return invalid("a JSON union member needs its shape"),
                     };
-                    code.push_str(&format!("{}::{variant}({next}) => {{ ", super::union_path(ty)));
                     self.json_write(&inner, member, &next, depth + 1, code)?;
                     code.push_str("} ");
                 }
