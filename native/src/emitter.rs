@@ -2947,6 +2947,17 @@ impl<'m> Emitter<'m> {
                 }
                 self.line(depth, &each);
             }
+            // A block of its own (`if (true)`): a Rust block, so what it assigns counts as
+            // assigned after it (rustc does not evaluate the condition).
+            Stmt::If { test, yes, no }
+                if matches!(test, Expr::Literal { value, .. } if value == "true")
+                    && no.as_ref().is_none_or(|no| no.is_empty()) =>
+            {
+                self.line(depth, "{");
+                self.release_iterated();
+                self.block(yes, scope, result, depth, in_loop)?;
+                self.line(depth, "}");
+            }
             Stmt::If { test, yes, no } => {
                 let mut condition = self
                     .expression(test, scope)?
@@ -9224,6 +9235,22 @@ impl<'m> Emitter<'m> {
                             .expect(element, "search value")?,
                         "|_, _| false",
                     ),
+                    // `(T | undefined)[]`: the value, `undefined` or `null` sought as held.
+                    _ if element.defined().is_some() => {
+                        let value = self
+                            .owned_value(needle, scope)?
+                            .expect(element, "search value")?;
+                        let same_nan = match element.defined() {
+                            Some(Scalar::F64) => {
+                                "|item: &::core::option::Option<f64>, needle: &::core::option::Option<f64>| item.is_some_and(f64::is_nan) && needle.is_some_and(f64::is_nan)"
+                            }
+                            Some(inner) if inner.defined() == Some(Scalar::F64) => {
+                                "|item: &::core::option::Option<::core::option::Option<f64>>, needle: &::core::option::Option<::core::option::Option<f64>>| item.flatten().is_some_and(f64::is_nan) && needle.flatten().is_some_and(f64::is_nan)"
+                            }
+                            _ => "|_, _| false",
+                        };
+                        (value, same_nan)
+                    }
                     _ => {
                         return invalid(format!(
                             "{op} searches arrays of numbers, strings, booleans or symbols"

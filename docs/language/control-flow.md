@@ -49,12 +49,14 @@ The checker rejects a jump to a label that does not enclose it (and one that cro
 - `a && f();` and `a || f();` as statements are `if`s.
 - `(test && 'text') || ... || fallback` chains of non-empty string literals choose between the literals. `(test && a) || b` and `a && b` of possibly empty objects are supported.
 - Testing a function value is `true`; testing an `undefined`-only or `null`-only value is `false`.
-- Values never coerce elsewhere: `||` between different types, arithmetic on booleans, and arrays or byte views as conditions are rejected.
+- `||`, `&&` and `??` of operands of different kinds (`count || 'none'`, `name || 0`, `items.length || 'none'`, `n ?? 'unset'`) give a [union](#unions-of-primitives) of them: the left operand is evaluated once, its truthiness (emptiness for `??`) chooses, and only the chosen operand becomes the union value.
+- Arrays, byte views, collections and objects are truthy as conditions, whether read or made by a call. Arithmetic on booleans is a TypeScript error; `Number(flag)` converts one.
 
 ## Equality
 
 - `===` and `!==` compare as JavaScript does, also an object that may be `undefined` with a defined one (`blobs[0] === blob` under `noUncheckedIndexedAccess`, for class instances and host objects such as `Blob`, `Response` and `Headers`).
 - `==` and `!=` between a number, string or boolean and a value of the same kind or an empty one are `===` and `!==` (no conversion applies).
+- Arrays, dictionaries, `Map`s and `Set`s compare by identity (`next !== items`): a program that compares a kind of them holds it in [shared handles](sharing.md). Owned typed arrays cannot be compared.
 
 ## Unions of primitives
 
@@ -66,9 +68,11 @@ A union may also have one array member (`string | readonly string[]`, `number | 
 
 - A narrowed read can borrow the array in place. An indexed write through a narrowed local uses shared storage so aliases see the update. A union holding both a shared typed array and a class instance keeps a separate tag for each.
 - An array flows into such a union as the array does into any value: a fresh array, or a local at its last use (`f(xs)` followed by `xs.length` fails, since JavaScript would share it).
-- `===` compares such a union only with a primitive (or `undefined`): two arrays compare by identity, which the enum cannot reproduce. `String()`, template literals and `+` of such a union fail at conversion (JavaScript would join the array).
+- `===` compares arrays in such a union by identity, as JavaScript does (the array's kind becomes [shared](sharing.md)); typed arrays in a union still cannot be compared with each other. `String()`, template literals and `+` of such a union give the member's own string (an array joins with commas).
 
-A union may instead have one class member (`LiteElement | string`, also optional, also as array elements): a generic Rust enum (`StringOrObject<T>`) holding the object's handle. `typeof` (`"object"`), `instanceof` (of a pure operand) and narrowing tell the members apart; `===` compares a held object by identity and a primitive by value, as JavaScript does. The collector traces the objects such unions hold. `String()`, template literals and `+` of such a union fail at conversion (JavaScript would call the object's `toString`).
+A union of one array and one class or record member (`Item | Item[]`, also with primitives) is such an enum too: `Array.isArray` tells them apart. A union with an array member cannot be returned as that array from a parameter (`Array.isArray(v) ? v : [v]` fails at conversion).
+
+A union may instead have one class member (`LiteElement | string`, also optional, also as array elements): a generic Rust enum (`StringOrObject<T>`) holding the object's handle. `typeof` (`"object"`), `instanceof` (of a pure operand) and narrowing tell the members apart; `===` compares a held object by identity and a primitive by value, as JavaScript does. The collector traces the objects such unions hold. `String()`, template literals and `+` of such a union convert a held object with its class's `toString` (or give `[object Object]`); a union holding a record object fails there.
 - An array literal (also `[]`) where such a union is expected is its array member.
 
 The object member may also be a numeric typed array (`'' | Uint8Array`, `string | Uint8Array`, also optional), held as its owned elements in the same enum: `typeof` is `"object"` for it, `Array.isArray` is `false`, and a narrowed read (`m ? m.length : 0`, also of a record field) reads the bytes.
@@ -84,7 +88,7 @@ A union may instead have a `Date` member with primitives (`Date | string | numbe
 - `typeof` is `"object"` for the Date; truthiness is true for it.
 - `new Date(u)` builds a Date from the member held (a time value, a parsed string or a copy of the Date).
 - `u == n` and `u != n` against a number convert a string member to a number and a boolean to 0 or 1, as JavaScript does; a Date is never loosely equal to a number (its primitive is a time string), and an optional union that is `undefined` is not either.
-- `String()`, templates and `+` of such a union fail at conversion: a Date would give its local time string.
+- `String()`, templates and `+` of such a union give the member's string: a Date its local time string.
 
 ## `null` and `undefined`
 
@@ -92,7 +96,7 @@ A union may instead have a `Date` member with primitives (`Date | string | numbe
 - `T | null | undefined` (a number, string, boolean or class instance) is `Option<Option<T>>`, which keeps them apart: `None` is `undefined` and `Some(None)` is `null`. Values of `T`, `T | null`, `T | undefined`, `null` and `undefined` flow into it (parameters, locals, results, fields).
 - `=== null`, `=== undefined`, `== null` (either), their negations, `===` with another value (also `null` against `undefined`, which differ), truthiness, `typeof` (`"object"` for `null`), `String(x)` and `+` (`"null"` or `"undefined"`), and non-null assertions follow JavaScript.
 - Where TypeScript narrows such a value (after `if (x === null) return;`, a local or field read is `T | undefined`), the read is the narrower value. `x !== null` of a value TypeScript already proved defined is constant.
-- Arrays and other collections of `T | null | undefined` values are unsupported (but see the arrays of `T | undefined` used by [compiled packages](../modules/javascript-packages.md#constructs-added-for-xmldom)).
+- Arrays, `Map` values and dictionaries hold `T | null | undefined` as they hold `T | undefined`, keeping the two apart. `indexOf`, `lastIndexOf` and `includes` search arrays of optional values. A `Set` element or `Map` key cannot be optional.
 - A parameter or local typed `undefined` alone is Rust's `()`: nothing is stored, and reads are `undefined`. A value typed `null` alone (a record field only ever `null`) is `()` too and reads `null`; a trailing `undefined`-only parameter may be omitted.
 - Optional values support `??`, `=== undefined` / `!== undefined`, truthiness, and TypeScript flow narrowing: once the checker proves a local declared as `T | undefined` is defined at a use, the compiler unwraps it there.
 

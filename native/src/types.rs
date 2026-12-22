@@ -838,7 +838,16 @@ impl Scalar {
             .copied()
             .filter(|member| !ordered.contains(member))
             .collect();
-        if rest.len() > 1
+        // One object or many (`R | R[]`): an array and a class handle.
+        if let [list, object] = rest.as_slice()
+            && typed.is_empty()
+            && !members.contains(&date)
+            && !members.contains(&buffer)
+            && matches!(list.def(), Def::Array(element) if !matches!(element.def(), Def::Fn(..) | Def::Func(..)))
+            && object.is_class()
+        {
+            ordered.extend([*list, *object]);
+        } else if rest.len() > 1
             && typed.is_empty()
             && !members.contains(&date)
             && rest.iter().all(|ty| ty.is_class())
@@ -1633,6 +1642,10 @@ impl fmt::Display for Scalar {
                 if let Some(function) = callable {
                     params.push(function.to_string());
                 }
+                // The array's element, before the objects' handles (`ArrayOrObject<A, O>`).
+                if let Some(element) = members.iter().find_map(|ty| ty.element()) {
+                    params.push(element.to_string());
+                }
                 params.extend(
                     members
                         .iter()
@@ -1645,9 +1658,6 @@ impl fmt::Display for Scalar {
                         })
                         .map(Self::to_string),
                 );
-                if let Some(element) = members.last().and_then(|ty| ty.element()) {
-                    params.push(element.to_string());
-                }
                 if !params.is_empty() {
                     write!(f, "<{}>", params.join(", "))?;
                 }

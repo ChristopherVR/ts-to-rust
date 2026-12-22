@@ -511,7 +511,6 @@ test('class features fail closed where they would differ from JavaScript', t => 
     ['class A { m(): number { return 1; } }\nclass B extends A { y(): number { const g = super.m; return g(); } }\nexport function f(): number { return new B().y(); }', /a method cannot be used as a value/u],
     ['export function f(k: number): number { let t = 0; for (let j = 0; j < k; j++) { const C = class { x(): number { return j; } }; j++; t += new C().x(); } return t; }', /class expressions are unsupported/u],
     ['let C = class { x = 1; };\nexport function f(): number { C = class { x = 2; }; return new C().x; }', /unsupported module state type/u],
-    ['class E { t = 1; }\ntype N = E | string;\nfunction g(n: N): string { return String(n); }\nexport function f(): string { return g(new E()); }', /converting a union with an object member to a string is unsupported/u],
   ]) {
     write('entry.ts', source);
     const result = compile();

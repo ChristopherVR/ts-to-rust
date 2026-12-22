@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { frontEnd } from './support/front-end.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
@@ -97,3 +98,60 @@ test('array destructuring, slice, increments and shorthand tables match JavaScri
   success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), lines);
 });
+
+// Locals declared without a value and first assigned by a destructuring assignment: the block the
+// assignment runs in assigns them for certain.
+const LATE = `
+function pair(): [number, string] { return [1, 'a']; }
+export function tuple(): string {
+  let x: number, y: string;
+  [x, y] = pair();
+  return x + y;
+}
+export function record(): string {
+  let x: number, y: string;
+  ({ x, y } = { x: 2, y: 'b' });
+  return x + y;
+}
+export function rest(): string {
+  let first: number, others: number[];
+  const all: [number, ...number[]] = [1, 2, 3];
+  [first, ...others] = all;
+  return first + others.join();
+}
+export function split(): string {
+  let k: string, v: string;
+  [k, v] = 'a=b'.split('=') as [string, string];
+  return k + v;
+}
+`;
+
+test('a destructuring assignment initializes locals declared without a value', t =>
+  compareStrings(t, LATE, ['tuple', 'record', 'rest', 'split']));
+
+// Elements of a module collection bound by a destructuring assignment are the collection's own,
+// and a module initializer may change a collection it is given.
+const MODULE_BOUND = `
+const rows: string[][] = [['x', 'y'], ['z']];
+const words: string[] = ['p', 'q'];
+const names: string[] = [];
+function register(list: string[], n: string): number { list.push(n); return list.length; }
+const A = register(names, 'a');
+const B = register(names, 'b');
+export function a(): string {
+  let first: string[] | undefined;
+  [first] = rows;
+  first!.push('q');
+  return \`\${first}|\${rows[0]}\`;
+}
+export function b(): string {
+  let head: string | undefined;
+  let rest: string[];
+  [head, ...rest] = words;
+  rest.push('r');
+  return \`\${head}|\${rest}|\${words}\`;
+}
+export function c(): string { return \`\${A}\${B}\${names.join()}\`; }
+`;
+
+test('module collections bound by destructuring, and initializers that change them', t => compareStrings(t, MODULE_BOUND, ['a', 'b', 'c']));

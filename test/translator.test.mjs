@@ -143,18 +143,6 @@ test('native finance calculations and decision rules agree with the JavaScript r
   successful(run(exe, [], dir));
 });
 
-test('rejects byte-view truthiness and module mutations', t => {
-  const dir = scratch(t);
-  for (const [typeScript, diagnostic] of [
-    ['export function f(b: Uint8Array): number { while (b) { break; } return 0; }', /condition requires a boolean, number, bigint or string/],
-  ]) {
-    writeFileSync(join(dir, 'source.ts'), typeScript);
-    const result = compile(dir, 'source.ts');
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, diagnostic);
-  }
-});
-
 test('resolves configured aliases, namespace references and nested re-exports to native functions', t => {
   const dir = scratch(t);
   writeFileSync(join(dir, 'tsconfig.json'), '{"compilerOptions":{"baseUrl":".","paths":{"@calc/*":["./*"]}},"include":["*.ts"]}\n');
