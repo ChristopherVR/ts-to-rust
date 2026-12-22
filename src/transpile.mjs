@@ -350,6 +350,9 @@ function declarations(list) {
 function leafLiteral(node) {
   if (ts.isNumericLiteral(node)) return { type: 'f64', value: numeric(node.getText(), node) };
   if (node.kind === K.TrueKeyword || node.kind === K.FalseKeyword) return { type: 'bool', value: node.getText() };
+  // Constants holding only `undefined` or `null` have no run-time item; each read is the value.
+  if (ts.isIdentifier(node) && node.text === 'undefined') return { type: 'unit', value: 'undefined' };
+  if (node.kind === K.NullKeyword) return { type: 'nullunit', value: 'undefined' };
   if (ts.isPrefixUnaryExpression(node) && node.operator === K.MinusToken && ts.isNumericLiteral(node.operand)) {
     return { type: 'f64', value: '-' + numeric(node.operand.getText(), node.operand) };
   }
@@ -1566,6 +1569,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return entryConstants;
   }
   function scalarConstant(binding) {
+    // Read as the `undefined` or `null` it is, without a statement of its own.
+    if (binding.type === 'unit' || binding.type === 'nullunit') return { type: 'undefined', ir: null, null: binding.type === 'nullunit' };
     const value = binding.type === 'text' ? { kind: 'textliteral', units: binding.units }
       : numberIr(binding.type, binding.value);
     return { type: binding.type, ir: { kind: 'group', value } };
@@ -4278,6 +4283,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return Boolean(type && (recordOf(definedOf(type) ?? type) || isCollection(definedOf(type) ?? type)
       || sharedCollectionOf(definedOf(type) ?? type) || type === 'date'));
   }
+  // `const x = null`, `const y: string | undefined = 'a'`: a constant whose type is not one scalar
+  // is module data, holding the value as that type.
+  function isEmptyOrOptionalInitializer(declaration) {
+    const node = declaration.initializer && stripAssertions(declaration.initializer);
+    if (!node) return false;
+    const literal = node.kind === K.NullKeyword || ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)
+      || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword || ts.isIdentifier(node) && node.text === 'undefined'
+      || ts.isVoidExpression(node) && ts.isLiteralExpression(node.expression);
+    const type = literal && ownedType(checker.getTypeAtLocation(declaration.name));
+    return Boolean(type && !['f64', 'bool', 'text', 'bigint', 'unit', 'nullunit', 'bytes', 'dataview'].includes(type));
+  }
   function isDataInitializer(node) {
     node = node && stripAssertions(node);
     return Boolean(node) && (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)
@@ -5495,7 +5511,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             // Resolve pattern fragments with the other scalar constants, after linking imports.
             binding.pattern = stripAssertions(declaration.initializer);
             binding.irName = root ? name : joinName('__tsr_m' + index, name);
-          } else if (isDataInitializer(declaration.initializer) || isComposite(declaration) || isDataReference(declaration)) {
+          } else if (isDataInitializer(declaration.initializer) || isComposite(declaration) || isDataReference(declaration)
+              || isEmptyOrOptionalInitializer(declaration)) {
             const type = ownedType(checker.getTypeAtLocation(declaration.name));
             if (!type || ['f64', 'bool', 'text', 'bytes', 'dataview'].includes(type)) {
               const declared = checker.getTypeAtLocation(declaration.name);
@@ -5725,7 +5742,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.AsteriskAsteriskToken) {
         return foldNumber(node, numberValue(node.left) ** numberValue(node.right));
       }
-      if (ts.isIdentifier(node)) {
+      if (ts.isIdentifier(node) && !(node.text === 'undefined' && !symbols.get(canonical(checker.getSymbolAtLocation(node))))) {
         const referenced = symbols.get(canonical(checker.getSymbolAtLocation(node)));
         if (!referenced || referenced.state || binding.pattern && (referenced.data || referenced.regex || referenced.pattern)) {
           fail(node, 'module initializer requires another checked scalar constant');
@@ -8512,7 +8529,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         usedData.add(binding);
         return { type: binding.type, ir: { kind: 'variable', name: binding.irName } };
       }
-      const useLocalConstant = binding.module === source && node.getSourceFile() === source
+      const useLocalConstant = binding.module === source && node.getSourceFile() === source && binding.type !== 'unit'
+        && binding.type !== 'nullunit'
         && ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol;
       return useLocalConstant ? { type: binding.type, ir: { kind: 'variable', name: binding.name } } : scalarConstant(binding);
     }
@@ -28535,6 +28553,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Symbols of locals proven (or not) to hold handles no other value reaches (`confinedHandle`).
   const confinedHandles = new Map();
   function emitConstant(name, binding, exported) {
+    if (binding.type === 'unit' || binding.type === 'nullunit') return;
     if (exported) exposed.add(name);
     emitted.push({ kind: 'constant', name, type: binding.type, exported: Boolean(exported),
       value: binding.type === 'text' ? { kind: 'textliteral', units: binding.units }

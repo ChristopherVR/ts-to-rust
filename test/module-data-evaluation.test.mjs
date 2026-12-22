@@ -129,3 +129,18 @@ export function ranges(): string {
 test('module data holding null and range tests compile and pass Clippy', async t => {
   await compareStrings(t, NULL_SOURCE, ['nulls', 'ranges']);
 });
+
+test('module constants holding undefined, null and optional values', async t => {
+  await compareStrings(t, `
+    const nothing = null;
+    const missing: undefined = undefined;
+    const fallback: string | undefined = undefined;
+    const port: number | null = 80;
+    const label: string | null = null;
+    export const exportedEmpty: string | undefined = undefined;
+    export function empty(): string { return String(nothing) + String(missing) + (nothing ?? 'd') + typeof missing; }
+    export function optional(): string {
+      return String(fallback ?? 'x') + String(port) + String(label) + String(exportedEmpty) + (label ?? 'y');
+    }
+  `, ['empty', 'optional']);
+});

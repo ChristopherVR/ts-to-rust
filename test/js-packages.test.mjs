@@ -6973,3 +6973,10 @@ test('ES modules that a require() cannot reproduce fail closed', async t => {
     });
   }
 });
+
+test('a package keeps an environment variable it read while loading in a constant', t => matchesNode(t, [{ kit: {
+  'package.json': JSON.stringify({ name: 'kit', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': 'export function f(n: number): string;',
+  'index.js': "const mode = process.env.TSR_TEST_UNSET_MODE; exports.f = function f(n) { return n + ':' + (mode === 'production'); };",
+} }], `import { f } from 'kit';
+export function main(): string { return f(1); }`, ['--compile-package', 'kit']));
