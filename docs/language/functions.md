@@ -181,7 +181,7 @@ export function counter(): () => number {
 }
 ```
 
-A local closure that changes a local read between its calls, or reads one changed while it can be called, shares a cell the same way. So does a function value a library method stores rather than calls (`fns.push(() => i)`, `handlers.set(key, () => label)`): a later change of the local shows through it. Numbers, strings, booleans, class instances and optional ones can be cells.
+A local closure that changes a local read between its calls, or reads one changed while it can be called, shares a cell the same way. So does a function value a library method stores rather than calls (`fns.push(() => i)`, `handlers.set(key, () => label)`): a later change of the local shows through it. Numbers, strings, booleans, class instances, dynamic values, unions of these and optional ones can be cells.
 
 ### Not supported
 

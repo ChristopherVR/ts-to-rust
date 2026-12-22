@@ -897,8 +897,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     shorthandValue: (property, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property));
       if (!local) fail(property, 'a shorthand property of a host API argument must name a local');
-      return { type: local.type, ir: local.cell ? { kind: 'cellget', cell: { kind: 'variable', name: local.name } }
-        : { kind: 'variable', name: local.name } };
+      return { type: local.type, ir: localRead(local) };
     } });
   // Views of ArrayBuffers that typed arrays of several kinds share (src/buffer-views.mjs).
   const views = createBufferViews({ ts, checker, fail, viewKinds, isDefaultLibrary,
@@ -917,8 +916,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     shorthandValue: (property, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property));
       if (!local) fail(property, 'a shorthand property must name a local');
-      return { type: local.type, ir: local.cell ? { kind: 'cellget', cell: { kind: 'variable', name: local.name } }
-        : { kind: 'variable', name: local.name } };
+      return { type: local.type, ir: localRead(local) };
     },
     nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf,
     boxRecords: (value, node) => boxRecords(value, node) });
@@ -8427,8 +8425,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               let read;
               if (local) {
                 const narrowed = definedOf(local.type) && !mayBeEmpty(checker.getTypeAtLocation(property.name))
-                  ? { type: definedOf(local.type), ir: { kind: 'unwrap', value: { kind: 'variable', name: local.name } } }
-                  : { type: local.type, ir: { kind: 'variable', name: local.name } };
+                  ? { type: definedOf(local.type), ir: { kind: 'unwrap', value: localRead(local) } }
+                  : { type: local.type, ir: localRead(local) };
                 read = owned(narrowed, property.name, symbol);
               } else if (binding?.state) read = owned(stateRead(property.name, binding), property.name);
               else if (binding?.data) {
@@ -8519,8 +8517,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             fail(property, 'shorthand property must name a local binding, a module function or module data');
           }
           const narrowed = definedOf(local.type) && !mayBeEmpty(checker.getTypeAtLocation(property.name))
-            ? { type: definedOf(local.type), ir: { kind: 'unwrap', value: { kind: 'variable', name: local.name } } }
-            : { type: local.type, ir: { kind: 'variable', name: local.name } };
+            ? { type: definedOf(local.type), ir: { kind: 'unwrap', value: localRead(local) } }
+            : { type: local.type, ir: localRead(local) };
           return { value: owned(narrowed, property.name, symbol), pure: true };
         }
         return { value: owned(expression(property.initializer, locals), property.initializer), pure: isPure(property.initializer) };
@@ -8840,6 +8838,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           })(currentFunction);
           return empty;
         };
+        // A union cell is read narrowed where its use needs one member, as a field is (reads
+        // the program observes take the declared type: src/stale-narrowing.mjs).
+        if (local.cell && ts.isIdentifier(node) && unionAt(local.type) && !nullishOf(local.type)) return narrowUnion(read, node);
         if (local.cell && (!definedOf(local.type) || !symbol.valueDeclaration
             || (reboundByClosure.has(symbol) || ts.getContainingFunction(node) !== ts.getContainingFunction(symbol.valueDeclaration))
               && assignedEmpty())) return read;
@@ -13717,13 +13718,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return recordLiteral(target, fields, key => recordFields(target).find(field => field.name === key)?.hidden ? FALSE : TRUE);
   }
 
+  // Reads a local: through its cell when closures share it.
+  function localRead(local) {
+    const variable = { kind: 'variable', name: local.name };
+    return local.cell ? { kind: 'cellget', cell: variable } : variable;
+  }
+
   // Types a shared cell can hold: read by copying, written whole.
   function cellable(type) {
     if (type === 'error') return true;
     const inner = definedOf(type) ?? nullishOf(type) ?? type;
     // A record is an immutable value: reading the cell's copy is exact. So are the other
-    // primitives, errors and the values that are handles.
-    return ['f64', 'text', 'bool', 'bigint', 'symbol', 'error', 'date', 'regexp'].includes(inner)
+    // primitives, errors, the values that are handles (dynamic ones included) and unions of
+    // these.
+    return ['f64', 'text', 'bool', 'bigint', 'symbol', 'error', 'date', 'regexp', DYN].includes(inner)
+      || Boolean(unionOf(inner)?.every(cellable))
       || Boolean(classOf(inner)) || Boolean(funcOf(inner)) || Boolean(promisedOf(inner))
       || Boolean(sharedRecordOf(inner)) || Boolean(recordOf(inner));
   }
@@ -19077,7 +19086,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (host) return { type: 'bool', ir: (host === literal.text) === equality.get(node.operatorToken.kind) ? TRUE : FALSE };
     const symbol = ts.isIdentifier(subject) && checker.getSymbolAtLocation(subject);
     const local = symbol && locals.get(symbol);
-    const value = local ? { type: local.type, ir: { kind: 'variable', name: local.name } } : expression(subject, locals);
+    const value = local ? { type: local.type, ir: localRead(local) } : expression(subject, locals);
     if (value.thenTags) return { type: 'bool', ir: promises.getterTypeof(value, subject,
       kind => (kind === literal.text) === equality.get(node.operatorToken.kind) ? TRUE : FALSE) };
     if (value.type === DYN) return dynamic.typeofTest(value, literal.text, equality.get(node.operatorToken.kind));
@@ -29000,7 +29009,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const symbol = checker.getSymbolAtLocation(field.paramProperty.name);
         const local = locals.get(symbol);
         if (!local) fail(field.paramProperty, 'unresolved parameter property');
-        const value = owned({ type: local.type, ir: { kind: 'variable', name: local.name } }, field.paramProperty.name, symbol);
+        const value = owned({ type: local.type, ir: localRead(local) }, field.paramProperty.name, symbol);
         assign(field, coerce(value, field.type, field.paramProperty));
       }
     } finally {

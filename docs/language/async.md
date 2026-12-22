@@ -367,7 +367,8 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 
 - a captured local the program assigns is a [shared cell](functions.md#shared-cells), and each iteration of a `for` loop has its own loop variable;
 - an array, dictionary, Map, Set, record or typed array that changes in place (captured, passed to an async call, awaited, or a parameter an async function changes) becomes a shared handle, and so do the program's byte arrays when a callback captures one;
-- a changed local of a type a cell cannot hold (a union or a dynamic value) fails at conversion, as does a collection that must be shared in a form shared handles do not support (the message names the statement).
+- a changed local of a union (`string | number`) or a dynamic value (`unknown`) is a cell too. A use that needs one member of a union trusts TypeScript's narrowing, which a write made by a function between the test and the use can defeat (the program then stops, as a failed non-null assertion does);
+- a changed local of a type a cell cannot hold (a union with an array, `Map` or `Set` member) fails at conversion, as does a collection that must be shared in a form shared handles do not support (the message names the statement).
 
 ## Not supported
 
