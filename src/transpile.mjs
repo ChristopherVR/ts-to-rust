@@ -7961,6 +7961,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!operand.ir) return { type: 'undefined', ir: null };
       return { type: 'unit', ir: constantAfter(UNIT, operand.ir) };
     }
+    // A console call used as a value (`() => console.log(x)` whose result is kept) prints and
+    // gives `undefined`.
+    const printed = ts.isCallExpression(node) && host.statement(node, locals);
+    if (printed) return { type: 'unit', ir: constantAfter(UNIT, printed[0].value) };
     // `Object.create(null)` typed as a dictionary: an empty object without a prototype (a
     // dictionary inherits nothing either).
     if (ts.isCallExpression(node) && node.arguments.length === 1 && node.arguments[0].kind === K.NullKeyword
