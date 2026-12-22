@@ -3952,6 +3952,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // A read of module state inside a function: a copy of its scalar value, or of one element or
   // the length of a typed array (the whole array is never copied out, as JavaScript shares it).
   // TypeScript's narrowing of the binding is not trusted: any call may change it.
+  // Whether `node` is in a declaration the entry module exports.
+  function inExportedStatement(node) {
+    if (node.getSourceFile() !== source) return false;
+    let statement = node;
+    while (statement.parent && !ts.isSourceFile(statement.parent)) statement = statement.parent;
+    const names = ts.isVariableStatement(statement) ? statement.declarationList.declarations.map(item => item.name)
+      : statement.name ? [statement.name] : [];
+    const module = checker.getSymbolAtLocation(source);
+    const exported = new Set(module ? checker.getExportsOfModule(module).map(canonical) : []);
+    return names.some(name => exported.has(canonical(checker.getSymbolAtLocation(name))));
+  }
+
   function stateRead(node, binding) {
     let function_ = node.parent;
     // An instance field's initializer runs in the constructor.
@@ -3988,7 +4000,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // `x ??= new Set()`, or `if (!x) x = new Svc()`): its value, asserted present as a non-null
     // assertion would be.
     const held = definedOf(binding.type) ?? nullishOf(binding.type) ?? '';
-    if (isCollection(held) || /^(?:class|record)</u.test(held)) {
+    // (A shared collection's handle stays refused where an exported function could hand it out.)
+    const narrowable = /^(?:class|record)</u.test(held) && !(sharedCollectionOf(held) && inExportedStatement(node));
+    if (isCollection(held) || narrowable) {
       const checked = checker.getTypeAtLocation(node);
       const parts = checked.isUnion() ? checked.types : [checked];
       if (!parts.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void))) {

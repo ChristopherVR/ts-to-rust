@@ -344,3 +344,9 @@ export function f(): string {
 }`,
   });
 });
+
+test('lazily assigned module state in an entry module function that is not exported', async t => {
+  await compareStrings(t, `let names: string[] | undefined;
+function getNames(): string[] { if (!names) { names = ['a']; } return names; }
+export function run(): string { getNames().push('b'); return getNames().join(); }`, ['run']);
+});
