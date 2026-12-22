@@ -6,7 +6,8 @@
 import ts from 'typescript';
 import { hostRoots } from './host.mjs';
 
-const STREAM_MODULES = new Set(['node:stream', 'stream', 'node:stream/promises', 'stream/promises']);
+const STREAM_MODULES = new Set(['node:stream', 'stream', 'node:stream/promises', 'stream/promises',
+  'node:readline', 'readline']);
 const typesNode = file => /[\\/]@types[\\/]node[\\/]/u.test(file.fileName);
 
 export function preferOwnNodeDeclarations(program, input, options, host, errorsOf) {

@@ -219,6 +219,27 @@ declare namespace NodeJS {
   }
 }
 
+declare module 'node:readline' {
+  export interface Interface {
+    on(event: 'line', listener: (line: string) => void): this;
+    on(event: 'close', listener: () => void): this;
+    on(event: 'error', listener: (error: Error) => void): this;
+    once(event: 'line', listener: (line: string) => void): this;
+    once(event: 'close', listener: () => void): this;
+    once(event: 'error', listener: (error: Error) => void): this;
+    addListener(event: 'line', listener: (line: string) => void): this;
+    addListener(event: 'close', listener: () => void): this;
+    addListener(event: 'error', listener: (error: Error) => void): this;
+    close(): void;
+    [Symbol.asyncIterator](): AsyncIterableIterator<string>;
+  }
+  export function createInterface(options: { input: import('node:stream').Readable<Buffer>; crlfDelay?: number }): Interface;
+  export function createInterface(options: { input: import('node:stream').Readable<string>; crlfDelay?: number }): Interface;
+}
+declare module 'readline' {
+  export * from 'node:readline';
+}
+
 declare module 'node:fs' {
   interface ReadStreamOptions {
     flags?: string;
