@@ -1547,9 +1547,16 @@ function moduleVars(context) {
     while (!ts.isSourceFile(top.parent)) top = top.parent;
     const direct = ts.isVariableStatement(declarationList.parent) && declarationList.parent === top;
     let written = false;
+    let again = false;
     for (const name of names) {
       const symbol = checker.getSymbolAtLocation(name);
-      if (symbol.declarations.length !== 1) fail(name, `a module-level var declared more than once is unsupported (${name.text})`);
+      if (symbol.declarations.length !== 1) {
+        if (!direct || names.length !== 1 || !redeclaredModuleVar(symbol, file)) {
+          fail(name, `a module-level var declared more than once is unsupported (${name.text})`);
+        }
+        written = true;
+        again = symbol.declarations[0] !== name.parent;
+      }
       (function visit(node) {
         if (ts.isIdentifier(node) && node !== name && node.text === name.text && checker.getSymbolAtLocation(node) === symbol) {
           if (!direct && !(node.pos >= top.pos && node.end <= top.end)) {
@@ -1559,6 +1566,15 @@ function moduleVars(context) {
         }
         ts.forEachChild(node, visit);
       })(file);
+    }
+    // A later `var x = e` of the same module variable assigns it (`var x;` does nothing).
+    if (again) {
+      const [declaration] = declarationList.declarations;
+      list.push({ start: declarationList.parent.getStart(file), end: declaration.name.getStart(file), text: '' });
+      if (declaration.initializer) {
+        if (declaration.type) list.push({ start: declaration.name.end, end: declaration.type.end, text: '' });
+      } else list.push({ start: declaration.name.getStart(file), end: declaration.end, text: '' });
+      continue;
     }
     const constant = direct && !written && declarationList.declarations.every(declaration => declaration.initializer);
     if (!constant && direct && declarationList.declarations.some(declaration => !ts.isIdentifier(declaration.name))) {
@@ -1575,6 +1591,15 @@ function moduleVars(context) {
       moduleLetPatterns(context, statement);
     }
   }
+}
+
+// Whether every declaration of a module `var` is a plain name in a top-level `var` statement of
+// its own.
+function redeclaredModuleVar(symbol, file) {
+  return symbol.declarations.every(declaration => ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)
+    && declaration.parent.declarations.length === 1 && !(declaration.parent.flags & ts.NodeFlags.BlockScoped)
+    && ts.isVariableStatement(declaration.parent.parent) && declaration.parent.parent.parent === file
+    && !declaration.parent.parent.modifiers?.length);
 }
 
 // `let [a, b] = pair, c = 1;` in module code: `let a: A; let b: B; ([a, b] = pair); let c = 1;`,
