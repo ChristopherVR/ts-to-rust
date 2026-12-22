@@ -85,6 +85,28 @@ export function reversed(): string {
 test('writes after asserted reads match Node', t => compareStrings(t, ALGORITHMS,
   ['bubble', 'quicksort', 'table', 'counted', 'appended', 'board', 'shuffled', 'grid', 'reversed']));
 
+// A read a test showed is not \`undefined\` found a value, so its index is inside the array.
+const TESTED = `
+class Store {
+  items: string[] = ['a', 'b'];
+  scores: number[] = [1, 2];
+  set(i: number, x: string): boolean { if (this.items[i] === undefined) return false; this.items[i] = x; return true; }
+  bump(i: number): void { const s = this.scores[i]; if (s !== undefined) this.scores[i] = s + 1; }
+  zero(i: number): void { if (this.scores[i]) { this.scores[i] = 0; } }
+  keep(i: number): void { if (!this.items[i]) return; this.items[i] += '!'.length; }
+  named(i: number): void { if (this.items[i] === 'b' || i === 99) { return; } if (this.items[i] != null) this.items[i] = 'n'; }
+  show(): string { return this.items.join() + this.scores.join(); }
+}
+export function tested(): string {
+  const s = new Store();
+  const r = [s.set(0, 'z'), s.set(5, 'q'), s.set(-1, 'n'), s.set(0.5, 'h')];
+  s.bump(1); s.bump(7); s.zero(0); s.zero(3); s.named(0); s.named(1);
+  return r.join() + s.show();
+}
+`.replace("this.items[i] += '!'.length;", "this.items[i] = 'k';");
+
+test('writes after tested reads match Node', t => compareStrings(t, TESTED, ['tested']));
+
 const DENSE = 'class C { items: number[] = [1, 2, 3]; ';
 const PAST_END = /an element write whose index may be past the end|a write past the end of an array|a field that may have holes/u;
 
@@ -97,5 +119,8 @@ test('writes an assertion does not prove fail', t => rejects(t, [
   ['a read after a short circuit', DENSE + 'f(i: number, on: boolean): void { const x = on && this.items[i]! > 0; this.items[i] = x ? 1 : 0; } }', PAST_END],
   ['a read without an assertion', DENSE + 'f(i: number): void { const x = this.items[i] ?? 0; this.items[i] = x; } }', PAST_END],
   ['a read in a try block', DENSE + 'f(i: number): void { let x = 0; try { x = this.items[i]! - 1; } catch {} this.items[i] = x; } }', PAST_END],
+  ['a test that it may be undefined', DENSE + 'f(i: number): void { if (this.items[i] === undefined) { this.items[i] = 1; } } }', PAST_END],
+  ['a test against null only', DENSE + 'f(i: number): void { if (this.items[i] !== null) { this.items[i] = 1; } } }', PAST_END],
+  ['a test of another index', DENSE + 'f(i: number, j: number): void { if (this.items[j] !== undefined) { this.items[i] = 1; } } }', PAST_END],
   ['a read of another array', DENSE + 'other: number[] = [1]; f(i: number): void { const x = this.other[i]!; this.items[i] = x; } }', PAST_END],
 ]));

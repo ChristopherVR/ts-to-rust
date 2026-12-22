@@ -1695,6 +1695,10 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       // A destructuring target: every value on the right is read before any is stored.
       if (any([statement.expression.right], () => [statement])) return true;
     }
+    for (const guard of guards(access)) {
+      if (definedIn(guard.test, path, guard.negated).some(read => functionOf(read) === owner
+          && proves(read, [...guard.regions, ...between(read, access)]))) return true;
+    }
     for (let child = statement, at = statement.parent; at && child !== owner; child = at, at = at.parent) {
       const test = ts.isIfStatement(at) && (at.thenStatement === child || at.elseStatement === child) ? at.expression
         : ts.isWhileStatement(at) && at.statement === child ? at.expression
@@ -1709,6 +1713,44 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
       if (isFunction(at.parent ?? at)) break;
     }
     return false;
+  }
+  // The element reads a test shows are not `undefined` (with `negated`, a test that fails):
+  // `a[e] !== undefined`, `a[e]` truthy, `a[e] === 'x'`, or the same of a `const` holding it.
+  // A dense array finds a value only at an index inside it.
+  function definedIn(test, path, negated = false) {
+    test = strip(test);
+    if (ts.isPrefixUnaryExpression(test) && test.operator === K.ExclamationToken) return definedIn(test.operand, path, !negated);
+    if (ts.isBinaryExpression(test)) {
+      const kind = test.operatorToken.kind;
+      if (kind === (negated ? K.BarBarToken : K.AmpersandAmpersandToken)) {
+        return [...definedIn(test.left, path, negated), ...definedIn(test.right, path, negated)];
+      }
+      const equal = kind === K.EqualsEqualsEqualsToken || kind === K.EqualsEqualsToken;
+      if (!equal && kind !== K.ExclamationEqualsEqualsToken && kind !== K.ExclamationEqualsToken) return [];
+      const sides = [strip(test.left), strip(test.right)];
+      const empty = side => side.kind === K.NullKeyword || ts.isIdentifier(side) && side.text === 'undefined';
+      const value = side => ts.isLiteralExpression(side) || side.kind === K.TrueKeyword || side.kind === K.FalseKeyword;
+      return sides.flatMap((side, at) => {
+        const other = sides[1 - at];
+        // Not `undefined`, or equal to a value.
+        const strict = kind === K.EqualsEqualsEqualsToken || kind === K.ExclamationEqualsEqualsToken;
+        const shows = equal === negated ? empty(other) && !(strict && other.kind === K.NullKeyword) : value(other);
+        return shows ? elementRead(side, path) : [];
+      });
+    }
+    return negated ? [] : elementRead(test, path);
+  }
+  // The read of an element of the array that an expression is: `a[e]`, or a `const` made of it.
+  function elementRead(node, path) {
+    const element = access => {
+      access = strip(access);
+      return ts.isElementAccessExpression(access) && !access.questionDotToken && isPath(access.expression, path)
+        ? [access] : [];
+    };
+    const declaration = ts.isIdentifier(node) && declarationOf(node);
+    if (!declaration) return element(node);
+    return ts.isVariableDeclaration(declaration) && isConst(declaration) && ts.isIdentifier(declaration.name) && declaration.initializer
+      ? element(declaration.initializer) : [];
   }
   // `a[i]! += v` and `a[i]!++`: the assertion is of the element the write stores.
   function selfAsserted(access) {
