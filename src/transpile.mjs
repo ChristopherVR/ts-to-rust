@@ -14,6 +14,7 @@ import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { createLoadEffects } from './load-effects.mjs';
+import { createLoadPlan, findLoadEffect, literalInitializer, loadCode, LOAD, loadSetter } from './load-init.mjs';
 import { findLoadWrites } from './load-writes.mjs';
 import { jsonHost } from './json-modules.mjs';
 import { findEarlyUses } from './early-uses.mjs';
@@ -579,7 +580,28 @@ function typeOnlyModule(source, checker) {
 // field, ...) and name the kind of the value there. The program is lowered again with every
 // kind so named shared, to a fixpoint; a failure that names no kind (or one already shared)
 // stands. A program that needs no sharing is lowered once, exactly as without the analysis.
+// Module code runs at compile time, unless it does what only the compiled program can (see
+// src/load-init.mjs): then, or when compile-time evaluation cannot lower the program, the
+// modules run in the generated `init()`. A program whose lowering fails either way reports the
+// failure of the first.
 export function analyzeSource(source, program, project, options = {}) {
+  const state = {};
+  let original;
+  try {
+    return lowerToFixpoint(source, program, project, { ...options, state });
+  } catch (error) {
+    if (error === NEEDS_LOAD) return lowerToFixpoint(source, program, project, { ...options, runtimeLoad: true });
+    if (!state.loadCode) throw error;
+    original = error;
+  }
+  try {
+    return lowerToFixpoint(source, program, project, { ...options, runtimeLoad: true });
+  } catch {
+    throw original;
+  }
+}
+
+function lowerToFixpoint(source, program, project, options) {
   const shared = new Map();
   const reasonBindings = new Set();
   const indexedViews = new Set();
@@ -688,6 +710,8 @@ const DATA_REASONS = Symbol('data reasons');
 const HIDDEN_FIELDS = Symbol('hidden fields');
 // A primitive reason after a claimed Error read that assumed there were none.
 const PRIMITIVE_REASONS = Symbol('primitive reasons');
+// Module code with effects compile-time evaluation cannot reproduce: it runs in `init()`.
+const NEEDS_LOAD = Symbol('module code with load-time effects');
 
 // An ownership failure that sharing values of `kind` (a collection type) would resolve.
 function failShared(node, kind, message) {
@@ -810,7 +834,7 @@ function rememberTypes(checker, stale) {
   return remembering;
 }
 
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map() } = {},
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), runtimeLoad = false, state: loadState } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // A primitive (or undefined) thrown or rejected with in this lowering, and whether a claimed
   // Error read was lowered as a plain string before one was (see `claimedErrorRead`).
@@ -961,8 +985,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     comparator: (call, locals) => type => lowerCallback(call.arguments[0], locals, { element: type, result: 'f64', owner: 'sort' }) });
   const selectedMembers = new Map();
   const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups,
-    importGroupReads, staticModules, asyncStatements, valueImports, position } = discoverModules(source,
+    importGroupReads, staticModules, asyncStatements, valueImports, position, runOrder } = discoverModules(source,
     program, project, allowPackages, fail, compilePackages, units, interop, isHostModule);
+  // The load code run by `init()` (src/load-init.mjs), or undefined when it runs at compile time.
+  let load;
+  if (runtimeLoad) load = createLoadPlan({ modules, order: runOrder(), fail });
+  else if (findLoadEffect({ modules, checker, canonical, effects: createLoadEffects({ checker, modules, canonical }) })) throw NEEDS_LOAD;
+  if (loadState) loadState.loadCode = [...modules.keys()].some(module => loadCode(module).length);
   const namespaceAliases = new Map();
   // Namespaces passed to functions (src/namespace-values.mjs): parameters holding a module number.
   const namespaceValues = findNamespaceParameters({ checker, modules, source, namespaceImports, dynamicExportUses, canonical, fail });
@@ -4110,7 +4139,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     while (function_ && !ts.isFunctionLike(function_) && !(ts.isPropertyDeclaration(function_) && !isStaticMember(function_))) {
       function_ = function_.parent;
     }
-    if (!function_) fail(node, 'module initializers cannot read mutable module state');
+    if (!function_ && !load) fail(node, 'module initializers cannot read mutable module state');
     usedData.add(binding);
     const ir = { kind: 'load', target: { kind: 'static', name: binding.irName } };
     if (isCollection(binding.type) && !numericTyped(binding.type)) {
@@ -4338,6 +4367,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return [{ kind: 'expr', value: { kind: 'mutate', target, op, args: lowered } }];
   }
 
+  // Whether a name in an initializer is a scalar constant known at compile time (`load`).
+  function staticName(node) {
+    const binding = symbols.get(canonical(checker.getSymbolAtLocation(node)));
+    return Boolean(binding && !binding.data && !binding.state && !binding.regex && !binding.pattern);
+  }
+  // A module constant whose value the load computes (see src/load-init.mjs): module data that
+  // `init()` assigns where its declaration stands.
+  function loadedBinding(nameNode, declaration, module, index, publicBinding) {
+    const checked = checker.getTypeAtLocation(nameNode);
+    let type = ownedType(checked);
+    // A function a factory made is called as module state holding a function is.
+    if (type && hasFn(type) && ts.isVariableDeclaration(declaration) && nameNode === declaration.name) {
+      const binding = stateBinding(declaration, module, index, publicBinding);
+      binding.deferred = true;
+      load.defer(declaration, binding);
+      return binding;
+    }
+    if (!type || ['bytes', 'dataview'].includes(type) || type === 'void' || hasFn(type)) {
+      fail(declaration, 'unsupported module constant type: ' + unsupportedType(checked));
+    }
+    type = holes.fieldType(declaration) ?? type;
+    const name = moduleBindingName(nameNode);
+    const binding = { declaration, name, module, exported: publicBinding, data: true, deferred: true, type,
+      irName: module === source ? name : joinName('__tsr_m' + moduleIndexOf(module), name) };
+    load.defer(nameNode === declaration.name ? declaration : nameNode, binding);
+    return binding;
+  }
+
   // Mutable module state: a module-level `let`, or a typed array constant that functions write
   // into. It lowers to a static cell; each read copies a scalar (or one element) out under a
   // brief lock and each write stores under one, with every operand evaluated first, so no lock is
@@ -4419,7 +4476,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function stateCollection(declaration) {
     const initializer = declaration.initializer && stripAssertions(declaration.initializer);
     if (!initializer || !(ts.isArrayLiteralExpression(initializer) || ts.isObjectLiteralExpression(initializer)
-        || isCollectionConstructor(initializer))) return false;
+        || isCollectionConstructor(initializer)
+        // What a call of the load makes is a new collection (or else shared).
+        || load && (ts.isCallExpression(initializer) || ts.isNewExpression(initializer)))) return false;
     const type = ownedType(checker.getTypeAtLocation(declaration.name));
     return Boolean(type && (elementOf(type) || mapOf(type) || setOf(type) || dictOf(type)) && !hasFn(type));
   }
@@ -5200,6 +5259,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // function named `default`. Any other expression is evaluated once, as the module loads, into
   // an unnamed constant: it lowers as a module constant named `default` (its declaration stands
   // in for a `const default = <expression>` that JavaScript cannot spell).
+  const moduleIndexOf = module => modules.get(module);
   function declareDefaultExpression(statement, module, index, root) {
     const expression = stripParens(statement.expression);
     if (ts.isIdentifier(expression)) {
@@ -5226,7 +5286,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       getSourceFile: () => module, getStart: () => statement.getStart() };
     const binding = { declaration, name: 'default', module, exported: root };
     const initializer = statement.expression;
-    if (isRegexLiteral(stripAssertions(initializer))) {
+    if (load && !literalInitializer(initializer, staticName) && !isRegexLiteral(stripAssertions(initializer))
+        && !isEncoder(initializer) && !isDecoder(initializer)) {
+      const type = ownedType(checker.getTypeAtLocation(initializer));
+      if (!type || ['bytes', 'dataview', 'void'].includes(type) || hasFn(type)) {
+        fail(statement, 'unsupported module constant type: ' + unsupportedType(checker.getTypeAtLocation(initializer)));
+      }
+      Object.assign(binding, { data: true, deferred: true, type, irName: root ? 'default' : joinName('__tsr_m' + index, 'default') });
+      load.defer(statement, binding);
+    } else if (isRegexLiteral(stripAssertions(initializer))) {
       fail(statement, 'a regular expression as the default export is unsupported; declare it as a const');
     } else if (isEncoder(initializer) || isDecoder(initializer)) {
       fail(statement, 'TextEncoder and TextDecoder objects must remain private');
@@ -5498,7 +5566,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
       ts.forEachChild(node, child => scan(child, inFunction || ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node)));
-    })(module, false);
+    // Code run by `init()` changes state as a function does.
+    })(module, Boolean(load));
   }
   findSharedRecords();
 
@@ -5649,6 +5718,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         topLevelCode.push(statement);
         continue;
       }
+      if (load && (ts.isExpressionStatement(statement) || ts.isForStatement(statement) || ts.isForOfStatement(statement)
+          || ts.isForInStatement(statement) || ts.isWhileStatement(statement) || ts.isDoStatement(statement)
+          || ts.isIfStatement(statement) || ts.isBlock(statement) || ts.isSwitchStatement(statement)
+          || ts.isTryStatement(statement) || ts.isThrowStatement(statement) || ts.isLabeledStatement(statement))) {
+        if (asyncStatements.has(statement)) fail(statement, 'top-level await in a program whose modules run in init() is unsupported');
+        continue;
+      }
       if (ts.isVariableStatement(statement)) {
         const hasExport = ensureModifiers(statement, [K.ExportKeyword]);
         const exported = hasExport && root;
@@ -5657,6 +5733,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // `const name = await value;` (top-level await): computed when the modules load at
         // compile time, as top-level code is (see src/const-eval.mjs).
         if (asyncStatements.has(statement)) {
+          if (load) fail(statement, 'top-level await in a program whose modules run in init() is unsupported');
           if (state) fail(statement, 'top-level await cannot initialize mutable module state');
           topLevelCode.push(statement);
         }
@@ -5677,6 +5754,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             for (const id of ids) {
               const name = moduleBindingName(id);
               const publicId = exported || root && exportedBinding === checker.getSymbolAtLocation(id);
+              if (load && !literalInitializer(declaration.initializer, staticName)) {
+                const binding = loadedBinding(id, declaration, module, index, publicId);
+                binding.bindingName = id;
+                declare(id, binding, symbols);
+                constants.set(id, binding);
+                continue;
+              }
               const binding = { declaration, bindingName: id, name, module, exported: publicId };
               const type = ownedType(checker.getTypeAtLocation(id));
               if (type && !['f64', 'bool', 'text', 'bigint'].includes(type)) {
@@ -5700,6 +5784,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               continue;
             }
           }
+          // In a program whose modules run in `init()`, whether the load assigns this binding.
+          const deferred = load && !literalInitializer(declaration.initializer, staticName);
           // `const registry = new Registry()`: one object, held like module state. A constant
           // holding a shared handle is data: the handle never changes, and changes of the
           // collection go through it.
@@ -5708,6 +5794,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               && (isTypedConstructor(stripAssertions(declaration.initializer)) || stateCollection(declaration))
               && !sharedCollectionOf(ownedType(checker.getTypeAtLocation(declaration.name)))) {
             const binding = stateBinding(declaration, module, index, publicBinding, hasExport);
+            if (deferred || load && !declaration.initializer && !definedOf(binding.type)) {
+              binding.deferred = true;
+              if (!declaration.initializer && !definedOf(binding.type)) binding.awaitsSet = true;
+              load.defer(declaration, binding);
+            }
             declare(declaration.name, binding, symbols);
             constants.set(declaration, binding);
             continue;
@@ -5750,6 +5841,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const namedBinding = named && ts.isIdentifier(named) && symbols.get(checker.getSymbolAtLocation(named));
           if (namedBinding?.state && handleOf(namedBinding.type ?? '') && namedBinding.declaration.parent.flags & ts.NodeFlags.Const) {
             const binding = stateBinding(declaration, module, index, publicBinding, hasExport);
+            if (load) {
+              binding.deferred = true;
+              load.defer(declaration, binding);
+            }
+            declare(declaration.name, binding, symbols);
+            constants.set(declaration, binding);
+            continue;
+          }
+          if (deferred && !decoder && !isRegexLiteral(stripAssertions(declaration.initializer))
+              && !isRegexConstructor(stripAssertions(declaration.initializer))) {
+            const binding = loadedBinding(declaration.name, declaration, module, index, publicBinding);
             declare(declaration.name, binding, symbols);
             constants.set(declaration, binding);
             continue;
@@ -5824,7 +5926,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // compile-time evaluation of the modules leaves (`loadValues`, see src/load-effects.mjs).
   const loadValues = new Map();
   let loadChange;
-  {
+  if (!load) {
     const written = findLoadWrites({ modules, checker });
     const loadWrites = new Map([...written.changed, ...written.initializers]);
     const need = (declaration, required) => {
@@ -5919,7 +6021,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The same for a collection the program shares: a handle to it is the same whenever it is made,
   // but an initializer that reads what it holds (or changes it) would see later changes. One that
   // makes a value holding no other collection or object takes what Node.js computes as it loads.
-  if (sharedCollections.size) {
+  if (sharedCollections.size && !load) {
     const reads = node => {
       const parent = node.parent;
       if (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isAsExpression(parent)
@@ -6184,6 +6286,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // the program goes on after such a use, module data takes the values the loading leaves.
   let loadsEarly = false;
   const earlyUses = findEarlyUses({ modules: modules.keys(), checker, position });
+  if (load && earlyUses.size) {
+    const [{ node }] = earlyUses.values();
+    fail(node, 'code that runs while the modules load may use this binding before its declaration has run; declare it before that code');
+  }
   if (earlyUses.size) {
     evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
     const loaded = evaluateModules.earlyUses();
@@ -26336,11 +26442,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // It runs as the class is defined, while the modules load: at compile time, like
         // top-level code filling module data, and the class's static fields take the values it
         // leaves (see `emitStatic`).
-        if (!fillsModuleData(member.body, info.node)) {
+        if (!load && !fillsModuleData(member.body, info.node)) {
           fail(member, 'a static initialization block may only use module classes, constants and functions, and change its own locals, module data and static fields');
         }
         (info.staticBlocks ??= []).push(member);
-        topLevelCode.push(member);
+        if (!load) topLevelCode.push(member);
         continue;
       }
       for (const modifier of member.modifiers ?? []) {
@@ -29276,6 +29382,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function emitStatic(field) {
     const initializer = field.decl.initializer;
+    // A static field whose value the load computes, where its class stands.
+    if (load && (field.class.staticBlocks?.length || !literalInitializer(initializer, staticName))) {
+      load.defer(field.decl, { irName: field.irName, type: field.type });
+      emitted.push({ kind: 'static', name: field.irName, type: field.type, exported: Boolean(field.class.exported),
+        deferred: true, value: { kind: 'undefined', type: field.type } });
+      return;
+    }
     let value;
     const [block] = field.class.staticBlocks ?? [];
     if (block) {
@@ -29575,6 +29688,103 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     emitted.push({ kind: 'constant', name, type: binding.type, exported: Boolean(exported),
       value: binding.type === 'text' ? { kind: 'textliteral', units: binding.units }
         : numberIr(binding.type, binding.value) });
+  }
+  // The public name of the function running the load: `init`, unless the program uses it.
+  function loadName() {
+    const used = new Set([...emitted.map(item => item.name), ...exposed]);
+    return ['init', 'init_modules', 'init_program', '__tsr_init'].find(name => !used.has(name));
+  }
+  // `__tsr_load`: the code `init()` runs, in Node.js's evaluation order (src/load-init.mjs).
+  function emitLoad() {
+    const set = (binding, value) => {
+      if (binding.declaration) usedData.add(binding);
+      return { kind: 'expr', value: { kind: 'call', name: loadSetter(binding.irName), args: [value] } };
+    };
+    const block = statements => statements.length > 1 ? [{ kind: 'if', test: TRUE, yes: statements }] : statements;
+    // The initializer of a binding the load assigns: its preludes, then the value set.
+    const assign = (binding, initializer) => {
+      currentFunction = initializer;
+      const locals = new Map();
+      const settled = settleLogical(initializer, locals);
+      const value = coerce(expression(initializer, locals), binding.type, initializer);
+      return block([...settled, set(binding, value)]);
+    };
+    // State declared without a value, whose type has no `undefined`: a top-level assignment
+    // gives it its first one.
+    const unset = new Set([...load.deferred.values()].filter(binding => binding.awaitsSet));
+    const checkUnset = node => {
+      if (!unset.size) return;
+      (function scan(child) {
+        if (ts.isFunctionLike(child)) return;
+        if (ts.isIdentifier(child) && unset.has(symbols.get(targetSymbol(child)))) {
+          fail(child, 'the first top-level use of a module let without a value whose type excludes undefined must assign it (name = value;)');
+        }
+        ts.forEachChild(child, scan);
+      })(node);
+    };
+    const body = load.body({
+      diverges: statements => statements.some(divergesIr),
+      statement(node) {
+        const assignment = ts.isExpressionStatement(node) && stripParens(node.expression);
+        if (assignment && ts.isBinaryExpression(assignment) && assignment.operatorToken.kind === K.EqualsToken
+            && ts.isIdentifier(assignment.left)) {
+          const binding = symbols.get(targetSymbol(assignment.left));
+          if (binding && unset.has(binding)) {
+            checkUnset(assignment.right);
+            unset.delete(binding);
+            return assign(binding, assignment.right);
+          }
+        }
+        checkUnset(node);
+        currentFunction = node;
+        return block(lowerList([node], new Map(), 'void', false));
+      },
+      declaration(declaration) {
+        if (declaration.initializer) checkUnset(declaration.initializer);
+        if (ts.isIdentifier(declaration.name)) {
+          const binding = load.deferred.get(declaration);
+          return binding && !binding.awaitsSet ? assign(binding, declaration.initializer) : [];
+        }
+        const names = [];
+        (function collect(pattern) {
+          if (ts.isIdentifier(pattern)) return void names.push(pattern);
+          for (const element of pattern.elements) if (!ts.isOmittedExpression(element)) collect(element.name);
+        })(declaration.name);
+        if (!names.some(name => load.deferred.has(name))) return [];
+        currentFunction = declaration;
+        const locals = new Map();
+        const input = expression(declaration.initializer, locals);
+        const temp = '__tsr_loaded' + forOfEntries++;
+        const statements = [{ kind: 'let', name: temp, type: input.type, mutable: false, value: input.ir }];
+        statements.push(...destructure(declaration.name, { type: input.type, ir: { kind: 'variable', name: temp } }, undefined, locals));
+        for (const name of names) {
+          const binding = load.deferred.get(name);
+          if (binding) statements.push(set(binding, coerce(expression(name, locals), binding.type, name)));
+        }
+        return block(statements);
+      },
+      member(node, member) {
+        if (ts.isClassStaticBlockDeclaration(member)) {
+          checkUnset(member.body);
+          currentFunction = member;
+          return block(lowerList(member.body.statements, new Map(), 'void', false));
+        }
+        const field = load.deferred.get(member);
+        if (!field) return [];
+        if (member.initializer) return assign(field, member.initializer);
+        if (!definedOf(field.type)) fail(member, 'a static field needs an initializer');
+        return [set(field, { kind: 'undefined', type: field.type })];
+      },
+      exportDefault(statement) {
+        const binding = load.deferred.get(statement);
+        return binding ? assign(binding, statement.expression) : [];
+      },
+    });
+    if (unset.size) {
+      const [binding] = unset;
+      fail(binding.declaration, 'a module let without a value whose type excludes undefined must be assigned by a top-level statement (name = value;)');
+    }
+    emitFunction(LOAD, [], 'void', body);
   }
   function emitFunction(name, params, result, body, exported = false) {
     if (exported) exposed.add(name);
@@ -30162,6 +30372,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return undefined;
   }
 
+  if (load) emitLoad();
   currentFunction = undefined;
   emitNamespaceJson();
   // Data constants: those exported from the entry or read by emitted code, transitively.
@@ -30173,6 +30384,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       emittedData.add(binding);
       changed = true;
       currentFunction = binding.declaration;
+      if (binding.deferred) {
+        if (binding.exported) exposed.add(binding.irName);
+        emitted.push({ kind: binding.state ? 'static' : 'constant', name: binding.irName, type: binding.type,
+          exported: Boolean(binding.exported), deferred: true, value: { kind: 'undefined', type: binding.type } });
+        continue;
+      }
       if (binding.state) {
         const value = binding.declaration.initializer || topLevelCode.length || loadValues.has(binding.declaration)
           ? dataValue(binding) : { kind: 'undefined', type: binding.type };
@@ -30188,7 +30405,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   checkEarlyUses();
   // A module that only declares and exports types has no run-time part: TypeScript erases it,
   // so it compiles to an empty Rust module. Any other module must export something supported.
-  if (!exposed.size && !typeOnlyModule(source, checker)) fail(source, 'input must contain at least one supported export; refusing empty output');
+  if (!exposed.size && !load && !typeOnlyModule(source, checker)) fail(source, 'input must contain at least one supported export; refusing empty output');
   for (let changed = true; changed;) {
     changed = false;
     for (const { declaration, index, forward } of escapingChecks) {
@@ -30320,11 +30537,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Every program checks its writes past the end of arrays (src/holes.mjs), with or without
   // functions taking parameters.
   holes.prepare();
+  // Every export runs the load first; an async one's wrapper does (see the emitter).
+  if (load) {
+    for (const item of emitted) {
+      if (item.kind === 'function' && item.exported && !item.result.startsWith('promise<')) {
+        item.body.unshift({ kind: 'expr', value: { kind: 'call', name: LOAD, args: [] } });
+      }
+    }
+  }
   const ir = { version: 1, records, regexes: regexPrograms, classes: [...classIr, ...sharedClassIr(), ...disposableStackClassIr()], items: emitted,
     ...(dataReasons ? { datareasons: true } : {}),
     ...(jsonTable.length ? { json: jsonTable } : {}),
     ...(inspectTable.length ? { inspect: inspectTable } : {}),
-    ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size ? { typeonly: true } : {}),
+    ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size && !load ? { typeonly: true } : {}),
+    ...(load ? { load: loadName() } : {}),
     ...(isCommonJsEntry(source, program.getCompilerOptions()) ? { commonjs: true } : {}),
     ...(environment.length ? { environment } : {}),
     ...(entryNamespaces.length ? { namespaces: { variants: namespaceVariants(), exports: entryNamespaces } } : {}),

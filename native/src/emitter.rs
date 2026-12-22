@@ -8,6 +8,7 @@ mod errors;
 mod generators;
 pub(crate) mod host;
 mod inspect;
+mod load;
 mod integers;
 pub(crate) mod interop;
 mod json;
@@ -196,6 +197,10 @@ pub(crate) struct Emitter<'m> {
     regexes: &'m [crate::ir::RegexProgram],
     /// See `Module::commonjs`.
     commonjs: bool,
+    /// See `Module::load`.
+    load: Option<&'m str>,
+    /// The bindings the load assigns (see `emitter/load.rs`).
+    deferred: HashMap<&'m str, (Scalar, bool)>,
     data_reasons: bool,
     /// See `Module::environment`.
     environment: &'m [crate::ir::EnvironmentAssumption],
@@ -420,7 +425,7 @@ impl<'m> Emitter<'m> {
                 pending.push(target);
             }
         }
-        if !has_exports && !(module.typeonly && module.items.is_empty()) {
+        if !has_exports && module.load.is_none() && !(module.typeonly && module.items.is_empty()) {
             return invalid("module has no exported item");
         }
         let (classes, class_order) = Self::classes(module, &globals)?;
@@ -438,6 +443,14 @@ impl<'m> Emitter<'m> {
             }
             used_names.insert(emitted.clone());
             emitted_globals.insert(name.as_str(), emitted);
+        }
+        // Calls of the load call `init`.
+        if let Some(public) = &module.load {
+            identifier(public)?;
+            if !used_names.insert(public.clone()) {
+                return invalid(format!("module binding conflicts with {public}"));
+            }
+            emitted_globals.insert(load::LOAD, public.clone());
         }
         let promise_state =
             promises::exported_promises(module, &mut emitted_globals, &mut used_names);
@@ -559,6 +572,8 @@ impl<'m> Emitter<'m> {
             dict_helper: false,
             regexes: &module.regexes,
             commonjs: module.commonjs,
+            load: module.load.as_deref(),
+            deferred: load::deferred_bindings(module),
             data_reasons: module.datareasons || module.interop.is_some(),
             environment: &module.environment,
             icu: &module.icu,
@@ -865,11 +880,15 @@ impl<'m> Emitter<'m> {
             .expect("writing to a String cannot fail");
         }
         // The interop runtime shares the event loop's job queue (and runs timers on it).
-        if emitter.output.borrow().contains("self::__tsr_async::")
+        let event_loop = emitter.output.borrow().contains("self::__tsr_async::")
             || host_runtimes.contains("super::__tsr_async::")
             || uses_agen
-            || emitter.interop.is_some()
-        {
+            || emitter.interop.is_some();
+        if let Some(public) = emitter.load {
+            let init = emitter.load_runtime(public, event_loop);
+            emitter.output.borrow_mut().push_str(&init);
+        }
+        if event_loop {
             if emitter.uses_global_name("__tsr_async") {
                 return invalid("module binding conflicts with the promise runtime");
             }
@@ -1335,7 +1354,20 @@ impl<'m> Emitter<'m> {
                 name,
                 ty,
                 exported,
+                deferred: true,
+                ..
+            } => {
+                self.check_type(*ty, &mut Vec::new())?;
+                self.loaded_item(name, *ty, false, *exported);
+                self.export_alias(name, *exported);
+                return Ok(());
+            }
+            Item::Constant {
+                name,
+                ty,
+                exported,
                 value,
+                ..
             } => {
                 let emitted = &self.emitted_globals[name.as_str()];
                 if !*exported
@@ -1359,7 +1391,8 @@ impl<'m> Emitter<'m> {
                     self.export_alias(name, *exported);
                     return Ok(());
                 }
-                if is_data(*ty) {
+                let loaded = matches!(value, Expr::Variable { name } if self.loaded_constant(name));
+                if is_data(*ty) || loaded {
                     self.check_type(*ty, &mut Vec::new())?;
                     if let Expr::Variable { name: original } = value
                         && let Some(Global::Constant(original_ty)) =
@@ -1449,7 +1482,18 @@ impl<'m> Emitter<'m> {
                 name,
                 ty,
                 exported,
+                deferred: true,
+                ..
+            } => {
+                self.check_type(*ty, &mut Vec::new())?;
+                self.loaded_item(name, *ty, true, *exported);
+            }
+            Item::Static {
+                name,
+                ty,
+                exported,
                 value,
+                ..
             } => self.static_item(name, *ty, *exported, value, &scope)?,
             Item::Function {
                 name,
@@ -1700,7 +1744,11 @@ impl<'m> Emitter<'m> {
                 } else {
                     format!(" -> {result_type}")
                 };
-                let emitted = &self.emitted_globals[name.as_str()];
+                let emitted = if self.load.is_some() && name == load::LOAD {
+                    load::BODY
+                } else {
+                    &self.emitted_globals[name.as_str()]
+                };
                 let header = self.output.borrow_mut().len();
                 writeln!(
                     self.output.borrow_mut(),
@@ -6938,7 +6986,14 @@ impl<'m> Emitter<'m> {
                 let Some((place, ty)) = self.place(expression, scope)? else {
                     return invalid("expected module data");
                 };
-                Ok((format!("::std::sync::LazyLock::force(&{place})"), ty))
+                Ok((
+                    if matches!(expression, Expr::Variable { name } if self.loaded_constant(name)) {
+                        format!("::core::ops::Deref::deref(&{place})")
+                    } else {
+                        format!("::std::sync::LazyLock::force(&{place})")
+                    },
+                    ty,
+                ))
             }
         }
     }
@@ -7554,7 +7609,12 @@ impl<'m> Emitter<'m> {
                 Some(Global::Constant(Scalar::Text))
             )
         {
-            return Ok(self.emitted_name(name, scope).to_owned());
+            let emitted = self.emitted_name(name, scope);
+            return Ok(if self.loaded_constant(name) {
+                format!("{emitted}.as_slice()")
+            } else {
+                emitted.to_owned()
+            });
         }
         if let Some((place, Scalar::Text)) = self.place(expression, scope)? {
             return Ok(format!("{place}.as_slice()"));
@@ -7860,7 +7920,9 @@ impl<'m> Emitter<'m> {
                 // A parameter the body reassigns is read once, into the local that replaces it.
                 let rebound = name.starts_with("__tsr_in_")
                     && scope.get(name).is_some_and(|local| !local.borrowed);
-                let global_data = scope.get(name).is_none() && is_data(ty) && !ty.is_owned();
+                let global_data = scope.get(name).is_none()
+                    && (is_data(ty) && !ty.is_owned()
+                        || matches!(ty, Scalar::F64 | Scalar::Bool) && self.loaded_constant(name));
                 let name = self.emitted_name(name, scope);
                 let value = if global_text {
                     format!("{name}.to_vec()")
@@ -11008,6 +11070,9 @@ impl<'m> Emitter<'m> {
             Expr::Call { name, args } => {
                 if scope.get(name).is_some() {
                     return invalid(format!("local binding is not callable: {name}"));
+                }
+                if let Some(rendered) = self.load_setter(name, args, scope) {
+                    return rendered;
                 }
                 let Some(Global::Function { params, result }) = self.globals.get(name.as_str())
                 else {

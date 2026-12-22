@@ -106,7 +106,8 @@ export function createLoadEffects({ checker, modules, canonical }) {
 
   // What running `root` may reach: `references` (declaration -> 'write', 'maybe', 'call',
   // 'read' or 'copy') and `asynchronous`, the first async function it may run.
-  function reach(root) {
+  // `inspect`, if given, sees every node the walk visits.
+  function reach(root, inspect) {
     const references = new Map();
     const seen = new Set();
     let asynchronous;
@@ -187,6 +188,7 @@ export function createLoadEffects({ checker, modules, canonical }) {
       if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return;
       if (top && node !== root && ts.isFunctionLike(node) && !underCall(node, root)) return;
       if (!top && ts.isFunctionLike(node) && isAsync(node)) asynchronous ??= node;
+      inspect?.(node);
       if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) {
         const parent = node.parent;
         const symbol = parent && ts.isShorthandPropertyAssignment(parent) && parent.name === node

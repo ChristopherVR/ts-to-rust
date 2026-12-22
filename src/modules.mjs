@@ -459,6 +459,25 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   // a binding of a module evaluated before this one is initialized, and so is every function
   // declaration (hoisted); any other read would throw a TDZ ReferenceError as the module loads.
   let evaluated;
+  // The modules in the order Node.js runs their code: each after the modules it requests, in
+  // source order.
+  function runOrder() {
+    const order = [];
+    const seen = new Set();
+    (function evaluate(module) {
+      if (seen.has(module)) return;
+      seen.add(module);
+      for (const statement of module.statements) {
+        const specifier = ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement) ? statement.moduleSpecifier
+          : ts.isImportEqualsDeclaration(statement) && ts.isExternalModuleReference(statement.moduleReference)
+            ? statement.moduleReference.expression : undefined;
+        const target = specifier && (ts.isImportEqualsDeclaration(statement) || requested(statement)) && dependencies.get(specifier);
+        if (target) evaluate(target);
+      }
+      order.push(module);
+    })(source);
+    return order;
+  }
   function evaluationOrder() {
     if (evaluated !== undefined) return evaluated;
     evaluated = null;
@@ -852,7 +871,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   for (const [module, members] of component) checkCycle(module, members);
   if (dynamicImports.size) timeDynamicImports();
   return { numbers, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups, importGroupReads,
-    staticModules, asyncStatements, valueImports, position: evaluationOrder() ?? undefined };
+    staticModules, asyncStatements, valueImports, position: evaluationOrder() ?? undefined, runOrder };
 
   // How the program uses what `await import('...')` gives: a namespace whose members it reads
   // (`const m = await import(...)`, then `m.name`), names it destructures, one member it reads
