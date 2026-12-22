@@ -96,3 +96,24 @@ export function walked(): string {
   return [...walk(tree)].join() + ' ' + head + next + ' ' + start + [...it].join();
 }
 `));
+
+test('Array.from maps an iterable object into an array the program shares', t => matchesNode(t, `
+class LinkedList<T> {
+  private items: T[] = [];
+  add(item: T): this { this.items.push(item); return this; }
+  [Symbol.iterator](): IterableIterator<T> {
+    let index = 0;
+    const items = this.items;
+    return {
+      next(): IteratorResult<T, undefined> {
+        return index < items.length ? { value: items[index++]!, done: false } : { value: undefined, done: true };
+      },
+      [Symbol.iterator]() { return this; },
+    };
+  }
+}
+export function run(): string {
+  const list = new LinkedList<string>().add('a').add('b');
+  return Array.from(list, s => s.toUpperCase()).join();
+}
+`));

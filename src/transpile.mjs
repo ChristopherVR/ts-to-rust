@@ -12629,7 +12629,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const collectionCall = ts.isCallExpression(sourceNode) && ts.isPropertyAccessExpression(sourceNode.expression)
           && ['keys', 'values', 'entries'].includes(sourceNode.expression.name.text) && collectionType(sourceNode.expression.expression);
         const sourceType = collectionCall ? collectionCall : valueType(typeAt(node.arguments[0]));
-        const type = valueType(checker.getTypeAtLocation(node));
+        const type = unshared(valueType(checker.getTypeAtLocation(node)));
         if (!elementOf(type)) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
         if (classOf(sourceType) || yieldedOf(sourceType) || sourceType === 'host<urlsearchparams>') {
           const input = expression(sourceNode, locals);
