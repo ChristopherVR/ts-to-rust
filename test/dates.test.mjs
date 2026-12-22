@@ -930,7 +930,6 @@ test('Date operations requiring other locales or options fail at conversion', as
     ['SystemV zone', 'export function f(d: Date): string { return d.toLocaleString("en-GB", { timeZone: "SystemV/PST8" }); }', /SystemV|Invalid Date locale options/u],
     ['generic zone name', 'export function f(d: Date): string { return d.toLocaleString("en-US", { timeZone: "Europe/Paris", timeZoneName: "shortGeneric" }); }', /time zone names require/u],
     ['local zone name', 'export function f(d: Date): string { return d.toLocaleTimeString("en-US", { timeStyle: "long" }); }', /time zone names require/u],
-    ['ISO 8601 calendar', 'export function f(d: Date): string { return d.toLocaleString("ja-JP", { calendar: "iso8601" }); }', /Unsupported Date calendar/u],
     ['invalid month', 'export function f(d: Date): string { return d.toLocaleString("en-US", { month: "bad" as "long" }); }', /Invalid Date locale options/u],
     ['invalid period', 'export function f(d: Date): string { return d.toLocaleString("en", { dayPeriod: "bad" as "long" }); }', /Invalid Date locale options/u],
     ['invalid precision', 'export function f(d: Date): string { return d.toLocaleString("en-US", { fractionalSecondDigits: 4 as 3 }); }', /Invalid Date locale options/u],
@@ -1243,4 +1242,20 @@ export function choice(): string {
   return out.join('\\n');
 }
 `, [{ TZ: 'Australia/Brisbane' }, { TZ: 'America/St_Johns' }]);
+});
+
+test('the iso8601 calendar matches Node', async t => {
+  await matchesNodeIn(t, `
+export function main(): string {
+  const out: string[] = [];
+  for (const t of [-8.64e15, -62198755200000, -14831769600000, -12219292800000, -1, 0, Date.UTC(2024, 8, 3, 13, 4, 5), 8.64e15]) {
+    const d = new Date(t);
+    out.push(d.toLocaleString('en-US', { calendar: 'iso8601', timeZone: 'UTC' }));
+    out.push(d.toLocaleDateString('ja-JP', { calendar: 'iso8601', timeZone: 'UTC', dateStyle: 'full' }));
+    out.push(d.toLocaleDateString('de', { calendar: 'iso8601', timeZone: 'Europe/Paris', dateStyle: 'medium' }));
+    out.push(d.toLocaleDateString('sv-SE', { calendar: 'iso8601', timeZone: 'UTC' }));
+  }
+  return out.join('\\n');
+}
+`, [{ TZ: 'UTC' }]);
 });

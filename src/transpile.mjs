@@ -16607,7 +16607,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (format.format(sample) !== expected) fail(node, 'Unsupported Date locale options');
     const resolved = format.resolvedOptions();
     const rule = calendarRules.get(resolved.calendar);
-    if (resolved.calendar !== 'gregory' && !rule) {
+    if (resolved.calendar !== 'gregory' && resolved.calendar !== 'iso8601' && !rule) {
       fail(node, 'Unsupported Date calendar: ' + resolved.calendar);
     }
     // Ask ICU for the ten glyphs instead of assuming a contiguous code point
