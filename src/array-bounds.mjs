@@ -1714,5 +1714,23 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     return Boolean(atMost(right));
   }
 
-  return { within, shortens, isIndex };
+  // Whether an element read `a[i]` is of an element the array has: the index is shown inside it
+  // as for a write (but strictly), and nothing between the guard and the read shortens it.
+  function reads(access) {
+    const path = pathOf(access.expression);
+    if (!path) return false;
+    const index = strip(access.argumentExpression);
+    const constant = isInteger(literal(index)) ? literal(index) : returnedLiteral(index);
+    if (constant !== undefined && constant >= 0) {
+      const made = madeLength(path, access);
+      if (made?.count !== undefined && !made.from && constant < made.count) return true;
+      if (constant < lengthBefore(access, path) && steady([], path)) return true;
+    }
+    const regions = inside(index, path, access, true);
+    if (regions && steady(regions, path)) return true;
+    const end = fromEnd(index, path, access) ?? ring(index, path, access);
+    return Boolean(end) && steady([...end, access.argumentExpression], path);
+  }
+
+  return { within, shortens, isIndex, reads };
 }

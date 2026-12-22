@@ -1189,6 +1189,10 @@ impl<'a> Effects<'a> {
                 }
                 self.expression(value);
             }
+            Expr::ErrorSet { error, value, .. } => {
+                self.expression(error);
+                self.expression(value);
+            }
             Expr::ArrayLength { input }
                 if self.skip_subscripts && matches!(&**input, Expr::Variable { .. }) => {}
             Expr::Group { value }

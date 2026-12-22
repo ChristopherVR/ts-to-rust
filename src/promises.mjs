@@ -617,6 +617,9 @@ export function createPromiseLowering(ctx) {
     if (built) return built;
     const type = ctx.valueType(ctx.typeAt(bare));
     if (type === 'error') return ctx.expression(bare, locals).ir;
+    // `Error | undefined` (or `| null`) given where a reason is: the Error, or the empty value.
+    const optional = ctx.optionalError(bare, locals);
+    if (optional) return optional;
     if (['text', 'f64', 'bool', 'bigint', 'symbol'].includes(type)) {
       return primitiveReason(type, ctx.expression(bare, locals).ir);
     }

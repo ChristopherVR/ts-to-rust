@@ -24,6 +24,7 @@
 // say (`unknown`, `any`, an interface).
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { prototypeReset } from './error-constructors.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -217,7 +218,10 @@ export function createCatchReach({ checker, program, isDefaultLibrary }) {
     const visit = node => {
       if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return;
       if (ts.isIdentifier(node) && OPAQUE_NAMES.has(node.text)) opaque = true;
-      if (ts.isPropertyAccessExpression(node) && OPAQUE_NAMES.has(node.name.text)) opaque = true;
+      // A constructor's `Object.setPrototypeOf(this, C.prototype)` keeps the object's members (a
+      // call that would not fails at conversion).
+      if (ts.isPropertyAccessExpression(node) && OPAQUE_NAMES.has(node.name.text)
+          && !(ts.isCallExpression(node.parent) && prototypeReset(node.parent.parent))) opaque = true;
       if (ts.isClassLike(node)) {
         const base = node.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
         const target = base && classDeclaration(base.expression);
