@@ -399,3 +399,17 @@ export async function main(): Promise<string> {
   return names.join() + first;
 }
 `, 'main'));
+
+test('destructuring with rest and defaults in module code that runs at load', t => loadMatches(t, {
+  'entry.ts': `const merged = { host: 'h', port: 1, debug: true, name: 'n' };
+    const { debug, name, ...connection } = merged;
+    const [primary = 'none', ...others] = ['a', 'b', 'c'];
+    const [x, y] = [1, 2];
+    const sum = x + y;
+    const { a, ...tail } = { a: 1, b: [1, 2], c: 'c' };
+    const [{ n }, { m }] = [{ n: 3 }, { m: 5 }];
+    console.log('starting', name, debug, connection, others, sum, tail, n, m);
+    export function run(): string {
+      return JSON.stringify(connection) + String(debug) + primary + others.join() + sum + JSON.stringify(tail) + a + n + m;
+    }`,
+}, ['run']));

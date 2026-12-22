@@ -5952,7 +5952,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             for (const id of ids) {
               const name = moduleBindingName(id);
               const publicId = exported || root && exportedBinding === checker.getSymbolAtLocation(id);
-              if (load && !literalInitializer(declaration.initializer, staticName)) {
+              // (Compile-time evaluation could not run the module's other code.)
+              if (load) {
                 const binding = loadedBinding(id, declaration, module, index, publicId);
                 binding.bindingName = id;
                 declare(id, binding, symbols);
