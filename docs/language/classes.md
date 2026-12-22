@@ -462,7 +462,7 @@ A record type in a union with a class (`type Figure = Shape | Circle`, with `int
 
 ## Narrowing of fields
 
-TypeScript's narrowing of an optional field (`if (this.x !== undefined) use(this.x)`) is trusted: if a call in between resets the field, the read panics where JavaScript would continue with `undefined`. Increments of optional number fields the checker narrows are supported.
+TypeScript keeps the narrowing of a field (or of a variable that a closure or another function assigns) across a call that assigns it again. Where the value is observed, the compiled program reads what is stored: a comparison (`===`, `!==`, `==`, `!=`), `typeof`, a test (`if (p.next)`, `!p.next`, `while`, `?:`), `??`, `||`, `&&`, `?.`, `String(x)`, a template literal span, and a place whose type takes every declared value (`return p.next` from a function returning `Node | undefined`). So `p.next = q; p.clear(); p.next === undefined` is `true`, as in JavaScript. A use that needs the narrowed type (`use(this.x)` after `if (this.x !== undefined)`) trusts the narrowing: if a call in between reset the field, the read panics where JavaScript would continue with `undefined`. Increments of optional number fields the checker narrows are supported.
 
 ## Reference cycles
 

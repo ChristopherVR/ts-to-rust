@@ -18,6 +18,7 @@ import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteMethodValues } from './method-values.mjs';
+import { staleNarrowing } from './stale-narrowing.mjs';
 import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
@@ -653,7 +654,7 @@ function withoutVoid(type) {
   }
   return voidless.get(type);
 }
-function rememberTypes(checker) {
+function rememberTypes(checker, stale) {
   if (rememberingCheckers.has(checker)) return rememberingCheckers.get(checker);
   // A variable or property of type `T | void` narrowed to `void` holds `undefined`.
   const narrowedVoid = (node, type) => type?.flags & ts.TypeFlags.Void
@@ -663,7 +664,9 @@ function rememberTypes(checker) {
     const symbol = checker.getSymbolAtLocation(node);
     return symbol && checker.getTypeOfSymbol(symbol);
   };
-  const typeAtLocation = node => narrowedVoid(node, withoutVoid(checker.getTypeAtLocation(node)));
+  // A narrowing other code may invalidate is not taken where the value is observed.
+  const declaredIfStale = node => stale?.(node);
+  const typeAtLocation = node => narrowedVoid(node, withoutVoid(declaredIfStale(node) ?? checker.getTypeAtLocation(node)));
   const types = new WeakMap();
   const comparisons = new Set([K.LessThanToken, K.GreaterThanToken, K.LessThanEqualsToken, K.GreaterThanEqualsToken,
     K.EqualsEqualsToken, K.ExclamationEqualsToken, K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken,
@@ -746,7 +749,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     primitiveSeen = true;
     if (claimedTextRead && !primitiveReasons) throw PRIMITIVE_REASONS;
   };
-  const checker = rememberTypes(units ? units.checker : program.getTypeChecker());
+  const checker = rememberTypes(units ? units.checker : program.getTypeChecker(),
+    units ? undefined : staleNarrowing(program.getTypeChecker(), program));
   const isDefaultLibrary = file => isDateDeclarationFile(file)
     || isNodeTypesDeclaration(file)
     || (units ? units.isDefaultLibrary(file) : program.isSourceFileDefaultLibrary(file));
