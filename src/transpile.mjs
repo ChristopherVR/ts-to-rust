@@ -29463,7 +29463,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // An initializer creating objects (`static registry = new Registry()`) runs as the class is
         // defined, while the modules load: the field holds what it leaves (see `materialize`).
         for (const item of [...usedData]) if (!before.has(item)) usedData.delete(item);
-        if (ts.isPrivateIdentifier(field.decl.name) || !containsClassConstructor(initializer)) throw error;
+        // (`static ZERO = Money.of(0)` or `= makeZero()` likewise makes its object then.)
+        const calls = node => ts.isCallExpression(node) && ts.isFunctionLike(checker.getResolvedSignature(node)?.declaration ?? node)
+          && modules.has(checker.getResolvedSignature(node).declaration?.getSourceFile()) || Boolean(ts.forEachChild(node, child => calls(child) || undefined));
+        if (ts.isPrivateIdentifier(field.decl.name) || error.shareKind || !containsClassConstructor(initializer) && !calls(initializer)) throw error;
         evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
         const result = evaluateModules(field.class.node.getSourceFile(), `${field.class.tsName}.${field.key}`);
         value = !result.error && materialize(result.value, field.type, field.decl);
