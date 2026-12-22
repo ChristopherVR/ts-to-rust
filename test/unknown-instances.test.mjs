@@ -7,6 +7,7 @@ const SOURCE = `
 class Point {
   moves = 0;
   constructor(public x: number, public y: number) {}
+  describe(): string { return this.x + "," + this.y; }
   equals(o: unknown): boolean {
     return o instanceof Point && o.x === this.x && o.y === this.y;
   }
@@ -21,6 +22,7 @@ class Pixel extends Point {
 }
 class Money {
   constructor(private readonly cents: number) {}
+  total(): number { return this.cents; }
   equals(other: unknown): boolean {
     if (this === other) return true;
     if (!(other instanceof Money)) return false;
@@ -95,10 +97,17 @@ export function dispatch(): string {
   const names: Equatable[] = [new Name('a'), new Name('b')];
   return [contains(names, new Name('b')), contains(names, new Name('c')), contains(names, 'b')].join();
 }
+function act(o: unknown): string {
+  if (o instanceof Money) return 'money ' + o.total();
+  return o instanceof Point ? o.describe() : 'other';
+}
+export function calls(): string {
+  return [act(new Money(3)), act(new Point(1, 2)), act(new Pixel(1, 2, 'red')), act(4)].join(';');
+}
 `;
 
 test('class instances passed to unknown parameters', async t => {
-  await compareStrings(t, SOURCE, ['equality', 'guards', 'errors', 'identity', 'dispatch']);
+  await compareStrings(t, SOURCE, ['equality', 'guards', 'errors', 'identity', 'dispatch', 'calls']);
 });
 
 test('an unknown parameter that needs more of the object than its class and identity', async t => {

@@ -580,6 +580,11 @@ export function createDynamic(ctx) {
       return { type: { text: 'text', number: 'f64', truthy: 'bool' }[op], ir: dyn(op, [value.ir]) };
     }
     if ((ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) && dynamicIn(callee.expression, locals)) {
+      // A method of an object an `unknown` parameter holds, where TypeScript narrowed it to
+      // its class: the call of that class's method (the receiver is read as that class).
+      const receiver = ctx.valueType(checker.getTypeAtLocation(callee.expression));
+      if (ts.isPropertyAccessExpression(callee) && receiver && receiver !== DYN
+          && ctx.readInstance({ type: DYN }, receiver, callee.expression)) return undefined;
       const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
       const invoke = makeCall => withReceiver(callee, locals, receiver =>
         // A link the main lowering already guards (see `optionalChain`) reads as a plain one.
