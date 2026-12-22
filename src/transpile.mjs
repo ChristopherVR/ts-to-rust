@@ -64,6 +64,7 @@ import { createStringMethods } from './string-methods.mjs';
 import { createMixedLogical } from './mixed-logical.mjs';
 import { createHeldCallbacks } from './held-callbacks.mjs';
 import { createReadOnlyUnknown } from './readonly-unknown.mjs';
+import { createInstanceProperties } from './instance-properties.mjs';
 import { IntlUnsupported, collatorSpec, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
 
 const K = ts.SyntaxKind;
@@ -1546,6 +1547,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // copies first) and `unknown` (a creation whose order is not fixed).
   const jsonTable = [];
   const jsonRecords = new Map();
+  // The shapes being built: a reference back to one closes a circle, which the writer watches.
+  const jsonBuilding = [];
+  const enterShape = entry => {
+    const at = jsonBuilding.indexOf(entry.shape);
+    if (at >= 0) for (const shape of jsonBuilding.slice(at)) shape.cyclic = true;
+  };
+  const buildShape = (entry, build) => {
+    jsonBuilding.push(entry.shape);
+    build();
+    jsonBuilding.pop();
+  };
   // util.inspect shapes: records and class hierarchies (by id), the entries of the records
   // (ordered with the JSON records) and the conversions of each class (for `%s`, `%d`, `%j`).
   const inspectTable = [];
@@ -10559,6 +10571,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && target.expression.text === 'Object' && builtin(target.expression) && args.length === 1
           && ['keys', 'values', 'entries', 'getOwnPropertySymbols'].includes(target.name.text)) {
         if (recordOf(args[0].type) && !tupleOf(args[0].type)) return enumerateRecord(node, target.name.text, args[0], locals);
+        if (classOf(args[0].type) && !sharedCollectionOf(args[0].type) && target.name.text !== 'getOwnPropertySymbols') {
+          return instanceProperties().enumerate(node, target.name.text, args[0], locals);
+        }
         if (target.name.text === 'getOwnPropertySymbols' && classOf(args[0].type)) {
           const info = classAtValue(node.arguments[0]);
           if (info) return classOwnSymbols(info, args[0], locals);
@@ -11247,6 +11262,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           fail(node, 'boxing nested records with an open symbol index is unsupported');
         }
         if (sharedRecords.has(jsonTable[part.id].name)) fail(node, 'an object whose fields change cannot become a dynamically typed value (JavaScript would share it)');
+        if (jsonTable[part.id].t === 'instance') fail(node, 'a record holding a class instance cannot become a dynamically typed value');
         boxedRecords.add(part.id);
         return jsonTable[part.id].fields.forEach(field => check(field.v));
       }
@@ -11447,6 +11463,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (irType === 'bool') return { t: 'bool' };
     if (irType === 'text') return { t: 'text' };
     if (irType === 'date') return { t: 'date' };
+    if (irType === 'nullunit') return { t: 'null' };
     if (irType === 'module') return { t: 'module', helper: namespaceJsonHelper(type, node) };
     if (unionOf(irType)?.includes('module')) {
       if (unionOf(irType).some(member => !UNION_NAMESPACE.includes(member))) {
@@ -11489,7 +11506,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const shared = record && sharedRecords.get(record);
     if (record && !shared?.unionBase) {
       const key = record + '|' + checker.typeToString(defined);
-      if (jsonRecords.has(key)) return { t: 'ref', id: jsonRecords.get(key).id };
+      if (jsonRecords.has(key)) {
+        enterShape(jsonRecords.get(key));
+        return { t: 'ref', id: jsonRecords.get(key).id };
+      }
       const entry = { id: jsonTable.length, shape: { t: 'record', name: record, fields: [] }, node };
       jsonTable.push(entry.shape);
       jsonRecords.set(key, entry);
@@ -11500,6 +11520,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         entry.mutableOrder = recordFields(irType).length > 1
           && recordFields(irType).some(field => checker.getPropertyOfType(defined, field.name)?.flags & ts.SymbolFlags.Optional);
       }
+      jsonBuilding.push(entry.shape);
       for (const field of recordFields(irType)) {
         if (symbolNames.has(field.name)) continue;
         // JSON.stringify leaves functions out.
@@ -11522,13 +11543,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         entry.shape.fields.push({ field: field.name, v: shape, ...ir });
       }
+      jsonBuilding.pop();
       return { t: 'ref', id: entry.id };
     }
     // A shared collection is written from a copy of what its handle holds.
     const held = sharedCollectionOf(irType);
     if (held) return { t: 'shared', v: jsonShape(defined, held.items.type, node) };
-    if (classOf(irType) || sharedRecordOf(irType)) unsupported('an object whose fields change (a class instance)');
+    if (classOf(irType)) return instanceProperties().jsonShape(irType, node, defined);
+    if (sharedRecordOf(irType)) unsupported('an object whose fields change');
     unsupported(irType);
+  }
+
+  let instanceProperties_;
+  function instanceProperties() {
+    return instanceProperties_ ??= createInstanceProperties({ checker, fail, classList: () => classList,
+      errorRoot: () => errorRoot, errorOwnFields, ownFields, classOf, hasFn, funcOf, definedOf, elementOf, tupleOf, unionOf,
+      unionType, arrayOf, optionalOf, tupleFromFields, isCollection, valueType, coerce, textLiteral, jsonShape, className: inspectedClassName,
+      next: () => chainCount++, table: () => jsonTable, building: buildShape, enter: enterShape,
+      newEntry: (shape, node) => {
+        const entry = { id: jsonTable.length, shape, node };
+        jsonTable.push(shape);
+        return entry;
+      } });
   }
 
   // How util.inspect (and console output) shows a value of the TypeScript type `type`
@@ -21049,6 +21085,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return destructure(target, value, mutable, locals);
     }
     let declared = valueType(checker.getTypeAtLocation(target));
+    // TypeScript's `any` (`Object.entries` of an object): the value's own type.
+    if (!declared && checker.getTypeAtLocation(target).flags & ts.TypeFlags.Any && value.type) declared = value.type;
     if (!declared) fail(target, 'unsupported destructured binding type: ' + typeName(checker.getTypeAtLocation(target)));
     // A defaulted parameter of a function type whose parameter is optional is declared
     // `T | undefined`, yet the default leaves it a `T`, as the body reads it.
@@ -27077,7 +27115,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const key = stripParens(node.left);
     const type = definedOf(object.type) ?? object.type;
     const root = [...classList, ...sharedRecords.values(), ...unionRoots].find(info => classType(info) === type && info.root.unionRoot)?.root;
-    if (!root || !ts.isStringLiteral(key) || definedOf(object.type)) return undefined;
+    if (!ts.isStringLiteral(key) || definedOf(object.type)) return undefined;
+    if (!root) return classOf(object.type) ? instanceProperties().has(node, key.text, object) : undefined;
     const classes = [...classList, ...sharedRecords.values()].filter(info => info.root === root && !info.abstract);
     const having = [];
     for (const info of classes) {

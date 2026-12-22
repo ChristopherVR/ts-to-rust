@@ -12,6 +12,7 @@ mod inspect;
 mod integers;
 pub(crate) mod interop;
 mod json;
+mod json_instance;
 mod keys;
 mod lints;
 mod load;

@@ -87,7 +87,6 @@ test('JSON.stringify outside the exact forms fails at conversion', async t => {
   await rejects(t, [
     ['may be undefined', "export function f(x: number | undefined): string { return JSON.stringify(x); }\n", /may be undefined/u],
     ['optional field spread', "interface P { a: number; b?: number }\nexport function f(p: P): string { const q: P = { ...p, b: 1 }; return JSON.stringify(q); }\n", /property order of/u],
-    ['class instance', "class C { a = 1; }\nexport function f(): string { return JSON.stringify(new C()); }\n", /JSON.stringify of/u],
   ]);
 });
 
@@ -124,6 +123,5 @@ export function boxed(): string {
 test('JSON.stringify of a union member JSON cannot write fails at conversion', async t => {
   await rejects(t, [
     ['bigint', "export function f(): string { const r: { z: number | bigint } = { z: 3 }; return JSON.stringify(r); }\n", /union holding a bigint/u],
-    ['class', "class C { a = 1; }\nexport function f(): string { const r: { z: number | C } = { z: new C() }; return JSON.stringify(r); }\n", /class instance/u],
   ]);
 });

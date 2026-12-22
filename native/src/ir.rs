@@ -142,6 +142,36 @@ pub(crate) struct EnvironmentAssumption {
     pub origin: String,
 }
 
+/// How `JSON.stringify` writes an object of one concrete class: its own fields, or what its
+/// `toJSON` method returns.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JsonClass {
+    pub class: String,
+    /// The constructor's name, for the message of a circular structure.
+    pub label: String,
+    pub fields: Vec<JsonProperty>,
+    #[serde(default)]
+    pub to_json: Option<JsonMethod>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JsonProperty {
+    /// The field's name in the module.
+    pub field: String,
+    /// The property's name in JavaScript.
+    pub key: String,
+    pub v: JsonShape,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JsonMethod {
+    pub function: String,
+    pub v: Box<JsonShape>,
+}
+
 /// How `JSON.stringify` writes a value, from its checked type.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase", deny_unknown_fields)]
@@ -166,6 +196,8 @@ pub(crate) enum JsonShape {
     },
     /// A `Map` or `Set`: no own enumerable properties, so `{}`.
     Empty,
+    /// A value that can only be `null`.
+    Null,
     /// A typed array: an object of its indexes.
     Typed,
     /// An `Option`: `None` is `null`, or `undefined` (skipped as an object property, `null`
@@ -195,6 +227,14 @@ pub(crate) enum JsonShape {
     /// A collection held by a shared handle.
     Shared {
         v: Box<JsonShape>,
+    },
+    /// A class instance, of the concrete class the object has.
+    Instance {
+        root: String,
+        classes: Vec<JsonClass>,
+        /// Whether an object of the hierarchy may hold itself.
+        #[serde(default)]
+        cyclic: bool,
     },
     /// The record shape at this index of the module's `json` table.
     Ref {
