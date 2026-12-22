@@ -15701,23 +15701,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const type = resolved[name] !== undefined && definedOf(declared) || declared;
     const ir = type && materialize(resolved[name], type, node);
     if (!ir) fail(node, `resolvedOptions().${name} of an Intl.${kind} is unsupported here`);
-    return { type, ir };
+    return { type, ir: hostZone(ir) };
   }
 
   // The resolved options of a formatter with literal arguments, from the compiler's ICU, of which
   // the program reads the properties `names`: properties that depend on the host fail.
+  const HOST_ZONE = '\u0000host time zone';
   function resolvedOptionsOf(node, construction, names) {
     const kind = intlKind(construction);
     if (!literalDateTimeFormat(construction)) fail(node, `resolvedOptions of an Intl.${kind} needs literal locales and options`);
     const [locales, options] = (construction.arguments ?? []).map(arg => isUndefined(arg) ? undefined : constantValue(arg));
     const empty = locales === undefined || Array.isArray(locales) && !locales.length;
     if (empty && names.includes('locale')) fail(node, `the locale of an Intl.${kind} without locales is the host's default locale; pass a locale`);
-    if (kind === 'DateTimeFormat' && names.includes('timeZone') && options?.timeZone === undefined) {
-      fail(node, 'the time zone of an Intl.DateTimeFormat without a timeZone option is the host\'s; pass a timeZone');
-    }
     try {
-      return kind === 'DateTimeFormat' ? new Intl.DateTimeFormat(locales ?? DEFAULT_LOCALES, options).resolvedOptions()
-        : intlSpec(kind, locales ?? DEFAULT_LOCALES, options).resolved;
+      if (kind !== 'DateTimeFormat') return intlSpec(kind, locales ?? DEFAULT_LOCALES, options).resolved;
+      const resolved = new Intl.DateTimeFormat(locales ?? DEFAULT_LOCALES, options).resolvedOptions();
+      // Without a timeZone option it is the host's (see hostZone).
+      return options?.timeZone === undefined ? { ...resolved, timeZone: HOST_ZONE } : resolved;
     } catch (error) {
       fail(node, `Invalid Intl.${kind}: ` + error.message);
     }
@@ -15726,11 +15726,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function resolvedOptionsObject(node, construction) {
     const kind = intlKind(construction);
     if (node.arguments.length) fail(node, 'resolvedOptions takes no arguments');
-    const resolved = resolvedOptionsOf(node, construction, ['locale', 'timeZone']);
+    // `const { timeZone } = ...resolvedOptions()` reads only the properties it names.
+    const pattern = ts.isVariableDeclaration(node.parent) && ts.isObjectBindingPattern(node.parent.name) && node.parent.name;
+    const names = pattern && pattern.elements.every(element => !element.dotDotDotToken
+      && ts.isIdentifier(element.propertyName ?? element.name)) ? pattern.elements.map(element => (element.propertyName ?? element.name).text)
+      : ['locale', 'timeZone'];
+    const resolved = resolvedOptionsOf(node, construction, names);
     const type = valueType(typeAt(node));
     const ir = type && materialize(resolved, type, node);
     if (!ir) fail(node, `resolvedOptions() of an Intl.${kind} needs a record type for its properties (${Object.keys(resolved).join(', ')})`);
-    return { type, ir };
+    return { type, ir: hostZone(ir) };
+  }
+  // The constant standing for the host's time zone ID, read when the program runs.
+  function hostZone(ir) {
+    if (!ir || typeof ir !== 'object') return ir;
+    if (ir.kind === 'textliteral' && String.fromCharCode(...ir.units) === HOST_ZONE) return { kind: 'host', op: 'time.zoneId', args: [] };
+    if (Array.isArray(ir)) return ir.map(hostZone);
+    return Object.fromEntries(Object.entries(ir).map(([key, value]) => [key, hostZone(value)]));
   }
 
   // `format(n)`, `select(n)` and `resolvedOptions()` of an Intl.NumberFormat or Intl.PluralRules

@@ -22,6 +22,7 @@ pub mod __tsr_host_localtime {
     };
     #[cfg(windows)]
     use super::__tsr_host_windows_zones::ZONES;
+    use super::__tsr_host_zone_ids::IDS;
     use ::std::string::String;
     use ::std::sync::OnceLock;
     use ::std::vec::Vec;
@@ -147,28 +148,82 @@ pub mod __tsr_host_localtime {
         Zone::Fixed(custom(id).unwrap_or(0))
     }
 
-    fn zone() -> &'static Zone {
-        static ZONE: OnceLock<Zone> = OnceLock::new();
+    /// The ID V8 reports for the zone `id` names: ICU's canonical ID of a system zone, the
+    /// offset of a custom zone, and `Etc/Unknown`.
+    fn reported(id: &str) -> String {
+        // ICU's `GMT` zone is reported as an offset, unlike the links to it.
+        if id == "GMT" {
+            return String::from("+00:00");
+        }
+        if system_zone(id).is_some() {
+            let name = ALIASES
+                .iter()
+                .find(|(alias, _)| *alias == id)
+                .map_or(id, |(_, name)| name);
+            return String::from(
+                IDS.binary_search_by_key(&name, |&(from, _)| from)
+                    .map_or(name, |index| IDS[index].1),
+            );
+        }
+        let Some(offset) = custom(id) else {
+            return String::from("Etc/Unknown");
+        };
+        let seconds = offset.abs() / 1000;
+        let mut text = ::std::format!(
+            "{}{:02}:{:02}",
+            if offset < 0 { '-' } else { '+' },
+            seconds / 3600,
+            seconds / 60 % 60
+        );
+        if seconds % 60 != 0 {
+            text.push_str(&::std::format!(":{:02}", seconds % 60));
+        }
+        text
+    }
+
+    /// The host's zone, and the ID `Intl.DateTimeFormat().resolvedOptions().timeZone` gives for
+    /// it (empty where that is not known).
+    fn detected() -> &'static (Zone, String) {
+        static ZONE: OnceLock<(Zone, String)> = OnceLock::new();
         ZONE.get_or_init(host)
+    }
+
+    fn zone() -> &'static Zone {
+        &detected().0
+    }
+
+    /// `Intl.DateTimeFormat().resolvedOptions().timeZone`.
+    pub fn time_zone_id() -> Vec<u16> {
+        let id = &detected().1;
+        if id.is_empty() {
+            ::std::panic!("the ID of this host time zone is not known to compiled code; set TZ");
+        }
+        id.encode_utf16().collect()
     }
 
     /// Node.js on Windows sets ICU's default zone from a non-empty `TZ` when it starts
     /// (`node.cc`); without one, ICU maps the Windows time zone.
     #[cfg(not(unix))]
-    fn host() -> Zone {
+    fn host() -> (Zone, String) {
         match ::std::env::var_os("TZ") {
             Some(id) if id.is_empty() => ::std::panic!(
                 "an empty TZ environment variable is not supported by compiled code; unset it"
             ),
-            Some(id) => named(&String::from_utf8_lossy(id.as_encoded_bytes())),
+            Some(id) => {
+                let id = String::from_utf8_lossy(id.as_encoded_bytes());
+                (named(&id), reported(&id))
+            }
             None => system_default(),
         }
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn system_default() -> Zone {
+    fn system_default() -> (Zone, String) {
         match ::jiff::tz::TimeZone::try_system() {
-            Ok(zone) => Zone::Named(zone),
+            Ok(zone) => {
+                let id = zone.iana_name().map(reported).unwrap_or_default();
+                (Zone::Named(zone), id)
+            }
             Err(error) => ::std::panic!("cannot read the system time zone: {error}"),
         }
     }
@@ -178,7 +233,7 @@ pub mod __tsr_host_localtime {
     /// its standard offset. The registry holds what `GetDynamicTimeZoneInformation` and
     /// `GetUserGeoID` report.
     #[cfg(windows)]
-    fn system_default() -> Zone {
+    fn system_default() -> (Zone, String) {
         use ::windows_registry::{CURRENT_USER, LOCAL_MACHINE};
         let settings = LOCAL_MACHINE
             .open(r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation")
@@ -203,11 +258,12 @@ pub mod __tsr_host_localtime {
         {
             // Minutes west of UTC, as the sign of an `Etc/GMT` name.
             let bias = settings.get_u32("Bias").unwrap_or(0) as i32;
-            if bias == 0 {
-                return named("Etc/UTC");
-            }
             if bias % 60 == 0 {
-                return named(&::std::format!("Etc/GMT{:+}", bias / 60));
+                let id = match bias {
+                    0 => String::from("Etc/UTC"),
+                    _ => ::std::format!("Etc/GMT{:+}", bias / 60),
+                };
+                return (named(&id), reported(&id));
             }
         }
         let region = CURRENT_USER
@@ -221,7 +277,7 @@ pub mod __tsr_host_localtime {
                 .map(|index| ZONES[index].2)
         };
         match found(&region).or_else(|| found("001")) {
-            Some(zone) => named(zone),
+            Some(zone) => (named(zone), reported(zone)),
             None => ::std::panic!("the Windows time zone {name:?} has no IANA zone"),
         }
     }
@@ -233,7 +289,7 @@ pub mod __tsr_host_localtime {
     /// which the C library reads as UTC. Without a zone it is a fixed zone at the C library's
     /// standard offset.
     #[cfg(unix)]
-    fn host() -> Zone {
+    fn host() -> (Zone, String) {
         use ::std::os::unix::ffi::OsStrExt;
         let tz = ::std::env::var_os("TZ");
         let tz = tz.as_ref().map(|tz| tz.as_bytes());
@@ -256,20 +312,21 @@ pub mod __tsr_host_localtime {
         };
         if id.is_empty() {
             // ICU's Etc/Unknown.
-            return Zone::Fixed(0);
+            return (Zone::Fixed(0), String::from("Etc/Unknown"));
         }
         let zone = ::std::str::from_utf8(&id).ok().and_then(system_zone);
+        let name = ::std::str::from_utf8(&id).ok().map(reported).unwrap_or_default();
         match zone {
-            Some(zone) if !(3..=4).contains(&id.len()) => Zone::Named(zone),
+            Some(zone) if !(3..=4).contains(&id.len()) => (Zone::Named(zone), name),
             Some(zone) => {
                 let raw = libc_standard_offset(tz);
                 if raw == icu_raw_offset(&id, &zone) {
-                    Zone::Named(zone)
+                    (Zone::Named(zone), name)
                 } else {
-                    Zone::Fixed(raw)
+                    (Zone::Fixed(raw), String::new())
                 }
             }
-            None => Zone::Fixed(libc_standard_offset(tz)),
+            None => (Zone::Fixed(libc_standard_offset(tz)), String::new()),
         }
     }
 

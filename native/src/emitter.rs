@@ -974,7 +974,9 @@ impl<'m> Emitter<'m> {
             output.push('\n');
             output.push_str(include_str!("normalize_unicode.rs"));
         }
-        if emitter.output.borrow().contains("self::__tsr_date::") {
+        if emitter.output.borrow().contains("self::__tsr_date::")
+            || host_runtimes.contains("super::__tsr_date::")
+        {
             if emitter.uses_global_name("__tsr_date") {
                 return invalid("module binding conflicts with the Date helper");
             }

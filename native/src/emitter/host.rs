@@ -667,6 +667,8 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
             "\n",
             include_str!("../host/windows_zones.rs"),
             "\n",
+            include_str!("../host/zone_ids.rs"),
+            "\n",
             include_str!("../host/date_names.rs")
         ),
         &[
@@ -1702,6 +1704,15 @@ const OPS: &[Op] = &[
         "tags_problem",
         Some("host_case"),
         [Value(texts)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "time.zoneId",
+        LOCALTIME,
+        "time_zone_id",
+        None,
+        [],
         Returns::Type(text),
         false
     ),

@@ -1169,3 +1169,15 @@ export function names(): string {
 }
 `, [{ TZ: 'Australia/Brisbane' }]);
 });
+
+test('the host time zone ID of resolvedOptions() matches Node', async t => {
+  await matchesNodeIn(t, `
+export function zone(): string {
+  const id: string = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const { timeZone } = new Intl.DateTimeFormat().resolvedOptions();
+  const options = Intl.DateTimeFormat('en-US').resolvedOptions();
+  return [id, timeZone, options.timeZone, options.locale, new Date(0).getTimezoneOffset()].join(' ');
+}
+`, ['US/Pacific', 'Asia/Kolkata', 'Europe/Kyiv', 'Etc/UTC', 'GMT', 'UTC', 'EST', 'PST', 'GMT+5:30', 'GMT-0330', 'Foo/Bar', 'asia/tokyo', undefined]
+    .map(TZ => ({ TZ })));
+});
