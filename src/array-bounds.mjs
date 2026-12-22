@@ -1756,19 +1756,29 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
   // `for (let i = 0; ...; i++) { ...; out[i] = v; ... }` overwrites an element or
   // appends on every pass. The initial length need not be known.
   function appendingLoop(access, path, write) {
-    const index = strip(access.argumentExpression);
-    if (!ts.isIdentifier(index) || path.length !== 1 || path[0] === 'this') return false;
+    // The counter, or the counter a literal more or less (`sums[i + 1]`, `out[i - 1]`).
+    let index = strip(access.argumentExpression);
+    let shift = 0;
+    if (ts.isBinaryExpression(index) && [K.PlusToken, K.MinusToken].includes(index.operatorToken.kind)
+        && isInteger(literal(index.right)) && ts.isIdentifier(strip(index.left)) && isNumber(index.left)) {
+      shift = index.operatorToken.kind === K.PlusToken ? literal(index.right) : -literal(index.right);
+      index = strip(index.left);
+    }
+    if (!ts.isIdentifier(index) || path[path.length - 1] === 'this') return false;
     if (!ts.isBinaryExpression(write) || write.operatorToken.kind !== K.EqualsToken || write.left !== outermost(access)) return false;
     const statement = outermost(write).parent;
     if (!ts.isExpressionStatement(statement)) return false;
     const body = statement.parent;
     const loop = ts.isBlock(body) ? body.parent : body;
     if (!ts.isForStatement(loop) || loop.statement !== (ts.isBlock(body) ? body : statement)) return false;
-    // The loop's own counter, from 0 up by one, changed only by the loop.
+    // The loop's own counter, up by one, changed only by the loop, writing from an index inside
+    // the array or at its end.
     const list = loop.initializer;
     if (!list || !ts.isVariableDeclarationList(list) || list.declarations.length !== 1) return false;
     const counter = list.declarations[0];
-    if (!ts.isIdentifier(counter.name) || symbolOf(counter.name) !== symbolOf(index) || literal(counter.initializer ?? index) !== 0) return false;
+    const first = ts.isIdentifier(counter.name) && symbolOf(counter.name) === symbolOf(index) && literal(counter.initializer ?? index);
+    const least = isInteger(first) ? first + shift : -1;
+    if (least < 0) return false;
     const step = loop.incrementor && strip(loop.incrementor);
     const steps = step && ((ts.isPrefixUnaryExpression(step) || ts.isPostfixUnaryExpression(step)) && step.operator === K.PlusPlusToken
       || ts.isBinaryExpression(step) && step.operatorToken.kind === K.PlusEqualsToken && literal(step.right) === 1);
@@ -1784,8 +1794,9 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     })(loop.statement, false);
     if (skips) return false;
     // This also covers parameters if nothing can shorten them through another name.
-    if (steady([loop], path)) return true;
-    // Otherwise require a fresh array in the block of the loop, unused until the loop.
+    if (least === 0 && steady([loop], path)) return true;
+    // Otherwise require a fresh array in the block of the loop, only appended to until the loop.
+    if (path.length !== 1 || path[0] === 'this') return false;
     const declaration = path[0].valueDeclaration;
     if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer) return false;
     const init = strip(declaration.initializer);
@@ -1796,13 +1807,44 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     const from = statements.indexOf(holder);
     const to = statements.indexOf(loop);
     if (from < 0 || to <= from) return false;
-    if (statements.slice(from + 1, to).some(other => pathUses(other, path).exact.length)) return false;
+    // The length the array has at least when the loop starts: that of its literal, and what the
+    // statements before the loop append.
+    let length = ts.isArrayLiteralExpression(init) && !init.elements.some(ts.isSpreadElement) ? init.elements.length : 0;
+    for (const other of statements.slice(from + 1, to)) {
+      if (!pathUses(other, path).exact.length) continue;
+      const grown = appended(other, path, length);
+      if (grown === undefined) return false;
+      length = grown;
+    }
+    if (least > length) return false;
     if (holder.declarationList.declarations.some(other => other !== declaration && other.initializer && pathUses(other.initializer, path).exact.length)) return false;
     // In the loop, the array is only read, but for this write.
     const { exact, prefixes } = pathUses(loop, path);
     if (prefixes.length) return false;
     if (!exact.every(use => use === strip(access.expression) || outermost(use) === outermost(access.expression) || useOf(use, true) === 'keep')) return false;
     return isolated(path) || !runsOtherCode(loop);
+  }
+
+  // The length an array of at least `length` elements has at least after a statement that sets an
+  // element inside it or at its end, or pushes to it; undefined for any other use of it.
+  function appended(statement, path, length) {
+    if (!ts.isExpressionStatement(statement)) return undefined;
+    const expression = strip(statement.expression);
+    const own = node => {
+      const other = pathOf(node);
+      return Boolean(other) && samePath(other, path);
+    };
+    const unused = node => !pathUses(node, path).exact.length;
+    if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === K.EqualsToken) {
+      const target = strip(expression.left);
+      if (!ts.isElementAccessExpression(target) || !own(target.expression) || !unused(expression.right)) return undefined;
+      const at = literal(target.argumentExpression);
+      return isInteger(at) && at >= 0 && at <= length ? Math.max(length, at + 1) : undefined;
+    }
+    if (!ts.isCallExpression(expression) || !ts.isPropertyAccessExpression(expression.expression)
+        || expression.expression.name.text !== 'push' || !own(expression.expression.expression)
+        || expression.arguments.some(argument => ts.isSpreadElement(argument) || !unused(argument))) return undefined;
+    return length + expression.arguments.length;
   }
 
   // The write an element access is the target of: the assignment, update or pattern, and what

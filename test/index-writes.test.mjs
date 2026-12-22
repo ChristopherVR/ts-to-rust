@@ -212,3 +212,47 @@ export function stacks(): string {
 `;
 
 test('stacks whose count is decremented match Node', t => compareStrings(t, STACKS, ['stacks']));
+
+// Loops that append from an index inside the array or at its end.
+const APPENDS = `
+function prefix(values: number[]): string {
+  const sums: number[] = [];
+  sums[0] = 0;
+  for (let i = 0; i < values.length; i++) sums[i + 1] = sums[i]! + values[i]!;
+  return sums.join();
+}
+function labels(n: number): string {
+  const out: string[] = [];
+  for (let i = 1; i <= n; i++) out[i - 1] = i % 3 === 0 ? 'fizz' : String(i);
+  return out.join() + out.length;
+}
+function steps(n: number): string {
+  const ways = [1, 1];
+  ways.push(2);
+  for (let i = 3; i <= n; i++) ways[i] = ways[i - 1]! + ways[i - 2]! + ways[i - 3]!;
+  return ways.join();
+}
+function gap(n: number): string {
+  const xs: number[] = [7];
+  for (let i = 3; i < n; i++) xs[i] = i;
+  return xs.join() + xs.length;
+}
+function identity(n: number): string {
+  const id: number[][] = [];
+  for (let i = 0; i < n; i++) {
+    id[i] = [];
+    for (let j = 0; j < n; j++) id[i]![j] = i === j ? 1 : 0;
+  }
+  return JSON.stringify(id);
+}
+function table(n: number): string {
+  const box: { rows: number[] } = { rows: [] };
+  for (let i = 0; i < n; i++) box.rows[i] = i * i;
+  return box.rows.join();
+}
+export function run(): string {
+  return [prefix([1, 2, 3]), prefix([]), labels(6), labels(0), steps(8), steps(1), gap(6), identity(3), identity(0), table(4)].join(';');
+}
+`;
+
+test('loops appending from an offset or to a row match Node', t => compareStrings(t, APPENDS, ['run']));
