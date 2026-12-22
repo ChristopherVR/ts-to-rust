@@ -324,3 +324,23 @@ let count: number = 0;
 export function f(): string { return [h(), h(10), h()].join(); }`,
   });
 });
+
+test('lazily assigned module state returned after its test', async t => {
+  await compareStrings(t, `import { f } from './m';
+export function run(): string { return f() + f(); }`, ['run'], {
+    'm.ts': `class Service { n = 0; hit() { return ++this.n; } }
+type Config = { n: number };
+let service: Service | undefined;
+let config: Config | null = null;
+let names: string[] | undefined;
+function getService(): Service { if (!service) service = new Service(); return service; }
+function getConfig(): Config { if (config === null) config = { n: 1 }; return config; }
+function getNames(): string[] { if (!names) { names = ['a']; } return names; }
+export function f(): string {
+  getService().hit();
+  getConfig().n++;
+  getNames().push('b');
+  return [getService().hit(), getConfig().n, getNames().join()].join(' ');
+}`,
+  });
+});

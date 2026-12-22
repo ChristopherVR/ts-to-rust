@@ -3984,9 +3984,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || ts.isPropertyAccessExpression(parent) && parent.expression === use && parent.name.text === 'length';
       if (!fits) fail(node, 'a typed array in mutable module state can only be read by element or length (JavaScript shares it)');
     }
-    // A read TypeScript narrows to a defined collection (after `x ??= new Set()`): its value,
-    // asserted present as a non-null assertion would be.
-    if (isCollection(definedOf(binding.type) ?? nullishOf(binding.type) ?? '')) {
+    // A read TypeScript narrows to a defined collection, class instance or record (after
+    // `x ??= new Set()`, or `if (!x) x = new Svc()`): its value, asserted present as a non-null
+    // assertion would be.
+    const held = definedOf(binding.type) ?? nullishOf(binding.type) ?? '';
+    if (isCollection(held) || /^(?:class|record)</u.test(held)) {
       const checked = checker.getTypeAtLocation(node);
       const parts = checked.isUnion() ? checked.types : [checked];
       if (!parts.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void))) {
