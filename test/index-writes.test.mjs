@@ -265,6 +265,9 @@ let next = 0;
 function put(i: number, v: number): void { table[i] = v; }
 function name(n: string): void { names[next++] = n; }
 for (const key of [0, -1, 1.5]) put(key, key + 10);
+const xs = [1];
+function guarded(i: number): string { try { xs[i] = 2; } catch { return 'caught'; } return xs.join(); }
+export function attempts(): string { return [guarded(3), guarded(-1), guarded(0)].join(' ') + xs.length; }
 export function run(): string {
   put(1, 4); put(4, 2); put(NaN, 1);
   name('a'); name('b');
@@ -272,7 +275,7 @@ export function run(): string {
 }
 `;
 
-test('module data written at any index matches Node', t => compareStrings(t, MODULE, ['run']));
+test('module data written at any index matches Node', t => compareStrings(t, MODULE, ['run', 'attempts']));
 test('module data other modules get keeps writes at any index refused', t => rejects(t, [
   ['exported', 'export const M: number[] = [];\nexport function f(i: number): void { M[i] = 1; }', REFUSED],
   ['exported by name', 'const M: number[] = [];\nexport { M };\nexport function f(i: number): void { M[i] = 1; }', REFUSED],

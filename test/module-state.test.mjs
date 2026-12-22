@@ -306,8 +306,6 @@ test('mutable module state fails closed where sharing or timing would differ', a
       + 'export function f(): number { g(); const c = T; return c[0]!; }', /can only be read by element or length/u],
     ['escaping an array updated through a non-null assertion', 'const T = new Uint8Array(1);\n'
       + 'export function f(): Uint8Array { T[0]!++; return T; }', /can only be read by element or length/u],
-    ['an array write that might create holes in a caught block', 'const xs = [1];\n'
-      + 'export function f(i: number): void { try { xs[i] = 2; } catch {} }', /array element write inside a try|an element write whose index may be past the end|needs an element write whose index is an integer from 0/u],
     ['reassigning a typed array', 'let T = new Uint32Array(2);\nexport function f(): number { T = new Uint32Array(1); return T.length; }',
       /a typed array constant cannot be reassigned/u],
   ]);
