@@ -18035,6 +18035,33 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: 'text', ir: wrapBindings(bindings, text ?? empty) };
   }
 
+  // `String()` of a union value that may hold an array (its `join()`), an object (its
+  // `toString`) or a Date: the member held, tested in turn, converted as a value of its own.
+  function unionMemberText(value, node, empty) {
+    const members = unionOf(value.type);
+    const name = '__tsr_member' + chainCount++;
+    const held = { kind: 'variable', name };
+    const texts = members.map(member => {
+      const input = { type: member, ir: { kind: 'union', op: 'get', value: held, type: member } };
+      if (/^(class|record)</u.test(member)) {
+        // The class the checker gives the union's object member.
+        const type = checker.getNonNullableType(typeAt(node));
+        const part = (type.isUnion() ? type.types : [type]).find(part => classInstance(part)
+          && classType(classInstance(part)) === member);
+        const primitive = part && objectPrimitive(input, node, conversionHint(node), undefined, part);
+        if (!primitive) fail(node, 'converting a union with an object member to a string needs a class with a string conversion');
+        return toText(primitive, node);
+      }
+      if (!elementOf(member)) return toText(input, node, empty);
+      const items = joinTexts(input);
+      if (!items) fail(node, 'converting a union with an array member to a string is supported for elements that are strings, numbers, booleans or arrays of them');
+      return { kind: 'arrayjoin', input: items.ir ?? items, separator: { kind: 'textliteral', units: [44] } };
+    });
+    const ir = texts.slice(0, -1).reduceRight((rest, text, index) => ({ kind: 'conditional',
+      test: { kind: 'union', op: 'is', value: held, type: members[index] }, yes: text, no: rest }), texts.at(-1));
+    return { kind: 'bind', name, value: value.ir, then: ir };
+  }
+
   // An array whose `join()` converts each element as it is: strings, numbers, booleans, dates
   // and bigints (`undefined` and `null` join as empty strings).
   const plainJoinable = type => type === 'date' || type === 'bigint'
@@ -18478,10 +18505,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // `String(symbol)` is `symbol.toString()` (other conversions of a symbol throw, and the
     // checker rejects them).
     if (value.type === 'symbol') return { kind: 'symbolcall', op: 'text', args: [value.ir] };
-    if (unionArray(value.type) || unionArray(definedOf(value.type))) {
+    // A union with an array, object or Date member: the text of the member held.
+    const members = unionOf(definedOf(value.type) ?? value.type);
+    const mixed = members?.some(member => member === 'date' || elementOf(member) || /^(class|record)</u.test(member))
+      && !holdsNamespace(value.type);
+    if (mixed && unionOf(value.type)) return unionMemberText(value, node, empty);
+    if (!mixed && (unionArray(value.type) || unionArray(definedOf(value.type)))) {
       fail(node, 'converting a union with an array member to a string is unsupported');
     }
-    if (unionObject(value.type) || unionObject(definedOf(value.type))) {
+    if (!mixed && (unionObject(value.type) || unionObject(definedOf(value.type)))) {
       fail(node, 'converting a union with an object member to a string is unsupported');
     }
     if (unionOf(value.type)) return { kind: 'union', op: 'text', value: value.ir, type: 'text' };
@@ -18491,7 +18523,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       empty ??= (declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null)
         ? 'null' : 'undefined';
       const name = '__tsr_chain' + chainCount++;
-      const then = { kind: 'union', op: 'text', value: { kind: 'variable', name }, type: 'text' };
+      const then = mixed ? unionMemberText({ type: definedOf(value.type), ir: { kind: 'variable', name } }, node, empty)
+        : { kind: 'union', op: 'text', value: { kind: 'variable', name }, type: 'text' };
       return { kind: 'bytefallback', left: { kind: 'optionalchain', input: value.ir, name, then },
         right: { kind: 'textliteral', units: Array.from(empty, char => char.charCodeAt(0)) } };
     }
@@ -18726,7 +18759,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // makes one call the class decides statically; a member only a subclass defines fails.
   // Undefined for other values.
   // `exact` is the class of an object known to be of exactly that class (a thrown object).
-  function objectPrimitive(value, node, hint, exact = undefined) {
+  function objectPrimitive(value, node, hint, exact = undefined, declared = undefined) {
     const text = words => ({ kind: 'textliteral', units: Array.from(words, char => char.charCodeAt(0)) });
     const tagged = tag => ({ type: 'text', ir: { kind: 'textconcat',
       left: { kind: 'textconcat', left: text('[object '), right: tag }, right: text(']') } });
@@ -18765,7 +18798,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return tagged({ kind: 'bind', name, value: read, then: tagOf(tag.type, held) });
     }
     if (!classOf(value.type)) return undefined;
-    const info = exact ?? classInstance(checker.getNonNullableType(typeAt(node)));
+    const info = exact ?? classInstance(declared ?? checker.getNonNullableType(typeAt(node)));
     if (!info || errorRoot && extendsClass(info, errorRoot)) return undefined;
     const label = key => key.startsWith('@@') ? `[Symbol.${key.slice(2)}]` : key + '()';
     const member = key => {

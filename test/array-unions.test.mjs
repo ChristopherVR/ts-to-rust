@@ -213,7 +213,7 @@ test('unions of primitives and an array match JavaScript', async t => {
 
 test('array unions fail closed where the enum cannot reproduce JavaScript', async t => {
   await rejects(t, [
-    ['string conversion', "export function f(x: string | string[]): string { return String(x); }", /converting a union with an array member to a string is unsupported/u],
+    ['returning the array of a parameter', "export function f(x: string | string[]): string[] { return Array.isArray(x) ? x : [x]; }", /returning a borrow is unsupported/u],
   ]);
 });
 

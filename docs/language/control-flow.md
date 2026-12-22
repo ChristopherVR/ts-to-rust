@@ -68,11 +68,11 @@ A union may also have one array member (`string | readonly string[]`, `number | 
 
 - A narrowed read can borrow the array in place. An indexed write through a narrowed local uses shared storage so aliases see the update. A union holding both a shared typed array and a class instance keeps a separate tag for each.
 - An array flows into such a union as the array does into any value: a fresh array, or a local at its last use (`f(xs)` followed by `xs.length` fails, since JavaScript would share it).
-- `===` compares arrays in such a union by identity, as JavaScript does (the array's kind becomes [shared](sharing.md)); typed arrays in a union still cannot be compared with each other. `String()`, template literals and `+` of such a union fail at conversion (JavaScript would join the array).
+- `===` compares arrays in such a union by identity, as JavaScript does (the array's kind becomes [shared](sharing.md)); typed arrays in a union still cannot be compared with each other. `String()`, template literals and `+` of such a union give the member's own string (an array joins with commas).
 
 A union of one array and one class or record member (`Item | Item[]`, also with primitives) is such an enum too: `Array.isArray` tells them apart. A union with an array member cannot be returned as that array from a parameter (`Array.isArray(v) ? v : [v]` fails at conversion).
 
-A union may instead have one class member (`LiteElement | string`, also optional, also as array elements): a generic Rust enum (`StringOrObject<T>`) holding the object's handle. `typeof` (`"object"`), `instanceof` (of a pure operand) and narrowing tell the members apart; `===` compares a held object by identity and a primitive by value, as JavaScript does. The collector traces the objects such unions hold. `String()`, template literals and `+` of such a union fail at conversion (JavaScript would call the object's `toString`).
+A union may instead have one class member (`LiteElement | string`, also optional, also as array elements): a generic Rust enum (`StringOrObject<T>`) holding the object's handle. `typeof` (`"object"`), `instanceof` (of a pure operand) and narrowing tell the members apart; `===` compares a held object by identity and a primitive by value, as JavaScript does. The collector traces the objects such unions hold. `String()`, template literals and `+` of such a union convert a held object with its class's `toString` (or give `[object Object]`); a union holding a record object fails there.
 - An array literal (also `[]`) where such a union is expected is its array member.
 
 The object member may also be a numeric typed array (`'' | Uint8Array`, `string | Uint8Array`, also optional), held as its owned elements in the same enum: `typeof` is `"object"` for it, `Array.isArray` is `false`, and a narrowed read (`m ? m.length : 0`, also of a record field) reads the bytes.
@@ -88,7 +88,7 @@ A union may instead have a `Date` member with primitives (`Date | string | numbe
 - `typeof` is `"object"` for the Date; truthiness is true for it.
 - `new Date(u)` builds a Date from the member held (a time value, a parsed string or a copy of the Date).
 - `u == n` and `u != n` against a number convert a string member to a number and a boolean to 0 or 1, as JavaScript does; a Date is never loosely equal to a number (its primitive is a time string), and an optional union that is `undefined` is not either.
-- `String()`, templates and `+` of such a union fail at conversion: a Date would give its local time string.
+- `String()`, templates and `+` of such a union give the member's string: a Date its local time string.
 
 ## `null` and `undefined`
 
