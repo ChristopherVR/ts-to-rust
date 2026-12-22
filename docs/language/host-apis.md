@@ -467,11 +467,11 @@ A Web Crypto `ArrayBuffer` result is represented by its bytes. For sharing a fre
 
 | Form | Notes |
 |---|---|
-| `input` | A string or a `URL`. An invalid URL rejects with `TypeError: Failed to parse URL from ...`; schemes other than `http` and `https` reject with `TypeError: fetch failed`. |
+| `input` | A string or a `URL`. An invalid URL rejects with `TypeError: Failed to parse URL from ...`. A `data:` URL is read as Fetch's data URL processor reads it (percent escapes, `;base64`, the MIME type, a `HEAD` request's null body) and, like a refused scheme, settles in the jobs undici takes; other schemes besides `http` and `https` reject with `TypeError: fetch failed`. |
 | `init.method` | A method token. `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST` and `PUT` are upper-cased in any case, others are sent as written; `CONNECT`, `TRACE` and `TRACK` reject. |
 | `init.headers` | An object literal of strings, an array literal of `[name, value]` pairs, or a `Headers`. |
 | `init.body` | A string (UTF-8, `text/plain;charset=UTF-8`), a `Uint8Array`, `URLSearchParams` (`application/x-www-form-urlencoded;charset=UTF-8`), `FormData` (`multipart/form-data`) or a `Blob` (its `type`, if any). A content type the headers set wins. A body with `GET` or `HEAD` rejects. |
-| `init.signal` | An `AbortSignal` (or `undefined`). One that has aborted rejects with its reason; one that aborts later rejects the pending fetch with its reason. |
+| `init.signal` | An `AbortSignal` (or `undefined`). One that has aborted rejects with its reason; one that aborts later rejects the pending fetch with its reason. For a `data:` URL an abort after the call returns leaves the response and throws an uncaught `TypeError: Cannot read properties of undefined (reading 'error')`, as Node.js 24 does. |
 | `init.redirect` | `'follow'` (up to 20 redirects), `'error'` (a redirect rejects with `TypeError: fetch failed`) or `'manual'` (the redirect response itself). |
 | `init.credentials`, `referrerPolicy`, `referrer`, `mode`, `cache`, `integrity`, `priority`, `keepalive` | Passed to a JavaScript host's `fetch` on `wasm32`; native requests send no cookies or referrer, as Node.js does. |
 | `RequestInit` object literals | Anywhere TypeScript types one as `RequestInit` (an argument of a `typeof fetch` value, a variable), with spread conditionals such as `...(signal ? { signal } : {})`. |
@@ -490,6 +490,8 @@ A Web Crypto `ArrayBuffer` result is represented by its bytes. For sharing a fre
 Natively, as undici does, a request sends `accept: */*`, `accept-language: *`, `sec-fetch-mode: cors`, `accept-encoding: gzip` and `user-agent: node` unless the program sets them. A connection or protocol failure rejects with `TypeError: fetch failed` (its `cause` is not provided).
 
 The response arrives whole before `fetch` resolves (natively and on `wasm32`); `response.body` then reads it in chunks of up to 64 KiB. Chunk boundaries differ between runs in Node.js as well, so a program cannot depend on them, but a size limit checked while reading does not stop the download early. Natively, `statusText` is the server's reason phrase and a received header value keeps trailing whitespace, as in undici (the response head is read as received, before ureq parses it). In a browser, cross-origin requests follow CORS, so a page sees only the headers the server exposes.
+
+`text()`, `arrayBuffer()`, `bytes()`, `json()` and `blob()` settle after the microtasks undici takes to read its body stream, of a clone and its original too, so output that orders them against other promise jobs matches. The body of a `Blob` is the exception (see [limitations](../limitations.md)).
 
 Cloning locks the previous `response.body` stream and replaces it with a fresh branch. A cancellation on one branch can wait for the other branch to finish reading or cancel. Releasing a reader's lock allows another reader to continue at the same offset and preserves `bodyUsed`.
 

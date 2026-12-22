@@ -5,7 +5,8 @@
 /// no base). On native targets the request runs on a thread of its own with ureq (rustls, and
 /// Mozilla's root certificates, the store Node.js bundles), following up to 20 redirects as
 /// undici does; on `wasm32` it is the JavaScript host's own `fetch`. Either way the response
-/// arrives whole and settles the promise in a host task. A response of any status resolves; a
+/// arrives whole and settles the promise in a host task. A `data:` URL is answered here as
+/// Fetch's data URL processor reads it, in microtasks as undici's is. A response of any status resolves; a
 /// request that fails (DNS, connection, TLS, an unsupported scheme) rejects with Node.js's
 /// `TypeError: fetch failed`.
 pub mod __tsr_host_fetch {
@@ -269,33 +270,48 @@ pub mod __tsr_host_fetch {
         }
 
         /// Takes the body, or fails as undici does once it has been read or a reader holds it.
-        fn take(&self) -> Result<Vec<u8>, Error> {
+        /// The bytes, and the microtasks after which undici's read of its body stream settles.
+        fn take(&self) -> (Result<Vec<u8>, Error>, u32) {
             let body = lock(&self.0.body);
             let Some(stream) = body.as_ref() else {
-                return Ok(Vec::new());
+                return (Ok(Vec::new()), 0);
             };
             let mut state = lock(&stream.0);
             if state.locked || state.disturbed {
-                return Err(type_error("Body is unusable: Body has already been read"));
+                return (
+                    Err(type_error("Body is unusable: Body has already been read")),
+                    0,
+                );
             }
             state.locked = true;
             state.disturbed = true;
+            let jobs = read_jobs(
+                state.tee.as_ref(),
+                state.bytes.is_empty(),
+                self.0.kind == "basic",
+            );
             state.finish(false);
-            Ok(Arc::unwrap_or_clone(::core::mem::take(&mut state.bytes)))
+            let bytes = Arc::unwrap_or_clone(::core::mem::take(&mut state.bytes));
+            (Ok(bytes), jobs)
         }
 
         /// `response.arrayBuffer()` and `response.bytes()`.
         pub fn bytes(&self) -> Promise<Vec<u8>> {
-            Promise::attempt(self.take())
+            let (bytes, jobs) = self.take();
+            later(jobs, bytes)
         }
 
         /// `response.text()`: UTF-8 with a leading byte order mark dropped and malformed
         /// sequences replaced.
         pub fn text(&self) -> Promise<Vec<u16>> {
-            Promise::attempt(self.take().map(|bytes| {
-                let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-                units(&String::from_utf8_lossy(bytes))
-            }))
+            let (bytes, jobs) = self.take();
+            later(
+                jobs,
+                bytes.map(|bytes| {
+                    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+                    units(&String::from_utf8_lossy(bytes))
+                }),
+            )
         }
     }
 
@@ -330,10 +346,7 @@ pub mod __tsr_host_fetch {
             // An earlier response.body reference stays locked to the tee.
             old.locked = true;
             let bytes = ::core::mem::take(&mut old.bytes);
-            let tee = Arc::new(Mutex::new(Tee {
-                parent: old.tee.take(),
-                ..Tee::default()
-            }));
+            let tee = tee_over(old.tee.take());
             drop(old);
             *body = Some(BodyStream::branch(bytes.clone(), tee.clone()));
             Some(BodyStream::branch(bytes, tee))
@@ -369,7 +382,75 @@ pub mod __tsr_host_fetch {
     struct Tee {
         parent: Option<Arc<Mutex<Tee>>>,
         closed: bool,
+        /// Whether a read has pulled the source through this tee.
+        pulled: bool,
+        /// Whether the microtask that starts the branches has run.
+        started: bool,
         pending: Vec<Promise<()>>,
+    }
+
+    /// A new tee over `parent`, whose branches start a microtask later.
+    fn tee_over(parent: Option<Arc<Mutex<Tee>>>) -> Arc<Mutex<Tee>> {
+        let tee = Arc::new(Mutex::new(Tee {
+            parent,
+            ..Tee::default()
+        }));
+        let starting = tee.clone();
+        super::__tsr_async::queue_microtask(move || {
+            lock(&starting).started = true;
+            Ok(())
+        });
+        tee
+    }
+
+    /// The microtasks undici's `consumeBody` takes to read a body to its end: two for the one
+    /// chunk and the close (one for an empty body a response received), and for a cloned body
+    /// those of pulling the source through the tees no read has pulled yet, and one more
+    /// before the first tee has started.
+    fn read_jobs(tee: Option<&Arc<Mutex<Tee>>>, empty: bool, received: bool) -> u32 {
+        let mut unpulled = 0;
+        let mut root_unstarted = 0;
+        let mut source = tee.cloned();
+        let teed = source.is_some();
+        while let Some(tee) = source {
+            let mut tee = lock(&tee);
+            root_unstarted = u32::from(!tee.started);
+            unpulled += u32::from(!tee.pulled);
+            tee.pulled = true;
+            source = tee.parent.clone();
+        }
+        match (empty, teed) {
+            (true, false) => 2 - u32::from(received),
+            (true, true) => 1 + root_unstarted,
+            (false, _) => 2 + unpulled + root_unstarted,
+        }
+    }
+
+    /// A promise that settles `jobs` microtasks from now.
+    fn later<T: Clone + Send + 'static>(jobs: u32, outcome: Result<T, Error>) -> Promise<T> {
+        if jobs == 0 {
+            return Promise::attempt(outcome);
+        }
+        let (promise, resolver) = Promise::with_resolvers();
+        hop(
+            jobs,
+            Box::new(move || match outcome {
+                Ok(value) => resolver.resolve(value),
+                Err(error) => resolver.reject(error),
+            }),
+        );
+        promise
+    }
+
+    fn hop(jobs: u32, settle: Box<dyn FnOnce() + Send>) {
+        super::__tsr_async::queue_microtask(move || {
+            if jobs > 1 {
+                hop(jobs - 1, settle);
+            } else {
+                settle();
+            }
+            Ok(())
+        });
     }
 
     impl StreamState {
@@ -634,43 +715,263 @@ pub mod __tsr_host_fetch {
             .get(&units("content-type"))
             .map(|value| mime_type(&text(&value)))
             .unwrap_or_default();
-        Promise::attempt(response.take().map(|bytes| {
-            super::__tsr_host_blob::build(
-                ::std::vec![super::__tsr_host_blob::from_bytes(bytes)],
-                &units(&media_type),
-            )
-        }))
+        let (bytes, jobs) = response.take();
+        later(
+            jobs,
+            bytes.map(|bytes| {
+                super::__tsr_host_blob::build(
+                    ::std::vec![super::__tsr_host_blob::from_bytes(bytes)],
+                    &units(&media_type),
+                )
+            }),
+        )
     }
 
-    /// A `Content-Type` value as Fetch's MIME type serializes it: the essence and parameter
-    /// names lower-cased, without spaces; empty when it is not a MIME type.
+    /// A header's `Content-Type` as Fetch extracts it: of the comma-separated values (commas
+    /// inside quotes aside), the last that parses and is not `*/*`, keeping an earlier value's
+    /// charset where it has the same essence. Empty when there is none.
     fn mime_type(value: &str) -> String {
-        let mut parts = value.split(';');
-        let essence = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
-        let token = |text: &str| {
-            !text.is_empty()
-                && text
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
-        };
-        match essence.split_once('/') {
-            Some((kind, subtype)) if token(kind) && token(subtype) => {}
-            _ => return String::new(),
-        }
-        let mut out = essence;
-        for parameter in parts {
-            let Some((name, value)) = parameter.split_once('=') else {
-                continue;
-            };
-            let name = name.trim().to_ascii_lowercase();
-            if token(&name) && !value.is_empty() {
-                out.push(';');
-                out.push_str(&name);
-                out.push('=');
-                out.push_str(value.trim_end());
+        let mut chosen: Option<MimeType> = None;
+        let mut charset: Option<String> = None;
+        let (mut start, mut quoted, mut escaped) = (0, false, false);
+        for (at, c) in value.char_indices().chain([(value.len(), ',')]) {
+            if escaped {
+                escaped = false;
+                if at < value.len() {
+                    continue;
+                }
+            }
+            match c {
+                '"' => quoted = !quoted,
+                '\\' if quoted => escaped = true,
+                ',' if !quoted || at == value.len() => {
+                    let part = &value[start..at];
+                    start = at + 1;
+                    let Some(mut mime) = parse_mime(part) else {
+                        continue;
+                    };
+                    if mime.essence == "*/*" {
+                        continue;
+                    }
+                    let own = mime.parameters.iter().find(|(name, _)| name == "charset");
+                    match &chosen {
+                        Some(last) if last.essence == mime.essence => {
+                            if let (None, Some(carried)) = (own, &charset) {
+                                mime.parameters.push((String::from("charset"), carried.clone()));
+                            }
+                        }
+                        _ => charset = own.map(|(_, value)| value.clone()),
+                    }
+                    chosen = Some(mime);
+                }
+                _ => {}
             }
         }
-        out
+        chosen.map_or_else(String::new, |mime| mime.serialize())
+    }
+
+    struct MimeType {
+        essence: String,
+        parameters: Vec<(String, String)>,
+    }
+
+    impl MimeType {
+        fn serialize(&self) -> String {
+            let mut out = self.essence.clone();
+            for (name, value) in &self.parameters {
+                out.push(';');
+                out.push_str(name);
+                out.push('=');
+                if !value.is_empty() && token(value) {
+                    out.push_str(value);
+                } else {
+                    out.push('"');
+                    for c in value.chars() {
+                        if c == '"' || c == '\\' {
+                            out.push('\\');
+                        }
+                        out.push(c);
+                    }
+                    out.push('"');
+                }
+            }
+            out
+        }
+    }
+
+    fn token(text: &str) -> bool {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+    }
+
+    /// The WHATWG "parse a MIME type" algorithm.
+    fn parse_mime(input: &str) -> Option<MimeType> {
+        let space = |c: char| matches!(c, '\t' | '\n' | '\r' | ' ');
+        let input = input.trim_matches(space);
+        let (kind, rest) = input.split_once('/')?;
+        let end = rest.find(';').unwrap_or(rest.len());
+        let (subtype, mut rest) = rest.split_at(end);
+        let subtype = subtype.trim_end_matches(space);
+        if !token(kind) || !token(subtype) {
+            return None;
+        }
+        let essence = ::std::format!("{kind}/{subtype}").to_ascii_lowercase();
+        let mut parameters: Vec<(String, String)> = Vec::new();
+        while let Some(after) = rest.strip_prefix(';') {
+            let after = after.trim_start_matches(space);
+            let end = after.find([';', '=']).unwrap_or(after.len());
+            let name = after[..end].to_ascii_lowercase();
+            rest = &after[end..];
+            let Some(mut value) = rest.strip_prefix('=') else {
+                continue;
+            };
+            let value = if let Some(quoted) = value.strip_prefix('"') {
+                let mut text = String::new();
+                let mut chars = quoted.char_indices();
+                let mut end = quoted.len();
+                while let Some((at, c)) = chars.next() {
+                    match c {
+                        '"' => {
+                            end = at + 1;
+                            break;
+                        }
+                        '\\' => text.push(chars.next().map_or('\\', |(_, c)| c)),
+                        c => text.push(c),
+                    }
+                }
+                value = &quoted[end..];
+                rest = &value[value.find(';').unwrap_or(value.len())..];
+                text
+            } else {
+                let end = value.find(';').unwrap_or(value.len());
+                rest = &value[end..];
+                let text = value[..end].trim_end_matches(space);
+                if text.is_empty() {
+                    continue;
+                }
+                String::from(text)
+            };
+            let valid = value
+                .chars()
+                .all(|c| c == '\t' || (' '..='~').contains(&c) || ('\u{80}'..='\u{ff}').contains(&c));
+            if token(&name) && valid && !parameters.iter().any(|(other, _)| *other == name) {
+                parameters.push((name, value));
+            }
+        }
+        Some(MimeType {
+            essence,
+            parameters,
+        })
+    }
+
+    /// Fetch's "data: URL processor" over the serialized URL without its fragment: the MIME
+    /// type and the body, `None` for a network error.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn data_url(url: &str) -> Option<(String, Vec<u8>)> {
+        let (_, rest) = url.split_once(':')?;
+        let (media, data) = rest.split_once(',')?;
+        let mut media = media.trim_matches(|c| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' '));
+        let data = data.as_bytes();
+        let mut body = Vec::with_capacity(data.len());
+        let mut at = 0;
+        while at < data.len() {
+            let hex = |offset: usize| {
+                data.get(at + offset)
+                    .and_then(|byte| char::from(*byte).to_digit(16))
+            };
+            match (data[at], hex(1), hex(2)) {
+                (b'%', Some(high), Some(low)) => {
+                    body.push((high * 16 + low) as u8);
+                    at += 3;
+                }
+                (byte, ..) => {
+                    body.push(byte);
+                    at += 1;
+                }
+            }
+        }
+        // `...;base64` (spaces allowed after the semicolon).
+        let cut = media.len().checked_sub(6);
+        if let Some(cut) = cut
+            && media.is_char_boundary(cut)
+            && media[cut..].eq_ignore_ascii_case("base64")
+            && let Some(before) = media[..cut].trim_end_matches(' ').strip_suffix(';')
+        {
+            let text: Vec<u16> = body.iter().map(|byte| u16::from(*byte)).collect();
+            body = super::__tsr_host_base64::atob(&text)
+                .ok()?
+                .into_iter()
+                .map(|unit| unit as u8)
+                .collect();
+            media = before;
+        }
+        let media = if media.starts_with(';') {
+            ::std::format!("text/plain{media}")
+        } else {
+            String::from(media)
+        };
+        let mime = parse_mime(&media).map_or_else(
+            || String::from("text/plain;charset=US-ASCII"),
+            |mime| mime.serialize(),
+        );
+        Some((mime, body))
+    }
+
+    /// A URL the program answers itself (`data:`), or a scheme Node.js refuses: the promise
+    /// settles three microtasks later, as undici's does. An abort before the call returns
+    /// rejects it; a later one leaves it and throws undici's uncaught `TypeError`, as Node.js
+    /// 24 does.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn local(request: Outgoing) -> Promise<Response> {
+        let (promise, resolver) = Promise::with_resolvers();
+        let started = Arc::new(Mutex::new(false));
+        if let Some(signal) = request.signal.clone() {
+            let (resolver, started) = (resolver.clone(), started.clone());
+            super::__tsr_host_abort::on_abort(&signal, move |reason| {
+                if !*lock(&started) {
+                    return resolver.reject(reason);
+                }
+                super::__tsr_async::next_tick(|| {
+                    Err(type_error(
+                        "Cannot read properties of undefined (reading 'error')",
+                    ))
+                });
+            });
+        }
+        let url = request.url.split('#').next().unwrap_or_default();
+        let response = url
+            .starts_with("data:")
+            .then(|| data_url(url))
+            .flatten()
+            .map(|(mime, body)| {
+                Response::received(
+                    String::from("basic"),
+                    200,
+                    String::from("OK"),
+                    String::from(url),
+                    false,
+                    ::std::vec![(String::from("content-type"), mime)],
+                    (request.method != "HEAD").then_some(body),
+                )
+            });
+        let settle = move || {
+            match response {
+                Some(response) => resolver.resolve(response),
+                None => resolver.reject(failed()),
+            }
+            Ok(())
+        };
+        super::__tsr_async::queue_microtask(move || {
+            *lock(&started) = true;
+            super::__tsr_async::queue_microtask(move || {
+                super::__tsr_async::queue_microtask(settle);
+                Ok(())
+            });
+            Ok(())
+        });
+        promise
     }
 
     // The operations of the host table (native/src/emitter/host.rs): owned receivers first.
@@ -802,18 +1103,26 @@ pub mod __tsr_host_fetch {
     // @helper host_fetch_json
     /// `response.json()`: the body's text parsed as `JSON.parse` parses it, a dynamic value.
     pub fn response_json(response: Response) -> Promise<super::__tsr_dyn::Value> {
-        Promise::attempt(response.take().and_then(|bytes| {
-            let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-            super::__tsr_dyn::json_parse(&units(&String::from_utf8_lossy(bytes)))
-        }))
+        let (bytes, jobs) = response.take();
+        later(
+            jobs,
+            bytes.and_then(|bytes| {
+                let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+                super::__tsr_dyn::json_parse(&units(&String::from_utf8_lossy(bytes)))
+            }),
+        )
     }
 
     /// `request.json()`: the request body's text parsed as `JSON.parse` parses it.
     pub fn request_json(request: Request) -> Promise<super::__tsr_dyn::Value> {
-        Promise::attempt(request.0.take().and_then(|bytes| {
-            let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-            super::__tsr_dyn::json_parse(&units(&String::from_utf8_lossy(bytes)))
-        }))
+        let (bytes, jobs) = request.0.take();
+        later(
+            jobs,
+            bytes.and_then(|bytes| {
+                let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+                super::__tsr_dyn::json_parse(&units(&String::from_utf8_lossy(bytes)))
+            }),
+        )
     }
     // @end-helper
 
@@ -919,11 +1228,22 @@ pub mod __tsr_host_fetch {
         headers: Headers,
         body: Option<Vec<u8>>,
         body_used: Mutex<bool>,
+        /// The tees of the body stream `clone` made, as a response's.
+        tee: Mutex<Option<Arc<Mutex<Tee>>>>,
         signal: Option<super::__tsr_host_abort::AbortSignal>,
         options: Vec<(String, String)>,
     }
 
     impl Outgoing {
+        /// Tees the body stream: the tee both this request and its clone then read through.
+        fn tee_again(&self) -> Option<Arc<Mutex<Tee>>> {
+            self.body.as_ref()?;
+            let mut tee = lock(&self.tee);
+            let branch = tee_over(tee.take());
+            *tee = Some(branch.clone());
+            Some(branch)
+        }
+
         fn option(&self, name: &str) -> Option<&str> {
             self.options
                 .iter()
@@ -932,16 +1252,20 @@ pub mod __tsr_host_fetch {
                 .map(|(_, value)| value.as_str())
         }
 
-        fn take(&self) -> Result<Vec<u8>, Error> {
+        fn take(&self) -> (Result<Vec<u8>, Error>, u32) {
             let Some(bytes) = &self.body else {
-                return Ok(Vec::new());
+                return (Ok(Vec::new()), 0);
             };
             let mut used = lock(&self.body_used);
             if *used {
-                return Err(type_error("Body is unusable: Body has already been read"));
+                return (
+                    Err(type_error("Body is unusable: Body has already been read")),
+                    0,
+                );
             }
             *used = true;
-            Ok(bytes.clone())
+            let jobs = read_jobs(lock(&self.tee).as_ref(), bytes.is_empty(), false);
+            (Ok(bytes.clone()), jobs)
         }
     }
 
@@ -1031,6 +1355,7 @@ pub mod __tsr_host_fetch {
             headers,
             body,
             body_used: Mutex::new(false),
+            tee: Mutex::new(None),
             signal: init
                 .signal
                 .or_else(|| base.and_then(|base| base.signal.clone())),
@@ -1092,20 +1417,26 @@ pub mod __tsr_host_fetch {
             headers: headers_copy(request.0.headers.clone()),
             body: request.0.body.clone(),
             body_used: Mutex::new(false),
+            tee: Mutex::new(request.0.tee_again()),
             signal: request.0.signal.clone(),
             options: request.0.options.clone(),
         })))
     }
 
     pub fn request_text(request: Request) -> Promise<Vec<u16>> {
-        Promise::attempt(request.0.take().map(|bytes| {
-            let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-            units(&String::from_utf8_lossy(bytes))
-        }))
+        let (bytes, jobs) = request.0.take();
+        later(
+            jobs,
+            bytes.map(|bytes| {
+                let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+                units(&String::from_utf8_lossy(bytes))
+            }),
+        )
     }
 
     pub fn request_bytes(request: Request) -> Promise<Vec<u8>> {
-        Promise::attempt(request.0.take())
+        let (bytes, jobs) = request.0.take();
+        later(jobs, bytes)
     }
 
     pub fn request_blob(request: Request) -> Promise<super::__tsr_host_blob::Blob> {
@@ -1115,12 +1446,16 @@ pub mod __tsr_host_fetch {
             .get(&units("content-type"))
             .map(|value| mime_type(&text(&value)))
             .unwrap_or_default();
-        Promise::attempt(request.0.take().map(|bytes| {
-            super::__tsr_host_blob::build(
-                ::std::vec![super::__tsr_host_blob::from_bytes(bytes)],
-                &units(&media_type),
-            )
-        }))
+        let (bytes, jobs) = request.0.take();
+        later(
+            jobs,
+            bytes.map(|bytes| {
+                super::__tsr_host_blob::build(
+                    ::std::vec![super::__tsr_host_blob::from_bytes(bytes)],
+                    &units(&media_type),
+                )
+            }),
+        )
     }
 
     /// `fetch(input, init?)`: a promise of the response. Undici rejects (it does not throw) when
@@ -1129,25 +1464,48 @@ pub mod __tsr_host_fetch {
     pub fn fetch(input: Input, init: Option<RequestInit>) -> Promise<Response> {
         let request = match outgoing(input, init) {
             Ok(request) => request,
-            Err(error) => return Promise::rejected(error),
+            Err(error) => return refused(error),
         };
         let Some(signal) = request.signal.clone() else {
             return send(request);
         };
         if super::__tsr_host_abort::aborted(signal.clone()) {
-            return Promise::rejected(super::__tsr_host_abort::reason(signal));
+            return refused(super::__tsr_host_abort::reason(signal));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !is_network(&request.url) {
+            return local(request);
         }
         let (aborted, resolver) = Promise::with_resolvers();
         super::__tsr_host_abort::on_abort(&signal, move |reason| resolver.reject(reason));
         super::__tsr_async::race(::std::vec![send(request), aborted])
     }
 
+    /// A request `fetch` cannot make: undici's promise rejects one microtask later.
+    fn refused(error: Error) -> Promise<Response> {
+        let (promise, resolver) = Promise::with_resolvers();
+        super::__tsr_async::queue_microtask(move || {
+            resolver.reject(error);
+            Ok(())
+        });
+        promise
+    }
+
     fn failed() -> Error {
         type_error("fetch failed")
     }
 
+    /// Whether a serialized URL is one a request goes out for.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_network(url: &str) -> bool {
+        url.starts_with("http:") || url.starts_with("https:")
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn send(request: Outgoing) -> Promise<Response> {
+        if !is_network(&request.url) {
+            return local(request);
+        }
         super::__tsr_async::host_thread(move || exchange(request))
     }
 
@@ -1156,10 +1514,6 @@ pub mod __tsr_host_fetch {
     #[cfg(not(target_arch = "wasm32"))]
     fn exchange(request: Outgoing) -> Result<Response, Error> {
         use ::ureq::ResponseExt;
-        let scheme = request.url.split(':').next().unwrap_or_default();
-        if scheme != "http" && scheme != "https" {
-            return Err(failed());
-        }
         // `redirect: 'error'` and `'manual'` stop at the first redirect: undici rejects the
         // first and resolves to the redirect response itself for the second.
         let redirect = request.option("redirect").unwrap_or("follow").to_owned();

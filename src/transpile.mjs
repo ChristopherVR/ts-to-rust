@@ -20537,7 +20537,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           (function scan(node) {
             if (ts.isIdentifier(node) && node !== decl.name && checker.getSymbolAtLocation(node) === symbol
                 && isWriteSite(node, aliased)) {
-              failShared(node, shareableKind(aliased.type), 'an alias of an array, dictionary, Map or Set cannot change it; change the original');
+              const reason = 'an alias of an array, dictionary, Map or Set cannot change it; change the original';
+              // The shared model has no BigInt typed arrays; views do.
+              if (bigTyped(aliased.type)) views.unsupported(node, [typedOf(aliased.type)], reason);
+              failShared(node, shareableKind(aliased.type), reason);
             }
             ts.forEachChild(node, scan);
           })(currentFunction);
