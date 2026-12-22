@@ -3022,6 +3022,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // `undefined` result panics).
     if (value.type === 'optionaltext' && target === 'text' && node && isJsonText(node)) return { kind: 'unwrap', value: value.ir };
     const ownedFn = funcOf(target) ? target : funcOf(definedOf(target)) ? definedOf(target) : undefined;
+    const discarding = discardingResult(value, ownedFn ? fnFromFunc(ownedFn) : definedOf(target) ?? target);
+    if (discarding) return coerce(discarding, target, node);
     if (funcOf(value.type)) {
       const handler = ownedFn ?? unionAt(target)?.members.find(funcOf);
       if (handler && handler !== value.type) {
@@ -13729,7 +13731,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const async = promises.isAsync(fnNode);
     // An async function value where a function returning a promise is expected: its body is an
     // async block owning copies of what it captures, as for an async callback.
-    if (async && !fnNode.asteriskToken && !promisedOf(signature.result)) {
+    // Where the function type returns nothing (`() => void`), the promise is discarded, as
+    // the caller of the function discards it.
+    if (async && !fnNode.asteriskToken && !promisedOf(signature.result) && signature.result !== 'void') {
       fail(fnNode, 'async function values are unsupported (async arrows are supported as callbacks)');
     }
     if (fnNode.typeParameters?.length) fail(fnNode, 'generic closures are unsupported');
@@ -25057,6 +25061,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const inspect = inspectedClasses(hierarchy);
     return { kind: 'errorobject', value: value.ir, ...inspect ? { inspect } : {} };
+  }
+
+  // A module function used where the function type returns nothing (`onDone(save)` of an async
+  // `save`): a function calling it and dropping what it returns. (Each use of a module function
+  // as a value is a new function value.)
+  function discardingResult(value, target) {
+    const to = fnOf(target), from = value.ir?.kind === 'fnref' && fnOf(value.type);
+    if (!to || !from || to.result !== 'void' || from.result === 'void'
+        || to.params.join(';') !== from.params.join(';') || to.params.some(param => param.startsWith('mut<'))) return undefined;
+    const names = to.params.map((_, index) => '__tsr_arg' + index);
+    const call = { kind: 'call', name: value.ir.name, args: names.map(name => ({ kind: 'variable', name })) };
+    return { type: target, ir: { kind: 'closure', type: target, params: names.map(name => ({ name })), body: [{ kind: 'expr', value: call }] } };
   }
 
   // `throw f` or a rejection with `f`, a function value. The error holds the function: `typeof`
