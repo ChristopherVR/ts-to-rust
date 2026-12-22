@@ -183,3 +183,15 @@ export function emitted(): string {
   return log.join() + n;
 }
 `, ['emitted']));
+
+test('map and filter inside an optional chain match Node', t => compareStrings(t, `
+export function chained(): string {
+  const byTag = new Map<string, { id: string }[]>();
+  byTag.set('vip', [{ id: 'c' }, { id: 'd' }]);
+  const a = byTag.get('vip')?.map(o => o.id).join();
+  const b = byTag.get('no')?.map(o => o.id).join();
+  const c = byTag.get('vip')?.filter(o => o.id > 'c').length;
+  const d = byTag.get('no')?.map(o => o.id);
+  return [a, b, c, String(d)].join('|');
+}
+`, ['chained']));

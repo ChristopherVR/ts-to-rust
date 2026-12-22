@@ -13634,9 +13634,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (node.arguments.length !== (reduce ? 2 : 1)) {
       fail(node, reduce ? 'reduce requires a callback and an initial value' : 'callback methods take one callback (no thisArg)');
     }
-    // `map`, `filter` and `flatMap` make a new array (a shared handle only once stored).
+    // `map`, `filter` and `flatMap` make a new array (a shared handle only once stored). Of an
+    // optional chain, this is the call on the value present: not the chain's `undefined`.
+    const written = node.flags & ts.NodeFlags.OptionalChain && ['map', 'filter', 'flatmap'].includes(op)
+      ? checker.getNonNullableType(checker.getTypeAtLocation(node)) : checker.getTypeAtLocation(node);
     let callType = op === 'foreach' ? undefined : ['map', 'filter', 'flatmap'].includes(op)
-      ? unshared(valueType(checker.getTypeAtLocation(node))) : valueType(checker.getTypeAtLocation(node));
+      ? unshared(valueType(written)) : valueType(written);
     if (!callType && op === 'map' && ts.isNewExpression(node.parent) && node.parent.arguments?.[0] === node) {
       const mapParts = mapOf(unshared(safeValueType(checker.getContextualType(node.parent) ?? typeAt(node.parent))));
       if (mapParts) callType = arrayOf(tupleFromFields([{ name: '_0', type: mapParts[0] }, { name: '_1', type: mapParts[1] }]));
