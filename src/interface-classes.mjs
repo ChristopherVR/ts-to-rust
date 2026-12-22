@@ -38,8 +38,10 @@ export function rewriteInterfaceClasses(program, entry, host, errorsOf) {
           || has(statement, K.DefaultKeyword) || has(statement, K.DeclareKeyword)) continue;
       const symbol = checker.getSymbolAtLocation(statement.name);
       const type = checker.getDeclaredTypeOfSymbol(symbol);
+      // (A generic method cannot be a function value in an object type either.)
       const data = checker.getPropertiesOfType(type).some(member => member.declarations?.every(ts.isPropertySignature)
-        && !checker.getTypeOfSymbol(member).getCallSignatures().length);
+        && !checker.getTypeOfSymbol(member).getCallSignatures().length
+        || member.declarations?.some(declaration => ts.isMethodSignature(declaration) && declaration.typeParameters));
       if (symbol.declarations.length === 1 && data && !type.getCallSignatures().length && !type.getConstructSignatures().length
           && !checker.getIndexInfosOfType(type).length) interfaces.set(symbol, { declaration: statement, classes: [] });
     }

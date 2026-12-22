@@ -107,3 +107,29 @@ test('classes and class expressions for constructor types of interfaces', async 
 test('members of computed unions of classes, and classes that look alike', async t => {
   await compareStrings(t, UNIONS, ['computed', 'chosen']);
 });
+
+const VISITOR = `
+interface Visitor<R> { visitNum(n: Num): R; visitAdd(n: Add): R; visitMul(n: Mul): R; }
+interface Expr { accept<R>(v: Visitor<R>): R; }
+class Num implements Expr { constructor(readonly value: number) {} accept<R>(v: Visitor<R>): R { return v.visitNum(this); } }
+class Add implements Expr { constructor(readonly l: Expr, readonly r: Expr) {} accept<R>(v: Visitor<R>): R { return v.visitAdd(this); } }
+class Mul implements Expr { constructor(readonly l: Expr, readonly r: Expr) {} accept<R>(v: Visitor<R>): R { return v.visitMul(this); } }
+class Evaluate implements Visitor<number> {
+  visitNum(n: Num) { return n.value; }
+  visitAdd(n: Add): number { return n.l.accept(this) + n.r.accept(this); }
+  visitMul(n: Mul): number { return n.l.accept(this) * n.r.accept(this); }
+}
+class Print implements Visitor<string> {
+  visitNum(n: Num) { return String(n.value); }
+  visitAdd(n: Add): string { return \`(\${n.l.accept(this)} + \${n.r.accept(this)})\`; }
+  visitMul(n: Mul): string { return \`\${n.l.accept(this)} * \${n.r.accept(this)}\`; }
+}
+export function visit(): string {
+  const e: Expr = new Mul(new Add(new Num(1), new Num(2)), new Num(4));
+  return e.accept(new Print()) + " = " + e.accept(new Evaluate());
+}
+`;
+
+test('generic methods declared in an interface (the visitor pattern)', async t => {
+  await compareStrings(t, VISITOR, ['visit']);
+});
