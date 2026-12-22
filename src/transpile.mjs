@@ -28,6 +28,7 @@ import { createHoles } from './holes.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
 import { createReasonLocals } from './reason-locals.mjs';
+import { createUncheckedReads } from './unchecked-reads.mjs';
 import { createCatchReach, DATA as DATA_REACHES, INSTANCE as INSTANCE_REACHES, PRIMITIVE as PRIMITIVE_REACHES } from './catch-reach.mjs';
 import { createBufferViews, viewKindOf } from './buffer-views.mjs';
 import { streamViewKinds } from './streams.mjs';
@@ -7950,8 +7951,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (definedOf(value.type)) {
         // The native code panics where JavaScript continues with `undefined` (and may throw a
-        // TypeError later); a catch clause could observe the difference.
-        if (insideCaughtBlock(node) && !checkedHandlerRead(node, value)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
+        // TypeError later); a catch clause could observe the difference. (src/unchecked-reads.mjs
+        // says where the value is there, or where `undefined` computes as it does here.)
+        if (insideCaughtBlock(node) && !checkedHandlerRead(node, value) && !uncheckedReads().proven(node.expression)) {
+          if (definedOf(value.type) === 'f64' && uncheckedReads().numeric(node)) {
+            return { type: 'f64', ir: { kind: 'bytefallback', left: value.ir, right: numberIr('f64', 'NaN') } };
+          }
+          if (uncheckedReads().textual(node)) return value;
+          fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
+        }
         return { type: definedOf(value.type), ir: { kind: 'unwrap', value: value.ir } };
       }
       return value;
@@ -20693,6 +20701,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return { kind: 'let', name: local.name, type, mutable: changes || lendsArray, value: coerce(expr, type, decl.initializer) };
     });
+  }
+
+  let uncheckedReadProofs;
+  function uncheckedReads() {
+    return uncheckedReadProofs ??= createUncheckedReads({ checker, isLibrary: file => file.isDeclarationFile || isDefaultLibrary(file),
+      sourceFiles: () => [...modules.keys()], holey: node => holes.holeyValue(node) });
   }
 
   let reasonLocalKinds;

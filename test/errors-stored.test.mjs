@@ -296,3 +296,60 @@ class Base extends Error { constructor(m: string) { super(m); Object.setPrototyp
 class Sub extends Base {}
 export function g(): string { return String(new Sub('x') instanceof Sub); }`, /would change/u],
 ]));
+
+test('non-null assertions inside try where the value is there or computes as undefined does', async t => {
+  await compareStrings(t, `
+function proven(xs: number[], grid: string[][]): string {
+  try {
+    let total = 0;
+    for (let i = 0; i < xs.length; i++) { const x = xs[i]!; total += x; }
+    for (let i = xs.length - 1; i >= 0; i--) total += xs[i]!;
+    if (xs.length > 1) total += xs[1]! + xs[xs.length - 1]!;
+    let text = '';
+    for (let y = 0; y < grid.length; y++) for (let x = 0; x < grid[y]!.length; x++) text += grid[y]![x]!;
+    return total + text;
+  } catch (e) { return 'caught'; }
+}
+function guarded(m: Map<string, number>, k: string): string {
+  let out = '';
+  try {
+    if (m.has(k)) { const v = m.get(k)!; return 'v' + v; }
+    if (!m.has('z')) return 'none';
+    const z = m.get('z')!;
+    out = 'z' + z;
+  } catch (e) { out = 'caught'; }
+  return out;
+}
+function missing(xs: number[], words: string[]): string {
+  let out = '';
+  try {
+    const a = xs[7]! + 1, b = xs[7]! * 2, c = -xs[7]!, d = Math.max(xs[7]!, 3);
+    const less = xs[7]! < 3, more = xs[7]! >= 3, same = xs[7]! === 3, not = xs[7]! !== 3;
+    let e = 10; e += xs[7]!;
+    const f = 'w' + words[9]! + \`\${xs[9]!}\` + String(words[4]!) + words[0]!;
+    out = [a, b, c, d, less, more, same, not, e].join() + f;
+  } catch (e) { out = 'caught'; }
+  return out;
+}
+export function values(): string {
+  const m = new Map<string, number>([['a', 1], ['z', 2]]);
+  return proven([1, 2, 3], [['a', 'b'], ['c']]) + proven([], []) + guarded(m, 'a') + guarded(m, 'b') + guarded(new Map(), 'q')
+    + missing([1], ['q']);
+}
+`, ['values']);
+});
+
+test('non-null assertions inside try that a catch clause could tell apart fail at conversion', t => rejects(t, [
+  ['an entry deleted after the test', `
+export function g(): string { const m = new Map([['a', 1]]); try { if (m.has('a')) { m.delete('a'); const v = m.get('a')!; return 'v' + v; } return ''; } catch { return 'c'; } }`, /non-null assertion inside a try/u],
+  ['an entry a call may delete', `
+const m = new Map([['a', 1]]);
+function drop(): void { m.clear(); }
+export function g(): string { try { if (m.has('a')) { drop(); const v = m.get('a')!; return 'v' + v; } return ''; } catch { return 'c'; } }`, /non-null assertion inside a try/u],
+  ['an array shortened in the loop', `
+export function g(): string { const xs = [1, 2, 3]; try { let t = ''; for (let i = 0; i < xs.length; i++) { xs.pop(); const x = xs[i]!; t += x; } return t; } catch { return 'c'; } }`, /non-null assertion inside a try/u],
+  ['a value stored where undefined would be kept', `
+export function g(): string { const xs = [1]; try { const v = xs[5]!; return 'v' + (v + 1); } catch { return 'c'; } }`, /non-null assertion inside a try/u],
+  ['elements that may be null', `
+export function g(): string { const xs: (number | null)[] = [null]; try { return String(xs[0]! * 2); } catch { return 'c'; } }`, /non-null assertion inside a try/u],
+]));
