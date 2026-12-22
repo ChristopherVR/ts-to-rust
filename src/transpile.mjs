@@ -3104,6 +3104,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (adopted) return adopted;
     const iterated = generators.fromArray(value, target, node);
     if (iterated) return iterated;
+    if (generatorParts(target)?.async && classOf(value.type) && node) {
+      const asynchronous = generators.fromAsyncClass(value, target, node, classMember(node, 'next'));
+      if (asynchronous) return asynchronous;
+    }
     if (yieldedOf(target) && classOf(value.type)) {
       const iterator = classIterator(value, node, true);
       // An object with a `next()` of its own is its iterator; else each iteration asks

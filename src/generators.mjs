@@ -253,7 +253,7 @@ export function createGeneratorLowering(ctx) {
   function asyncIterable(value, node) {
     value = iterableInput(value, node);
     const parts = generatorParts(value.type);
-    if (parts?.async) return value;
+    if (parts?.async) return iterate(value);
     const element = ctx.elementOf(value.type) ?? parts?.yields;
     if (!element) fail(node, `for await needs an async iterable, an array or an iterable, got ${value.type}`);
     if (ctx.elementOf(value.type)) checkCopied(node, 'for await over an array');
@@ -676,10 +676,23 @@ export function createGeneratorLowering(ctx) {
       make: make({ type: value.type, ir: { kind: 'variable', name } }).ir };
   }
 
+  // An object with a `[Symbol.asyncIterator]()` method where an `AsyncIterable` is expected:
+  // its async iterator, made anew for each iteration unless the object is its own.
+  function fromAsyncClass(value, target, node, ownIterator) {
+    if (!generatorParts(target)?.async) return undefined;
+    const make = held => {
+      const source = ctx.asyncClassIterator(held, node);
+      return source && (source.methods ? asyncAdapter(source.iterator, source.methods) : source.iterator);
+    };
+    const iterator = make(value);
+    if (iterator?.type !== target) return undefined;
+    return ownIterator ? iterator.ir : reiterable(value, make);
+  }
+
   // The iterator a loop or a delegation reads (`[Symbol.iterator]()` of the value).
   function iterate(value) {
     const parts = generatorParts(value.type);
-    return parts && !parts.async ? { ...value, ir: { kind: 'geniterate', input: value.ir } } : value;
+    return parts ? { ...value, ir: { kind: 'geniterate', input: value.ir } } : value;
   }
 
   // Generator expressions: `yield` used as a value, `iterator.next(value)`,
@@ -1096,6 +1109,10 @@ export function createGeneratorLowering(ctx) {
     const callee = node.expression;
     if (ts.isElementAccessExpression(callee) && !callee.questionDotToken && !node.questionDotToken && !node.arguments.length) {
       const key = ctx.stripParens(callee.argumentExpression);
+      if (ts.isPropertyAccessExpression(key) && key.name.text === 'asyncIterator' && key.expression.getText() === 'Symbol'
+          && generatorParts(ctx.valueType(ctx.typeAt(callee.expression)) ?? '')?.async) {
+        return iterate(ctx.expression(callee.expression, locals));
+      }
       if (ts.isPropertyAccessExpression(key) && key.name.text === 'iterator' && ts.isIdentifier(key.expression)
           && key.expression.text === 'Symbol' && libraryDeclared(checker.getSymbolAtLocation(key.expression))) {
         if (ctx.valueType(ctx.typeAt(callee.expression)) === 'host<urlsearchparams>') {
@@ -1219,7 +1236,7 @@ export function createGeneratorLowering(ctx) {
     ];
   }
 
-  return { valueType, body, statement, expression, fromArray, reiterable, iterate, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
+  return { valueType, body, statement, expression, fromArray, fromAsyncClass, reiterable, iterate, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
     isGenerator, resultOf, resolvedResult, containsIterator, paramsIterator, collectionInput,
     checkSuspendedLoop };
 }

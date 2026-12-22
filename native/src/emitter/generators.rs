@@ -169,7 +169,10 @@ impl Emitter<'_> {
                 )
             }
             Expr::GenIterate { input } => {
-                let (receiver, ty) = self.generator_receiver(input, scope)?;
+                let (receiver, ty) = self.receiver(input, scope)?;
+                if ty.generator_parts().is_none() {
+                    return invalid(format!("expected an iterator, got {ty}"));
+                }
                 (ty, resume(format!("{receiver}.iterate()"))?)
             }
             Expr::GenNext { input } => {

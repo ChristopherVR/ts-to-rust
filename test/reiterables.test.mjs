@@ -23,3 +23,26 @@ export function kinds(): string { function* g() { yield 7; } return again([1, 2]
 export function unread(): string { let n = 0; for (const _ of [1, 2].values()) n++; return String(n); }
 `, ['classes', 'lazy', 'nested', 'maps', 'explicit', 'generators', 'awaited', 'sized', 'delegated', 'kinds', 'unread']);
 });
+
+test('a class instance is an async iterable wherever one is expected', async t => {
+  await compareAwaited(t, `
+class Numbers { constructor(private n: number) {} async *[Symbol.asyncIterator](): AsyncGenerator<number> { for (let i = 0; i < this.n; i++) yield i; } }
+async function sum(source: AsyncIterable<number>): Promise<number> { let t = 0; for await (const v of source) t += v; for await (const v of source) t += v * 100; return t; }
+export async function methods(): Promise<string> { return String(await sum(new Numbers(4))); }
+export async function generators(): Promise<string> { async function* g() { yield 1; yield 2; } return String(await sum(g())); }
+class Counter { i = 0; async next(): Promise<IteratorResult<number>> { if (this.i < 3) return { value: this.i++, done: false }; return { value: undefined, done: true }; } [Symbol.asyncIterator]() { return this; } }
+export async function own(): Promise<string> { const c = new Counter(); return String(await sum(c)) + c.i; }
+class Pages { opened = 0; [Symbol.asyncIterator](): AsyncIterator<number> { this.opened++; let n = 0; return { next: async (): Promise<IteratorResult<number>> => { if (n < 3) return { value: n++, done: false }; return { value: undefined, done: true }; } }; } }
+export async function factory(): Promise<string> { const p = new Pages(); const out = await sum(p); return out + ':' + p.opened; }
+export async function delegated(): Promise<string> {
+  async function* twice(source: AsyncIterable<number>) { yield* source; yield* source; }
+  let out = '';
+  for await (const v of twice(new Numbers(2))) out += v;
+  return out;
+}
+export async function explicit(): Promise<string> {
+  async function first(source: AsyncIterable<number>): Promise<string> { const it = source[Symbol.asyncIterator](); const a = await it.next(); const b = await it.next(); return '' + a.value + b.value; }
+  return await first(new Numbers(3)) + await first(new Numbers(3));
+}
+`, ['methods', 'generators', 'own', 'factory', 'delegated', 'explicit']);
+});

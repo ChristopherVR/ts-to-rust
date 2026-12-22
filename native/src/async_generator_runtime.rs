@@ -134,6 +134,50 @@ pub mod __tsr_agen {
         fn has_return(&self) -> bool {
             true
         }
+
+        /// `[Symbol.asyncIterator]()` of an iterable that is not an iterator itself.
+        fn iterate(&self) -> Option<Result<AsyncGen<T, R, N>, Error>> {
+            None
+        }
+    }
+
+    /// What makes each iterator of an async iterable that is not one itself.
+    type Factory<T, R, N> = Box<dyn Fn() -> Result<AsyncGen<T, R, N>, Error> + Send + Sync>;
+
+    struct Iterable<T, R, N> {
+        factory: Factory<T, R, N>,
+        /// The iterator a request without `iterate` reads (none in a program).
+        current: Mutex<Option<AsyncGen<T, R, N>>>,
+    }
+
+    impl<T, R, N> Iterable<T, R, N> {
+        fn current(&self) -> Result<AsyncGen<T, R, N>, Error> {
+            let mut current = lock(&self.current);
+            Ok(match &*current {
+                Some(iterator) => iterator.clone(),
+                None => current.insert((self.factory)()?).clone(),
+            })
+        }
+    }
+
+    impl<T, R, N> Source<T, R, N> for Iterable<T, R, N>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        N: Send + 'static,
+    {
+        fn resume(&self, how: Resume<N, R>, settle: Settle<T, R>) -> Result<(), Error> {
+            self.current()?.0.resume(how, settle)
+        }
+
+        fn forwarded_return(&self) -> bool {
+            self.current()
+                .is_ok_and(|iterator| iterator.0.forwarded_return())
+        }
+
+        fn iterate(&self) -> Option<Result<AsyncGen<T, R, N>, Error>> {
+            Some((self.factory)())
+        }
     }
 
     /// An object literal's methods return their own promises. Observing the settlement
@@ -364,6 +408,25 @@ pub mod __tsr_agen {
 
         pub fn forwarded_return(&self) -> bool {
             self.0.forwarded_return()
+        }
+
+        /// An async iterable that is not an iterator (an object whose
+        /// `[Symbol.asyncIterator]()` makes one): each iteration asks `factory` for its own.
+        pub fn iterable(
+            factory: impl Fn() -> Result<Self, Error> + Send + Sync + 'static,
+        ) -> Self {
+            Self(
+                Arc::new(Iterable {
+                    factory: Box::new(factory),
+                    current: Mutex::new(None),
+                }),
+                Default::default(),
+            )
+        }
+
+        /// `[Symbol.asyncIterator]()`: a new iterator of an iterable, or the iterator itself.
+        pub fn iterate(&self) -> Result<Self, Error> {
+            self.0.iterate().unwrap_or_else(|| Ok(self.clone()))
         }
 
         pub fn finish(&self) -> Result<Promise<Step<T, R>>, Error> {
