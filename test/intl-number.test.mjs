@@ -234,19 +234,31 @@ export function bigints(): string {
 `, ['texts', 'bigints']);
 });
 
+test('patterns that spell their number out format as in Node.js', async t => {
+  await compareStrings(t, VALUES + `
+const VALUES = [0, -0.1, 0.1, 1, -1, 1.2, 2, 1000, 1001, 1200, 2000, 1000000, 2000000, 1e9];
+export function compact(): string {
+  return ascii(VALUES.map(x => x.toLocaleString('fr', { notation: 'compact', compactDisplay: 'long' }) + ';'
+    + x.toLocaleString('it', { notation: 'compact', compactDisplay: 'long' })).join('|'));
+}
+export function relative(): string {
+  const arabic = new Intl.RelativeTimeFormat('ar');
+  const hebrew = new Intl.RelativeTimeFormat('he');
+  return ascii(VALUES.map(x => [arabic.format(x, 'year'), arabic.format(-x, 'second'), hebrew.format(x, 'second'),
+    hebrew.format(-x, 'day')].join(';')).join('|'));
+}
+export function units(): string {
+  const days = new Intl.NumberFormat('ar', { style: 'unit', unit: 'day', unitDisplay: 'long' });
+  return ascii(VALUES.map(x => days.format(x)).join(';'));
+}
+`, ['compact', 'relative', 'units']);
+});
+
 test('number formats that cannot be exact fail at conversion', async t => {
   await rejects(t, [
-    ['open locale', "export function f(x: number, l: string): string { return x.toLocaleString(l); }\n",
-      /Number locale formatting requires a literal locale or a finite union/u],
     ['scientific plural name', "export function f(x: number): string { return x.toLocaleString('fr', { notation: 'scientific', style: 'currency', currency: 'EUR', currencyDisplay: 'name' }); }\n",
       /the text around the number varies within a plural form/u],
-    ['spelled out', "export function f(x: number): string { return x.toLocaleString('fr', { notation: 'compact', compactDisplay: 'long' }); }\n",
-      /formats as "mille", which is not one run of digits/u],
     ['invalid literal', "export function f(x: number): string { return x.toLocaleString('en', { maximumFractionDigits: 101 }); }\n",
       /Invalid Number locale formatting options: maximumFractionDigits value is out of range/u],
-    ['spelled-out relative time', "export function f(x: number): string { return new Intl.RelativeTimeFormat('ar').format(x, 'year'); }\n",
-      /formats as "\u062e\u0644\u0627\u0644 \u0633\u0646\u0629 \u0648\u0627\u062d\u062f\u0629", which is not one run of digits/u],
-    ['spelled-out relative time value', "export function g(): Intl.RelativeTimeFormat { return new Intl.RelativeTimeFormat('ar'); }\n",
-      /Unsupported Intl.RelativeTimeFormat for ar/u],
   ]);
 });

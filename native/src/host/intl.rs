@@ -182,6 +182,9 @@ pub mod __tsr_host_intl {
             }
             element(&mut parts, item);
         }
+        if items.len() > 2 {
+            literal(&mut parts, field(7).encode_utf16().collect());
+        }
         parts
     }
 
@@ -299,6 +302,13 @@ pub mod __tsr_host_intl {
             if let Some((known, name)) = entry.split_once('\u{2}')
                 && known == key
             {
+                // (A code with no name of its own: see `displayNamesValueSpec`.)
+                if name == "\u{3}" {
+                    if code.iter().copied().eq(known.encode_utf16()) {
+                        break;
+                    }
+                    return Some(known.encode_utf16().collect());
+                }
                 return Some(name.encode_utf16().collect());
             }
         }
@@ -1399,10 +1409,16 @@ pub mod __tsr_host_intl {
                 key.push_str(select(rules, &operands(&int, &frac, divisor)));
             }
             let index = (pattern as usize).min(magnitudes.len().saturating_sub(1));
-            match magnitudes
-                .get(index)
-                .and_then(|m| m.affixes.iter().find(|(k, _, _)| *k == key))
-            {
+            // A pattern that spells its number out is kept under the form and the number.
+            let exact = frac.is_empty().then(|| {
+                let mut exact = ::std::format!("{key}=");
+                exact.extend(int.iter().map(|&digit| char::from(digit)));
+                exact
+            });
+            match magnitudes.get(index).and_then(|m| {
+                let of = |key: &str| m.affixes.iter().find(|(k, _, _)| *k == key);
+                exact.as_deref().and_then(of).or_else(|| of(&key))
+            }) {
                 Some((_, prefix, suffix)) => (*prefix, *suffix),
                 None => ::std::panic!(
                     "Intl.NumberFormat has no compiled text for the plural form {key}"
@@ -1410,8 +1426,11 @@ pub mod __tsr_host_intl {
             }
         };
         let mut out = affix(prefix, typed);
-        out.extend(number);
-        out.extend(affix(suffix, typed));
+        // (`\u{7}` in place of a suffix: the text before is the whole pattern.)
+        if !suffix.ends_with('\u{7}') {
+            out.extend(number);
+            out.extend(affix(suffix, typed));
+        }
         (::std::format!("{prefix}\u{3}{suffix}"), out)
     }
 
