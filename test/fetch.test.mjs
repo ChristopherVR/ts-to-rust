@@ -165,7 +165,6 @@ export async function constructed(): Promise<string> {
 test('Response.json rejects unsupported serialization and init shapes at conversion', t => {
   const { write, compile } = workspace(t);
   for (const [body, expected] of [
-    ['return Response.json(new Item()).status;', /JSON.stringify of.*class instance/u],
     ['const options = {status: 202}; return Response.json(1, options).status;', /ResponseInit must be an object literal/u],
   ]) {
     write('entry.ts', 'class Item { id = 1; }\nexport function run(): number { ' + body + ' }');

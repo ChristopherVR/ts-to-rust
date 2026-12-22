@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareAwaited, compareStrings, rejects } from './support/compare.mjs';
 
 // The own properties of class instances: JSON.stringify, Object.keys, values and entries, `in`.
 
@@ -98,3 +98,13 @@ test('class instances whose properties could not be written exactly are refused'
     ['values holding arrays', 'class A { xs = [1]; }\nexport function f(): string { return String(Object.values(new A()).length); }', /JavaScript would share it/u],
   ]);
 });
+
+test('Response.json writes class instances as JSON.stringify does', t => compareAwaited(t, `
+class Item { id = 1; private hidden = 'h'; get label() { return 'L'; } }
+class Other { n = 2; toJSON() { return { m: this.n }; } }
+export async function responded(): Promise<string> {
+  const a = Response.json(new Item());
+  const b = Response.json([new Other()], { status: 201 });
+  return [a.status, await a.text(), b.status, await b.text(), a.headers.get('content-type')].join(' ');
+}
+`, ['responded']));
