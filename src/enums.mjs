@@ -25,6 +25,9 @@ export function isAmbientEnum(declaration) {
   return false;
 }
 
+const inPackage = declaration => declaration.getSourceFile().isDeclarationFile
+  && /[\\/]node_modules[\\/]/u.test(declaration.getSourceFile().fileName);
+
 export const isEnumSymbol = symbol => Boolean(symbol && symbol.flags & ts.SymbolFlags.Enum);
 
 export const isConstEnum = declaration => has(declaration, K.ConstKeyword);
@@ -153,6 +156,9 @@ export function createEnums({ checker, fail, evaluate }) {
     const symbol = objectOf(node.expression);
     if (!symbol) return undefined;
     const found = info(symbol, node);
+    // A package's declaration file describes an object its JavaScript defines: an ordinary
+    // property read of it (--interop-package, --compile-package).
+    if (found.ambient && !found.constant && inPackage(found.declarations[0])) return undefined;
     if (!found.members.some(item => item.name === name)) return undefined;
     if (found.ambient && !found.constant) absent(found, node);
     return { symbol, name, value: memberValue(symbol, name, node) };

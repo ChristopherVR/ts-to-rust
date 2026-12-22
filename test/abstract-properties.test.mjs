@@ -52,6 +52,8 @@ class NumberEvent extends Event1 {
   double(): number { return this.payload * 2; }
   length(): number { return this.at.length; }
 }
+class A { x: number | string = 1; read(): string { return typeof this.x + this.x; } }
+class B extends A { override x: number = 2; }
 class Shape { name = 's'; }
 class Circle extends Shape { r = 2; }
 class Holder { shape: Shape = new Shape(); value: number | string = 'x'; tag: string | null = null; }
@@ -62,7 +64,7 @@ export function main(): string {
   const holder: Holder = new CircleHolder();
   const narrow = new CircleHolder();
   return [event.double(), event.length(), event.payload + 1, all.map(x => String(x.payload) + x.at).join(),
-    holder.shape.name, narrow.shape.r, holder.value, narrow.value + 1, narrow.tag.length, holder.tag].join(' ');
+    new B().x + 1, new B().read(), new A().read(), holder.shape.name, narrow.shape.r, holder.value, narrow.value + 1, narrow.tag.length, holder.tag].join(' ');
 }
 `, ['main']);
 });
