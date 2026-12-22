@@ -14,9 +14,14 @@ export function showsErrors(modules) {
 
 // Whether a class passes options to its base constructor (`super(message, { cause })`): the
 // classes extending Error then keep a cause.
+// `new Failure(message, { cause })`, where the class may leave its constructor to Error.
+const givesCause = node => ts.isNewExpression(node) && node.arguments?.length > 1
+  && ts.isObjectLiteralExpression(node.arguments[1]) && node.arguments[1].properties.some(property =>
+    property.name && ts.isIdentifier(property.name) && property.name.text === 'cause');
+
 export function passesErrorOptions(modules) {
   const scan = node => ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.SuperKeyword && node.arguments.length > 1
-    || Boolean(ts.forEachChild(node, child => scan(child) || undefined));
+    || givesCause(node) || Boolean(ts.forEachChild(node, child => scan(child) || undefined));
   return [...modules].some(module => !module.isDeclarationFile && scan(module));
 }
 

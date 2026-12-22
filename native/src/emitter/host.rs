@@ -7421,7 +7421,7 @@ impl Emitter<'_> {
             }
             "log" | "error" | "assert" | "assert_spread" | "dir" | "group" | "group_end"
             | "count" | "count_reset" | "time" | "time_end" | "format" | "inspect" | "dir_with"
-            | "inspect_with" => {}
+            | "inspect_with" | "table" => {}
             _ => return invalid(format!("unknown console function {function}")),
         }
         let (condition, args) = if function == "assert" {
@@ -7448,6 +7448,14 @@ impl Emitter<'_> {
                 format!("self::{CONSOLE}::{function}(&({label}))"),
             ));
         }
+        // `console.table(data, properties)`: the value, then the columns when given.
+        let (args, columns) = match args {
+            [data, columns] if function == "table" => {
+                let view = self.array_view(columns, scope)?;
+                (::core::slice::from_ref(data), Some(format!("Some({view})")))
+            }
+            _ => (args, None),
+        };
         // `util.inspect(value, options)` and `console.dir(value, options)`: the options in
         // `Options`'s order (depth, compact, compact: true, breakLength, sorted, showHidden,
         // maxArrayLength, maxStringLength).
@@ -7536,6 +7544,18 @@ impl Emitter<'_> {
                 format!(
                     "{{ let __tsr_inspected = {value}; self::{CONSOLE}::{function}(&__tsr_inspected, {options}) }}"
                 ),
+            ));
+        }
+        if function == "table" {
+            let Some((_, data)) = values.pop() else {
+                return invalid("console.table takes data");
+            };
+            self.require_helpers(&["host_console_widths"]);
+            let columns =
+                columns.unwrap_or_else(|| String::from("None::<&[::std::vec::Vec<u16>]>"));
+            return Ok((
+                Scalar::Void,
+                format!("self::{CONSOLE}::table(&{data}, {columns})"),
             ));
         }
         let arguments = if spread {

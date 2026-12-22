@@ -173,6 +173,7 @@ impl<'m> Emitter<'m> {
                     base: class.base.as_deref(),
                     is_abstract: class.is_abstract,
                     error: class.error,
+                    members: class.members,
                     chain: fields,
                 },
             );
@@ -1980,6 +1981,17 @@ impl<'m> Emitter<'m> {
         let Some(info) = self.classes.get(root.as_str()) else {
             return invalid("only objects of compiled classes can be thrown");
         };
+        // The thrown object may be of any class of the hierarchy.
+        let opaque = if self.data_reasons
+            && self
+                .classes
+                .values()
+                .any(|class| class.root == root && class.members)
+        {
+            ".opaque()"
+        } else {
+            ""
+        };
         if !info.error {
             // An object of a class not extending Error: the error holds the object.
             let value = self.expression(value, scope)?.rust;
@@ -1991,7 +2003,7 @@ impl<'m> Emitter<'m> {
             let inspect =
                 inspect.map_or_else(String::new, |inspect| format!(".inspected({inspect})"));
             return Ok(format!(
-                "{{ let {temp} = {value}; self::__tsr_error::Error::instance({temp}.address(), {temp}){inspect} }}"
+                "{{ let {temp} = {value}; self::__tsr_error::Error::instance({temp}.address(), {temp}){inspect}{opaque} }}"
             ));
         }
         let (_, name, _) = self.class_field(&root, "name")?;
@@ -2006,7 +2018,7 @@ impl<'m> Emitter<'m> {
             Err(_) => String::new(),
         };
         let error = format!(
-            "self::__tsr_error::Error::object({temp}.with(|o| o.ref_{name}().clone()), {temp}.with(|o| o.ref_{message}().clone()), {temp})"
+            "self::__tsr_error::Error::object({temp}.with(|o| o.ref_{name}().clone()), {temp}.with(|o| o.ref_{message}().clone()), {temp}){opaque}"
         );
         Ok(if cause.is_empty() {
             format!("{{ let {temp} = {value}; {error} }}")

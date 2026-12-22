@@ -64,6 +64,8 @@ struct ClassInfo<'m> {
     base: Option<&'m str>,
     is_abstract: bool,
     error: bool,
+    /// See `ir::Class::members`.
+    members: bool,
     /// Every field an instance of this class holds, root fields first, with its Rust name.
     chain: Vec<(&'m Field, String)>,
 }
@@ -12071,6 +12073,7 @@ impl<'m> Emitter<'m> {
 /// Module constants that are built once into a shared static rather than a Rust `const`.
 fn is_data(ty: Scalar) -> bool {
     ty.is_composite()
+        || ty == Scalar::dynamic()
         || ty == Scalar::host(crate::types::Host::TextDecoder)
         || ty == Scalar::host(crate::types::Host::Blob)
         || ty == Scalar::host(crate::types::Host::Buffer)
@@ -13029,6 +13032,10 @@ pub mod __tsr_error {
     pub struct Added(
         ::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>,
         ::std::sync::Mutex<::core::option::Option<::std::vec::Vec<u16>>>,
+        /// The constructor was given no message, so the error has no own `message`.
+        ::core::sync::atomic::AtomicBool,
+        /// A thrown object with members a dynamic value of it does not give.
+        ::core::sync::atomic::AtomicBool,
     );
 
     /// The frame `error.stack` shows where Node.js lists the frames of the running program.
@@ -13197,6 +13204,27 @@ pub mod __tsr_error {
                 instance: ::core::option::Option::None,
                 inspect: ::core::option::Option::None,
             }
+        }
+
+        /// An error whose constructor was given no message: it has no own `message` property.
+        pub fn without_message(self) -> Self {
+            self.identity.2.store(true, ::core::sync::atomic::Ordering::Relaxed);
+            self
+        }
+
+        /// A thrown object with members of its class: dynamic reads of them stop.
+        pub fn opaque(self) -> Self {
+            self.identity.3.store(true, ::core::sync::atomic::Ordering::Relaxed);
+            self
+        }
+
+        pub fn is_opaque(&self) -> bool {
+            self.identity.3.load(::core::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// Whether the constructor defined an own `message` property.
+        pub fn has_own_message(&self) -> bool {
+            !self.identity.2.load(::core::sync::atomic::Ordering::Relaxed)
         }
 
         pub fn with_cause(mut self, cause: Self) -> Self {

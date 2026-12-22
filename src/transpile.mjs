@@ -22,6 +22,7 @@ import { createLoadEffects } from './load-effects.mjs';
 import { createLoadPlan, findLoadEffect, findLoadLeftover, literalInitializer, loadCode, LOAD, loadSetter, scriptEntry } from './load-init.mjs';
 import { findLoadWrites } from './load-writes.mjs';
 import { jsonHost } from './json-modules.mjs';
+import { createInstanceViews } from './instance-views.mjs';
 import { findEarlyUses } from './early-uses.mjs';
 import { isTimerType, refusePrintedTimers } from './timer-handles.mjs';
 import { constructedName, namesConstructor, prototypeReset, stackCapture } from './error-constructors.mjs';
@@ -32,6 +33,7 @@ import { rewriteBindings } from './binding-rewrite.mjs';
 import { liftsIndexRefusal, rewriteIndexWrites } from './index-writes.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
 import { rewriteIntlOptions } from './intl-options-inline.mjs';
+import { rewriteConsoleAliases } from './console-aliases.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
 import { createDictLogical } from './dict-logical.mjs';
@@ -588,6 +590,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     program = intlOptions;
     source = program.getSourceFile(input);
   }
+  // Names given to console methods (src/console-aliases.mjs).
+  const consoles = rewriteConsoleAliases(program, source, host, errorsOf);
+  if (consoles) {
+    program = consoles;
+    source = program.getSourceFile(input);
+  }
   // Methods passed as callbacks without their object, and the `name` and `length` of declared
   // functions, are written as the forms the lowering takes (see src/method-values.mjs).
   const methods = rewriteMethodValues(program, source, host, errorsOf, fail, classNames);
@@ -947,6 +955,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     asyncClosure: (node, locals, type) => closureExpression(node, locals, type, true) });
   // Host APIs that are not ECMAScript (src/host.mjs).
   const host = createHost({ checker, fail, isDefaultLibrary, unionOf, definedOf, expression: (node, locals) => expression(node, locals),
+    sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)),
     isMainModule: file => file === source && scriptEntry(source, checker),
     // Whether an array expression names a local array that may have holes (src/holes.mjs).
     holeyArray: (node, locals) => holes.holeyInput(node, locals),
@@ -1004,7 +1013,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) });
   // Dynamically typed values (src/dynamic.mjs).
   const dynamic = createDynamic({ checker, fail, expression: (node, locals) => expression(node, locals),
-    reasonView, plainLink: node => plainLinks.has(node), dynamicThis: () => currentThis?.type === DYN,
+    reasonView, reasonTest: (right, reason, locals) => reasonTest(right, reason, locals),
+    narrowedReason: (value, node) => narrowedReason(value, node),
+    plainLink: node => plainLinks.has(node), dynamicThis: () => currentThis?.type === DYN,
     valueType: type => valueType(type), typeAt: node => typeAt(node), stripParens: node => stripParens(node),
     owned: (value, node) => owned(value, node), builtin: identifier => builtin(identifier),
     shorthandValue: (property, locals) => {
@@ -1016,6 +1027,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     },
     nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf,
     boxRecords: (value, node) => boxRecords(value, node) });
+  const instanceViews = createInstanceViews({ checker, fail, textUnits: text => textUnits(text), classList: () => classList,
+    errorRoot: () => errorRoot, classInstance: type => classInstance(type), extendsClass: (info, other) => extendsClass(info, other),
+    classType: info => classType(info), errorOwnFields: (info, node, own) => errorOwnFields(info, node, own),
+    ownFields: info => ownFields(info), instanceSnapshot: (info, object, node) => instanceSnapshot(info, object, node),
+    dataReasons: () => dataReasons, thrownClasses: () => thrownClasses(true), ownMembers: info => ownMembers(info),
+    source: () => source,
+    unboxable: type => dynamic.unboxable(type), recordFields: type => recordFields(type),
+    dispatch: (member, which) => dispatch(member, which), jsonShape: (type, irType, node) => jsonShape(type, irType, node),
+    jsonWriter: (value, shape) => jsonWriter(value, shape), builtin: node => builtin(node),
+    valueType: type => safeValueType(type), expression: (node, locals) => expression(node, locals),
+    emitFunction: (name, params, result, body) => emitFunction(name, params, result, body) });
   // Methods of strings beyond the text operations (src/string-methods.mjs).
   const strings = createStringMethods({ ts, fail, textLiteral, expression: (node, locals) => expression(node, locals),
     stripAssertions: node => stripAssertions(node), isUndefined: node => isUndefined(node),
@@ -5668,6 +5690,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (holdsRecords(unknownTypes[index]) && !(declared.flags & ts.TypeFlags.Never) && !(recordOf(unknownTypes[index]) && !ts.isObjectLiteralExpression(stripParens(argument))
             && readOnlyUnknown.staticParameter(parameter))) unknownTypes[index] = DYN;
         if (!unknownTypes[index]) fail(argument, 'unsupported argument type: ' + typeName(checker.getTypeAtLocation(argument)));
+        // An Error object the function narrows with `instanceof` is passed as a caught one is, so
+        // that each test and the member reads it guards work as in a catch clause.
+        if (errorRoot && unknownTypes[index] === `class<${errorRoot.name}>` && narrowsByInstance(parameter)) unknownTypes[index] = 'error';
         return;
       }
       if (objectParameter(declared)) {
@@ -8307,8 +8332,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (reason) return { type: 'f64', ir: { kind: 'errorpart', value: reason, part: 'domcode' } };
     }
     if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'cause' && !primitivePart(node.expression)
-        && builtinErrorMember(node)) {
-      const reason = rejectionReason(node.expression, locals);
+        && (builtinErrorMember(node) || assertedReason(node.expression, locals))) {
+      const reason = rejectionReason(node.expression, locals) ?? assertedReason(node.expression, locals);
       if (reason) return readReason(node, locals, { kind: 'errorpart', value: reason, part: 'cause' });
     }
     // `e.error` and `e.suppressed` of a `SuppressedError` (`undefined` for other errors).
@@ -8362,7 +8387,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isPropertyAccessExpression(node) && ['name', 'message', 'stack'].includes(node.name.text)
         && !primitivePart(node.expression) && !narrowedInstance(node.expression)) {
-      const reason = rejectionReason(node.expression, locals) ?? errorResult(node.expression, locals);
+      const reason = rejectionReason(node.expression, locals) ?? assertedReason(node.expression, locals)
+        ?? errorResult(node.expression, locals);
       if (reason) {
         // An unguarded reason can be a primitive. Its display text isn't a JS property.
         const unknown = checker.getTypeAtLocation(node.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown);
@@ -8400,6 +8426,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isNewExpression(node)) {
       const dom = host.domException(node, locals);
       if (dom) return { type: 'error', ir: { kind: 'newerror', ...dom } };
+    }
+    if (ts.isNewExpression(node) || ts.isCallExpression(node)) {
       const built = promises.newError(node, locals);
       if (built) return { type: 'error', ir: built };
     }
@@ -8410,6 +8438,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const chained = optionalChain(node, locals);
       if (chained) return chained;
     }
+    const listed = instanceViews.call(node, locals);
+    if (listed) return listed;
     const dynamicValue = !recordKeys && dynamic.expression(node, locals);
     if (dynamicValue) return dynamicValue;
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node)
@@ -9589,6 +9619,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
       // Type assertions are erased at runtime; the value must already have a compatible type.
+      const claimed = assertedInstance(node, locals);
+      if (claimed) return claimed;
       const value = expression(node.expression, locals);
       if (ts.isAsExpression(node) && ts.isConstTypeReference(node.type) || ts.isSatisfiesExpression(node)) return value;
       const target = valueType(checker.getTypeAtLocation(node));
@@ -10212,8 +10244,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: 'bool', ir: { kind: 'bind', name, value: left.ir, then: { kind: 'maphas',
           input: readShared(right, node.right).ir, key: { kind: 'variable', name } } } };
       }
-      const held = operator === K.InKeyword && classOf(definedOf(right.type) ?? right.type) === undefined ? undefined
-        : operator === K.InKeyword && memberIn(node, right);
+      const held = operator === K.InKeyword && right.type !== 'error' && classOf(definedOf(right.type) ?? right.type) === undefined ? undefined
+        : operator === K.InKeyword && (memberIn(node, right) || instanceViews.has(node, left, right));
       if (held) return held;
       fail(node, 'unsupported binary operator: ' + node.operatorToken.getText());
     }
@@ -10700,6 +10732,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (mathMethods.has(method) && args.length === 1 || extrema.has(method) || method === 'hypot'
           || method === 'random' && !args.length || binaryMathMethods.has(method) && args.length === 2) {
         return mathCall(method, node, args);
+      }
+      // `error.toString()` is `String(error)`.
+      if (ts.isPropertyAccessExpression(target) && target.name.text === 'toString' && !args.length && !q(node) && !q(target)
+          && valueType(typeAt(target.expression)) === 'error') {
+        const value = expression(target.expression, locals);
+        if (value.type === 'error') return { type: 'text', ir: toText(value, target.expression) };
       }
       const fallback = fallbackCall(node, locals);
       if (fallback) return fallback;
@@ -11216,6 +11254,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // again, as boxing an array moves it).
     const replacing = replacer && !isUndefined(replacer);
     if (holdsNamespaceShape(value.type)) return namespaceValueJson(node, valueNode, value, locals);
+    if (!replacing) value = instanceViews.asError(value, valueNode);
     if (replacing) value = dynamic.box(value, valueNode);
     const shape = jsonShape(checker.getTypeAtLocation(valueNode), value.type, valueNode);
     if (shape.t === 'opt' && !shape.null) {
@@ -11469,7 +11508,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Whether a JSON shape writes a dynamic value somewhere (which can throw: a circular structure).
   function jsonDynamic(shape, seen = new Set()) {
     // A dynamic value, or a record that may close a circle: either can throw.
-    if (shape.t === 'dyn' || shape.cyclic) return true;
+    if (shape.t === 'dyn' || shape.t === 'reason' || shape.cyclic) return true;
     if (shape.t === 'ref') {
       if (seen.has(shape.id)) return false;
       seen.add(shape.id);
@@ -11612,6 +11651,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A shared collection is written from a copy of what its handle holds.
     const held = sharedCollectionOf(irType);
     if (held) return { t: 'shared', v: jsonShape(defined, held.items.type, node) };
+    const viewed = instanceViews.jsonShape(irType, type, node);
+    if (viewed) return viewed;
     if (classOf(irType) || sharedRecordOf(irType)) unsupported('an object whose fields change (a class instance)');
     unsupported(irType);
   }
@@ -11951,6 +11992,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || !ts.isIdentifier(proto.expression) || proto.expression.text !== 'Object' || !builtin(proto.expression)) return undefined;
     if (node.arguments.length !== 2 || node.arguments.some(ts.isSpreadElement)) fail(node, 'hasOwnProperty.call takes an object and a key');
     const [objectNode, keyNode] = node.arguments;
+    const viewed = instanceViews.view('hasOwn', node.arguments, node, locals);
+    if (viewed) return viewed;
     let object = expression(objectNode, locals);
     const key = expression(keyNode, locals);
     if (key.type === 'symbol' && symbolDictionary(objectNode)) {
@@ -13602,6 +13645,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const mapParts = mapOf(unshared(safeValueType(checker.getContextualType(node.parent) ?? typeAt(node.parent))));
       if (mapParts) callType = arrayOf(tupleFromFields([{ name: '_0', type: mapParts[0] }, { name: '_1', type: mapParts[1] }]));
     }
+    // A guard to the rejected or fulfilled `Promise.allSettled` results keeps the results as they are.
+    if (!callType && settledTypes.has(element) && ['filter', 'find', 'findlast'].includes(op)) {
+      callType = op === 'filter' ? arrayOf(element) : optionalOf(element);
+    }
     // `find` of an array of function values gives one of its values (owned, as the array holds them).
     if ((op === 'find' || op === 'findlast') && funcOf(element) && callType && toFunc(callType) === optionalOf(element)) {
       callType = optionalOf(element);
@@ -13955,8 +14002,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // The `any` element of a dynamic array (`any[]`) is a dynamic value, and one TypeScript
       // types as a record or array is a view of it (see `dynamic.view`).
       const paramStatic = valueType(paramType);
+      // (A guard types the settled results it keeps as one of their two variants.)
       const declared = type === DYN && (paramType.flags & ts.TypeFlags.Any || !paramStatic || dynamic.viewable(paramStatic))
-        ? DYN : paramStatic;
+        ? DYN : !paramStatic && settledTypes.has(type) && settledVariant(paramType) ? type : paramStatic;
       // A Uint8Array parameter spells a borrowed view; the element of an array of owned bytes is one.
       const borrows = declared === 'bytes' && type === 'typed<u8>' || declared === 'dataview' && type === 'typed<view>'
         || owner === 'FormData' && role === 'element' && type === 'text'
@@ -21591,6 +21639,49 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return statements;
   }
 
+  // The catch binding `node` asserts to a class extending Error (`e as AppError`).
+  function assertedCaught(node, locals) {
+    if (!errorRoot || !node || !ts.isAsExpression(node) && !ts.isTypeAssertionExpression(node)) return undefined;
+    const inner = stripParens(node.expression);
+    const local = ts.isIdentifier(inner) && locals.get(checker.getSymbolAtLocation(inner));
+    const type = local?.caught && valueType(checker.getTypeAtLocation(node));
+    return type && classOf(type) === errorRoot.name && node.type.kind !== K.AnyKeyword
+      && !['Error', errorRoot.name].includes(checker.getTypeAtLocation(node).symbol?.name)
+      && classBySymbol.has(canonical(checker.getTypeAtLocation(node).symbol)) ? { local, type, inner } : undefined;
+  }
+
+  // The Error `name`, `message`, `cause` and `stack` are read of in `(e as AppError).message`.
+  function assertedReason(node, locals) {
+    while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) node = node.expression;
+    const found = assertedCaught(node, locals);
+    return found && { kind: 'caughterror', name: found.local.name };
+  }
+
+  // `(e as AppError).code`: the thrown object, whose member the assertion claims; the program stops
+  // where the caught value is not of the class. (`name`, `message`, `cause` and `stack` are read of
+  // whatever Error was caught.)
+  function assertedInstance(node, locals) {
+    const found = assertedCaught(node, locals);
+    if (!found) return undefined;
+    let site = node;
+    while (ts.isParenthesizedExpression(site.parent) || ts.isNonNullExpression(site.parent)) site = site.parent;
+    const access = site.parent;
+    if (!ts.isPropertyAccessExpression(access) || access.expression !== site
+        || ['name', 'message', 'cause', 'stack'].includes(access.name.text)) return undefined;
+    return { type: found.type, ir: { kind: 'caughtobject', name: found.local.name, type: found.type } };
+  }
+
+  // `const error = e as AppError` of a catch binding, for a class extending Error: the caught
+  // value under another name, whose members read as those of `(e as AppError)` do.
+  function errorAlias(list, decl, locals) {
+    if (!(list.flags & ts.NodeFlags.Const) || !ts.isIdentifier(decl.name) || decl.type || !decl.initializer) return false;
+    const found = assertedCaught(stripParens(decl.initializer), locals);
+    if (!found || reassigned(found.inner)) return false;
+    locals.set(checker.getSymbolAtLocation(decl.name), found.local);
+    errorAliases.add(decl);
+    return true;
+  }
+
   function declarationsIr(list, locals) {
     const scope = list.flags & ts.NodeFlags.BlockScoped;
     if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'only const or let local declarations are supported');
@@ -21660,6 +21751,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // `const b = (o.f ??= v)`: the assignment, then the declaration reading the field.
       const settled = decl.initializer ? settleLogical(decl.initializer, locals) : [];
       if (settled.length) return [...settled, ...declarationsIr({ ...list, flags: list.flags, declarations: [decl] }, locals)];
+      if (errorAlias(list, decl, locals)) return [];
       // A local keeping a caught value (src/reason-locals.mjs).
       const reason = !units && reasonLocals().kind(decl);
       if (reason) return reasonDeclaration(decl, reason, locals);
@@ -23382,6 +23474,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return local?.type === 'error' && !local.caught ? local : undefined;
   }
 
+  // `result.reason` of a rejected `Promise.allSettled` result.
+  function settledReason(node) {
+    return ts.isPropertyAccessExpression(node) && node.name.text === 'reason' && !q(node)
+      && Boolean(libraryResult(typeAt(node.expression), 'PromiseRejectedResult'));
+  }
+
   // `node` without parentheses, `!` and assertions to a built-in Error of a member of an Error
   // (`(wrapped.cause as Error)`).
   function errorAsserted(node, locals) {
@@ -23393,7 +23491,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       else return ts.isPropertyAccessExpression(current) && (['cause', 'error', 'suppressed'].includes(current.name.text)
           // `(result.reason as Error).message` of an allSettled result.
           || current.name.text === 'reason' && libraryResult(typeAt(current.expression), 'PromiseRejectedResult'))
-        || reasonLocal(current, locals)?.reason ? current : stripParens(node);
+        || settledReason(current) || reasonLocal(current, locals)?.reason
+        // (An assertion of a value that is an Error already.)
+        || reasonLocal(current, locals) && valueType(checker.getTypeAtLocation(current)) === 'error' ? current : stripParens(node);
     }
   }
 
@@ -23515,6 +23615,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // A catch binding, promise rejection or abort reason, before narrowing.
   // Field reads rejectionReason is lowering (it reads them as values first).
   const reasonFields = new Set();
+  // Declarations naming a catch binding asserted to a class extending Error (see errorAlias).
+  const errorAliases = new Set();
+  // An object of a class extending Error as the error a throw of it makes, which holds its cause.
+  function thrownObject(node, locals) {
+    if (!errorRoot?.cause || !errorInstance(node, 'cause')) return undefined;
+    const object = expression(node, locals);
+    return object.type === `class<${errorRoot.name}>` ? { kind: 'errorobject', value: object.ir } : undefined;
+  }
+
   function rejectionReason(node, locals) {
     const caught = caughtBase(node, locals);
     if (caught) return { kind: 'caughterror', name: caught.name };
@@ -23524,6 +23633,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (chained?.type === 'error') return chained.ir;
     const local = reasonLocal(node, locals);
     if (local) return { kind: 'variable', name: local.name };
+    // A module binding holding an Error (also an `Error | undefined` one TypeScript proved set).
+    if (ts.isIdentifier(node) && !locals.get(checker.getSymbolAtLocation(node))) {
+      const binding = symbols.get(canonical(checker.getSymbolAtLocation(node)));
+      if ((binding?.data || binding?.state) && (binding.type === 'error'
+          || binding.type === 'optional<error>' && !mayBeEmpty(checker.getTypeAtLocation(node)))) {
+        const value = expression(node, locals);
+        if (value.type === 'error') return value.ir;
+        if (definedOf(value.type) === 'error') return { kind: 'unwrap', value: value.ir };
+      }
+    }
     // An `Error | null` local (a node:zlib callback's error) where TypeScript proved it set.
     const optional = ts.isIdentifier(node) && locals.get(checker.getSymbolAtLocation(node));
     if (optional?.type === 'optional<error>' && !optional.cell && !mayBeEmpty(checker.getTypeAtLocation(node))) {
@@ -23543,7 +23662,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'cause' && builtinErrorMember(node)) {
-      const base = rejectionReason(node.expression, locals);
+      const base = rejectionReason(node.expression, locals) ?? thrownObject(node.expression, locals);
       if (base) return { kind: 'errorpart', value: base, part: 'cause' };
     }
     if (ts.isPropertyAccessExpression(node) && !q(node) && ['error', 'suppressed'].includes(node.name.text) && builtinErrorMember(node)
@@ -24031,13 +24150,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     while (ts.isParenthesizedExpression(base) || ts.isNonNullExpression(base)) base = base.expression;
     let reason;
     if (ts.isAsExpression(base) || ts.isTypeAssertionExpression(base)) {
-      const caught = caughtBase(base, locals);
+      const caught = caughtBase(base, locals) ?? assertedCaught(base, locals)?.local;
       if (caught) reason = { kind: 'caughterror', name: caught.name };
       // An `unknown` parameter given a reason (see caughtArgument).
       const inner = stripParens(base.expression);
       const held = !caught && ts.isIdentifier(inner) && reasonParameters.has(checker.getSymbolAtLocation(inner)?.valueDeclaration)
         && reasonLocal(inner, locals);
       if (held) reason = { kind: 'variable', name: held.name };
+      if (!reason && settledReason(inner)) reason = rejectionReason(inner, locals);
     } else if (ts.isIdentifier(base)) {
       // A handler's parameter declared `Error`, not a binding narrowed by `instanceof Error`.
       const caught = caughtBase(base, locals);
@@ -24055,6 +24175,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (asserted) {
         reason = { kind: 'caughterror', name: asserted.name };
         base = initializer;
+      }
+      if (!reason && errorAliases.has(declaration)) {
+        reason = { kind: 'caughterror', name: caughtBase(base, locals).name };
+        base = declaration.initializer;
       }
     }
     if (!reason) return undefined;
@@ -24191,14 +24315,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const fields = errorRoot && info.root === errorRoot ? errorOwnFields(info, node, own) : ownFields(info);
     // A property only some objects have: one snapshot with it, one without.
-    const conditional = fields.find(field => field.presence);
-    if (conditional) {
-      const present = instanceSnapshotOf(fields.map(field => field === conditional ? { ...field, presence: undefined } : field), object, node);
-      const absent = instanceSnapshotOf(fields.filter(field => field !== conditional), object, node);
-      return { type: DYN, ir: { kind: 'conditional', test: { kind: 'load', target: { kind: 'field', object, field: conditional.presence.ir } },
-        yes: present.ir, no: absent.ir } };
-    }
-    return instanceSnapshotOf(fields, object, node);
+    const split = list => {
+      const conditional = list.find(field => field.presence);
+      if (!conditional) return instanceSnapshotOf(list, object, node).ir;
+      const read = { kind: 'load', target: { kind: 'field', object, field: conditional.presence.ir } };
+      // (A `bool` field records it, or an optional field holds the value.)
+      const test = conditional.presence.type === 'bool' ? read : { kind: 'isundefined', value: read, negate: true };
+      return { kind: 'conditional', test, yes: split(list.map(field => field === conditional ? { ...field, presence: undefined } : field)),
+        no: split(list.filter(field => field !== conditional)) };
+    };
+    return { type: DYN, ir: split(fields) };
   }
 
   function instanceSnapshotOf(fields, object, node) {
@@ -24214,6 +24340,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         boxInstanceValue(value, field.key, node, true).ir);
     }
     return { type: DYN, ir: { kind: 'dyn', op: 'object', args } };
+  }
+
+  // Whether objects of this class have members besides an Error's `name` and `message`.
+  function ownMembers(info) {
+    for (let current = info; current && current !== errorRoot; current = current.base) {
+      for (const [name, member] of current.members ?? []) {
+        if (member.kind !== 'static' && name !== 'name' && name !== 'message' && !name.startsWith('#')) return true;
+      }
+    }
+    return false;
   }
 
   // The own properties of an object of the class `info` extending Error, in the order JavaScript
@@ -24242,6 +24378,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (index === 0) {
         // `super(message, options)` of the class extending Error.
         const args = ctor ? body[superAt]?.expression.arguments : undefined;
+        // Whether options giving a cause reach it is what the object's cause records.
+        const given = () => errorRoot.cause && add('cause', { hidden: true, presence: errorRoot.cause });
+        if (!ctor && own) given();
         if (ctor && superAt < 0) unsupported('its constructor calls super in an expression');
         if (!args) message = 'maybe';
         else if (args.length) {
@@ -24256,7 +24395,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const cause = ts.isObjectLiteralExpression(options) && options.properties.some(property => property.name
             && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) && property.name.text === 'cause');
           if (cause) add('cause', { hidden: true });
-          else if (!ts.isObjectLiteralExpression(options) && own) unsupported('its Error options are not an object literal');
+          else if (!ts.isObjectLiteralExpression(options) && own) {
+            if (!ts.isIdentifier(options)) unsupported('its Error options are not an object literal');
+            given();
+          }
         }
       }
       // This class's fields, defined when its super call returns: parameter properties, then the
@@ -24541,6 +24683,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return Boolean(declaration && (ts.isVariableDeclaration(declaration) && ts.isCatchClause(declaration.parent)
       || reasonParameters.has(declaration)) && checker.getTypeAtLocation(bare).flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any));
   }
+  // Whether the function tests `parameter` with `instanceof`.
+  function narrowsByInstance(parameter) {
+    const symbol = checker.getSymbolAtLocation(parameter.name);
+    let found = false;
+    (function scan(node) {
+      if (found || !node) return;
+      found = ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword
+        && ts.isIdentifier(stripParens(node.left)) && checker.getSymbolAtLocation(stripParens(node.left)) === symbol;
+      ts.forEachChild(node, scan);
+    })(parameter.parent.body);
+    return found;
+  }
+
   function unknownParameterOf(call, argument) {
     const signature = checker.getResolvedSignature(call);
     const declaration = signature?.declaration;
@@ -24675,15 +24830,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     fail(property, 'a caught value in a shorthand property must be unknown or an Error');
   }
 
-  // A caught value kept as an `unknown` value (see `storesUnknown`). The dynamic value does not
-  // hold the fields of a thrown object, so it is refused where the program throws objects that
-  // have them.
+  // A caught value kept as an `unknown` value (see `storesUnknown`). The dynamic value holds the
+  // thrown object itself, which `instanceof` gives back; it does not give the object's members, so
+  // reading or listing them through the dynamic value stops the program.
   function storedReason(local, node) {
     if (!dataReasons) throw DATA_REASONS;
-    const fields = info => info.root === errorRoot ? errorOwnFields(info, node, false, true).length : info.members.size;
-    if (instanceReasons || thrownClasses(true).some(fields)) {
-      fail(node, 'keeping a caught value as unknown is unsupported where the program throws functions or objects of'
-        + ' classes with their own properties; narrow it with instanceof first');
+    if (instanceReasons?.has(FUNCTION_REASONS)) {
+      fail(node, 'keeping a caught value as unknown is unsupported where the program throws functions; narrow it with instanceof first');
     }
     return { type: 'error', ir: { kind: 'caughterror', name: local.name } };
   }
@@ -26975,7 +27128,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       errorRoot.fields.push(cause);
       errorRoot.cause = cause;
     }
-    errorRoot.ctorSignature = { params: ['optionaltext'], defaults: [false], optional: [true] };
+    errorRoot.ctorSignature = errorRoot.cause
+      ? { params: ['optionaltext', 'optional<error>'], defaults: [false, false], optional: [true, true] }
+      : { params: ['optionaltext'], defaults: [false], optional: [true] };
     return errorRoot;
   }
 
@@ -28124,37 +28279,78 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return undefined;
   }
 
+  const ERROR_SUBTYPES = ['TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError',
+    'SuppressedError', 'DOMException'];
+
+  // `reason instanceof right`, for a caught value or a dynamically typed one: undefined where
+  // `right` names neither a built-in error nor a class of the program.
+  function reasonTest(right, reason, locals) {
+    if (ts.isIdentifier(right) && right.text === 'Error' && builtin(right)) {
+      return { type: 'bool', ir: { kind: 'errorpart', value: reason, part: 'iserror' } };
+    }
+    if (ts.isIdentifier(right) && ERROR_SUBTYPES.includes(right.text) && builtin(right)) {
+      return { type: 'bool', ir: withReason(reason, name => ({ kind: 'caughtis', name, builtin: right.text })) };
+    }
+    const info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
+    if (!info || staticHook(info, '@@hasInstance')) return undefined;
+    return { type: 'bool', ir: withReason(reason, name => {
+      if (!info.generic) return afterImport(right, locals, { kind: 'caughtis', name, class: info.name });
+      const tests = [...info.instances.values()].map(instance => ({ kind: 'caughtis', name, class: instance.name }));
+      const test = tests.length ? tests.reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) : FALSE;
+      return afterImport(right, locals, test);
+    }) };
+  }
+
+  // A caught value kept as `unknown` and narrowed by `instanceof` to a class, where the object
+  // itself is used: its members are read, or it goes where the class is expected.
+  function narrowedReason(value, node) {
+    const parent = node.parent;
+    if (!parent) return undefined;
+    const receiver = ts.isPropertyAccessExpression(parent) && parent.expression === node;
+    const passed = !receiver && (ts.isCallExpression(parent) && parent.arguments.includes(node)
+      || ts.isVariableDeclaration(parent) && parent.initializer === node || ts.isReturnStatement(parent));
+    if (!receiver && !passed) return undefined;
+    const type = safeValueType(checker.getTypeAtLocation(node));
+    const info = classOf(type) && [...(errorRoot ? [errorRoot] : []), ...classList].find(info => classType(info) === type);
+    if (!info || !(info.root === errorRoot || instanceReasons?.has(THROWN_CLASS + info.root.name))) return undefined;
+    // (Declared `unknown`: an assertion claims what `instanceof` has not shown.)
+    const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(node) ? node.name : node);
+    if (!symbol || !(checker.getTypeOfSymbol(symbol).flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any))) return undefined;
+    if (passed) {
+      const expected = checker.getContextualType(node);
+      if (!expected || safeValueType(expected) !== type) return undefined;
+    }
+    return { type, ir: withReason({ kind: 'primitivereason', value: value.ir }, name => ({ kind: 'caughtobject', name, type })) };
+  }
+
   function instanceOfIr(node, locals) {
     const right = stripParens(node.right);
     const reason = rejectionReason(node.left, locals);
-    if (reason && ts.isIdentifier(right) && right.text === 'Error' && builtin(right)) {
-      return { type: 'bool', ir: { kind: 'errorpart', value: reason, part: 'iserror' } };
-    }
     if (reason) {
-      const errors = ['TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError',
-        'SuppressedError', 'DOMException'];
-      if (ts.isIdentifier(right) && errors.includes(right.text) && builtin(right)) {
-        return { type: 'bool', ir: withReason(reason, name => ({ kind: 'caughtis', name, builtin: right.text })) };
-      }
-      const info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
-      if (!info) fail(node.right, 'instanceof on a caught error requires an error class');
-      return { type: 'bool', ir: withReason(reason, name => {
-        if (!info.generic) return afterImport(right, locals, { kind: 'caughtis', name, class: info.name });
-        const tests = [...info.instances.values()].map(instance => ({ kind: 'caughtis', name, class: instance.name }));
-        const test = tests.length ? tests.reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) : FALSE;
-        return afterImport(right, locals, test);
-      }) };
+      return reasonTest(right, reason, locals) ?? fail(node.right, 'instanceof on a caught error requires an error class');
     }
     // An optional error (`Error | undefined`, `Error | null`): `undefined instanceof C` is false,
     // and a present error is tested as a caught one is.
     const leftType = safeValueType(typeAt(node.left));
-    if (leftType === 'error' || (nullishOf(leftType) ?? definedOf(leftType)) === 'error') {
+    // An `unknown` parameter compiled for the types it is given may hold an Error or a primitive.
+    const given = leftType === DYN && (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right))
+      && !staticHook(classBySymbol.get(targetSymbol(right)), '@@hasInstance') ? expression(node.left, locals) : undefined;
+    if (given && ['text', 'f64', 'bool', 'bigint', 'undefined'].includes(given.type)
+        && (classBySymbol.has(targetSymbol(right)) || builtin(right))) {
+      // (A constant, so that the branch it guards, typed for an object, is not compiled here.)
+      return { type: 'bool', ir: !given.ir || given.ir.kind === 'variable' ? FALSE
+        : { kind: 'bind', name: '__tsr_instance_input' + chainCount++, value: given.ir, then: FALSE } };
+    }
+    // (An object of a class extending Error is tested as the Error a throw of it makes.)
+    const rootGiven = errorRoot && given?.type === `class<${errorRoot.name}>` && ts.isIdentifier(right)
+      && ERROR_SUBTYPES.includes(right.text) && builtin(right);
+    if (leftType === 'error' || (nullishOf(leftType) ?? definedOf(leftType)) === 'error' || given?.type === 'error' || rootGiven) {
       const errors = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError',
         'SuppressedError', 'DOMException'];
       const builtinName = ts.isIdentifier(right) && errors.includes(right.text) && builtin(right) && right.text;
       const info = !builtinName && (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
       if (!builtinName && !info) fail(node.right, 'instanceof on an error requires an error class');
-      const value = expression(node.left, locals);
+      const value = rootGiven ? { type: 'error', ir: { kind: 'errorobject', value: given.ir } } : expression(node.left, locals);
       const test = ir => builtinName === 'Error' ? { kind: 'errorpart', value: ir, part: 'iserror' }
         : withReason(ir, name => builtinName ? { kind: 'caughtis', name, builtin: builtinName }
           : info.generic ? [...info.instances.values()].map(instance => ({ kind: 'caughtis', name, class: instance.name }))
@@ -29847,6 +30043,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         locals.set(Symbol(name), { name, type: 'optionaltext', parameter: true });
         params = [{ name, type: 'optionaltext' }];
         args = [{ type: 'optionaltext', ir: { kind: 'variable', name } }];
+        if (errorRoot.cause) {
+          // The options given to a class that leaves its constructor to Error.
+          const options = '__tsr_options';
+          locals.set(Symbol(options), { name: options, type: 'optional<error>', parameter: true });
+          params.push({ name: options, type: 'optional<error>' });
+          args.push({ type: 'optional<error>', ir: { kind: 'variable', name: options } });
+        }
       } else if (owner) {
         currentFunction = owner.ctor;
         params = owner.ctor.parameters.map((param, index) => {
@@ -29904,7 +30107,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function constructLevel(cls, args, argNodes, callNode, body, locals) {
     if (cls.synthetic) {
       initializeFields(cls, body, locals);
-      if (args && args.length > 1) {
+      if (args && args.length > 1 && !argNodes[1]) {
+        // The options the implicit constructor was given.
+        body.push({ kind: 'assign', name: ctorState.fieldLocals.get(errorRoot.cause), op: '=', value: args[1].ir });
+      } else if (args && args.length > 1) {
         if (args.length > 2 || !errorRoot.cause) fail(callNode, 'super(...) of Error takes a message and options');
         // Options passed on already hold the cause (see `errorOptions`).
         const forwarded = ts.isIdentifier(stripParens(argNodes[1])) && !isUndefined(argNodes[1])
@@ -31453,6 +31659,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   if (load) emitLoad();
   currentFunction = undefined;
   emitPending();
+  instanceViews.emit();
+  emitPending();
   emitNamespaceJson();
   // Data constants: those exported from the entry or read by emitted code, transitively.
   const emittedData = new Set();
@@ -31481,6 +31689,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (load ? patternDefaults(binding) : !freshWhenFirstUsed(binding)) sharedAtLoad.add(binding.irName);
       emitted.push({ kind: 'constant', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
     }
+    if (instanceViews.emit()) changed = true;
     if (emitPending()) changed = true;
   }
   // Members of an enum are compiled as constants: nothing may change the object.
@@ -31575,6 +31784,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const classIr = [...(errorRoot ? [errorRoot] : []), ...unionRoots, ...classList].map(info => ({ name: info.name,
     ...(info.base ?? info.unionBase ? { base: (info.base ?? info.unionBase).name } : {}), abstract: Boolean(info.abstract),
     error: Boolean(info.error),
+    ...ownMembers(info) ? { members: true } : {},
     fields: info.fields.map(field => ({ name: field.ir, type: field.type })) }));
   // Only symbols throw during implicit primitive string conversion. Keep
   // infallible exports infallible when no such reason can enter the program.

@@ -248,6 +248,8 @@ export function createDynamic(ctx) {
   // A dynamic value read where TypeScript narrowed it to a static type.
   function narrow(value, node) {
     if (value.type !== DYN || !node || !ts.isExpression(node)) return value;
+    const object = ctx.narrowedReason(value, node);
+    if (object) return object;
     const parent = node.parent;
     if (parent && ts.isBinaryExpression(parent) && parent.left === node && ts.isAssignmentOperator(parent.operatorToken.kind)) {
       return value;
@@ -740,7 +742,9 @@ export function createDynamic(ctx) {
       if (value.type !== DYN) return undefined;
       const right = ctx.stripParens(node.right);
       if (ts.isIdentifier(right) && right.text === 'Array' && ctx.builtin(right)) return { type: 'bool', ir: dyn('isarray', [value.ir]) };
-      fail(node, 'instanceof of a dynamically typed value is supported only for Array');
+      const tested = ctx.reasonTest(right, { kind: 'primitivereason', value: value.ir }, locals);
+      if (tested) return tested;
+      fail(node, 'instanceof of a dynamically typed value is supported for Array, built-in errors and classes of the program');
     }
     const constructorIs = constructorTest(node, locals);
     if (constructorIs) return constructorIs;

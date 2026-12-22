@@ -202,6 +202,17 @@ pub(crate) enum JsonShape {
     },
     /// A dynamically typed value (`dyn`), written by its runtime tag.
     Dyn,
+    /// An object of a compiled class, written by the generated function `helper`, which tests
+    /// its concrete class.
+    Instance {
+        helper: String,
+    },
+    /// A thrown or held `Error`: `helper` writes an object of a class extending `Error` (and
+    /// gives nothing for any other reason, which the dynamic value runtime writes).
+    Reason {
+        #[serde(default)]
+        helper: Option<String>,
+    },
 }
 
 /// How `util.inspect` (and console output) shows a value, from its checked type: the
@@ -373,6 +384,9 @@ pub(crate) struct Class {
     /// The root of the `Error` hierarchy: its `name` and `message` fields describe a throw.
     #[serde(default)]
     pub error: bool,
+    /// Its objects have members a dynamic value of a caught one does not give.
+    #[serde(default)]
+    pub members: bool,
     /// The fields this class declares (names are unique within the hierarchy).
     pub fields: Vec<Field>,
 }
@@ -2218,6 +2232,9 @@ pub(crate) enum Expr {
         cause: Option<Box<Expr>>,
         #[serde(default)]
         errors: Option<Box<Expr>>,
+        /// No message was given, so the error has no own `message` property.
+        #[serde(default)]
+        omitted: bool,
     },
     /// A catch binding (or a rejection callback's parameter) as an error value.
     CaughtError {

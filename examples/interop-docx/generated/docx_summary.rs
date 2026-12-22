@@ -39917,6 +39917,171 @@ pub mod __tsr_host_console {
         write_output(inspect(value, options));
     }
 
+    /// A column of a table: the text of each row's cell.
+    type Cells = Vec<Option<Vec<u16>>>;
+
+    /// `console.table(data, properties)` (Node.js's `lib/internal/console/constructor.js` and
+    /// `cli_table.js`): a row for each element or property of `data`, a column for each property
+    /// of the rows; a value that is no object is logged as it is.
+    pub fn table<C: AsRef<[Vec<u16>]>>(data: &Arg, properties: Option<C>) {
+        let properties = properties.as_ref().map(AsRef::as_ref);
+        let index = |count: usize| (0..count).map(|at| units(&at.to_string())).collect::<Vec<_>>();
+        let mut head = ::std::vec![units("(index)")];
+        let mut columns: Vec<Cells> = Vec::new();
+        match data {
+            Value::Map(entries) => {
+                head = ::std::vec![units("(iteration index)"), units("Key"), units("Values")];
+                columns.push(index(entries.len()).into_iter().map(Some).collect());
+                columns.push(entries.iter().map(|(key, _)| Some(cell(key))).collect());
+                columns.push(entries.iter().map(|(_, value)| Some(cell(value))).collect());
+            }
+            Value::Set(items) => {
+                head = ::std::vec![units("(iteration index)"), units("Values")];
+                columns.push(index(items.len()).into_iter().map(Some).collect());
+                columns.push(items.iter().map(|item| Some(cell(item))).collect());
+            }
+            Value::Array(_) | Value::Object(_) | Value::Typed(..) | Value::Date(..) | Value::Error(_) | Value::Class(_) => {
+                let rows = table_entries(data);
+                let mut keys: Vec<(Vec<u16>, Cells)> = Vec::new();
+                let mut values: Cells = ::std::vec![None; rows.len()];
+                let mut primitives = false;
+                for (row, (_, item)) in rows.iter().enumerate() {
+                    let primitive = !table_object(item);
+                    if properties.is_none() && primitive {
+                        primitives = true;
+                        values[row] = Some(cell(item));
+                        continue;
+                    }
+                    let own = if primitive { Vec::new() } else { table_entries(item) };
+                    let names = match properties {
+                        Some(properties) => properties.to_vec(),
+                        None => own.iter().map(|(key, _)| key.clone()).collect(),
+                    };
+                    for name in names {
+                        let at = match keys.iter().position(|(key, _)| *key == name) {
+                            Some(at) => at,
+                            None => {
+                                keys.push((name.clone(), ::std::vec![None; rows.len()]));
+                                keys.len() - 1
+                            }
+                        };
+                        let text = match own.iter().find(|(key, _)| *key == name) {
+                            Some((_, value)) => cell(value),
+                            None if matches!(item, Value::Array(_) | Value::Typed(..)) && name == units("length") => {
+                                units(&table_length(item).to_string())
+                            }
+                            None => Vec::new(),
+                        };
+                        keys[at].1[row] = Some(text);
+                    }
+                }
+                // The columns in the order of an object's keys: array indices first, by number.
+                keys.sort_by_key(|(key, _)| table_index(key).map_or((1, 0), |at| (0, at)));
+                for (key, column) in keys {
+                    head.push(key);
+                    columns.push(column);
+                }
+                if primitives {
+                    head.push(units("Values"));
+                    columns.push(values);
+                }
+                columns.insert(0, rows.iter().map(|(key, _)| Some(key.clone())).collect());
+            }
+            _ => return log(::core::slice::from_ref(data)),
+        }
+        let mut widths: Vec<usize> = head.iter().map(|name| width(name)).collect();
+        for (at, column) in columns.iter().enumerate() {
+            for text in column.iter().flatten() {
+                widths[at] = widths[at].max(width(text));
+            }
+        }
+        let divider = |left: &str, middle: &str, right: &str| {
+            let bars: Vec<Vec<u16>> = widths.iter().map(|&wide| units(&"\u{2500}".repeat(wide + 2))).collect();
+            [units(left), join(&bars, &units(middle)), units(right)].concat()
+        };
+        let row = |cells: &[&[u16]]| {
+            let mut out = units("\u{2502}");
+            for (at, text) in cells.iter().enumerate() {
+                out.push(32);
+                out.extend_from_slice(text);
+                out.extend(spaces(widths[at] - width(text) + 1));
+                out.extend(units("\u{2502}"));
+            }
+            out
+        };
+        let heading: Vec<&[u16]> = head.iter().map(Vec::as_slice).collect();
+        let mut lines = ::std::vec![
+            divider("\u{250c}", "\u{252c}", "\u{2510}"),
+            row(&heading),
+            divider("\u{251c}", "\u{253c}", "\u{2524}"),
+        ];
+        for at in 0..columns.first().map_or(0, Vec::len) {
+            let cells: Vec<&[u16]> =
+                columns.iter().map(|column| column[at].as_deref().unwrap_or_default()).collect();
+            lines.push(row(&cells));
+        }
+        lines.push(divider("\u{2514}", "\u{2534}", "\u{2518}"));
+        write_output(join(&lines, &[10]));
+    }
+
+    /// Whether `typeof` gives a value of a table row as an object.
+    fn table_object(value: &Value) -> bool {
+        matches!(
+            value,
+            Value::Array(_) | Value::Object(_) | Value::Typed(..) | Value::Date(..) | Value::Error(_)
+                | Value::Map(_) | Value::Set(_) | Value::Class(_) | Value::Circular(_)
+        )
+    }
+
+    fn table_length(value: &Value) -> usize {
+        match value {
+            Value::Array(items) | Value::Typed(_, _, items) => items.len(),
+            _ => 0,
+        }
+    }
+
+    /// The number of a key that is an array index.
+    fn table_index(key: &[u16]) -> Option<u32> {
+        let text = String::from_utf16(key).ok()?;
+        text.parse::<u32>().ok().filter(|&at| at != u32::MAX && at.to_string() == text)
+    }
+
+    /// `Object.keys` of an object with their values.
+    fn table_entries(value: &Value) -> Vec<(Vec<u16>, &Value)> {
+        match value {
+            Value::Array(items) | Value::Typed(_, _, items) => items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !matches!(item, Value::Hole))
+                .map(|(at, item)| (units(&at.to_string()), item))
+                .collect(),
+            Value::Object(object) => object.fields.iter().map(|(key, item)| (key.to_vec(), item)).collect(),
+            Value::Error(failure) => failure
+                .fields
+                .iter()
+                .filter(|(_, _, hidden)| !hidden)
+                .map(|(key, item, _)| (key.to_vec(), item))
+                .collect(),
+            Value::Circular(_) => panic!("console.table of an object holding itself is unsupported"),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A value as a cell of a table shows it: `util.inspect` on one line, three array elements,
+    /// and no depth for an object of more than two properties.
+    fn cell(value: &Value) -> Vec<u16> {
+        let wide = !matches!(value, Value::Array(_)) && table_object(value) && table_entries(value).len() > 2;
+        inspect(
+            value,
+            Options {
+                depth: if wide { -1.0 } else { 0.0 },
+                max_array_length: 3.0,
+                break_length: f64::INFINITY,
+                ..DEFAULTS
+            },
+        )
+    }
+
     /// `console.log(...)`: a line on standard output.
     pub fn log(args: &[Arg]) {
         write_output(format(args));
@@ -40591,21 +40756,52 @@ pub mod __tsr_dyn {
 
     /// The own enumerable properties of a caught error (Node.js's `code`, `errno`, ...).
     /// (Then the properties the program added; setting one it has keeps its place.)
-    fn reason_properties(reason: &Thrown) -> Vec<(Vec<u16>, Value)> {
-        if reason.reason().is_some() {
-            return Vec::new();
+    /// The own enumerable properties of the object of a class a caught value holds: an object,
+    /// in an array where its class also has methods or accessors; `undefined` where the program
+    /// cannot list them.
+    fn caught_view(_reason: &Thrown) -> Value {
+        // @caught-view
+        Value::Undefined
+    }
+
+    /// The properties `caught_view` gives, and whether no other name is on the prototype.
+    fn viewed(reason: &Thrown) -> Option<(Value, bool)> {
+        match caught_view(reason) {
+            view @ Value::Object(_) => Some((view, true)),
+            Value::Array(items) => Some((read(&items.slots).first()?.clone()?, false)),
+            _ => None,
         }
-        let mut properties: Vec<(Vec<u16>, Value)> =
-            reason.own_properties().iter().map(|(key, value)| (units(key), reason_property(value))).collect();
+    }
+
+    /// The own property `key` of a viewed object: `Some(None)` where reading it gives what an
+    /// object without it gives, `None` where the view cannot tell.
+    fn view_property(reason: &Thrown, key: &[u16]) -> Option<Option<Value>> {
+        let (Value::Object(object), complete) = viewed(reason)? else { return None };
+        match read(&object).get(key) {
+            Some(value) => Some(Some(value.clone())),
+            None => complete.then_some(None),
+        }
+    }
+
+    fn reason_properties(reason: &Thrown) -> Vec<(Vec<u16>, Value)> {
+        let mut properties: Vec<(Vec<u16>, Value)> = if reason.is_opaque() {
+            let Some((Value::Object(object), _)) = viewed(reason) else {
+                panic!("listing the properties of a caught object of this class as unknown is unsupported; narrow it with instanceof first");
+            };
+            let object = read(&object);
+            object.order().into_iter().map(|at| (object.keys[at].clone(), object.values[at].clone())).collect()
+        } else if reason.reason().is_some() {
+            return Vec::new();
+        } else {
+            reason.own_properties().iter().map(|(key, value)| (units(key), reason_property(value))).collect()
+        };
         for (key, value) in added(reason) {
             // An assigned `message` keeps the enumerability of the one the constructor defined.
-            // Without an argument it defines none, and the assignment makes an enumerable one:
-            // an error made with an empty message does not say which.
+            // Without one it defines none, and the assignment makes an enumerable property.
             if is(&key, "message") {
-                if reason.message.is_empty() {
-                    unsupported("enumerating an error made with an empty message, then assigned", &key);
+                if reason.has_own_message() {
+                    continue;
                 }
-                continue;
             }
             match properties.iter_mut().find(|(name, _)| *name == key) {
                 Some((_, existing)) => *existing = value,
@@ -40962,6 +41158,19 @@ pub mod __tsr_dyn {
                     if let Some(read) = FOREIGN.get().and_then(|foreign| (foreign.get)(reason, key)) {
                         return read;
                     }
+                    // An object of a class: an Error's `name`, `message` and `cause`, and its own
+                    // properties. Another name may be a method or getter.
+                    if reason.is_opaque()
+                        && !(reason.reason().is_none()
+                            && (is(key, "name") || is(key, "message") || is(key, "cause") && reason.cause.is_some()))
+                    {
+                        match view_property(reason, key) {
+                            Some(Some(value)) => return Ok(value),
+                            // (Then read as of any object without the property.)
+                            Some(None) => {}
+                            None => unsupported("reading the property of a caught object of a class as unknown (narrow it with instanceof):", key),
+                        }
+                    }
                     if reason.reason().is_none() {
                         if is(key, "message") { return Ok(Self::Text(reason.message())); }
                         if is(key, "name") { return Ok(Self::Text(reason.name())); }
@@ -41037,6 +41246,18 @@ pub mod __tsr_dyn {
                         }
                         properties.insert(key, item);
                     }
+                }
+                // `error.message = text` or `error.name = text` of a built-in Error changes it for
+                // every reference.
+                Self::Reason(reason)
+                    if reason.reason().is_none()
+                        && !reason.is_dom_exception()
+                        && reason.is_builtin()
+                        && (is(key, "name") || is(key, "message"))
+                        && matches!(item, Self::Text(_)) =>
+                {
+                    let Self::Text(text) = item else { unreachable!() };
+                    reason.assign(if is(key, "name") { "name" } else { "message" }, text);
                 }
                 // An error gains an own property (its name, message, stack, cause and errors, and a
                 // DOMException's members, are not set this way).
@@ -41148,6 +41369,16 @@ pub mod __tsr_dyn {
             }
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
+                Self::Reason(reason) if reason.is_opaque() => {
+                    if reason.reason().is_none() && (is(key, "name") || is(key, "message") || is(key, "stack")) {
+                        true
+                    } else {
+                        match view_property(reason, key) {
+                            Some(found) => found.is_some(),
+                            None => unsupported("testing for the property of a caught object of a class:", key),
+                        }
+                    }
+                }
                 Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
                     || constructor_property(reason, key)
                     || is(key, "code") && reason.is_dom_exception() || reason.own_property(key).is_some()
@@ -41183,8 +41414,16 @@ pub mod __tsr_dyn {
                     }
                 }
                 Self::Text(text) => self.text_own(text, key),
+                Self::Reason(reason) if reason.is_opaque() => {
+                    let Some((Value::Object(object), _)) = viewed(reason) else {
+                        unsupported("testing for the property of a caught object of a class:", key);
+                    };
+                    read(&object).get(key).is_some()
+                        || reason.reason().is_none() && (is(key, "stack") || constructor_property(reason, key)
+                            || is(key, "message") && reason.has_own_message() || added_property(reason, key).is_some())
+                }
                 Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack") || constructor_property(reason, key)
-                    || is(key, "message") && !reason.is_dom_exception() && !reason.message.is_empty()
+                    || is(key, "message") && !reason.is_dom_exception() && reason.has_own_message()
                     || reason.own_property(key).is_some() || added_property(reason, key).is_some()),
                 Self::Function(row) => {
                     is(key, "name") || is(key, "length") || BUILTINS[*row as usize].2.is_empty() && is(key, "prototype")
@@ -41626,6 +41865,9 @@ pub mod __tsr_dyn {
         fn primitive_text(&self) -> Vec<u16> {
             match self {
                 Self::Undefined => units("undefined"),
+                Self::Reason(reason) if reason.is_opaque() && reason.reason().is_some() => {
+                    panic!("String() of a caught object of a class as unknown is unsupported; narrow it with instanceof first")
+                }
                 Self::Reason(reason) => reason.to_text(),
                 Self::Null => units("null"),
                 Self::Bool(value) => units(if *value { "true" } else { "false" }),
@@ -42492,6 +42734,10 @@ pub mod __tsr_error {
     pub struct Added(
         ::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>,
         ::std::sync::Mutex<::core::option::Option<::std::vec::Vec<u16>>>,
+        /// The constructor was given no message, so the error has no own `message`.
+        ::core::sync::atomic::AtomicBool,
+        /// A thrown object with members a dynamic value of it does not give.
+        ::core::sync::atomic::AtomicBool,
     );
 
     /// The frame `error.stack` shows where Node.js lists the frames of the running program.
@@ -42660,6 +42906,27 @@ pub mod __tsr_error {
                 instance: ::core::option::Option::None,
                 inspect: ::core::option::Option::None,
             }
+        }
+
+        /// An error whose constructor was given no message: it has no own `message` property.
+        pub fn without_message(self) -> Self {
+            self.identity.2.store(true, ::core::sync::atomic::Ordering::Relaxed);
+            self
+        }
+
+        /// A thrown object with members of its class: dynamic reads of them stop.
+        pub fn opaque(self) -> Self {
+            self.identity.3.store(true, ::core::sync::atomic::Ordering::Relaxed);
+            self
+        }
+
+        pub fn is_opaque(&self) -> bool {
+            self.identity.3.load(::core::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// Whether the constructor defined an own `message` property.
+        pub fn has_own_message(&self) -> bool {
+            !self.identity.2.load(::core::sync::atomic::Ordering::Relaxed)
         }
 
         pub fn with_cause(mut self, cause: Self) -> Self {

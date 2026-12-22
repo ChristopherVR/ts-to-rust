@@ -4125,6 +4125,20 @@ export function createHost(ctx) {
     const parts = stepOf(type);
     return Boolean(parts) && [parts.yields, parts.returns].every(part => part === 'void' || consolePrimitive(ctx.definedOf(part) ?? part));
   };
+  // `console.table(data, properties)`: without data it logs `undefined`.
+  function tableStatement(node, locals) {
+    const inputs = [...node.arguments];
+    if (inputs.length > 2 || inputs.some(ts.isSpreadElement)) fail(node, 'console.table takes data and an array of property names');
+    if (!inputs.length) return { kind: 'expr', value: { kind: 'host', op: 'console.log', args: [{ kind: 'textliteral', units: Array.from('undefined', c => c.charCodeAt(0)) }] } };
+    const args = consoleArguments(inputs.slice(0, 1), locals, 'console.table', new Set());
+    if (inputs[1] && !ctx.isUndefined(strip(inputs[1]))) {
+      const names = ctx.expression(strip(inputs[1]), locals);
+      if (names.type !== 'array<text>') fail(inputs[1], 'console.table takes the columns as an array of strings');
+      args.push(names.ir);
+    }
+    return { kind: 'expr', value: { kind: 'host', op: 'console.table', args } };
+  }
+
   function statement(node, locals) {
     node = strip(node);
     if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isPropertyAccessExpression(node.expression)) return undefined;
@@ -4142,6 +4156,7 @@ export function createHost(ctx) {
       const fnName = { count: 'count', countReset: 'count_reset', time: 'time', timeEnd: 'time_end' }[target.name.text];
       return [{ kind: 'expr', value: { kind: 'host', op: 'console.' + fnName, args: [label] } }];
     }
+    if (target.name.text === 'table') return [tableStatement(node, locals)];
     const function_ = Object.hasOwn(CONSOLE, target.name.text) && CONSOLE[target.name.text];
     if (!function_) fail(target, `console.${target.name.text} is unsupported; use console.log or console.error`);
     const args = [];
@@ -4240,6 +4255,59 @@ export function createHost(ctx) {
   // built-in constructors and conversions and `util.format`/`util.inspect` of such values.
   const SETTLED_CALLS = new Set(['Map', 'Set', 'Date', 'Symbol', 'BigInt', 'String', 'Number', 'Boolean',
     ...TYPED.keys(), ...FLOAT_TYPED.keys()]);
+  // A primitive (also optional): converting it to text runs no code of the program.
+  function scalar(node) {
+    const type = checker.getTypeAtLocation(node);
+    return (type.isUnion() ? type.types : [type]).every(part => !(part.flags
+      & (ts.TypeFlags.Object | ts.TypeFlags.NonPrimitive | ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)));
+  }
+
+  let toJson;
+  function declaresToJson() {
+    const scan = node => (ts.isIdentifier(node) || ts.isStringLiteral(node)) && node.text === 'toJSON'
+      || Boolean(ts.forEachChild(node, child => scan(child) || undefined));
+    return toJson ??= ctx.sourceFiles().some(scan);
+  }
+
+  // A call of a built-in method that only reads: of a string or number, `Object.keys` and its
+  // kin, `Math`, and the searches and copies of arrays, Maps and Sets. No argument is a function.
+  function readingCall(node) {
+    const callee = strip(node.expression);
+    if (!ts.isPropertyAccessExpression(callee) || !libraryDeclared(checker.getSymbolAtLocation(callee.name))) return false;
+    if (!node.arguments.every(argument => !ts.isSpreadElement(argument) && settled(argument)
+        && !checker.getTypeAtLocation(argument).getCallSignatures().length)) return false;
+    const name = callee.name.text, receiver = strip(callee.expression);
+    if (ts.isIdentifier(receiver) && libraryDeclared(checker.getSymbolAtLocation(receiver))) {
+      if (receiver.text === 'Math') return node.arguments.every(scalar);
+      if (receiver.text === 'Object') return ['keys', 'values', 'entries', 'hasOwn'].includes(name);
+      if (receiver.text === 'Array') return name === 'isArray';
+      if (receiver.text === 'Number') return node.arguments.every(scalar);
+      // (Serializing runs `toJSON` methods, which the program then declares.)
+      if (receiver.text === 'JSON') return name === 'stringify' && !declaresToJson();
+    }
+    if (!settled(receiver)) return false;
+    if (scalar(receiver)) return node.arguments.every(scalar);
+    if (builtinError(receiver)) return name === 'toString' && !node.arguments.length;
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(receiver));
+    const element = (checker.isArrayType(type) || checker.isTupleType(type))
+      && checker.getIndexTypeOfType(type, ts.IndexKind.Number);
+    if (element) {
+      // (`join` converts the elements, which runs an object's own `toString`.)
+      const primitive = (element.isUnion() ? element.types : [element]).every(part => part.flags
+        & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null));
+      return ['includes', 'indexOf', 'lastIndexOf', 'slice', 'at'].includes(name) || primitive && name === 'join';
+    }
+    return ['Map', 'ReadonlyMap', 'Set', 'ReadonlySet', 'WeakMap', 'WeakSet'].includes(type.symbol?.name) && ['get', 'has'].includes(name);
+  }
+
+  // A value of a built-in Error type: converting it reads its name and message only (a subclass
+  // overriding toString is refused).
+  function builtinError(node) {
+    const type = checker.getTypeAtLocation(node);
+    return /^(?:Type|Range|Syntax|Reference|Eval|URI)?Error$/u.test(type.symbol?.name ?? '')
+      && Boolean(type.symbol.declarations?.every(declaration => declaration.getSourceFile().isDeclarationFile));
+  }
+
   function settled(node) {
     node = strip(node);
     if (ctx.isPure(node) || ts.isOmittedExpression(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return true;
@@ -4248,16 +4316,32 @@ export function createHost(ctx) {
       return node.properties.every(property => ts.isShorthandPropertyAssignment(property)
         || ts.isPropertyAssignment(property) && !ts.isComputedPropertyName(property.name) && settled(property.initializer));
     }
+    if (ts.isTemplateExpression(node)) {
+      return node.templateSpans.every(span => (scalar(span.expression) || builtinError(span.expression)) && settled(span.expression));
+    }
+    if (ts.isConditionalExpression(node)) return [node.condition, node.whenTrue, node.whenFalse].every(settled);
+    if (ts.isBinaryExpression(node)) return !ts.isAssignmentOperator(node.operatorToken.kind) && settled(node.left) && settled(node.right);
+    if (ts.isPrefixUnaryExpression(node)) {
+      return node.operator !== ts.SyntaxKind.PlusPlusToken && node.operator !== ts.SyntaxKind.MinusMinusToken && settled(node.operand);
+    }
+    if (ts.isTypeOfExpression(node) || ts.isPropertyAccessExpression(node) || ts.isNonNullExpression(node)
+        || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) return settled(node.expression);
+    if (ts.isElementAccessExpression(node)) return settled(node.expression) && settled(node.argumentExpression);
+    if (ts.isCallExpression(node) && readingCall(node)) return true;
     if (ts.isNewExpression(node) || ts.isCallExpression(node)) {
       const callee = strip(node.expression);
       if (!ts.isIdentifier(callee)) return false;
+      // An Error converts its message only; its options name values.
+      if (/^(?:Type|Range|Syntax|Reference|Eval|URI)?Error$/u.test(callee.text) && libraryDeclared(checker.getSymbolAtLocation(callee))) {
+        return (node.arguments ?? []).every((argument, index) => settled(argument) && (index > 0 || scalar(argument)));
+      }
       const known = SETTLED_CALLS.has(callee.text) ? libraryDeclared(checker.getSymbolAtLocation(callee))
         : ['__tsrUtilFormat', '__tsrUtilInspect'].includes(callee.text);
       // A conversion of an object may call its own `toString` or `valueOf`.
       const primitive = argument => !(checker.getTypeAtLocation(argument).flags & (ts.TypeFlags.Object | ts.TypeFlags.NonPrimitive | ts.TypeFlags.Any | ts.TypeFlags.Unknown));
       const converts = ['String', 'Number', 'Boolean', 'BigInt', 'Symbol', 'Date'].includes(callee.text);
       return known && (node.arguments ?? []).every(argument => !ts.isSpreadElement(argument) && settled(argument)
-        && (!converts || primitive(argument)));
+        && (!converts || primitive(argument) || callee.text === 'String' && builtinError(argument)));
     }
     return false;
   }

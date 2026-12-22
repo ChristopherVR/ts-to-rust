@@ -161,7 +161,8 @@ fn empty_branch(item: &str) -> bool {
 fn tail_return(item: &str) -> bool {
     let lines: Vec<&str> = item.lines().map(str::trim).collect();
     lines.iter().enumerate().any(|(at, line)| {
-        if *line != "return;" {
+        // (`return value;` there too: a `try` block that only returns is a block of its own.)
+        if !(*line == "return;" || line.starts_with("return ") && line.ends_with(';')) {
             return false;
         }
         // The depth inside an `else` block being skipped.
