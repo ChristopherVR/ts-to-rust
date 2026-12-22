@@ -113,8 +113,19 @@ declare module 'node:buffer' {
   export { Blob, Buffer } from 'buffer';
 }
 
+/** `process.stdout` and `process.stderr`: the members compiled code provides. */
+interface NodeStdioStream {
+  write(chunk: string | Uint8Array, callback?: (error?: Error | null) => void): boolean;
+  write(chunk: string, encoding?: 'utf8' | 'utf-8', callback?: (error?: Error | null) => void): boolean;
+  readonly isTTY: boolean | undefined;
+  readonly columns: number | undefined;
+  readonly rows: number | undefined;
+}
+
 /** Node.js's `process`: the members compiled code provides. */
 interface NodeProcess {
+  readonly stdout: NodeStdioStream;
+  readonly stderr: NodeStdioStream;
   readonly argv: string[];
   readonly env: { readonly [name: string]: string | undefined };
   cwd(): string;
@@ -199,6 +210,7 @@ declare namespace NodeJS {
 }
 
 declare module 'node:fs' {
+  export const promises: typeof import('node:fs/promises');
   export interface Stats {
     isFile(): boolean;
     isDirectory(): boolean;
@@ -916,6 +928,47 @@ declare module 'node:stream/promises' {
 
 declare module 'stream/promises' {
   export * from 'node:stream/promises';
+}
+
+declare module 'node:events' {
+  // The type arguments of EventEmitter (an event map, as @types/node declares it) are not used:
+  // each event's arguments come from the listeners and emits of the program.
+  export class EventEmitter<T = any> {
+    constructor();
+    on(event: string, listener: (...args: any[]) => void): this;
+    addListener(event: string, listener: (...args: any[]) => void): this;
+    once(event: string, listener: (...args: any[]) => void): this;
+    prependListener(event: string, listener: (...args: any[]) => void): this;
+    prependOnceListener(event: string, listener: (...args: any[]) => void): this;
+    off(event: string, listener: (...args: any[]) => void): this;
+    removeListener(event: string, listener: (...args: any[]) => void): this;
+    removeAllListeners(event?: string): this;
+    emit(event: string, ...args: any[]): boolean;
+    listenerCount(event: string): number;
+    eventNames(): string[];
+    setMaxListeners(n: number): this;
+    getMaxListeners(): number;
+  }
+  export function once(emitter: EventEmitter, event: string): Promise<any[]>;
+  export default EventEmitter;
+}
+
+declare module 'events' {
+  export * from 'node:events';
+  import EventEmitter from 'node:events';
+  export default EventEmitter;
+}
+
+declare module 'node:timers/promises' {
+  export function setTimeout(delay?: number): Promise<void>;
+  export function setTimeout<T>(delay: number | undefined, value: T): Promise<T>;
+  export function setImmediate(): Promise<void>;
+  export function setImmediate<T>(value: T): Promise<T>;
+  export const scheduler: { wait(delay?: number): Promise<void> };
+}
+
+declare module 'timers/promises' {
+  export * from 'node:timers/promises';
 }
 
 declare namespace TsrNodeUtil {

@@ -18,6 +18,7 @@ import { TABLE_ENCODINGS, decodingTable } from './legacy-text.mjs';
 const K = ts.SyntaxKind;
 import { BROWSER_GLOBALS, CANVAS_TYPES, createCanvas } from './canvas.mjs';
 import { isProcessListenerMethod, lowerProcessListener } from './process-events.mjs';
+import { lowerStdio } from './stdio.mjs';
 
 // Host objects by their standard library interface, and their members (`typeof` results).
 const HOST_TYPES = new Map([
@@ -1144,7 +1145,7 @@ export function createHost(ctx) {
     callee = strip(callee);
     if (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken) {
       const builtin = builtinModule(callee.expression);
-      if (builtin === undefined || PATH_MODULES.has(builtin)) return undefined;
+      if (builtin === undefined || PATH_MODULES.has(builtin)) return promisesFunction(callee);
       return { module: builtin.replace(/^node:/u, ''), name: callee.name.text };
     }
     if (!ts.isIdentifier(callee)) return undefined;
@@ -1156,6 +1157,18 @@ export function createHost(ctx) {
     while (module && !ts.isModuleDeclaration(module)) module = module.parent;
     if (!module || !ts.isStringLiteral(module.name)) return undefined;
     return { module: module.name.text.replace(/^node:/u, ''), name: symbol.name };
+  }
+
+  // `promises.readFile(...)` of node:fs's `promises` (node:fs/promises).
+  function promisesFunction(callee) {
+    const object = strip(callee.expression);
+    if (!ts.isIdentifier(object) && !(ts.isPropertyAccessExpression(object) && object.name.text === 'promises')) return undefined;
+    const declaration = checker.getSymbolAtLocation(callee.name)?.declarations?.[0];
+    if (!declaration || !isNodeDeclarationFile(declaration.getSourceFile())) return undefined;
+    let module = declaration.parent;
+    while (module && !ts.isModuleDeclaration(module)) module = module.parent;
+    if (!module || !ts.isStringLiteral(module.name) || !/^(?:node:)?fs\/promises$/u.test(module.name.text)) return undefined;
+    return { module: 'fs/promises', name: callee.name.text };
   }
 
   // A literal text encoding of `readFileSync(path, encoding)`: whether it is Latin-1.
@@ -2467,6 +2480,8 @@ export function createHost(ctx) {
 
   // `process.argv`, `process.env.NAME`, `process.cwd()` and the other members of `process`.
   function processExpression(node, locals) {
+    const stdio = lowerStdio(node, locals, { isProcess, host, ctx, fail, checker });
+    if (stdio) return stdio;
     if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !node.questionDotToken
         && ts.isPropertyAccessExpression(strip(node.expression)) && strip(node.expression).name.text === 'env'
         && isProcess(strip(node.expression).expression)) {

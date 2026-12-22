@@ -457,6 +457,7 @@ const LOCALE_TABLES: &str = "__tsr_host_locale_tables";
 const LOCALE_TEXTS: &str = "__tsr_host_locale_texts";
 pub(super) const ICU: &str = "__tsr_host_icu";
 const PROCESS: &str = "__tsr_host_process";
+const STDIO: &str = "__tsr_host_stdio";
 const URL: &str = "__tsr_host_url";
 const FETCH: &str = "__tsr_host_fetch";
 const FORMDATA: &str = "__tsr_host_formdata";
@@ -513,6 +514,17 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (CONSOLE, include_str!("../host/console.rs"), &[]),
     (PATH, include_str!("../host/path.rs"), &[]),
     (PROCESS, include_str!("../host/process.rs"), &[]),
+    (
+        STDIO,
+        include_str!("../host/stdio.rs"),
+        &[
+            (Some("host_stdio_write"), &[]),
+            (
+                Some("host_stdio_terminal"),
+                &[r#"native:terminal_size = "=0.4.4""#],
+            ),
+        ],
+    ),
     (FORMDATA, include_str!("../host/formdata.rs"), &[]),
     (OS, include_str!("../host/os.rs"), &[]),
     (
@@ -2498,6 +2510,60 @@ const OPS: &[Op] = &[
         None,
         [],
         Returns::Type(number),
+        false
+    ),
+    op!(
+        "process.write",
+        STDIO,
+        "write",
+        Some("host_stdio_write"),
+        [Bits, Text],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "process.writeBytes",
+        STDIO,
+        "write_bytes",
+        Some("host_stdio_write"),
+        [Bits, Bytes],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "process.isTTY",
+        STDIO,
+        "is_tty",
+        Some("host_stdio_terminal"),
+        [Bits],
+        Returns::Type(optional_bool),
+        false
+    ),
+    op!(
+        "process.isTerminal",
+        STDIO,
+        "is_terminal",
+        Some("host_stdio_terminal"),
+        [Bits],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "process.columns",
+        STDIO,
+        "columns",
+        Some("host_stdio_terminal"),
+        [Bits],
+        Returns::Type(optional_number),
+        false
+    ),
+    op!(
+        "process.rows",
+        STDIO,
+        "rows",
+        Some("host_stdio_terminal"),
+        [Bits],
+        Returns::Type(optional_number),
         false
     ),
     op!(
