@@ -535,16 +535,16 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     if (errors.length) throw new Error(errors.map(formatDiagnostic).join('\n'));
   }
   // Namespaces with values are written as module-level declarations (src/namespaces.mjs).
-  const unwrapped = rewriteNamespaces(program, source, host, errorsOf, fail);
+  // The names JavaScript gives classes and functions the rewrites declare under other names (a
+  // namespace member, a mixin applied in a module-level const), by file and declared name.
+  const classNames = new Map();
+  const unwrapped = rewriteNamespaces(program, source, host, errorsOf, fail, classNames);
   if (unwrapped) {
     program = unwrapped;
     source = program.getSourceFile(input);
   }
   // Decorated classes, `accessor` fields and mixins are written another way first (see
   // src/class-rewrite.mjs); the rewritten program must check too.
-  // The names JavaScript gives classes the rewrite declares under other names (a mixin applied
-  // in a module-level const makes an anonymous class), by file and class name.
-  const classNames = new Map();
   const rewritten = rewriteClasses(program, source, host, fail, undefined, undefined, classNames);
   if (rewritten) {
     program = rewritten;
@@ -581,7 +581,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   }
   // Methods passed as callbacks without their object, and the `name` and `length` of declared
   // functions, are written as the forms the lowering takes (see src/method-values.mjs).
-  const methods = rewriteMethodValues(program, source, host, errorsOf, fail);
+  const methods = rewriteMethodValues(program, source, host, errorsOf, fail, classNames);
   if (methods) {
     program = methods;
     source = program.getSourceFile(input);

@@ -68,6 +68,28 @@ export namespace Fmt { export function money(n: number): string { return '$' + n
 `, 'barrel.ts': "export * from './geo';\n" });
 });
 
+test('members keep their JavaScript names in console output, name and constructor.name', async t => {
+  await compareStrings(t, `
+import { inspect } from 'node:util';
+namespace Geo {
+  export class Shape { w = 1; }
+  export class Failure extends Error { constructor(m: string) { super(m); this.name = new.target.name; } }
+  export class Plain extends Error {}
+  export function area(): number { return 2; }
+  export const assigned = () => 1;
+  const inner = () => 1;
+  export function names(): string { return inner.name + inner(); }
+}
+export function run(): string {
+  const s = new Geo.Shape();
+  let caught = '';
+  try { throw new Geo.Plain('p'); } catch (e) { caught = (e as Error).constructor.name; }
+  return [inspect(s), s.constructor.name, Geo.Shape.name, String(new Geo.Failure('y')), caught, Geo.area.name,
+    JSON.stringify(Geo.assigned.name), Geo.assigned() + Geo.area(), Geo.names(), inspect(new Geo.Plain('z')).split('\\n')[0]!].join('|');
+}
+`, ['run']);
+});
+
 test('uses of a namespace that would see its object, or see it too early, are refused', async t => {
   await rejects(t, [
     ['the object as a value', 'namespace N { export const a = 1; }\nexport function f(): string { return Object.keys(N).join(); }', /using the namespace N as a value is unsupported/u],

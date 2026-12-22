@@ -58,11 +58,11 @@ const isLibFile = file => file.isDeclarationFile;
 // comparing function values in them would not be exact.
 export const remadeMethodValues = new WeakSet();
 
-export function rewriteMethodValues(program, entry, host, errorsOf, fail) {
+export function rewriteMethodValues(program, entry, host, errorsOf, fail, names = new Map()) {
   const checker = program.getTypeChecker();
   const files = [...projectModules(program, checker, program.getSourceFile(entry.fileName))];
   const assigned = assignedSymbols(files, checker);
-  let edits = collect(files, checker, assigned, fail);
+  let edits = collect(files, checker, assigned, fail, names);
   const evaluated = new Map(evaluatedTextsOf(program) ?? []);
   for (const file of edits.keys()) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
   while (edits.size) {
@@ -146,7 +146,7 @@ function anonymousFunction(node) {
   return (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && !node.name;
 }
 
-function collect(files, checker, assigned, fail) {
+function collect(files, checker, assigned, fail, names) {
   const edits = new Map();
   const classes = [];
   for (const file of files) (function visit(node) {
@@ -180,7 +180,7 @@ function collect(files, checker, assigned, fail) {
       do name = `${prefix}${count++}`; while (file.identifiers?.has(name));
       return name;
     };
-    const context = { file, checker, assigned, fail, fresh, list, classes, used, usesThis };
+    const context = { file, checker, assigned, fail, fresh, list, classes, used, usesThis, names };
     context.stable = node => stableReceiver(context, node);
     context.overridden = member => overrides(context, member).length > 0;
     const calls = [];
@@ -686,6 +686,8 @@ function leadingThisRead(checker, node) {
 // is an anonymous function (each is named after the binding).
 function knownFunction(context, node, nameOnly = false) {
   const { checker } = context;
+  // (A member of a namespace is declared under another name: src/namespaces.mjs.)
+  const declaredName = declaration => context.names.get(`${declaration.getSourceFile().fileName}\0${declaration.name.text}`) ?? declaration.name.text;
   node = strip(node);
   const symbol = resolveAlias(checker, checker.getSymbolAtLocation(node));
   const renamed = item => context.assigned.has(item)
@@ -704,7 +706,7 @@ function knownFunction(context, node, nameOnly = false) {
       const implementation = declarations.find(item => item.body) ?? declarations[0];
       // An anonymous default export takes a name the bundler chooses.
       if (!implementation.name) return undefined;
-      return { name: implementation.name.text, declaration: implementation };
+      return { name: declaredName(implementation), declaration: implementation };
     }
     const declaration = declarations[0];
     if (declarations.length !== 1 || !ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name)
@@ -714,7 +716,7 @@ function knownFunction(context, node, nameOnly = false) {
     const value = strip(declaration.initializer);
     if (!ts.isArrowFunction(value) && !ts.isFunctionExpression(value)) return undefined;
     if (context.assigned.has(symbol) && (value.name || !anonymousFunction(declaration.initializer))) return undefined;
-    return { name: value.name?.text ?? declaration.name.text, declaration: value };
+    return { name: value.name?.text ?? declaredName(declaration), declaration: value };
   }
   if (!ts.isPropertyAccessExpression(node) || node.questionDotToken || !stableReceiver(context, node.expression)) return undefined;
   if (declarations.length !== 1 && !declarations.every(ts.isMethodDeclaration)) return undefined;

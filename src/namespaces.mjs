@@ -29,7 +29,7 @@ export function instantiated(declaration) {
     || ts.isImportDeclaration(statement) || ts.isEmptyStatement(statement)));
 }
 
-export function rewriteNamespaces(program, entry, host, errorsOf, fail) {
+export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = new Map()) {
   if (!program.getSourceFiles().some(file => !file.isDeclarationFile && /\bnamespace\b|\bmodule\s+[\p{ID_Start}_$]/u.test(file.text))) {
     return undefined;
   }
@@ -114,6 +114,9 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail) {
         let next = held?.declarations?.map(other => renamed.get(other)).find(Boolean);
         next ??= unused([...own, name.text].join('_'));
         renamed.set(item, next);
+        // (An exported variable is assigned as a property, which names no anonymous function.)
+        const assigned = ts.isVariableDeclaration(item) && has(item.parent.parent, K.ExportKeyword);
+        names.set(`${item.getSourceFile().fileName}\0${next}`, assigned ? '' : name.text);
         if (visible) members.push({ name: name.text, declaration: item });
       }
     }
