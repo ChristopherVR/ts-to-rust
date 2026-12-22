@@ -116,7 +116,9 @@ export function findLoadEffect({ modules, checker, effects, canonical }) {
     if (found) return;
     if (ts.isIdentifier(node)) {
       if (node.parent && namesValue(node) && node.text !== 'undefined' && isGlobal(node) && !ecmaScript(node.text)) {
-        if (SCHEDULING.has(node.text)) scheduled ??= node;
+        // (Compile-time evaluation runs `process.nextTick` too; the rest of `process` it lacks.)
+        const tick = node.text === 'process' && ts.isPropertyAccessExpression(node.parent) && node.parent.name.text === 'nextTick';
+        if (SCHEDULING.has(node.text) || tick) scheduled ??= node;
         else found = node;
       }
     } else if (ts.isAwaitExpression(node)) scheduled ??= node;
