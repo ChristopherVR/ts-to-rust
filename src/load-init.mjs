@@ -139,10 +139,27 @@ export function findLoadEffect({ modules, checker, effects, canonical }) {
 export function findLoadLeftover({ modules, checker, effects }) {
   const thenable = type => Boolean(type.isUnion() ? type.types.some(thenable) : type.getProperty('then'));
   const promises = type => thenable(type) || checker.isArrayLikeType(type) && thenable(checker.getIndexTypeOfType(type, ts.IndexKind.Number) ?? type);
+  // The expression whose value is `node`'s: through parentheses, assertions and choices.
   const outward = node => {
-    while (ts.isParenthesizedExpression(node.parent) || ts.isAsExpression(node.parent) || ts.isSatisfiesExpression(node.parent)
-        || ts.isNonNullExpression(node.parent)) node = node.parent;
-    return node;
+    for (;;) {
+      const parent = node.parent;
+      if (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isSatisfiesExpression(parent)
+          || ts.isNonNullExpression(parent) || ts.isConditionalExpression(parent) && parent.condition !== node
+          || ts.isBinaryExpression(parent) && parent.right === node && [K.QuestionQuestionToken, K.BarBarToken,
+            K.AmpersandAmpersandToken].includes(parent.operatorToken.kind)) node = parent;
+      else return node;
+    }
+  };
+  // Whether the function around `node` hands a promise it returns on to its caller.
+  const returnsPromise = node => {
+    let fn = node.parent;
+    while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
+    const signature = fn && checker.getSignatureFromDeclaration(fn);
+    // A callback's caller sees what the parameter it is passed to says it returns.
+    const expected = fn && ts.isExpression(fn) ? checker.getContextualType(fn)?.getCallSignatures() ?? [] : [];
+    return Boolean(signature && thenable(signature.getReturnType())
+      && expected.every(contextual => thenable(contextual.getReturnType())
+        || contextual.getReturnType().flags & ts.TypeFlags.TypeParameter));
   };
   const chains = call => ts.isPropertyAccessExpression(call.expression) && ['then', 'catch', 'finally'].includes(call.expression.name.text);
   const combinator = (call, names) => ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression)
@@ -152,7 +169,9 @@ export function findLoadLeftover({ modules, checker, effects }) {
   const awaited = node => {
     const value = outward(node);
     const parent = value.parent;
-    if (ts.isAwaitExpression(parent) || ts.isReturnStatement(parent) || ts.isArrowFunction(parent) && parent.body === value) return true;
+    if (ts.isAwaitExpression(parent)) return true;
+    // Returned: the caller's call is looked at too.
+    if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent) && parent.body === value) return returnsPromise(value);
     if (ts.isPropertyAccessExpression(parent) && parent.expression === value && ts.isCallExpression(parent.parent)
         && chains(parent.parent)) return awaited(parent.parent);
     if (ts.isSpreadElement(parent)) return ts.isArrayLiteralExpression(parent.parent) && awaited(parent.parent);
@@ -203,8 +222,11 @@ export function findLoadLeftover({ modules, checker, effects }) {
     }
     if (['setInterval', 'queueMicrotask'].includes(name) && host || name === 'nextTick' && host) return report(`${name} leaves work pending`);
     const callbacks = (node.arguments ?? []).map(argument => checker.getTypeAtLocation(argument).getCallSignatures());
-    // An async function handed to anything but a promise chain or `map` runs unawaited.
-    if (callbacks.some(signatures => signatures.some(signature => thenable(signature.getReturnType())))
+    // An async function handed to anything but a promise chain or `map` runs unawaited. (A
+    // function of the program is looked into instead.)
+    const declaration = checker.getResolvedSignature(node)?.declaration;
+    if (!(declaration && modules.has(declaration.getSourceFile()))
+        && callbacks.some(signatures => signatures.some(signature => thenable(signature.getReturnType())))
         && !chains(node) && !['map', 'flatMap'].includes(name)) return report('this runs an async function without awaiting it');
     if (!host) return;
     if (['listen', 'createServer', 'createReadStream', 'createWriteStream', 'connect', 'request', 'watch', 'spawn', 'exec', 'execFile', 'fork']

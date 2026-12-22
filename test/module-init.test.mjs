@@ -220,6 +220,9 @@ test('awaited async work of module code', t => loadMatches(t, {
     await Promise.all([work(2), sleep(2)]);
     await Promise.all([3, 4].map(n => work(n)));
     await work(5).then(() => console.log('then', count));
+    async function twice(job: (n: number) => Promise<void>): Promise<void> { await job(6); await job(7); }
+    await twice(n => work(n));
+    await (count > 0 ? work(8) : sleep(1));
     console.log('sync', count);
     export function run(): string { return String(count); }
     export async function later(): Promise<string> { await null; return 'later ' + count; }`,
@@ -231,7 +234,8 @@ test('a script without exports runs the work its module code leaves pending', as
     async function work(n: number): Promise<void> { await Promise.resolve(); count += n; console.log('work', n); }
     void work(1);
     work(2).then(() => console.log('then', count));
-    setTimeout(() => console.log('late', count), 5);
+    // (Long enough that the immediate runs first even on a busy machine.)
+    setTimeout(() => console.log('late', count), 200);
     queueMicrotask(() => console.log('micro', count));
     setImmediate(() => console.log('immediate'));
     console.log('sync', count);
@@ -332,6 +336,11 @@ test('a CommonJS entry runs what it requires where the require stands', async t 
 test('module code that init() cannot reproduce fails conversion', t => rejects(t, [
   ['an unawaited promise', `async function work(): Promise<void> { console.log('w'); }
     void work();
+    export function run(): string { return 'r'; }`, /this promise is not awaited/u],
+  ['a promise dropped by a function returning nothing', `async function work(): Promise<void> { console.log('w'); }
+    function start(job: () => void): void { job(); }
+    console.log('a');
+    start(() => work());
     export function run(): string { return 'r'; }`, /this promise is not awaited/u],
   ['a timer left pending', `setTimeout(() => console.log('t'), 5);
     export function run(): string { return 'r'; }`, /this setTimeout is not one an awaited promise settles from/u],

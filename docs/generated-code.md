@@ -83,7 +83,7 @@ fn main() {
 }
 ```
 
-- Calling `init()` is optional. Every export (functions, classes, and the `static`s of exported values) runs it before its own code, so the module code has always run when the program's values are used. Call it to choose when that happens, as `import` does in Node.js.
+- Calling `init()` is optional. Every export (functions, classes, and the `static`s of exported values) runs it before its own code (a constant of a literal value is a plain `const`, which reading does not run it), so the module code has always run when the program's values are used. Call it to choose when that happens, as `import` does in Node.js.
 - It runs once per process. A later call returns at once, and a call made by the module code itself (an export the loading calls) goes on without waiting. Other threads wait until the first run ends.
 - When the module code can throw, or has a top-level `await`, it is `init() -> Result<(), Error>`. A failed load is kept: `init()` and every export return the same error, as every importer of a failed module does in Node.js. Exports of such a program return `Result`.
 - When an export is itself named `init`, the function is `init_modules()` (then `init_program()`).

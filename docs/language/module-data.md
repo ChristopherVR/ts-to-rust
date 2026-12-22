@@ -34,7 +34,7 @@ export function run(): number {
 - The code of all modules runs once, in Node.js's order: each module after the modules it imports, depth first in import order, statement by statement. A CommonJS module runs what it requires where the `require` stands.
 - Every export runs `init()` first, so nothing is used before it is set. A module binding is set where its declaration stands.
 - An error thrown at load fails `init()` and every export with that error.
-- Top-level `await` (also on file I/O, `fetch` and timers) runs the event loop inside `init()` until the module code finishes.
+- Top-level `await` (also on file I/O, `fetch` and timers) runs the event loop inside `init()` until the module code finishes. One that nothing ever settles panics, where Node.js exits with code 13 and a warning.
 - Programs that do not need any of this have the same output as before: no `init()`.
 
 These fail at conversion:
