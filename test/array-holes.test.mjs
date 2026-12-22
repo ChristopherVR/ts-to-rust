@@ -809,8 +809,6 @@ test('arrays with holes outside the exact forms fail at conversion', async t => 
       /can be sorted only as a statement/u],
     ['a field spliced', 'class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }\nexport function g(): string { const k = new K(); k.put(3); k.xs.splice(0, 1); return k.xs.join(); }',
       /cannot use splice/u],
-    ['a field storing undefined', 'class K { xs: (number | undefined)[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = undefined; } }\nexport function g(): string { const k = new K(); k.put(3); return k.xs.join(); }',
-      /cannot store undefined/u],
     ['a field given a spread', 'class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } fill(ys: number[]): void { this.xs = [...ys]; } }\nexport function g(): string { const k = new K(); k.put(3); k.fill([1]); return k.xs.join(); }',
       /can only be given an array literal \(without spreads\) or new Array\(n\)/u],
     ['module data copied', 'const M: number[] = [];\nfunction put(i: number): void { if (Number.isInteger(i) && i >= 0) M[i] = 1; }\nexport function g(): string { put(2); const c = M; return c.join(); }',
@@ -899,8 +897,6 @@ test('element writes shown to stay inside the array keep it dense, and other wri
 test('writes that may land past the end of arrays that cannot hold holes fail at conversion', async t => {
   const message = /an element write whose index may be past the end of the array is unsupported/u;
   await rejects(t, [
-    ['a field at a parameter index', 'class K { xs: number[] = []; put(i: number): void { this.xs[i] = 1; } }\nexport function g(): string { const k = new K(); k.put(3); return k.xs.join(); }',
-      /a field that may have holes \(a write at an index that may be past the end\) needs an element write whose index is an integer from 0/u],
     ['module data at a parameter index', 'const M: number[] = [];\nexport function g(i: number): string { M[i] = 1; return M.join(); }',
       /module data that may have holes \(a write at an index that may be past the end\) needs an element write whose index is an integer from 0/u],
     ['a field made another way', 'class K { xs?: number[] = []; put(i: number): void { if (this.xs && Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }\nexport function g(): string { const k = new K(); k.put(3); return String(k.xs?.join()); }', message],
@@ -909,10 +905,6 @@ test('writes that may land past the end of arrays that cannot hold holes fail at
     ['a value read from another collection', 'export function g(rows: number[][]): string { const row = rows[0]; if (row) row[2] = 1; return rows.join(); }', message],
     ['a length that may grow a value read from another collection', 'export function g(rows: number[][], n: number): string { const row = rows[0]; if (row) row.length = n; return rows.join(); }',
       /a length change that may grow the array or set an invalid length is unsupported/u],
-    ['a negative index of an array with holes', 'export function g(): string { const a: number[] = []; for (let i = 0; i < 3; i++) a[i - 1] = i; return a.join(); }',
-      /needs an element write whose index is an integer from 0/u],
-    ['a parameter index of an array with holes', 'export function g(i: number): string { const a: number[] = []; a[i] = 1; return a.join(); }',
-      /needs an element write whose index is an integer from 0/u],
   ]);
 });
 
@@ -1074,3 +1066,17 @@ test('writes from the end, remainders and decrements not shown in bounds fail at
     ['a row replaced after the test', 'export function g(grid: number[][], y: number): string { if (Number.isInteger(y) && y >= 0 && y < grid.length && grid[y]!.length > 0) { grid[y] = []; grid[y]![grid[y]!.length - 1] = 1; } return String(grid.length); }', message],
   ]);
 });
+
+// Writes at an index not shown to be an array index set an element or a plain property, as
+// in JavaScript (src/index-writes.mjs).
+const ANY_INDEX = `
+class K { xs: number[] = []; put(i: number): void { this.xs[i] = 1; } }
+class U { xs: (number | undefined)[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = undefined; } }
+export function field(): string { const k = new K(); k.put(3); k.put(-1); k.put(1.5); return k.xs.join() + k.xs.length; }
+export function stored(): string { const k = new U(); k.put(3); return k.xs.join() + JSON.stringify(k.xs) + k.xs.length; }
+export function negative(): string { const a: number[] = []; for (let i = 0; i < 3; i++) a[i - 1] = i; return a.join() + a.length; }
+function at(i: number): string { const a: number[] = []; a[i] = 1; return a.join() + a.length; }
+export function parameter(): string { return [at(2), at(-2), at(0.5), at(NaN)].join(' '); }
+`;
+
+test('element writes at any index match Node', t => compareStrings(t, ANY_INDEX, ['field', 'stored', 'negative', 'parameter']));
