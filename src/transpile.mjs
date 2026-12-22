@@ -30,6 +30,7 @@ import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteDestructuring } from './destructuring-forms.mjs';
 import { rewriteGenericMembers } from './generic-members.mjs';
+import { rewriteGenericAliases } from './generic-aliases.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
@@ -574,6 +575,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const bound = rewriteBindings(program, source, host, errorsOf, fail);
   if (bound) {
     program = bound;
+    source = program.getSourceFile(input);
+  }
+  // Constants naming generic functions are written as the functions (src/generic-aliases.mjs).
+  const unaliased = rewriteGenericAliases(program, source, host, errorsOf);
+  if (unaliased) {
+    program = unaliased;
     source = program.getSourceFile(input);
   }
   // Generic methods of interfaces are written per list of type arguments (src/generic-members.mjs).
