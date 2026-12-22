@@ -41,3 +41,37 @@ test("other abstract properties fail closed", async t => {
     ["an optional one", "abstract class B { abstract k?: string; } class C extends B { k = 'c'; }\nexport function f(): string { const b: B = new C(); return b.k ?? ''; }", /abstract properties must be required/u],
   ]);
 });
+
+test('a field redeclared with a narrower type or restated with declare matches JavaScript', async t => {
+  await compareStrings(t, `
+class Event1 { payload: number | string | boolean = false; at: string | null = null; }
+class NumberEvent extends Event1 {
+  declare payload: number;
+  override at: string = 'now';
+  constructor() { super(); this.payload = 4; }
+  double(): number { return this.payload * 2; }
+  length(): number { return this.at.length; }
+}
+class Shape { name = 's'; }
+class Circle extends Shape { r = 2; }
+class Holder { shape: Shape = new Shape(); value: number | string = 'x'; tag: string | null = null; }
+class CircleHolder extends Holder { override shape: Circle = new Circle(); override value: number = 1; override tag: string = 't'; }
+export function main(): string {
+  const event = new NumberEvent();
+  const all: Event1[] = [event, new Event1()];
+  const holder: Holder = new CircleHolder();
+  const narrow = new CircleHolder();
+  return [event.double(), event.length(), event.payload + 1, all.map(x => String(x.payload) + x.at).join(),
+    holder.shape.name, narrow.shape.r, holder.value, narrow.value + 1, narrow.tag.length, holder.tag].join(' ');
+}
+`, ['main']);
+});
+
+test('a getter narrows the union of the property it overrides', async t => {
+  await compareStrings(t, `
+abstract class Base { abstract readonly size: number | string; show(): string { return 'size ' + this.size; } }
+class Fixed extends Base { get size(): number { return 3; } }
+class Named extends Base { get size(): string { return 'big'; } }
+export function main(): string { const all: Base[] = [new Fixed(), new Named()]; return all.map(x => x.show()).join() + (new Fixed().size + 1); }
+`, ['main']);
+});
