@@ -26,6 +26,7 @@ import ts from 'typescript';
 import { evaluatedTextsOf } from './const-eval.mjs';
 import { projectModules } from './class-rewrite.mjs';
 import { rebuild } from './binding-rewrite.mjs';
+import { boundMethod } from './bound-methods.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -179,11 +180,13 @@ function collect(files, checker, assigned, fail) {
       do name = `${prefix}${count++}`; while (file.identifiers?.has(name));
       return name;
     };
-    const context = { file, checker, assigned, fail, fresh, list, classes, used };
+    const context = { file, checker, assigned, fail, fresh, list, classes, used, usesThis };
+    context.stable = node => stableReceiver(context, node);
+    context.overridden = member => overrides(context, member).length > 0;
     const calls = [];
     (function visit(node) {
       if (methodArgument(context, node) || functionProperty(context, node) || functionText(context, node)
-          || adaptedFunction(context, node)) return;
+          || adaptedFunction(context, node) || boundMethod(context, node)) return;
       const call = immediateCall(node);
       if (call) calls.push(call);
       ts.forEachChild(node, visit);

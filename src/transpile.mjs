@@ -22,7 +22,12 @@ import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
-import { mentionsThisField, thisArrow } from './field-arrows.mjs';
+import { staleNarrowing } from './stale-narrowing.mjs';
+import { rewriteStaticThis } from './static-this.mjs';
+import { rewriteComputedMembers } from './computed-members.mjs';
+import { mentionsThisField, placeholderFunction, thisArrow } from './constructor-closures.mjs';
+import { seesNoneOf } from './early-object.mjs';
+import { findLoadEffects } from './load-effects.mjs';
 import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
@@ -509,6 +514,18 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
       throw new Error(errors.map(error => formatDiagnostic(error) + ' (in the class as the compiler rewrote it for its decorators or mixins)').join('\n'));
     }
   }
+  // Computed member names and access of classes are written with their names (src/computed-members.mjs).
+  const computed = rewriteComputedMembers(program, source, host, errorsOf);
+  if (computed) {
+    program = computed;
+    source = program.getSourceFile(input);
+  }
+  // `this` in static members of extended classes is the class each call names (src/static-this.mjs).
+  const statics = rewriteStaticThis(program, source, host, errorsOf);
+  if (statics) {
+    program = statics;
+    source = program.getSourceFile(input);
+  }
   // `var` declarations, destructuring assignments and loop heads assigning existing targets are
   // written as the forms the lowering takes (see src/binding-rewrite.mjs).
   const bound = rewriteBindings(program, source, host, errorsOf, fail);
@@ -701,7 +718,7 @@ function withoutVoid(type) {
   }
   return voidless.get(type);
 }
-function rememberTypes(checker) {
+function rememberTypes(checker, stale) {
   if (rememberingCheckers.has(checker)) return rememberingCheckers.get(checker);
   // A variable or property of type `T | void` narrowed to `void` holds `undefined`.
   const narrowedVoid = (node, type) => type?.flags & ts.TypeFlags.Void
@@ -711,7 +728,9 @@ function rememberTypes(checker) {
     const symbol = checker.getSymbolAtLocation(node);
     return symbol && checker.getTypeOfSymbol(symbol);
   };
-  const typeAtLocation = node => narrowedVoid(node, withoutVoid(checker.getTypeAtLocation(node)));
+  // A narrowing other code may invalidate is not taken where the value is observed.
+  const declaredIfStale = node => stale?.(node);
+  const typeAtLocation = node => narrowedVoid(node, withoutVoid(declaredIfStale(node) ?? checker.getTypeAtLocation(node)));
   const types = new WeakMap();
   const comparisons = new Set([K.LessThanToken, K.GreaterThanToken, K.LessThanEqualsToken, K.GreaterThanEqualsToken,
     K.EqualsEqualsToken, K.ExclamationEqualsToken, K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken,
@@ -794,7 +813,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     primitiveSeen = true;
     if (claimedTextRead && !primitiveReasons) throw PRIMITIVE_REASONS;
   };
-  const checker = rememberTypes(units ? units.checker : program.getTypeChecker());
+  const checker = rememberTypes(units ? units.checker : program.getTypeChecker(),
+    units ? undefined : staleNarrowing(program.getTypeChecker(), program));
   const isDefaultLibrary = file => isDateDeclarationFile(file)
     || isNodeTypesDeclaration(file)
     || (units ? units.isDefaultLibrary(file) : program.isSourceFileDefaultLibrary(file));
@@ -3993,7 +4013,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
       if (declaration && declaration.pos >= statement.pos && declaration.end <= statement.end
           && declaration.getSourceFile() === statement.getSourceFile()) return 'own';
-      if (ownerClass && declaration === ownerClass) return 'class';
+      // A module class: its static members may be read, called and changed (src/load-effects.mjs).
+      if (declaration && (declaration === ownerClass || ts.isClassDeclaration(declaration) && ts.isSourceFile(declaration.parent)
+          && project.has(declaration.getSourceFile()))) return 'class';
       if (moduleLevel(declaration)) return ts.isFunctionDeclaration(declaration) ? 'function' : 'constant';
       // Module state (a module-level `let`): top-level code runs at compile time, and the state
       // starts with the value that run leaves.
@@ -4037,7 +4059,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         let root = leaf;
         while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isParenthesizedExpression(root)
             || ts.isNonNullExpression(root)) root = root.expression;
-        const ownClass = ownerClass && (root.kind === K.ThisKeyword || ts.isIdentifier(root) && kind(root) === 'class');
+        const ownClass = ownerClass && root.kind === K.ThisKeyword || ts.isIdentifier(root) && kind(root) === 'class';
         if (!ownClass && (!ts.isIdentifier(root) || !['own', 'constant', 'state'].includes(kind(root)))) ok = false;
         if ((ownClass || ts.isIdentifier(root) && kind(root) === 'constant') && root === stripParens(leaf)) ok = false;
       }
@@ -5037,11 +5059,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!implementation) return false;
     const result = node => valueType(checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(node)));
     if (declaration.typeParameters?.length || implementation.typeParameters?.length) {
-      fail(declaration, 'overloads of a generic function or method are unsupported');
+      // The types are known at each call, which narrows the instance's result (`overloadResult`).
+      narrowedOverloads.add(declaration);
+      return true;
     }
     const expected = result(implementation);
     const own = result(declaration);
     if (expected && own === expected) return true;
+    // A dynamic result is asserted to the overload's type at its calls, as `as` does.
+    const returned = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(implementation));
+    if (own && returned.flags & ts.TypeFlags.Unknown) {
+      narrowedOverloads.add(declaration);
+      return true;
+    }
     // The members of a compiled type: those of a union, or the type itself; `T | undefined`
     // (an Option) is `undefined` and the members of `T`.
     const members = type => {
@@ -5073,6 +5103,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // As `x!`: a panic no catch clause could see.
       if (insideCaughtBlock(node)) fail(node, 'a call of an overload removing undefined from its implementation\'s result inside a try block with a catch clause is unsupported');
       return { type: target, ir: { kind: 'unwrap', value: value.ir } };
+    }
+    if (value.type === DYN) return { type: target, ir: coerce(value, target, node) };
+    const union = unionAt(definedOf(value.type) ?? value.type);
+    if (!union || !(unionOf(target) ?? [definedOf(target) ?? target]).every(member => union.members.includes(member))) {
+      fail(node, `a call of this overload is typed ${typeName(checker.getTypeAtLocation(node))}, which the implementation's result cannot be narrowed to`);
     }
     return { type: target, ir: unionNarrowed(value, target, node) };
   }
@@ -5331,6 +5366,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     for (const index of mutatedParams.get(implementation) ?? []) {
       if (signature.params[index] === 'bytes') signature.params[index] = 'typed<u8>';
+      // A method shares the collections it changes with its callers, as other methods do.
+      if (ts.isMethodDeclaration(implementation) && isCollection(signature.params[index])) {
+        failShared(implementation.parameters[index], shareableKind(signature.params[index]),
+          'methods and constructors cannot change array, dictionary, Map or Set parameters in place yet');
+      }
     }
     // The type arguments are part of the key: instances of a generic class in a class hierarchy
     // share one Rust type (the hierarchy's), so the parameters alone do not tell
@@ -5725,6 +5765,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
+  // Loading that changes static fields or module data (src/load-effects.mjs): those, and what
+  // the code doing it makes, take the values the whole loading leaves.
+  const loadEffects = findLoadEffects({ modules, checker });
+  const loadTargets = new Map([...loadEffects.changed, ...loadEffects.initializers]);
+
   // Module data is built lazily on first use, while JavaScript builds it as the module loads,
   // so an initializer that reads mutable module state, or calls a function that may reach it,
   // would observe (or make) changes at a different time.
@@ -5851,14 +5896,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (changes) fail(changes, 'a module initializer that changes a collection of module data is unsupported (module data is built lazily, so the change would come late)');
     };
     for (const binding of symbols.values()) {
-      if (binding.data && binding.declaration?.initializer && !ts.isFunctionLike(stripAssertions(binding.declaration.initializer))) {
+      if (binding.data && binding.declaration?.initializer && !ts.isFunctionLike(stripAssertions(binding.declaration.initializer))
+          && !loadTargets.has(binding.declaration)) {
         visitReads(binding.declaration.initializer, binding);
       }
     }
     for (const module of modules.keys()) for (const statement of module.statements) {
       if (!ts.isClassDeclaration(statement)) continue;
       for (const member of statement.members) {
-        if (ts.isPropertyDeclaration(member) && member.initializer && isStaticMember(member)) visitReads(member.initializer);
+        if (ts.isPropertyDeclaration(member) && member.initializer && isStaticMember(member) && !loadTargets.has(member)) {
+          visitReads(member.initializer);
+        }
       }
     }
   }
@@ -6061,6 +6109,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     loadsEarly = loaded.error ? undefined : loaded.early !== 0;
   }
+  if (loadEffects.changed.size) {
+    evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
+    const loaded = evaluateModules.earlyUses();
+    if (loaded.error) failEffect(loadTargets.keys().next().value, loaded.error);
+    loadsEarly = true;
+  }
+  function failEffect(declaration, error) {
+    fail(loadTargets.get(declaration), 'code that runs while the modules load changes static fields or module data here, and'
+      + ` what the loading leaves in ${declaration.name.getText()} could not be computed at compile time`
+      + (error ? ': ' + error : '') + '; make the change in a function the program calls');
+  }
   // The compile-time load cannot tell what happens there (it uses node:fs, the time...).
   function checkEarlyUses() {
     if (loadsEarly !== undefined) return;
@@ -6077,6 +6136,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const result = read();
     const value = !result.error && materialize(result.value, type, declaration);
     if (!value && earlyUses.has(declaration)) failEarly(earlyUses.get(declaration).node, result.error);
+    if (!value && loadTargets.has(declaration)) failEffect(declaration, result.error);
     return value || undefined;
   }
   for (const binding of constants.values()) if (!binding.data && !binding.regex) checkedConstant(binding);
@@ -24528,7 +24588,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             'methods and constructors cannot change array, dictionary, Map or Set parameters in place yet');
         }
       }
-      mutatedParams.set(implementation, new Set());
+      // A generic method's parameter types are known per instance (see `instanceOf`).
+      if (!implementation.typeParameters?.length) mutatedParams.set(implementation, new Set());
     }
   }
 
@@ -26102,7 +26163,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // top-level code filling module data, and the class's static fields take the values it
         // leaves (see `emitStatic`).
         if (!fillsModuleData(member.body, info.node)) {
-          fail(member, 'a static initialization block may only use its class, module constants and functions, and change its own locals, module data and its class\'s static fields');
+          fail(member, 'a static initialization block may only use module classes, constants and functions, and change its own locals, module data and static fields');
         }
         (info.staticBlocks ??= []).push(member);
         topLevelCode.push(member);
@@ -28503,7 +28564,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         ? { kind: 'let', name, type: field.type, mutable: true, value: { kind: 'undefined', type: field.type } }
         : { kind: 'declare', name, type: field.type });
     }
-    ctorState = { info, fieldLocals, fields, allocated: false, assigned: new Set(), deferred: [] };
+    // `deferred`: function fields made once the object exists; `closures`: every field that
+    // holds such a function, through which code can reach the object.
+    ctorState = { info, fieldLocals, fields, allocated: false, assigned: new Set(), deferred: new Map(), closures: new Set() };
     let params = [];
     const unpackedCtor = [];
     try {
@@ -28557,7 +28620,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           + ' prototype is unsupported (its class would change); use new.target.prototype');
       }
       if (!ctorState.allocated) allocate(body, info.ctor ?? info.node, true);
-      body.push({ kind: 'return', value: { kind: 'variable', name: 'this' } });
+      if (body.at(-1)?.kind !== 'return') body.push({ kind: 'return', value: { kind: 'variable', name: 'this' } });
     } finally {
       ctorState = undefined;
       currentThis = savedThis;
@@ -28649,7 +28712,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const superIndex = statements.findIndex(isSuper);
       (function scan(node) {
         if (ts.isFunctionLike(node)) return;
-        if (ts.isReturnStatement(node)) fail(node, 'return in a constructor is unsupported');
+        // `return other;` of the class's own objects, from the class `new` names: the result
+        // of `new` is that object.
+        if (ts.isReturnStatement(node) && !returnsOwn(node, cls)) {
+          fail(node, 'return in a constructor is unsupported, other than returning an object of its class from a class no class extends');
+        }
         if (ts.isCallExpression(node) && node.expression.kind === K.SuperKeyword && node.parent !== statements[superIndex]) {
           fail(node, 'super(...) is only supported as a top-level statement of a derived class constructor');
         }
@@ -28666,10 +28733,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (!cls.base) {
         initializeFields(cls, body, scope);
-        constructorStatements(statements, scope, body, leaf);
+        constructorStatements(statements, scope, body, leaf, cls);
         return;
       }
-      constructorStatements(statements.slice(0, superIndex), scope, body, false);
+      constructorStatements(statements.slice(0, superIndex), scope, body, false, cls);
       const call = stripParens(statements[superIndex].expression);
       if (call.arguments.some(ts.isSpreadElement)) fail(call, 'spread arguments are unsupported');
       const superArgs = call.arguments.map(arg => expression(arg, scope));
@@ -28677,7 +28744,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       constructLevel(cls.base, superArgs, call.arguments, call, body, scope);
       currentFunction = ctor;
       initializeFields(cls, body, scope);
-      constructorStatements(statements.slice(superIndex + 1), scope, body, leaf);
+      // A base constructor made the object: its placeholders for this class's fields are
+      // replaced before anything can read them.
+      if (ctorState.early) {
+        const pending = cls.fields.filter(field => !definedOf(field.type) && !ctorState.assigned.has(field));
+        if (pending.length) provePending(statements.slice(superIndex + 1), pending, ctor);
+      }
+      constructorStatements(statements.slice(superIndex + 1), scope, body, leaf, cls);
     } finally {
       superArgumentCount = savedCount;
       currentFunction = savedFunction;
@@ -28694,9 +28767,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
+  // Stores a placeholder for an arrow function using `this` that `field` gets before the object
+  // exists; `allocate` makes it (see src/constructor-closures.mjs).
+  function deferClosure(field, initializer, locals, body, cls) {
+    const arrow = !ctorState.allocated && thisArrow(initializer);
+    const value = arrow && placeholderFunction(field.type, { funcOf, definedOf, fnOf });
+    if (!value) return false;
+    body.push({ kind: 'assign', name: ctorState.fieldLocals.get(field), op: '=', value });
+    ctorState.assigned.add(field);
+    ctorState.deferred.set(field, { initializer, locals, cls, function: currentFunction });
+    ctorState.closures.add(field);
+    return true;
+  }
+
   function initializeFields(cls, body, locals) {
     const assign = (field, value) => {
-      body.push({ kind: 'assign', name: ctorState.fieldLocals.get(field), op: '=', value });
+      // A base class constructor may have made the object already (see src/early-object.mjs).
+      body.push(ctorState.allocated
+        ? { kind: 'store', target: { kind: 'field', object: currentThis.ir, field: field.ir }, value }
+        : { kind: 'assign', name: ctorState.fieldLocals.get(field), op: '=', value });
       ctorState.assigned.add(field);
     };
     const savedFunction = currentFunction;
@@ -28706,19 +28795,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const initialized = [...cls.fields.map(field => ({ field, decl: field.decl, own: true })), ...cls.redeclared]
         .sort((a, b) => (a.decl?.pos ?? Infinity) - (b.decl?.pos ?? Infinity));
       for (const { field, decl, own } of initialized) {
-        if (ctorState.deferred.length && decl?.initializer
-            && mentionsThisField(decl.initializer, new Set(ctorState.deferred.map(item => item.field.key)))) {
+        if (ctorState.deferred.size && decl?.initializer
+            && mentionsThisField(decl.initializer, new Set([...ctorState.deferred.keys()].map(deferred => deferred.key)))) {
           fail(decl.initializer, 'a field initializer cannot read a field holding an arrow function that uses `this` (the object does not exist yet); assign it in the constructor');
-        }
-        const arrow = own && !field.initial && field.initializer && funcOf(definedOf(field.type) ?? field.type) && thisArrow(field.initializer);
-        if (arrow) {
-          ctorState.deferred.push({ field, initializer: field.initializer, locals: new Map(locals) });
-          ctorState.assigned.add(field);
-          continue;
         }
         if (!own) {
           if (decl.initializer) assign(field, coerce(owned(expression(decl.initializer, locals), decl.initializer), field.type, decl.initializer));
         } else if (field.initial) assign(field, field.initial);
+        // JavaScript defines a field without an initializer as `undefined`, over what a
+        // method called from a base constructor wrote.
+        else if (!field.initializer && ctorState.early && definedOf(field.type) && !field.paramProperty
+            && !field.decl.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword)) {
+          assign(field, { kind: 'undefined', type: field.type });
+        }
+        else if (field.initializer && deferClosure(field, field.initializer, locals, body, cls)) continue;
         else if (field.initializer) {
           assign(field, coerce(owned(expression(field.initializer, locals), field.initializer), field.type, field.initializer));
         }
@@ -28758,7 +28848,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const access = use.parent;
         if (access.expression === use && namesConstructor(access)) return;
         const member = namedAccess(access) && access.expression === use && !q(access) && memberAt(access, true);
-        if (!member || member.kind !== 'field') escapes = true;
+        if (!member || member.kind !== 'field' || ctorState.deferred.has(member)) escapes = true;
         return;
       }
       // Other nested functions and classes have a `this` of their own.
@@ -28788,23 +28878,52 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return Boolean(library && ['Map', 'Set'].includes(receiver.symbol.name) && name === 'forEach');
   }
 
-  function constructorStatements(statements, scope, body, leaf) {
+  // `this.f = (x) => this...;` before the object exists, of a function field.
+  function deferredStatement(statement, scope, body) {
+    if (ctorState.allocated || !ts.isExpressionStatement(statement)) return false;
+    const expr = stripParens(statement.expression);
+    if (!ts.isBinaryExpression(expr) || expr.operatorToken.kind !== K.EqualsToken || !namedAccess(expr.left)
+        || q(expr.left) || stripParens(expr.left.expression).kind !== K.ThisKeyword || !thisArrow(expr.right)) return false;
+    const member = memberAt(expr.left, true);
+    return member?.kind === 'field' && deferClosure(member, expr.right, scope, body);
+  }
+
+  function returnsValue(statement) {
+    return Boolean(ts.isReturnStatement(statement) && statement.expression
+      || !ts.isFunctionLike(statement) && ts.forEachChild(statement, returnsValue));
+  }
+
+  function returnsOwn(statement, cls) {
+    const value = statement.expression && stripParens(statement.expression);
+    return Boolean(value) && !ts.isAsExpression(value) && !ts.isObjectLiteralExpression(value) && cls === ctorState.info && !classList.some(other => other.base === cls) && cls.root !== errorRoot
+      && !mayBeEmpty(checker.getTypeAtLocation(value)) && classAtValue(value) === cls;
+  }
+
+  // The fields of the classes below `cls` in the class being constructed.
+  function fieldsBelow(cls) {
+    const later = new Set();
+    for (let current = ctorState.info; current && current !== cls; current = current.base) {
+      for (const field of current.fields) later.add(field);
+    }
+    return later;
+  }
+
+  function constructorStatements(statements, scope, body, leaf, cls) {
     statements.forEach((statement, index) => {
-      if (!ctorState.allocated && (escapesThis(statement) || ctorState.deferred.length
-          && mentionsThisField(statement, new Set(ctorState.deferred.map(item => item.field.key))))) {
-        if (!leaf) {
-          fail(statement, 'here `this` can only read and assign fields: a base class constructor runs before the object exists');
+      if (deferredStatement(statement, scope, body)) return;
+      if (!leaf && escapesThis(statement)) {
+        const later = fieldsBelow(cls);
+        const made = ctorState.info;
+        const lookup = name => made.members.get(name) ?? inheritedMember(made, name);
+        if (!seesNoneOf(statement, later, lookup, (node, name) => memberAt(node.parent, true))) {
+          fail(statement, 'here `this` can only read and assign fields: a base class constructor runs before the object exists, and this use could see fields its subclasses have not set yet');
         }
-        // `this.f = () => this.x` only makes a function: assigned once the object exists.
-        const late = leaf && lateArrow(statement);
-        if (late) {
-          ctorState.deferred.push({ field: late.field, initializer: late.arrow, locals: new Map(scope), fn: currentFunction });
-          ctorState.assigned.add(late.field);
-          return;
-        }
+        ctorState.early = true;
+        if (!ctorState.allocated) allocate(body, statement, false, statements.slice(index), later);
+      } else if (!ctorState.allocated && escapesThis(statement)) {
         allocate(body, statement, false, statements.slice(index));
       }
-      body.push(...statementsIr(statement, scope, 'void'));
+      body.push(...statementsIr(statement, scope, returnsValue(statement) ? classType(ctorState.info) : 'void'));
       if (!ctorState.allocated && ts.isExpressionStatement(statement)) {
         const expr = stripParens(statement.expression);
         if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === K.EqualsToken && namedAccess(expr.left)
@@ -28814,16 +28933,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
     });
-  }
-
-  function lateArrow(statement) {
-    const expr = ts.isExpressionStatement(statement) && stripParens(statement.expression);
-    if (!expr || !ts.isBinaryExpression(expr) || expr.operatorToken.kind !== K.EqualsToken) return undefined;
-    const left = stripParens(expr.left);
-    if (!namedAccess(left) || q(left) || stripParens(left.expression).kind !== K.ThisKeyword) return undefined;
-    const arrow = thisArrow(expr.right);
-    const field = arrow && memberAt(left, true);
-    return field?.kind === 'field' && funcOf(definedOf(field.type) ?? field.type) ? { field, arrow } : undefined;
   }
 
   // The value a field holds from the object's creation until the constructor assigns it, when
@@ -28845,7 +28954,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function provePending(statements, pending, node) {
     const open = new Set(pending);
     // Fields holding the object itself: reading one reaches the unfinished object.
-    const holders = new Set(ctorState.deferred.map(item => item.field));
+    const holders = new Set(ctorState.closures);
     const fieldOf = access => namedAccess(access) && !q(access)
       && stripParens(access.expression).kind === K.ThisKeyword ? memberAt(access, true) : undefined;
     for (const statement of statements) {
@@ -28886,24 +28995,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (open.size) fail(node, `this statement uses \`this\` before field ${[...open][0].key} is assigned; assign every field first`);
   }
 
-  function allocate(body, node, atEnd = false, rest = []) {
+  // `later` are fields of subclasses, whose initializers run after this statement.
+  function allocate(body, node, atEnd = false, rest = [], later = new Set()) {
     const pending = [];
     for (const field of ctorState.fields) {
       if (definedOf(field.type) || ctorState.assigned.has(field)) continue;
       if (field.definite) fail(field.decl, `field ${field.key} (declared with !) must be assigned by a top-level constructor statement`);
       if (!atEnd) pending.push(field);
     }
-    if (pending.length) provePending(rest, pending, node);
+    const own = pending.filter(field => !later.has(field));
+    if (own.length) provePending(rest, own, node);
     for (const field of pending) {
       body.push({ kind: 'assign', name: ctorState.fieldLocals.get(field), op: '=', value: placeholder(field, node) });
-    }
-    for (const { field } of ctorState.deferred) {
-      if (definedOf(field.type)) continue;
-      // Held only until the arrow function below replaces it.
-      const signature = fnOf(fnFromFunc(field.type));
-      body.push({ kind: 'assign', name: ctorState.fieldLocals.get(field), op: '=', value: { kind: 'func', type: field.type,
-        value: { kind: 'closure', type: fnFromFunc(field.type), params: signature.params.map((_, index) => ({ name: '__tsr_unused' + index })),
-          body: [{ kind: 'throw', value: { kind: 'newerror', name: 'Error', message: { kind: 'textliteral', units: [] } } }] } } });
     }
     const info = ctorState.info;
     body.push({ kind: 'let', name: 'this', type: classType(info), mutable: false, value: { kind: 'objnew', class: info.name,
@@ -28911,12 +29014,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ctorState.allocated = true;
     currentThis = { type: classType(info), ir: { kind: 'variable', name: 'this' } };
     const savedFunction = currentFunction;
-    for (const { field, initializer, locals, fn } of ctorState.deferred) {
-      currentFunction = fn ?? field.class?.ctor ?? field.class?.node ?? currentFunction;
+    for (const [field, { initializer, locals, function: made }] of ctorState.deferred) {
+      currentFunction = made;
       const value = coerce(owned(expression(initializer, locals), initializer), field.type, initializer);
       body.push({ kind: 'store', target: { kind: 'field', object: currentThis.ir, field: field.ir }, value });
     }
     currentFunction = savedFunction;
+    ctorState.deferred.clear();
   }
 
   function scanPushed(root) {
@@ -28967,6 +29071,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (const [view, source] of windows) if (view && source && pushedArrays.has(view)) pushedArrays.add(source);
   }
 
+  // A static field's value once the modules have loaded; its `Map` or `Set` is rebuilt from
+  // its entries, as a static block's is.
+  function loadedStatic(field) {
+    staticCollections = true;
+    try {
+      return loadedValue(field.decl, field.type, () => evaluateModules.left(field.class.node.getSourceFile(), ts.isPrivateIdentifier(field.decl.name)
+        ? `${field.class.tsName}.${PRIVATE_STATIC_READER}(${JSON.stringify(field.decl.name.text)})`
+        : `${field.class.tsName}.${field.key}`));
+    } finally {
+      staticCollections = false;
+    }
+  }
+
   function emitStatic(field) {
     const initializer = field.decl.initializer;
     let value;
@@ -28989,12 +29106,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(block, `a static block runs when the modules load at compile time, and static field ${field.key} could not be computed from it`
           + (result.error ? ': ' + result.error : ''));
       }
-    } else if (!initializer) {
+    } else if (!initializer && !loadTargets.has(field.decl)) {
       if (!definedOf(field.type)) fail(field.decl, 'a static field needs an initializer');
       value = { kind: 'undefined', type: field.type };
-    } else if ((value = loadedValue(field.decl, field.type, () => evaluateModules.left(field.class.node.getSourceFile(), ts.isPrivateIdentifier(field.decl.name)
-      ? `${field.class.tsName}.${PRIVATE_STATIC_READER}(${JSON.stringify(field.decl.name.text)})`
-      : `${field.class.tsName}.${field.key}`)))) {
+    } else if ((value = loadedStatic(field))) {
       // What the field holds once the modules have loaded.
     } else {
       currentFunction = field.decl;

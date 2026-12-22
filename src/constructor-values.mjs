@@ -847,7 +847,9 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
   }
   // Values of a constructor type held in variables, parameters, elements...
   const valueFamily = node => {
-    if (classNamed(node)) return undefined;
+    // `this.x` and `super.x` in a static member name a class (src/static-this.mjs writes it so).
+    if (classNamed(node) || (node.kind === K.ThisKeyword || node.kind === K.SuperKeyword)
+        && (ts.isPropertyAccessExpression(node.parent) || ts.isNewExpression(node.parent))) return undefined;
     return familyOf(checker.getTypeAtLocation(node), node);
   };
   // Mixin applications as class values: this rewrite waits until src/mixins.mjs has written
