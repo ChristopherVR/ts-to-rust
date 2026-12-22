@@ -9263,12 +9263,14 @@ impl<'m> Emitter<'m> {
                     _ if element == Scalar::symbol() => (
                         self.expression(needle, scope)?
                             .expect(element, "search value")?,
-                        "|_: &self::__tsr_symbol::Symbol, _: &self::__tsr_symbol::Symbol| false".to_owned(),
+                        "|_: &self::__tsr_symbol::Symbol, _: &self::__tsr_symbol::Symbol| false"
+                            .to_owned(),
                     ),
                     _ if element == Scalar::bigint() => (
                         self.owned_value(needle, scope)?
                             .expect(element, "search value")?,
-                        "|_: &self::__tsr_bigint::BigInt, _: &self::__tsr_bigint::BigInt| false".to_owned(),
+                        "|_: &self::__tsr_bigint::BigInt, _: &self::__tsr_bigint::BigInt| false"
+                            .to_owned(),
                     ),
                     _ if element.func_signature().is_some() => (
                         self.owned_value(needle, scope)?
@@ -12362,12 +12364,16 @@ fn union_same_nan(union: Scalar, optional: bool) -> String {
     let (ty, pattern) = if optional {
         (
             format!("::core::option::Option<{union}>"),
-            format!("::core::option::Option::Some({number}(a)), ::core::option::Option::Some({number}(b))"),
+            format!(
+                "::core::option::Option::Some({number}(a)), ::core::option::Option::Some({number}(b))"
+            ),
         )
     } else {
         (union.to_string(), format!("{number}(a), {number}(b)"))
     };
-    format!("|item: &{ty}, needle: &{ty}| matches!((item, needle), ({pattern}) if a.is_nan() && b.is_nan())")
+    format!(
+        "|item: &{ty}, needle: &{ty}| matches!((item, needle), ({pattern}) if a.is_nan() && b.is_nan())"
+    )
 }
 
 /// The union module: the primitive unions, and for each combination of primitives one generic
