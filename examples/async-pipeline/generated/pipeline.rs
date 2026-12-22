@@ -280,6 +280,10 @@ pub mod __tsr_error {
     /// A value the program gave an error's property.
     pub type AddedValue = ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>;
 
+    /// The `name` or `message` a program assigned an error (`error.name = 'AbortError'`), kept
+    /// with the properties it added, which every copy of the error shares.
+    pub struct Rewritten(pub ::std::vec::Vec<u16>);
+
     /// A thrown JavaScript error: its name and message (UTF-16) when it was thrown and, for an
     /// instance of a class extending `Error`, the thrown object itself.
     #[derive(Clone)]
@@ -306,6 +310,34 @@ pub mod __tsr_error {
     pub type Inspect = fn(&(dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync)) -> ::std::vec::Vec<u16>;
 
     impl Error {
+        /// The value the program last assigned the property `field`.
+        fn assigned(&self, field: &str) -> ::core::option::Option<::std::vec::Vec<u16>> {
+            let added = self.identity.0.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+            added.iter().find(|(name, _)| name.iter().copied().eq(field.encode_utf16()))
+                .and_then(|(_, value)| value.downcast_ref::<Rewritten>())
+                .map(|value| value.0.clone())
+        }
+
+        /// `error.name` now. The `name` field stays the constructor's, which `instanceof` tests.
+        pub fn name(&self) -> ::std::vec::Vec<u16> {
+            self.assigned("name").unwrap_or_else(|| self.name.clone())
+        }
+
+        /// `error.message` now.
+        pub fn message(&self) -> ::std::vec::Vec<u16> {
+            self.assigned("message").unwrap_or_else(|| self.message.clone())
+        }
+
+        /// `error.name = value` or `error.message = value` of a built-in error.
+        pub fn assign(&self, field: &str, value: ::std::vec::Vec<u16>) {
+            assert!(
+                self.reason().is_none() && self.is_builtin(),
+                "assigning the {field} of a thrown value that is not a built-in Error is unsupported"
+            );
+            let key: ::std::vec::Vec<u16> = field.encode_utf16().collect();
+            self.add(&key, ::std::sync::Arc::new(Rewritten(value)));
+        }
+
         pub fn primitive(value: Primitive, text: ::std::vec::Vec<u16>) -> Self {
             Self::object(::std::vec::Vec::new(), text, value)
         }
@@ -504,12 +536,12 @@ pub mod __tsr_error {
         pub fn to_text(&self) -> ::std::vec::Vec<u16> {
             match self.value.as_deref().and_then(|value| value.downcast_ref::<NodeCode>()) {
                 ::core::option::Option::Some(NodeCode { code, tagged: true, .. }) => {
-                    let mut text = self.name.clone();
+                    let mut text = self.name();
                     text.extend(::std::format!(" [{code}]: ").encode_utf16());
-                    text.extend_from_slice(&self.message);
+                    text.extend_from_slice(&self.message());
                     text
                 }
-                _ => text(&self.name, &self.message),
+                _ => text(&self.name(), &self.message()),
             }
         }
 
@@ -582,7 +614,7 @@ pub mod __tsr_error {
                     ::std::format!("\u{23}<{}>", text.split(' ').next()?)
                 }
                 ::core::option::Option::Some(Primitive::Function(_)) => return ::core::option::Option::None,
-                ::core::option::Option::Some(_) => ::std::string::String::from_utf16_lossy(&self.message),
+                ::core::option::Option::Some(_) => ::std::string::String::from_utf16_lossy(&self.message()),
             };
             ::core::option::Option::Some(::std::format!(
                 "UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason \"{reason}\"."
@@ -600,7 +632,7 @@ pub mod __tsr_error {
                     let text = if matches!(primitive, Primitive::Symbol(_)) {
                         ::std::string::String::new()
                     } else {
-                        ::std::string::String::from_utf16_lossy(&self.message)
+                        ::std::string::String::from_utf16_lossy(&self.message())
                     };
                     ::std::format!("{text}\n(Use `node --trace-uncaught ...` to show where the exception was thrown)")
                 }
@@ -676,16 +708,16 @@ pub mod __tsr_error {
     impl ::core::fmt::Debug for Error {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
             f.debug_struct("Error")
-                .field("name", &::std::string::String::from_utf16_lossy(&self.name))
-                .field("message", &::std::string::String::from_utf16_lossy(&self.message))
+                .field("name", &::std::string::String::from_utf16_lossy(&self.name()))
+                .field("message", &::std::string::String::from_utf16_lossy(&self.message()))
                 .finish_non_exhaustive()
         }
     }
 
     impl ::core::cmp::PartialEq for Error {
         fn eq(&self, other: &Self) -> bool {
-            self.name == other.name
-                && self.message == other.message
+            self.name() == other.name()
+                && self.message() == other.message()
                 && match (&self.value, &other.value) {
                     (::core::option::Option::None, ::core::option::Option::None) => true,
                     (::core::option::Option::Some(a), ::core::option::Option::Some(b)) => {
@@ -2504,6 +2536,24 @@ pub mod __tsr_async {
         let id = next_id();
         arm(id, coerce_delay(delay), background, job);
         id
+    }
+
+    /// The next run of a host interval, counted from the loop time `since` at which this run
+    /// started, as Node.js counts it.
+    pub fn set_host_interval(
+        delay: f64,
+        since: f64,
+        background: bool,
+        job: Box<dyn FnOnce() + Send>,
+    ) -> u64 {
+        let id = next_id();
+        insert(id, coerce_delay(delay), since, background, job);
+        id
+    }
+
+    /// The loop time, in milliseconds.
+    pub fn loop_time() -> f64 {
+        now()
     }
 
     /// Makes a pending timer keep the loop running or not (`timeout.ref()`, `unref()`).
