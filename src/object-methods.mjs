@@ -31,13 +31,24 @@ const strip = node => {
 };
 
 export function rewriteObjectMethods(program, entry, host, errorsOf) {
+  // An object literal holding another that is rewritten takes its turn after it.
+  let rewritten;
+  for (let round = 0; round < 8; round++) {
+    const next = rewriteInnermost(rewritten ?? program, entry, host, errorsOf);
+    if (!next) break;
+    rewritten = next;
+  }
+  return rewritten;
+}
+
+function rewriteInnermost(program, entry, host, errorsOf) {
   const checker = program.getTypeChecker();
   const files = [...projectModules(program, checker, program.getSourceFile(entry.fileName))];
   const found = [];
   for (const file of files) {
     if (!/\bthis\b/u.test(file.text)) continue;
     (function visit(node) {
-      const methods = ts.isObjectLiteralExpression(node) && inFunction(node) && receiverMethods(node);
+      const methods = ts.isObjectLiteralExpression(node) && receiverMethods(node);
       if (methods?.length) found.push({ file, literal: node, methods });
       ts.forEachChild(node, visit);
     })(file);
@@ -48,9 +59,9 @@ export function rewriteObjectMethods(program, entry, host, errorsOf) {
   const edits = new Map();
   let count = 0;
   for (const { file, literal, methods } of found) {
-    // A literal inside another rewritten one stays as written.
+    // A literal holding another to rewrite waits for the next round.
     if (found.some(other => other.literal !== literal && other.file === file
-        && other.literal.pos <= literal.pos && literal.end <= other.literal.end)) continue;
+        && literal.pos <= other.literal.pos && other.literal.end <= literal.end)) continue;
     const contextual = checker.getContextualType(literal);
     const type = checker.getNonNullableType(contextual ?? checker.getTypeAtLocation(literal));
     if (type.isUnion()) continue;
@@ -73,10 +84,6 @@ export function rewriteObjectMethods(program, entry, host, errorsOf) {
   for (const file of edits.keys()) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
   const next = rebuild(program, host, edits, evaluated);
   return errorsOf(next).length ? undefined : next;
-}
-
-function inFunction(node) {
-  return Boolean(ts.findAncestor(node.parent, ts.isFunctionLike));
 }
 
 // The nodes of `method` whose `this` is the method's own.
