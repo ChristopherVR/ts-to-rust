@@ -20,6 +20,7 @@ import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteMethodValues } from './method-values.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
 import { rewriteStaticThis } from './static-this.mjs';
+import { rewriteComputedMembers } from './computed-members.mjs';
 import { placeholderFunction, thisArrow } from './constructor-closures.mjs';
 import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
@@ -490,6 +491,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     if (errors.length) {
       throw new Error(errors.map(error => formatDiagnostic(error) + ' (in the class as the compiler rewrote it for its decorators or mixins)').join('\n'));
     }
+  }
+  // Computed member names and access of classes are written with their names (src/computed-members.mjs).
+  const computed = rewriteComputedMembers(program, source, host, errorsOf);
+  if (computed) {
+    program = computed;
+    source = program.getSourceFile(input);
   }
   // `this` in static members of extended classes is the class each call names (src/static-this.mjs).
   const statics = rewriteStaticThis(program, source, host, errorsOf);
