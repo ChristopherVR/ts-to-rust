@@ -9891,6 +9891,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: 'f64', ir: { kind: 'pow', left: left.ir, right: right.ir } };
       }
       if (bitwise.has(operator)) return pair(left, right, 'f64', bitwise.get(operator));
+      if (comparison.has(operator) && [left, right].some(side => classOf(side.type) || recordOf(side.type))) {
+        return objectComparison(node, left, right, comparison.get(operator));
+      }
       if (comparison.has(operator) && left.type === 'text') return pair(left, right, 'text', comparison.get(operator), 'bool');
       if (comparison.has(operator)) return pair(left, right, 'f64', comparison.get(operator), 'bool');
       // `x ?? y` of a pure `x` that is always `undefined` (a field only ever missing): `y`.
@@ -18296,6 +18299,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (want !== got) throw new Error(`the range of ${new Date(a).toISOString()} and ${new Date(b).toISOString()} in New York is ${want}, but the model gives ${got}`);
     }
   }
+  // `a < b` of objects: both operands are evaluated, then converted to primitives in order
+  // (hint "number"); two strings compare as strings, anything else as numbers.
+  function objectComparison(node, left, right, op) {
+    const refuse = () => fail(node, 'unsupported operand types for ' + op);
+    const convert = (value, operand) => {
+      if (!classOf(value.type) && !recordOf(value.type)) return value;
+      return objectPrimitive(value, operand, 'number') ?? refuse();
+    };
+    return { type: 'bool', ir: dateOperands(left, right, (a, b) => {
+      const [x, y] = [convert(a, node.left), convert(b, node.right)];
+      const binary = (first, second) => ({ kind: 'binary', op, left: first.ir, right: second.ir });
+      const numbers = (first, second) => binary(primitiveNumber(first, node.left), primitiveNumber(second, node.right));
+      const mayBeText = value => value.type === 'text' || Boolean(unionOf(value.type)?.includes('text'));
+      if (x.type === 'text' && y.type === 'text') return binary(x, y);
+      if (!mayBeText(x) || !mayBeText(y)) return numbers(x, y);
+      // Which of the two compare as strings is known only at run time.
+      const held = value => ({ name: '__tsr_primitive' + chainCount++, type: value.type, value: value.ir });
+      const [one, other] = [held(x), held(y)];
+      const read = bound => ({ type: bound.type, ir: { kind: 'variable', name: bound.name } });
+      const isText = bound => bound.type === 'text' ? TRUE : { kind: 'union', op: 'is', type: 'text', value: read(bound).ir };
+      const textOf = bound => bound.type === 'text' ? read(bound)
+        : { type: 'text', ir: { kind: 'union', op: 'get', type: 'text', value: read(bound).ir } };
+      return { kind: 'bind', name: one.name, value: one.value, then: { kind: 'bind', name: other.name, value: other.value,
+        then: { kind: 'conditional', test: { kind: 'binary', op: '&&', left: isText(one), right: isText(other) },
+          yes: binary(textOf(one), textOf(other)), no: numbers(read(one), read(other)) } } };
+    }) };
+  }
+
   // Capture the handle, not the time. Evaluating the right operand (including
   // a property getter) can mutate the Date or replace the original reference.
   function dateOperands(left, right, convert) {
