@@ -1241,7 +1241,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     sharedHandle: type => Boolean(sharedCollectionOf(definedOf(type) ?? type)),
     readsLive: loop => Boolean(liveLoops.get(loop)),
     sharedItems: type => sharedCollectionOf(type)?.items.type,
+    // A shared collection's handle itself, where an expression would read its items.
+    handle: (node, locals) => lowerExpression(node, locals),
     isComposite: type => isCollection(type) || Boolean(recordOf(type)),
+    sharedRecord: type => Boolean(sharedRecordOf(definedOf(type) ?? type)),
     valueType: type => valueType(type), ownedType: type => ownedType(type),
     coerce: (value, target, node) => coerce(value, target, node), owned: (value, node) => owned(value, node),
     expression: (node, locals) => expression(node, locals), lowerList: (list, locals, result) => lowerList(list, locals, result),

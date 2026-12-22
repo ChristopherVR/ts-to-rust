@@ -443,6 +443,111 @@ export function unions(): string {
 `, ['returned', 'early', 'thrown', 'loopBreak', 'methods', 'asynchronous', 'sent', 'unions'], {}, true);
 });
 
+// A collection a generator is passed that changes afterwards is shared, as JavaScript shares it.
+test('generators see later changes of the collections they are passed', async t => {
+  await compareStrings(t, `
+function* each(xs: number[]): Generator<number> { for (const x of xs) yield x; }
+export function pushed(): string {
+  const xs = [1, 2];
+  const it = each(xs);
+  const a = it.next().value;
+  xs.push(3);
+  let out = String(a);
+  for (const x of it) out += x;
+  return out + xs.length;
+}
+interface Box { n: number }
+function* read(b: Box): Generator<number> { yield b.n; yield b.n; }
+export function rec(): string {
+  const b = { n: 1 };
+  const it = read(b);
+  let out = String(it.next().value);
+  b.n = 5;
+  return out + String(it.next().value);
+}
+function start(xs: number[]): Generator<number> { return each(xs); }
+export function escaped(): string {
+  const xs = [1];
+  const it = start(xs);
+  xs.push(2);
+  xs[0] = 7;
+  return [...it].join() + xs.join();
+}
+export function iterable(): string {
+  const xs = ['a'];
+  const view: Iterable<string> = xs;
+  let out = [...view].join('');
+  xs.push('b');
+  out += [...view].join('');
+  return out;
+}
+export function values(): string {
+  const xs = [1, 2];
+  const it = xs.values();
+  let out = String(it.next().value);
+  xs.push(3);
+  for (const v of it) out += v;
+  return out;
+}
+export function rebound(): string {
+  let xs = [1, 2];
+  const it = each(xs);
+  xs = [9];
+  return [...it].join() + xs.join();
+}
+function* bytes(b: Uint8Array): Generator<number> { for (const x of b) yield x; }
+export function byteRun(): string {
+  const b = new Uint8Array([1, 2]);
+  const it = bytes(b);
+  const a = it.next().value;
+  b[1] = 9;
+  return String(a) + it.next().value;
+}
+function* keysOf(m: Map<string, number>): Generator<string> { yield String(m.size); for (const k of m.keys()) yield k + m.get(k); }
+export function maps(): string {
+  const m = new Map([['a', 1]]);
+  const it = keysOf(m);
+  const first = it.next().value;
+  m.set('b', 2);
+  return String(first) + [...it].join();
+}
+function* dict(d: Record<string, number>): Generator<string> { yield String(d['a']); yield String(d['a']); }
+export function dicts(): string {
+  const d: Record<string, number> = { a: 1 };
+  const it = dict(d);
+  let out = String(it.next().value);
+  d['a'] = 3;
+  return out + it.next().value;
+}
+function* list(xs: string[]): Generator<string> { yield* xs; }
+export function stored(): string {
+  const xs = ['a'];
+  const gens: Generator<string>[] = [list(xs)];
+  xs.push('b');
+  return [...gens[0]!].join();
+}
+function* over(xs: number[]): Generator<number> { yield* xs; }
+class Holder { its: Generator<number>[] = []; add(it: Generator<number>): void { this.its.push(it); } }
+function keep(xs: number[], holder: Holder): void { holder.add(over(xs)); }
+function escaping(xs: number[]): Iterable<number> { return xs; }
+export function returnedIterable(): string {
+  const xs = [1];
+  const items = escaping(xs);
+  let out = [...items].join();
+  xs.push(2);
+  out += [...items].join();
+  return out;
+}
+export function inField(): string {
+  const xs = [1];
+  const holder = new Holder();
+  keep(xs, holder);
+  xs.push(2);
+  return [...holder.its[0]!].join();
+}
+`, ['pushed', 'rec', 'escaped', 'iterable', 'values', 'rebound', 'byteRun', 'maps', 'dicts', 'stored', 'returnedIterable', 'inField']);
+});
+
 test('generator features outside the supported subset fail at conversion', async t => {
   const gen = 'function* g(): Generator<number> { yield 1; }\n';
   await rejects(t, [
@@ -457,17 +562,6 @@ test('generator features outside the supported subset fail at conversion', async
     ['yield* of a stored generator returning another type', 'function* g(): Generator<number, string> { yield 1; return "x"; }\n'
       + 'function* h(): Generator<number, number> { const it = g(); yield* it; return 1; }\n'
       + 'export function f(): number { return [...h()].length; }', /needs a call of a generator function/u],
-    ['an argument changed later', 'function* g(xs: number[]): Generator<number> { yield* xs; }\n'
-      + 'export function f(): number { const xs = [1]; const it = g(xs); xs.push(2); return [...it].length; }',
-    /a generator keeps a copy of xs, which changes later/u],
-    ['a parameter the generator outlives', 'function* g(xs: number[]): Generator<number> { yield* xs; }\n'
-      + 'export function f(xs: number[]): Generator<number> { return g(xs); }', /which its caller may still change/u],
-    ['an array as an escaping iterable', 'export function f(xs: number[]): Iterable<number> { return xs; }',
-      /an iterator over an array keeps a copy of the parameter xs/u],
-    ['an iterator copying a parameter, stored in a field', 'function* over(xs: number[]): Generator<number> { yield* xs; }\n'
-      + 'class C { its: Generator<number>[] = []; add(it: Generator<number>): void { this.its.push(it); } }\n'
-      + 'export function f(xs: number[], c: C): void { c.add(over(xs)); }',
-      /a generator keeps a copy of the parameter xs, which its caller may still change/u],
     ['an iterator return() taking a required parameter', 'class It { next(): IteratorResult<number> { return { value: 1, done: false }; }\n'
       + 'return(v: number): IteratorResult<number> { return { value: v, done: true }; }\n'
       + '[Symbol.iterator](): It { return this; } }\nexport function f(): number { for (const x of new It()) return x; return 0; }',
@@ -478,8 +572,6 @@ test('generator features outside the supported subset fail at conversion', async
     /an iterator throw\(\) reason must be unknown or any/u],
     ['an object literal iterator using this', 'export function f(): Iterator<number> {\n'
       + 'return { next(): IteratorResult<number> { return this.next(); } }; }', /`this`/u],
-    ['an iterator over an array changed later', 'export function f(): number { const xs = [1]; const it = xs.values(); xs.push(2); return [...it].length; }',
-      /a values\(\) iterator keeps a copy of xs, which changes later/u],
     ['entries() of an array changed later', 'export function f(): number { const xs = [1]; const it = xs.entries(); xs.push(2); return [...it].length; }',
       /an entries\(\) iterator keeps a copy of xs, which changes later/u],
   ]);

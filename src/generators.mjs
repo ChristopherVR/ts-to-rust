@@ -582,7 +582,8 @@ export function createGeneratorLowering(ctx) {
   // it must not change while the iterator is alive. `what` names the copying operation.
   function checkCopied(node, what) {
     const type = ctx.valueType(ctx.typeAt(node));
-    if (!type || !(ctx.isComposite(type) || type === 'bytes' || type === 'dataview')) return;
+    // (A record whose fields change is one object, held by a handle: a copy of it is it.)
+    if (!type || !(ctx.isComposite(type) || type === 'bytes' || type === 'dataview') || ctx.sharedRecord(type)) return;
     let base = ctx.stripParens(node);
     while (ts.isNonNullExpression(base) || ts.isAsExpression(base) || ts.isSatisfiesExpression(base)) base = ctx.stripParens(base.expression);
     if (ts.isPropertyAccessExpression(base) || ts.isElementAccessExpression(base)) {
@@ -598,9 +599,15 @@ export function createGeneratorLowering(ctx) {
       if (ctx.dataRoot(base)) return;
       fail(node, `${what} keeps a copy of this value, which JavaScript would share; pass a copy (for example [...x])`);
     }
-    if (changes(symbol, { type })) fail(node, `${what} keeps a copy of ${base.text}, which changes later; pass a copy (for example [...x])`);
+    // As a shared handle the collection is the caller's own, as JavaScript passes it.
+    const refuse = message => {
+      const kind = ctx.shareableKind(type);
+      if (kind) ctx.failShared(node, kind, message);
+      fail(node, message);
+    };
+    if (changes(symbol, { type })) refuse(`${what} keeps a copy of ${base.text}, which changes later; pass a copy (for example [...x])`);
     if (ts.isParameter(declaration) && declaration.parent === fn && mayOutlive(fn)) {
-      fail(node, `${what} keeps a copy of the parameter ${base.text}, which its caller may still change; pass a copy (for example [...x])`);
+      refuse(`${what} keeps a copy of the parameter ${base.text}, which its caller may still change; pass a copy (for example [...x])`);
     }
   }
 
@@ -724,6 +731,14 @@ export function createGeneratorLowering(ctx) {
     if (ctx.elementOf(value.type) === yields) {
       checkCopied(node, 'an iterator over an array');
       return repeated(value.type, value.ir);
+    }
+    // A shared array: each iteration reads it live, as JavaScript's array iterator does.
+    if (ctx.elementOf(ctx.sharedItems(value.type) ?? '') === yields) {
+      const name = `__tsr_source${loops++}`;
+      const made = sharedArrayIterator({ type: value.type, ir: { kind: 'variable', name } });
+      if (yieldedOf(made.type) === yields) {
+        return { kind: 'geniterable', name, type: value.type, value: value.ir, make: made.ir };
+      }
     }
     if (yieldedOf(value.type) === yields && value.type !== target) return { kind: 'generase', input: value.ir };
     return undefined;
@@ -1233,6 +1248,10 @@ export function createGeneratorLowering(ctx) {
     let array;
     if (ctx.collectionType(callee.expression)) {
       array = ctx.iterableArray(node, locals);
+    } else if (method === 'values' && ctx.elementOf(ctx.sharedItems(receiver) ?? '')) {
+      // A shared array's `values()` reads it live, as JavaScript's iterator does.
+      const live = sharedArrayIterator(ctx.handle(callee.expression, locals));
+      return yieldedOf(live.type) ? live : undefined;
     } else if (ctx.elementOf(receiver)) {
       const input = ctx.expression(callee.expression, locals);
       array = method === 'values' ? input
