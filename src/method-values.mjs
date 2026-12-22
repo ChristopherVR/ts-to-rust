@@ -182,7 +182,8 @@ function collect(files, checker, assigned, fail) {
     const context = { file, checker, assigned, fail, fresh, list, classes, used };
     const calls = [];
     (function visit(node) {
-      if (methodArgument(context, node) || functionProperty(context, node) || functionText(context, node)) return;
+      if (methodArgument(context, node) || functionProperty(context, node) || functionText(context, node)
+          || adaptedFunction(context, node)) return;
       const call = immediateCall(node);
       if (call) calls.push(call);
       ts.forEachChild(node, visit);
@@ -411,6 +412,45 @@ function methodArgument(context, node) {
   return true;
 }
 
+// A generic function, or one with a rest parameter, used as a value of a function type that
+// fixes its parameters (`xs.map(identity)`, `apply(sum)` for `(a: number, b: number) => number`):
+// the lowering compiles a generic function for the argument types of a call, and gathers a rest
+// parameter's arguments at a call, so the value becomes an arrow function calling it. JavaScript
+// passes it every argument the caller supplies; only a type without optional parameters fixes
+// their number.
+function adaptedFunction(context, node) {
+  const { checker } = context;
+  if (!ts.isIdentifier(node)) return false;
+  const parent = node.parent;
+  const argument = (ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node);
+  const value = argument || ts.isVariableDeclaration(parent) && parent.initializer === node
+    || ts.isPropertyAssignment(parent) && parent.initializer === node
+    || ts.isArrayLiteralExpression(parent) || ts.isReturnStatement(parent)
+    || ts.isArrowFunction(parent) && parent.body === node
+    || ts.isBinaryExpression(parent) && parent.right === node && parent.operatorToken.kind === K.EqualsToken;
+  if (!value) return false;
+  const symbol = resolveAlias(checker, checker.getSymbolAtLocation(node));
+  const declarations = symbol?.declarations ?? [];
+  if (!declarations.length || context.assigned.has(symbol) || !declarations.every(ts.isFunctionDeclaration)
+      || declarations.some(item => isLibFile(item.getSourceFile()))) return false;
+  const fn = declarations.find(item => item.body);
+  if (!fn || fn.asteriskToken || usesThis(fn)) return false;
+  const rest = ownParameters(fn).some(parameter => parameter.dotDotDotToken);
+  if (!fn.typeParameters?.length && !rest) return false;
+  const contextual = checker.getContextualType(node);
+  const signatures = contextual && checker.getNonNullableType(contextual).getCallSignatures();
+  if (signatures?.length !== 1) return false;
+  const declared = signatures[0].getDeclaration?.()?.parameters;
+  if (!declared || declared.some(parameter => parameter.dotDotDotToken || parameter.questionToken || parameter.initializer)) return false;
+  const supplied = signatures[0].parameters.length;
+  // A generic function declaring no rest parameter ignores the arguments past its own.
+  const count = rest ? supplied : Math.min(ownParameters(fn).length, supplied);
+  const names = Array.from({ length: count }, () => context.fresh());
+  context.list.push({ start: node.getStart(context.file), end: node.end,
+    text: `((${names.join(', ')}) => ${node.text}(${names.join(', ')}))`, remade: true });
+  return true;
+}
+
 // `(() => { ... })()` and `(async () => { ... })()`: a function expression called where it is
 // written. Making a function has no effects, so the function is declared as a const just before
 // the statement and called by that name (`const __tsr_call0 = async () => { ... }; ... __tsr_call0()`).
@@ -483,7 +523,7 @@ function promiseCallback(context, node, symbol, declarations) {
     const value = strip(declarations[0].initializer);
     if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) fn = value;
   }
-  if (!fn || fn.asteriskToken || ownParameters(fn).some(parameter => parameter.dotDotDotToken)) return false;
+  if (!fn || fn.asteriskToken || fn.typeParameters?.length || ownParameters(fn).some(parameter => parameter.dotDotDotToken)) return false;
   const supplied = contextualCount(context, node);
   if (supplied === undefined) return false;
   const parameters = ownParameters(fn).slice(0, supplied);

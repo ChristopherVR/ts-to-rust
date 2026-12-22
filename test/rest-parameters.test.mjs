@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const SOURCE = `
 function add32(...values: number[]): number {
@@ -35,11 +35,4 @@ export function rest(): string {
 
 test('rest parameters gather the remaining arguments', async t => {
   await compareStrings(t, SOURCE, ['rest']);
-});
-
-test('rest parameters that would share or change arrays fail closed', async t => {
-  await rejects(t, [
-    ['as a value', 'function f(...xs: number[]): number { return xs.length; }\nfunction call(h: (a: number) => number): number { return h(1); }\nexport function g(): number { return call(f); }',
-      /function type with a rest parameter|TS2345/u],
-  ]);
 });
