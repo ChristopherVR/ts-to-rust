@@ -28,6 +28,7 @@ import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { assignedWithin, constantPerIteration, iterationCells, madeInIteration, selfReadingTimer, bindNested } from './captures.mjs';
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
+import { liftsIndexRefusal, rewriteIndexWrites } from './index-writes.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
@@ -587,8 +588,22 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     source = program.getSourceFile(input);
   }
 
-  return analyzeSource(source, program, project, { allowPackages, compilePackages, interopPackages,
+  const analyze = (source, program) => analyzeSource(source, program, project, { allowPackages, compilePackages, interopPackages,
     units: units && unitContext(program, units), environment: lowered?.environment ?? [], browser: target === 'browser', classNames });
+  try {
+    return analyze(source, program);
+  } catch (error) {
+    // Element writes at an index not shown to be an array index are written with a test first
+    // (src/index-writes.mjs), only for a program that is refused for one.
+    const guarded = liftsIndexRefusal(error) && rewriteIndexWrites(program, source, host, errorsOf);
+    if (!guarded) throw error;
+    try {
+      return analyze(guarded.getSourceFile(input), guarded);
+    } catch (again) {
+      if (process.env.XDEBUG) console.error('RETRY', again.message);
+      throw error;
+    }
+  }
 }
 
 // Whether a module only declares, imports and re-exports types: every top-level statement is a
@@ -28160,9 +28175,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(inner, member, locals), op: 'typedset',
           args: [index.ir, value.ir] } }];
       }
-      // (An array with holes is written by src/holes.mjs, so an optional element stays refused.)
+      // (An array with holes is written by src/holes.mjs, so its field stays refused here.)
       const element = member && elementOf(member.type);
-      if (member && (member.kind === 'field' || member.kind === 'static') && element && !definedOf(element) && !hasFn(element)
+      if (member && (member.kind === 'field' || member.kind === 'static') && element && !hasFn(element)
+          && (!definedOf(element) || !holes.fieldType(member.decl ?? checker.getSymbolAtLocation(inner.name)?.valueDeclaration))
           && !tupleOf(member.type)
           && ts.isElementAccessExpression(left) && update.operatorToken.kind === K.EqualsToken
           && !ctorFieldLocal(inner.expression, member)) {
