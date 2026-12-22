@@ -7062,3 +7062,47 @@ test('classes a constructor function cannot reproduce fail closed', async t => {
     });
   }
 });
+
+// Parameter defaults, object patterns and inline exported functions of a package.
+test('parameter defaults in a package apply when the argument is undefined', t => matchesNode(t, [classKit(`var count = 0;
+function next() { count++; return count; }
+function g(a, b = 3) { return a + ':' + b; }
+function h(a = next()) { return a; }
+class A { constructor(x = 2) { this.x = x; } get(y = this.x + 1) { return this.x * 10 + y; } }
+exports.g = g;
+exports.f = function f(n) {
+  return [g(n), g(n, undefined), g(n, 1), h(), h(10), h(), new A().get(), new A(n).get(7),
+    new A(undefined).get(undefined)].join();
+};
+`, 'export function f(n: number): string; export function g(a: number, b?: number): string;')], `import { f, g } from 'kit';
+export function main(): string { const u: number | undefined = undefined; return f(1) + ' ' + g(1, u) + g(2, 5) + g(3); }`,
+['--compile-package', 'kit']));
+
+test('object patterns and inline exported functions in a package', t => matchesNode(t, [{ kit: {
+  'package.json': JSON.stringify({ name: 'kit', version: '1.0.0', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': `export declare function a(o: { a: number; b?: number }): number;
+export declare function b(o: { a: number; b?: string }, c: number): string;
+export declare function c(n: number): string;
+export declare function d(n: number): string;`,
+  'index.js': `const { twice, K } = require('./u');
+function mk() { return { p: { q: 'x', r: 2 }, s: 3 }; }
+class P { constructor({ x, y = 1 }) { this.x = x; this.y = y; } sum({ z } = { z: 3 }) { return this.x + this.y + z; } }
+module.exports = {
+  a(o) { var { a, b = 2 } = o; return twice(a) + b + K; },
+  b({ a, b = 'z' }, c) { return a + b + c; },
+  c: function (n) { const { p: { q, r }, s: t } = mk(); return [{ v: n }].map(({ v }) => v + 1).join() + q + r + t; },
+  d: (n) => { var p = new P({ x: n }); return p.sum() + ',' + p.sum({ z: 1 }); },
+};`,
+  'u.js': 'exports.twice = function twice(n) { return n * 2; };\nexports.K = 5;',
+} }], `import { a, b, c, d } from 'kit';
+export function main(): string { return [a({ a: 1 }), a({ a: 3, b: 4 }), b({ a: 1 }, 2), b({ a: 1, b: 'q' }, 3), c(1), d(1)].join(' '); }`,
+['--compile-package', 'kit']));
+
+test('destructuring a value that may be undefined fails closed', t => {
+  const { write, compile } = workspace(t, [classKit('function g({ a }) { return a; }\nexports.f = function f(o) { try { return g(o); } catch (e) { return String(e.message); } };',
+    'export declare function f(o?: { a: string }): string;')]);
+  write('entry.ts', "import { f } from 'kit';\nexport function main(): string { return f({ a: 'x' }) + f(); }");
+  const result = compile('--compile-package', 'kit');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /destructuring a value that may be undefined or null is unsupported/u);
+});

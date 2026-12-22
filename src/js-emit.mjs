@@ -1234,7 +1234,8 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       }
       const type = typed(inferred, parameter, 'parameter ' + parameter.name.text);
       const optional = trailingOptional && (inferred.nullable === 'undefined' || inferred.nullable === 'both') && !parameter.initializer;
-      trailingOptional &&= optional;
+      // A parameter with a default may be omitted too.
+      trailingOptional &&= optional || Boolean(parameter.initializer);
       return { parameter, type, optional };
     }).reverse();
     for (const { parameter, type, optional, split } of params) {
@@ -1248,7 +1249,10 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
         while (fn.getSourceFile().identifiers.has(name)) name += 'X';
       }
       const optType = /(?:^|\| )undefined(?:$| \|)/u.test(type) ? type : `${type} | undefined`;
-      parts.push(optional ? `${name}?: ${optType}` : `${name}: ${type}`);
+      if (parameter.initializer && parameter.parent === fn) {
+        // The default replaces `undefined`, so the parameter's own type does not hold it.
+        parts.push(`${name}: ${withoutUndefined(type)} = ${defaultText(parameter, classRef, typed)}`);
+      } else parts.push(optional ? `${name}?: ${optType}` : `${name}: ${type}`);
     }
     let returns = '';
     if (result) {
@@ -1261,6 +1265,36 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       if (guard) returns = `${guard.parameter.name.text} is ${classRef(guard.info)}`;
     }
     return { params: parts, returns };
+  }
+
+  // The written type `type` without its `undefined` member, or as it is when it is not a union.
+  function withoutUndefined(type) {
+    const members = [];
+    let depth = 0, start = 0;
+    for (let i = 0; i < type.length; i++) {
+      if (type[i] === '=' && type[i + 1] === '>') {
+        if (!depth) return type;
+        i++;
+      } else if ('([{<'.includes(type[i])) depth++;
+      else if (')]}>'.includes(type[i])) depth--;
+      else if (!depth && type.startsWith(' | ', i)) {
+        members.push(type.slice(start, i));
+        start = i + 3;
+      }
+    }
+    members.push(type.slice(start));
+    return members.filter(member => member !== 'undefined').join(' | ') || type;
+  }
+
+  // A default value, with the edits the rest of the module's code gets. JavaScript evaluates it
+  // when the argument is `undefined`, as TypeScript's parameter default does.
+  function defaultText(parameter, classRef, typed) {
+    const source = parameter.getSourceFile();
+    const edits = [];
+    collectEdits(parameter.initializer, edits, classRef, typed);
+    const out = new Output(source);
+    out.slice(parameter.initializer.getStart(source), parameter.initializer.end, edits);
+    return out.text;
   }
 
   // `returns`: the declared result. Falling off the end returns `undefined`; when the result
@@ -1278,7 +1312,8 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       const pos = fn.body.getStart(fn.getSourceFile()) + 1;
       for (const param of fn.parameters.slice(env.copy.count)) {
         const type = typed(types.parameter(param, classRef, env.s), param, 'omitted parameter ' + param.name.text);
-        edits.push({ pos, end: pos, text: `let ${shuffled(param) ? argumentName(param) : param.name.text}: ${type} = undefined;\n` });
+        const value = param.initializer ? defaultText(param, classRef, typed) : 'undefined';
+        edits.push({ pos, end: pos, text: `let ${shuffled(param) ? argumentName(param) : param.name.text}: ${type} = ${value};\n` });
       }
     }
     const last = fn.body.statements?.at(-1);

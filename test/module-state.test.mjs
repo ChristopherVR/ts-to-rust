@@ -314,3 +314,13 @@ test('mutable module state fails closed where sharing or timing would differ', a
       /a typed array constant cannot be reassigned/u],
   ]);
 });
+
+test('a function of another module that only a parameter default calls is kept', async t => {
+  await compareStrings(t, `import { f } from './m';
+export function run(): string { return f(); }`, ['run'], {
+    'm.ts': `function next(): number { count++; return count; }
+function h(a: number = next()): number { return a; }
+let count: number = 0;
+export function f(): string { return [h(), h(10), h()].join(); }`,
+  });
+});

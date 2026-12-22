@@ -12,6 +12,7 @@ import ts from 'typescript';
 import { insideDirectory, selectExport } from './package-resolution.mjs';
 import { esmToCommonJs } from './js-esm.mjs';
 import { accessorNames, rewriteClassDeclarations, usesForIn } from './js-classes.mjs';
+import { lowerSource } from './js-rewrites.mjs';
 
 const packageName = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/u;
 const requireConditions = new Set(['require', 'node', 'node-addons']);
@@ -268,8 +269,10 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
     accessorNames(ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS), accessors);
     classFiles ||= classes !== undefined;
     forIn ??= usesForIn(ts.createSourceFile(file, original, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS)) ? file : undefined;
-    const declared = functionVars(ts.createSourceFile(file, classes ?? unwrapped ?? commonJs, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
-    const text = declared?.text ?? classes ?? unwrapped ?? commonJs;
+    // Object patterns and inline exported functions (src/js-rewrites.mjs).
+    const lowered = lowerSource(file, classes ?? unwrapped ?? commonJs) ?? classes ?? unwrapped;
+    const declared = functionVars(ts.createSourceFile(file, lowered ?? commonJs, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS));
+    const text = declared?.text ?? lowered ?? commonJs;
     usesBuffer ||= /\bBuffer\b/u.test(text);
     const source = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
     const requires = new Map();

@@ -5310,7 +5310,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
       while (queue.length) {
-        scanNode(queue.pop().body);
+        const fn = queue.pop();
+        fn.parameters.forEach(scanNode);
+        scanNode(fn.body);
       }
       for (const stmt of nonEntryFns.values()) {
         if (!live.has(stmt)) deadNonEntryFunctions.add(stmt);

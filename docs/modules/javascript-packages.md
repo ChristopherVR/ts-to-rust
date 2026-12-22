@@ -35,6 +35,10 @@ A top-level class declaration is read as the constructor function and prototype 
 
 The two forms differ where code can tell a class from a function, so these fail conversion: class expressions; private, computed, `async` and generator members; `super.member` and `new.target`; extending a built-in such as `Error`, or anything but a class or constructor function named directly; a derived class without a constructor whose parent is in another module; calling a class without `new`; reading a parent's static member through a subclass; an instance field with the name of an accessor defined anywhere in the package; `for...in` in a package with classes (it would list prototype methods); using a class above its declaration; and reflecting on a class or its prototype (`Object.keys(A)`, `A.length`).
 
+### Parameters, object patterns and exported objects
+
+A parameter default applies when the argument is `undefined`, as in JavaScript. Object patterns in declarations and parameters (`const { a, b = 1, c: { d } } = value`, `function f({ a }, b)`) are read as the property reads and default tests they perform, in pattern order. A value the pattern takes apart must have an inferred type without `undefined` and `null` (their TypeError names the pattern). Array patterns, rest elements, computed keys, rest parameters and a default after a pattern parameter are unsupported. Methods and arrows written inline in `module.exports = { ... }` are read as function declarations of their names, when the names are free in the module and the functions do not use `this` (`src/js-rewrites.mjs`).
+
 ### Node.js built-in modules
 
 The compiled program is a Node.js host, but Node.js's built-in modules are part of Node.js, not JavaScript the compiler can read. Where an npm package implements one in JavaScript (the packages browserify uses for browser builds), a compiled package's `require` of that built-in loads the npm package instead, compiled from its own source like any dependency. The default map:
