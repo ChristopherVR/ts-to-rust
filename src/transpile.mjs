@@ -30869,16 +30869,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const fn = funcs.get(canonical(element) ?? element);
     if (fn?.generic && !fn.exportedInstance) fn.exportedInstance = defaultInstance(fn);
   }
-  // Instances of generic functions, including those other instances call.
-  while (pendingInstances.length || pendingDispatch.length || pendingClasses.length) {
-    while (pendingClasses.length) emitClass(pendingClasses.shift());
-    while (pendingInstances.length) emitCallable(pendingInstances.shift());
-    while (pendingDispatch.length) {
-      const dispatcher = pendingDispatch.shift();
-      emitDispatcher(dispatcher);
-      countDispatchers.push(dispatcher);
+  // Instances of generic functions, including those other instances call. Returns whether there
+  // were any: the module code and data lowered below can use new ones.
+  const emitPending = () => {
+    const any = pendingInstances.length + pendingDispatch.length + pendingClasses.length > 0;
+    while (pendingInstances.length || pendingDispatch.length || pendingClasses.length) {
+      while (pendingClasses.length) emitClass(pendingClasses.shift());
+      while (pendingInstances.length) emitCallable(pendingInstances.shift());
+      while (pendingDispatch.length) {
+        const dispatcher = pendingDispatch.shift();
+        emitDispatcher(dispatcher);
+        countDispatchers.push(dispatcher);
+      }
     }
-  }
+    return any;
+  };
+  emitPending();
   const moduleSymbol = checker.getSymbolAtLocation(source);
   const valueNames = availableValueNames(source);
   if (moduleSymbol) {
@@ -31272,6 +31278,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   if (load) emitLoad();
   currentFunction = undefined;
+  emitPending();
   emitNamespaceJson();
   // Data constants: those exported from the entry or read by emitted code, transitively.
   const emittedData = new Set();
@@ -31299,6 +31306,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (binding.exported) exposed.add(binding.irName);
       emitted.push({ kind: 'constant', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
     }
+    if (emitPending()) changed = true;
   }
   // Members of an enum are compiled as constants: nothing may change the object.
   for (const binding of emittedData) {

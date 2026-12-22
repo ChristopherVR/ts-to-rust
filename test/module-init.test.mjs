@@ -57,6 +57,25 @@ test('console output, the clock, process.env, URL, node:fs, loops and closures r
     register('registry');`,
 }, ['run', 'run']));
 
+test('module code calls generic functions, functions of unknown parameters and generic classes', t => loadMatches(t, {
+  'entry.ts': `const describe = (x: unknown): string => typeof x + String(x);
+    function twice<T>(x: T): T[] { return [same(x), same(x)]; }
+    function same<T>(x: T): T { return x; }
+    class Box<T> { constructor(readonly value: T) {} get(): T { return this.value; } }
+    class Animal { sound(): string { return '-'; } }
+    class Dog extends Animal { override sound(): string { return 'woof'; } }
+    function timed<T>(name: string, run: () => T): T { console.log('start', name); const r = run(); console.log('end', name); return r; }
+    async function later(x: unknown): Promise<string> { return String(await x) + '!'; }
+    console.log(describe(3), describe('s'), twice(1).length, twice('t').join());
+    const box = new Box(4);
+    console.log(box.get(), new Box('b').get());
+    for (const animal of [new Animal(), new Dog()]) console.log(animal.sound());
+    const five = timed('five', () => 5);
+    const held = timed('held', () => ({ five }));
+    console.log(await later(7), await later('z'));
+    export function run(): string { return describe(true) + twice(five).join() + held.five + box.value; }`,
+}, ['run']));
+
 test('modules run depth first in import order, each once', t => loadMatches(t, {
   'entry.ts': `import digits from './d.js';
     import { b } from './b.js';

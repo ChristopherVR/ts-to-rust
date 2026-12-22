@@ -82666,15 +82666,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const fn = funcs.get(canonical(element) ?? element);
     if (fn?.generic && !fn.exportedInstance) fn.exportedInstance = defaultInstance(fn);
   }
-  while (pendingInstances.length || pendingDispatch.length || pendingClasses.length) {
-    while (pendingClasses.length) emitClass(pendingClasses.shift());
-    while (pendingInstances.length) emitCallable(pendingInstances.shift());
-    while (pendingDispatch.length) {
-      const dispatcher = pendingDispatch.shift();
-      emitDispatcher(dispatcher);
-      countDispatchers.push(dispatcher);
+  const emitPending = () => {
+    const any = pendingInstances.length + pendingDispatch.length + pendingClasses.length > 0;
+    while (pendingInstances.length || pendingDispatch.length || pendingClasses.length) {
+      while (pendingClasses.length) emitClass(pendingClasses.shift());
+      while (pendingInstances.length) emitCallable(pendingInstances.shift());
+      while (pendingDispatch.length) {
+        const dispatcher = pendingDispatch.shift();
+        emitDispatcher(dispatcher);
+        countDispatchers.push(dispatcher);
+      }
     }
-  }
+    return any;
+  };
+  emitPending();
   const moduleSymbol = checker.getSymbolAtLocation(source);
   const valueNames = availableValueNames(source);
   if (moduleSymbol) {
@@ -83032,6 +83037,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   if (load3) emitLoad();
   currentFunction = void 0;
+  emitPending();
   emitNamespaceJson();
   const emittedData = /* @__PURE__ */ new Set();
   for (let changed = true; changed; ) {
@@ -83063,6 +83069,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (binding.exported) exposed.add(binding.irName);
       emitted.push({ kind: "constant", name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
     }
+    if (emitPending()) changed = true;
   }
   for (const binding of emittedData) {
     if (binding.enumObject && !aliasesOf().constant(binding.enumObject)) {
