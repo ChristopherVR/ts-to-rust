@@ -8,7 +8,7 @@ Async functions, async methods and async arrows passed as callbacks compile to R
 
 A function of the program can be passed by name to `then`, `catch` and `finally` (`p.then(show)`): it is called as `(v) => show(v)` would call it. An async or plain function expression called where it is written (`(async () => { ... })()`) compiles as a const declared before its statement and called by name, which behaves the same.
 
-A promise stands where a promise of a wider type is expected (`() => Promise.resolve('x')` as a `() => Promise<unknown>`, a `Promise<Dog>` as a `Promise<Animal>`) when its value converts without losing identity: numbers, strings, booleans, bigints, symbols and class instances, or any value where the wider type only adds `undefined` or `null`. It is the same promise seen as the wider type, so it settles in the same job. A promise of a record, array or collection where a promise of another, wider type is expected fails at conversion: give the promise the wider type (an async function, or `Promise.resolve<T>(...)` with the wider `T`).
+A promise stands where a promise of a wider type is expected (`() => Promise.resolve('x')` as a `() => Promise<unknown>`, a `Promise<Dog>` as a `Promise<Animal>`) when its value converts without losing identity: numbers, strings, booleans, bigints, symbols and class instances, or any value where the wider type only adds `undefined` or `null`. It is the same promise seen as the wider type, so it settles in the same job. A promise of a record or array stands there too (`const tasks: Promise<unknown>[] = [fetchUser(), fetchList()]`) when nothing else can reach its value: the expression is a call of an async function or method (every method of that name) whose returns are literals, such calls, or a local it only fills, or a `const` of one used only there. The value converts once, so every reaction of the wider promise receives the same object. A promise held elsewhere, or a function returning an object it keeps, fails at conversion as a promise of another, wider type: give the promise the wider type (an async function, or `Promise.resolve<T>(...)` with the wider `T`). `Promise.all` of `Promise<unknown>` values gathers an array of dynamic values.
 
 ## Event loop
 
@@ -19,6 +19,7 @@ A thread-local loop with a microtask queue (promise jobs, `queueMicrotask`), a t
 `Promise<T>` is an `Arc<Mutex<..>>` handle (`Send + Sync`, `T: Clone + Send`) with JavaScript's states (pending, fulfilled, rejected), reaction lists and spec'd resolution:
 
 - `await` of a native promise takes one job;
+- `await` of a dynamic value (`unknown` or `any`, as `await task()` of a `task: () => unknown` given functions that are not async) gives the value after one job: a dynamic value holds no promise. In a program that gives some object or class a member named `then` (or one with a computed name other than a `Symbol` one), it fails at conversion, as awaiting a thenable.
 - resolving a promise with another promise takes two more (NewPromiseResolveThenableJob, then the `then`);
 - `Promise.resolve(p)` returns `p`.
 - Resolving a promise with a `Uint8Array` retains the array. Writes through the original binding or a previous `await` are visible on the next `await`.
@@ -367,7 +368,8 @@ Async arrows and promise callbacks run later, so they own copies of the locals t
 
 - a captured local the program assigns is a [shared cell](functions.md#shared-cells), and each iteration of a `for` loop has its own loop variable;
 - an array, dictionary, Map, Set, record or typed array that changes in place (captured, passed to an async call, awaited, or a parameter an async function changes) becomes a shared handle, and so do the program's byte arrays when a callback captures one;
-- a changed local of a type a cell cannot hold (a union or a dynamic value) fails at conversion, as does a collection that must be shared in a form shared handles do not support (the message names the statement).
+- a changed local of a union (`string | number`) or a dynamic value (`unknown`) is a cell too. A use that needs one member of a union trusts TypeScript's narrowing, which a write made by a function between the test and the use can defeat (the program then stops, as a failed non-null assertion does);
+- a changed local of a type a cell cannot hold (a union with an array, `Map` or `Set` member) fails at conversion, as does a collection that must be shared in a form shared handles do not support (the message names the statement).
 
 ## Not supported
 

@@ -39989,6 +39989,13 @@ pub mod __tsr_dyn {
         Reason(Arc<Thrown>),
     }
 
+    /// `undefined`, as a variable nothing was assigned to holds.
+    impl ::core::default::Default for Value {
+        fn default() -> Self {
+            Self::Undefined
+        }
+    }
+
     pub struct Array {
         // Only indexed elements participate in length, holes and array copies.
         slots: RwLock<Vec<Option<Value>>>,
@@ -44095,6 +44102,26 @@ pub mod __tsr_async {
                 map: Arc::new(map),
             }));
             view
+        }
+    }
+
+    impl<T: Clone + Send + 'static> Promise<T> {
+        /// `seen_as` where `map` makes an object: it is called once, and each reaction sees
+        /// the same value.
+        pub fn seen_once_as<V: Clone + Send + 'static>(
+            promise: Promise<V>,
+            map: impl Fn(V) -> Result<T, Error> + Send + Sync + 'static,
+        ) -> Self {
+            let made: Mutex<Option<T>> = Mutex::new(None);
+            Self::seen_as(promise, move |value| {
+                let mut made = lock(&made);
+                if let Some(value) = &*made {
+                    return Ok(value.clone());
+                }
+                let value = map(value)?;
+                *made = Some(value.clone());
+                Ok(value)
+            })
         }
     }
 

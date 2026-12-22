@@ -317,13 +317,107 @@ export async function f(): Promise<string> {
 `, ['f']);
 });
 
+test('changed union and dynamic locals are shared with the functions that capture them', async t => {
+  await compareAwaited(t, `
+export async function run(): Promise<string> {
+  let result: string | number = 'none';
+  const p = new Promise<void>(resolve => { setTimeout(() => { result = 5; resolve(); }, 1); });
+  await p;
+  return String(result) + typeof result;
+}
+export async function dynamic(): Promise<string> {
+  let data: unknown = 1;
+  const set = async () => { await Promise.resolve(); data = 'set'; };
+  const read = async () => { await Promise.resolve(); await Promise.resolve(); return String(data); };
+  const [, b] = await Promise.all([set(), read()]);
+  return b + String(data);
+}
+export async function assignedAfter(): Promise<string> {
+  let value: string | number = 1;
+  const show = async () => { await Promise.resolve(); return String(value); };
+  const p = show();
+  value = 'two';
+  return await p;
+}
+type Shape = { kind: 'a'; n: number } | { kind: 'b'; s: string };
+export async function records(): Promise<string> {
+  let current = null as Shape | null;
+  const set = async (n: number) => { await Promise.resolve(); current = n > 0 ? { kind: 'a', n } : { kind: 'b', s: 'x' }; };
+  await set(1);
+  let out = current === null ? 'null' : current.kind === 'a' ? 'a' + current.n : 'b' + current.s;
+  await set(-1);
+  return out + (current === null ? 'null' : current.kind === 'a' ? 'a' + current.n : 'b' + current.s);
+}
+export async function optionalUnion(): Promise<string> {
+  let value: number | string | undefined;
+  const log: string[] = [];
+  const show = () => { log.push(value === undefined ? 'u' : typeof value === 'number' ? 'n' + value : 's' + value); };
+  setTimeout(() => { value = 3; show(); value = 'z'; }, 1);
+  await new Promise<void>(resolve => setTimeout(resolve, 5));
+  show();
+  return log.join(',');
+}
+export async function sharedDynamic(): Promise<string> {
+  let data: unknown = { items: [1, 2] };
+  const holder = data;
+  const change = async () => { await Promise.resolve(); if (data && typeof data === 'object') (data as Record<string, unknown>)['extra'] = 5; data = [3]; };
+  await change();
+  return String(JSON.stringify(holder)) + String(JSON.stringify(data));
+}
+export async function narrowedUnion(): Promise<string> {
+  let value = 'abc' as string | number;
+  const bump = async () => { await Promise.resolve(); value = typeof value === 'string' ? value.length : value + 1; };
+  let out = '';
+  if (typeof value === 'string') out += value.toUpperCase() + value.length;
+  await bump();
+  if (typeof value === 'number') out += value * 2;
+  await bump();
+  const copy = value as string | number;
+  if (typeof copy === 'number') out += copy.toFixed(1);
+  return out;
+}
+export async function dynNarrow(): Promise<string> {
+  let data = 'abc' as unknown;
+  const set = async (v: unknown) => { await Promise.resolve(); data = v; };
+  let out = '';
+  if (typeof data === 'string') out += data.length;
+  await set(42);
+  if (typeof data === 'number') out += data + 1;
+  await set({ a: 1 });
+  if (data && typeof data === 'object' && 'a' in data) out += String(data.a);
+  await set([1, 2]);
+  if (Array.isArray(data)) out += data.length + data.join('-');
+  await set(null);
+  out += data === null ? 'null' : 'other';
+  await set(undefined);
+  return out + String(data ?? 'none');
+}
+export async function reassigned(): Promise<string> {
+  let list: number[] = [];
+  const add = async () => { await Promise.resolve(); list = [...list, list.length]; };
+  await add();
+  await add();
+  return list.join(',') + list.length;
+}
+export function syncClosures(): string {
+  let v: string | number = 1;
+  let d: unknown = 0;
+  const set = () => { v = 'two'; d = { x: 1 }; };
+  const before = String(v) + String(d);
+  set();
+  const u = v as string | number;
+  return before + String(u) + (typeof u === 'string' ? u.length : u) + JSON.stringify(d);
+}
+`, ['run', 'dynamic', 'assignedAfter', 'records', 'optionalUnion', 'sharedDynamic', 'narrowedUnion', 'dynNarrow', 'reassigned', 'syncClosures']);
+});
+
 test('captures that cannot be shared still fail', async t => {
   await rejects(t, [
-    ['a union local', `
+    ['a union local holding an array', `
 export async function run(): Promise<string> {
-  let x: number | string = 1;
+  let x: number[] | string = [1];
   await Promise.resolve().then(() => { x = 'b'; });
   return String(x);
-}`, /changes it must hold|cannot capture x/u],
+}`, /changes it cannot hold this collection|cannot capture x/u],
   ]);
 });

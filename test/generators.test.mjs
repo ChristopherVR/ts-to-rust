@@ -350,27 +350,346 @@ export async function asyncVoidYieldStar(): Promise<string> {
 `, ['basicVoidResult', 'stringAndReturnPropagation', 'throwForwarding', 'asyncVoidYieldStar']);
 });
 
+// A delegate can return another type, or be sent a wider one.
+test('yield* between differing return and sent types matches Node', async t => {
+  await compareStrings(t, `
+function* inner(): Generator<number, string> { yield 1; return 'done'; }
+function* outer(): Generator<number, number> { const s: string = yield* inner(); yield s.length; return s.length; }
+export function returned(): string {
+  const it = outer();
+  const out: string[] = [];
+  let r = it.next();
+  while (!r.done) { out.push(String(r.value)); r = it.next(); }
+  return out.join(',') + '|' + String(r.value);
+}
+
+class Log { text = ''; put(s: string): void { this.text += s; } }
+function* cleanup(log: Log, n: number): Generator<number, string> {
+  try { yield n; yield n + 1; } finally { log.put('f' + n); }
+  return 'r' + n;
+}
+function* twice(log: Log): Generator<number, number> {
+  const a: string = yield* cleanup(log, 1);
+  log.put(a);
+  const b = yield* cleanup(log, 5);
+  return b.length;
+}
+export function early(): string {
+  const log = new Log();
+  const it = twice(log);
+  const r: string[] = [String(it.next().value)];
+  r.push(String(it.next().value), String(it.next().value));
+  const closed = it.return(99);
+  r.push(String(closed.value), String(closed.done), String(it.next().done));
+  return r.join() + log.text;
+}
+export function thrown(): string {
+  const log = new Log();
+  const it = twice(log);
+  it.next();
+  let message = '';
+  try { it.throw(new Error('bad')); } catch (e) { message = (e as Error).message; }
+  return message + log.text + it.next().done;
+}
+export function loopBreak(): string {
+  const log = new Log();
+  let out = '';
+  for (const v of twice(log)) { out += v; if (v === 5) break; }
+  return out + log.text;
+}
+class Tree {
+  constructor(private readonly items: string[]) {}
+  *walk(): Generator<string, number> { for (const item of this.items) yield item; return this.items.length; }
+  *all(): Generator<string, boolean> { const n = yield* this.walk(); yield 'n' + n; return n > 1; }
+}
+export function methods(): string {
+  const it = new Tree(['a', 'b']).all();
+  let out = '';
+  for (let r = it.next(); ; r = it.next()) { out += String(r.value) + ';'; if (r.done) break; }
+  return out;
+}
+async function* asyncInner(): AsyncGenerator<number, string> { yield 1; return 'x'; }
+async function* asyncOuter(): AsyncGenerator<number, number> { const s = yield* asyncInner(); return s.length + 10; }
+export async function asynchronous(): Promise<string> {
+  const it = asyncOuter();
+  const a = await it.next();
+  const b = await it.next();
+  const other = asyncOuter();
+  await other.next();
+  const c = await other.return(7);
+  return String(a.value) + String(b.value) + String(b.done) + String(c.value) + String(c.done);
+}
+function* sentInner(): Generator<number, void, string | number> { const a = yield 1; yield String(a).length; }
+function* sentOuter(): Generator<number, void, string> { yield* sentInner(); const n = yield 9; yield n.length; }
+export function sent(): string {
+  const it = sentOuter();
+  const out: string[] = [];
+  out.push(String(it.next().value));
+  out.push(String(it.next('hey').value));
+  out.push(String(it.next('x').value));
+  out.push(String(it.next('12345').value));
+  return out.join(',');
+}
+function* wideInner(): Generator<number, void, string | number | boolean> { for (;;) { const v = yield 0; yield String(v).length; } }
+function* narrowOuter(): Generator<number, void, string | number> { yield* wideInner(); }
+export function unions(): string {
+  const it = narrowOuter();
+  it.next();
+  const out = [String(it.next(12).value)];
+  it.next();
+  out.push(String(it.next('abcd').value));
+  return out.join();
+}
+`, ['returned', 'early', 'thrown', 'loopBreak', 'methods', 'asynchronous', 'sent', 'unions'], {}, true);
+});
+
+// An undeclared `TNext` (`any` or `unknown`): the values sent are dynamic.
+test('values sent to generators of undeclared types match Node', async t => {
+  await compareStrings(t, `
+function* echoes(): Generator<string, void, unknown> {
+  let x: unknown = yield 'ready';
+  while (true) x = yield 'got ' + String(x);
+}
+export function echoed(): string {
+  const it = echoes();
+  return [it.next().value, it.next(1).value, it.next('two').value, it.next().value].join();
+}
+function* acc(): Generator<number, void, any> {
+  let total = 0;
+  while (true) { const n: number = yield total; total += n; }
+}
+export function sum(): string {
+  const it = acc();
+  it.next();
+  it.next(5);
+  return String(it.next(7).value);
+}
+`, ['echoed', 'sum']);
+  await compareStrings(t, `
+function* ask(label: string) {
+  const reply: unknown = yield label;
+  return typeof reply === 'number' ? reply + 1 : String(reply);
+}
+function* flow(): Generator<string, string> {
+  const a = yield* ask('a');
+  const b = yield* ask('b');
+  const raw = yield 'c';
+  return a + ',' + b + ',' + raw;
+}
+export function delegated(): string {
+  const it = flow();
+  let out = '';
+  let step = it.next('ignored');
+  let n = 1;
+  while (!step.done) { out += step.value; step = it.next(n++ % 2 ? n : 'x' + n); }
+  return out + step.value;
+}
+function* numbers(): Generator<number> { const x = yield 1; yield x === undefined ? 2 : 3; }
+function total(xs: Iterable<number>): number { let t = 0; for (const x of xs) t += x; return t; }
+export function iterables(): string {
+  const it: Iterator<number> = numbers();
+  const all = [...numbers()];
+  const sent = numbers(); sent.next(); 
+  return String(total(numbers())) + ';' + String(it.next().value) + ';' + all.join() + ';' + String(sent.next({ a: 1 }).value) + ';' + Array.from(numbers()).length;
+}
+async function* chat(): AsyncGenerator<string> {
+  let input: any = yield 'hi';
+  while (input) input = yield 'echo ' + input;
+}
+export async function asynchronous(): Promise<string> {
+  const c = chat();
+  let out = '';
+  out += (await c.next()).value;
+  out += (await c.next('a')).value;
+  const both = await Promise.all([c.next(2), c.next(true)]);
+  out += both[0]!.value; out += both[1]!.value;
+  return out + (await c.next()).done;
+}
+export function objects(): string {
+  function* collect(): Generator<number, string> {
+    const seen: unknown[] = [];
+    while (seen.length < 3) seen.push(yield seen.length);
+    return JSON.stringify(seen);
+  }
+  const it = collect();
+  it.next();
+  it.next({ k: [1, 2] });
+  it.next(null);
+  return String(it.next().value);
+}
+let finished = false;
+export function saga(): string {
+  function* task(): Generator<{ type: string }, string> {
+    try {
+      const user = yield { type: 'fetch' };
+      return 'got ' + JSON.stringify(user);
+    } finally {
+      finished = true;
+    }
+  }
+  const it = task();
+  const effect = it.next().value;
+  const done = it.next({ name: 'n' });
+  const result = done.value;
+  return JSON.stringify(effect) + (typeof result === 'string' ? result : '?') + finished;
+}
+`, ['delegated', 'iterables', 'objects', 'saga']);
+  await compareAwaited(t, `
+async function* chat(): AsyncGenerator<string> {
+  let input: any = yield 'hi';
+  while (input) input = yield 'echo ' + input;
+}
+export async function asynchronous(): Promise<string> {
+  const c = chat();
+  let out = '';
+  out += (await c.next()).value;
+  out += (await c.next('a')).value;
+  const both = await Promise.all([c.next(2), c.next(true)]);
+  out += both[0]!.value; out += both[1]!.value;
+  return out + (await c.next()).done;
+}
+`, ['asynchronous']);
+  await compareStrings(t, `
+function* helper(): Generator<string> { const x: unknown = yield 'h'; yield 'got ' + String(x); }
+function* typedOuter(): Generator<string, void, string> { const s = yield 't'; yield String(s); yield* helper(); }
+function* numbered(): Generator<string, void, number | boolean> { yield* helper(); }
+export function wider(): string {
+  const t = typedOuter();
+  let out = '';
+  out += t.next().value;
+  out += t.next('a').value;
+  out += t.next('b').value;
+  out += t.next('c').value;
+  const n = numbered();
+  n.next();
+  out += n.next(5).value;
+  const m = numbered();
+  m.next();
+  return out + m.next().value;
+}
+`, ['wider']);
+  await compareStrings(t, `
+function* g(): Generator<number> { yield 1; }
+export function ignored(): string { const it = g(); return String(it.next(1).done) + String(it.next('x').done); }`, ['ignored']);
+});
+
+// A collection a generator is passed that changes afterwards is shared, as JavaScript shares it.
+test('generators see later changes of the collections they are passed', async t => {
+  await compareStrings(t, `
+function* each(xs: number[]): Generator<number> { for (const x of xs) yield x; }
+export function pushed(): string {
+  const xs = [1, 2];
+  const it = each(xs);
+  const a = it.next().value;
+  xs.push(3);
+  let out = String(a);
+  for (const x of it) out += x;
+  return out + xs.length;
+}
+interface Box { n: number }
+function* read(b: Box): Generator<number> { yield b.n; yield b.n; }
+export function rec(): string {
+  const b = { n: 1 };
+  const it = read(b);
+  let out = String(it.next().value);
+  b.n = 5;
+  return out + String(it.next().value);
+}
+function start(xs: number[]): Generator<number> { return each(xs); }
+export function escaped(): string {
+  const xs = [1];
+  const it = start(xs);
+  xs.push(2);
+  xs[0] = 7;
+  return [...it].join() + xs.join();
+}
+export function iterable(): string {
+  const xs = ['a'];
+  const view: Iterable<string> = xs;
+  let out = [...view].join('');
+  xs.push('b');
+  out += [...view].join('');
+  return out;
+}
+export function values(): string {
+  const xs = [1, 2];
+  const it = xs.values();
+  let out = String(it.next().value);
+  xs.push(3);
+  for (const v of it) out += v;
+  return out;
+}
+export function rebound(): string {
+  let xs = [1, 2];
+  const it = each(xs);
+  xs = [9];
+  return [...it].join() + xs.join();
+}
+function* bytes(b: Uint8Array): Generator<number> { for (const x of b) yield x; }
+export function byteRun(): string {
+  const b = new Uint8Array([1, 2]);
+  const it = bytes(b);
+  const a = it.next().value;
+  b[1] = 9;
+  return String(a) + it.next().value;
+}
+function* keysOf(m: Map<string, number>): Generator<string> { yield String(m.size); for (const k of m.keys()) yield k + m.get(k); }
+export function maps(): string {
+  const m = new Map([['a', 1]]);
+  const it = keysOf(m);
+  const first = it.next().value;
+  m.set('b', 2);
+  return String(first) + [...it].join();
+}
+function* dict(d: Record<string, number>): Generator<string> { yield String(d['a']); yield String(d['a']); }
+export function dicts(): string {
+  const d: Record<string, number> = { a: 1 };
+  const it = dict(d);
+  let out = String(it.next().value);
+  d['a'] = 3;
+  return out + it.next().value;
+}
+function* list(xs: string[]): Generator<string> { yield* xs; }
+export function stored(): string {
+  const xs = ['a'];
+  const gens: Generator<string>[] = [list(xs)];
+  xs.push('b');
+  return [...gens[0]!].join();
+}
+function* over(xs: number[]): Generator<number> { yield* xs; }
+class Holder { its: Generator<number>[] = []; add(it: Generator<number>): void { this.its.push(it); } }
+function keep(xs: number[], holder: Holder): void { holder.add(over(xs)); }
+function escaping(xs: number[]): Iterable<number> { return xs; }
+export function returnedIterable(): string {
+  const xs = [1];
+  const items = escaping(xs);
+  let out = [...items].join();
+  xs.push(2);
+  out += [...items].join();
+  return out;
+}
+export function inField(): string {
+  const xs = [1];
+  const holder = new Holder();
+  keep(xs, holder);
+  xs.push(2);
+  return [...holder.its[0]!].join();
+}
+`, ['pushed', 'rec', 'escaped', 'iterable', 'values', 'rebound', 'byteRun', 'maps', 'dicts', 'stored', 'returnedIterable', 'inField']);
+});
+
 test('generator features outside the supported subset fail at conversion', async t => {
   const gen = 'function* g(): Generator<number> { yield 1; }\n';
   await rejects(t, [
     ['yield as a value where nothing is sent', 'function* g(): Generator<number, void, undefined> { const x = yield 1; }\n'
       + 'export function f(): number { return [...g()].length; }', /the value of yield is unsupported where the generator type sends nothing/u],
-    ['next(value) where nothing is sent', gen + 'export function f(): boolean { return g().next(1).done === true; }',
-      /next\(value\) of an iterator whose type sends nothing/u],
-    ['yield* returning another type', 'function* g(): Generator<number, string> { yield 1; return "x"; }\n'
+    ['yield* of a generator returning another type from a finally block', 'function* g(): Generator<number, string> {\n'
+      + '  try { yield 1; } finally { return "y"; } }\n'
       + 'function* h(): Generator<number, number> { yield* g(); return 1; }\n'
-      + 'export function f(): number { return [...h()].length; }', /yield\* of an iterator returning optionaltext in a generator returning optionalnumber/u],
-    ['an argument changed later', 'function* g(xs: number[]): Generator<number> { yield* xs; }\n'
-      + 'export function f(): number { const xs = [1]; const it = g(xs); xs.push(2); return [...it].length; }',
-    /a generator keeps a copy of xs, which changes later/u],
-    ['a parameter the generator outlives', 'function* g(xs: number[]): Generator<number> { yield* xs; }\n'
-      + 'export function f(xs: number[]): Generator<number> { return g(xs); }', /which its caller may still change/u],
-    ['an array as an escaping iterable', 'export function f(xs: number[]): Iterable<number> { return xs; }',
-      /an iterator over an array keeps a copy of the parameter xs/u],
-    ['an iterator copying a parameter, stored in a field', 'function* over(xs: number[]): Generator<number> { yield* xs; }\n'
-      + 'class C { its: Generator<number>[] = []; add(it: Generator<number>): void { this.its.push(it); } }\n'
-      + 'export function f(xs: number[], c: C): void { c.add(over(xs)); }',
-      /a generator keeps a copy of the parameter xs, which its caller may still change/u],
+      + 'export function f(): number { return [...h()].length; }', /needs a call of a generator function that cannot override or suspend a return\(\)/u],
+    ['yield* of a stored generator returning another type', 'function* g(): Generator<number, string> { yield 1; return "x"; }\n'
+      + 'function* h(): Generator<number, number> { const it = g(); yield* it; return 1; }\n'
+      + 'export function f(): number { return [...h()].length; }', /needs a call of a generator function/u],
     ['an iterator return() taking a required parameter', 'class It { next(): IteratorResult<number> { return { value: 1, done: false }; }\n'
       + 'return(v: number): IteratorResult<number> { return { value: v, done: true }; }\n'
       + '[Symbol.iterator](): It { return this; } }\nexport function f(): number { for (const x of new It()) return x; return 0; }',
@@ -381,8 +700,6 @@ test('generator features outside the supported subset fail at conversion', async
     /an iterator throw\(\) reason must be unknown or any/u],
     ['an object literal iterator using this', 'export function f(): Iterator<number> {\n'
       + 'return { next(): IteratorResult<number> { return this.next(); } }; }', /`this`/u],
-    ['an iterator over an array changed later', 'export function f(): number { const xs = [1]; const it = xs.values(); xs.push(2); return [...it].length; }',
-      /a values\(\) iterator keeps a copy of xs, which changes later/u],
     ['entries() of an array changed later', 'export function f(): number { const xs = [1]; const it = xs.entries(); xs.push(2); return [...it].length; }',
       /an entries\(\) iterator keeps a copy of xs, which changes later/u],
   ]);

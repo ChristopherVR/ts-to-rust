@@ -643,6 +643,8 @@ impl Emitter<'_> {
 
     /// A delegate returning void receives no typed value, but an unmodified return
     /// completion still carries the outer caller's value. An explicit return overrides it.
+    /// A delegate returning another type is one the front end has shown to pass a return
+    /// completion on unchanged, so the outer generator returns its caller's value.
     fn delegated_return(
         &self,
         returns: Scalar,
@@ -650,16 +652,13 @@ impl Emitter<'_> {
     ) -> (&'static str, String, &'static str, String) {
         let valued = returns != Scalar::Void;
         let binding = if valued { "__tsr_returned" } else { "()" };
-        let argument = if valued && inner != Scalar::Void {
+        let same = returns == inner;
+        let argument = if valued && same {
             binding.to_owned()
         } else {
             undefined(inner)
         };
-        let done = if valued && inner != Scalar::Void {
-            binding
-        } else {
-            "_"
-        };
+        let done = if valued && same { binding } else { "_" };
         let mut leave = self.generator_return(valued.then_some(binding));
         if inner == Scalar::Void {
             let empty = undefined(returns);
@@ -719,7 +718,7 @@ impl Emitter<'_> {
 
     /// A value sent to the body being emitted, as the sent value of an inner iterator of type
     /// `inner`: dropped when the inner iterator is sent nothing.
-    fn forwarded(outer: Scalar, inner: Scalar, value: &str) -> Result<String> {
+    fn forwarded(&self, outer: Scalar, inner: Scalar, value: &str) -> Result<String> {
         if inner == Scalar::unit() {
             return Ok("()".to_owned());
         }
@@ -729,7 +728,36 @@ impl Emitter<'_> {
         if outer == Scalar::unit() {
             return Ok(undefined(inner));
         }
+        if let Some(wider) = Self::widened(outer, inner, value) {
+            return Ok(wider);
+        }
+        // Into a delegate sent any value (an undeclared `TNext`): `next()` sends `undefined`.
+        if inner == Scalar::dynamic() {
+            return self.boxed(value, outer, false, 0, None);
+        }
         invalid(format!("yield* sends {outer} to an iterator sent {inner}"))
+    }
+
+    /// An optional sent value as the optional of a wider union the delegate is sent.
+    fn widened(outer: Scalar, inner: Scalar, value: &str) -> Option<String> {
+        let (from, to) = (outer.defined()?, inner.defined()?);
+        let Some(members) = from.union_members() else {
+            return Some(format!("{value}.map({to}::{})", to.union_variant(from)?));
+        };
+        let arms = members
+            .into_iter()
+            .map(|member| {
+                let variant = from.union_variant(member)?;
+                let wider = to.union_variant(member)?;
+                Some(format!(
+                    "{from}::{variant}(__tsr_member) => {to}::{wider}(__tsr_member)"
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(format!(
+            "{value}.map(|__tsr_wider| match __tsr_wider {{ {} }})",
+            arms.join(", ")
+        ))
     }
 
     /// V8 sends a rejected return's reason to the yield* delegate's next method.
@@ -930,11 +958,7 @@ impl Emitter<'_> {
         let (yields, returns, sent, _) = any_parts(self.body_type()?)?;
         let (input_ty, inner) = self.async_source(input, scope, true)?;
         let (inner_yields, inner_returns, inner_sent, _) = any_parts(input_ty)?;
-        if inner_yields != yields
-            || (returns != inner_returns
-                && returns != Scalar::Void
-                && inner_returns != Scalar::Void)
-        {
+        if inner_yields != yields {
             return invalid(format!("yield* of {input_ty} in a generator of {yields}"));
         }
         // The delegate moves into the frame with the body's locals while the body waits or
@@ -960,9 +984,9 @@ impl Emitter<'_> {
         };
         let first = request(format!(
             "Next({})",
-            Self::forwarded(Scalar::unit(), inner_sent, "()")?
+            self.forwarded(Scalar::unit(), inner_sent, "()")?
         ))?;
-        let forward = Self::forwarded(sent, inner_sent, "__tsr_input")?;
+        let forward = self.forwarded(sent, inner_sent, "__tsr_input")?;
         let rejected = Self::delegated_reason(inner_sent);
         let next = request("Next(__tsr_sent)".to_owned())?;
         let throw = request("Throw(__tsr_thrown)".to_owned())?;
@@ -1018,12 +1042,8 @@ impl Emitter<'_> {
         if inner_yields != yields {
             return invalid(format!("yield* of {input_ty} in a generator of {yields}"));
         }
-        // `return(value)` is forwarded to the inner iterator, whose result is the outer one's.
-        if returns != inner_returns && returns != Scalar::Void && inner_returns != Scalar::Void {
-            return invalid(format!(
-                "yield* of {input_ty} in a generator returning {returns}"
-            ));
-        }
+        // `return(value)` is forwarded to the inner iterator, whose result is the outer one's
+        // (see `delegated_return`).
         let inner = self.expression(input, scope)?.rust;
         // The delegate moves into the frame with the body's locals while the body is
         // suspended (see `spills`).
@@ -1044,11 +1064,11 @@ impl Emitter<'_> {
         };
         let first = self.must_propagate(&format!(
             "__tsr_inner.step({})",
-            Self::forwarded(Scalar::unit(), inner_sent, "()")?
+            self.forwarded(Scalar::unit(), inner_sent, "()")?
         ))?;
         let next = self.must_propagate(&format!(
             "__tsr_inner.step({})",
-            Self::forwarded(sent, inner_sent, "__tsr_sent")?
+            self.forwarded(sent, inner_sent, "__tsr_sent")?
         ))?;
         let throw = self.must_propagate("__tsr_inner.throw(__tsr_thrown)")?;
         let (returned, argument, done, leave) = self.delegated_return(returns, inner_returns);
@@ -1152,6 +1172,8 @@ fn delegate_binding(spilled: bool) -> &'static str {
 fn undefined(ty: Scalar) -> String {
     if ty == Scalar::Void || ty == Scalar::unit() {
         "()".to_owned()
+    } else if ty == Scalar::dynamic() {
+        "::core::default::Default::default()".to_owned()
     } else {
         "::core::option::Option::None".to_owned()
     }

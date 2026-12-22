@@ -1565,7 +1565,7 @@ impl<'m> Emitter<'m> {
                 // JavaScript returns `undefined` when control reaches the end of the body.
                 let void = *result == Scalar::Void || *result == Scalar::unit();
                 let falls_through = !void && !self.leaves(body);
-                if falls_through && result.defined().is_none() {
+                if falls_through && result.defined().is_none() && *result != Scalar::dynamic() {
                     return invalid(format!("missing guaranteed return in function {name}"));
                 }
                 let mut signature = Vec::with_capacity(params.len());
@@ -1802,12 +1802,13 @@ impl<'m> Emitter<'m> {
                     }
                 } else if falls_through {
                     self.statements(body, &mut scope, *result, 1, Loop::Outside)?;
+                    let value = fallen_off(*result);
                     let none = if self.current_fallible.get() {
-                        "::core::result::Result::Ok(::core::option::Option::None)"
+                        format!("::core::result::Result::Ok({value})")
                     } else {
-                        "::core::option::Option::None"
+                        value.to_owned()
                     };
-                    self.line(1, none);
+                    self.line(1, &none);
                 } else if returns_in_tail(body) {
                     self.tail(body, &mut scope, *result, 1)?;
                 } else {
@@ -4894,7 +4895,7 @@ impl<'m> Emitter<'m> {
         self.check_type(ty, &mut Vec::new())?;
         let void = result == Scalar::Void || result == Scalar::unit();
         let falls_through = !void && !self.leaves(body);
-        if falls_through && result.defined().is_none() {
+        if falls_through && result.defined().is_none() && result != Scalar::dynamic() {
             return invalid("missing guaranteed return in a closure");
         }
         let used = crate::effects::used_names(body);
@@ -4963,14 +4964,13 @@ impl<'m> Emitter<'m> {
                 }
             } else if falls_through {
                 self.statements(body, &mut inner, result, 1, Loop::Outside)?;
-                self.line(
-                    1,
-                    if fallible {
-                        "::core::result::Result::Ok(::core::option::Option::None)"
-                    } else {
-                        "::core::option::Option::None"
-                    },
-                );
+                let value = fallen_off(result);
+                let none = if fallible {
+                    format!("::core::result::Result::Ok({value})")
+                } else {
+                    value.to_owned()
+                };
+                self.line(1, &none);
             } else if returns_in_tail(body) {
                 self.tail(body, &mut inner, result, 1)?;
             } else {
@@ -13564,6 +13564,15 @@ fn read_only(value: &Expr) -> bool {
         Expr::Variable { .. } => true,
         Expr::Field { input, .. } => read_only(input),
         _ => false,
+    }
+}
+
+/// What a body returning an optional or dynamic value gives where control reaches its end.
+fn fallen_off(result: Scalar) -> &'static str {
+    if result == Scalar::dynamic() {
+        "::core::default::Default::default()"
+    } else {
+        "::core::option::Option::None"
     }
 }
 

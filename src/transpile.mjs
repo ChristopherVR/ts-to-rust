@@ -28,6 +28,7 @@ import { rewriteBindings } from './binding-rewrite.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
+import { createDictLogical } from './dict-logical.mjs';
 import { rewriteStaticThis } from './static-this.mjs';
 import { rewriteComputedMembers } from './computed-members.mjs';
 import { mentionsThisField, placeholderFunction, thisArrow } from './constructor-closures.mjs';
@@ -38,7 +39,7 @@ import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './ge
 import { createDynamic, DYN } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
 import { createKeyedUpdates } from './keyed-updates.mjs';
-import { readsBack } from './reads-back.mjs';
+import { readsBack as readsBackAssigned } from './reads-back.mjs';
 import { unionShape } from './json-shapes.mjs';
 import { collectionKeyType } from './collection-keys.mjs';
 import { recordCycle } from './json-records.mjs';
@@ -950,8 +951,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     shorthandValue: (property, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property));
       if (!local) fail(property, 'a shorthand property of a host API argument must name a local');
-      return { type: local.type, ir: local.cell ? { kind: 'cellget', cell: { kind: 'variable', name: local.name } }
-        : { kind: 'variable', name: local.name } };
+      return { type: local.type, ir: localRead(local) };
     } });
   // Views of ArrayBuffers that typed arrays of several kinds share (src/buffer-views.mjs).
   const views = createBufferViews({ ts, checker, fail, viewKinds, isDefaultLibrary,
@@ -970,8 +970,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     shorthandValue: (property, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property));
       if (!local) fail(property, 'a shorthand property must name a local');
-      return { type: local.type, ir: local.cell ? { kind: 'cellget', cell: { kind: 'variable', name: local.name } }
-        : { kind: 'variable', name: local.name } };
+      return { type: local.type, ir: localRead(local) };
     },
     nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf,
     boxRecords: (value, node) => boxRecords(value, node) });
@@ -1205,6 +1204,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return found;
   };
   const promises = createPromiseLowering({
+    sourceFiles: () => [...modules.keys()], isCollection: type => isCollection(type),
     classMembers,
     boxCopy: (value, type, node) => boxCopy(value, type, node), dynamicPrimitive: type => dynamic.unboxable(type),
     ownedType, notePrimitiveReason, optionalOf,
@@ -1317,6 +1317,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     failShared: (node, kind, message) => failShared(node, kind, message),
     valueType: type => valueType(type), coerce: (value, target, node) => coerce(value, target, node),
     owned: (value, node) => owned(value, node), returned: (value, node) => returned(value, node),
+    settleLogical: (node, locals) => settleLogical(node, locals),
     expression: (node, locals) => expression(node, locals), lowerList: (list, locals, result) => lowerList(list, locals, result),
     updateIr: (node, locals) => updateIr(node, locals), bindLocal: (node, value, locals) => bindLocal(node, value, locals),
     typeAt: node => typeAt(node), stripParens: node => stripParens(node), referenced: node => referenced(node),
@@ -1356,7 +1357,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     sharedHandle: type => Boolean(sharedCollectionOf(definedOf(type) ?? type)),
     readsLive: loop => Boolean(liveLoops.get(loop)),
     sharedItems: type => sharedCollectionOf(type)?.items.type,
+    // A shared collection's handle itself, where an expression would read its items.
+    handle: (node, locals) => lowerExpression(node, locals),
     isComposite: type => isCollection(type) || Boolean(recordOf(type)),
+    sharedRecord: type => Boolean(sharedRecordOf(definedOf(type) ?? type)),
     valueType: type => valueType(type), ownedType: type => ownedType(type),
     coerce: (value, target, node) => coerce(value, target, node), owned: (value, node) => owned(value, node),
     expression: (node, locals) => expression(node, locals), lowerList: (list, locals, result) => lowerList(list, locals, result),
@@ -4249,7 +4253,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!ts.isFunctionLike(child)) ts.forEachChild(child, scan);
       })(context);
       const consumed = ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node
-        && ['length', 'size'].includes(node.parent.name.text);
+        && ['length', 'size'].includes(node.parent.name.text)
+        // `await (dict[key] ??= load())` reads one entry, before it awaits (src/dict-logical.mjs).
+        || ts.isElementAccessExpression(node.parent) && node.parent.expression === node && ts.isBinaryExpression(node.parent.parent)
+          && node.parent.parent.left === node.parent && LOGICAL_ASSIGNMENTS.has(node.parent.parent.operatorToken.kind);
       if (awaits && !consumed) {
         failShared(node, shareableKind(binding.type), `reading module state ${binding.key} copies it, but the surrounding statement awaits, and other code may change it meanwhile (JavaScript would share it); read it in a separate statement`);
       }
@@ -8193,12 +8200,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (chained) return chained;
     }
     if (settledLogical.has(node) && ts.isIdentifier(stripParens(node.left))) {
-      // `(x ??= v)` of module state whose statements already ran: the state, now set.
-      const binding = symbols.get(targetSymbol(stripParens(node.left)));
-      const read = stateRead(stripParens(node.left), binding);
+      // `(x ??= v)` of a local or module state whose statements already ran: it is set now.
+      const local = locals.get(checker.getSymbolAtLocation(stripParens(node.left)));
+      const read = local ? { type: local.type, ir: localRead(local) }
+        : stateRead(stripParens(node.left), symbols.get(targetSymbol(stripParens(node.left))));
+      // `&&=` of an empty value keeps it, whatever the checker's type of the assignment says.
+      if (node.operatorToken.kind === K.AmpersandAmpersandEqualsToken) return read;
       if (nullishOf(read.type)) return { type: nullishOf(read.type), ir: { kind: 'unwrap', value: { kind: 'unwrap', value: read.ir } } };
       return definedOf(read.type) ? { type: definedOf(read.type), ir: { kind: 'unwrap', value: read.ir } } : read;
     }
+    if (settledLogical.has(node) && dictLogical.handles(node, locals)) return dictLogical.value(node, locals);
     if (settledLogical.has(node) && ts.isElementAccessExpression(stripParens(node.left))) {
       // `(arr[i] ??= v)` whose statements already ran: the element, now set.
       const read = expression(stripParens(node.left), locals);
@@ -8668,8 +8679,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               let read;
               if (local) {
                 const narrowed = definedOf(local.type) && !mayBeEmpty(checker.getTypeAtLocation(property.name))
-                  ? { type: definedOf(local.type), ir: { kind: 'unwrap', value: { kind: 'variable', name: local.name } } }
-                  : { type: local.type, ir: { kind: 'variable', name: local.name } };
+                  ? { type: definedOf(local.type), ir: { kind: 'unwrap', value: localRead(local) } }
+                  : { type: local.type, ir: localRead(local) };
                 read = owned(narrowed, property.name, symbol);
               } else if (binding?.state) read = owned(stateRead(property.name, binding), property.name);
               else if (binding?.data) {
@@ -8760,8 +8771,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             fail(property, 'shorthand property must name a local binding, a module function or module data');
           }
           const narrowed = definedOf(local.type) && !mayBeEmpty(checker.getTypeAtLocation(property.name))
-            ? { type: definedOf(local.type), ir: { kind: 'unwrap', value: { kind: 'variable', name: local.name } } }
-            : { type: local.type, ir: { kind: 'variable', name: local.name } };
+            ? { type: definedOf(local.type), ir: { kind: 'unwrap', value: localRead(local) } }
+            : { type: local.type, ir: localRead(local) };
           return { value: owned(narrowed, property.name, symbol), pure: true };
         }
         return { value: owned(expression(property.initializer, locals), property.initializer), pure: isPure(property.initializer) };
@@ -9081,6 +9092,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           })(currentFunction);
           return empty;
         };
+        // A union cell is read narrowed where its use needs one member, as a field is (reads
+        // the program observes take the declared type: src/stale-narrowing.mjs).
+        if (local.cell && ts.isIdentifier(node) && unionAt(local.type) && !nullishOf(local.type)) return narrowUnion(read, node);
         if (local.cell && (!definedOf(local.type) || !symbol.valueDeclaration
             || (reboundByClosure.has(symbol) || ts.getContainingFunction(node) !== ts.getContainingFunction(symbol.valueDeclaration))
               && assignedEmpty())) return read;
@@ -9227,7 +9241,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: local.type, ir: { kind: 'assignvalue', name: local.name, value, cell: !!local.cell } };
       }
     }
-    const logicalValue = logicalFieldValue(node, locals);
+    const logicalValue = logicalFieldValue(node, locals) ?? logicalBindingValue(node, locals);
     if (logicalValue) return logicalValue;
     const updated = accessorValue(node, locals);
     if (updated) return updated;
@@ -11131,7 +11145,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: DYN, ir: { kind: 'dyn', op: 'box', args: [held], shape, ...(shape.null ? { null: true } : {}) } };
     }
     if (elementOf(value.type)) value = owned(value, node);
-    else if (value.ir.kind === 'variable') movedRecord(bare, node, table);
+    else if (value.ir.kind === 'variable') {
+      if (!value.moved) movedRecord(bare, node, table);
+    }
     else if (!ts.isObjectLiteralExpression(bare) && !ts.isCallExpression(bare) && !ts.isNewExpression(bare)) {
       fail(node, 'a record read from another value cannot become a dynamically typed value (JavaScript would share the object); copy it into a new object literal');
     }
@@ -14020,13 +14036,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return recordLiteral(target, fields, key => recordFields(target).find(field => field.name === key)?.hidden ? FALSE : TRUE);
   }
 
+  // Reads a local: through its cell when closures share it.
+  function localRead(local) {
+    const variable = { kind: 'variable', name: local.name };
+    return local.cell ? { kind: 'cellget', cell: variable } : variable;
+  }
+
   // Types a shared cell can hold: read by copying, written whole.
   function cellable(type) {
     if (type === 'error') return true;
     const inner = definedOf(type) ?? nullishOf(type) ?? type;
     // A record is an immutable value: reading the cell's copy is exact. So are the other
-    // primitives, errors and the values that are handles.
-    return ['f64', 'text', 'bool', 'bigint', 'symbol', 'error', 'date', 'regexp'].includes(inner)
+    // primitives, errors, the values that are handles (dynamic ones included) and unions of
+    // these.
+    return ['f64', 'text', 'bool', 'bigint', 'symbol', 'error', 'date', 'regexp', DYN].includes(inner)
+      || Boolean(unionOf(inner)?.every(cellable))
       || Boolean(classOf(inner)) || Boolean(funcOf(inner)) || Boolean(promisedOf(inner))
       || Boolean(sharedRecordOf(inner)) || Boolean(recordOf(inner));
   }
@@ -14715,7 +14739,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       } else if (result === 'void') {
         body = updateIr(fnNode.body, scope);
       } else {
-        body = [{ kind: 'return', value: coerce(returned(expression(fnNode.body, scope), fnNode.body), result, fnNode.body) }];
+        const settled = settleLogical(fnNode.body, scope);
+        body = [...settled, { kind: 'return', value: coerce(returned(expression(fnNode.body, scope), fnNode.body), result, fnNode.body) }];
       }
       body.unshift(...prologueValues, ...prologue);
     } finally {
@@ -19535,7 +19560,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (host) return { type: 'bool', ir: (host === literal.text) === equality.get(node.operatorToken.kind) ? TRUE : FALSE };
     const symbol = ts.isIdentifier(subject) && checker.getSymbolAtLocation(subject);
     const local = symbol && locals.get(symbol);
-    const value = local ? { type: local.type, ir: { kind: 'variable', name: local.name } } : expression(subject, locals);
+    const value = local ? { type: local.type, ir: localRead(local) } : expression(subject, locals);
     if (value.thenTags) return { type: 'bool', ir: promises.getterTypeof(value, subject,
       kind => (kind === literal.text) === equality.get(node.operatorToken.kind) ? TRUE : FALSE) };
     if (value.type === DYN) return dynamic.typeofTest(value, literal.text, equality.get(node.operatorToken.kind));
@@ -26072,6 +26097,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const settledLogical = new Set();
   const readBackContext = { checker, isLibrary: isDefaultLibrary,
     files: program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) };
+  const dictLogical = createDictLogical({ checker, fail, stripParens, q, isPure: node => isPure(node), dictOf, definedOf, optionalOf,
+    expression: (node, locals) => expression(node, locals), coerce: (value, target, node) => coerce(value, target, node),
+    owned: (value, node) => owned(value, node), valueType: type => valueType(type), chainValues,
+    memberAt: node => memberAt(node, true), fieldTarget: (node, member, locals) => fieldTarget(node, member, locals),
+    ctorFieldLocal: (receiver, member) => ctorFieldLocal(receiver, member),
+    logicalCondition: (op, read, node) => logicalCondition(op, read, node), constantOf: ir => constantOf(ir),
+    stateBinding: node => {
+      const binding = symbols.get(targetSymbol(node));
+      if (!binding?.state) return undefined;
+      usedData.add(binding);
+      return binding;
+    } });
   function logicalCondition(op, read, node) {
     if (op === K.QuestionQuestionEqualsToken) {
       if (nullishOf(read.type)) return { kind: 'nullish', op: 'isempty', value: read.ir };
@@ -26146,6 +26183,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
     }
+    const entry = dictLogical.statements(node, locals);
+    if (entry) return { statements: entry, node };
     if (!ts.isPropertyAccessExpression(left) || q(left) || !isPure(left.expression)) return undefined;
     const member = memberAt(left);
     if (member?.kind === 'accessor') {
@@ -26191,14 +26230,55 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     fail(node, 'a logical assignment of this field as a value is unsupported; assign it in a statement first');
   }
 
+  // `x ??= v` (`||=`, `&&=`) of a local or module state as a value (`return (pending ??= load())`):
+  // the value read, or the one assigned.
+  function logicalBindingValue(node, locals) {
+    const op = ts.isBinaryExpression(node) && node.operatorToken.kind;
+    if (![K.QuestionQuestionEqualsToken, K.BarBarEqualsToken, K.AmpersandAmpersandEqualsToken].includes(op)
+        || settledLogical.has(node)) return undefined;
+    const left = stripParens(node.left);
+    if (!ts.isIdentifier(left)) return undefined;
+    const local = locals.get(checker.getSymbolAtLocation(left));
+    const state = !local && symbols.get(targetSymbol(left));
+    let type, read, assign;
+    if (local && (local.mutable || local.cell) && !local.viewOf) {
+      type = local.type;
+      read = localRead(local);
+      assign = value => ({ kind: 'assignvalue', name: local.name, value, cell: !!local.cell });
+    } else if (state?.state) {
+      usedData.add(state);
+      const target = { kind: 'static', name: state.irName };
+      type = state.type;
+      read = { kind: 'load', target };
+      assign = value => ({ kind: 'mutate', target, op: 'setfield', args: [value] });
+    } else return undefined;
+    // A collection's value is the object itself, which a copy would not be.
+    if (hasFn(type) || isCollection(definedOf(type) ?? nullishOf(type) ?? type)) return undefined;
+    // (`&&=` can keep an `undefined` the checker's type of the assignment leaves out.)
+    const result = op === K.AmpersandAmpersandEqualsToken ? type : valueType(checker.getTypeAtLocation(node));
+    const view = ir => {
+      if (result === type) return ir;
+      if (definedOf(type) === result) return { kind: 'unwrap', value: ir };
+      if (nullishOf(type) === result) return { kind: 'unwrap', value: { kind: 'unwrap', value: ir } };
+      fail(node, 'this logical assignment used as a value is unsupported; assign in a statement first');
+    };
+    const test = logicalCondition(op, { type, ir: read }, left);
+    if (constantOf(test) === false) return { type: result, ir: view(read) };
+    const assigned = view(assign(coerce(owned(expression(node.right, locals), node.right), type, node.right)));
+    return { type: result, ir: constantOf(test) === true ? assigned : { kind: 'conditional', test, yes: assigned, no: view(read) } };
+  }
+
   // The statements of every settled `??=` an expression starts from (`(o.f ??= v)[k]`).
   function settleLogical(node, locals) {
-    const assignment = stripParens(node);
+    // (`await (x ??= v)` evaluates the assignment first.)
+    let inner = node;
+    while (ts.isParenthesizedExpression(inner) || ts.isAwaitExpression(inner)) inner = inner.expression;
     // (An assignment that may write another place than a second read of its target reads is not
-    // settled: a field's is then an expression of its own, and others fail.)
-    if (ts.isBinaryExpression(assignment) && LOGICAL_ASSIGNMENTS.has(assignment.operatorToken.kind)
-        && !readsBack(readBackContext, stripParens(assignment.left), assignment.right)) return [];
-    const found = logicalAssignment(node, locals);
+    // settled: a field's is then an expression of its own, and others fail. A dictionary key
+    // that runs code is read once, into a local.)
+    if (ts.isBinaryExpression(inner) && LOGICAL_ASSIGNMENTS.has(inner.operatorToken.kind)
+        && !readsBackAssigned(readBackContext, stripParens(inner.left), inner.right, key => !isPure(key))) return [];
+    const found = logicalAssignment(inner, locals);
     if (!found) return [];
     settledLogical.add(found.node);
     return found.statements;
@@ -28594,7 +28674,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       && ['join', 'slice', 'subarray', 'indexOf', 'lastIndexOf', 'includes', 'at'].includes(parent.name.text)
       && ts.isCallExpression(parent.parent) && parent.parent.expression === parent ? parent.parent.arguments
       : ts.isElementAccessExpression(parent) && parent.expression === read && !(ts.isBinaryExpression(parent.parent)
-        && ts.isAssignmentOperator(parent.parent.operatorToken.kind) && parent.parent.left === parent)
+        && ts.isAssignmentOperator(parent.parent.operatorToken.kind) && parent.parent.left === parent
+        // (A logical assignment reads a dictionary entry before its value runs: src/dict-logical.mjs.)
+        && !(dictOf(member.type) && LOGICAL_ASSIGNMENTS.has(parent.parent.operatorToken.kind)))
         && !ts.isDeleteExpression(parent.parent) && !ts.isPrefixUnaryExpression(parent.parent) && !ts.isPostfixUnaryExpression(parent.parent)
         ? [parent.argumentExpression]
         : undefined;
@@ -29477,7 +29559,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const symbol = checker.getSymbolAtLocation(field.paramProperty.name);
         const local = locals.get(symbol);
         if (!local) fail(field.paramProperty, 'unresolved parameter property');
-        const value = owned({ type: local.type, ir: { kind: 'variable', name: local.name } }, field.paramProperty.name, symbol);
+        const value = owned({ type: local.type, ir: localRead(local) }, field.paramProperty.name, symbol);
         assign(field, coerce(value, field.type, field.paramProperty));
       }
     } finally {

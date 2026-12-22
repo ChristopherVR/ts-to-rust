@@ -13,7 +13,6 @@ import { evaluatedTextsOf, setEvaluatedTexts } from './const-eval.mjs';
 import { projectModules } from './class-rewrite.mjs';
 import { mapPosition } from './js-emit.mjs';
 import { setRewrittenOrigin } from './js-lane.mjs';
-import { readsBack } from './reads-back.mjs';
 import { applyEdits } from './source-edits.mjs';
 
 const K = ts.SyntaxKind;
@@ -243,7 +242,7 @@ function collect(files, checker, fail, vars, program) {
       do name = `${base}${count++}`; while (file.identifiers?.has(name));
       return name;
     };
-    const context = { file, checker, fail, fresh, list, text: node => node.getText(file), claimed: [], files,
+    const context = { file, checker, fail, fresh, list, text: node => node.getText(file), claimed: [],
       isLibrary: source => program.isSourceFileDefaultLibrary(source) };
     if (vars) {
       hoistVars(context, vars, places);
@@ -282,67 +281,10 @@ function rewriteNode(context, node) {
     return false;
   }
   if (symbolUpdate(context, node)) return true;
-  if (logicalValue(context, node)) return true;
   if (caughtPattern(context, node)) return true;
   if (constructorReturn(context, node)) return true;
   if (thisArgCallback(context, node)) return true;
   return false;
-}
-
-// ---- Logical assignments used as values ----------------------------------------------------------
-
-// `(groups[key] ??= []).push(x)`, `const list = (cache.list ||= [])` and
-// `return (memo[n] ??= []);`: the assignment as a statement of its own, then what reads it. The
-// target must be read without running code, and the value must not make it name another place.
-function logicalValue(context, node) {
-  const { checker, file, text, list } = context;
-  const logical = expression => {
-    const inner = strip(expression);
-    return ts.isBinaryExpression(inner) && (inner.operatorToken.kind === K.QuestionQuestionEqualsToken
-      || inner.operatorToken.kind === K.BarBarEqualsToken) && runsNoCode(strip(inner.left), checker)
-      && readsBack(context, strip(inner.left), inner.right) ? inner : undefined;
-  };
-  let value;
-  let found;
-  let block = false;
-  if (ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
-      && ts.isPropertyAccessExpression(node.expression.expression) && !node.expression.expression.questionDotToken) {
-    value = node.expression.expression.expression;
-    found = ts.isParenthesizedExpression(value) && logical(value);
-    block = true;
-  } else if (ts.isReturnStatement(node) && node.expression) {
-    value = node.expression;
-    found = logical(value);
-    block = true;
-  } else if (ts.isVariableStatement(node) && node.declarationList.declarations.length === 1
-      && ts.isIdentifier(node.declarationList.declarations[0].name) && node.declarationList.declarations[0].initializer
-      && (ts.isBlock(node.parent) || ts.isSourceFile(node.parent) === false && ts.isCaseOrDefaultClause(node.parent))) {
-    value = node.declarationList.declarations[0].initializer;
-    found = logical(value);
-  }
-  if (!found) return false;
-  // (The added statement declares nothing, so a list of statements takes it as it is.)
-  if (statementPlace(node)) block = false;
-  const start = node.getStart(file);
-  const target = text(strip(found.left));
-  list.push({ start, end: start, text: `${block ? '{ ' : ''}${target} ${ts.tokenToString(found.operatorToken.kind)} ${text(found.right)}; ` });
-  list.push({ start: value.getStart(file), end: value.end, text: `${target}!` });
-  if (block) list.push({ start: node.end, end: node.end, text: ' }' });
-  return true;
-}
-
-// Whether reading a name, a property or an element runs no code: no accessor on the way, and
-// an index that is itself such a read or a literal.
-function runsNoCode(node, checker) {
-  node = strip(node);
-  if (ts.isIdentifier(node) || node.kind === K.ThisKeyword || ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return true;
-  if (ts.isNonNullExpression(node)) return runsNoCode(node.expression, checker);
-  if (ts.isElementAccessExpression(node)) {
-    return !node.questionDotToken && runsNoCode(node.expression, checker) && runsNoCode(node.argumentExpression, checker);
-  }
-  if (!ts.isPropertyAccessExpression(node) || node.questionDotToken) return false;
-  const property = checker.getSymbolAtLocation(node.name);
-  return !(property?.flags & ts.SymbolFlags.Accessor) && runsNoCode(node.expression, checker);
 }
 
 // ---- Returns in constructors ---------------------------------------------------------------------

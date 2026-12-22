@@ -103,6 +103,39 @@ export function createGeneratorLowering(ctx) {
     return ctx.optionalOf(owned);
   }
 
+  // `TNext` as TypeScript gives it when it is not declared: any value may be sent.
+  const anySent = type => Boolean(type && type.flags & (F.Any | F.Unknown));
+
+  // Whether the program sends or receives a value through a generator typed that way; its
+  // generators are then sent dynamic values.
+  let sending;
+  function dynamicSent() {
+    if (sending !== undefined) return sending;
+    sending = false;
+    const untyped = fn => {
+      const signature = fn && checker.getSignatureFromDeclaration(fn);
+      const type = signature && checker.getReturnTypeOfSignature(signature);
+      return Boolean(type && libraryNamed(type, new Set(['Generator', 'AsyncGenerator'])))
+        && anySent(checker.getTypeArguments(type)?.[2]);
+    };
+    for (const file of ctx.sourceFiles()) {
+      (function scan(node) {
+        if (sending) return;
+        if (ts.isYieldExpression(node) && !node.asteriskToken) {
+          let used = node;
+          while (ts.isParenthesizedExpression(used.parent)) used = used.parent;
+          if (!ts.isExpressionStatement(used.parent) && untyped(enclosingGenerator(node))) sending = true;
+        } else if (ts.isCallExpression(node) && node.arguments.length && ts.isPropertyAccessExpression(node.expression)
+            && node.expression.name.text === 'next') {
+          const type = checker.getTypeAtLocation(node.expression.expression);
+          if (libraryNamed(type, new Set(['Generator', 'AsyncGenerator'])) && anySent(checker.getTypeArguments(type)?.[2])) sending = true;
+        }
+        ts.forEachChild(node, scan);
+      })(file);
+    }
+    return sending;
+  }
+
   // The result type of `next()`: the value or `undefined` (`optional<T>`) when the iterator
   // returns nothing and its values are defined, else an iterator result (`step<T;R>`).
   function resultType(yields, returns) {
@@ -119,7 +152,8 @@ export function createGeneratorLowering(ctx) {
       if (!value) return '';
       const yields = iteratorOf(ctx.ownedType(value)) && ctx.ownedType(value);
       const returns = completionType(returned, 'void');
-      const next = completionType(sent, 'unit');
+      const next = libraryNamed(type, new Set(['Generator', 'AsyncGenerator'])) && anySent(sent) && dynamicSent()
+        ? 'dyn' : completionType(sent, 'unit');
       if (!yields || !returns || !next || isAsync && yields.includes('promise<')) return '';
       return generatorType({ yields, returns, sent: next, async: isAsync });
     }
@@ -338,6 +372,63 @@ export function createGeneratorLowering(ctx) {
     return known;
   }
 
+  // Whether the value sent to a generator is one of a wider union the delegate is sent.
+  function widens(from, to) {
+    // Any value: the delegate has an undeclared `TNext`.
+    if (to === 'dyn') {
+      const value = ctx.definedOf(from) ?? from;
+      return (ctx.unionAt(value)?.members ?? [value]).every(member => ['f64', 'text', 'bool', 'unit', 'dyn'].includes(member));
+    }
+    const [value, wider] = [ctx.definedOf(from), ctx.definedOf(to)];
+    const members = wider && ctx.unionAt(wider)?.members;
+    return Boolean(value && members) && (ctx.unionAt(value)?.members ?? [value]).every(member => members.includes(member));
+  }
+
+  // Whether `yield* expression` delegates to a generator that a `return(value)` passes through
+  // unchanged: a call of a generator function (every method of that name) with no `return` or
+  // `yield` inside a `finally` block, delegating only to such calls, arrays and strings.
+  const passing = new Map();
+  function passesReturn(expression) {
+    const node = ctx.stripParens(expression);
+    const type = checker.getTypeAtLocation(node);
+    if (checker.isArrayType(type) || checker.isTupleType(type) || type.flags & F.StringLike) return true;
+    if (!ts.isCallExpression(node)) return false;
+    const declaration = checker.getResolvedSignature(node)?.declaration;
+    if (!declaration?.asteriskToken || !declaration.body) return false;
+    if (!ts.isMethodDeclaration(declaration)) return passesThrough(declaration);
+    // An override could be the method called.
+    const name = declaration.name.getText();
+    return ctx.sourceFiles().every(file => {
+      let all = true;
+      (function scan(child) {
+        if (!all) return;
+        if ((ts.isMethodDeclaration(child) || ts.isPropertyAssignment(child) || ts.isPropertyDeclaration(child))
+            && child.name.getText() === name && !(ts.isMethodDeclaration(child) && child.asteriskToken
+              && (!child.body || passesThrough(child)))) all = false;
+        else ts.forEachChild(child, scan);
+      })(file);
+      return all;
+    });
+  }
+  function passesThrough(fn) {
+    if (passing.has(fn)) return passing.get(fn);
+    // A recursive delegation passes a return on if the rest of the body does.
+    passing.set(fn, true);
+    let passes = true;
+    (function scan(node, cleaning) {
+      if (!passes || ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+      if (cleaning && (ts.isReturnStatement(node) || ts.isYieldExpression(node))) passes = false;
+      else if (ts.isYieldExpression(node) && node.asteriskToken && !passesReturn(node.expression)) passes = false;
+      else if (ts.isTryStatement(node)) {
+        scan(node.tryBlock, cleaning);
+        if (node.catchClause) scan(node.catchClause, cleaning);
+        if (node.finallyBlock) scan(node.finallyBlock, true);
+      } else ts.forEachChild(node, child => scan(child, cleaning));
+    })(fn.body, false);
+    passing.set(fn, passes);
+    return passes;
+  }
+
   // The iterator (or array) a `yield*` delegates to.
   function delegated(node, locals) {
     const { yields, returns, sent, async } = bodyType(node);
@@ -367,10 +458,11 @@ export function createGeneratorLowering(ctx) {
     if (!inner || inner.async !== async || inner.yields !== yields) {
       fail(node.expression, `yield* needs an iterator or array of ${yields}, got ${input.type}`);
     }
-    if (returns !== 'void' && inner.returns !== 'void' && inner.returns !== returns) {
-      fail(node.expression, `yield* of an iterator returning ${inner.returns} in a generator returning ${returns} is unsupported`);
+    // `return(value)` passes through the delegate, and `value` has this generator's type.
+    if (returns !== 'void' && inner.returns !== 'void' && inner.returns !== returns && !passesReturn(node.expression)) {
+      fail(node.expression, `yield* of an iterator returning ${inner.returns} in a generator returning ${returns} needs a call of a generator function that cannot override or suspend a return() (no return or yield in a finally block)`);
     }
-    if (inner.sent !== 'unit' && sent !== 'unit' && inner.sent !== sent) {
+    if (inner.sent !== 'unit' && sent !== 'unit' && inner.sent !== sent && !widens(sent, inner.sent)) {
       fail(node.expression, `yield* of an iterator sent ${inner.sent} in a generator sent ${sent} is unsupported`);
     }
     return input;
@@ -529,7 +621,8 @@ export function createGeneratorLowering(ctx) {
   // it must not change while the iterator is alive. `what` names the copying operation.
   function checkCopied(node, what) {
     const type = ctx.valueType(ctx.typeAt(node));
-    if (!type || !(ctx.isComposite(type) || type === 'bytes' || type === 'dataview')) return;
+    // (A record whose fields change is one object, held by a handle: a copy of it is it.)
+    if (!type || !(ctx.isComposite(type) || type === 'bytes' || type === 'dataview') || ctx.sharedRecord(type)) return;
     let base = ctx.stripParens(node);
     while (ts.isNonNullExpression(base) || ts.isAsExpression(base) || ts.isSatisfiesExpression(base)) base = ctx.stripParens(base.expression);
     if (ts.isPropertyAccessExpression(base) || ts.isElementAccessExpression(base)) {
@@ -545,9 +638,15 @@ export function createGeneratorLowering(ctx) {
       if (ctx.dataRoot(base)) return;
       fail(node, `${what} keeps a copy of this value, which JavaScript would share; pass a copy (for example [...x])`);
     }
-    if (changes(symbol, { type })) fail(node, `${what} keeps a copy of ${base.text}, which changes later; pass a copy (for example [...x])`);
+    // As a shared handle the collection is the caller's own, as JavaScript passes it.
+    const refuse = message => {
+      const kind = ctx.shareableKind(type);
+      if (kind) ctx.failShared(node, kind, message);
+      fail(node, message);
+    };
+    if (changes(symbol, { type })) refuse(`${what} keeps a copy of ${base.text}, which changes later; pass a copy (for example [...x])`);
     if (ts.isParameter(declaration) && declaration.parent === fn && mayOutlive(fn)) {
-      fail(node, `${what} keeps a copy of the parameter ${base.text}, which its caller may still change; pass a copy (for example [...x])`);
+      refuse(`${what} keeps a copy of the parameter ${base.text}, which its caller may still change; pass a copy (for example [...x])`);
     }
   }
 
@@ -671,6 +770,14 @@ export function createGeneratorLowering(ctx) {
     if (ctx.elementOf(value.type) === yields) {
       checkCopied(node, 'an iterator over an array');
       return repeated(value.type, value.ir);
+    }
+    // A shared array: each iteration reads it live, as JavaScript's array iterator does.
+    if (ctx.elementOf(ctx.sharedItems(value.type) ?? '') === yields) {
+      const name = `__tsr_source${loops++}`;
+      const made = sharedArrayIterator({ type: value.type, ir: { kind: 'variable', name } });
+      if (yieldedOf(made.type) === yields) {
+        return { kind: 'geniterable', name, type: value.type, value: value.ir, make: made.ir };
+      }
     }
     if (yieldedOf(value.type) === yields && value.type !== target) return { kind: 'generase', input: value.ir };
     return undefined;
@@ -1180,6 +1287,10 @@ export function createGeneratorLowering(ctx) {
     let array;
     if (ctx.collectionType(callee.expression)) {
       array = ctx.iterableArray(node, locals);
+    } else if (method === 'values' && ctx.elementOf(ctx.sharedItems(receiver) ?? '')) {
+      // A shared array's `values()` reads it live, as JavaScript's iterator does.
+      const live = sharedArrayIterator(ctx.handle(callee.expression, locals));
+      return yieldedOf(live.type) ? live : undefined;
     } else if (ctx.elementOf(receiver)) {
       const input = ctx.expression(callee.expression, locals);
       array = method === 'values' ? input

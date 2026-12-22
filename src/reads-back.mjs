@@ -14,13 +14,13 @@ const strip = node => {
 
 // Whether reading `target` after `target ??= right` gives the value of the assignment: `right`
 // does not change what the target's path goes through (`memo` and `k` of `memo[k]`), and the
-// place keeps values as they are (an element of a typed array converts them).
-export function readsBack(context, target, right) {
+// place keeps values as they are (an element of a typed array converts them). `held(key)`: the key is read only once.
+export function readsBack(context, target, right, held = () => false) {
   const { checker } = context;
   while (ts.isNonNullExpression(target) || ts.isParenthesizedExpression(target)) target = target.expression;
   if (ts.isIdentifier(target) || quiet(context, right)) return !convertsElements(target, checker);
   return !convertsElements(target, checker) && fixed(target.expression)
-    && (!ts.isElementAccessExpression(target) || fixed(target.argumentExpression));
+    && (!ts.isElementAccessExpression(target) || held(target.argumentExpression) || fixed(target.argumentExpression));
   function fixed(node) {
     while (ts.isNonNullExpression(node) || ts.isParenthesizedExpression(node)) node = node.expression;
     if (node.kind === K.ThisKeyword || ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return true;

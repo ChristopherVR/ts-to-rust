@@ -2,6 +2,7 @@
 // `T | void` (`load().catch(() => {})`) whose value is read or stored.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { compareAwaited } from './support/compare.mjs';
 import { matchesNode, workspace } from './support/host.mjs';
 
 function rejected(t, source, message) {
@@ -209,4 +210,34 @@ export async function f(): Promise<string> { const a: I = new A(); return String
   rejected(t, LOADS + `
 async function run(cb?: () => void): Promise<string> { return String(await load(true).catch(() => cb?.())); }
 export async function f(): Promise<string> { return await run(() => 5); }`, /unsupported optional chain result/u);
+});
+
+// A dynamic value is data, so awaiting one gives it after a job; a body typed to return
+// `unknown` returns `undefined` where control reaches its end.
+test('awaiting a dynamic value matches Node', async t => {
+  await compareAwaited(t, `
+function parse(s: string): unknown { return JSON.parse(s); }
+export async function values(): Promise<string> {
+  let out = '';
+  Promise.resolve().then(() => { out += '1'; }).then(() => { out += '2'; }).then(() => { out += '3'; });
+  const a: unknown = await parse('[1,2]');
+  out += 'a' + JSON.stringify(a);
+  const b: unknown = await parse('{"then":1}');
+  out += 'b' + JSON.stringify(b);
+  const c: unknown = 5;
+  await c;
+  out += 'c' + String(await c);
+  return out;
+}
+async function measure(task: () => unknown): Promise<string> {
+  const r = await task();
+  return 'done:' + String(r);
+}
+export async function tasks(): Promise<string> {
+  let log = '';
+  const b = await measure(() => { log += 'y'; });
+  const c = await measure(() => 4);
+  return b + c + log;
+}
+`, ['values', 'tasks']);
 });

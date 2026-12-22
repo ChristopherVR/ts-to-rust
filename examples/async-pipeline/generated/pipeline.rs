@@ -3303,6 +3303,26 @@ pub mod __tsr_async {
         }
     }
 
+    impl<T: Clone + Send + 'static> Promise<T> {
+        /// `seen_as` where `map` makes an object: it is called once, and each reaction sees
+        /// the same value.
+        pub fn seen_once_as<V: Clone + Send + 'static>(
+            promise: Promise<V>,
+            map: impl Fn(V) -> Result<T, Error> + Send + Sync + 'static,
+        ) -> Self {
+            let made: Mutex<Option<T>> = Mutex::new(None);
+            Self::seen_as(promise, move |value| {
+                let mut made = lock(&made);
+                if let Some(value) = &*made {
+                    return Ok(value.clone());
+                }
+                let value = map(value)?;
+                *made = Some(value.clone());
+                Ok(value)
+            })
+        }
+    }
+
     fn take_once<F>(shared: &Mutex<Option<F>>) -> F {
         lock(shared).take().expect("runs once")
     }

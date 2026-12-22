@@ -2259,6 +2259,9 @@ pub(crate) enum Expr {
         /// converted by `fulfilled` for each reaction.
         #[serde(default)]
         seen: bool,
+        /// The view converts the fulfilled value once, keeping it for later reactions.
+        #[serde(default)]
+        once: bool,
     },
     /// `promise.finally(callback)`.
     PromiseFinally {

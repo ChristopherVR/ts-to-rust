@@ -272,12 +272,112 @@ export function createPromiseLowering(ctx) {
     const plain = type => /^(f64|text|bool|bigint|symbol|undefined|optionalnumber|optionaltext)$/u.test(type)
       || /^(optional|nullish)<(f64|text|bool|bigint|symbol)>$/u.test(type);
     const optional = [`optional<${from}>`, `nullish<${from}>`, from === 'f64' ? 'optionalnumber' : from === 'text' ? 'optionaltext' : ''].includes(to);
-    if (!(plain(from) || /^class<[^<>]*>$/u.test(from) || optional)) return undefined;
+    // Other values (records, arrays) convert where nothing else holds the promise, and the view
+    // converts them once, so each reaction receives the same object.
+    const once = !(plain(from) || /^class<[^<>]*>$/u.test(from) || optional);
+    if (once && !(node && freshPromise(node))) return undefined;
     const name = ctx.receiverName();
     const checked = node && checker.getAwaitedType(ctx.typeAt(node));
-    const converted = ctx.coerce({ type: from, ir: { kind: 'variable', name }, checked }, to, node);
-    return { kind: 'promisethen', type: target, input: value.ir, seen: true,
+    // (A value only the view holds: it moves into the converted one.)
+    const ir = once && ctx.isCollection(from) ? { kind: 'copy', name } : { kind: 'variable', name };
+    const converted = ctx.coerce({ type: from, ir, checked, moved: once }, to, node);
+    return { kind: 'promisethen', type: target, input: value.ir, seen: true, once,
       fulfilled: { kind: 'detached', params: [{ name, type: from }], result: to, body: [{ kind: 'return', value: converted }] } };
+  }
+
+  // Whether nothing but this expression holds the promise it gives, or the value that promise
+  // fulfills with: a call of an async function (every method of that name) returning new
+  // objects, or a `const` of one used only here.
+  const freshFunctions = new Map();
+  function freshPromise(node) {
+    const bare = ctx.stripParens(node);
+    if (ts.isIdentifier(bare)) {
+      const symbol = checker.getSymbolAtLocation(bare);
+      const declaration = symbol?.valueDeclaration;
+      const owner = declaration && ts.getContainingFunction(declaration);
+      if (!owner || !ts.isVariableDeclaration(declaration) || !(declaration.parent.flags & ts.NodeFlags.Const)
+          || !declaration.initializer || usesOf(owner, declaration).length !== 1) return false;
+      // A use in a loop or closure the declaration is outside of runs more than once.
+      for (let at = bare; at !== declaration.parent.parent.parent; at = at.parent) {
+        if (ts.isFunctionLike(at) || ts.isIterationStatement(at, false)) return false;
+      }
+      return freshPromise(declaration.initializer);
+    }
+    if (!ts.isCallExpression(bare)) return false;
+    const callee = ctx.stripParens(bare.expression);
+    if (ts.isArrowFunction(callee) || ts.isFunctionExpression(callee)) return freshFunction(callee);
+    const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(callee) ? callee.name : callee);
+    const resolved = symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+    const declaration = resolved?.valueDeclaration;
+    if (!declaration) return false;
+    if (ts.isFunctionDeclaration(declaration)) return freshFunction(checker.getResolvedSignature(bare)?.declaration ?? declaration);
+    if (ts.isVariableDeclaration(declaration)) {
+      return Boolean(declaration.parent.flags & ts.NodeFlags.Const) && freshFunction(declaration.initializer);
+    }
+    if (!ts.isMethodDeclaration(declaration)) return false;
+    // An override could be the method called.
+    const name = declaration.name.getText();
+    return ctx.sourceFiles().every(file => {
+      let all = true;
+      (function scan(child) {
+        if (!all) return;
+        if ((ts.isMethodDeclaration(child) || ts.isPropertyAssignment(child) || ts.isPropertyDeclaration(child))
+            && child.name.getText() === name && !(ts.isMethodDeclaration(child) && freshFunction(child))) all = false;
+        else ts.forEachChild(child, scan);
+      })(file);
+      return all;
+    });
+  }
+
+  function usesOf(owner, declaration) {
+    const symbol = checker.getSymbolAtLocation(declaration.name);
+    const uses = [];
+    (function scan(child) {
+      if (ts.isIdentifier(child) && child !== declaration.name
+          && (ts.isShorthandPropertyAssignment(child.parent)
+            ? checker.getShorthandAssignmentValueSymbol(child.parent) : checker.getSymbolAtLocation(child)) === symbol) {
+        uses.push(child);
+      }
+      ts.forEachChild(child, scan);
+    })(owner);
+    return uses;
+  }
+
+  // Whether every value an async function returns is new: a literal, a fresh promise's value, or
+  // a local it only fills (`const items = []; items.push(x); return items;`).
+  function freshFunction(fn) {
+    if (!fn?.body || !isAsync(fn)) return false;
+    if (freshFunctions.has(fn)) return freshFunctions.get(fn);
+    freshFunctions.set(fn, true); // A recursive call is fresh if the other returns are.
+    const fresh = node => {
+      const value = ctx.stripParens(node);
+      if (ts.isObjectLiteralExpression(value) || ts.isArrayLiteralExpression(value)
+          || ts.isLiteralExpression(value) || ts.isTemplateExpression(value)
+          || value.kind === K.NullKeyword || ts.isIdentifier(value) && value.text === 'undefined') return true;
+      if (ts.isConditionalExpression(value)) return fresh(value.whenTrue) && fresh(value.whenFalse);
+      if (ts.isAwaitExpression(value)) return freshPromise(value.expression);
+      if (ts.isCallExpression(value)) return freshPromise(value);
+      if (!ts.isIdentifier(value)) return false;
+      const symbol = checker.getSymbolAtLocation(value);
+      const declaration = symbol?.valueDeclaration;
+      if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
+          || !(declaration.parent.flags & ts.NodeFlags.Const) || ts.getContainingFunction(declaration) !== fn
+          || !fresh(declaration.initializer)) return false;
+      return usesOf(fn, declaration).every(use => ts.getContainingFunction(use) === fn
+        && (ts.isReturnStatement(use.parent)
+          || (ts.isPropertyAccessExpression(use.parent) || ts.isElementAccessExpression(use.parent))
+            && use.parent.expression === use));
+    };
+    let all = !ts.isBlock(fn.body) ? fresh(fn.body) : true;
+    if (ts.isBlock(fn.body)) {
+      (function scan(child) {
+        if (!all || ts.isFunctionLike(child) || ts.isClassLike(child)) return;
+        if (ts.isReturnStatement(child)) all = !child.expression || fresh(child.expression);
+        else ts.forEachChild(child, scan);
+      })(fn.body);
+    }
+    freshFunctions.set(fn, all);
+    return all;
   }
 
   // The values a `then` or `catch` handler returns where the derived promise holds a wider
@@ -386,6 +486,9 @@ export function createPromiseLowering(ctx) {
       }
     }
     if (result === 'void') return ctx.updateIr(body, scope);
+    // `id => cache[id] ??= load(id)`: the assignment, then the value.
+    const settled = ctx.settleLogical(body, scope);
+    if (settled.length) return [...settled, { kind: 'return', value: ctx.coerce(ctx.returned(ctx.expression(body, scope), body), result, body) }];
     const adopted = returnedThenable(body, scope, result);
     if (adopted) return [{ kind: 'return', value: adopted }];
     if (promisedOf(result) === 'void' && !isPromiseType(ctx.typeAt(body))) {
@@ -1462,9 +1565,14 @@ export function createPromiseLowering(ctx) {
         const input = { kind: 'arrayliteral', type: 'array<promise<unit>>', items: [] };
         return { type, ir: { kind: 'promisecombine', op: 'all', type, input } };
       }
-      const type = valueType(ctx.typeAt(node));
+      let type = valueType(ctx.typeAt(node));
       if (!type) fail(node, 'unsupported promise type: ' + checker.typeToString(ctx.typeAt(node)));
       let result = promisedOf(type);
+      // `unknown[]` values are one dynamic value; the values gathered are an array of them.
+      if (name === 'all' && result === 'dyn' && checker.isArrayType(checker.getAwaitedType(ctx.typeAt(node)))) {
+        result = 'array<dyn>';
+        type = 'promise<array<dyn>>';
+      }
       // An array result whose kind the program shares: the gathered array goes into a new handle.
       const handle = (name === 'all' || settled) && ctx.sharedHandle(result) ? /^class<(.*)>$/u.exec(result)?.[1] : undefined;
       if (handle) result = ctx.unshared(result);
@@ -1675,6 +1783,29 @@ export function createPromiseLowering(ctx) {
         && isPromiseType(checker.getNonNullableType(checker.getTypeAtLocation(callee.expression)));
   }
 
+  // Whether any object or class of the program has a member named `then`.
+  let thenDefined;
+  function definesThen() {
+    if (thenDefined !== undefined) return thenDefined;
+    const named = name => name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) && name.text === 'then'
+      || Boolean(name) && ts.isComputedPropertyName(name)
+        // (A well-known symbol is no string key.)
+        && !(ts.isPropertyAccessExpression(name.expression) && name.expression.expression.getText() === 'Symbol');
+    thenDefined = ctx.sourceFiles().some(file => {
+      let found = false;
+      (function scan(node) {
+        if (found) return;
+        if ((ts.isMethodDeclaration(node) || ts.isPropertyAssignment(node) || ts.isPropertyDeclaration(node)
+              || ts.isShorthandPropertyAssignment(node) || ts.isGetAccessorDeclaration(node)) && named(node.name)
+            || ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken
+              && ts.isPropertyAccessExpression(node.left) && node.left.name.text === 'then') found = true;
+        else ts.forEachChild(node, scan);
+      })(file);
+      return found;
+    });
+    return thenDefined;
+  }
+
   // Both explicit await and an async generator's implicit awaits read then
   // immediately and queue its invocation before suspending the body.
   // Await results of a new promise made by assimilating a thenable.
@@ -1696,6 +1827,8 @@ export function createPromiseLowering(ctx) {
     }
     const either = value && promiseOrThenable(node, value);
     if (either) return either;
+    // A dynamic value is data: it holds no promise, and no thenable where the program defines none.
+    if (value?.type === 'dyn' && !definesThen()) return value;
     if (!promisedOf(value?.type)) fail(node, 'awaiting a thenable that is not a Promise is unsupported');
     return value;
   }
