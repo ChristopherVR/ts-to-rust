@@ -226,10 +226,7 @@ The zone is read once, when a local-time operation first needs it, the way Node.
 
 Offsets come from the `jiff` crate (`jiff = "=0.2.22"` with `tz-system` and `tzdb-bundle-always`) and its bundled copy of the IANA time zone database, pinned with `jiff-tzdb = "=0.1.5"` to release 2025c, the one Node.js 24 bundles in ICU (`process.versions.tz`). Times beyond the years the database covers (±9999) are moved by whole 400-year cycles, which repeat both the calendar and a zone's rules after its last transition, so the results stay exact out to the limits of `Date`.
 
-Remaining sources of difference, all in the data rather than the computation:
-
-- **Database release.** A program compiled for another Node.js release should pin the `jiff-tzdb` release with that Node.js's `process.versions.tz`, since zones change between releases.
-- **ICU's data.** ICU builds its zones from the IANA data but keeps a few of its own aliases (above) and, for zones merged in the IANA data, may keep older history before 1970. The tests compare every operation with Node.js for UTC, America/New_York (through both transitions), Australia/Lord_Howe (half-hour daylight saving time), Asia/Kolkata, Pacific/Chatham, Europe/Dublin, aliases, custom zones, POSIX TZ strings and the system zone (on Windows here, on Linux in CI); run against every one of the 598 names of the database, the getters, constructor and setters gave Node.js 24.14.1's results for all of them (on Windows).
+Offsets match Node.js's for every zone: a program formatting all 600 names of the database at instants from 1800 to 2500 gave Node.js 24.14.1's offsets (ICU 78.2), and the tests compare the getters and setters in UTC, America/New_York (through both transitions), Australia/Lord_Howe (half-hour daylight saving time), Asia/Kolkata, Pacific/Chatham, Europe/Dublin, aliases, custom zones, POSIX TZ strings and the system zone (on Windows here, on Linux in CI). The one difference left is the database release: a program compiled for another Node.js release should pin the `jiff-tzdb` release with that Node.js's `process.versions.tz`, since zones change between releases. ICU's `SystemV/` zones stop the program.
 
 
 ## Module constants

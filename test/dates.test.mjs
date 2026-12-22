@@ -1259,3 +1259,27 @@ export function main(): string {
 }
 `, [{ TZ: 'UTC' }]);
 });
+
+test('every zone of the bundled database has the offsets of Node.js’s ICU through history', async t => {
+  // Factory is not a zone of ICU.
+  const zones = Intl.supportedValuesOf('timeZone').concat('US/Eastern', 'Asia/Kolkata', 'Europe/Kyiv', 'America/Nuuk',
+    'Europe/Amsterdam', 'Europe/Oslo', 'Atlantic/Reykjavik', 'America/Montreal', 'Asia/Rangoon', 'Pacific/Enderbury',
+    'Europe/Belfast', 'Australia/LHI', 'Etc/GMT+12', 'Etc/GMT-14', 'EST', 'MST7MDT', 'US/Pacific-New', 'PST');
+  await matchesNodeIn(t, `
+const zones: string[] = ${JSON.stringify(zones)};
+export function offsets(): string {
+  const times: number[] = [-8.64e15, -5e13, 8e14, 8.64e15];
+  for (let y = 1800; y < 2040; y += 2) times.push(Date.UTC(y, 3, 20), Date.UTC(y, 9, 20));
+  const out: string[] = [];
+  for (const timeZone of zones) {
+    let hash = 0;
+    for (const t of times) {
+      const text = new Date(t).toLocaleString('en-US', { timeZone, timeZoneName: 'longOffset' });
+      for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) % 1000000007;
+    }
+    out.push(timeZone + ' ' + String(hash));
+  }
+  return out.join(String.fromCharCode(10));
+}
+`, [{ TZ: 'UTC' }]);
+});
