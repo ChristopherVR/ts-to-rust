@@ -204,3 +204,21 @@ export function keyed(): string {
   return [JSON.stringify(byId), Object.keys(byId).join(), JSON.stringify(spread), Object.keys(spread).join()].join(' ');
 }
 `, ['keyed']));
+
+test('spreads of shared dictionaries are copies', t => compareStrings(t, `
+interface Doc { title: string; counts: Record<string, number> }
+export function spreads(): string {
+  const counts: Record<string, number> = { a: 1, '2': 2 };
+  const alias = counts;
+  alias.q = 3;
+  const copy = { ...counts };
+  copy.b = 2;
+  const doc: Doc = { title: 't', counts };
+  const other: Doc = { ...doc, counts: { ...doc.counts } };
+  other.counts.z = 9;
+  counts.a = 5;
+  const merged: Record<string, number> = { ...doc.counts, ...other.counts, last: 1 };
+  merged.extra = 1;
+  return JSON.stringify(counts) + JSON.stringify(copy) + JSON.stringify(doc) + JSON.stringify(other) + JSON.stringify(merged) + JSON.stringify(alias);
+}
+`, ['spreads']));

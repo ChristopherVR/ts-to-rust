@@ -8802,6 +8802,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // An iterator written by hand, where an iterator is expected.
       if (generatorParts(type ?? '')) return generators.objectIterator(node, locals, type);
       if (!type && symbolDictionary(node)) type = unshared(valueType(checker.getTypeAtLocation(node)));
+      // `const copy = { ...counts }` of dictionaries the program shares: `coerce` wraps it.
+      if (!type) {
+        const own = unshared(valueType(checker.getTypeAtLocation(node)));
+        if (dictOf(own)) type = own;
+      }
       if (mapOf(type)?.[0] === 'symbol') {
         const value = mapOf(type)[1];
         const parts = [];
@@ -8837,6 +8842,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const valType = dictOf(targetType);
           const parts = [];
           let entries = [];
+          let copied = false;
           const flush = () => {
             if (entries.length) parts.push({ kind: 'dictliteral', type: targetType, entries });
             entries = [];
@@ -8855,7 +8861,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               return { kind: 'conditional', test: test.ir, yes: dictPart(inner.right), no: { kind: 'dictliteral', type: targetType, entries: [] } };
             }
             const input = readShared(expression(inner, locals), inner);
-            if (dictOf(input.type) === valType) return owned(input, inner).ir;
+            if (dictOf(input.type) === valType) {
+              if (!sharedRead(input)) return owned(input, inner).ir;
+              // `from_dicts` copies what it merges, so a dictionary a field holds is copied too.
+              ownData(input, inner);
+              copied = true;
+              return input.ir;
+            }
             fail(expr, 'dictionary spread requires a dictionary of the same value type');
           };
           for (const property of literal.properties) {
@@ -8898,7 +8910,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
           flush();
           return parts.length === 0 ? { kind: 'dictliteral', type: targetType, entries: [] }
-            : parts.length === 1 ? parts[0] : { kind: 'dictmerge', type: targetType, parts };
+            : parts.length === 1 && !copied ? parts[0] : { kind: 'dictmerge', type: targetType, parts };
         };
         return { type, ir: dictLiteral(node, type) };
       }
