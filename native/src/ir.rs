@@ -2193,6 +2193,10 @@ pub(crate) enum Expr {
         /// `fulfilled` (the conversion of its value), rendered as `Promise::adopting`.
         #[serde(default)]
         view: bool,
+        /// A view usable as any promise (`Promise::seen_as`): `input` itself, its value
+        /// converted by `fulfilled` for each reaction.
+        #[serde(default)]
+        seen: bool,
     },
     /// `promise.finally(callback)`.
     PromiseFinally {
@@ -2299,6 +2303,20 @@ pub(crate) enum Expr {
         done: bool,
         #[serde(default)]
         value: Option<Box<Expr>>,
+    },
+    /// An iterable that is not an iterator (an array or an object with a
+    /// `[Symbol.iterator]()` method where an `Iterable` is expected): `value`, bound to
+    /// `name`, from which `make` makes each iteration's iterator.
+    GenIterable {
+        name: String,
+        #[serde(rename = "type")]
+        ty: Scalar,
+        value: Box<Expr>,
+        make: Box<Expr>,
+    },
+    /// The iterator a loop or a delegation reads: `[Symbol.iterator]()` of the input.
+    GenIterate {
+        input: Box<Expr>,
     },
     /// What `for await` iterates, as an async iterator (`agen<T>`): an async iterator itself,
     /// or an async-from-sync iterator over an array or a sync iterator of values or promises.

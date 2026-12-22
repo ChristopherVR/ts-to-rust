@@ -15,6 +15,7 @@ import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOpt
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { findEarlyUses } from './early-uses.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
+import { assignedWithin, constantPerIteration, iterationCells, madeInIteration, selfReadingTimer, bindNested } from './captures.mjs';
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteMethodValues } from './method-values.mjs';
@@ -1088,6 +1089,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     tupleOf: type => tupleOf(type), arrayElements, definedOf, scheduler: node => host.isGlobalFunction(node),
     settledType: type => settledTypes.get(type),
     checker, fail, isDefaultLibrary, hasFn, elementOf, domException: (node, locals) => host.domException(node, locals),
+    toFunc: type => toFunc(type),
     isComposite: type => isCollection(type) || Boolean(recordOf(type)),
     // A collection kind sharing would let several closures change (see `failShared`), and
     // whether a type is already a shared handle, which closures capture by reference.
@@ -1133,6 +1135,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return invokeIr({ type, ir: ownedFunction(closure, type, fn) }, args, call, locals);
     },
     checker, fail, isDefaultLibrary, hasFn, elementOf, definedOf, optionalOf,
+    shareableKind: type => shareableKind(type), failShared: (node, kind, message) => failShared(node, kind, message),
+    sharedHandle: type => Boolean(sharedCollectionOf(definedOf(type) ?? type)),
+    readsLive: loop => Boolean(liveLoops.get(loop)),
+    sharedItems: type => sharedCollectionOf(type)?.items.type,
     isComposite: type => isCollection(type) || Boolean(recordOf(type)),
     valueType: type => valueType(type), ownedType: type => ownedType(type),
     coerce: (value, target, node) => coerce(value, target, node), owned: (value, node) => owned(value, node),
@@ -3020,6 +3026,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // `undefined` result panics).
     if (value.type === 'optionaltext' && target === 'text' && node && isJsonText(node)) return { kind: 'unwrap', value: value.ir };
     const ownedFn = funcOf(target) ? target : funcOf(definedOf(target)) ? definedOf(target) : undefined;
+    const adapted = adaptedResult(value, ownedFn ? fnFromFunc(ownedFn) : definedOf(target) ?? target);
+    if (adapted) return coerce(adapted, target, node);
     if (funcOf(value.type)) {
       const handler = ownedFn ?? unionAt(target)?.members.find(funcOf);
       if (handler && handler !== value.type) {
@@ -3098,9 +3106,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (adopted) return adopted;
     const iterated = generators.fromArray(value, target, node);
     if (iterated) return iterated;
+    if (generatorParts(target)?.async && classOf(value.type) && node) {
+      const asynchronous = generators.fromAsyncClass(value, target, node, classMember(node, 'next'));
+      if (asynchronous) return asynchronous;
+    }
     if (yieldedOf(target) && classOf(value.type)) {
       const iterator = classIterator(value, node, true);
-      if (iterator?.type === target) return iterator.ir;
+      // An object with a `next()` of its own is its iterator; else each iteration asks
+      // `[Symbol.iterator]()` for one.
+      if (iterator?.type === target) {
+        return classMember(node, 'next') ? iterator.ir
+          : generators.reiterable(value, held => classIterator(held, node, true));
+      }
     }
     const union = unionAt(target);
     if (value.type === 'dataview' && (sharing?.sharedCollection === 'typed<view>'
@@ -3266,6 +3283,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A value set into an optional `T | null | undefined` (`x?: T | null`): it is set.
     if (nullishOf(definedOf(target) ?? '')) return { kind: 'some', value: toNullish(value, definedOf(target), node) };
     if (promisedOf(value.type) && promisedOf(target) && node) {
+      // A view of the same promise, where the value converts without losing its identity.
+      const seen = promises.seenAs(value, target, node);
+      if (seen) return seen;
       // A compiled promise holds values of one type: seeing it as a promise of another would make
       // a new promise, which settles a job later and is not the same object.
       fail(node, `a ${checker.typeToString(checker.getTypeAtLocation(node))} used where a promise of a wider type is expected`
@@ -4771,6 +4791,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const index = parent.arguments.indexOf(use);
           const target = checker.getResolvedSignature(parent)?.declaration;
           const next = target?.parameters[index];
+          if (target && !target.body && keepsArgument(target, index)) escapes = true;
           if (target?.body && next && !next.initializer && !next.dotDotDotToken
               && parameterEscapes(next, target, visiting)) escapes = true;
         }
@@ -4779,6 +4800,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ts.forEachChild(node, scan);
     })(implementation.body);
     return escapes;
+  }
+
+  // Whether a library method takes the argument as a value of a type parameter (`list.push(f)`,
+  // `map.set(key, f)`): it keeps the function rather than calling it.
+  function keepsArgument(target, index) {
+    const declared = target.parameters[index] ?? (target.parameters.at(-1)?.dotDotDotToken ? target.parameters.at(-1) : undefined);
+    if (!declared) return false;
+    let type = checker.getTypeAtLocation(declared);
+    if (declared.dotDotDotToken) type = checker.getIndexTypeOfType(type, ts.IndexKind.Number) ?? type;
+    return Boolean(type.flags & ts.TypeFlags.TypeParameter);
   }
 
   // Whether a function returns a function value it cannot return as a plain `fn` pointer: a
@@ -5105,6 +5136,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (declaredSignature && resolved) {
       bindTypes(checker.getReturnTypeOfSignature(declaredSignature), checker.getReturnTypeOfSignature(resolved), subst);
     }
+    const unbound = type => !subst.has(type) && (implementation.typeParameters ?? [])
+      .some(parameter => checker.getTypeAtLocation(parameter) === type);
+    implementation.parameters.forEach((parameter, index) => {
+      const symbol = resolved?.parameters[index];
+      if (symbol) bindNested(checker, checker.getTypeAtLocation(parameter), checker.getTypeOfSymbolAtLocation(symbol, node),
+        unbound, (declared, actual) => bindTypes(declared, actual, subst));
+    });
     for (const parameter of implementation.typeParameters ?? []) {
       const type = checker.getTypeAtLocation(parameter);
       if (!subst.has(type)) fail(node, 'cannot infer a supported type for ' + parameter.name.text);
@@ -6942,7 +6980,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!target) throw error;
       live = true;
     }
-    if (target && (live || liveLoops.has(target))) liveLoops.set(target, value);
+    // (A generator's loop that yields reads live: code running meanwhile may change it.)
+    if (target && (live || liveLoops.has(target) || generators.suspendsInside(target))) liveLoops.set(target, value);
     return consumeShared(value, info);
   }
 
@@ -8417,6 +8456,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const symbol = targetSymbol(node);
       const local = locals.get(symbol);
       if (local?.viewOf) return viewValue(local);
+      // A resolving function used as a value (see `resolverFunction`).
+      if (local?.valueName) return { type: local.valueType, ir: { kind: 'variable', name: local.valueName } };
       if (local) {
         const read = { type: local.type, ir: local.cell ? { kind: 'cellget', cell: { kind: 'variable', name: local.name } }
           : { kind: 'variable', name: local.name } };
@@ -11492,6 +11533,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (yieldedOf(type)) {
       // Every value an iterator has left (a generator runs to its end).
       const input = expression(node, locals);
+      // A local declared `Iterable<T>` and given an array holds the array.
+      if (elementOf(input.type)) return input;
       if (!yieldedOf(input.type)) fail(node, 'expected an iterator');
       return { type: arrayOf(yieldedOf(input.type)), ir: { kind: 'gendrain', input: input.ir } };
     }
@@ -11603,7 +11646,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const element = yieldedOf(iterator.type);
           if (!element) fail(sourceNode, 'Array.from needs a synchronous iterator');
           const callback = lowerCallback(node.arguments[1], locals, { element, result: elementOf(type), owner: 'from' });
-          return { type, ir: { kind: 'arraycallback', op: 'fromiterator', input: iterator.ir, callback } };
+          return { type, ir: { kind: 'arraycallback', op: 'fromiterator', input: generators.iterate(iterator).ir, callback } };
         }
         const part = iterableArray(node.arguments[0], locals);
         if (!elementOf(sourceType) && sourceType !== 'text') {
@@ -12067,11 +12110,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const iterator = generators.collectionInput(input, source, true);
         const pair = bindLocal(binding, { type: yieldedOf(iterator.type), mutable: false }, bodyScope);
         const body = lowerList(statements, bodyScope, result, true);
-        generators.checkSuspendedLoop(node, input.ir);
+        generators.checkSuspendedLoop(node, input);
         return generators.forOf(iterator, { name: pair.name, mutable: false }, body);
       }
       const body = lowerList(statements, bodyScope, result, true);
-      generators.checkSuspendedLoop(node, input.ir);
+      generators.checkSuspendedLoop(node, input);
       const ir = { kind: 'forofmap', input: input.ir, body };
       if (key) ir.key = key;
       if (value) ir.value = value;
@@ -13201,8 +13244,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Types a shared cell can hold: read by copying, written whole.
   function cellable(type) {
     const inner = definedOf(type) ?? nullishOf(type) ?? type;
-    // A record is an immutable value: reading the cell's copy is exact.
-    return ['f64', 'text', 'bool', 'bigint'].includes(inner) || Boolean(classOf(inner)) || Boolean(funcOf(inner))
+    // A record is an immutable value: reading the cell's copy is exact. So are the other
+    // primitives, errors and the values that are handles.
+    return ['f64', 'text', 'bool', 'bigint', 'symbol', 'error', 'date', 'regexp'].includes(inner)
+      || Boolean(classOf(inner)) || Boolean(funcOf(inner)) || Boolean(promisedOf(inner))
       || Boolean(sharedRecordOf(inner)) || Boolean(recordOf(inner));
   }
 
@@ -13256,10 +13301,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             || ts.isCallExpression(outer) && host.storesCallback(outer) || child.pos >= fnNode.pos && child.end <= fnNode.end) {
           owned = true;
         } else {
-          // A closure captured by an escaping closure must itself be owned.
+          // A closure captured by an escaping closure, or by one that runs later (a generator,
+          // an async function, a promise or timer callback), must itself be owned.
           for (let ancestor = child.parent; ancestor && ancestor !== enclosing; ancestor = ancestor.parent) {
             if ((isFunctionValue(ancestor) || ts.isFunctionDeclaration(ancestor)) && ancestor !== fnNode
-                && !seen.has(ancestor) && closureKind(ancestor, enclosing, new Set([...seen, fnNode])) === 'owned') {
+                && !seen.has(ancestor) && (ancestor.asteriskToken || promises.runsLater(ancestor)
+                  || closureKind(ancestor, enclosing, new Set([...seen, fnNode])) === 'owned')) {
               owned = true;
               break;
             }
@@ -13310,7 +13357,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (liftedCache.has(fnNode)) return liftedCache.get(fnNode);
     const lifted = new Set();
     liftedCache.set(fnNode, lifted);
-    if (closureKind(fnNode) !== 'local') return lifted;
+    // (An async function keeps what it captures after the call returns: it shares a cell.)
+    if (closureKind(fnNode) !== 'local' || promises.runsLater(fnNode)) return lifted;
     let node = fnNode;
     while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
     const name = ts.isFunctionDeclaration(fnNode) ? fnNode.name : node.parent.name;
@@ -13412,6 +13460,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (const fnNode of nested) {
       // A generator's body runs later, from next(): it keeps what it captures as an owned
       // closure does.
+      // An async function or promise callback runs later too, sharing the variables it captures
+      // that are assigned anywhere.
+      const later = !fnNode.asteriskToken && promises.runsLater(fnNode);
       let kind = fnNode.asteriskToken ? 'owned' : closureKind(fnNode);
       let stored = false;
       if (kind === 'argument') {
@@ -13435,17 +13486,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
         }
       }
-      if (kind === 'argument') continue;
+      if (kind === 'argument' && !later) continue;
       const captured = capturesOf.get(fnNode);
       const end = kind === 'local' ? closureLifetime(fnNode) : Infinity;
       const lifted = liftedCaptures(fnNode);
       for (const [symbol, { write }] of captured) {
         if (lifted.has(symbol)) continue;
-        // A `for (let i ...)` variable is a binding of each iteration, which one cell would not
-        // be: a stored function value capturing it while the loop changes it stays unsupported.
-        const declaration = symbol.valueDeclaration;
-        if (stored && declaration && ts.isVariableDeclaration(declaration) && ts.isForStatement(declaration.parent.parent)
-            && inside(declaration.parent.parent, fnNode)) continue;
+        // A `for (let i ...)` variable is a binding of each iteration: a callback or generator
+        // made in one keeps a copy where only the incrementor assigns it; other functions share
+        // that iteration's cell (see `iterationCells`).
+        if ((later || fnNode.asteriskToken) && !stored && closureKind(fnNode) !== 'owned'
+            && madeInIteration(symbol, fnNode) && constantPerIteration(symbol, referenced)) continue;
+        if (later) {
+          if (assignedWithin(fn, symbol, referenced)) cells.add(symbol);
+          continue;
+        }
         let usedOutside = false;
         let changedOutside = false;
         const loops = [];
@@ -13710,7 +13765,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const async = promises.isAsync(fnNode);
     // An async function value where a function returning a promise is expected: its body is an
     // async block owning copies of what it captures, as for an async callback.
-    if (async && !fnNode.asteriskToken && !promisedOf(signature.result)) {
+    // Where the function type returns nothing (`() => void`), the promise is discarded, as
+    // the caller of the function discards it.
+    if (async && !fnNode.asteriskToken && !promisedOf(definedOf(signature.result) ?? signature.result) && signature.result !== 'void') {
       fail(fnNode, 'async function values are unsupported (async arrows are supported as callbacks)');
     }
     if (fnNode.typeParameters?.length) fail(fnNode, 'generic closures are unsupported');
@@ -20236,6 +20293,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!mutable && promises.defineThenable(decl)) return [];
       const capability = !mutable && promises.withResolvers(decl, locals);
       if (capability) return capability;
+      if (selfReadingTimer(decl, checker, name => host.isGlobalFunction(name))) {
+        const local = bindLocal(decl.name, { type: 'f64', mutable: false, cell: true }, locals);
+        const cell = { kind: 'variable', name: local.name };
+        const made = coerce(expression(decl.initializer, locals), 'f64', decl.initializer);
+        return [{ kind: 'let', name: local.name, type: 'cell<f64>', mutable: false,
+          value: { kind: 'cellnew', value: { kind: 'literal', type: 'f64', value: '0' } } },
+        { kind: 'expr', value: { kind: 'cellset', cell, value: made } }];
+      }
       const imported = decl.initializer && awaitedImport(decl.initializer);
       const module = !mutable && decl.initializer && (ts.isObjectBindingPattern(decl.name) || hasImportChoices && ts.isIdentifier(decl.name))
         && namespaceOf(decl.initializer);
@@ -20300,7 +20365,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return [{ kind: 'let', name: local.name, type, mutable: true, value: placeholder, placeholder: true }];
         }
         if (isCell(checker.getSymbolAtLocation(decl.name))) {
-          if (!definedOf(type) || !cellable(type)) fail(decl, 'a local shared with a closure needs an initial value and a plain type');
+          if (!(definedOf(type) || nullishOf(type)) || !cellable(type)) fail(decl, 'a local shared with a closure needs an initial value and a plain type');
           const local = bindLocal(decl.name, { type, mutable: false, cell: true }, locals);
           return [{ kind: 'let', name: local.name, type: `cell<${type}>`, mutable: false,
             value: { kind: 'cellnew', value: { kind: 'undefined', type } } }];
@@ -20519,7 +20584,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (ts.isAwaitExpression(init) && expr.ir.kind === 'await' && pushedArrays.has(checker.getSymbolAtLocation(decl.name))
             && !awaitsNewPromise(init)
             && !(expr.ir.value.kind === 'host' && ['blob.bytes', 'blob.arrayBuffer'].includes(expr.ir.value.op))) {
-          fail(decl, 'an awaited array, dictionary, Map or Set cannot change (every await of the promise shares it in JavaScript); copy it');
+          failShared(decl, shareableKind(expr.type), 'an awaited array, dictionary, Map or Set cannot change (every await of the promise shares it in JavaScript); copy it');
         }
         // A fresh value: a literal, `new` collection or call result, also chosen by a
         // conditional or `??`/`||` whose every operand is fresh (`c ? group(a) : new Uint8Array()`).
@@ -20565,6 +20630,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           failShared(decl, shareableKind(expr.type), 'an array, dictionary, Map or Set local must own a fresh literal, new collection or call result; aliasing is unsupported');
         }
         const sharing = sharedCollections.get(expr.type);
+        // Shared with a function that runs later and assigned again: a cell of a shared handle.
+        if (!sharing && ts.isIdentifier(decl.name) && isCell(checker.getSymbolAtLocation(decl.name)) && reassigned(decl.name)) {
+          failShared(decl, shareableKind(expr.type), 'a local shared with a closure that changes it cannot hold this collection');
+        }
         if (sharing) {
           // A new collection of a kind the program shares: the local holds a handle to it.
           const handleType = classType(sharing);
@@ -20614,7 +20683,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (ts.isIdentifier(decl.name) && isCell(checker.getSymbolAtLocation(decl.name))) {
         // Shared with closures that change it, or that read it while it changes: a cell.
-        if (!cellable(type)) fail(decl, 'a local shared with a closure that changes it must hold a number, string, boolean, class instance or optional of one');
+        // A collection assigned again is held as a shared handle, which a cell can hold.
+        if (!cellable(type)) failShared(decl, shareableKind(type), 'a local shared with a closure that changes it must hold a number, string, boolean, class instance or optional of one');
         const local = bindLocal(decl.name, { type, mutable: false, cell: true }, locals);
         return { kind: 'let', name: local.name, type: `cell<${type}>`, mutable: false,
           value: { kind: 'cellnew', value: coerce(expr, type, decl.initializer) } };
@@ -20827,6 +20897,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function updateIr(update, locals, statement = update) {
     while (ts.isParenthesizedExpression(update)) update = update.expression;
+    // `() => undefined` of a function returning nothing: a value without effects does nothing.
+    if (isUndefined(update) || update.kind === K.NullKeyword || ts.isNumericLiteral(update) || ts.isStringLiteralLike(update)) return [];
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.EqualsToken) writeLocals.set(update.right, locals);
     if (ts.isBinaryExpression(update) && update.operatorToken.kind === K.CommaToken) {
       return [...updateIr(update.left, locals, statement), ...updateIr(update.right, locals, statement)];
@@ -23291,7 +23363,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       test = condition(node.condition, scope);
       if (test.type !== 'bool') fail(node.condition, 'for requires a boolean condition');
     }
-    const update = node.incrementor ? updateIr(node.incrementor, scope) : [];
+    const update = [...iterationCells(init), ...node.incrementor ? updateIr(node.incrementor, scope) : []];
     const bodyScope = new Map(scope);
     const body = lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true);
     return [{ kind: 'for', init, test: test?.ir ?? null, update, body }];
@@ -23414,7 +23486,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           ? { kind: 'expr', value: { kind: 'cellset', cell: { kind: 'variable', name: target.name }, value } }
           : { kind: 'assign', name: target.name, op: '=', value });
       }
-      generators.checkSuspendedLoop(node, input.ir);
+      generators.checkSuspendedLoop(node, input);
       const present = { kind: 'dicthas', input: input.ir, key: { kind: 'variable', name: local.name }, inherited: false };
       return [{ kind: 'forof', name: local.name, mutable, input: { kind: 'dictkeys', input: input.ir }, body: [{ kind: 'if', test: present, yes: body }] }];
     }
@@ -23462,7 +23534,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const handle = { kind: 'variable', name: '__tsr_live' + forOfEntries++ };
           const index = { kind: 'variable', name: '__tsr_index' + forOfEntries++ };
           const body = lowerList(ts.isBlock(node.statement) ? node.statement.statements : [node.statement], bodyScope, result, true);
-          generators.checkSuspendedLoop(node, input.ir);
+          generators.checkSuspendedLoop(node, input);
           return [
             { kind: 'let', name: handle.name, type: input.type, mutable: false, value: viewLoop.start },
             { kind: 'let', name: index.name, type: 'f64', mutable: true, value: { kind: 'literal', type: 'f64', value: '0' } },
@@ -23562,7 +23634,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (iterated) iterating.add(iterated);
           try {
             const body = [...prefix, ...lowerList(statements, bodyScope, result, true)];
-            generators.checkSuspendedLoop(node, input.ir);
+            generators.checkSuspendedLoop(node, input);
             const start = { kind: 'let', name: counter, type: 'f64', mutable: true, value: { kind: 'literal', type: 'f64', value: '0' } };
             const live = liveLoops.get(node);
             if (live) {
@@ -23641,7 +23713,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const counter = '__tsr_index' + forOfEntries++;
           const index = { kind: 'variable', name: counter };
           const body = lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true);
-          generators.checkSuspendedLoop(node, input.ir);
+          generators.checkSuspendedLoop(node, input);
           const read = { kind: 'typedat', input: input.ir, index, float: !numericTyped(iteratedLocal.type) || floatTyped(iteratedLocal.type) };
           return [
             { kind: 'let', name: counter, type: 'f64', mutable: true, value: { kind: 'literal', type: 'f64', value: '0' } },
@@ -23656,7 +23728,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         try {
           const body = [...unpacked,
             ...lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true)];
-          generators.checkSuspendedLoop(node, input.ir);
+          generators.checkSuspendedLoop(node, input);
           const live = liveLoops.get(node);
           const marked = liveLoops.delete(node);
           if (live) {
@@ -25035,6 +25107,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { kind: 'errorobject', value: value.ir, ...inspect ? { inspect } : {} };
   }
 
+  // A module function used where the function type returns nothing (`onDone(save)` of an async
+  // `save`), or maybe nothing (`() => void | Promise<void>`): a function calling it and dropping,
+  // or wrapping, what it returns. (Each use of a module function as a value is a new function
+  // value.)
+  function adaptedResult(value, target) {
+    const to = fnOf(target), from = value.ir?.kind === 'fnref' && fnOf(value.type);
+    if (!to || !from || to.result === from.result
+        || to.params.join(';') !== from.params.join(';') || to.params.some(param => param.startsWith('mut<'))) return undefined;
+    const wraps = definedOf(to.result) === from.result;
+    if (!wraps && (to.result !== 'void' || from.result === 'void')) return undefined;
+    const names = to.params.map((_, index) => '__tsr_arg' + index);
+    const call = { kind: 'call', name: value.ir.name, args: names.map(name => ({ kind: 'variable', name })) };
+    const body = wraps ? [{ kind: 'return', value: { kind: 'some', value: call } }] : [{ kind: 'expr', value: call }];
+    return { type: target, ir: { kind: 'closure', type: target, params: names.map(name => ({ name })), body } };
+  }
+
   // `throw f` or a rejection with `f`, a function value. The error holds the function: `typeof`
   // is "function". Its text would be its source text, and each use of a module function as a
   // value makes a new function value, so converting a caught value to a string and comparing
@@ -25353,6 +25441,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!isPure(node.right)) fail(node.right, "'key' in an object needs the object held by a name");
     const tests = having.map(info => ({ kind: 'instanceof', value: object.ir, class: info.name }));
     return { type: 'bool', ir: tests.length ? tests.reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) : FALSE };
+  }
+
+  // Whether the class instance `node` is typed as has a member `key` (its own or inherited).
+  function classMember(node, key) {
+    let type = checker.getNonNullableType(typeAt(node));
+    if (type.flags & ts.TypeFlags.TypeParameter && type.isThisType) type = checker.getBaseConstraintOfType(type) ?? type;
+    else if (type.flags & ts.TypeFlags.TypeParameter) type = typeSources.get(typeSubst)?.get(type) ?? type;
+    for (let info = classInstance(type); info; info = info.base) if (info.members.has(key)) return true;
+    return false;
   }
 
   // A class instance iterated (for...of, spread, an iterable argument): a call of its
@@ -28561,6 +28658,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const changes = mutatedParams.get(implementation)?.has(index)
         && isCollection(fn.params[index]);
+      // An async function keeps its argument after the call returns: a shared handle.
+      if (changes && promises.isAsync(implementation)) {
+        failShared(param, shareableKind(fn.params[index]), 'an async function cannot change a parameter in place; return the new value instead');
+      }
       const holey = holes.parameterHoles(param);
       const binding = bindLocal(param.name, { type: fn.params[index], parameter: true, changes, ...(holey ? { holes: holey } : {}) }, locals);
       if (changes) changingParams.add(checker.getSymbolAtLocation(param.name));

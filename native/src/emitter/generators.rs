@@ -139,6 +139,42 @@ impl Emitter<'_> {
                 };
                 (*ty, rust)
             }
+            Expr::GenIterable {
+                name,
+                ty,
+                value,
+                make,
+            } => {
+                let value = self
+                    .owned_value(value, scope)?
+                    .expect(*ty, "iterable value")?;
+                let mut inner = scope.clone();
+                inner.enter();
+                inner.bind(
+                    name,
+                    Local {
+                        ty: *ty,
+                        mutable: false,
+                        borrowed: false,
+                    },
+                    name.clone(),
+                )?;
+                let made = self.expression(make, &inner)?;
+                (
+                    made.ty,
+                    format!(
+                        "{{ let {name} = {value}; <{}>::iterable(move || {{ let {name} = {name}.clone(); Ok({}) }}) }}",
+                        made.ty, made.rust
+                    ),
+                )
+            }
+            Expr::GenIterate { input } => {
+                let (receiver, ty) = self.receiver(input, scope)?;
+                if ty.generator_parts().is_none() {
+                    return invalid(format!("expected an iterator, got {ty}"));
+                }
+                (ty, resume(format!("{receiver}.iterate()"))?)
+            }
             Expr::GenNext { input } => {
                 if let Some(first) = self.first_entry(input, scope)? {
                     return Ok(first);
@@ -1092,6 +1128,9 @@ impl Emitter<'_> {
                         "let ::core::option::Option::Some({qualifier}{name}) = {next} else {{ break; }};"
                     ),
                 );
+                // The body may not read the value (`for (const _ of it) n++;`).
+                let used = format!("let _ = &{name};");
+                self.line(depth, &used);
             }
             _ => return invalid("expected a generator statement"),
         }

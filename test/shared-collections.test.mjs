@@ -156,9 +156,6 @@ test('sharing the copies would expose fails closed', async t => {
     ['a view of shared bytes the program writes',
       'export function f(): number { const a = new Uint8Array(3); const b = a; b[0] = 1; const v = a.subarray(1); a[1] = 5; return v[0]!; }',
       /subarray of a Uint8Array the program shares and writes/u],
-    ['a loop variable a callback captures and the body changes',
-      'export async function f(): Promise<number> { let n = 0; for (let i = 0; i < 3; i++) { void Promise.resolve(0).then(() => { n += i; }); i++; } await 0; return n; }',
-      /cannot capture/u],
   ], prefix);
 });
 

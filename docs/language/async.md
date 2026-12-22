@@ -8,7 +8,7 @@ Async functions, async methods and async arrows passed as callbacks compile to R
 
 A function of the program can be passed by name to `then`, `catch` and `finally` (`p.then(show)`): it is called as `(v) => show(v)` would call it. An async or plain function expression called where it is written (`(async () => { ... })()`) compiles as a const declared before its statement and called by name, which behaves the same.
 
-A promise of one type cannot stand where a promise of a wider type is expected (`() => Promise.resolve('x')` as a `() => Promise<unknown>`): converting it would make another promise that settles one job later. This fails at conversion. Give the promise the wider type: write an async function, or `Promise.resolve<unknown>('x')`.
+A promise stands where a promise of a wider type is expected (`() => Promise.resolve('x')` as a `() => Promise<unknown>`, a `Promise<Dog>` as a `Promise<Animal>`) when its value converts without losing identity: numbers, strings, booleans, bigints, symbols and class instances, or any value where the wider type only adds `undefined` or `null`. It is the same promise seen as the wider type, so it settles in the same job. A promise of a record, array or collection where a promise of another, wider type is expected fails at conversion: give the promise the wider type (an async function, or `Promise.resolve<T>(...)` with the wider `T`).
 
 ## Event loop
 
@@ -318,7 +318,7 @@ export async function* values(): AsyncGenerator<number, number> {
 
 Delegation resumes the selected iterator after its first yield. It preserves pending requests and waits for promised cleanup, including cleanup that rejects. If the helper is exported, passed as a function value or called with an unknown iterator, the compiler cannot verify its parameter. The same restriction applies to an unknown assignment, even in a nested function.
 
-Both `for await` and async `yield*` call a class's `[Symbol.asyncIterator]()` once. It can be an async generator method, or a factory returning an async generator, a separate iterator instance or `this`. The returned object receives every request, so a factory can start a fresh cursor for each loop.
+Both `for await` and async `yield*` call a class's `[Symbol.asyncIterator]()` once. It can be an async generator method, or a factory returning an async generator, a separate iterator instance or `this`. The returned object receives every request, so a factory can start a fresh cursor for each loop. A class instance also stands wherever an `AsyncIterable<T>` is expected: each iteration of it calls the method again, unless the instance has a `next()` of its own and is its own iterator.
 
 For a hand-written class iterator, `for await` calls `next()` and, on early exit, `return()` without arguments. Make their parameters optional or give them defaults. Async `yield*` forwards sent values to `next()` and early completion values to `return()`. Each can take one optional or defaulted parameter. All delegated methods must return promises of the same `IteratorResult` type.
 
@@ -363,18 +363,17 @@ Each of these jobs is placed among other microtasks as in Node; the tests compar
 
 ## Captures
 
-Async arrows and promise callbacks run later, so they own copies of the locals they use. That is exact only when nothing changes those locals:
+Async arrows and promise callbacks run later, so they own copies of the locals they use, and share what could change:
 
-- capturing a local that is assigned or changed in place anywhere in the function, a function value, or borrowed bytes fails at conversion;
-- an async call copies an array, dictionary, Map, Set, record or typed array argument, so it must be fresh, module data or a local nothing changes (not a field read, or a parameter of a synchronous function);
-- an awaited collection cannot change in place;
-- an async function cannot change a parameter in place.
+- a captured local the program assigns is a [shared cell](functions.md#shared-cells), and each iteration of a `for` loop has its own loop variable;
+- an array, dictionary, Map, Set, record or typed array that changes in place (captured, passed to an async call, awaited, or a parameter an async function changes) becomes a shared handle, and so do the program's byte arrays when a callback captures one;
+- a changed local of a type a cell cannot hold (a union or a dynamic value) fails at conversion, as does a collection that must be shared in a form shared handles do not support (the message names the statement).
 
 ## Not supported
 
-- Passing a class instance as a general `AsyncIterable` value outside `for await` and async `yield*`, and iterator literals with additional properties. A delegated class `throw` method with a narrower parameter type such as `string` cannot receive every possible reason. Annotate defaulted parameters with `unknown` or `any`.
+- Iterator literals with additional properties. A delegated class `throw` method with a narrower parameter type such as `string` cannot receive every possible reason. Annotate defaulted parameters with `unknown` or `any`.
 - Recursive thenable definitions and ambient declarations with no implementation or interop binding (`declare const t: Thenable` fails, naming `t`). A `then` getter whose callable alternatives have different signatures fails at conversion. To combine several callable signatures in a class getter, use functions with a void result and one or two callbacks. Each callback takes one number, string, boolean, bigint, symbol or union of these and returns void. A stored handler can use a subset of these callback inputs. For combinations that cannot be stored, such as a handler mixed with a `WeakSet` and an array, promise resolution and direct `typeof` checks still work when the check does not need to distinguish non-callable alternatives. Stateful literals cannot copy reassigned methods or use keys computed at run time or of several possible names (the key could be `then`). They cannot copy methods from a parameter, a field or a source in another function, or from a call result whose methods use the function's own names. A promise-forwarding `then` method can use its parameters elsewhere only to test them, and an override must forward too. A direct `then` call on a `PromiseLike<T>` value that a class of the program implements needs a named receiver and promise-forwarding classes declared in the calling module. Stateful literals follow the capture restrictions for [local classes](classes.md). Class methods need supported callback signatures. Their rejection callback can take a string, number, boolean, bigint, symbol, compiled `Error` subclass instance or no argument.
 - A module constant holding the thenable object a call made (`const shared = outer();` where `outer` returns a literal with `then`) when the compiler cannot keep it as data. Write the literal at module level, or make it in the function that awaits it.
 - A field initializer of a class extending Promise that reads a name its constructor also declares: the initializers run in the constructor body, where the declaration would hide the name.
-- Async function values where the function type does not return a promise (an async arrow stored where a `() => Promise<T>` is expected works, with the capture rules above).
+- Async function values where the function type returns a value that is not a promise, such as `() => unknown`. An async arrow or module function stands where the type returns a promise, `void` (the promise is discarded) or `void | Promise<T>`, with the capture rules above.
 - Unsupported host APIs such as workers and the stream forms listed under [Streams](host-apis.md#streams). See the [host platform layer](host-apis.md) (including [`fetch`](host-apis.md#fetch)).

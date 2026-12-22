@@ -14,6 +14,7 @@
 import ts from 'typescript';
 import { DYN } from './dynamic.mjs';
 import { promisedOf } from './promises.mjs';
+import { assignedWithin, constantPerIteration, madeInIteration } from './captures.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -252,7 +253,7 @@ export function createGeneratorLowering(ctx) {
   function asyncIterable(value, node) {
     value = iterableInput(value, node);
     const parts = generatorParts(value.type);
-    if (parts?.async) return value;
+    if (parts?.async) return iterate(value);
     const element = ctx.elementOf(value.type) ?? parts?.yields;
     if (!element) fail(node, `for await needs an async iterable, an array or an iterable, got ${value.type}`);
     if (ctx.elementOf(value.type)) checkCopied(node, 'for await over an array');
@@ -261,7 +262,7 @@ export function createGeneratorLowering(ctx) {
     // return() must settle before the async-from-sync wrapper can discard it.
     const returns = asyncCompletion(parts);
     const type = generatorType({ yields, returns, sent: returns && parts.sent, async: true });
-    return { type, ir: { kind: 'genasyncfrom', input: value.ir } };
+    return { type, ir: { kind: 'genasyncfrom', input: iterate(value).ir } };
   }
 
   // Only private, directly called module functions have a closed set of
@@ -340,7 +341,7 @@ export function createGeneratorLowering(ctx) {
   // The iterator (or array) a `yield*` delegates to.
   function delegated(node, locals) {
     const { yields, returns, sent, async } = bodyType(node);
-    let input = iterableInput(ctx.owned(ctx.expression(node.expression, locals), node.expression), node.expression);
+    let input = sharedArrayIterator(iterableInput(ctx.owned(ctx.expression(node.expression, locals), node.expression), node.expression));
     const source = async && ctx.asyncClassIterator(input, node.expression, true);
     if (source) input = source.methods ? asyncAdapter(source.iterator, source.methods) : source.iterator;
     // In an async generator, an array or sync iterator goes through an async-from-sync
@@ -350,6 +351,7 @@ export function createGeneratorLowering(ctx) {
       if (async) checkCopied(node.expression, 'yield* over an array');
       return input;
     }
+    input = iterate(input);
     let inner = generatorParts(input.type);
     if (async && inner && !inner.async) {
       const completion = asyncCompletion(inner);
@@ -408,15 +410,22 @@ export function createGeneratorLowering(ctx) {
     return found;
   }
 
+  // Whether `loop` is a `for...of` of a generator body that yields inside it.
+  function suspendsInside(loop) {
+    return ts.isForOfStatement(loop) && Boolean(enclosingGenerator(loop)) && yieldsIn(loop.statement);
+  }
+
   // A loop over a collection in a generator body: when the collection is a field or module
   // state and the body yields, code running while the generator is suspended could change it,
   // which JavaScript's live iteration would see (the compiled loop reads it once).
   function checkSuspendedLoop(loop, input) {
-    if (!enclosingGenerator(loop)) return;
-    let ir = input;
+    if (!enclosingGenerator(loop) || ctx.readsLive(loop)) return;
+    let ir = input.ir;
     while (ir && ['unwrap', 'group', 'some'].includes(ir.kind)) ir = ir.value;
     if (ir?.kind !== 'load' || !yieldsIn(loop.statement)) return;
-    fail(loop.expression, 'iterating a field or module state across a yield is unsupported (JavaScript would see changes made while the generator is suspended); iterate a copy (for example [...x])');
+    // As a shared handle the collection is read live, as JavaScript reads it.
+    const message = 'iterating a field or module state across a yield is unsupported (JavaScript would see changes made while the generator is suspended); iterate a copy (for example [...x])';
+    ctx.failShared(loop.expression, ctx.shareableKind(input.type), message);
   }
 
   // Whether a value of this compiler type holds an iterator (also inside records).
@@ -554,12 +563,27 @@ export function createGeneratorLowering(ctx) {
         const local = symbol && locals.get(symbol);
         if (local && !local.cell && !local.caught) {
           if (ctx.hasFn(local.type)) fail(node, `a generator cannot capture the function value ${node.text}`);
-          if (local.type === 'bytes' || local.type === 'dataview') fail(node, `a generator cannot capture the borrowed bytes ${node.text}`);
-          if (changes(symbol, local)) fail(node, `a generator cannot capture ${node.text}, which changes (JavaScript would share the variable)`);
+          // Borrowed bytes would be a copy: the program's byte arrays are shared handles instead.
+          if (local.type === 'bytes' || local.type === 'dataview') {
+            ctx.failShared(node, ctx.shareableKind(local.type), `a generator cannot capture the borrowed bytes ${node.text}`);
+          }
+          // A shared handle changed in place (not assigned again) is the same collection.
+          const changed = ctx.sharedHandle(local.type) ? assignedWithin(ctx.currentFunction(), symbol, ctx.referenced)
+            : changes(symbol, local);
+          if (changed && !(madeInIteration(symbol, fnNode) && constantPerIteration(symbol, ctx.referenced))) {
+            // A collection changed in place is shared as a handle.
+            const kind = ctx.shareableKind(local.type);
+            const message = `a generator cannot capture ${node.text}, which changes (JavaScript would share the variable)`;
+            if (kind && !assignedWithin(ctx.currentFunction(), symbol, ctx.referenced)) ctx.failShared(node, kind, message);
+            fail(node, message);
+          }
           const declaration = symbol.valueDeclaration;
-          if ((ctx.isComposite(local.type) || ctx.hasFn(local.type)) && declaration && ts.isParameter(declaration)
-              && declaration.parent === fn && mayOutlive(fn)) {
-            fail(node, `a generator cannot capture the parameter ${node.text}: its caller may change it later`);
+          if ((ctx.isComposite(local.type) || ctx.hasFn(local.type)) && !ctx.sharedHandle(local.type) && declaration
+              && ts.isParameter(declaration) && declaration.parent === fn && mayOutlive(fn)) {
+            const kind = ctx.shareableKind(local.type);
+            const message = `a generator cannot capture the parameter ${node.text}: its caller may change it later`;
+            if (kind) ctx.failShared(node, kind, message);
+            fail(node, message);
           }
         }
       }
@@ -636,14 +660,82 @@ export function createGeneratorLowering(ctx) {
     if (!yields || target !== generatorType({ yields })) return undefined;
     if (ctx.mapOf(value.type) || ctx.setOf(value.type)) {
       const iterator = collectionInput(value, node);
-      if (iterator.type === target) return iterator.ir;
+      // A Set's values are an array already; a Map's entries are collected once (the Map
+      // cannot change: see collectionInput).
+      const set = ctx.setOf(value.type);
+      if (iterator.type === target) {
+        return repeated(set ? `array<${set}>` : `array<${yields}>`,
+          set ? iterator.ir.input : { kind: 'gendrain', input: iterator.ir });
+      }
     }
     if (ctx.elementOf(value.type) === yields) {
       checkCopied(node, 'an iterator over an array');
-      return { kind: 'genfromarray', input: value.ir };
+      return repeated(value.type, value.ir);
     }
     if (yieldedOf(value.type) === yields && value.type !== target) return { kind: 'generase', input: value.ir };
     return undefined;
+  }
+
+  // An array where an `Iterable` is expected: every iteration reads it from the start.
+  function repeated(type, value) {
+    const name = `__tsr_source${loops++}`;
+    return { kind: 'geniterable', name, type, value, make: { kind: 'genfromarray', input: { kind: 'variable', name } } };
+  }
+
+  // An object whose `[Symbol.iterator]()` makes each iterator, converted to an `Iterable`:
+  // `make` gives the iterator of the object held in a variable.
+  function reiterable(value, make) {
+    const name = `__tsr_source${loops++}`;
+    return { kind: 'geniterable', name, type: value.type, value: value.ir,
+      make: make({ type: value.type, ir: { kind: 'variable', name } }).ir };
+  }
+
+  // An object with a `[Symbol.asyncIterator]()` method where an `AsyncIterable` is expected:
+  // its async iterator, made anew for each iteration unless the object is its own.
+  function fromAsyncClass(value, target, node, ownIterator) {
+    if (!generatorParts(target)?.async) return undefined;
+    const make = held => {
+      const source = ctx.asyncClassIterator(held, node);
+      return source && (source.methods ? asyncAdapter(source.iterator, source.methods) : source.iterator);
+    };
+    const iterator = make(value);
+    if (iterator?.type !== target) return undefined;
+    return ownIterator ? iterator.ir : reiterable(value, make);
+  }
+
+  // An iterator over a shared array, which reads it live as JavaScript's array iterator does
+  // (and like it has no `return()` or `throw()`, and stays done).
+  function sharedArrayIterator(value) {
+    const element = ctx.elementOf(ctx.sharedItems(value.type) ?? '');
+    if (!element || ctx.definedOf(element) || element.startsWith('nullish<')) return value;
+    const id = adapters++;
+    const [handle, index] = [`__tsr_array${id}`, `__tsr_index${id}`];
+    const at = `__tsr_item${id}`;
+    const number = text => ({ kind: 'literal', type: 'f64', value: text });
+    const cell = { kind: 'variable', name: index };
+    const item = { kind: 'variable', name: at };
+    const set = next => ({ kind: 'expr', value: { kind: 'cellset', cell, value: next } });
+    const body = [
+      { kind: 'let', name: at, type: `optional<${element}>`, mutable: false, value: { kind: 'arrayat',
+        input: { kind: 'load', target: { kind: 'field', object: { kind: 'variable', name: handle }, field: 'items' } },
+        index: { kind: 'cellget', cell } } },
+      // (Past the end of any array once it has been done.)
+      { kind: 'if', test: { kind: 'isundefined', value: item, negate: false }, yes: [set(number('1e300'))],
+        no: [set({ kind: 'binary', op: '+', left: { kind: 'cellget', cell }, right: number('1') })] },
+      { kind: 'return', value: item },
+    ];
+    const type = generatorType({ yields: element });
+    const next = { kind: 'func', type: `func<optional<${element}>>`,
+      value: { kind: 'closure', type: `fn<optional<${element}>>`, params: [], body } };
+    return { type, ir: { kind: 'bind', name: handle, value: value.ir, then: {
+      kind: 'bind', name: index, value: { kind: 'cellnew', value: number('0') },
+      then: { kind: 'genmethods', type, next, return: null, throw: null } } } };
+  }
+
+  // The iterator a loop or a delegation reads (`[Symbol.iterator]()` of the value).
+  function iterate(value) {
+    const parts = generatorParts(value.type);
+    return parts ? { ...value, ir: { kind: 'geniterate', input: value.ir } } : value;
   }
 
   // Generator expressions: `yield` used as a value, `iterator.next(value)`,
@@ -1060,12 +1152,23 @@ export function createGeneratorLowering(ctx) {
     const callee = node.expression;
     if (ts.isElementAccessExpression(callee) && !callee.questionDotToken && !node.questionDotToken && !node.arguments.length) {
       const key = ctx.stripParens(callee.argumentExpression);
+      if (ts.isPropertyAccessExpression(key) && key.name.text === 'asyncIterator' && key.expression.getText() === 'Symbol'
+          && generatorParts(ctx.valueType(ctx.typeAt(callee.expression)) ?? '')?.async) {
+        return iterate(ctx.expression(callee.expression, locals));
+      }
       if (ts.isPropertyAccessExpression(key) && key.name.text === 'iterator' && ts.isIdentifier(key.expression)
           && key.expression.text === 'Symbol' && libraryDeclared(checker.getSymbolAtLocation(key.expression))) {
         if (ctx.valueType(ctx.typeAt(callee.expression)) === 'host<urlsearchparams>') {
           return paramsIterator(ctx.expression(callee.expression, locals));
         }
         if (ctx.collectionType(callee.expression)) return collectionInput(ctx.expression(callee.expression, locals), callee.expression);
+        const parts = generatorParts(ctx.valueType(ctx.typeAt(callee.expression)) ?? '');
+        if (parts && !parts.async) {
+          const value = ctx.expression(callee.expression, locals);
+          if (!ctx.elementOf(value.type)) return iterate(value);
+          checkCopied(callee.expression, 'an iterator over an array');
+          return { type: generatorType(parts), ir: { kind: 'genfromarray', input: value.ir } };
+        }
       }
     }
     if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken || node.questionDotToken || node.arguments.length
@@ -1164,7 +1267,7 @@ export function createGeneratorLowering(ctx) {
     const close = { kind: 'expr', value: { kind: 'genreturn', input: { kind: 'variable', name: iter } } };
     const isOpen = { kind: 'variable', name: open };
     return [
-      { kind: 'let', name: iter, type: input.type, mutable: false, value: input.ir },
+      { kind: 'let', name: iter, type: input.type, mutable: false, value: iterate(input).ir },
       { kind: 'let', name: open, type: 'bool', mutable: true, value: { kind: 'literal', type: 'bool', value: 'false' } },
       { kind: 'try',
         body: [{ kind: 'for', init: [], update: [], body: [flag(false), { kind: 'genstep', iter, ...step }, flag(true), ...body] }],
@@ -1176,7 +1279,7 @@ export function createGeneratorLowering(ctx) {
     ];
   }
 
-  return { valueType, body, statement, expression, fromArray, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
+  return { valueType, body, statement, expression, suspendsInside, fromArray, fromAsyncClass, reiterable, iterate, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
     isGenerator, resultOf, resolvedResult, containsIterator, paramsIterator, collectionInput,
     checkSuspendedLoop };
 }

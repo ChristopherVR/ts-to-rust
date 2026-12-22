@@ -455,17 +455,27 @@ function nameImmediateCall(context, { statement, callee, fn }) {
   context.list.push({ start, end: callee.end, origin: start, parts, text: parts.map(part => part.text).join('') });
 }
 
+// The scheduling functions, by the arguments before the ones the callback receives.
+const SCHEDULERS = new Map([['setTimeout', 2], ['setInterval', 2], ['setImmediate', 1], ['queueMicrotask', 1], ['nextTick', 1]]);
+
 // A function of the program passed by name to then, catch or finally (`p.then(show)`): the
 // promise calls it once with `this` undefined and one argument (none for finally), as the arrow
-// function `(a) => show(a)` does. A function declaration, or a const holding an arrow or function
-// expression declared before the call; never one the program assigns.
+// function `(a) => show(a)` does. Likewise a scheduled callback passed no arguments
+// (`setTimeout(tick, 10)`), as `() => { tick(); }`. A function declaration, or a const holding
+// an arrow or function expression declared before the call; never one the program assigns.
 function promiseCallback(context, node, symbol, declarations) {
   const call = node.parent;
   if (!ts.isCallExpression(call) || !call.arguments.includes(node)) return false;
   const callee = strip(call.expression);
-  if (!ts.isPropertyAccessExpression(callee) || !['then', 'catch', 'finally'].includes(callee.name.text)) return false;
+  const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : '';
+  const scheduled = SCHEDULERS.has(name) && call.arguments[0] === node && call.arguments.length <= SCHEDULERS.get(name)
+    && (name === 'nextTick' ? ts.isPropertyAccessExpression(callee) && callee.expression.getText() === 'process'
+      : ts.isIdentifier(callee));
+  if (!scheduled && (!ts.isPropertyAccessExpression(callee) || !['then', 'catch', 'finally'].includes(name))) return false;
   if (context.assigned.has(symbol)) return false;
-  const place = callbackCall(context, node);
+  // (A scheduling function of the program is not the global one.)
+  const place = scheduled ? { lib: context.checker.getSymbolAtLocation(ts.isIdentifier(callee) ? callee : callee.name)
+    ?.declarations?.every(item => item.getSourceFile().isDeclarationFile) } : callbackCall(context, node);
   if (!place?.lib || place.array) return false;
   let fn;
   if (declarations.every(ts.isFunctionDeclaration)) fn = declarations.find(item => item.body);
@@ -475,7 +485,7 @@ function promiseCallback(context, node, symbol, declarations) {
     if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) fn = value;
   }
   if (!fn || fn.asteriskToken || ownParameters(fn).some(parameter => parameter.dotDotDotToken)) return false;
-  const supplied = contextualCount(context, node);
+  const supplied = scheduled ? 0 : contextualCount(context, node);
   if (supplied === undefined) return false;
   const parameters = ownParameters(fn).slice(0, supplied);
   const names = parameters.map(() => context.fresh());
@@ -488,7 +498,7 @@ function promiseCallback(context, node, symbol, declarations) {
     return `${names[index]}: ${text}`;
   });
   context.list.push({ start: node.getStart(context.file), end: node.end,
-    text: `(${typed.join(', ')}) => ${node.text}(${names.join(', ')})` });
+    text: scheduled ? `() => { ${node.text}(); }` : `(${typed.join(', ')}) => ${node.text}(${names.join(', ')})` });
   return true;
 }
 

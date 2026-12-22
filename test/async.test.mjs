@@ -2589,7 +2589,7 @@ export async function sleeping(): Promise<string> {
 }`, /needs a Promise<void>/u);
   rejects(t, `export async function f(): Promise<void> {
   return new Promise<void>(resolve => { const r = resolve; r(); });
-}`, /can only be called, or passed as a timer/u);
+}`, /resolve and reject can only be called/u);
 });
 
 test('timer callback arguments are evaluated once and delivered on every invocation', async t => {
@@ -4032,14 +4032,6 @@ export async function f(): Promise<number> { let t = 0; for await (const x of fe
   return typeof channel;
 }`, /MessageChannel is not provided by the host platform layer/u);
   rejects(t, `export function f(): void { requestIdleCallback(() => {}); }`, /requestIdleCallback is unsupported/u);
-  rejects(t, `class Log { text = ''; }
-export async function f(): Promise<string> {
-  const log = new Log();
-  let n = 0;
-  setTimeout(() => { log.text += String(n); }, 0);
-  n = 1;
-  return log.text;
-}`, /which changes/u);
   rejects(t, `interface Thenable { then(resolve: (value: number) => void): void }
 declare const t: Thenable;
 export async function f(): Promise<number> { return await t; }`, /t is declared without an implementation/u);
