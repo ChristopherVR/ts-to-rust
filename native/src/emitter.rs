@@ -2875,6 +2875,17 @@ impl<'m> Emitter<'m> {
                 }
                 self.line(depth, &each);
             }
+            // A block of its own (`if (true)`): a Rust block, so what it assigns counts as
+            // assigned after it (rustc does not evaluate the condition).
+            Stmt::If { test, yes, no }
+                if matches!(test, Expr::Literal { value, .. } if value == "true")
+                    && no.as_ref().is_none_or(|no| no.is_empty()) =>
+            {
+                self.line(depth, "{");
+                self.release_iterated();
+                self.block(yes, scope, result, depth, in_loop)?;
+                self.line(depth, "}");
+            }
             Stmt::If { test, yes, no } => {
                 let mut condition = self
                     .expression(test, scope)?

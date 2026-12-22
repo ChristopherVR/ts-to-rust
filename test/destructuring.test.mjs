@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
 import { frontEnd } from './support/front-end.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
@@ -97,3 +98,33 @@ test('array destructuring, slice, increments and shorthand tables match JavaScri
   success(run('clippy-driver', ['--edition=2024', '-Dwarnings', 'main.rs', '-o', executable]));
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), lines);
 });
+
+// Locals declared without a value and first assigned by a destructuring assignment: the block the
+// assignment runs in assigns them for certain.
+const LATE = `
+function pair(): [number, string] { return [1, 'a']; }
+export function tuple(): string {
+  let x: number, y: string;
+  [x, y] = pair();
+  return x + y;
+}
+export function record(): string {
+  let x: number, y: string;
+  ({ x, y } = { x: 2, y: 'b' });
+  return x + y;
+}
+export function rest(): string {
+  let first: number, others: number[];
+  const all: [number, ...number[]] = [1, 2, 3];
+  [first, ...others] = all;
+  return first + others.join();
+}
+export function split(): string {
+  let k: string, v: string;
+  [k, v] = 'a=b'.split('=') as [string, string];
+  return k + v;
+}
+`;
+
+test('a destructuring assignment initializes locals declared without a value', t =>
+  compareStrings(t, LATE, ['tuple', 'record', 'rest', 'split']));
