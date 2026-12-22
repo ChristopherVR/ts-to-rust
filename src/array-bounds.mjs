@@ -23,6 +23,7 @@
 //   `splice`, length change or reassignment of it, no use of it that lets other code change it,
 //   and, unless it is a local no other code can reach, no call of the program's own code.
 import ts from 'typescript';
+import { createRowLengths } from './row-lengths.mjs';
 
 const K = ts.SyntaxKind;
 // Array methods that never shorten their array (callbacks are checked as code of the region).
@@ -44,6 +45,9 @@ const LIBRARY_READS = new Set(['log', 'info', 'warn', 'error', 'debug', 'dir', '
   'max', 'min', 'includes', 'indexOf', 'lastIndexOf', 'inspect', 'format', 'isDeepStrictEqual', 'structuredClone', 'is']);
 
 export function createBounds({ checker, isLibrary, sourceFiles }) {
+  let rows;
+  const rowsOf = declaration => (rows ??= createRowLengths({ checker, sourceFiles, strip, outermost, symbolOf, functionOf,
+    constantInteger, isWriteTarget, madeLengthOf: lengthOfNew, sameValue, isLibraryName, libraryReads: LIBRARY_READS }))(declaration);
   const strip = node => {
     for (;;) {
       if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isAsExpression(node)
@@ -985,6 +989,11 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
   }
   // The length a local array is made with: a literal count, or the length expression.
   function madeLength(path, site) {
+    // A row of an array of arrays (src/row-lengths.mjs).
+    if (path.length === 2 && isIndexPart(path[1]) && path[0] !== 'this') {
+      const rows = rowsOf(path[0].valueDeclaration);
+      return rows && { from: undefined, ...rows };
+    }
     if (path.length !== 1 || path[0] === 'this') return undefined;
     const declaration = rootOf(path[0].valueDeclaration);
     if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer) return undefined;
@@ -996,6 +1005,15 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     if (ts.isArrayLiteralExpression(init)) {
       return init.elements.some(ts.isSpreadElement) ? undefined : { from, count: init.elements.length };
     }
+    const length = lengthOfNew(init);
+    if (!length) return undefined;
+    // A literal or constant count that is an array length; Array.from takes ToLength of it.
+    const value = constantInteger(length);
+    if (value !== undefined) return value >= 0 ? { from, count: value, length } : undefined;
+    return literal(length) === undefined ? { from, length } : undefined;
+  }
+  // The length expression of `new Array(n).fill(v)` or `Array.from({ length: n }, f)`.
+  function lengthOfNew(init) {
     let length;
     // `new Array(n).fill(v)` or `Array(n).fill(v)`.
     if (ts.isCallExpression(init) && ts.isPropertyAccessExpression(strip(init.expression)) && strip(init.expression).name.text === 'fill') {
@@ -1013,11 +1031,7 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
         if (ts.isShorthandPropertyAssignment(property) && property.name.text === 'length') length = property.name;
       }
     }
-    if (!length) return undefined;
-    // A literal or constant count that is an array length; Array.from takes ToLength of it.
-    const value = constantInteger(length);
-    if (value !== undefined) return value >= 0 ? { from, count: value, length } : undefined;
-    return literal(length) === undefined ? { from, length } : undefined;
+    return length;
   }
   // The value of a length written as integer literals and constants of them (`n + 1`, `3 * w`).
   function constantInteger(node, seen = new Set()) {
