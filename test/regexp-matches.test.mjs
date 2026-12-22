@@ -71,10 +71,19 @@ test('assignments used as values and lastIndex writes match JavaScript', async t
   await compareStrings(t, ASSIGNMENTS, ['execLoop', 'lastIndexExpr']);
 });
 
-test('assignments of collections kept as values and of function locals fail at conversion', t => {
+test('an array assigned and kept is the same array', t => compareStrings(t, `
+export function kept(): string { let a: number[] = []; const b = (a = [1]); b.push(2); return String(a.length); }
+export function chained(): string {
+  let a: number[] = [], c: number[] = [];
+  const b = (a = c = [1]);
+  b.push(2);
+  a.push(3);
+  return [a.join(), b.join(), c.join(), String(a === c), String(b === a)].join('|');
+}
+`, ['kept', 'chained']));
+
+test('assignments of function locals kept as values fail at conversion', t => {
   rejects(t, [
-    ['an array kept', 'export function f(): number { let a: number[] = []; const b = (a = [1]); b.push(2); return a.length; }',
-      /only read in place/u],
     ['a function local', 'export function f(): number { let g = (x: number) => x; const h = (x: number) => x + 1; return (g = h)(1); }',
       /function/u],
   ]);
