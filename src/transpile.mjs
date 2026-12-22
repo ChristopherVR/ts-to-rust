@@ -10709,26 +10709,35 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!TYPED_ARRAYS.has(name)) unsupported('this typed array (a Buffer shows as <Buffer ...>)');
       return { t: 'typed', name };
     }
+    // A shared collection is shown from a copy of what its handle holds.
+    const held = sharedCollectionOf(irType);
+    if (held) return { t: 'shared', v: inspectShape(type, held.items.type, node) };
     const record = recordOf(irType);
-    if (record && !sharedRecordOf(irType)) {
+    const shared = record && sharedRecords.get(record);
+    if (record && !shared?.unionBase) {
       const key = 'inspect|' + record + '|' + checker.typeToString(defined);
       if (inspectRecords.has(key)) return { t: 'ref', id: inspectRecords.get(key).id };
       const entry = { id: inspectTable.length, shape: { t: 'record', name: record, fields: [] }, node, operation: 'util.inspect' };
       inspectTable.push(entry.shape);
       inspectRecords.set(key, entry);
+      // A property added later goes last, so optional fields need their positions.
+      if (shared) entry.mutableOrder = recordFields(irType).length > 1
+        && recordFields(irType).some(field => checker.getPropertyOfType(defined, field.name)?.flags & ts.SymbolFlags.Optional);
       for (const field of recordFields(irType)) {
         if (symbolNames.has(field.name)) unsupported('a record with symbol keys');
         const property = checker.getPropertyOfType(defined, field.name);
         if (!property && /^tsrOwn/u.test(field.name)) continue;
+        // A field of an object with identity is read by its member's name.
+        const ir = shared ? { ir: shared.members.get(field.name).ir } : {};
         if (!property || field.hidden) {
           if (hasFn(field.type) || funcOf(definedOf(field.type))) unsupported(`a record with the function field ${field.name}`);
           const v = undeclaredShape(field, inspectShape, node) ?? unsupported('this record');
-          entry.shape.fields.push({ field: field.name, v, ...field.hidden ? { optional: true } : {} });
+          entry.shape.fields.push({ field: field.name, v, ...field.hidden ? { optional: true } : {}, ...ir });
           continue;
         }
         if (hasFn(field.type)) unsupported(`a record with the function field ${field.name}`);
         const shape = inspectShape(checker.getTypeOfSymbolAtLocation(property, node), field.type, node);
-        entry.shape.fields.push({ field: field.name, v: shape, ...property.flags & ts.SymbolFlags.Optional ? { optional: true } : {} });
+        entry.shape.fields.push({ field: field.name, v: shape, ...property.flags & ts.SymbolFlags.Optional ? { optional: true } : {}, ...ir });
       }
       return { t: 'ref', id: entry.id };
     }

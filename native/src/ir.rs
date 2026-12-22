@@ -244,6 +244,10 @@ pub(crate) enum InspectShape {
         root: String,
         classes: Vec<InspectObjectClass>,
     },
+    /// A collection held by a shared handle.
+    Shared {
+        v: Box<InspectShape>,
+    },
     /// The record or class hierarchy at this index of the module's `inspect` table.
     Ref {
         id: usize,
@@ -256,6 +260,9 @@ pub(crate) enum InspectShape {
 #[serde(deny_unknown_fields)]
 pub(crate) struct InspectEntry {
     pub field: String,
+    /// The class member holding the field, for a record that is an object with identity.
+    #[serde(default)]
+    pub ir: Option<String>,
     #[serde(default)]
     pub key: Option<String>,
     pub v: InspectShape,
