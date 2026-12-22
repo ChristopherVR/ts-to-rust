@@ -30,6 +30,7 @@ import { assignedWithin, constantPerIteration, iterationCells, madeInIteration, 
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
+import { rewriteConsoleAliases } from './console-aliases.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
 import { createDictLogical } from './dict-logical.mjs';
@@ -578,6 +579,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const receivers = rewriteObjectMethods(program, source, host, errorsOf);
   if (receivers) {
     program = receivers;
+    source = program.getSourceFile(input);
+  }
+  // Names given to console methods (src/console-aliases.mjs).
+  const consoles = rewriteConsoleAliases(program, source, host, errorsOf);
+  if (consoles) {
+    program = consoles;
     source = program.getSourceFile(input);
   }
   // Methods passed as callbacks without their object, and the `name` and `length` of declared

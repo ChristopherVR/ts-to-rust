@@ -318,6 +318,8 @@ When the first argument is a string, Node.js's `util.format` specifiers `%s`, `%
 
 `%o` shows a value with `showHidden` and depth 4, as Node.js does (`[length]` of arrays, the `[BYTES_PER_ELEMENT]`, `[length]`, `[byteLength]`, `[byteOffset]` and `[buffer]` of typed arrays, and `[Getter]`, `[Setter]` and `[Getter/Setter]` for a class's accessors). `%O` shows it as `util.inspect` does. `%j` writes JSON (`[Circular]` for a cycle). `%s` of an object shows it with depth 0.
 
+A `const` naming a method (`const log = console.log`, `const { log, error: fail } = console`, `console.log.bind(console)`) writes as the method does wherever it is used; an exported one, or one in an object literal, fails at conversion.
+
 `console.table(data, properties?)` draws Node.js's table of an array, object, `Map`, `Set` or class instance, with a column for each property of its rows (or for each of `properties`); other values are logged as they are. A cell shows a value as `util.inspect` does on one line, with three elements of an array and no depth for an object of more than two properties. A table of an object that holds itself stops the program.
 
 `console.assert(condition, ...messages)` evaluates all arguments and writes an assertion message to standard error only when the condition is falsy. A leading spread supplies the condition from the first argument after expansion. An empty argument list fails the assertion.
