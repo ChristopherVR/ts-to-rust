@@ -83,6 +83,229 @@ pub mod __tsr_host_intl {
         list_format_parts(items, &format.0)
     }
 
+    /// ECMA-402's SetNumberFormatDigitOptions of options known only when the program runs, for
+    /// a spec compiled without them: its rounding type, minimum integer digits, fraction digits
+    /// and significant digits, or the RangeError message. `settings` are the rounding priority,
+    /// the notation when compact and the default fraction digits.
+    fn digit_settings(
+        integer: Option<f64>,
+        fraction: (Option<f64>, Option<f64>),
+        significant: (Option<f64>, Option<f64>),
+        settings: &[u16],
+    ) -> Result<(char, [u32; 5]), &'static str> {
+        /// `GetNumberOption`: in range, then rounded down.
+        fn number(value: Option<f64>, range: (f64, f64)) -> Result<Option<u32>, ()> {
+            match value {
+                None => Ok(None),
+                Some(value) if value >= range.0 && value <= range.1 => Ok(Some(value as u32)),
+                Some(_) => Err(()),
+            }
+        }
+        let settings = String::from_utf16_lossy(settings);
+        let mut settings = settings.split(' ');
+        let priority = settings.next().unwrap_or_default();
+        let compact = settings.next() == Some("compact");
+        let mut default = || settings.next().and_then(|v| v.parse().ok()).unwrap_or(0_u32);
+        let (minimum_default, maximum_default) = (default(), default());
+        let integer = number(integer, (1.0, 21.0))
+            .map_err(|()| "minimumIntegerDigits value is out of range.")?
+            .unwrap_or(1);
+        let has_significant = significant.0.is_some() || significant.1.is_some();
+        let has_fraction = fraction.0.is_some() || fraction.1.is_some();
+        let (mut needs_significant, mut needs_fraction) = (true, true);
+        if priority == "auto" {
+            needs_significant = has_significant;
+            needs_fraction = !(needs_significant || !has_fraction && compact);
+        }
+        let mut digits = [integer, 0, 0, 1, 21];
+        if needs_significant && has_significant {
+            digits[3] = number(significant.0, (1.0, 21.0))
+                .map_err(|()| "minimumSignificantDigits value is out of range.")?
+                .unwrap_or(1);
+            digits[4] = number(significant.1, (f64::from(digits[3]), 21.0))
+                .map_err(|()| "maximumSignificantDigits value is out of range.")?
+                .unwrap_or(21);
+        }
+        if needs_fraction {
+            let minimum = number(fraction.0, (0.0, 100.0))
+                .map_err(|()| "minimumFractionDigits value is out of range.")?;
+            let maximum = number(fraction.1, (0.0, 100.0))
+                .map_err(|()| "maximumFractionDigits value is out of range.")?;
+            let (minimum, maximum) = match (minimum, maximum) {
+                (None, None) => (minimum_default, maximum_default),
+                (None, Some(maximum)) => (minimum_default.min(maximum), maximum),
+                (Some(minimum), None) => (minimum, maximum_default.max(minimum)),
+                (Some(minimum), Some(maximum)) if minimum <= maximum => (minimum, maximum),
+                _ => return Err("maximumFractionDigits value is out of range."),
+            };
+            digits[1] = minimum;
+            digits[2] = maximum;
+        }
+        let kind = if !needs_significant && !needs_fraction {
+            digits = [integer, 0, 0, 1, 2];
+            'm'
+        } else if priority == "morePrecision" {
+            'm'
+        } else if priority == "lessPrecision" {
+            'l'
+        } else if has_significant {
+            's'
+        } else {
+            'f'
+        };
+        Ok((kind, digits))
+    }
+
+    /// The RangeError message of digit options that are out of range.
+    pub fn digits_problem(
+        integer: Option<f64>,
+        minimum_fraction: Option<f64>,
+        maximum_fraction: Option<f64>,
+        minimum_significant: Option<f64>,
+        maximum_significant: Option<f64>,
+        settings: &[u16],
+    ) -> Option<Vec<u16>> {
+        digit_settings(
+            integer,
+            (minimum_fraction, maximum_fraction),
+            (minimum_significant, maximum_significant),
+            settings,
+        )
+        .err()
+        .map(|message| message.encode_utf16().collect())
+    }
+
+    /// A number format's spec with the digit options applied to its rounding settings.
+    pub fn with_digits(
+        spec: &[u16],
+        integer: Option<f64>,
+        minimum_fraction: Option<f64>,
+        maximum_fraction: Option<f64>,
+        minimum_significant: Option<f64>,
+        maximum_significant: Option<f64>,
+        settings: &[u16],
+    ) -> Vec<u16> {
+        let Ok((kind, digits)) = digit_settings(
+            integer,
+            (minimum_fraction, maximum_fraction),
+            (minimum_significant, maximum_significant),
+            settings,
+        ) else {
+            return spec.to_vec();
+        };
+        // The rounding settings are the sixth field: type, the five digit counts, then the
+        // increment, mode and trailing zeros.
+        let fields: Vec<&[u16]> = spec.split(|unit| *unit == 1).collect();
+        let mut out = Vec::with_capacity(spec.len());
+        for (index, field) in fields.iter().enumerate() {
+            if index > 0 {
+                out.push(1);
+            }
+            if index != 5 {
+                out.extend_from_slice(field);
+                continue;
+            }
+            let mut rounding = ::std::vec![::std::format!("{kind}")];
+            rounding.extend(digits.iter().map(u32::to_string));
+            out.extend(rounding.join("\u{2}").encode_utf16());
+            for rest in field.split(|unit| *unit == 2).skip(6) {
+                out.push(2);
+                out.extend_from_slice(rest);
+            }
+        }
+        out
+    }
+
+    /// A currency code is three ASCII letters; another throws this RangeError.
+    pub fn currency_problem(code: &[u16]) -> Option<Vec<u16>> {
+        let well_formed = code.len() == 3
+            && code
+                .iter()
+                .all(|unit| u8::try_from(*unit).is_ok_and(|b| b.is_ascii_alphabetic()));
+        (!well_formed).then(|| {
+            // (V8 reads the code's UTF-8 bytes as Latin-1 into the message.)
+            let mut message: Vec<u16> = "Invalid currency code : ".encode_utf16().collect();
+            for point in ::core::char::decode_utf16(code.iter().copied()) {
+                match point {
+                    Ok(point) => message.extend(point.encode_utf8(&mut [0; 4]).bytes().map(u16::from)),
+                    // (A lone surrogate is written as if it were a character.)
+                    Err(error) => {
+                        let unit = error.unpaired_surrogate();
+                        message.extend([
+                            0xe0 | unit >> 12,
+                            0x80 | unit >> 6 & 0x3f,
+                            0x80 | unit & 0x3f,
+                        ]);
+                    }
+                }
+            }
+            message
+        })
+    }
+
+    /// The number of a code among `codes` (three letters each, those with formats of their
+    /// own), or their count for another code.
+    pub fn currency_index(code: &[u16], codes: &[u16]) -> f64 {
+        let upper: Vec<u16> = code.iter().map(|unit| upper_letter(*unit)).collect();
+        codes
+            .chunks(3)
+            .position(|known| known == upper)
+            .unwrap_or(codes.len() / 3) as f64
+    }
+
+    fn upper_letter(unit: u16) -> u16 {
+        u8::try_from(unit).map_or(unit, |byte| u16::from(byte.to_ascii_uppercase()))
+    }
+
+    /// A currency format's spec, with `XQQ` (the format of an unknown code) replaced by `code`.
+    pub fn currency_spec(spec: &[u16], code: &[u16]) -> Vec<u16> {
+        let placeholder: [u16; 3] = [88, 81, 81];
+        let mut out = Vec::with_capacity(spec.len());
+        let mut at = 0;
+        while at < spec.len() {
+            if spec[at..].starts_with(&placeholder) {
+                out.extend(code.iter().map(|unit| upper_letter(*unit)));
+                at += placeholder.len();
+            } else {
+                out.push(spec[at]);
+                at += 1;
+            }
+        }
+        out
+    }
+
+    /// A copy of a program's strings, made where they are passed.
+    pub fn copied_texts(texts: Vec<Vec<u16>>) -> Vec<Vec<u16>> {
+        texts
+    }
+
+    /// The list of a `supportedValuesOf` key in `table` (`key=a,b|...`).
+    fn listed_values(key: &[u16], table: &[u16]) -> Option<Vec<Vec<u16>>> {
+        table.split(|unit| *unit == u16::from(b'|')).find_map(|entry| {
+            let values = entry.strip_prefix(key)?.strip_prefix(&[u16::from(b'=')])?;
+            Some(
+                values
+                    .split(|unit| *unit == u16::from(b','))
+                    .map(<[u16]>::to_vec)
+                    .collect(),
+            )
+        })
+    }
+
+    /// The RangeError message of a `supportedValuesOf` key that has no list.
+    pub fn key_problem(key: &[u16], table: &[u16]) -> Option<Vec<u16>> {
+        listed_values(key, table).is_none().then(|| {
+            let mut message: Vec<u16> = "Invalid key : ".encode_utf16().collect();
+            message.extend_from_slice(key);
+            message
+        })
+    }
+
+    /// `Intl.supportedValuesOf(key)` of a key that has a list.
+    pub fn supported_values(key: &[u16], table: &[u16]) -> Vec<Vec<u16>> {
+        listed_values(key, table).unwrap_or_default()
+    }
+
     /// `Intl.ListFormat.prototype.format` with a spec from src/intl.mjs's `listFormatSpec`.
     pub fn list_format(items: Vec<Vec<u16>>, spec: &[u16]) -> Vec<u16> {
         list_parts(&items, spec)

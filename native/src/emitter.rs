@@ -13369,6 +13369,10 @@ fn is_fresh(value: &Expr) -> bool {
     if let Expr::Unwrap { value } | Expr::Some { value } = value {
         return is_fresh(value);
     }
+    // A value that is there or else throws.
+    if let Expr::Expect { value, .. } = value {
+        return is_fresh(value);
+    }
     // An optional chain or a binding whose result is fresh.
     if let Expr::OptionalChain { then, .. } | Expr::Bind { then, .. } = value {
         return is_fresh(then);

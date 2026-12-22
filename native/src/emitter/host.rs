@@ -440,6 +440,8 @@ const INTL: &str = "__tsr_host_intl";
 const LOCALE_TAGS: &str = "__tsr_host_locale_tags";
 /// The generated tables of the formats compiled for locales chosen at run time.
 const LOCALE_TABLES: &str = "__tsr_host_locale_tables";
+/// The generated texts of compiled formats chosen at run time.
+const LOCALE_TEXTS: &str = "__tsr_host_locale_texts";
 pub(super) const ICU: &str = "__tsr_host_icu";
 const PROCESS: &str = "__tsr_host_process";
 const URL: &str = "__tsr_host_url";
@@ -638,6 +640,7 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
         &[],
     ),
     (LOCALE_TABLES, "", &[]),
+    (LOCALE_TEXTS, "", &[]),
     // Intl.NumberFormat and Intl.PluralRules with specs resolved at conversion (src/intl.mjs).
     (INTL, include_str!("../host/intl.rs"), &[]),
     // Intl.Collator and Intl.Segmenter on ICU4X, with the data the front end chose (followed
@@ -1750,8 +1753,113 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
-        "intl.armText",
+        "intl.withDigits",
+        INTL,
+        "with_digits",
+        None,
+        [
+            Text,
+            Value(optional_number),
+            Value(optional_number),
+            Value(optional_number),
+            Value(optional_number),
+            Value(optional_number),
+            Text
+        ],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.digitsProblem",
+        INTL,
+        "digits_problem",
+        None,
+        [
+            Value(optional_number),
+            Value(optional_number),
+            Value(optional_number),
+            Value(optional_number),
+            Value(optional_number),
+            Text
+        ],
+        Returns::Type(optional_text),
+        false
+    ),
+    op!(
+        "intl.copiedTexts",
+        INTL,
+        "copied_texts",
+        None,
+        [Value(texts)],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.keyProblem",
+        INTL,
+        "key_problem",
+        None,
+        [Text, Text],
+        Returns::Type(optional_text),
+        false
+    ),
+    op!(
+        "intl.supportedValues",
+        INTL,
+        "supported_values",
+        None,
+        [Text, Text],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.canonicalLocales",
+        LOCALE_TAGS,
+        "canonical_locales",
+        None,
+        [Value(texts)],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.supportedLocales",
         LOCALE_TABLES,
+        "supported_locales",
+        None,
+        [Value(texts), Number],
+        Returns::Type(texts),
+        false
+    ),
+    op!(
+        "intl.currencyIndex",
+        INTL,
+        "currency_index",
+        None,
+        [Text, Text],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "intl.currencySpec",
+        INTL,
+        "currency_spec",
+        None,
+        [Text, Text],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "intl.currencyProblem",
+        INTL,
+        "currency_problem",
+        None,
+        [Text],
+        Returns::Type(optional_text),
+        false
+    ),
+    op!(
+        "intl.armText",
+        LOCALE_TEXTS,
         "arm_text",
         None,
         [Number, Number],
@@ -6424,7 +6532,7 @@ fn base64_literal(bytes: &[u8]) -> String {
 
 /// `__tsr_host_locale_tables`: for each `Intl` call whose locale is chosen at run time, the
 /// format of every locale Node.js has (src/intl-runtime.mjs).
-fn locale_tables(tables: &[String], (strings, columns): (&[String], &[Vec<u32>])) -> String {
+fn locale_tables(tables: &[String]) -> String {
     let mut out = String::from(
         "\n/// The formats of the locales of Node.js's ICU (CLDR, Unicode, Inc., Unicode License v3:\n\
          /// https://www.unicode.org/license.txt) for locales chosen at run time.\n\
@@ -6455,64 +6563,78 @@ fn locale_tables(tables: &[String], (strings, columns): (&[String], &[Vec<u32>])
          \x20           tags::table(TABLES[index], &CACHE[index]),\n\
          \x20           super::__tsr_host_locale::default_tag,\n\
          \x20       )\n\
+         \x20   }\n\n\
+         \x20   /// The requested tags with an available locale in table `table`.\n\
+         \x20   pub fn supported_locales(requested: Vec<Vec<u16>>, table: f64) -> Vec<Vec<u16>> {\n\
+         \x20       tags::supported_locales(&requested, TABLES[table as usize])\n\
          \x20   }\n",
     );
-    if !columns.is_empty() {
-        // The texts share most of their fields: each is kept as a list of pieces, split after
-        // the separators of a format's fields.
-        let mut pieces: Vec<&str> = Vec::new();
-        let mut numbered: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        let texts: Vec<String> = strings
-            .iter()
-            .map(|text| {
-                let numbers: Vec<String> = text
-                    .split_inclusive(['\u{1}', '\u{5}', '\u{f}'])
-                    .map(|piece| {
-                        numbered
-                            .entry(piece)
-                            .or_insert_with(|| {
-                                pieces.push(piece);
-                                pieces.len() - 1
-                            })
-                            .to_string()
-                    })
-                    .collect();
-                numbers.join(",")
-            })
-            .collect();
-        out.push_str(&format!(
-            "\n    static PIECES: [&str; {}] = [\n",
-            pieces.len()
-        ));
-        for piece in &pieces {
-            out.push_str(&format!("        {piece:?},\n"));
-        }
-        out.push_str(&format!(
-            "    ];\n    static TEXTS: [&[u32]; {}] = [\n",
-            texts.len()
-        ));
-        for numbers in texts {
-            out.push_str(&format!("        &[{numbers}],\n"));
-        }
-        out.push_str(&format!(
-            "    ];\n    static COLUMNS: [&[u32]; {}] = [\n",
-            columns.len()
-        ));
-        for column in columns {
-            let numbers: Vec<String> = column.iter().map(u32::to_string).collect();
-            out.push_str(&format!("        &[{}],\n", numbers.join(",")));
-        }
-        out.push_str(
-            "    ];\n\n\
-             \x20   /// The text of format number `arm` in column `column`.\n\
-             \x20   pub fn arm_text(arm: f64, column: f64) -> Vec<u16> {\n\
-             \x20       TEXTS[COLUMNS[column as usize][arm as usize] as usize]\n\
-             \x20           .iter()\n\
-             \x20           .flat_map(|&piece| PIECES[piece as usize].encode_utf16())\n\
-             \x20           .collect()\n\
-             \x20   }\n",
-        );
+    out.push_str("}\n");
+    out
+}
+
+/// `__tsr_host_locale_texts`: the texts of compiled formats chosen at run time, and for each
+/// place that reads one, each choice's text.
+fn locale_texts((strings, columns): (&[String], &[Vec<u32>])) -> String {
+    let mut out = String::from(
+        "\n/// Formats of Node.js's ICU (CLDR, Unicode, Inc., Unicode License v3) chosen at run time.\n\
+         pub mod __tsr_host_locale_texts {\n\
+         \x20   use ::std::vec::Vec;\n",
+    );
+    // The texts share most of their fields: each is kept as a list of pieces, split after
+    // the separators of a format's fields.
+    let mut pieces: Vec<&str> = Vec::new();
+    let mut numbered: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let texts: Vec<String> = strings
+        .iter()
+        .map(|text| {
+            let numbers: Vec<String> = text
+                .split_inclusive(['\u{1}', '\u{5}', '\u{f}'])
+                .map(|piece| {
+                    numbered
+                        .entry(piece)
+                        .or_insert_with(|| {
+                            pieces.push(piece);
+                            pieces.len() - 1
+                        })
+                        .to_string()
+                })
+                .collect();
+            numbers.join(",")
+        })
+        .collect();
+    out.push_str(&format!(
+        "\n    static PIECES: [&str; {}] = [\n",
+        pieces.len()
+    ));
+    for piece in &pieces {
+        out.push_str(&format!("        {piece:?},\n"));
     }
+    out.push_str(&format!(
+        "    ];\n    static TEXTS: [&[u32]; {}] = [\n",
+        texts.len()
+    ));
+    for numbers in texts {
+        out.push_str(&format!("        &[{numbers}],\n"));
+    }
+    out.push_str(&format!(
+        "    ];\n    static COLUMNS: [&[u32]; {}] = [\n",
+        columns.len()
+    ));
+    for column in columns {
+        let numbers: Vec<String> = column.iter().map(u32::to_string).collect();
+        out.push_str(&format!("        &[{}],\n", numbers.join(",")));
+    }
+    out.push_str(
+        "    ];\n\n\
+         \x20   /// The text of format number `arm` in column `column`.\n\
+         \x20   pub fn arm_text(arm: f64, column: f64) -> Vec<u16> {\n\
+         \x20       TEXTS[COLUMNS[column as usize][arm as usize] as usize]\n\
+         \x20           .iter()\n\
+         \x20           .flat_map(|&piece| PIECES[piece as usize].encode_utf16())\n\
+         \x20           .collect()\n\
+         \x20   }\n",
+    );
     out.push_str("}\n");
     out
 }
@@ -7330,7 +7452,11 @@ impl Emitter<'_> {
                 continue;
             }
             if *module == LOCALE_TABLES {
-                out.push_str(&locale_tables(self.locale_tables, self.locale_texts));
+                out.push_str(&locale_tables(self.locale_tables));
+                continue;
+            }
+            if *module == LOCALE_TEXTS {
+                out.push_str(&locale_texts(self.locale_texts));
                 continue;
             }
             out.push('\n');

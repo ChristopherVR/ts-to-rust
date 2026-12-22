@@ -40,7 +40,7 @@ Out-of-range digits or a radix outside 2 through 36 raise a catchable `RangeErro
 
 ## Locale formatting
 
-`n.toLocaleString(locales, options)`, `new Intl.NumberFormat(locales, options).format(n)` (also without `new`, or on a `const` bound to the formatter) and `new Intl.PluralRules(locales, options).select(n)` take locales as a literal, a list of them, expressions whose type is a finite union of literals, or any `string`, `string[]` or missing value [known only at run time](#locales-known-only-at-run-time); options as an object literal or a record whose values are literals or finite unions. Every combination is resolved at conversion by the compiler's ICU into a format the program carries; an invalid choice made at run time throws Node.js's catchable `RangeError` or `TypeError`, and an invalid literal fails at conversion.
+`n.toLocaleString(locales, options)`, `new Intl.NumberFormat(locales, options).format(n)` (also without `new`, or on a `const` bound to the formatter) and `new Intl.PluralRules(locales, options).select(n)` take locales as a literal, a list of them, expressions whose type is a finite union of literals, or any `string`, `string[]` or missing value [known only at run time](#locales-known-only-at-run-time); options as an object literal or a record whose values are literals or finite unions, or [known only at run time](#options-known-only-at-run-time) for digit counts and currency codes. Every combination is resolved at conversion by the compiler's ICU into a format the program carries; an invalid choice made at run time throws Node.js's catchable `RangeError` or `TypeError`, and an invalid literal fails at conversion.
 
 ```ts
 const price = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
@@ -74,7 +74,7 @@ For a code of type `string`, and for an `Intl.DisplayNames` held as a value, the
 
 Patterns that spell their number out (French compact long `mille`, Arabic `يوم` for one day, Hebrew `לפני שנייה`) are formatted as ICU does, without the number's parts.
 
-Fails at conversion: option values of type `string`, scientific formats whose unit or currency name depends on the plural form, ranges of scientific formats whose exponent has a direction mark (Arabic, Persian), `Intl.PluralRules`' `select` of a string or `bigint`, and an `Intl.DisplayNames` of type `language` or `calendar` with a `string` code or as a value. [`Intl.Collator` and `Intl.Segmenter`](strings.md#intlcollator-and-intlsegmenter) are described with strings.
+Fails at conversion: other option values of type `string`, scientific formats whose unit or currency name depends on the plural form, ranges of scientific formats whose exponent has a direction mark (Arabic, Persian), `Intl.PluralRules`' `select` of a string or `bigint`, and an `Intl.DisplayNames` of type `language` or `calendar` with a `string` code or as a value. [`Intl.Collator` and `Intl.Segmenter`](strings.md#intlcollator-and-intlsegmenter) are described with strings.
 
 ### Locales known only at run time
 
@@ -90,9 +90,22 @@ The compiler compiles the call's format for every locale Node.js has (about 950 
 
 The tables are part of the generated source, only in programs that use a run-time locale: a plain `toLocaleString(locale)` adds about 0.2 MB, a relative time formatter about 1 MB, and display names of regions or currencies about 2 MB each. Conversion takes a few seconds for numbers and plural rules, about a minute for display names and a few minutes for a relative time formatter. Like every compiled format, they are those of the converting Node.js's ICU, not of the Node.js the program's original would run on.
 
+### Options known only at run time
+
+The digit options (`minimumIntegerDigits`, `minimumFractionDigits`, `maximumFractionDigits`, `minimumSignificantDigits`, `maximumSignificantDigits`) of a number format can be any `number` (or `number | undefined`): the program applies them as ECMA-402 does, with Node.js's `RangeError` for values out of range. A `roundingIncrement` other than 1 then fails at conversion.
+
+`currency` can be any `string` with a literal locale or a finite union of locales: the program carries the format of every currency ICU formats differently from a code it does not know (about 300) and one for the other codes, and throws Node.js's `RangeError: Invalid currency code : ...` for a code that is not three letters. Such a format adds about 0.1 to 0.3 MB of source, and takes literal digit options. With a `string` or missing locale it fails at conversion.
+
+```ts
+export function money(amount: number, currency: string, places: number): string {
+  return amount.toLocaleString('en-US', { style: 'currency', currency }) + ' '
+    + amount.toLocaleString('en-US', { maximumFractionDigits: places });
+}
+```
+
 ### `Intl` lists
 
-`Intl.supportedValuesOf(key)`, `Intl.getCanonicalLocales(tags)` and each constructor's `supportedLocalesOf(tags)` take literal strings (or an array of literals) and no options. The lists are those of the compiler's Node.js, as compiled formats are. A computed argument fails at conversion.
+`Intl.supportedValuesOf(key)`, `Intl.getCanonicalLocales(tags)` and each constructor's `supportedLocalesOf(tags)` take strings (or an array of strings), literal or known only at run time, and no options. The lists are those of the compiler's Node.js, as compiled formats are, with Node.js's `RangeError` for an invalid tag or key. A tag chosen at run time is [canonicalized](#locales-known-only-at-run-time) by the program; canonicalizing its `tz`, `rg` or `sd` key, or one of the rare forms the program does not canonicalize, stops it.
 
 ## Integer operators
 

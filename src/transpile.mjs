@@ -929,7 +929,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     toText: (value, node) => toText(value, node), tempName: prefix => '__tsr_' + prefix + chainCount++ });
   // Intl's lists of supported values and locales (src/intl-static.mjs).
   const intlStatic = createIntlStatic({ ts, builtin, textLiteral, fail, arrayType: arrayOf,
-    stripAssertions: node => stripAssertions(node) });
+    stripAssertions: node => stripAssertions(node), runtime: (...args) => intlRuntime.localeList(...args) });
   // Locales chosen when the program runs (src/intl-runtime.mjs).
   const intlRuntime = createIntlRuntime({ ts, checker, fail, numberIr, arrayOf, optionalOf,
     expression: (node, locals) => expression(node, locals), stripAssertions: node => stripAssertions(node),
@@ -9795,7 +9795,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(node, 'optional and generic calls are not supported');
       }
       const target = node.expression;
-      const listed = intlStatic(node);
+      const listed = intlStatic(node, locals);
       if (listed) return listed;
       if (ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'encode'
           && (isEncoder(target.expression) || ts.isIdentifier(stripParens(target.expression))
@@ -16881,7 +16881,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const computed = bindings.length > (spec ? 0 : range || compare ? 2 : 1) + (runtimeLocales ? 1 : 0);
     const failure = (name, message) => ({ kind: 'expect',
       value: { kind: 'undefined', type: numbered ? 'optionalnumber' : listed ? optionalOf(arrayOf('text')) : 'optionaltext', annotated: true },
-      error: { kind: 'newerror', name, message: literal(message) } });
+      error: { kind: 'newerror', name, message: typeof message === 'string' ? literal(message) : message } });
     const choose = (test, yes, no) => JSON.stringify(yes) === JSON.stringify(no) ? yes
       : { kind: 'conditional', test, yes, no };
     function format({ tag }, options = config, index = 0, list = fields) {
@@ -16893,21 +16893,29 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (index === list.length) {
         let text;
+        let digits;
         try {
-          text = intlSpec(kind, tag, options, Boolean(parts), range || spec && kind === 'NumberFormat' && numberRanges(),
+          const compile = chosen => intlSpec(kind, tag, chosen, Boolean(parts), range || spec && kind === 'NumberFormat' && numberRanges(),
             exact || spec && kind === 'NumberFormat' && exactNumbers()).text;
+          digits = kind === 'NumberFormat' && (intlRuntime.withCurrency(node, tag, options, compile, runtimeLocales)
+            || intlRuntime.withDigits(node, options, compile));
+          text = digits ? undefined : compile(options);
         } catch (error) {
           if (error instanceof IntlUnsupported) fail(node, `Unsupported ${label} for ${tag}: ${error.message}`);
           if (!computed) fail(node, `Invalid ${label} options: ` + error.message);
           return failure(error.name, error.message);
         }
         if (display) return text === undefined ? { kind: 'undefined', type: 'optionaltext', annotated: true } : { kind: 'some', value: literal(text) };
-        if (spec) return icu ? icuSpecIndex(kind, text) : literal(text);
+        // The compiled format: with digit options known at run time, changed by the program.
+        const compiled = digits ? digits.spec : text === undefined ? undefined : literal(text);
+        const checked = result => digits ? { kind: 'conditional', test: { kind: 'isundefined', value: digits.problem, negate: false },
+          yes: result, no: failure('RangeError', { kind: 'unwrap', value: digits.problem }) } : result;
+        if (spec) return icu ? icuSpecIndex(kind, text) : checked(compiled);
         if (kind === 'Collator') return { kind: 'host', op: 'intl.collatorCompare', args: [input, end, icuSpecIndex(kind, text)] };
         if (kind === 'Segmenter') return { kind: 'host', op: 'intl.segment', args: [input, icuSpecIndex(kind, text)] };
         if (range) {
           const op = parts === 'range' ? 'intl.numberRange' : 'intl.numberRangeParts';
-          return checkedRange([input, end], { kind: 'host', op, args: [input, end, literal(text)] }, parts === 'rangeParts');
+          return checked(checkedRange([input, end], { kind: 'host', op, args: [input, end, compiled] }, parts === 'rangeParts'));
         }
         if (kind === 'RelativeTimeFormat') {
           // A value that is not finite throws, as in Node.js.
@@ -16917,7 +16925,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         const op = kind === 'PluralRules' ? 'intl.pluralSelect' : kind === 'ListFormat' ? (parts ? 'intl.listFormatParts' : 'intl.listFormat')
           : exact ? parts ? 'intl.numberFormatTextParts' : 'intl.numberFormatText' : parts ? 'intl.numberFormatParts' : 'intl.numberFormat';
-        return { kind: 'host', op, args: [input, literal(text)] };
+        return checked({ kind: 'host', op, args: [input, compiled] });
       }
       const { key, choices, name, optional } = list[index];
       const variable = { kind: 'variable', name };
@@ -16985,6 +16993,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           test: { kind: 'isundefined', value: variable, negate: false }, yes: numberIr('f64', '-2'), no: read } });
         fields.push({ key, choices: [new RuntimeZone({ kind: 'variable', name: zone },
           arg.type === 'text' ? variable : { kind: 'unwrap', value: variable })], name });
+        return;
+      }
+      const bound = (name, value) => (optionalRecord?.reads ?? bindings).push({ name, value });
+      const digits = schema === NUMBER_OPTIONS && (intlRuntime.digitOption(key, present, arg, optional, bound)
+        || intlRuntime.currencyOption(key, present, arg, optional, bound));
+      if (digits) {
+        fields.push(digits);
         return;
       }
       const expected = schema.number.includes(key) ? 'f64' : schema.bool.includes(key)
@@ -30345,8 +30360,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ...(environment.length ? { environment } : {}),
     ...(entryNamespaces.length ? { namespaces: { variants: namespaceVariants(), exports: entryNamespaces } } : {}),
     ...(icuData.payloads.length || icuData.segmenters.length ? { icu: icuData } : {}),
-    ...(intlRuntime.tables.length ? { localetables: intlRuntime.tables, localestrings: intlRuntime.strings,
-      localecolumns: intlRuntime.columns } : {}) };
+    ...(intlRuntime.tables.length ? { localetables: intlRuntime.tables } : {}),
+    ...(intlRuntime.columns.length ? { localestrings: intlRuntime.strings, localecolumns: intlRuntime.columns } : {}) };
   if (interopIr && sharedCollections.size && [...JSON.stringify(interopIr).matchAll(/class<([A-Za-z0-9]+)>/gu)]
     .some(match => sharedCollectionByName.has(match[1]))) {
     throw new Error(`${source.fileName}: a collection the program shares cannot cross into a package kept as JavaScript`);

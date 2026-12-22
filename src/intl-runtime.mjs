@@ -7,7 +7,7 @@
 // up its locales as V8 does (native/src/host/locale_tags.rs) in a table of `tag=number`.
 
 import { availableLocales } from './intl-locales.mjs';
-import { PLURAL_PROBES } from './intl.mjs';
+import { IntlUnsupported, PLURAL_PROBES } from './intl.mjs';
 
 // The `u` keys that change a constructor's formats, in the order of a tag, and the values a
 // table holds entries for besides the locale's own (also each calendar a locale prefers, and
@@ -213,7 +213,8 @@ export function createIntlRuntime({ ts, checker, expression, fail, stripAssertio
     }
     const value = expression(arg, locals);
     if (value.type === 'text') return list([value.ir]);
-    if (value.type === arrayOf('text')) return value.ir;
+    // (The program's array is copied: the list is a value of its own.)
+    if (value.type === arrayOf('text')) return host('intl.copiedTexts', value.ir);
     // `string | string[]`, the type of `Intl.LocalesArgument` parameters.
     const either = `union<text;${arrayOf('text')}>`;
     const fresh = () => '__tsr_locales' + count++;
@@ -343,5 +344,140 @@ export function createIntlRuntime({ ts, checker, expression, fail, stripAssertio
       then: { kind: 'conditional', test: { kind: 'isundefined', value: message, negate: false }, yes: resolve, no: thrown } };
   }
 
-  return { isRuntime, isAbsent: argument => isAbsent(stripped(argument)), requested, select, shared, sharedDate, tables, strings, columns };
+  // --- Digit options known only at run time -------------------------------------------------------
+
+  const DIGITS = ['minimumIntegerDigits', 'minimumFractionDigits', 'maximumFractionDigits', 'minimumSignificantDigits',
+    'maximumSignificantDigits'];
+  class RuntimeDigits {
+    constructor(ir) {
+      this.ir = ir;
+    }
+  }
+  // The field of a number option whose type is any number (`digits: number`), or undefined:
+  // `present` are its types besides undefined, `arg` its value.
+  function digitOption(key, present, arg, optional, bind) {
+    if (!DIGITS.includes(key) || !present.length || present.every(type => type.isNumberLiteral())) return undefined;
+    if (arg.type !== (optional ? 'optionalnumber' : 'f64')) return undefined;
+    const name = '__tsr_locale_digits' + count++;
+    bind(name, arg.ir);
+    const variable = { kind: 'variable', name };
+    return { key, name, choices: [new RuntimeDigits(optional ? variable : { kind: 'some', value: variable })] };
+  }
+
+  // A NumberFormat whose `options` hold digit options known only at run time: the spec is
+  // compiled without digit options, and the program applies all of them to it as ECMA-402
+  // does. `compile(options)` gives the spec's text; `spec` in the result is the changed spec's IR
+  // and `problem` the RangeError message of values out of range (undefined: no such options).
+  function withDigits(node, options, compile) {
+    if (!DIGITS.some(key => options[key] instanceof RuntimeDigits)) return undefined;
+    if (options.roundingIncrement !== undefined && options.roundingIncrement !== 1) {
+      throw new IntlUnsupported('roundingIncrement needs literal digit options');
+    }
+    const rest = Object.fromEntries(Object.entries(options).filter(([key]) => !DIGITS.includes(key)));
+    const text = compile(rest);
+    const notation = rest.notation ?? 'standard';
+    const currency = rest.style === 'currency' && notation === 'standard'
+      ? new Intl.NumberFormat('en', { style: 'currency', currency: rest.currency }).resolvedOptions().minimumFractionDigits
+      : undefined;
+    const digits = DIGITS.map(key => options[key] instanceof RuntimeDigits ? options[key].ir
+      : options[key] === undefined ? { kind: 'undefined', type: 'optionalnumber', annotated: true }
+        : { kind: 'some', value: numberIr('f64', String(options[key])) });
+    const settings = literal([rest.roundingPriority ?? 'auto', notation === 'compact' ? 'compact' : '',
+      currency ?? 0, currency ?? (rest.style === 'percent' ? 0 : 3)].join(' '));
+    return { spec: host('intl.withDigits', literal(text), ...digits, settings),
+      problem: host('intl.digitsProblem', ...digits, settings) };
+  }
+
+  // --- Currency codes known only at run time ------------------------------------------------------
+
+  class RuntimeCurrency {
+    constructor(ir) {
+      this.ir = ir;
+    }
+  }
+  function currencyOption(key, present, arg, optional, bind) {
+    if (key !== 'currency' || optional || arg.type !== 'text' || !present.length
+        || present.every(type => type.isStringLiteral())) return undefined;
+    const name = '__tsr_locale_currency' + count++;
+    bind(name, arg.ir);
+    return { key, name, choices: [new RuntimeCurrency({ kind: 'variable', name })] };
+  }
+
+  // The codes ICU formats otherwise than a code it does not know (`XQQ`), in this locale.
+  const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  function knownCurrencies(tag, options) {
+    const shown = code => {
+      const format = new Intl.NumberFormat(tag, { ...options, currency: code });
+      return [1, 1234.5].map(value => format.formatToParts(value).map(part => part.value).join('')).join('|');
+    };
+    const unknown = shown('XQQ');
+    const codes = [];
+    for (const a of letters) for (const b of letters) for (const c of letters) {
+      const code = a + b + c;
+      if (code !== 'XQQ' && shown(code) !== unknown.replaceAll('XQQ', code)) codes.push(code);
+    }
+    return codes;
+  }
+
+  // A currency NumberFormat of the locale `tag` whose code is known only at run time: the spec
+  // of each currency ICU knows and one for the others, chosen by the program. `compile(options)`
+  // gives a spec's text; `spec` in the result is the chosen spec's IR and `problem` the
+  // RangeError message of a code that is not well formed.
+  function withCurrency(node, tag, options, compile, runtimeLocales) {
+    const currency = options.currency;
+    if (!(currency instanceof RuntimeCurrency)) return undefined;
+    if (runtimeLocales) throw new IntlUnsupported('a currency code known only at run time needs a literal locale (or a finite union)');
+    if (Object.entries(options).some(([key, value]) => key !== 'currency' && typeof value === 'object')) {
+      throw new IntlUnsupported('a currency code known only at run time needs literal digit options');
+    }
+    if (options.style !== 'currency') return { spec: literal(compile({ ...options, currency: undefined })), problem: currencyProblem(currency.ir) };
+    const codes = knownCurrencies(tag, options);
+    const column = [...codes, 'XQQ'].map(code => intern(compile({ ...options, currency: code })));
+    let number = columns.findIndex(other => other.join() === column.join());
+    if (number < 0) number = columns.push(column) - 1;
+    const chosen = host('intl.currencyIndex', currency.ir, literal(codes.join('')));
+    return { spec: host('intl.currencySpec', host('intl.armText', chosen, numberIr('f64', String(number))), currency.ir),
+      problem: currencyProblem(currency.ir) };
+  }
+  const currencyProblem = code => host('intl.currencyProblem', code);
+
+  // `Intl.getCanonicalLocales(locales)`, `Intl[kind].supportedLocalesOf(locales)` or
+  // `Intl.supportedValuesOf(key)` (`call`) of an argument known only at run time.
+  function localeList(node, call, kind, argument, locals) {
+    if (call === 'supportedValuesOf') return valuesList(node, argument, locals);
+    const name = '__tsr_locales_listed' + count++;
+    const locales = { kind: 'variable', name };
+    const type = arrayOf('text');
+    let listed;
+    if (kind) {
+      const available = availableLocales(kind).join(' ');
+      let table = tables.indexOf('|' + available);
+      if (table < 0) table = tables.push('|' + available) - 1;
+      listed = host('intl.supportedLocales', locales, numberIr('f64', String(table)));
+    } else listed = host('intl.canonicalLocales', locales);
+    const message = { kind: 'variable', name: name + '_problem' };
+    const thrown = { kind: 'expect', value: { kind: 'undefined', type: optionalOf(type), annotated: true },
+      error: { kind: 'newerror', name: 'RangeError', message: { kind: 'unwrap', value: message } } };
+    return { type, ir: { kind: 'bind', name, value: requested(node, argument, locals), then: { kind: 'bind', name: message.name,
+      value: host('intl.localeProblem', locales), then: { kind: 'conditional',
+        test: { kind: 'isundefined', value: message, negate: false }, yes: listed, no: thrown } } } };
+  }
+
+  function valuesList(node, argument, locals) {
+    const key = expression(argument, locals);
+    if (key.type !== 'text') fail(argument, 'Intl.supportedValuesOf takes a string key');
+    const name = '__tsr_values_key' + count++;
+    const variable = { kind: 'variable', name };
+    const keys = ['calendar', 'collation', 'currency', 'numberingSystem', 'timeZone', 'unit'];
+    const table = literal(keys.map(k => k + '=' + Intl.supportedValuesOf(k).join(',')).join('|'));
+    const type = arrayOf('text');
+    const message = { kind: 'variable', name: name + '_problem' };
+    const thrown = { kind: 'expect', value: { kind: 'undefined', type: optionalOf(type), annotated: true },
+      error: { kind: 'newerror', name: 'RangeError', message: { kind: 'unwrap', value: message } } };
+    return { type, ir: { kind: 'bind', name, value: key.ir, then: { kind: 'bind', name: message.name,
+      value: host('intl.keyProblem', variable, table), then: { kind: 'conditional',
+        test: { kind: 'isundefined', value: message, negate: false }, yes: host('intl.supportedValues', variable, table), no: thrown } } } };
+  }
+
+  return { localeList, currencyOption, withCurrency, digitOption, withDigits, isRuntime, isAbsent: argument => isAbsent(stripped(argument)), requested, select, shared, sharedDate, tables, strings, columns };
 }

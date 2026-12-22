@@ -641,7 +641,7 @@ pub mod __tsr_host_locale_tags {
     }
 
     /// `Intl.getCanonicalLocales` of a list of well-formed tags.
-    pub fn canonical_locales(requested: &[Vec<u16>]) -> Vec<Vec<u16>> {
+    pub fn canonical_locales(requested: Vec<Vec<u16>>) -> Vec<Vec<u16>> {
         let mut out: Vec<Vec<u16>> = Vec::new();
         for tag in requested.iter().filter_map(|tag| parse(tag).ok()) {
             if ["tz", "rg", "sd"].iter().any(|key| tag.keyword(key).is_some()) {
@@ -658,5 +658,21 @@ pub mod __tsr_host_locale_tags {
             }
         }
         out
+    }
+
+    /// `supportedLocalesOf`: the canonical requested tags with an available locale (of the
+    /// space-separated, sorted `available`, after a `|`).
+    pub fn supported_locales(requested: &[Vec<u16>], available: &str) -> Vec<Vec<u16>> {
+        let entries: Vec<Entry> = available
+            .trim_start_matches('|')
+            .split(' ')
+            .map(|tag| (tag, 0, ""))
+            .collect();
+        canonical_locales(requested.to_vec())
+            .into_iter()
+            .filter(|tag| {
+                parse(tag).is_ok_and(|parsed| best(&entries, &parsed.base()).is_some())
+            })
+            .collect()
     }
 }
