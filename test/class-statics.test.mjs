@@ -15,3 +15,27 @@ function names(): string[] { return ['a', 'b'].map(s => s + '!'); }
 export function run(): string { return [Temp.ZERO.c, Temp.NAMES.join(), Temp.TOTAL, Temp.of(2).c, Temp.ZERO === Temp.ZERO].join(' '); }
 `, ['run']);
 });
+
+test('constructor.name and constructor comparisons of class instances', async t => {
+  await compareStrings(t, `
+class Base { who(): string { return this.constructor.name; } same(o: Base): boolean { return this.constructor === o.constructor; } }
+class Impl extends Base {}
+class More extends Impl {}
+abstract class Shape { toString() { return this.constructor.name + '()'; } }
+class Square extends Shape {}
+class AppError extends Error { describe() { return this.constructor.name + ':' + this.message; } }
+class NotFound extends AppError {}
+class Box<T> { constructor(readonly v: T) {} kind() { return this.constructor.name; } }
+const Named = class {};
+function isBase(o: Base) { return o.constructor === Base; }
+let made = 0;
+function build(): Base { made++; return new Impl(); }
+export function run(): string {
+  const all: Base[] = [new Base(), new Impl(), new More()];
+  return [all.map(i => i.who()).join(), all.map(isBase).join(), all[1]!.constructor === Impl, all[2]!.constructor !== Impl,
+    Impl === all[1]!.constructor, all[0]!.same(all[1]!), all[1]!.same(new Impl()), String(new Square()), new NotFound('x').describe(),
+    new AppError('y').describe(), new Box(1).kind() + new Box('s').constructor.name, new Named().constructor.name,
+    build().constructor.name, made].join(' ');
+}
+`, ['run']);
+});

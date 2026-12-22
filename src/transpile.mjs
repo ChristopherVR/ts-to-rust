@@ -9,6 +9,7 @@ import { JsError } from './js-model.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { instantiated, rewriteNamespaces } from './namespaces.mjs';
 import { fieldAccessorBindings, fieldAccessorFunctions, implementsAbstract } from './abstract-fields.mjs';
+import { createConstructorReads } from './constructor-reads.mjs';
 import { createEnums, enumDeclarations, enumLiteralType, isAmbientEnum, isConstEnum, isEnumSymbol } from './enums.mjs';
 import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
 import { findNamespaceParameters, findRuntimeNamespaces, namespaceTypeModules } from './namespace-values.mjs';
@@ -862,6 +863,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
     return evaluateModules(module, name);
   } });
+  // `constructor.name` and `constructor === C` of class instances (src/constructor-reads.mjs).
+  const constructorRead = createConstructorReads({ checker, typeAt: node => typeAt(node), classes: () => classList,
+    builtin: identifier => builtin(identifier), value: (node, locals) => expression(node, locals), nameOf: info => jsClassName(info),
+    targetOf: node => classBySymbol.get(targetSymbol(node))?.node, fresh: () => '__tsr_constructed' + chainCount++ });
   // Packages kept as JavaScript (--interop-package, src/interop.mjs).
   const interop = createInterop(interopPackages, { checker, fail, isDefaultLibrary,
     expression: (node, locals) => expression(node, locals), coerce: (value, target, node) => coerce(value, target, node),
@@ -7205,7 +7210,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (selected) return node === member && readsCollection(node) ? readShared(selected, node) : selected;
     }
     if (ctorState && constructedName(node)) return { type: 'text', ir: textLiteral(className_(ctorState.info, node)) };
-    const special = caughtSpecial(node, locals);
+    const special = caughtSpecial(node, locals) ?? constructorRead(node, locals);
     if (special) return special;
     const instanceRead = caughtInstanceRead(node, locals);
     if (instanceRead) return instanceRead;
