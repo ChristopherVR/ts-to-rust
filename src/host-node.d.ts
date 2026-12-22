@@ -980,45 +980,67 @@ declare module 'stream/promises' {
   export * from 'node:stream/promises';
 }
 
+/**
+ * `node:assert`: the function and its methods. `export =` is not allowed in a declaration file
+ * of an ES module package, so the module has a default export and named ones (as `node:path`).
+ */
+declare function TsrNodeAssert(value: unknown, message?: string | Error): asserts value;
+declare namespace TsrNodeAssert {
+  function ok(value: unknown, message?: string | Error): asserts value;
+  function equal(actual: unknown, expected: unknown, message?: string | Error): void;
+  function notEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+  function strictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+  function notStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+  function deepEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+  function deepStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+  function notDeepStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+  function fail(message?: string | Error): never;
+  function ifError(value: unknown): void;
+  function match(value: string, regExp: RegExp, message?: string | Error): void;
+  function doesNotMatch(value: string, regExp: RegExp, message?: string | Error): void;
+  function throws(block: () => unknown, message?: string): void;
+  function throws(block: () => unknown, error: object, message?: string): void;
+  function doesNotThrow(block: () => unknown, message?: string): void;
+  function rejects(block: (() => Promise<unknown>) | Promise<unknown>, message?: string): Promise<void>;
+  function rejects(block: (() => Promise<unknown>) | Promise<unknown>, error: object, message?: string): Promise<void>;
+  function doesNotReject(block: (() => Promise<unknown>) | Promise<unknown>, message?: string): Promise<void>;
+  const strict: typeof TsrNodeAssert;
+}
+
 declare module 'node:assert' {
-  function assert(value: unknown, message?: string | Error): asserts value;
-  namespace assert {
-    function ok(value: unknown, message?: string | Error): asserts value;
-    function equal(actual: unknown, expected: unknown, message?: string | Error): void;
-    function notEqual(actual: unknown, expected: unknown, message?: string | Error): void;
-    function strictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
-    function notStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
-    function deepEqual(actual: unknown, expected: unknown, message?: string | Error): void;
-    function deepStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
-    function notDeepStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
-    function fail(message?: string | Error): never;
-    function ifError(value: unknown): void;
-    function match(value: string, regExp: RegExp, message?: string | Error): void;
-    function doesNotMatch(value: string, regExp: RegExp, message?: string | Error): void;
-    function throws(block: () => unknown, message?: string): void;
-    function throws(block: () => unknown, error: object, message?: string): void;
-    function doesNotThrow(block: () => unknown, message?: string): void;
-    function rejects(block: (() => Promise<unknown>) | Promise<unknown>, message?: string): Promise<void>;
-    function rejects(block: (() => Promise<unknown>) | Promise<unknown>, error: object, message?: string): Promise<void>;
-    function doesNotReject(block: (() => Promise<unknown>) | Promise<unknown>, message?: string): Promise<void>;
-    const strict: typeof assert;
-  }
-  export = assert;
+  export import ok = TsrNodeAssert.ok;
+  export import equal = TsrNodeAssert.equal;
+  export import notEqual = TsrNodeAssert.notEqual;
+  export import strictEqual = TsrNodeAssert.strictEqual;
+  export import notStrictEqual = TsrNodeAssert.notStrictEqual;
+  export import deepEqual = TsrNodeAssert.deepEqual;
+  export import deepStrictEqual = TsrNodeAssert.deepStrictEqual;
+  export import notDeepStrictEqual = TsrNodeAssert.notDeepStrictEqual;
+  export import fail = TsrNodeAssert.fail;
+  export import ifError = TsrNodeAssert.ifError;
+  export import match = TsrNodeAssert.match;
+  export import doesNotMatch = TsrNodeAssert.doesNotMatch;
+  export import throws = TsrNodeAssert.throws;
+  export import doesNotThrow = TsrNodeAssert.doesNotThrow;
+  export import rejects = TsrNodeAssert.rejects;
+  export import doesNotReject = TsrNodeAssert.doesNotReject;
+  export import strict = TsrNodeAssert.strict;
+  export default TsrNodeAssert;
 }
 
 declare module 'assert' {
-  import assert = require('node:assert');
-  export = assert;
+  export { default } from 'node:assert';
+  export * from 'node:assert';
 }
 
 declare module 'node:assert/strict' {
-  import assert = require('node:assert');
-  export = assert;
+  export { default } from 'node:assert';
+  export * from 'node:assert';
 }
 
 declare module 'assert/strict' {
-  import assert = require('node:assert');
-  export = assert;
+  export { default } from 'node:assert';
+  export * from 'node:assert';
 }
 
 declare module 'node:events' {

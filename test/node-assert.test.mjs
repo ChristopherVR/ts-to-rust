@@ -137,6 +137,34 @@ test('failed assertions throw Node.js\'s messages', t => matchesNode(t, `
   }
 `));
 
+test('every way of importing node:assert', t => matchesNode(t, `
+  import * as all from 'node:assert';
+  import { ok, strictEqual, strict } from 'assert';
+  import { equal as same } from 'node:assert/strict';
+  import assert from 'assert/strict';
+
+  const message = (run: () => void): string => {
+    try {
+      run();
+      return 'passed';
+    } catch (error) {
+      return error instanceof Error ? error.message : 'other';
+    }
+  };
+
+  export function forms(): string {
+    const n = [5].length;
+    return [
+      message(() => all.strictEqual(n, 2, 'namespace')),
+      message(() => ok(n === 1, 'named ok')),
+      message(() => strictEqual(n, 3, 'named strictEqual')),
+      message(() => strict.equal(n, 4, 'named strict')),
+      message(() => same(n, 5, 'renamed')),
+      message(() => assert(n === 6, 'strict default')),
+    ].join('\\n');
+  }
+`));
+
 test('assertions Node.js words in other ways are refused', t => rejects(t, [
   ['a validation function', `
     import assert from 'node:assert';
