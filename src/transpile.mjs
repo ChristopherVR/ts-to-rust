@@ -17,7 +17,8 @@ import { findEarlyUses } from './early-uses.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
-import { rewriteMethodValues } from './method-values.mjs';
+import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
+import { mentionsThisField, thisArrow } from './field-arrows.mjs';
 import { builtinFieldValues } from './builtin-subclasses.mjs';
 import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
@@ -204,11 +205,11 @@ const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string, boolean or symbol keys.
 // Objects (`class<Root>`: class instances and the objects standing for classes) are keys by
 // identity.
-const mapOf = type => /^map<(f64|bool|text|symbol|module|class<[\w$]+>),(.*)>$/u.exec(type ?? '')?.slice(1);
-const setOf = type => /^set<(f64|bool|text|symbol|module|class<[\w$]+>)>$/u.exec(type ?? '')?.[1];
+const mapOf = type => /^map<(f64|bool|text|symbol|module|class<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
+const setOf = type => /^set<(f64|bool|text|symbol|module|class<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
 // A module namespace value (its module's number) compares by identity, as a key must.
 const collectionKeys = new Set(['f64', 'bool', 'text', 'symbol', 'module']);
-const isCollectionKey = key => collectionKeys.has(key) || /^class<[\w$]+>$/u.test(key ?? '');
+const isCollectionKey = key => collectionKeys.has(key) || /^class<[\w$]+>$/u.test(key ?? '') || Boolean(funcOf(key));
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
 // The weak collections and references, by their compiler type's name.
@@ -2146,6 +2147,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { kind: 'recordliteral', type, fields };
   }
   function propertyGetter(type, value) {
+    remadeFunction = true;
     return { kind: 'func', type: `func<${type}>`, value: { kind: 'closure', type: `fn<${type}>`,
       params: [], body: [{ kind: 'return', value }] } };
   }
@@ -2521,7 +2523,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       decl => isDefaultLibrary(decl.getSourceFile()))) {
       // Keys compare with SameValueZero; object keys (reference identity) are unsupported.
       const [keyType, valueTypeArgument] = checker.getTypeArguments(type);
-      const key = keyType && valueType(keyType);
+      const key = keyType && toFunc(valueType(keyType));
       if (!isCollectionKey(key)) return undefined;
       if (type.symbol.name.endsWith('Set')) return `set<${key}>`;
       const value = valueTypeArgument && toFunc(ownedType(valueTypeArgument));
@@ -4726,8 +4728,31 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { params, defaults, result, optional, rest };
   }
 
+  // Whether the callee of `call` keeps its argument `index`: a function of the program whose
+  // parameter escapes, or a library method taking a value of a type parameter (`fns.push(f)`,
+  // `m.set(k, f)`, `handlers.has(f)`).
+  const retaining = new Set();
+  function retainsArgument(call, index) {
+    const target = checker.getResolvedSignature(call)?.declaration;
+    const parameter = target?.parameters?.[index] ?? (target?.parameters?.at(-1)?.dotDotDotToken ? target.parameters.at(-1) : undefined);
+    if (!parameter) return false;
+    if (target.body) {
+      if (retaining.has(parameter)) return false;
+      retaining.add(parameter);
+      try {
+        return parameterEscapes(parameter, target);
+      } finally {
+        retaining.delete(parameter);
+      }
+    }
+    let type = checker.getTypeAtLocation(parameter);
+    if (parameter.dotDotDotToken) type = checker.getIndexTypeOfType(type, ts.IndexKind.Number) ?? type;
+    return Boolean(type.flags & ts.TypeFlags.TypeParameter);
+  }
+
   // Whether a function parameter is used as a value: anything but calling it, passing it to a
-  // call, or testing it (`if (f)`, `!f`, `typeof f`, `f === g`, `f && ...`). A closure that
+  // call that does not keep it, or testing it (`if (f)`, `!f`, `typeof f`, `f === undefined`,
+  // `f && ...`). Comparing it with another function needs its identity. A closure that
   // captures it and is not passed straight to a call uses it as a value too.
   function parameterEscapes(parameter, implementation, visiting = new Set()) {
     if (visiting.has(parameter)) return false;
@@ -4756,6 +4781,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           || ts.isTypeOfExpression(parent)
           || ts.isBinaryExpression(parent) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken,
             K.ExclamationEqualsToken].includes(parent.operatorToken.kind)
+            && [parent.left, parent.right].some(side => checker.getTypeAtLocation(side).flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null))
           || ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.AmpersandAmpersandToken && parent.left === use;
         let callee = parent;
         while (ts.isBinaryExpression(callee) && callee.operatorToken.kind === K.BarBarToken || ts.isParenthesizedExpression(callee)) {
@@ -4773,6 +4799,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const next = target?.parameters[index];
           if (target?.body && next && !next.initializer && !next.dotDotDotToken
               && parameterEscapes(next, target, visiting)) escapes = true;
+          if (target && !target.body && retainsArgument(parent, index)) escapes = true;
         }
         if (!tested && !called) escapes = true;
       }
@@ -9036,7 +9063,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             value: String(operator === K.EqualsEqualsEqualsToken ? same : !same) } };
         }
       }
-      if (strictEquality.has(operator) && [left.type, right.type].some(type => fnOf(type) && !funcOf(definedOf(type) ?? nullishOf(type) ?? type))) {
+      // A function the program declares (`fnref`) is made a value where the other side is one.
+      const borrowed = side => fnOf(side.type) && !funcOf(definedOf(side.type) ?? nullishOf(side.type) ?? side.type)
+        && !(side.ir.kind === 'fnref' && [left, right].some(other => funcOf(definedOf(other.type) ?? other.type)));
+      if (strictEquality.has(operator) && [left, right].some(borrowed)) {
         fail(node, 'comparing function values is unsupported, other than two names of functions the program declares (f === g)');
       }
       if (strictEquality.has(operator) && [left.type, right.type].some(type => funcOf(definedOf(type) ?? nullishOf(type) ?? type))) {
@@ -9048,7 +9078,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
             left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
         }
-        // Each use of a module function as a value makes a new owned value, so identity is not exact.
+        // A function value keeps one identity wherever it goes, and every value of a module
+        // function shares that function's, so comparing two owned values is exact (the values
+        // the compiler makes itself are checked once everything is lowered).
+        const type = funcOf(definedOf(left.type) ?? left.type) ? left.type : right.type;
+        const owned = side => Boolean(funcOf(definedOf(side.type) ?? side.type)) || side.type === 'undefined' || side.ir.kind === 'fnref';
+        if (owned(left) && owned(right) && funcOf(definedOf(type) ?? type)) {
+          functionComparisons.push(node);
+          const inner = definedOf(type) ?? type;
+          const target = [left.type, right.type].some(side => definedOf(side) || side === 'undefined') ? optionalOf(inner) : inner;
+          return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
+            left: coerce(left, target, node.left), right: coerce(right, target, node.right) } };
+        }
         fail(node, 'comparing function values is unsupported');
       }
       if (strictEquality.has(operator) && (left.type === DYN || right.type === DYN)) {
@@ -13047,7 +13088,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const fnNode = closureNodes.get(value.ir);
     const captures = fnNode && closureInfo.get(fnNode);
     if (fnNode && !receiverClosures.has(value.ir)) {
-      const lexicalThis = ts.isArrowFunction(fnNode) && currentThis && !ctorState;
+      const lexicalThis = ts.isArrowFunction(fnNode) && currentThis && (!ctorState || ctorState.allocated);
       (function scan(child) {
         if (child.kind === K.SuperKeyword || child.kind === K.ThisKeyword && !lexicalThis) {
           fail(child, 'a stored or returned function value cannot use `this`');
@@ -13195,6 +13236,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: 'func', type: field.type, value: { kind: 'closure', type: fnFromFunc(field.type), params, body } };
     });
     orderFacts(recordOf(target)).unknown ??= node;
+    remadeFunction = true;
     return recordLiteral(target, fields, key => recordFields(target).find(field => field.name === key)?.hidden ? FALSE : TRUE);
   }
 
@@ -13251,9 +13293,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         let use = child;
         while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
         const outer = use.parent;
-        // A closure that refers to itself holds itself as a function value.
+        // A closure that refers to itself holds itself as a function value, as does one a
+        // callee keeps (`bus.on(handler)`, `listeners.push(handler)`).
         if (!((ts.isCallExpression(outer) || ts.isNewExpression(outer)) && (outer.expression === use || outer.arguments?.includes(use)))
-            || ts.isCallExpression(outer) && host.storesCallback(outer) || child.pos >= fnNode.pos && child.end <= fnNode.end) {
+            || ts.isCallExpression(outer) && host.storesCallback(outer) || child.pos >= fnNode.pos && child.end <= fnNode.end
+            || outer.arguments?.includes(use) && retainsArgument(outer, outer.arguments.indexOf(use))) {
           owned = true;
         } else {
           // A closure captured by an escaping closure must itself be owned.
@@ -13506,6 +13550,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // closure that passes its arguments on (an omitted one is `undefined` and takes the default).
       const names = params.map((_, index) => '__tsr_arg' + index);
       const call = { kind: 'call', name: fn.name, args: names.map(name => ({ kind: 'variable', name })) };
+      remadeFunction = true;
       return { type, ir: { kind: 'closure', type, params: names.map(name => ({ name })),
         body: [fn.result === 'void' ? { kind: 'expr', value: call } : { kind: 'return', value: call }] } };
     }
@@ -13626,7 +13671,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && (parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken)) return true;
     if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node) {
       // A class object's fields change behind its shared handle, not the local holding it.
-      if (sharedCollectionOf(local.type) || classOf(local.type) && ts.isPropertyAccessExpression(parent)) return false;
+      // As do those of a record whose fields change (an object with identity).
+      if (sharedCollectionOf(local.type) || (classOf(local.type) || sharedRecordOf(local.type)) && ts.isPropertyAccessExpression(parent)) return false;
       let access = parent;
       while (ts.isParenthesizedExpression(access.parent) || ts.isNonNullExpression(access.parent)) access = access.parent;
       const grand = access.parent;
@@ -14415,8 +14461,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return sorted ? { type: found.type, ir: { kind: 'bind', name: held.ir.name, value: input.ir, then: found.ir } } : found;
       }
       const element = elementOf(input.type);
-      if (!collectionKeys.has(element) && element !== 'bigint') fail(node, name + ' searches arrays of numbers, strings, booleans, bigints or symbols');
-      const needle = expression(node.arguments[0], locals);
+      if (!collectionKeys.has(element) && element !== 'bigint' && !funcOf(element)) {
+        fail(node, name + ' searches arrays of numbers, strings, booleans, bigints, symbols or functions');
+      }
+      let needle = expression(node.arguments[0], locals);
+      if (funcOf(element)) {
+        // A function is found by its identity, as `===` compares it.
+        functionComparisons.push(node);
+        if (fnOf(needle.type)) needle = { type: element, ir: coerce(needle, element, node.arguments[0]) };
+      }
       if (needle.type !== element) fail(node.arguments[0], `${name} needs a ${element} argument`);
       return { type: name === 'includes' ? 'bool' : 'f64',
         ir: { kind: 'arraysearch', op: name.toLowerCase(), start: searchStart(), input: input.ir, needle: needle.ir } };
@@ -27807,7 +27860,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         ? { kind: 'let', name, type: field.type, mutable: true, value: { kind: 'undefined', type: field.type } }
         : { kind: 'declare', name, type: field.type });
     }
-    ctorState = { info, fieldLocals, fields, allocated: false, assigned: new Set() };
+    ctorState = { info, fieldLocals, fields, allocated: false, assigned: new Set(), deferred: [] };
     let params = [];
     const unpackedCtor = [];
     try {
@@ -27997,6 +28050,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const initialized = [...cls.fields.map(field => ({ field, decl: field.decl, own: true })), ...cls.redeclared]
         .sort((a, b) => (a.decl?.pos ?? Infinity) - (b.decl?.pos ?? Infinity));
       for (const { field, decl, own } of initialized) {
+        if (ctorState.deferred.length && decl?.initializer
+            && mentionsThisField(decl.initializer, new Set(ctorState.deferred.map(item => item.field.key)))) {
+          fail(decl.initializer, 'a field initializer cannot read a field holding an arrow function that uses `this` (the object does not exist yet); assign it in the constructor');
+        }
+        const arrow = own && !field.initial && field.initializer && funcOf(definedOf(field.type) ?? field.type) && thisArrow(field.initializer);
+        if (arrow) {
+          ctorState.deferred.push({ field, initializer: field.initializer, locals: new Map(locals) });
+          ctorState.assigned.add(field);
+          continue;
+        }
         if (!own) {
           if (decl.initializer) assign(field, coerce(owned(expression(decl.initializer, locals), decl.initializer), field.type, decl.initializer));
         } else if (field.initial) assign(field, field.initial);
@@ -28070,9 +28133,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function constructorStatements(statements, scope, body, leaf) {
     statements.forEach((statement, index) => {
-      if (!ctorState.allocated && escapesThis(statement)) {
+      if (!ctorState.allocated && (escapesThis(statement) || ctorState.deferred.length
+          && mentionsThisField(statement, new Set(ctorState.deferred.map(item => item.field.key))))) {
         if (!leaf) {
           fail(statement, 'here `this` can only read and assign fields: a base class constructor runs before the object exists');
+        }
+        // `this.f = () => this.x` only makes a function: assigned once the object exists.
+        const late = leaf && lateArrow(statement);
+        if (late) {
+          ctorState.deferred.push({ field: late.field, initializer: late.arrow, locals: new Map(scope), fn: currentFunction });
+          ctorState.assigned.add(late.field);
+          return;
         }
         allocate(body, statement, false, statements.slice(index));
       }
@@ -28086,6 +28157,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
     });
+  }
+
+  function lateArrow(statement) {
+    const expr = ts.isExpressionStatement(statement) && stripParens(statement.expression);
+    if (!expr || !ts.isBinaryExpression(expr) || expr.operatorToken.kind !== K.EqualsToken) return undefined;
+    const left = stripParens(expr.left);
+    if (!namedAccess(left) || q(left) || stripParens(left.expression).kind !== K.ThisKeyword) return undefined;
+    const arrow = thisArrow(expr.right);
+    const field = arrow && memberAt(left, true);
+    return field?.kind === 'field' && funcOf(definedOf(field.type) ?? field.type) ? { field, arrow } : undefined;
   }
 
   // The value a field holds from the object's creation until the constructor assigns it, when
@@ -28107,7 +28188,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function provePending(statements, pending, node) {
     const open = new Set(pending);
     // Fields holding the object itself: reading one reaches the unfinished object.
-    const holders = new Set();
+    const holders = new Set(ctorState.deferred.map(item => item.field));
     const fieldOf = access => namedAccess(access) && !q(access)
       && stripParens(access.expression).kind === K.ThisKeyword ? memberAt(access, true) : undefined;
     for (const statement of statements) {
@@ -28159,11 +28240,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (const field of pending) {
       body.push({ kind: 'assign', name: ctorState.fieldLocals.get(field), op: '=', value: placeholder(field, node) });
     }
+    for (const { field } of ctorState.deferred) {
+      if (definedOf(field.type)) continue;
+      // Held only until the arrow function below replaces it.
+      const signature = fnOf(fnFromFunc(field.type));
+      body.push({ kind: 'assign', name: ctorState.fieldLocals.get(field), op: '=', value: { kind: 'func', type: field.type,
+        value: { kind: 'closure', type: fnFromFunc(field.type), params: signature.params.map((_, index) => ({ name: '__tsr_unused' + index })),
+          body: [{ kind: 'throw', value: { kind: 'newerror', name: 'Error', message: { kind: 'textliteral', units: [] } } }] } } });
+    }
     const info = ctorState.info;
     body.push({ kind: 'let', name: 'this', type: classType(info), mutable: false, value: { kind: 'objnew', class: info.name,
       fields: ctorState.fields.map(field => ({ kind: 'move', name: ctorState.fieldLocals.get(field) })) } });
     ctorState.allocated = true;
     currentThis = { type: classType(info), ir: { kind: 'variable', name: 'this' } };
+    const savedFunction = currentFunction;
+    for (const { field, initializer, locals, fn } of ctorState.deferred) {
+      currentFunction = fn ?? field.class?.ctor ?? field.class?.node ?? currentFunction;
+      const value = coerce(owned(expression(initializer, locals), initializer), field.type, initializer);
+      body.push({ kind: 'store', target: { kind: 'field', object: currentThis.ir, field: field.ir }, value });
+    }
+    currentFunction = savedFunction;
   }
 
   function scanPushed(root) {
@@ -28483,6 +28579,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Of those, the parameters each function returns.
   const returnedParams = new Map();
   const escapingChecks = [];
+  // `===` between owned function values, and whether the program also holds a function value
+  // the compiler made anew where JavaScript passes on one it has (compared once lowered).
+  const functionComparisons = [];
+  let remadeFunction = remadeMethodValues.has(program);
   const usedData = new Set();
   const iterating = new Set();
   // `for...of` loops over a shared array whose body may change it: the loop reads the array's
@@ -29113,6 +29213,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       failShared(check.node, kind, 'the callee keeps a copy of this array or dictionary, which JavaScript would share; pass a fresh value');
     }
+  }
+
+  if (functionComparisons.length && remadeFunction) {
+    fail(functionComparisons[0], 'comparing function values is unsupported in a program that passes a method, or a class instance'
+      + ' as an interface of functions: the compiled value is a new function, where JavaScript passes the same one');
   }
 
   // Package declarations describe the value when a field exists. Only

@@ -75,6 +75,7 @@ Arrays and maps can store capturing closures as values. Returning the collection
 
 Owned function values are `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` (in a `Func` newtype, behind a `__TsrFnN` type alias per signature; calling one may fail, so its callers return `Result`). They are used where a borrowed closure cannot be:
 
+- `Set` elements and `Map` keys that are functions (see [Function identity](#function-identity));
 - string-keyed dictionaries of functions, including nested dictionaries. A closure stored in a local dictionary retains its captures. Calling a missing entry raises a catchable `TypeError`.
 - class fields and record fields of function type (`assign: (a: A) => R`, `onError?: (m: string) => void`);
 - interface members declared as methods (`pair(index: number): FcLcb`): an object literal or a class instance implementing the interface is a record of function values; a method written in an object literal (`{ get(name) { ... } }`) that does not use `this` is such a function value, like an arrow property; an instance's members calling its methods on the shared object;
@@ -105,7 +106,12 @@ An optional function field narrowed by a check (`if (options.label) options.labe
 
 Arrows, function expressions and module functions become owned values when stored or returned; `a || b` and `c ? f : g` of function values are owned when either side is. An owned value is lent to a function-typed parameter (`twice(q.assign, 1)` wraps it in a closure), called as `this.assign(x)`, `f(x)`, `f?.(x)` or `(f || g)(x)`, and `typeof f === 'function'` tests whether an optional one is set.
 
-`f === g` and `f !== g` compile when both sides name a function the program declares (a `function` declaration, or a `const` initialized with an arrow or function expression): the same declaration is the same function. Other comparisons of function values fail at conversion, because each use of a function as a value makes a new owned value.
+### Function identity
+
+Function values compare by identity, as in JavaScript. Each evaluation of an arrow or function expression makes a new function, which keeps its identity wherever it is stored or passed, and every value of a module function is the same function. So `===` and `!==`, `indexOf`, `lastIndexOf` and `includes` of an array of functions, and functions as `Map` keys or `Set` elements work, which covers removing a listener (`const i = list.indexOf(listener); if (i >= 0) list.splice(i, 1)`, `handlers.delete(listener)`). A function parameter that is compared, or passed to a method that keeps it (`this.listeners.push(listener)`), is an owned function value.
+
+A method passed to a function of the program, a class instance passed as an interface of functions, a module function with defaulted parameters used as a value and an interface property read through a getter make a new function value where JavaScript passes the same function, so a program with any of them and a comparison of two owned function values fails at conversion. Two names of functions the program declares (`f === g` of `function` declarations or `const` arrows) always compare.
+
 
 ### Methods as callbacks
 
@@ -173,9 +179,9 @@ A local closure that changes a local read between its calls, or reads one change
 
 ### Not supported
 
-- A record or byte array as a cell, and records changed in place after an owned closure captures them. An array, `Map` or `Set` an owned closure changes is shared instead: the function and the closure hold one collection.
-- `===` on owned function values (each use of a module function as a value would be a new allocation).
-- Owned functions that need a borrowed callback to escape, owned closures that require a dynamically bound `this`, and class field initializers capturing `this` before construction finishes.
+- A byte array as a cell. A record an owned closure changes is an [object with identity](records.md#records-whose-fields-change), and an array, `Map` or `Set` it changes is shared: the function and the closure hold one object.
+- Owned functions that need a borrowed callback to escape and owned closures that require a dynamically bound `this`.
+- Class field initializers that capture `this` before the object exists, other than a field holding an arrow function (`handle = () => this.name`, which is assigned as soon as the object exists; a later field initializer reading it, or code calling it before every field is assigned, fails).
 - `this` in borrowed closures other than arrows in methods, using the `arguments` object beyond its count, reading the count through arbitrary function values, and generic functions as values.
 
 All of these fail at conversion. Async arrows and promise callbacks have their own capture rules; see [Async](async.md#captures).

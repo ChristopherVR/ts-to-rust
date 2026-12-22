@@ -52,6 +52,11 @@ const strip = node => {
 
 const isLibFile = file => file.isDeclarationFile;
 
+// Rebuilt programs in which a method passed to a function of the program became an arrow
+// function: each such value is a new function, where JavaScript passes the method itself, so
+// comparing function values in them would not be exact.
+export const remadeMethodValues = new WeakSet();
+
 export function rewriteMethodValues(program, entry, host, errorsOf, fail) {
   const checker = program.getTypeChecker();
   const files = [...projectModules(program, checker, program.getSourceFile(entry.fileName))];
@@ -62,7 +67,10 @@ export function rewriteMethodValues(program, entry, host, errorsOf, fail) {
   while (edits.size) {
     const next = rebuild(program, host, edits, evaluated);
     const errors = errorsOf(next);
-    if (!errors.length) return next;
+    if (!errors.length) {
+      if ([...edits.values()].some(list => list.some(edit => edit.remade))) remadeMethodValues.add(next);
+      return next;
+    }
     // Drop the edits the errors fall in (or every edit of a file with an error outside them).
     let dropped = false;
     for (const error of errors) {
@@ -392,13 +400,14 @@ function methodArgument(context, node) {
     const texts = [typeText(receiverType), typeText(methodType)];
     if (local(receiverType) || texts.some(text => /\bimport\(|\bany\b/u.test(text))) return false;
     const bind = context.fresh('__tsr_bind');
-    context.list.push({ start: node.getStart(context.file), end: node.end, text: `${bind}(${once.getText(context.file)})` });
+    context.list.push({ start: node.getStart(context.file), end: node.end, text: `${bind}(${once.getText(context.file)})`,
+      remade: !place.lib });
     context.list.push({ start: context.file.end, end: context.file.end,
       text: `\nfunction ${bind}(object: ${texts[0]}): ${texts[1]} { return (${names.join(', ')}) => object.${node.name.text}(${names.join(', ')}); }\n` });
     return true;
   }
   context.list.push({ start: node.getStart(context.file), end: node.end,
-    text: `(${names.join(', ')}) => ${label}(${names.join(', ')})` });
+    text: `(${names.join(', ')}) => ${label}(${names.join(', ')})`, remade: !place.lib });
   return true;
 }
 

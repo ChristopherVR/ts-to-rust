@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 test('dictionary handlers retain captures and evaluate keys and arguments in order', async t => {
   await compareStrings(t, `
@@ -215,9 +215,3 @@ export function main(): string {
 `, ['main']);
 });
 
-test('function values fail closed where identity or ownership would differ', async t => {
-  await rejects(t, [
-    ['comparing function values', 'function inc(x: number): number { return x + 1; }\nclass A { f: (x: number) => number = inc; }\nexport function main(): string { const a = new A(); return String(a.f === inc); }\n',
-      /comparing function values is unsupported/u],
-  ]);
-});

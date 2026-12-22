@@ -97,7 +97,7 @@ For a dictionary or `Map` storing `T | null`, a missing key reads as `undefined`
 
 ## `Map` and `Set`
 
-`Map<K, V>`, `ReadonlyMap`, `Set<K>` and `ReadonlySet` support number, string, boolean and symbol keys, class instances and [classes](classes.md#constructor-values), with any supported value type. The embedded `__tsr_map` runtime preserves insertion order and uses SameValueZero equality. NaN is one key, `-0` is stored as `+0`, and symbols, class instances and classes compare by identity: an object key is hashed by its address, which stays unique while the map holds it, so maps with primitive keys pay nothing for it. The cycle collector follows object keys as it follows values. Re-setting a key keeps its position and delete-then-add moves it to the end.
+`Map<K, V>`, `ReadonlyMap`, `Set<K>` and `ReadonlySet` support number, string, boolean and symbol keys, class instances, [classes](classes.md#constructor-values) and [function values](functions.md#function-identity), with any supported value type. The embedded `__tsr_map` runtime preserves insertion order and uses SameValueZero equality. NaN is one key, `-0` is stored as `+0`, and symbols, class instances and classes compare by identity: an object key is hashed by its address, which stays unique while the map holds it, so maps with primitive keys pay nothing for it. The cycle collector follows object keys as it follows values. Re-setting a key keeps its position and delete-then-add moves it to the end.
 
 Supported:
 
