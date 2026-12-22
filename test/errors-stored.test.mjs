@@ -169,18 +169,21 @@ export function g(op: () => number): string {
 }`, /./u],
 ]));
 
-// Node.js builds a stack from paths, line numbers and its own frames: no read gives another value.
-test('reading an Error stack fails at conversion', t => rejects(t, [
-  ['a property', `export function g(): string { const e = new Error('x'); return e.stack ?? ''; }`, /stack is unsupported/u],
-  ['an element', `export function g(): string { const e = new TypeError('x'); return typeof e['stack']; }`, /stack is unsupported/u],
-  ['a destructuring', `export function g(): string { const { stack } = new Error('x'); return typeof stack; }`, /stack is unsupported/u],
-  ['a narrowed catch binding', `export function g(): string {
-    try { throw new Error('x'); } catch (e) { return e instanceof Error ? typeof e.stack : ''; }
-  }`, /stack is unsupported/u],
-  ['a catch binding typed any', `export function g(): string {
-    try { throw new Error('x'); } catch (e: any) { return typeof e.stack; }
-  }`, /stack is unsupported/u],
-]));
+// The frames of a stack differ (docs/language/errors.md): the header is Node.js's.
+test('reading an Error stack gives the header Node.js gives', async t => {
+  await compareStrings(t, `
+function header(stack: string | undefined): string { return stack === undefined ? 'none' : stack.split('\\n')[0]!; }
+export function property(): string { const e = new Error('x'); return header(e.stack); }
+export function element(): string { const e = new TypeError('x'); return typeof e['stack'] + header(e['stack']); }
+export function destructured(): string { const { stack } = new RangeError('x'); return typeof stack + header(stack); }
+export function narrowed(): string {
+  try { throw new Error('x'); } catch (e) { return e instanceof Error ? header(e.stack) : ''; }
+}
+export function anyBinding(): string {
+  try { throw new Error('x'); } catch (e: any) { return typeof e.stack; }
+}
+`, ['property', 'element', 'destructured', 'narrowed', 'anyBinding']);
+});
 
 test('a class may declare its own stack property', async t => {
   await compareStrings(t, `

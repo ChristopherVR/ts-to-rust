@@ -4130,9 +4130,12 @@ export function createHost(ctx) {
         }
         const hazards = shape ? ctx.inspectHazards(shape)
           : { json: ctx.bigTyped(read.type) ? 'a BigInt64Array or BigUint64Array' : undefined };
-        if (index > 0 || specifiers === 'all') {
+        // The first argument is the format string or a value shown as it is, never converted.
+        if (index > 0) {
           for (const [letters, hazard] of [['j', hazards.json], ['s', hazards.string], ['dif', hazards.number], ['o', hazards.hidden]]) {
-            if (hazard && may(letters)) {
+            // A format string only known when the program runs refuses `%j` and `%o` of an
+            // Error then (native/src/host/console.rs).
+            if (hazard && may(letters) && !(hazard === 'an Error' && specifiers === 'all')) {
               fail(arg, `${what} output of ${hazard} after a format string that may convert it with %${[...letters].join(', %')} is unsupported`);
             }
           }

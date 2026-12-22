@@ -252,6 +252,21 @@ pub(crate) enum InspectShape {
     Ref {
         id: usize,
     },
+    /// An Error (in the `inspect` table only): each class extending `Error`, and the thrown
+    /// classes not extending it whose objects a caught value shown may be.
+    Error {
+        classes: Vec<InspectObjectClass>,
+        #[serde(default)]
+        instances: Vec<InspectInstance>,
+    },
+}
+
+/// A thrown hierarchy a caught value may be: its root and its `inspect` table entry.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InspectInstance {
+    pub root: String,
+    pub id: usize,
 }
 
 /// An own property `util.inspect` shows: the IR field holding it, its key when that differs,
@@ -2499,6 +2514,10 @@ pub(crate) struct DetachedParam {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CaughtPart {
     DomCode,
+    /// `error.stack`; `MaybeStack` and `SafeStack` where a primitive may reach.
+    Stack,
+    MaybeStack,
+    SafeStack,
     Cause,
     Errors,
     /// `error` of a `SuppressedError`.

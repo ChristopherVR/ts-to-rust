@@ -60,7 +60,7 @@ impl Emitter<'_> {
             .replace("__TSR_INT__", self.int_module())
             .replace("__TSR_TEXT__", self.text_module());
         // Thrown data prints with the console runtime, embedded with it (see `host_runtimes`).
-        if !self.data_reasons {
+        if !self.data_reasons && !self.shows_added.get() {
             source = super::without_region(
                 &source,
                 "    // @uncaught-data\n",

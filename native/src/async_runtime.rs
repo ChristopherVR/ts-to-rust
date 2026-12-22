@@ -1384,7 +1384,7 @@ pub mod __tsr_async {
                 target.reject(Error::aggregate(
                     errors,
                     "All promises were rejected".encode_utf16().collect(),
-                ));
+                ).frameless());
             }
         };
         for (index, promise) in promises.into_iter().enumerate() {

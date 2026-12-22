@@ -4,6 +4,7 @@ mod bigints;
 mod buffers;
 mod classes;
 mod dynamic;
+mod error_inspect;
 mod errors;
 mod generators;
 pub(crate) mod host;
@@ -174,6 +175,8 @@ pub(crate) struct Emitter<'m> {
     /// for them.
     inspect_shapes: &'m [crate::ir::InspectShape],
     inspect_functions: RefCell<std::collections::BTreeMap<usize, String>>,
+    /// The output shows properties the program added to errors (`error_inspect`).
+    shows_added: std::cell::Cell<bool>,
     /// Record name -> fields with their emitted Rust names.
     records: HashMap<&'m str, Vec<(&'m Field, String)>>,
     globals: HashMap<&'m str, Global<'m>>,
@@ -540,6 +543,7 @@ impl<'m> Emitter<'m> {
             box_functions: RefCell::default(),
             inspect_shapes: &module.inspect,
             inspect_functions: RefCell::default(),
+            shows_added: std::cell::Cell::default(),
             globals,
             emitted_globals,
             view_readers,
@@ -663,6 +667,14 @@ impl<'m> Emitter<'m> {
                 .borrow()
                 .contains(&format!("{}::", dynamic::MODULE))
             || emitter.output.borrow().contains("super::__tsr_dyn::");
+        {
+            let added = Emitter::added_value(dynamic_values);
+            let mut output = emitter.output.borrow_mut();
+            if output.contains(error_inspect::ADDED_VALUE) {
+                *output = output.replace(error_inspect::ADDED_VALUE, &added);
+                emitter.shows_added.set(true);
+            }
+        }
         if dynamic_values {
             if emitter.uses_global_name("__tsr_dyn") {
                 return invalid("module binding conflicts with the dynamic value runtime");
@@ -12825,9 +12837,21 @@ pub mod __tsr_error {
     }
 
     /// The own properties a program gave an error (`error.detail = 1`), in the order it added
-    /// them: dynamic values (`__tsr_dyn::Value`).
+    /// them: dynamic values (`__tsr_dyn::Value`). Then its `stack`, once read or assigned.
     #[derive(Default)]
-    pub struct Added(::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>);
+    pub struct Added(
+        ::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>,
+        ::std::sync::Mutex<::core::option::Option<::std::vec::Vec<u16>>>,
+    );
+
+    /// The frame `error.stack` shows where Node.js lists the frames of the running program.
+    pub const FRAME: &str = "\n    at <compiled>";
+
+    /// The stack of an error whose header (`name: message`) is `header`.
+    pub fn framed(mut header: ::std::vec::Vec<u16>) -> ::std::vec::Vec<u16> {
+        header.extend(FRAME.encode_utf16());
+        header
+    }
 
     /// A value the program gave an error's property.
     pub type AddedValue = ::std::sync::Arc<dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync>;
@@ -12868,6 +12892,29 @@ pub mod __tsr_error {
             added.iter().find(|(name, _)| name.iter().copied().eq(field.encode_utf16()))
                 .and_then(|(_, value)| value.downcast_ref::<Rewritten>())
                 .map(|value| value.0.clone())
+        }
+
+        /// `error.stack`: `name: message` as it is at the first read (V8 formats the header
+        /// then), and one frame.
+        pub fn stack(&self) -> ::std::vec::Vec<u16> {
+            let mut stack = self.identity.1.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+            stack.get_or_insert_with(|| framed(self.to_text())).clone()
+        }
+
+        /// `error.stack = value`.
+        pub fn set_stack(&self, value: ::std::vec::Vec<u16>) {
+            *self.identity.1.lock().unwrap_or_else(::std::sync::PoisonError::into_inner) = ::core::option::Option::Some(value);
+        }
+
+        /// An error Node.js makes outside any call of the program, whose stack has no frames.
+        pub fn frameless(self) -> Self {
+            self.set_stack(self.to_text());
+            self
+        }
+
+        /// The error's identity, which `util.inspect` names circular references by.
+        pub fn address(&self) -> usize {
+            ::std::sync::Arc::as_ptr(&self.identity) as usize
         }
 
         /// `error.name` now. The `name` field stays the constructor's, which `instanceof` tests.
@@ -12989,8 +13036,9 @@ pub mod __tsr_error {
             }
         }
 
+        /// `error.errors` of an AggregateError; other errors have no `errors` property.
         pub fn aggregate_errors(&self) -> ::std::vec::Vec<Self> {
-            self.errors.as_deref().cloned().unwrap_or_default()
+            self.errors.as_deref().cloned().expect("reading errors of an error that is not an AggregateError is unsupported")
         }
 
         /// A `SuppressedError`: `error` was thrown while `suppressed` was pending (disposal).

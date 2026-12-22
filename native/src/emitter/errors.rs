@@ -773,7 +773,7 @@ impl Emitter<'_> {
     }
 
     /// The root of the classes extending `Error`, if the module has any.
-    fn error_root(&self) -> Option<String> {
+    pub(super) fn error_root(&self) -> Option<String> {
         self.class_order
             .iter()
             .filter_map(|name| self.classes.get(name))
@@ -820,18 +820,41 @@ impl Emitter<'_> {
         ))
     }
 
+    /// `error.stack` of an Error: an object of a class extending `Error` keeps it as a field.
+    fn caught_stack(&self, caught: &str) -> Result<String> {
+        let Some(root) = self.error_root() else {
+            return Ok(format!("{caught}.stack()"));
+        };
+        let read = self.object_stack(&root)?;
+        Ok(format!(
+            "{}.map_or_else(|| {caught}.stack(), {read})",
+            Self::caught_object(caught, &root)
+        ))
+    }
+
     /// `error.name = value`: an object of a class extending `Error` keeps the property as its
     /// field; a built-in error records it where every copy of the error reads it.
     fn error_set(&self, error: &str, field: &str, value: &str) -> Result<(Scalar, String)> {
-        if !matches!(field, "name" | "message") {
+        if !matches!(field, "name" | "message" | "stack") {
             return invalid(format!("an error has no assignable property {field}"));
         }
-        let assign = format!("__tsr_error.assign(\"{field}\", __tsr_value)");
+        let (assign, write) = if field == "stack" {
+            (
+                "__tsr_error.set_stack(__tsr_value)".to_owned(),
+                "::core::option::Option::Some(__tsr_value)",
+            )
+        } else {
+            (
+                format!("__tsr_error.assign(\"{field}\", __tsr_value)"),
+                "__tsr_value",
+            )
+        };
         let text = match self.error_root() {
             Some(root) => {
-                let (_, accessor, _) = self.class_field(&root, field)?;
+                let member = if field == "stack" { "tsr_stack" } else { field };
+                let (_, accessor, _) = self.class_field(&root, member)?;
                 format!(
-                    "match {} {{ ::core::option::Option::Some(object) => object.with_mut(|o| *o.mut_{accessor}() = __tsr_value), ::core::option::Option::None => {assign} }}",
+                    "match {} {{ ::core::option::Option::Some(object) => object.with_mut(|o| *o.mut_{accessor}() = {write}), ::core::option::Option::None => {assign} }}",
                     Self::caught_object("__tsr_error", &root)
                 )
             }
@@ -846,6 +869,13 @@ impl Emitter<'_> {
     fn error_part(&self, caught: &str, part: CaughtPart) -> Result<(Scalar, String)> {
         let text = match part {
             CaughtPart::DomCode => return Ok((Scalar::F64, format!("{caught}.dom_code()"))),
+            CaughtPart::Stack => {
+                let stack = self.caught_stack(caught)?;
+                return Ok((
+                    Scalar::OptionalText,
+                    format!("::core::option::Option::Some({stack})"),
+                ));
+            }
             CaughtPart::Cause => return Ok((Scalar::error(), format!("{caught}.cause()"))),
             CaughtPart::Error => {
                 return Ok((Scalar::error(), format!("{caught}.suppressed_part(0)")));
@@ -900,14 +930,20 @@ impl Emitter<'_> {
             CaughtPart::Name => self.caught_field(caught, "name"),
             CaughtPart::MaybeMessage
             | CaughtPart::MaybeName
+            | CaughtPart::MaybeStack
             | CaughtPart::SafeMessage
-            | CaughtPart::SafeName => {
-                let field = if matches!(part, CaughtPart::MaybeMessage | CaughtPart::SafeMessage) {
-                    "message"
-                } else {
-                    "name"
+            | CaughtPart::SafeName
+            | CaughtPart::SafeStack => {
+                let field = match part {
+                    CaughtPart::MaybeMessage | CaughtPart::SafeMessage => "message",
+                    CaughtPart::MaybeStack | CaughtPart::SafeStack => "stack",
+                    _ => "name",
                 };
-                let read = self.caught_field(caught, field)?;
+                let read = if field == "stack" {
+                    self.caught_stack(caught)?
+                } else {
+                    self.caught_field(caught, field)?
+                };
                 let value = format!("{caught}.reason().is_none().then(|| {read})");
                 let value = if self.data_reasons {
                     format!(
@@ -916,7 +952,10 @@ impl Emitter<'_> {
                 } else {
                     value
                 };
-                let value = if matches!(part, CaughtPart::MaybeMessage | CaughtPart::MaybeName) {
+                let value = if matches!(
+                    part,
+                    CaughtPart::MaybeMessage | CaughtPart::MaybeName | CaughtPart::MaybeStack
+                ) {
                     let check =
                         self.must_propagate(&format!("{caught}.check_property(\"{field}\")"))?;
                     format!("{{ {check}; {value} }}")

@@ -1586,7 +1586,7 @@ pub mod __tsr_host_fetch {
     }
 
     fn failed() -> Error {
-        type_error("fetch failed")
+        type_error("fetch failed").frameless()
     }
 
     /// Whether a serialized URL is one a request goes out for.

@@ -866,9 +866,9 @@ pub mod __tsr_dyn {
                         if is(key, "code") && reason.is_dom_exception() { return Ok(Self::Number(reason.dom_code())); }
                         if let Some(value) = added_property(reason, key) { return Ok(value); }
                         if let Some(property) = reason.own_property(key) { return Ok(reason_property(property)); }
-                        // Node.js builds the stack from the paths and frames where the program
-                        // runs, which compiled code does not have; an error's constructor is
-                        // only read for its name.
+                        if is(key, "stack") && reason.is_builtin() { return Ok(Self::Text(reason.stack())); }
+                        // An object of a class extending Error keeps its own stack; an error's
+                        // constructor is only read for its name.
                         if is(key, "stack") || is(key, "constructor") { unsupported("reading the property", key); }
                     }
                 }

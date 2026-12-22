@@ -521,7 +521,11 @@ export function createPromiseLowering(ctx) {
         cause = errorValue(prop.initializer, locals, 'cause');
       } else if (ts.isShorthandPropertyAssignment(prop)) {
         if (prop.name.text !== 'cause') fail(prop, 'only the `cause` Error option is supported');
-        cause = errorValue(prop.name, locals, 'cause');
+        // (The name of a shorthand property stands for the property; its value is the binding.)
+        const scope = new Map(locals);
+        const binding = locals.get(checker.getShorthandAssignmentValueSymbol(prop));
+        if (binding) scope.set(checker.getSymbolAtLocation(prop.name), binding);
+        cause = errorValue(prop.name, scope, 'cause');
       } else {
         fail(prop, 'only the `cause` Error option is supported');
       }
@@ -1896,7 +1900,7 @@ export function createPromiseLowering(ctx) {
     return [{ kind: 'return', value: ctx.withFunction(fnNode, () => asyncBody(fnNode, scope, result, [], false)) }];
   }
 
-  return { isAsync, valueType, coerce, seenAs, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue, newError,
+  return { isAsync, valueType, coerce, seenAs, asyncBody, asyncCallback, expression, statement, isPromiseType, errorValue, errorOptionsCause, newError,
     getterResult, getterReturn, checkGetterRead, getterTypeof, commonHandler, widenHandler, tupleItem,
     undefinedOnly, voidValue: VOID_VALUE, defineThenable, returnedThenable, awaitOperand, runsLater, withResolvers, isNextTick, hasSymbolReason: () => symbolReason };
 }
