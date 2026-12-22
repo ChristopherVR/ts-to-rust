@@ -806,6 +806,7 @@ impl Emitter<'_> {
                 dom_name,
                 cause,
                 errors,
+                omitted,
             } => {
                 const ERRORS: [&str; 8] = [
                     "Error",
@@ -895,6 +896,9 @@ impl Emitter<'_> {
                     built = format!(
                         "{{ let __tsr_err = {built}; let __tsr_cause = {cause}; __tsr_err.with_cause(__tsr_cause) }}"
                     );
+                }
+                if *omitted {
+                    built = format!("{built}.without_message()");
                 }
                 Ok(built)
             }

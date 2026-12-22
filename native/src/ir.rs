@@ -202,6 +202,17 @@ pub(crate) enum JsonShape {
     },
     /// A dynamically typed value (`dyn`), written by its runtime tag.
     Dyn,
+    /// An object of a compiled class, written by the generated function `helper`, which tests
+    /// its concrete class.
+    Instance {
+        helper: String,
+    },
+    /// A thrown or held `Error`: `helper` writes an object of a class extending `Error` (and
+    /// gives nothing for any other reason, which the dynamic value runtime writes).
+    Reason {
+        #[serde(default)]
+        helper: Option<String>,
+    },
 }
 
 /// How `util.inspect` (and console output) shows a value, from its checked type: the
@@ -2211,6 +2222,9 @@ pub(crate) enum Expr {
         cause: Option<Box<Expr>>,
         #[serde(default)]
         errors: Option<Box<Expr>>,
+        /// No message was given, so the error has no own `message` property.
+        #[serde(default)]
+        omitted: bool,
     },
     /// A catch binding (or a rejection callback's parameter) as an error value.
     CaughtError {

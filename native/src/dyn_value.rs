@@ -523,13 +523,11 @@ pub mod __tsr_dyn {
             reason.own_properties().iter().map(|(key, value)| (units(key), reason_property(value))).collect();
         for (key, value) in added(reason) {
             // An assigned `message` keeps the enumerability of the one the constructor defined.
-            // Without an argument it defines none, and the assignment makes an enumerable one:
-            // an error made with an empty message does not say which.
+            // Without one it defines none, and the assignment makes an enumerable property.
             if is(&key, "message") {
-                if reason.message.is_empty() {
-                    unsupported("enumerating an error made with an empty message, then assigned", &key);
+                if reason.has_own_message() {
+                    continue;
                 }
-                continue;
             }
             match properties.iter_mut().find(|(name, _)| *name == key) {
                 Some((_, existing)) => *existing = value,
@@ -962,6 +960,18 @@ pub mod __tsr_dyn {
                         properties.insert(key, item);
                     }
                 }
+                // `error.message = text` or `error.name = text` of a built-in Error changes it for
+                // every reference.
+                Self::Reason(reason)
+                    if reason.reason().is_none()
+                        && !reason.is_dom_exception()
+                        && reason.is_builtin()
+                        && (is(key, "name") || is(key, "message"))
+                        && matches!(item, Self::Text(_)) =>
+                {
+                    let Self::Text(text) = item else { unreachable!() };
+                    reason.assign(if is(key, "name") { "name" } else { "message" }, text);
+                }
                 // An error gains an own property (its name, message, stack, cause and errors, and a
                 // DOMException's members, are not set this way).
                 Self::Reason(reason)
@@ -1108,7 +1118,7 @@ pub mod __tsr_dyn {
                 }
                 Self::Text(text) => self.text_own(text, key),
                 Self::Reason(reason) => reason.reason().is_none() && (is(key, "stack") || constructor_property(reason, key)
-                    || is(key, "message") && !reason.is_dom_exception() && !reason.message.is_empty()
+                    || is(key, "message") && !reason.is_dom_exception() && reason.has_own_message()
                     || reason.own_property(key).is_some() || added_property(reason, key).is_some()),
                 Self::Function(row) => {
                     is(key, "name") || is(key, "length") || BUILTINS[*row as usize].2.is_empty() && is(key, "prototype")

@@ -636,8 +636,9 @@ export function createPromiseLowering(ctx) {
     return cause;
   }
 
+  // `new Error(...)`, or `Error(...)`, which makes the same error.
   function newError(bare, locals) {
-    if (!ts.isNewExpression(bare) || !ts.isIdentifier(bare.expression)
+    if (!(ts.isNewExpression(bare) || ts.isCallExpression(bare) && !bare.questionDotToken) || !ts.isIdentifier(bare.expression)
         || !ALL_ERRORS.includes(bare.expression.text) || !ctx.builtin(bare.expression)) return undefined;
     const args = bare.arguments ?? [];
     if (bare.expression.text === 'AggregateError') {
@@ -660,7 +661,8 @@ export function createPromiseLowering(ctx) {
         : { type: 'text', ir: { kind: 'textliteral', units: [] } };
       if (message.type !== 'text') fail(args[1], 'error message must be a string');
       const cause = args.length >= 3 ? errorOptionsCause(args[2], locals) : undefined;
-      return { kind: 'newerror', name: 'AggregateError', message: message.ir, errors: errorsIr, ...(cause ? { cause } : {}) };
+      return { kind: 'newerror', name: 'AggregateError', message: message.ir, errors: errorsIr, ...(cause ? { cause } : {}),
+        ...omitted(args[1]) };
     }
     if (bare.expression.text === 'SuppressedError') {
       // `new SuppressedError(error, suppressed, message?)`.
@@ -673,7 +675,7 @@ export function createPromiseLowering(ctx) {
         : { type: 'text', ir: { kind: 'textliteral', units: [] } };
       if (message.type !== 'text') fail(args[2], 'error message must be a string');
       return { kind: 'newerror', name: 'SuppressedError', message: message.ir,
-        errors: { kind: 'arrayliteral', type: 'array<error>', items } };
+        errors: { kind: 'arrayliteral', type: 'array<error>', items }, ...omitted(args[2]) };
     }
     if (args.length > 2) fail(bare, 'Error constructor takes at most a message and options');
     const message = args.length >= 1 && !ctx.isUndefined(args[0])
@@ -686,8 +688,11 @@ export function createPromiseLowering(ctx) {
       const [plain, code] = coded;
       return { kind: 'newerror', name: `${plain ? 'PlainCoded' : 'Coded'}:${code}:${bare.expression.text}`, message: message.ir };
     }
-    return { kind: 'newerror', name: bare.expression.text, message: message.ir, ...(cause ? { cause } : {}) };
+    return { kind: 'newerror', name: bare.expression.text, message: message.ir, ...(cause ? { cause } : {}), ...omitted(args[0]) };
   }
+
+  // The constructor defines an own `message` only when it is given one that is not undefined.
+  const omitted = message => !message || ctx.isUndefined(message) ? { omitted: true } : {};
 
   // The streams runtime (src/streams-runtime.ts) makes Node.js's internal errors in functions
   // named for their code (`__tsrError_ERR_INVALID_STATE`): the error they build has that code,

@@ -12977,6 +12977,8 @@ pub mod __tsr_error {
     pub struct Added(
         ::std::sync::Mutex<::std::vec::Vec<(::std::vec::Vec<u16>, AddedValue)>>,
         ::std::sync::Mutex<::core::option::Option<::std::vec::Vec<u16>>>,
+        /// The constructor was given no message, so the error has no own `message`.
+        ::core::sync::atomic::AtomicBool,
     );
 
     /// The frame `error.stack` shows where Node.js lists the frames of the running program.
@@ -13145,6 +13147,17 @@ pub mod __tsr_error {
                 instance: ::core::option::Option::None,
                 inspect: ::core::option::Option::None,
             }
+        }
+
+        /// An error whose constructor was given no message: it has no own `message` property.
+        pub fn without_message(self) -> Self {
+            self.identity.2.store(true, ::core::sync::atomic::Ordering::Relaxed);
+            self
+        }
+
+        /// Whether the constructor defined an own `message` property.
+        pub fn has_own_message(&self) -> bool {
+            !self.identity.2.load(::core::sync::atomic::Ordering::Relaxed)
         }
 
         pub fn with_cause(mut self, cause: Self) -> Self {

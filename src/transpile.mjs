@@ -22,6 +22,7 @@ import { createLoadEffects } from './load-effects.mjs';
 import { createLoadPlan, findLoadEffect, findLoadLeftover, literalInitializer, loadCode, LOAD, loadSetter, scriptEntry } from './load-init.mjs';
 import { findLoadWrites } from './load-writes.mjs';
 import { jsonHost } from './json-modules.mjs';
+import { createInstanceViews } from './instance-views.mjs';
 import { findEarlyUses } from './early-uses.mjs';
 import { constructedName, namesConstructor, prototypeReset, stackCapture } from './error-constructors.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
@@ -993,6 +994,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     },
     nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf,
     boxRecords: (value, node) => boxRecords(value, node) });
+  const instanceViews = createInstanceViews({ checker, fail, textUnits: text => textUnits(text), classList: () => classList,
+    errorRoot: () => errorRoot, classInstance: type => classInstance(type), extendsClass: (info, other) => extendsClass(info, other),
+    classType: info => classType(info), errorOwnFields: (info, node, own) => errorOwnFields(info, node, own),
+    ownFields: info => ownFields(info), instanceSnapshot: (info, object, node) => instanceSnapshot(info, object, node),
+    unboxable: type => dynamic.unboxable(type), recordFields: type => recordFields(type),
+    dispatch: (member, which) => dispatch(member, which), jsonShape: (type, irType, node) => jsonShape(type, irType, node),
+    jsonWriter: (value, shape) => jsonWriter(value, shape), builtin: node => builtin(node),
+    valueType: type => safeValueType(type), expression: (node, locals) => expression(node, locals),
+    emitFunction: (name, params, result, body) => emitFunction(name, params, result, body) });
   // Methods of strings beyond the text operations (src/string-methods.mjs).
   const strings = createStringMethods({ ts, fail, textLiteral, expression: (node, locals) => expression(node, locals),
     stripAssertions: node => stripAssertions(node), isUndefined: node => isUndefined(node),
@@ -8316,6 +8326,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isNewExpression(node)) {
       const dom = host.domException(node, locals);
       if (dom) return { type: 'error', ir: { kind: 'newerror', ...dom } };
+    }
+    if (ts.isNewExpression(node) || ts.isCallExpression(node)) {
       const built = promises.newError(node, locals);
       if (built) return { type: 'error', ir: built };
     }
@@ -8326,6 +8338,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const chained = optionalChain(node, locals);
       if (chained) return chained;
     }
+    const listed = instanceViews.call(node, locals);
+    if (listed) return listed;
     const dynamicValue = !recordKeys && dynamic.expression(node, locals);
     if (dynamicValue) return dynamicValue;
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node)
@@ -11131,6 +11145,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // again, as boxing an array moves it).
     const replacing = replacer && !isUndefined(replacer);
     if (holdsNamespaceShape(value.type)) return namespaceValueJson(node, valueNode, value, locals);
+    if (!replacing) value = instanceViews.asError(value, valueNode);
     if (replacing) value = dynamic.box(value, valueNode);
     const shape = jsonShape(checker.getTypeAtLocation(valueNode), value.type, valueNode);
     if (shape.t === 'opt' && !shape.null) {
@@ -11384,7 +11399,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Whether a JSON shape writes a dynamic value somewhere (which can throw: a circular structure).
   function jsonDynamic(shape, seen = new Set()) {
     // A dynamic value, or a record that may close a circle: either can throw.
-    if (shape.t === 'dyn' || shape.cyclic) return true;
+    if (shape.t === 'dyn' || shape.t === 'reason' || shape.cyclic) return true;
     if (shape.t === 'ref') {
       if (seen.has(shape.id)) return false;
       seen.add(shape.id);
@@ -11527,6 +11542,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A shared collection is written from a copy of what its handle holds.
     const held = sharedCollectionOf(irType);
     if (held) return { t: 'shared', v: jsonShape(defined, held.items.type, node) };
+    const viewed = instanceViews.jsonShape(irType, type, node);
+    if (viewed) return viewed;
     if (classOf(irType) || sharedRecordOf(irType)) unsupported('an object whose fields change (a class instance)');
     unsupported(irType);
   }
@@ -31279,6 +31296,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   if (load) emitLoad();
   currentFunction = undefined;
   emitPending();
+  instanceViews.emit();
+  emitPending();
   emitNamespaceJson();
   // Data constants: those exported from the entry or read by emitted code, transitively.
   const emittedData = new Set();
@@ -31306,6 +31325,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (binding.exported) exposed.add(binding.irName);
       emitted.push({ kind: 'constant', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
     }
+    if (instanceViews.emit()) changed = true;
     if (emitPending()) changed = true;
   }
   // Members of an enum are compiled as constants: nothing may change the object.

@@ -52,6 +52,7 @@ impl Emitter<'_> {
                     && (ty.record_name().is_some()
                         || ty.element().is_some()
                         || ty.is_class()
+                        || ty == Scalar::error()
                         || ty == Scalar::Text) =>
             {
                 (
@@ -208,10 +209,21 @@ impl Emitter<'_> {
         Ok(format!("self::{emitted}"))
     }
 
+    /// The emitted name of a generated function writing an object's JSON, which cannot throw.
+    fn instance_json_helper(&self, helper: &str) -> Result<String> {
+        let Some(emitted) = self.emitted_globals.get(helper) else {
+            return invalid(format!("missing class JSON function {helper}"));
+        };
+        if self.fallible.contains(helper) {
+            return invalid("JSON.stringify of a class whose toJSON can throw is unsupported");
+        }
+        Ok(format!("self::{emitted}"))
+    }
+
     /// Whether a shape writes a dynamic value somewhere (through the records it names).
     fn json_dynamic(&self, shape: &JsonShape, seen: &mut Vec<usize>) -> Result<bool> {
         Ok(match shape {
-            JsonShape::Dyn => true,
+            JsonShape::Dyn | JsonShape::Reason { .. } => true,
             JsonShape::Opt { v, .. }
             | JsonShape::Array { v }
             | JsonShape::Dict { v }
@@ -467,6 +479,33 @@ impl Emitter<'_> {
                 }
                 // `undefined` in an array is written as null.
                 code.push_str(&format!("if !{var}.json_nested(out) {{ {NULL} }} "));
+            }
+            JsonShape::Instance { helper } => {
+                if !ty.is_class() {
+                    return invalid("JSON instance shape over a value that is not a handle");
+                }
+                let helper = self.instance_json_helper(helper)?;
+                code.push_str(&format!("out.extend({helper}({var})); "));
+            }
+            JsonShape::Reason { helper } => {
+                if ty != Scalar::error() {
+                    return invalid("JSON error shape over a value that is not an Error");
+                }
+                let dynamic = super::dynamic::MODULE;
+                let plain = format!(
+                    "if !{dynamic}::reason_value(&__tsr_json_reason).json_nested(out) {{ {NULL} }} "
+                );
+                code.push_str(&format!("{{ let __tsr_json_reason = {var}.clone(); "));
+                match helper {
+                    Some(helper) => {
+                        let helper = self.instance_json_helper(helper)?;
+                        code.push_str(&format!(
+                            "match {helper}(__tsr_json_reason.clone()) {{ ::core::option::Option::Some(text) => out.extend(text), ::core::option::Option::None => {{ {plain}}} }} "
+                        ));
+                    }
+                    None => code.push_str(&plain),
+                }
+                code.push_str("} ");
             }
             JsonShape::Shared { v } => {
                 let Some(root) = ty.class_name() else {
