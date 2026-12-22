@@ -7231,7 +7231,11 @@ impl<'m> Emitter<'m> {
                 };
                 // (A block as the scrutinee is bound first, as Clippy asks.)
                 let (before, scrutinee, after) = if subject.starts_with('{') {
-                    (format!("{{ let __tsr_member = {subject}; "), "__tsr_member".to_owned(), " }")
+                    (
+                        format!("{{ let __tsr_member = {subject}; "),
+                        "__tsr_member".to_owned(),
+                        " }",
+                    )
                 } else {
                     (String::new(), subject.clone(), "")
                 };
@@ -13465,7 +13469,10 @@ fn read_only(value: &Expr) -> bool {
 fn returns_in_tail(body: &[Stmt]) -> bool {
     match body.last() {
         Some(
-            Stmt::Return { .. } | Stmt::Throw { .. } | Stmt::Rethrow { .. } | Stmt::Unreachable { .. },
+            Stmt::Return { .. }
+            | Stmt::Throw { .. }
+            | Stmt::Rethrow { .. }
+            | Stmt::Unreachable { .. },
         ) => true,
         // A call that never returns (the block diverges).
         Some(Stmt::Expr {
