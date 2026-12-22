@@ -368,3 +368,68 @@ export async function rejected(): Promise<string> {
   return out;
 }
 `, ['caught', 'text', 'rejected']));
+
+test('console output of dynamically typed values, and of errors they hold', t => comparePrinted(t, `
+import { inspect, format } from 'node:util';
+class HttpError extends Error {
+  constructor(status: number) { super('http ' + status); }
+}
+interface Result { ok: boolean; data: unknown; errors: unknown[] }
+export function errors(): void {
+  const held: unknown[] = [];
+  try { throw new HttpError(404); } catch (e) { held.push(e); }
+  try { throw new TypeError('bad'); } catch (e) { held.push(e); }
+  try { throw 'text reason'; } catch (e) { held.push(e); }
+  try { throw { code: 3 }; } catch (e) { held.push(e); }
+  const result: Result = { ok: false, data: JSON.parse('[1,{"x":null}]'), errors: held };
+  console.log(result);
+  console.error('result', result);
+  console.log(inspect(result, { compact: false }));
+  console.log(format('%o', result.data));
+  console.group('g');
+  console.log(result.data);
+  console.groupEnd();
+  console.dir(result.data, { depth: 0 });
+  try { throw new TypeError('boom'); } catch (error) {
+    console.log({ error });
+    console.log([error]);
+    const r: { error: unknown; code: number } = { error, code: 1 };
+    console.log('failed', r);
+  }
+}
+export function values(): void {
+  const a: unknown[] = [1, 'x', { k: [2] }, null, undefined, true];
+  console.log(a);
+  console.log(a[2]);
+  const cyclic: Record<string, unknown> = { a: 1 };
+  cyclic['self'] = cyclic;
+  console.log(cyclic);
+  const deep: unknown = JSON.parse('{"l1":{"l2":{"l3":{"l4":{}}}},"10":1,"2":[1,[2,[3,[4]]]],"name":"x"}');
+  console.log(deep);
+  const long: unknown = JSON.parse('[' + '1,'.repeat(120) + '2]');
+  console.log(long);
+  console.log('%s|%d|%i|%j', deep, long, 'x', deep);
+  const text: unknown = 'plain';
+  const wide: unknown = JSON.parse('["é日本","ab\\\\nc"]');
+  console.log(text, 'é日本', wide);
+}
+export async function settled(): Promise<void> {
+  const results = await Promise.allSettled([Promise.resolve(1), Promise.reject(new Error('no')), Promise.reject('plain')]);
+  console.log(results);
+  for (const item of results) {
+    console.log(item);
+    if (item.status === 'rejected') console.log(item.reason);
+  }
+}
+`, ['errors', 'values', 'settled']));
+
+test('console methods passed as callbacks', t => comparePrinted(t, `
+export async function print(): Promise<void> {
+  [1, 2].forEach(console.log);
+  new Map([['k', 1]]).forEach(console.log);
+  new Set(['s']).forEach(console.info);
+  await Promise.resolve(3).then(console.log);
+  await Promise.reject(new TypeError('x')).catch(console.error);
+  await Promise.reject('s').then(undefined, console.warn);
+}
+`, ['print']));
