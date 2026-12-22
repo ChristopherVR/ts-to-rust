@@ -1235,8 +1235,15 @@ impl<'m> Emitter<'m> {
                     "::core::default::Default::default()",
                 )
             };
+            // Only programs using a module function as a value need its constructor.
+            let constructor = if self.function_identities.borrow().is_empty() {
+                ""
+            } else {
+                FUNC_MODULE_CONSTRUCTOR
+            };
             self.output.borrow_mut().push_str(
                 &FUNC_MODULE
+                    .replace("__TSR_MODULE_CONSTRUCTOR", constructor)
                     .replace("__TSR_ENV_CLONE", copy)
                     .replace("__TSR_ENV_DEFAULT", default)
                     .replace("__TSR_ENV", environment),
@@ -11852,6 +11859,14 @@ fn is_data(ty: Scalar) -> bool {
         || ty.weak_parts().is_some()
 }
 
+const FUNC_MODULE_CONSTRUCTOR: &str =
+    "        /// A module function used as a value: every value of one function has its identity.
+        pub fn module(function: ::std::sync::Arc<F>, identity: usize) -> Self {
+            Self(function, __TSR_ENV_DEFAULT, identity)
+        }
+
+";
+
 /// Owned function values: a shared closure, compared by identity (JavaScript's `===`).
 const FUNC_MODULE: &str = "
 #[allow(dead_code)]
@@ -11865,12 +11880,7 @@ pub mod __tsr_func {
             if self.2 == 0 { ::std::sync::Arc::as_ptr(&self.0).cast::<()>() as usize } else { self.2 }
         }
 
-        /// A module function used as a value: every value of one function has its identity.
-        pub fn module(function: ::std::sync::Arc<F>, identity: usize) -> Self {
-            Self(function, __TSR_ENV_DEFAULT, identity)
-        }
-
-        /// The slot a closure that refers to itself reads its function value from, holding a
+__TSR_MODULE_CONSTRUCTOR        /// The slot a closure that refers to itself reads its function value from, holding a
         /// weak reference so the function value does not keep itself alive.
         pub fn slot() -> ::std::sync::Arc<::std::sync::OnceLock<::std::sync::Weak<F>>> {
             ::std::sync::Arc::new(::std::sync::OnceLock::new())
