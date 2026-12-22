@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 test('dictionary handlers retain captures and evaluate keys and arguments in order', async t => {
   await compareStrings(t, `
@@ -215,9 +215,54 @@ export function main(): string {
 `, ['main']);
 });
 
-test('function values fail closed where identity or ownership would differ', async t => {
-  await rejects(t, [
-    ['comparing function values', 'function inc(x: number): number { return x + 1; }\nclass A { f: (x: number) => number = inc; }\nexport function main(): string { const a = new A(); return String(a.f === inc); }\n',
-      /comparing function values is unsupported/u],
-  ]);
-});
+
+test('closures pushed into an array keep the function parameter they call', t => compareStrings(t, `
+class Bus { handlers: Array<() => number> = []; add(handler: (n: number) => number): void { this.handlers.push(() => handler(1)); } }
+function add(list: Array<() => number>, f: (n: number) => number): void { list.push(() => f(2)); }
+export function main(): string {
+  const bus = new Bus();
+  let factor = 10;
+  bus.add(n => n + 1);
+  bus.add(n => n * factor);
+  factor = 20;
+  const list: Array<() => number> = [];
+  add(list, n => n + factor);
+  factor = 30;
+  return [bus.handlers[0]!(), bus.handlers[1]!(), list[0]!()].join();
+}
+`, ['main']));
+
+test('a function parameter passed to an interface method that keeps it is kept', t => compareStrings(t, `
+interface Sink { put(f: () => number): void }
+class Box implements Sink { fs: Array<() => number> = []; put(f: () => number): void { this.fs.push(f); } }
+function send(sink: Sink, f: () => number): void { sink.put(f); }
+export function main(): string {
+  const box = new Box();
+  let k = 2;
+  send(box, () => k);
+  k = 3;
+  return String(box.fs[0]!());
+}
+`, ['main']));
+
+test('defaulted function parameters that are kept', t => compareStrings(t, `
+const out: Array<() => string> = [];
+function keep(f: () => string = () => 'none'): void { out.push(f); }
+function noop(): string { return 'noop'; }
+class Button {
+  handler: () => string;
+  constructor(h: () => string = noop) { this.handler = h; }
+  click(cb: (s: string) => string = s => s + '!'): () => string { return () => cb(this.handler()); }
+}
+function format(n: number, f: (x: number) => number = Math.abs): () => number { return () => f(n); }
+export function main(): string {
+  out.length = 0;
+  let k = 2;
+  keep(() => 'k' + k);
+  keep();
+  k = 3;
+  const b = new Button(() => 'h' + k);
+  k = 4;
+  return [out[0]!(), out[1]!(), new Button().handler(), b.click()(), b.click(s => '<' + s)(), format(-2)(), format(-3, x => x * 2)()].join();
+}
+`, ['main']));

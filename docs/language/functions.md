@@ -28,7 +28,7 @@ Array callbacks and replacements with a known pattern can read the number of arg
 
 Rest parameters (`function add(...values: number[])`) of module functions, methods and constructors take a borrowed slice: each call gathers its remaining arguments, including spread arrays (`add(1, ...xs)`), into a fresh array. A rest parameter may be destructured (`(...[first, second = 0]: number[])`).
 
-Function types may end with a rest parameter (`type Join = (separator: string, ...parts: string[]) => string`): the value takes the gathered array as its last parameter, so a call through it gathers its arguments (and spreads, `join('-', ...xs)`) the same way, a closure for it may declare `...parts`, and a module function with a rest parameter can be used as such a value. A closure with a rest parameter for a function type without one (`run((first, ...rest) => ...)` for `(x: number, y: number) => number`) gathers the parameters from its position on: every call through the value passes each of them, so the array has one element per parameter (none when the type has no more). It fails at conversion when a gathered parameter is optional (JavaScript would gather only the arguments a caller passes) or is not a number, string, boolean or bigint (JavaScript would share an array or object argument with the rest array). A module function with a rest parameter used as a value of a function type without one, and a function that changes its rest parameter, fail at conversion.
+Function types may end with a rest parameter (`type Join = (separator: string, ...parts: string[]) => string`): the value takes the gathered array as its last parameter, so a call through it gathers its arguments (and spreads, `join('-', ...xs)`) the same way, a closure for it may declare `...parts`, and a module function with a rest parameter can be used as such a value. A closure with a rest parameter for a function type without one (`run((first, ...rest) => ...)` for `(x: number, y: number) => number`) gathers the parameters from its position on: every call through the value passes each of them, so the array has one element per parameter (none when the type has no more). It fails at conversion when a gathered parameter is optional (JavaScript would gather only the arguments a caller passes) or is not a number, string, boolean or bigint (JavaScript would share an array or object argument with the rest array). A module function with a rest parameter used as a value of a function type without one (`run(sum)` for `(a: number, b: number) => number`) is an arrow function passing on the arguments its callers supply, when the type has no optional parameter. A function that changes its rest parameter fails at conversion.
 
 ## Destructured parameters
 
@@ -43,6 +43,7 @@ Object rest (`{ a, ...rest }`) is a new record of the other fields (a shallow co
 
 ## Generics and branded types
 
+- A generic function used as a value of a function type without optional parameters (`xs.map(identity)`, `const f: (s: string) => string = identity`) is an arrow function calling it for that type's arguments. Elsewhere a generic function cannot be a value.
 - Generic functions and functions with `unknown` or `object` parameters (`object | undefined` too) are compiled once per distinct set of argument types used in the module; an `object` parameter takes the argument's type when it is a class instance or a record with identity, and a dynamic value otherwise. Calls may give explicit type arguments (`brand<Twips>(n)`).
 - A branded primitive (`number & { readonly [brand]: 'twips' }`, with no methods in the object part) is the primitive itself, and ambient `declare const` statements (such as a `unique symbol` brand key) are skipped: they have no run-time value.
 - `typeof` tests on such parameters, and conditions that fold to constants, remove dead branches.
@@ -75,11 +76,13 @@ Arrays and maps can store capturing closures as values. Returning the collection
 
 Owned function values are `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>` (in a `Func` newtype, behind a `__TsrFnN` type alias per signature; calling one may fail, so its callers return `Result`). They are used where a borrowed closure cannot be:
 
+- `Set` elements and `Map` keys that are functions (see [Function identity](#function-identity));
 - string-keyed dictionaries of functions, including nested dictionaries. A closure stored in a local dictionary retains its captures. Calling a missing entry raises a catchable `TypeError`.
 - class fields and record fields of function type (`assign: (a: A) => R`, `onError?: (m: string) => void`);
-- interface members declared as methods (`pair(index: number): FcLcb`): an object literal or a class instance implementing the interface is a record of function values; a method written in an object literal (`{ get(name) { ... } }`) that does not use `this` is such a function value, like an arrow property; an instance's members calling its methods on the shared object;
+- interface members declared as methods (`pair(index: number): FcLcb`): an object literal or a class instance implementing the interface is a record of function values; a method written in an object literal (`{ get(name) { ... } }`), `async` or not, is such a function value, like an arrow property, also in [module data](module-data.md) when it does not use `this`; an instance's members calling its methods on the shared object;
 - function parameters the body stores, returns, captures in a value or forwards to another parameter that escapes, including through recursive calls;
 - functions returning a closure that captures their parameters or locals (a captured array, `Uint8Array` or `DataView` parameter is copied into the function value, which reads the bytes as they were at the call);
+- methods of an object literal written in a function that use `this` (`{ n: 0, inc() { this.n++; } }`): the object is [one with identity](records.md#records-whose-fields-change) and each method a closure over it. The program may only call such a method by name (`counter.inc()`): a program that reads it (`const f = counter.inc`, `counter.inc.call(x)`, destructuring, a dynamic key), copies an object that has it (a spread, object rest, `Object.assign`) or passes one to a built-in that takes its methods fails at conversion, as do getters and setters using `this`, and `this` in a module-level literal;
 - local closures used as values, including an `abort` listener a signal keeps;
 - a `let` holding a function (`let abort: () => void = () => {}`), which later assignments replace with other owned values;
 - a local closure that refers to itself (`const f = (n: number): number => n < 2 ? 1 : n * f(n - 1)`, or a listener that removes itself). It reads itself through a weak reference, so it does not keep itself alive.
@@ -105,7 +108,12 @@ An optional function field narrowed by a check (`if (options.label) options.labe
 
 Arrows, function expressions and module functions become owned values when stored or returned; `a || b` and `c ? f : g` of function values are owned when either side is. An owned value is lent to a function-typed parameter (`twice(q.assign, 1)` wraps it in a closure), called as `this.assign(x)`, `f(x)`, `f?.(x)` or `(f || g)(x)`, and `typeof f === 'function'` tests whether an optional one is set.
 
-`f === g` and `f !== g` compile when both sides name a function the program declares (a `function` declaration, or a `const` initialized with an arrow or function expression): the same declaration is the same function. Other comparisons of function values fail at conversion, because each use of a function as a value makes a new owned value.
+### Function identity
+
+Function values compare by identity, as in JavaScript. Each evaluation of an arrow or function expression makes a new function, which keeps its identity wherever it is stored or passed, and every value of a module function is the same function. So `===` and `!==`, `indexOf`, `lastIndexOf` and `includes` of an array of functions, and functions as `Map` keys or `Set` elements work, which covers removing a listener (`const i = list.indexOf(listener); if (i >= 0) list.splice(i, 1)`, `handlers.delete(listener)`). A function parameter that is compared, or passed to a method that keeps it (`this.listeners.push(listener)`), is an owned function value.
+
+A method passed to a function of the program, a class instance passed as an interface of functions, a module function with defaulted parameters used as a value and an interface property read through a getter make a new function value where JavaScript passes the same function, so a program with any of them and a comparison of two owned function values fails at conversion. Two names of functions the program declares (`f === g` of `function` declarations or `const` arrows) always compare.
+
 
 ### Methods as callbacks
 
@@ -137,7 +145,7 @@ These fail at conversion:
 - Built-in methods that work without their object or do not check it first (`obj.hasOwnProperty`).
 - A method with a rest parameter, one that a subclass overrides, and a method passed where the caller gives it its own `this` (event listeners).
 
-A built-in method's `thisArg` (`xs.map(callback, thisArg)`, also `forEach`, `filter`, `some`, `every`, `find`, `flatMap`, `Array.from` and `forEach` of a `Map` or `Set`) works when reading it has no effects (`this`, a literal, `null`, a `const`): an arrow function, or a function that does not use `this`, ignores it; a function expression given the `this` it is written in (`xs.map(function (this: Scaler, x: number) { return this.scale(x); }, this)`) runs as an arrow; and `obj.method` given `obj` itself (`xs.map(scaler.scale, scaler)`) calls the method on `obj` with the arguments it declares. Other `thisArg`s fail at conversion.
+A built-in method's `thisArg` (`xs.map(callback, thisArg)`, also `forEach`, `filter`, `some`, `every`, `find`, `flatMap`, `Array.from` and `forEach` of a `Map` or `Set`) works when reading it has no effects (`this`, a literal, `null`, a `const`): an arrow function, or a function that does not use `this`, ignores it; a function expression given the `this` it is written in (`xs.map(function (this: Scaler, x: number) { return this.scale(x); }, this)`), or a `const` it declares no name of (`xs.forEach(function (this: Counter, x: number) { this.n += x; }, counter)`), runs as an arrow reading it; and `obj.method` given `obj` itself (`xs.map(scaler.scale, scaler)`) calls the method on `obj` with the arguments it declares. Other `thisArg`s fail at conversion.
 
 ### `name` and `length`
 
@@ -173,9 +181,9 @@ A local closure that changes a local read between its calls, or reads one change
 
 ### Not supported
 
-- A record or byte array as a cell, and records changed in place after an owned closure captures them. An array, `Map` or `Set` an owned closure changes is shared instead: the function and the closure hold one collection.
-- `===` on owned function values (each use of a module function as a value would be a new allocation).
-- Owned functions that need a borrowed callback to escape, owned closures that require a dynamically bound `this`, and class field initializers capturing `this` before construction finishes.
-- `this` in borrowed closures other than arrows in methods, using the `arguments` object beyond its count, reading the count through arbitrary function values, and generic functions as values.
+- A byte array as a cell. A record an owned closure changes is an [object with identity](records.md#records-whose-fields-change), and an array, `Map` or `Set` it changes is shared: the function and the closure hold one object.
+- Owned functions that need a borrowed callback to escape and owned closures that require a dynamically bound `this`.
+- Class field initializers that capture `this` before the object exists, other than a field holding an arrow function (`handle = () => this.name`, which is assigned as soon as the object exists; a later field initializer reading it, or code calling it before every field is assigned, fails).
+- `this` in borrowed closures other than arrows in methods, using the `arguments` object beyond its count, reading the count through arbitrary function values, and generic functions as values of a type with optional parameters or without a contextual function type.
 
 All of these fail at conversion. Async arrows and promise callbacks have their own capture rules; see [Async](async.md#captures).

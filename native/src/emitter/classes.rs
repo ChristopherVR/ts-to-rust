@@ -1033,13 +1033,26 @@ impl<'m> Emitter<'m> {
             place.prelude.push(format!("let {temp} = {rendered};"));
             temp
         };
+        // The closures' parameters must not hide a variable the value names.
+        let parameter = |short: &'static str, long: &'static str| {
+            let mut words = value.split(|c: char| !c.is_alphanumeric() && c != '_');
+            if words.any(|word| word == short) {
+                long
+            } else {
+                short
+            }
+        };
         let write = match &place.accessor {
             Some(field) if held => format!("*o.mut_{field}() = {value}"),
-            Some(field) => format!(
-                "{}.with_mut(|o| *o.mut_{field}() = {value})",
-                place.receiver
-            ),
-            None => format!("{}.with_mut(|v| *v = {value})", place.receiver),
+            Some(field) => {
+                let object = parameter("o", "__tsr_object");
+                let receiver = &place.receiver;
+                format!("{receiver}.with_mut(|{object}| *{object}.mut_{field}() = {value})")
+            }
+            None => {
+                let slot = parameter("v", "__tsr_held");
+                format!("{}.with_mut(|{slot}| *{slot} = {value})", place.receiver)
+            }
         };
         Ok(if place.prelude.is_empty() {
             format!("{write};")

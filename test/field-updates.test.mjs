@@ -251,9 +251,6 @@ export async function yielded(): Promise<string> {
 `, ['awaited', 'missing', 'yielded']));
 
 test('forms that still fail', t => rejects(t, [
-  ['an accessor', `
-export function f(): number { class H { v = 1; get p(): number { return this.v; } set p(x: number) { this.v = x; } } const h = [new H()]; h[0]!.p += 3; return h[0]!.v; }`,
-  /compound assignment through an accessor is unsupported/u],
   ['a field the assertion may find missing, inside try', `
 export function f(): number { const m = new Map([['a', new P()]]); try { m.get('a')!.o! += 2; } catch { return 1; } return 2; }`,
   /a non-null assertion inside a try block with a catch clause is unsupported/u],

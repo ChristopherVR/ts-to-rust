@@ -679,9 +679,9 @@ export function f(): number {
   ({ a, ...o.rest } = new P());
   return a;
 }`, /object rest from a value with the accessor b/],
-    ['a module-level var declared twice', `var n = 1;
-var n = 2;
-export function f(): number { return n; }`, /a module-level var declared more than once is unsupported/],
+    ['a module-level var declared again with other names', `var n = 1;
+var n = 2, m = 3;
+export function f(): number { return n + m; }`, /a module-level var declared more than once is unsupported/],
     ['a var a closure may read before it is assigned', `export function f(): string {
   var s: string;
   const g = () => s;
@@ -690,3 +690,13 @@ export function f(): number { return n; }`, /a module-level var declared more th
 }`, /a local shared with a closure needs an initial value/],
   ]);
 });
+
+test('a module-level var declared again assigns it', t => compareStrings(t, `
+var x = 1;
+var x = x + 10;
+var y: string;
+var y: string = 'a' + x;
+var z = 2;
+var z: number;
+export function main(): string { return [x, y, z].join(); }
+`, ['main']));

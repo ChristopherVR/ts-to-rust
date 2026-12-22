@@ -52,6 +52,11 @@ const strip = node => {
 
 const isLibFile = file => file.isDeclarationFile;
 
+// Rebuilt programs in which a method passed to a function of the program became an arrow
+// function: each such value is a new function, where JavaScript passes the method itself, so
+// comparing function values in them would not be exact.
+export const remadeMethodValues = new WeakSet();
+
 export function rewriteMethodValues(program, entry, host, errorsOf, fail) {
   const checker = program.getTypeChecker();
   const files = [...projectModules(program, checker, program.getSourceFile(entry.fileName))];
@@ -62,7 +67,10 @@ export function rewriteMethodValues(program, entry, host, errorsOf, fail) {
   while (edits.size) {
     const next = rebuild(program, host, edits, evaluated);
     const errors = errorsOf(next);
-    if (!errors.length) return next;
+    if (!errors.length) {
+      if ([...edits.values()].some(list => list.some(edit => edit.remade))) remadeMethodValues.add(next);
+      return next;
+    }
     // Drop the edits the errors fall in (or every edit of a file with an error outside them).
     let dropped = false;
     for (const error of errors) {
@@ -174,7 +182,8 @@ function collect(files, checker, assigned, fail) {
     const context = { file, checker, assigned, fail, fresh, list, classes, used };
     const calls = [];
     (function visit(node) {
-      if (methodArgument(context, node) || functionProperty(context, node) || functionText(context, node)) return;
+      if (methodArgument(context, node) || functionProperty(context, node) || functionText(context, node)
+          || adaptedFunction(context, node)) return;
       const call = immediateCall(node);
       if (call) calls.push(call);
       ts.forEachChild(node, visit);
@@ -392,13 +401,53 @@ function methodArgument(context, node) {
     const texts = [typeText(receiverType), typeText(methodType)];
     if (local(receiverType) || texts.some(text => /\bimport\(|\bany\b/u.test(text))) return false;
     const bind = context.fresh('__tsr_bind');
-    context.list.push({ start: node.getStart(context.file), end: node.end, text: `${bind}(${once.getText(context.file)})` });
+    context.list.push({ start: node.getStart(context.file), end: node.end, text: `${bind}(${once.getText(context.file)})`,
+      remade: !place.lib });
     context.list.push({ start: context.file.end, end: context.file.end,
       text: `\nfunction ${bind}(object: ${texts[0]}): ${texts[1]} { return (${names.join(', ')}) => object.${node.name.text}(${names.join(', ')}); }\n` });
     return true;
   }
   context.list.push({ start: node.getStart(context.file), end: node.end,
-    text: `(${names.join(', ')}) => ${label}(${names.join(', ')})` });
+    text: `(${names.join(', ')}) => ${label}(${names.join(', ')})`, remade: !place.lib });
+  return true;
+}
+
+// A generic function, or one with a rest parameter, used as a value of a function type that
+// fixes its parameters (`xs.map(identity)`, `apply(sum)` for `(a: number, b: number) => number`):
+// the lowering compiles a generic function for the argument types of a call, and gathers a rest
+// parameter's arguments at a call, so the value becomes an arrow function calling it. JavaScript
+// passes it every argument the caller supplies; only a type without optional parameters fixes
+// their number.
+function adaptedFunction(context, node) {
+  const { checker } = context;
+  if (!ts.isIdentifier(node)) return false;
+  const parent = node.parent;
+  const argument = (ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node);
+  const value = argument || ts.isVariableDeclaration(parent) && parent.initializer === node
+    || ts.isPropertyAssignment(parent) && parent.initializer === node
+    || ts.isArrayLiteralExpression(parent) || ts.isReturnStatement(parent)
+    || ts.isArrowFunction(parent) && parent.body === node
+    || ts.isBinaryExpression(parent) && parent.right === node && parent.operatorToken.kind === K.EqualsToken;
+  if (!value) return false;
+  const symbol = resolveAlias(checker, checker.getSymbolAtLocation(node));
+  const declarations = symbol?.declarations ?? [];
+  if (!declarations.length || context.assigned.has(symbol) || !declarations.every(ts.isFunctionDeclaration)
+      || declarations.some(item => isLibFile(item.getSourceFile()))) return false;
+  const fn = declarations.find(item => item.body);
+  if (!fn || fn.asteriskToken || usesThis(fn)) return false;
+  const rest = ownParameters(fn).some(parameter => parameter.dotDotDotToken);
+  if (!fn.typeParameters?.length && !rest) return false;
+  const contextual = checker.getContextualType(node);
+  const signatures = contextual && checker.getNonNullableType(contextual).getCallSignatures();
+  if (signatures?.length !== 1) return false;
+  const declared = signatures[0].getDeclaration?.()?.parameters;
+  if (!declared || declared.some(parameter => parameter.dotDotDotToken || parameter.questionToken || parameter.initializer)) return false;
+  const supplied = signatures[0].parameters.length;
+  // A generic function declaring no rest parameter ignores the arguments past its own.
+  const count = rest ? supplied : Math.min(ownParameters(fn).length, supplied);
+  const names = Array.from({ length: count }, () => context.fresh());
+  context.list.push({ start: node.getStart(context.file), end: node.end,
+    text: `((${names.join(', ')}) => ${node.text}(${names.join(', ')}))`, remade: true });
   return true;
 }
 
@@ -484,7 +533,7 @@ function promiseCallback(context, node, symbol, declarations) {
     const value = strip(declarations[0].initializer);
     if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) fn = value;
   }
-  if (!fn || fn.asteriskToken || ownParameters(fn).some(parameter => parameter.dotDotDotToken)) return false;
+  if (!fn || fn.asteriskToken || fn.typeParameters?.length || ownParameters(fn).some(parameter => parameter.dotDotDotToken)) return false;
   const supplied = scheduled ? 0 : contextualCount(context, node);
   if (supplied === undefined) return false;
   const parameters = ownParameters(fn).slice(0, supplied);

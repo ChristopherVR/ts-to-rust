@@ -450,7 +450,7 @@ export function createPromiseLowering(ctx) {
           }
           // Stored closures (including iterator methods) share reassigned locals via cells.
           const reassigned = !local.cell && local.mutable && changes(symbol, local) && !iterationBinding(symbol, local, fnNode);
-          const shared = ctx.sharedHandle(local.type) || local.type.startsWith('class<');
+          const shared = ctx.sharedHandle(local.type) || local.type.startsWith('class<') || ctx.sharedRecord(local.type);
           if (reassigned || ctx.pushedArrays().has(symbol) && !shared) {
             // A collection changed in place (not assigned again) is shared by every closure as
             // a handle; a reassigned variable is not.
