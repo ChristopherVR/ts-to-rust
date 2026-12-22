@@ -5162,6 +5162,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     for (const index of mutatedParams.get(implementation) ?? []) {
       if (signature.params[index] === 'bytes') signature.params[index] = 'typed<u8>';
+      // A method shares the collections it changes with its callers, as other methods do.
+      if (ts.isMethodDeclaration(implementation) && isCollection(signature.params[index])) {
+        failShared(implementation.parameters[index], shareableKind(signature.params[index]),
+          'methods and constructors cannot change array, dictionary, Map or Set parameters in place yet');
+      }
     }
     // The type arguments are part of the key: instances of a generic class in a class hierarchy
     // share one Rust type (the hierarchy's), so the parameters alone do not tell
@@ -23972,7 +23977,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             'methods and constructors cannot change array, dictionary, Map or Set parameters in place yet');
         }
       }
-      mutatedParams.set(implementation, new Set());
+      // A generic method's parameter types are known per instance (see `instanceOf`).
+      if (!implementation.typeParameters?.length) mutatedParams.set(implementation, new Set());
     }
   }
 
