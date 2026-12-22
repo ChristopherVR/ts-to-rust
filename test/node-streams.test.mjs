@@ -5,6 +5,7 @@
 // pauses, destroys, pipes and pipelines, with hooks completing synchronously, in a tick, in a
 // microtask or in an immediate, and log every event.
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { matchesNode } from './support/host.mjs';
 import { rejects } from './support/compare.mjs';
 
@@ -822,6 +823,50 @@ export async function strings(): Promise<string> {
   return done();
 }
 `);
+});
+
+// A project with @types/node, whose streams give chunks the type any: the program is checked
+// with the compiler's declarations instead (src/node-declarations.mjs).
+test('streams of a project with @types/node as in Node.js', async t => {
+  const typeRoots = fileURLToPath(new URL('../node_modules/@types', import.meta.url));
+  const tsconfig = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true, exactOptionalPropertyTypes: true,
+    target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', types: ['node'], typeRoots: [typeRoots] }, include: ['*.ts'] });
+  await matchesNode(t, `import { Readable, Transform, Writable, PassThrough, type TransformCallback } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createGzip, createGunzip } from 'node:zlib';
+
+export async function run(): Promise<string> {
+  const lines: string[] = [];
+  let i = 0;
+  const source = new Readable({
+    read() {
+      i++;
+      this.push(i > 3 ? null : 'line ' + String(i) + ';');
+    },
+  });
+  const upper = new Transform({
+    transform(chunk: Buffer, encoding: BufferEncoding, callback: TransformCallback) {
+      this.push(chunk.toString().toUpperCase());
+      callback();
+    },
+  });
+  const sink = new Writable({
+    write(chunk: Buffer, _encoding, callback: (error?: Error | null) => void) {
+      lines.push(chunk.toString());
+      callback();
+    },
+  });
+  await pipeline(source, upper, createGzip(), createGunzip(), sink);
+  for await (const piece of Readable.from(['a', 'b'])) lines.push(String(piece));
+  const pass = new PassThrough();
+  pass.on('data', (d: Buffer) => lines.push(d.toString()));
+  pass.end('x');
+  await new Promise<void>(resolve => pass.on('end', () => resolve()));
+  const timer: NodeJS.Timeout = setTimeout(() => lines.push('never'), 1000);
+  clearTimeout(timer);
+  return lines.join('|');
+}
+`, undefined, { 'tsconfig.json': tsconfig });
 });
 
 test('node:stream forms that are not compiled fail at conversion', async t => {

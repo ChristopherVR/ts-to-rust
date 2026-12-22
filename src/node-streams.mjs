@@ -1212,18 +1212,28 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
           overrides.set(call, () => `${recv()}._endWith(${callback ? textOf(callback) : ''})`);
           return;
         }
-        const type = checker.getTypeAtLocation(chunk);
+        let type = checker.getTypeAtLocation(chunk);
         const Name = name[0].toUpperCase() + name.slice(1);
+        // `push(c)` with `c: string | null` ends the stream for null.
+        const orEnd = byte && name === 'push' && type.isUnion() && type.types.some(part => part.flags & ts.TypeFlags.Null)
+          && !type.types.some(part => part.flags & ts.TypeFlags.Undefined);
+        if (orEnd) type = checker.getNonNullableType(type);
+        const text = (type.isUnion() ? type.types : [type]).every(part => part.flags & ts.TypeFlags.StringLike);
         if (byte) {
-          if (type.flags & ts.TypeFlags.StringLike) {
-            if (encoding && !['utf8', 'utf-8'].includes(encoding.text.toLowerCase())) {
+          if (text) {
+            if (orEnd) {
+              if (encoding && !['utf8', 'utf-8'].includes(encoding.text.toLowerCase())) {
+                fail(encoding, 'push of a string or null takes the utf8 encoding');
+              }
+              overrides.set(call, () => `__tsrNodePushTextOrEnd(${recv()}, ${textOf(chunk)})`);
+            } else if (encoding && !['utf8', 'utf-8'].includes(encoding.text.toLowerCase())) {
               overrides.set(call, () => `${recv()}.${name}(Buffer.from(${textOf(chunk)}, ${textOf(encoding)})${rest})`);
             } else {
               overrides.set(call, () => `__tsrNode${Name}Text(${recv()}, ${textOf(chunk)}${rest})`);
             }
           } else if (isBuffer(type)) {
             if (encoding || callback) overrides.set(call, () => `${recv()}.${name}(${textOf(chunk)}${rest})`);
-          } else if (type.symbol?.name === 'Uint8Array') {
+          } else if (type.symbol?.name === 'Uint8Array' && !orEnd) {
             if (!info.zlib) freshBytes(chunk);
             overrides.set(call, () => `__tsrNode${Name}Bytes(${recv()}, ${textOf(chunk)}${rest})`);
           } else {

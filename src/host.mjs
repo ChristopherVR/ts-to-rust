@@ -242,8 +242,9 @@ export const namedImportsOnly = specifier => !PATH_MODULES.has(specifier);
 
 // A program's root files: the input, Date, and the layer's Node.js declarations unless the program
 // has `@types/node`.
-export function hostRoots(input, options) {
-  const types = ts.resolveTypeReferenceDirective('node', input, options, ts.sys).resolvedTypeReferenceDirective;
+// (`own`: the layer's declarations even with `@types/node`; see src/node-declarations.mjs.)
+export function hostRoots(input, options, own = false) {
+  const types = !own && ts.resolveTypeReferenceDirective('node', input, options, ts.sys).resolvedTypeReferenceDirective;
   const roots = [input, DATE_DECLARATIONS];
   // unitOptions disables automatic ambient type inclusion. Keep the resolved
   // declarations even when lowering a package removes its reference to Node.

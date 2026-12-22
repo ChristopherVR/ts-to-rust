@@ -180,7 +180,15 @@ declare namespace setImmediate {
   const __promisify__: <T = void>(value?: T) => Promise<T>;
 }
 
+/** The encodings `Buffer` and streams name. */
+type BufferEncoding =
+  | 'ascii' | 'utf8' | 'utf-8' | 'utf16le' | 'utf-16le' | 'ucs2' | 'ucs-2'
+  | 'base64' | 'base64url' | 'latin1' | 'binary' | 'hex';
+
 declare namespace NodeJS {
+  /** `setTimeout` and `setInterval`'s handle, and `setImmediate`'s. */
+  type Timeout = NodeTimeoutHandle;
+  type Immediate = NodeImmediateHandle;
   /** Node.js's error of a failed system call (`node:fs`): see docs/language/host-apis.md. */
   interface ErrnoException extends Error {
     errno?: number | undefined;

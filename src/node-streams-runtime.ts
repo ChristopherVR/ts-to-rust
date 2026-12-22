@@ -2002,6 +2002,11 @@ function __tsrNodeSeparated(value: number): string {
 function __tsrNodeView(chunk: Uint8Array): Buffer {
   return Buffer.from(chunk);
 }
+function __tsrNodePushTextOrEnd<W>(stream: __TsrNodeStream<Buffer, W>, chunk: string | null): boolean {
+  if (chunk === null) return stream.push(null);
+  return __tsrNodePushText(stream, chunk);
+}
+
 function __tsrNodePushText<W>(stream: __TsrNodeStream<Buffer, W>, chunk: string): boolean {
   return stream.push(Buffer.from(chunk));
 }
