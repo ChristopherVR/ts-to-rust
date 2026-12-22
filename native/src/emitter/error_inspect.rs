@@ -86,10 +86,10 @@ impl Emitter<'_> {
         let Some(ref root) = root else {
             return Ok(out);
         };
-        let stack = self.object_stack(&root)?;
-        let (_, name, _) = self.class_field(&root, "name")?;
+        let stack = self.object_stack(root)?;
+        let (_, name, _) = self.class_field(root, "name")?;
         let mut arms = Vec::new();
-        for variant in self.variants(&root) {
+        for variant in self.variants(root) {
             let Some(class) = classes.iter().find(|class| class.class == variant) else {
                 return invalid(format!("inspect shape without the class {variant}"));
             };
