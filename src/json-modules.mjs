@@ -54,8 +54,9 @@ export function jsonHost(host, options) {
     if (!files.has(name)) files.set(name, ts.createSourceFile(name, text(origin), version, true, ts.ScriptKind.TS));
     return files.get(name);
   };
-  const resolveBase = host.resolveModuleNameLiterals?.bind(host) ?? ((literals, containingFile, redirected, compilerOptions) => literals.map(
-    literal => ts.resolveModuleName(literal.text, containingFile, compilerOptions, host, cache, redirected)));
+  const resolveBase = host.resolveModuleNameLiterals?.bind(host) ?? ((literals, containingFile, redirected, compilerOptions, containingSource) =>
+    literals.map(literal => ts.resolveModuleName(literal.text, containingFile, compilerOptions, host, cache, redirected,
+      ts.getModeForUsageLocation(containingSource, literal, compilerOptions))));
   wrapped.resolveModuleNameLiterals = (literals, containingFile, ...rest) => resolveBase(literals, containingFile, ...rest).map(resolution => {
     const found = resolution.resolvedModule;
     if (!found || found.extension !== ts.Extension.Json || found.isExternalLibraryImport) return resolution;

@@ -736,7 +736,7 @@ function rememberTypes(checker, stale) {
     return symbol && checker.getTypeOfSymbol(symbol);
   };
   // A narrowing other code may invalidate is not taken where the value is observed.
-  const declaredIfStale = node => stale?.(node);
+  const declaredIfStale = node => node && stale?.(node);
   const typeAtLocation = node => narrowedVoid(node, withoutVoid(declaredIfStale(node) ?? checker.getTypeAtLocation(node)));
   const types = new WeakMap();
   const comparisons = new Set([K.LessThanToken, K.GreaterThanToken, K.LessThanEqualsToken, K.GreaterThanEqualsToken,
@@ -3828,6 +3828,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (inner && !aliasesOf().heldConstant()) failShared(node, shareableKind(inner), reason);
   }
 
+  // `store` keeps a copy of a borrowed parameter: exact when no other use of the parameter could
+  // tell (src/parameter-stores.mjs) or nothing changes it. The streams runtime owns its chunks.
+  function keepOnce(type, store, parameter, value = store) {
+    if (!streamsRuntimeNode(parameter) && !storesOnce(checker, store, parameter)) exactHeld(type, value);
+  }
+
   // Whether a value is the collection an optional local holds (`const first = rows[0]; { v: first! }`),
   // unless this is the last use of one the function made.
   function optionalLocalRead(value, node) {
@@ -3905,7 +3911,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const declaration = symbol?.valueDeclaration;
       if (inlined || !declaration || !ts.isParameter(declaration) || declaration.parent !== currentFunction) return value;
       if (changingParams.has(symbol)) failShared(node, shareableKind(value.type), 'a parameter the function changes cannot be stored in a value (JavaScript would share it)');
-      if (!storesOnce(checker, node, declaration)) exactHeld(value.type, node);
+      keepOnce(value.type, node, declaration);
       const index = currentFunction.parameters.indexOf(declaration);
       if (!escaping.has(currentFunction)) escaping.set(currentFunction, new Set());
       escaping.get(currentFunction).add(index);
@@ -3929,7 +3935,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A borrowed parameter copied into a value: unobservable only when every caller passes a
       // fresh value or module data, which the call sites check once all bodies are lowered, and
       // no other use of the parameter here could tell the copy apart (src/parameter-stores.mjs).
-      if (!storesOnce(checker, node, declaration)) exactHeld(value.type, node);
+      keepOnce(value.type, node, declaration);
       const index = currentFunction.parameters.indexOf(declaration);
       if (!escaping.has(currentFunction)) escaping.set(currentFunction, new Set());
       escaping.get(currentFunction).add(index);
@@ -13586,7 +13592,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const declaration = symbol.valueDeclaration;
       if (local.parameter && declaration && ts.isParameter(declaration) && declaration.parent === currentFunction
           && (isCollection(local.type) || local.type === 'bytes')) {
-        if (!storesOnce(checker, fnNode, declaration)) exactHeld(local.type, declaration.name);
+        keepOnce(local.type, fnNode, declaration, declaration.name);
         const index = currentFunction.parameters.indexOf(declaration);
         if (!escaping.has(currentFunction)) escaping.set(currentFunction, new Set());
         escaping.get(currentFunction).add(index);
@@ -15051,7 +15057,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       let ir = input.ir;
       if (levels === 0) {
         ir = { kind: 'arrayslice', input: ir, start: { kind: 'literal', type: 'f64', value: '0' } };
-        if (runtimeDepth) ir = { kind: 'bind', name: tempName('depth'), value: runtimeDepth.ir, then: ir };
+        if (runtimeDepth) ir = { kind: 'bind', name: '__tsr_depth' + chainCount++, value: runtimeDepth.ir, then: ir };
       } else {
         for (let i = 0; i < levels; i++) ir = { kind: 'arrayflat', input: ir };
       }
@@ -30107,9 +30113,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!escaping.get(check.declaration)?.has(check.index)) continue;
     if (check.forward) {
       const parameter = check.forward.declaration.parameters[check.forward.index];
-      if (!storesOnce(checker, stripAssertions(check.node), parameter)) {
-        exactHeld(safeValueType(checker.getTypeAtLocation(check.node)), check.node);
-      }
+      keepOnce(safeValueType(checker.getTypeAtLocation(check.node)), stripAssertions(check.node), parameter);
       continue;
     }
     let argument = stripAssertions(check.node);

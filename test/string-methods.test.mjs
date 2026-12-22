@@ -174,3 +174,9 @@ export function omitted(): string {
 test('identity, HTML and omitted-argument string methods match JavaScript', async t => {
   await compareStrings(t, METHOD_SOURCE, ['identity', 'html', 'omitted']);
 });
+
+// The case runtime is the only user of the text helpers here.
+test('locale case mapping alone, with no locales or an invalid one', async t => {
+  await compareStrings(t, "export function run(): string { return 'I'.toLocaleLowerCase([]); }", ['run']);
+  await compareStrings(t, "export function run(): string { try { return 'I'.toLocaleLowerCase('x_'); } catch (e) { return (e as Error).message; } }", ['run']);
+});

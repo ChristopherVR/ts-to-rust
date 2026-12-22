@@ -90,7 +90,14 @@ test('function values called without their required parameters fail closed', asy
   await rejects(t, [
     ['missing required', 'type F = (a: number, b?: number) => number;\nfunction call(f: F): number { return (f as unknown as (a?: number) => number)(); }\nexport function g(): number { return call((a, b = 1) => a + b); }',
       /required parameters|unsupported/u],
-    ['initializer that runs a stateful function', 'let n = 0;\nfunction next(): number { return ++n; }\nconst A = [1].map(next);\nexport function f(): number { return A[0]! + n; }',
-      /module initializer that uses mutable module state/u],
   ]);
+});
+
+test('an initializer may run a function that changes module state while loading', async t => {
+  await compareStrings(t, `
+    let n = 0;
+    function next(): number { return ++n; }
+    const A = [1, 5].map(next);
+    export function run(): string { return A.join() + '/' + n + '/' + next() + '/' + n; }
+  `, ['run']);
 });

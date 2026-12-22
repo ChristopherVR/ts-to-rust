@@ -57,8 +57,7 @@ export async function aborts(): Promise<string> {
 export function order(): Promise<string> {
   const log: string[] = [];
   return new Promise(done => {
-    setImmediate(() => log.push('immediate'));
-    setTimeout(() => { log.push('timeout'); done(log.join()); }, 5);
+    setImmediate(() => { log.push('immediate'); setTimeout(() => { log.push('timeout'); done(log.join()); }, 1); });
     process.nextTick(() => log.push('tick'));
     void fetch('data:,x').then(() => log.push('fetch'));
     Promise.resolve().then(() => log.push('m1')).then(() => log.push('m2')).then(() => log.push('m3')).then(() => log.push('m4'));

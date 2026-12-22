@@ -6672,7 +6672,15 @@ impl Emitter<'_> {
                 "host_zlib_inflate_callback" => {
                     self.require_helpers(&["host_zlib_inflate", "host_zlib_callback"]);
                 }
-                "host_case" => self.require_helpers(&["change_case", "text_vec"]),
+                // The case runtime maps text with the program's own text runtime.
+                "host_case" => {
+                    if self.text_module() != "__tsr_text_ops" {
+                        return invalid(
+                            "locale case mapping needs the text runtime under its own name",
+                        );
+                    }
+                    self.require_helpers(&["change_case", "text_vec"]);
+                }
                 "host_zlib_inflater" => self.require_helpers(&["host_zlib_inflate"]),
                 "host_zlib_compress_callback" => {
                     self.require_helpers(&["host_zlib_deflate", "host_zlib_callback"]);

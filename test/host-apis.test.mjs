@@ -773,13 +773,6 @@ export async function f(k: CryptoKey, w: CryptoKey): Promise<number> {
 }`, /algorithm name must be a string literal/u],
     ['a class instance', `class Box { value = 1; }
 export function f(): number { return structuredClone(new Box()).value; }`, /structuredClone cannot copy/u],
-    ['two views of one buffer', `export async function f(): Promise<number> {
-  const buffer = await crypto.subtle.digest('SHA-1', new Uint8Array(1));
-  const a = new Uint8Array(buffer);
-  const b = new Uint8Array(buffer);
-  a[0] = 1;
-  return b[0] ?? 0;
-}`, /cannot change/u],
     ['the hash of a key algorithm as a value', `export function f(k: CryptoKey): KeyAlgorithm { return (k.algorithm as HmacKeyAlgorithm).hash; }`,
       /a key's algorithm supports name, length, namedCurve, modulusLength, publicExponent and hash.name, not hash/u],
   ]);

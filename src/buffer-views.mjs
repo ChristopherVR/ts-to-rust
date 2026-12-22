@@ -139,11 +139,23 @@ export function createBufferViews(ctx) {
   const handle = (node, locals, expected, what) => {
     const value = ctx.expression(node, locals);
     // A new typed array the owned model made (`view.map(...)`) becomes a view.
+    if (value.type.startsWith('typed<')) awaitedOnce(value, node);
     const made = viewKindOf(expected) && value.type === `typed<${viewKindOf(expected)}>` && fromValue(viewKindOf(expected), value, node);
     if (made) return made.ir;
     if (value.type !== expected) fail(node, `${what} must be ${expected === BUFFER ? 'an ArrayBuffer' : 'a view'}, got ${value.type}`);
     return value.ir;
   };
+
+  // A promise of bytes a host function made (`blob.bytes()`) holds them as an owned array, which
+  // each `await` would turn into another view, where JavaScript gives every `await` one object.
+  // Only awaiting a new promise is exact: nothing else can await it.
+  function awaitedOnce(value, node) {
+    let ir = value.ir;
+    while (ir && ['unwrap', 'some', 'group'].includes(ir.kind)) ir = ir.value;
+    if (ir?.kind === 'await' && ir.value?.kind !== 'host') {
+      fail(node, 'every await of a promise shares its bytes in JavaScript; await the call that makes the promise, or keep the bytes it gives');
+    }
+  }
 
   // A view of `kind` a typed array local can take: from another view, from an owned array.
   function fromValue(kind, value, node) {
@@ -669,6 +681,7 @@ export function createBufferViews(ctx) {
   function coerce(value, target, node) {
     if (!enabled) return undefined;
     const kind = viewKindOf(target);
+    if (value.type?.startsWith('typed<') && (kind || target === BUFFER)) awaitedOnce(value, node);
     if (kind && value.type === `typed<${kind}>`) return fromValue(kind, value, node).ir;
     // An ArrayBuffer a host function returned (Web Crypto's) is its bytes: a new buffer of them.
     if (target === BUFFER && value.type === 'typed<u8>') return host('views.buffer_from', [value.ir], BUFFER).ir;

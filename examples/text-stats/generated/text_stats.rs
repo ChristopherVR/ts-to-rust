@@ -90,6 +90,7 @@ impl TextStatsTsrObject {
 impl self::__tsr_object::Object for TextStatsTsrObject {}
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
 pub fn text_stats_new() -> TextStats {
     let mut __tsr_field_counts: self::__tsr_map::Map<::std::vec::Vec<::core::primitive::u16>, f64>;
     let mut __tsr_field_lines: i32;
@@ -108,6 +109,7 @@ pub fn text_stats_new() -> TextStats {
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::never_loop)]
 pub fn text_stats_add_line(this: &TextStats, line: ::std::vec::Vec<::core::primitive::u16>) {
     this.with_mut(|o| {
         { let __tsr_value = (*o.ref_lines()) + 1_f64; *o.mut_lines() = __tsr_value; }
@@ -132,6 +134,7 @@ pub fn text_stats_add_line(this: &TextStats, line: ::std::vec::Vec<::core::primi
     }
 }
 
+#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
 pub fn text_stats_top_words(this: &TextStats, limit: f64) -> ::std::vec::Vec<WordCount> {
     let mut entries: ::std::vec::Vec<WordCount> = ::std::vec::Vec::<WordCount>::new();
     for (word, &count) in this.with(|o| o.ref_counts().clone()).iter() {
@@ -153,11 +156,13 @@ pub fn text_stats_top_words(this: &TextStats, limit: f64) -> ::std::vec::Vec<Wor
     self::__tsr_array_ops::slice(entries.as_slice(), 0_f64, limit)
 }
 
+#[allow(invalid_nan_comparisons)]
 pub fn text_stats_summary(this: &TextStats) -> ::std::vec::Vec<::core::primitive::u16> {
     let average: f64 = this.with(|o| *o.ref_words()) / IntoIterator::into_iter([1_f64, this.with(|o| *o.ref_lines()) - this.with(|o| *o.ref_blank_lines())]).fold(f64::NEG_INFINITY, |__tsr_extremum_accumulator, __tsr_extremum_next| { if __tsr_extremum_accumulator.is_nan() || __tsr_extremum_next.is_nan() { f64::NAN } else if __tsr_extremum_next > __tsr_extremum_accumulator || (__tsr_extremum_next == 0.0 && __tsr_extremum_accumulator == 0.0 && __tsr_extremum_next.is_sign_positive()) { __tsr_extremum_next } else { __tsr_extremum_accumulator } });
     ::std::vec![self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![108, 105, 110, 101, 115, 58, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32], (self::__tsr_int_ops::number_text(this.with(|o| *o.ref_lines()))).as_slice()), [32, 40].as_slice()), (self::__tsr_int_ops::number_text(this.with(|o| *o.ref_blank_lines()))).as_slice()), [32, 98, 108, 97, 110, 107, 41].as_slice()), self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![119, 111, 114, 100, 115, 58, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32], (self::__tsr_int_ops::number_text(this.with(|o| *o.ref_words()))).as_slice()), [32, 40].as_slice()), (self::__tsr_int_ops::number_text(this.with(|o| o.ref_counts().size()))).as_slice()), [32, 100, 105, 115, 116, 105, 110, 99, 116, 41].as_slice()), self::__tsr_text_ops::concat(::std::vec![99, 104, 97, 114, 97, 99, 116, 101, 114, 115, 58, 32, 32, 32, 32, 32], (self::__tsr_int_ops::number_text(this.with(|o| *o.ref_characters()))).as_slice()), self::__tsr_text_ops::concat(::std::vec![119, 111, 114, 100, 115, 32, 112, 101, 114, 32, 108, 105, 110, 101, 58, 32], (self::__tsr_int_ops::number_text(({ let __tsr_round_number = average * 100_f64; if !__tsr_round_number.is_finite() || __tsr_round_number == 0.0 { __tsr_round_number } else if (-0.5..0.0).contains(&__tsr_round_number) { -0.0_f64 } else { let __tsr_round_floor = __tsr_round_number.floor(); if __tsr_round_number - __tsr_round_floor < 0.5 { __tsr_round_floor } else { __tsr_round_floor + 1.0 } } }) / 100_f64)).as_slice()), self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![108, 111, 110, 103, 101, 115, 116, 32, 108, 105, 110, 101, 58, 32, 32, 32, 34], self::__tsr_text_ops::trimmed((this.with(|o| o.ref_longest_line().clone())).as_slice(), true, true)), [34].as_slice())].as_slice().join([10].as_slice())
 }
 
+#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, invalid_nan_comparisons)]
 pub fn analyze(text: ::std::vec::Vec<::core::primitive::u16>, limit: f64) -> ::std::vec::Vec<::core::primitive::u16> {
     let stats: TextStats = text_stats_new();
     for line in self::__tsr_text_ops::split_prefixed(text.as_slice(), 13, 10).map(<[u16]>::to_vec) {
@@ -2068,6 +2073,33 @@ pub mod __tsr_object {
     }
 
     pub struct Handle<T: Object>(Arc<Node<T>>);
+
+    ::std::thread_local! {
+        static JSON_OPEN: ::std::cell::RefCell<::std::vec::Vec<usize>> =
+            const { ::std::cell::RefCell::new(::std::vec::Vec::new()) };
+    }
+
+    /// An object `JSON.stringify` is writing: one met again closes a circular structure.
+    pub struct JsonOpen;
+
+    impl JsonOpen {
+        pub fn new(address: usize) -> Self {
+            JSON_OPEN.with(|open| {
+                assert!(
+                    !open.borrow().contains(&address),
+                    "TypeError: Converting circular structure to JSON"
+                );
+                open.borrow_mut().push(address);
+            });
+            Self
+        }
+    }
+
+    impl Drop for JsonOpen {
+        fn drop(&mut self) {
+            JSON_OPEN.with(|open| open.borrow_mut().pop());
+        }
+    }
 
     /// Passes an operand evaluated before a lock is taken into the read made under it.
     pub fn operand<A, R>(value: A, read: impl FnOnce(A) -> R) -> R {

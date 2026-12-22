@@ -224,6 +224,7 @@ impl self::__tsr_object::Object for InventoryTsrObject {}
 const DAY_MS: f64 = 86400000_f64;
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
 pub fn inventory_error_new(message: ::std::vec::Vec<::core::primitive::u16>) -> JsError {
     let mut __tsr_field_name: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_message: ::std::vec::Vec<::core::primitive::u16>;
@@ -239,6 +240,7 @@ pub fn inventory_error_new(message: ::std::vec::Vec<::core::primitive::u16>) -> 
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
 pub fn out_of_stock_error_new(sku: ::std::vec::Vec<::core::primitive::u16>, requested: f64, available: f64) -> JsError {
     let mut __tsr_field_name: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_message: ::std::vec::Vec<::core::primitive::u16>;
@@ -260,6 +262,7 @@ pub fn item_price_on(this: &Item, __day: self::__tsr_date::Date) -> f64 {
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
 pub fn book_new(sku: ::std::vec::Vec<::core::primitive::u16>, name: ::std::vec::Vec<::core::primitive::u16>, unit_cents: f64, quantity: f64, author: ::std::vec::Vec<::core::primitive::u16>) -> Item {
     let mut __tsr_field_sku: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_name: ::std::vec::Vec<::core::primitive::u16>;
@@ -284,6 +287,7 @@ pub fn book_get_category(_this: &Item) -> ::std::vec::Vec<::core::primitive::u16
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
 pub fn perishable_new(sku: ::std::vec::Vec<::core::primitive::u16>, name: ::std::vec::Vec<::core::primitive::u16>, unit_cents: f64, quantity: f64, best_before: self::__tsr_date::Date) -> Item {
     let mut __tsr_field_sku: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_name: ::std::vec::Vec<::core::primitive::u16>;
@@ -319,6 +323,7 @@ pub fn perishable_price_on(this: &Item, day: self::__tsr_date::Date) -> f64 {
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
 pub fn inventory_new() -> Inventory {
     let mut __tsr_field_items: self::__tsr_map::Map<::std::vec::Vec<::core::primitive::u16>, Item>;
     let mut __tsr_field_movements: ::std::vec::Vec<Movement>;
@@ -338,6 +343,7 @@ pub fn inventory_add(this: &Inventory, item: &Item, at: self::__tsr_date::Date) 
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub fn inventory_take(this: &Inventory, sku: ::std::vec::Vec<::core::primitive::u16>, count: f64, at: self::__tsr_date::Date) -> ::core::result::Result<(), self::__tsr_error::Error> {
     let item: ::core::option::Option<Item> = this.with(|o| o.ref_items().get(sku.as_slice()));
     if item.is_none() {
@@ -362,6 +368,7 @@ pub fn inventory_value_on(this: &Inventory, day: self::__tsr_date::Date) -> f64 
     cents
 }
 
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
 pub fn inventory_report(this: &Inventory, day: self::__tsr_date::Date) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u16>, self::__tsr_error::Error> {
     let mut lines: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = ::std::vec::Vec::<::std::vec::Vec<::core::primitive::u16>>::new();
     for item in this.with(|o| o.ref_items().clone()).values() {
@@ -1049,6 +1056,33 @@ pub mod __tsr_object {
     }
 
     pub struct Handle<T: Object>(Arc<Node<T>>);
+
+    ::std::thread_local! {
+        static JSON_OPEN: ::std::cell::RefCell<::std::vec::Vec<usize>> =
+            const { ::std::cell::RefCell::new(::std::vec::Vec::new()) };
+    }
+
+    /// An object `JSON.stringify` is writing: one met again closes a circular structure.
+    pub struct JsonOpen;
+
+    impl JsonOpen {
+        pub fn new(address: usize) -> Self {
+            JSON_OPEN.with(|open| {
+                assert!(
+                    !open.borrow().contains(&address),
+                    "TypeError: Converting circular structure to JSON"
+                );
+                open.borrow_mut().push(address);
+            });
+            Self
+        }
+    }
+
+    impl Drop for JsonOpen {
+        fn drop(&mut self) {
+            JSON_OPEN.with(|open| open.borrow_mut().pop());
+        }
+    }
 
     /// Passes an operand evaluated before a lock is taken into the read made under it.
     pub fn operand<A, R>(value: A, read: impl FnOnce(A) -> R) -> R {
@@ -1821,6 +1855,11 @@ pub mod __tsr_date {
                 initial,
                 time: ::std::sync::RwLock::new(initial),
             }))
+        }
+
+        /// The object's identity, unique while a handle to it exists.
+        pub fn identity(&self) -> usize {
+            ::std::sync::Arc::as_ptr(&self.0) as usize
         }
 
         /// `new Date()`: the current time.
@@ -3853,6 +3892,27 @@ pub mod __tsr_map {
                 .entries(self.map.entries.iter().flatten().map(|(key, _)| key))
                 .finish()
         }
+    }
+}
+
+// A Date is an object: as a Map key or Set element it is compared by identity.
+impl self::__tsr_map::Key for self::__tsr_date::Date {
+    type Query = Self;
+    type Slot = usize;
+    fn slot(&self) -> usize {
+        self.identity()
+    }
+    fn query(&self) -> &Self {
+        self
+    }
+    fn find(index: &self::__tsr_map::Index<usize>, key: &Self) -> Option<usize> {
+        index.get(&key.identity()).copied()
+    }
+    fn take(index: &mut self::__tsr_map::Index<usize>, key: &Self) -> Option<usize> {
+        index.remove(&key.identity())
+    }
+    fn normalized(self) -> Self {
+        self
     }
 }
 

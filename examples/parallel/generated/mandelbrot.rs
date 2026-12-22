@@ -10,6 +10,7 @@ pub struct View {
     pub max_iterations: f64,
 }
 
+#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
 pub fn escape_time(cx: f64, cy: f64, max_iterations: f64) -> f64 {
     let mut x: f64 = 0_f64;
     let mut y: f64 = 0_f64;

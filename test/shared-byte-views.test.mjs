@@ -2,7 +2,7 @@
 // are lowered again with those kinds as views of shared buffers (`views.otherwise` in
 // src/buffer-views.mjs); each is compared with Node.js.
 import test from 'node:test';
-import { compareStrings } from './support/compare.mjs';
+import { compareStrings, rejects } from './support/compare.mjs';
 import { matchesNode } from './support/host.mjs';
 
 test('a DataView write through a parameter reaches the caller', async t => {
@@ -78,6 +78,7 @@ test('Web Crypto and ArrayBuffer views of the same bytes', async t => {
 export function a(): number { const a = new Uint8Array([1]); const b = a.buffer; a[0] = 2; return new Uint8Array(b)[0] ?? 0; }
 export function b(): number { const b = new ArrayBuffer(2); const u = [new Uint8Array(b)]; new Uint8Array(b)[0] = 1; return b.byteLength + (u[0]?.[0] ?? 0); }
 export function c(): number { const b = new ArrayBuffer(4); const v = new DataView(b); v.setUint8(1, 7); return new Uint8Array(b, 1, 2)[0] ?? 0; }
+export async function e(): Promise<number> { const buffer = await crypto.subtle.digest('SHA-1', new Uint8Array(1)); const a = new Uint8Array(buffer); const b = new Uint8Array(buffer); a[0] = 1; return b[0] ?? 0; }
 export async function d(): Promise<string> { const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('x')); const a = new Uint8Array(h, 0, 4); const b = new Uint8Array(h, 4, 4); return a.join() + ';' + b.join() + ';' + h.byteLength; }
 `);
 });
@@ -342,4 +343,23 @@ test('a subarray of bytes the program shares and writes shows the writes', async
   await matchesNode(t, `
 export function f(): number { const a = new Uint8Array(3); const b = a; b[0] = 1; const v = a.subarray(1); a[1] = 5; return v[0]!; }
 `);
+});
+
+test('windows kept by an object show writes of the bytes and their offset', async t => {
+  await matchesNode(t, `
+class Kept { w: Uint8Array; constructor(b: Uint8Array) { this.w = b.subarray(1, 3); } }
+class Both { w: Uint8Array; constructor(public b: Uint8Array) { this.w = b.subarray(1, 3); } }
+class Numbers { w: Float64Array; constructor(b: Float64Array) { this.w = b.subarray(1, 3); } }
+export function offset(): string { const b = new Uint8Array([1, 2, 3, 4]); const h = new Kept(b); return b.join() + h.w.byteOffset; }
+export function property(): string { const b = new Uint8Array([1, 2, 3, 4]); const h = new Both(b); b[1] = 9; h.w[1] = 7; return b.join() + h.w.join() + h.b.join(); }
+export function doubles(): string { const b = new Float64Array([1, 2, 3, 4]); const h = new Numbers(b); b[1] = 9; return b.join() + h.w.join(); }
+export async function awaited(): Promise<string> { const z = new Uint8Array(2); const w = z.subarray(1); w[0] = 4; const v = await new Blob(['xy']).bytes(); const u = v.subarray(1); u[0] = 5; return v.join() + z.join(); }
+`);
+});
+
+test('bytes of a promise awaited twice are not copied', async t => {
+  await rejects(t, [
+    ['identity', "export async function f(): Promise<boolean> { const p = new Blob(['xy']).bytes(); const a = await p; const b = await p; return a === b; }", /every await|identity/u],
+    ['a change', "export async function f(): Promise<number> { const p = new Blob(['xy']).bytes(); const a = await p; a[0] = 1; return (await p)[0] ?? 0; }", /every await/u],
+  ]);
 });

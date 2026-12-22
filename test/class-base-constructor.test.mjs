@@ -75,5 +75,7 @@ test('a base constructor use that would see a subclass field fails', async t => 
     // Node.js prints `undefined`: the field is not defined yet.
     ['an override reading a subclass field', 'class A { log: string[] = []; constructor() { this.run(); } run(): void {} }\nclass B extends A { name = "b"; override run(): void { this.log.push(this.name); } }\nexport function f(): string { return new B().log.join(); }', /could see fields its subclasses have not set yet/u],
     ['the object handed out while a subclass has fields', 'const seen: A[] = [];\nclass A { constructor() { seen.push(this); } }\nclass B extends A { x = 1; }\nexport function f(): number { return new B().x; }', /could see fields its subclasses have not set yet/u],
+    ['a field initializer that reads a later field', 'class A { constructor() { this.run(); } run(): void {} }\nclass B extends A { a = this.peek(); b = 1; peek(): number { return this.b; } }\nexport function f(): number { return new B().a; }', /could see fields that have not been set yet/u],
+    ['a function field called before the field it reads is set', 'class C { get: () => number; first: number; n: number; constructor() { this.get = () => this.n; this.first = this.get(); this.n = 1; } }\nexport function f(): number { return new C().first; }', /before every field is assigned/u],
   ]);
 });

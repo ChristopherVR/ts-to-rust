@@ -171,7 +171,13 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   };
   const holdsAt = node => holds(typeAt(node));
   const elementsHoldAt = node => elementsHold(typeAt(node));
-  const trackedAt = node => isTracked(typeAt(node));
+  const trackedAt = node => isTracked(typeAt(node)) || entryLiteral(node);
+  // An object literal that makes a dictionary (`put({ a: 1 })` of a `Record<string, number>`).
+  function entryLiteral(node) {
+    const bare = ts.isExpression(node) ? strip(node) : node;
+    if (ts.isConditionalExpression(bare)) return entryLiteral(bare.whenTrue) || entryLiteral(bare.whenFalse);
+    return ts.isObjectLiteralExpression(bare) && entryOf(bare);
+  }
   // A null check observes absence, never the identity of a live collection.
   const nullish = node => {
     const type = typeAt(node);
@@ -224,7 +230,10 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
         return;
       }
       const target = targets[Math.min(index, targets.length - 1)];
-      if (target && trackedAt(arg)) flow(expr(arg), target);
+      if (!target || !trackedAt(arg)) return;
+      flow(expr(arg), target);
+      // An argument a rest parameter gathers is an element of its array.
+      if (fn.parameters[Math.min(index, targets.length - 1)].dotDotDotToken) flow(expr(arg), heap);
     });
   }
   // A call the analysis cannot follow: collection arguments escape to the heap.
@@ -622,6 +631,8 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
       if (!ts.isIdentifier(node.name)) bind(node.name, heap);
       // (`copyExact` of a parameter's own name asks what it may hold.)
       if (ts.isIdentifier(node.name)) exprNodes.set(node.name, symbolNode(parameterSymbol(checker, node)));
+      // A rest parameter is a new array each time.
+      if (node.dotDotDotToken) bind(node.name, fresh(node));
       if (ts.isParameterPropertyDeclaration(node, node.parent) && ts.isIdentifier(node.name)) {
         flow(symbolNode(parameterSymbol(checker, node)), fieldNode(node.name.text));
       }
@@ -892,7 +903,7 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
         return this.copyExact(bare.left, { window }) && this.copyExact(bare.right, { window });
       }
       const known = exprNodes.get(bare);
-      if (!known) return false;
+      if (!known?.pts.size) return false;
       for (const id of known.pts) {
         if (observed.has(id) || window && backingObserved.has(id)) return false;
         if (written.has(id) && writes.some(write => write.pts.has(id) && mayWriteArray(bare, write.site))) return false;

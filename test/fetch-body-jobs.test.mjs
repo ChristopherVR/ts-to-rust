@@ -428,3 +428,20 @@ export async function early(): Promise<string> {
 }
 `);
 });
+
+test('clones read at the same time settle together, the original first', async t => {
+  await matchesNode(t, `
+async function go(order: string, warm: number, delay: number, body: string): Promise<string> {
+  const r = new Response(body); const c = r.clone(); const log: string[] = []; let t = 0;
+  for (let i = 0; i < warm; i++) await null;
+  const start = (k: string): Promise<void> => k === 'r' ? r.text().then(() => { log.push('r' + t); }) : c.text().then(() => { log.push('c' + t); });
+  void start(order[0]!);
+  const tick = (): void => { queueMicrotask(() => { t++; if (t < 30) tick(); }); }; tick();
+  for (let i = 0; i < delay; i++) await null;
+  void start(order[1]!);
+  await new Promise<void>(r => setTimeout(r, 1)); return log.join(' ');
+}
+export async function two(): Promise<string> { const out: string[] = []; for (const body of ['abc', '']) for (const warm of [0, 1, 4]) for (const o of ['rc', 'cr']) for (let d = 0; d < 5; d++) out.push(await go(o, warm, d, body)); return out.join('|'); }
+export async function three(): Promise<string> { const out: string[] = []; for (const order of [[0, 1, 2], [2, 1, 0], [1, 2, 0], [2, 0, 1]]) { const r = new Response('abc'); const a = r.clone(); const b = r.clone(); const all = [r, a, b]; const log: string[] = []; for (const i of order) void all[i]!.text().then(() => { log.push(String(i)); }); let q = Promise.resolve(); for (let i = 0; i < 9; i++) q = q.then(() => { log.push('t'); }); await q; await null; await null; out.push(log.join('')); } return out.join(); }
+`);
+});
