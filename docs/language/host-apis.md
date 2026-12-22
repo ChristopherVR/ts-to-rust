@@ -179,14 +179,14 @@ export async function read(): Promise<string> {
 ```
 
 - `new Blob(parts?, options?)` accepts strings, numeric typed arrays, DataViews, ArrayBuffers, Buffers and other Blobs. A literal list may combine these forms. Arrays and spreads also work where the compiler can represent the element type.
-- Int8, Uint8, Uint8Clamped, Int16, Uint16, Int32, Uint32, Float16, Float32 and Float64 arrays contribute their visible bytes in the target machine's native byte order. Float16 values occupy two bytes each. Include `esnext.float16` in the TypeScript libraries for `Float16Array`.
+- Int8, Uint8, Uint8Clamped, Int16, Uint16, Int32, Uint32, Float16, Float32, Float64, BigInt64 and BigUint64 arrays (also views of a [shared `ArrayBuffer`](bytes.md#shared-arraybuffers)) contribute their visible bytes in the target machine's native byte order. Float16 values occupy two bytes each. Include `esnext.float16` in the TypeScript libraries for `Float16Array`.
 - An inline `subarray(start, end)` or a local `const` window used only as a direct Blob part preserves its element bounds. The constructor sees writes to the underlying array made before the snapshot, including those made by the options expression.
 - A DataView contributes only its visible bytes, starting at its byte offset. The DataView constructor validates its bounds before the following arguments run. The Blob copies the bytes after evaluating those arguments. A local DataView window used only as a direct Blob part permits writes to the backing bytes after its last snapshot, outside loops and closures.
 - Pass options as an object literal. Strings encode as UTF-8 with replacement for lone surrogates. The default `endings: 'transparent'` preserves line endings. `'native'` normalizes LF and CRLF to the platform convention. An invalid endings string throws a catchable TypeError.
 - `size` counts bytes. `type` lowercases printable ASCII and becomes empty for a value containing other characters. `slice(start?, end?, contentType?)` selects bytes, accepts negative offsets from the end and defaults to an empty media type.
 - `text()` decodes UTF-8 with replacement and consumes an initial UTF-8 BOM. `arrayBuffer()` and `bytes()` return promises for independent copies. A direct `await blob.bytes()` gives a mutable copy. Keep a reused promise's result read-only because multiple consumers can observe it.
 
-Blob streams, file-backed sources and BigInt typed arrays are unsupported.
+Blob streams and file-backed sources are unsupported.
 
 ## Node.js Buffer
 
@@ -467,11 +467,11 @@ A Web Crypto `ArrayBuffer` result is represented by its bytes. For sharing a fre
 
 | Form | Notes |
 |---|---|
-| `input` | A string or a `URL`. An invalid URL rejects with `TypeError: Failed to parse URL from ...`; schemes other than `http` and `https` reject with `TypeError: fetch failed`. |
+| `input` | A string or a `URL`. An invalid URL rejects with `TypeError: Failed to parse URL from ...`. A `data:` URL is read as Fetch's data URL processor reads it (percent escapes, `;base64`, the MIME type, a `HEAD` request's null body) and, like a refused scheme, settles in the jobs undici takes; other schemes besides `http` and `https` reject with `TypeError: fetch failed`. |
 | `init.method` | A method token. `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST` and `PUT` are upper-cased in any case, others are sent as written; `CONNECT`, `TRACE` and `TRACK` reject. |
 | `init.headers` | An object literal of strings, an array literal of `[name, value]` pairs, or a `Headers`. |
 | `init.body` | A string (UTF-8, `text/plain;charset=UTF-8`), a `Uint8Array`, `URLSearchParams` (`application/x-www-form-urlencoded;charset=UTF-8`), `FormData` (`multipart/form-data`) or a `Blob` (its `type`, if any). A content type the headers set wins. A body with `GET` or `HEAD` rejects. |
-| `init.signal` | An `AbortSignal` (or `undefined`). One that has aborted rejects with its reason; one that aborts later rejects the pending fetch with its reason. |
+| `init.signal` | An `AbortSignal` (or `undefined`). One that has aborted rejects with its reason; one that aborts later rejects the pending fetch with its reason. For a `data:` URL an abort after the call returns leaves the response and throws an uncaught `TypeError: Cannot read properties of undefined (reading 'error')`, as Node.js 24 does. |
 | `init.redirect` | `'follow'` (up to 20 redirects), `'error'` (a redirect rejects with `TypeError: fetch failed`) or `'manual'` (the redirect response itself). |
 | `init.credentials`, `referrerPolicy`, `referrer`, `mode`, `cache`, `integrity`, `priority`, `keepalive` | Passed to a JavaScript host's `fetch` on `wasm32`; native requests send no cookies or referrer, as Node.js does. |
 | `RequestInit` object literals | Anywhere TypeScript types one as `RequestInit` (an argument of a `typeof fetch` value, a variable), with spread conditionals such as `...(signal ? { signal } : {})`. |
@@ -490,6 +490,8 @@ A Web Crypto `ArrayBuffer` result is represented by its bytes. For sharing a fre
 Natively, as undici does, a request sends `accept: */*`, `accept-language: *`, `sec-fetch-mode: cors`, `accept-encoding: gzip` and `user-agent: node` unless the program sets them. A connection or protocol failure rejects with `TypeError: fetch failed` (its `cause` is not provided).
 
 The response arrives whole before `fetch` resolves (natively and on `wasm32`); `response.body` then reads it in chunks of up to 64 KiB. Chunk boundaries differ between runs in Node.js as well, so a program cannot depend on them, but a size limit checked while reading does not stop the download early. Natively, `statusText` is the server's reason phrase and a received header value keeps trailing whitespace, as in undici (the response head is read as received, before ureq parses it). In a browser, cross-origin requests follow CORS, so a page sees only the headers the server exposes.
+
+`text()`, `arrayBuffer()`, `bytes()`, `json()` and `blob()` settle after the microtasks undici takes to read its body stream, of a clone and its original too, so output that orders them against other promise jobs matches. The body of a `Blob` is the exception (see [limitations](../limitations.md)).
 
 Cloning locks the previous `response.body` stream and replaces it with a fresh branch. A cancellation on one branch can wait for the other branch to finish reading or cancel. Releasing a reader's lock allows another reader to continue at the same offset and preserves `bodyUsed`.
 
@@ -674,7 +676,6 @@ Text needs fonts, which a native program does not have, so `fillText`, `strokeTe
 Everything not listed above fails at conversion, among them:
 
 - Web Crypto: algorithm names (other than `digest`'s) and key formats computed at run time other than from a union of string literals, algorithm objects that are not literals (or `const` locals used only as `crypto.subtle` arguments), members of `key.algorithm` other than those above, Node.js's experimental algorithms (`Ed448`, `X448`, `AES-OCB`, `ChaCha20-Poly1305`, KMAC, ML-DSA, ML-KEM, Argon2), a `cSHAKE128`/`cSHAKE256` digest with a `length`, and importing or exporting PBKDF2/HKDF keys as JWK;
-- `getRandomValues` as a value of anything but a fresh array (`crypto.getRandomValues(rows[0]!).length`), and of a `BigInt64Array` or `BigUint64Array` held by an array;
 - `structuredClone` transfer lists other than `[x.buffer]` of the typed array local `x` it clones under the rules in [`structuredClone`](#structuredclone), and of the values listed above;
 - `TextDecoder` for Shift_JIS, EUC-JP, Big5, EUC-KR and ISO-2022-JP with a label that is not a literal (see [`TextDecoder`](#textdecoder));
 - `AbortSignal` events other than `abort` listeners and `onabort`, the stream forms listed under [Streams](#streams), workers, other `performance` members (besides `now()`, `timeOrigin` and the [user timing](#timers-and-performance-now) functions), the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:buffer`, `node:crypto`, `node:fs`, `node:os`, `node:path`, `node:url`, `node:util` and `node:zlib` functions above.

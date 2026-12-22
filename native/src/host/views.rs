@@ -726,6 +726,34 @@ pub mod __tsr_host_views {
         state.bytes[place(view, at)].copy_from_slice(&bits.to_ne_bytes());
     }
 
+    /// `crypto.getRandomValues(view)`: the random `bytes` over the view's own.
+    pub fn write_bytes(view: &View, bytes: &[u8]) -> View {
+        let mut state = view.0.buffer.write();
+        let base = view.0.byte_offset;
+        if view.0.extent(&state).is_some() {
+            state.bytes[base..base + bytes.len()].copy_from_slice(bytes);
+        }
+        view.clone()
+    }
+
+    /// The write that ends `sort(compare)`: the sorted elements over those the view still has
+    /// (the comparator may have shrunk or detached its buffer). The view itself is `sort`'s
+    /// result.
+    pub fn write_back(view: &View, values: &[f64]) -> View {
+        for (at, value) in values.iter().enumerate() {
+            set(view, at as f64, *value);
+        }
+        view.clone()
+    }
+
+    /// `write_back` of a BigInt64Array or BigUint64Array.
+    pub fn write_back_bits(view: &View, values: &[u64]) -> View {
+        for (at, bits) in values.iter().enumerate() {
+            set_bits(view, at as f64, *bits);
+        }
+        view.clone()
+    }
+
     /// The view's elements as numbers (a snapshot; none when out of bounds).
     pub fn numbers(view: &View) -> Vec<f64> {
         let state = view.0.buffer.read();

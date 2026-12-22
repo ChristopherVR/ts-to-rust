@@ -13,7 +13,7 @@ Required parameters typed as the built-in `Uint8Array` accept Rust byte slices (
 - Supported: read-only length, numeric indexing, relative read-only subarray windows, and fixed-position `const` destructuring of a byte binding.
 - Missing bytes compare as JavaScript `undefined` against numeric values or other byte reads, and work with numeric `??` defaults.
 - Inputs are plain byte sequences, without JavaScript subclassing, custom iteration, resizing or detachment.
-- Identity and returning borrowed byte arrays are unsupported.
+- Comparing by identity, and returning a parameter the function changes, use [shared ArrayBuffers](#shared-arraybuffers), as the owned model cannot express them.
 - A parameter the body assigns (`dat = withDictionary`) owns a copy of the bytes it was given, so it can hold the new array.
 
 ## Unions of typed arrays
@@ -24,7 +24,7 @@ All ten numeric typed array kinds can appear together. For example, a parameter 
 
 `Uint8Array` locals, results and record fields, and `Uint8ClampedArray`/`Int8Array`/`Uint16Array`/`Int16Array`/`Uint32Array`/`Int32Array`/`Float32Array`/`Float64Array` parameters, locals, results and record fields are Rust `Vec<u8>`/`Vec<u8>`/`Vec<i8>`/`Vec<u16>`/`Vec<i16>`/`Vec<u32>`/`Vec<i32>`/`Vec<f32>`/`Vec<f64>`. A `Uint8ClampedArray` stores a number clamped to 0 to 255 and rounded to the nearest integer, ties to even (NaN is 0). A `Float64Array` keeps every number as it is (NaN, `-0`, infinities, subnormals); a `Float32Array` stores the nearest single-precision number (ties to even, as `Math.fround`), keeping NaN and `-0`.
 
-`BigInt64Array` and `BigUint64Array` are `Vec<i64>` and `Vec<u64>`. A stored bigint keeps its low 64 bits (as `BigInt.asIntN(64, v)` / `BigInt.asUintN(64, v)`), and an element read is a `bigint` (`undefined` outside the array). They support `new BigInt64Array(length | bigintArray | sameKindArray)`, `BigInt64Array.from(iterable, mapFn?)` and `of(...)`, element reads and writes, compound element assignment (`a[i] += 1n`, `a[i]++`; past the end the element reads as `undefined` and the operator throws Node's `TypeError: Cannot mix BigInt and other types, use explicit conversions`, which fails at conversion inside a `try` block with a `catch` clause), `length`, `byteLength`, `for...of`, `slice`, `set` (from bigints or the other 64-bit kind, same bits), `fill`, `join`, `indexOf`/`lastIndexOf`/`includes`, `at`, `sort`/`reverse` as statements, `toSorted()`/`toReversed()`/`with`, the callback methods (`map` and `filter` make a new array of the same kind), `subarray` views (see [Views that share their typed array](#views-that-share-their-typed-array)), string conversion (the elements joined with commas), `JSON.stringify` (`{}` when empty, else the `TypeError: Do not know how to serialize a BigInt` JavaScript throws), console output (`BigInt64Array(2) [ 1n, 2n ]`), `structuredClone`, passing and returning, record fields and `crypto.getRandomValues`. A `DataView` over one's `buffer` makes them [views of a shared buffer](#shared-arraybuffers). An alias that changes the array (`const b = a; b[0] = 1n`) fails at conversion.
+`BigInt64Array` and `BigUint64Array` are `Vec<i64>` and `Vec<u64>`. A stored bigint keeps its low 64 bits (as `BigInt.asIntN(64, v)` / `BigInt.asUintN(64, v)`), and an element read is a `bigint` (`undefined` outside the array). They support `new BigInt64Array(length | bigintArray | sameKindArray)`, `BigInt64Array.from(iterable, mapFn?)` and `of(...)`, element reads and writes, compound element assignment (`a[i] += 1n`, `a[i]++`; past the end the element reads as `undefined` and the operator throws Node's `TypeError: Cannot mix BigInt and other types, use explicit conversions`, which fails at conversion inside a `try` block with a `catch` clause), `length`, `byteLength`, `for...of`, `slice`, `set` (from bigints or the other 64-bit kind, same bits), `fill`, `join`, `indexOf`/`lastIndexOf`/`includes`, `at`, `sort`/`reverse` as statements, `toSorted()`/`toReversed()`/`with`, the callback methods (`map` and `filter` make a new array of the same kind), `subarray` views (see [Views that share their typed array](#views-that-share-their-typed-array)), string conversion (the elements joined with commas), `JSON.stringify` (`{}` when empty, else the `TypeError: Do not know how to serialize a BigInt` JavaScript throws), console output (`BigInt64Array(2) [ 1n, 2n ]`), `structuredClone`, passing and returning, record fields and `crypto.getRandomValues`. A `DataView` over one's `buffer` makes them [views of a shared buffer](#shared-arraybuffers). An alias that changes the array (`const b = a; b[0] = 1n`) makes them views of a shared buffer.
 
 `Float16Array` uses `Vec<f32>` with every element rounded directly from a JavaScript number to binary16 on assignment. Rust can represent each resulting value exactly in an `f32`. JavaScript `byteLength` counts two bytes per element. A Rust caller supplying an array should pass binary16-rounded values. Include `esnext.float16` in the TypeScript libraries for this type and the corresponding DataView methods.
 
@@ -40,7 +40,7 @@ All ten numeric typed array kinds can appear together. For example, a parameter 
 - For inline and local read-only windows over a whole `Uint8Array`, `part.byteLength` measures the window and `part.buffer.byteLength` measures the original array. A borrowed slice passed into a function carries only the bytes visible to that function. Its length cannot account for a larger buffer in the caller.
 - A returned `subarray` of a typed array local the function owns (also as a field of a returned object literal), when the return names the array nowhere else except for `.length` and element reads: nothing else can see the buffer afterwards, so the window is copied out.
 - `.join(separator?)`, `.indexOf(x, fromIndex?)`, `.lastIndexOf(x, fromIndex?)` and `.includes(x, fromIndex?)`, as on a number array of the elements (also on borrowed `Uint8Array`s).
-- `.reverse()` and `.sort()` (numeric order; for float arrays `-0` before `+0` and every NaN last) as statements on a local or a parameter the function changes; their result (the receiver itself) cannot be used, and `sort` with a comparator fails at conversion.
+- `.reverse()` and `.sort()` (numeric order; for float arrays `-0` before `+0` and every NaN last) as statements on a local or a parameter the function changes; using their result (the receiver itself) makes the kind [a view of a shared buffer](#shared-arraybuffers). `sort(compare)` and `toSorted(compare)` call `compare` in the order of V8's merge sort for typed arrays, on owned arrays, shared handles and views.
 - `new Int32Array(n).fill(value)` (any typed array) as a value: a new array of the value converted to the element type.
 - `some`, `every`, `find`, `findIndex`, `reduce` and `forEach` over a typed array (or its `subarray`) held by a name, as over a number array; the callback may not use that array.
 - `[...bytes]` and `Array.from(bytes)` of a `Uint8Array`, `Uint32Array` or `Int32Array` give a number array.
@@ -103,7 +103,7 @@ An `ArrayBuffer` is its bytes: owned bytes (`Vec<u8>`) where a value keeps it (l
 
 `ArrayBuffer | Uint8Array` uses a tagged union with owned bytes. `instanceof`, `ArrayBuffer.isView` and `Object.prototype.toString.call` distinguish the two members. Both support `byteLength`. Use `x instanceof Uint8Array ? x : new Uint8Array(x)` to read either as bytes.
 
-Passing two views of one buffer to a call that changes them, and keeping a view of a buffer that is used again beyond the [views that share their typed array](#views-that-share-their-typed-array), fail at conversion in this owned model.
+Passing two views of one buffer to a call that changes them, and keeping a view of a buffer that is used again beyond the [views that share their typed array](#views-that-share-their-typed-array), are beyond this owned model, so such a program uses [shared ArrayBuffers](#shared-arraybuffers).
 
 ### Shared ArrayBuffers
 
@@ -116,7 +116,8 @@ Like [shared collections](sharing.md#which-collections-are-shared), this is deci
 - `buffer.transfer(length?)`, `buffer.transferToFixedLength(length?)` or `buffer.detached`;
 - a resizable buffer (`new ArrayBuffer(n, { maxByteLength })`, `resize`, `resizable`, `maxByteLength`);
 - a `SharedArrayBuffer`, or `Atomics` on a typed array;
-- the `buffer` of a typed array whose kind is not yet a view kind, in a program that already has view kinds.
+- the `buffer` of a typed array whose kind is not yet a view kind, in a program that already has view kinds;
+- anything else the owned model cannot express: a `DataView` write over borrowed bytes or a window, a view or window kept while its source is written or read, identity (`===`), a parameter the function changes and returns, an alias that changes the array, an `ArrayBuffer` viewed more than once, `crypto.getRandomValues` of an element, and the failures of the [shared handles](sharing.md). Where the views cannot express the program either, the owned model's error is reported.
 
 The program is then lowered again with those kinds as views. Every `ArrayBuffer` becomes a handle, and `Uint8Array` and `DataView` become view kinds as well, because the owned model's buffer idioms are built on them. Every other kind stays owned. A program that does none of these things compiles exactly as before. `TS_TO_RUST_TRACE_SHARING=1` prints each kind made a view kind, and why.
 
@@ -156,8 +157,6 @@ A compiled program has one thread, so a `SharedArrayBuffer` is an ArrayBuffer th
 - `structuredClone` of a `SharedArrayBuffer`, which shares its memory with the clone.
 - Console output of a buffer handle.
 
-Not supported on views, failing at conversion: `sort` with a comparator.
-
 ### The buffer of a returned window
 
 A streaming buffer often grows inside a function that returns a window of it, and the caller then widens the window back to the whole buffer (fflate's `Inflate`):
@@ -186,7 +185,7 @@ A read-only `const w = bytes.subarray(a, b)` of shared bytes is exact as a copy 
 
 A callback over an array of owned `Uint8Array`s (`chunks.map((chunk: Uint8Array) => chunk.length)`) may declare its parameter `Uint8Array`: it borrows the element.
 
-Typed arrays over part of a buffer and typed arrays of other kinds over an `ArrayBuffer` use [shared ArrayBuffers](#shared-arraybuffers). The results of `sort`/`reverse` and aliasing a typed array fail at conversion. Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
+Typed arrays over part of a buffer and typed arrays of other kinds over an `ArrayBuffer` use [shared ArrayBuffers](#shared-arraybuffers). Using the result of `sort`/`reverse` or aliasing a typed array makes the kind a view. Operations that panic on a RangeError fail at conversion inside a `try` block with a `catch` clause.
 
 ## `DataView`
 
@@ -215,7 +214,7 @@ Built-in `DataView` parameters are borrowed byte slices covering only the view's
 
 - Integer, BigInt and floating-point reads support numeric offsets and little-endian flags (default big endian).
 - Out-of-window reads return a typed error. A module with these reads uses a shared `ReadError` for propagated range and strict text decode errors.
-- `DataView` writes over borrowed bytes or a window and view identity are unsupported.
+- `DataView` writes over borrowed bytes or a window, and view identity, make the program use [shared ArrayBuffers](#shared-arraybuffers).
 
 In a program with a `try` statement or async code, `DataView` range errors are catchable, with JavaScript's names and messages (see [Errors](errors.md#built-in-rangeerrors)).
 

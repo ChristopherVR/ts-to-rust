@@ -156,6 +156,58 @@ mod __tsr_array_ops {
     }
 
     // @end-helper
+    // @helper array_merge_sort
+    /// V8's `%TypedArray%.prototype.sort` and `toSorted` with a comparator
+    /// (third_party/v8/builtins/typed-array-sort.tq): a top-down merge sort over the positions
+    /// `0..length`, calling `compare(x, y)` (two element positions) in exactly the order V8
+    /// calls the comparator, with a NaN result counting as 0. The result is the sorted order of
+    /// the positions. An error from the comparator stops the sort.
+    pub(super) fn merge_sort<E>(
+        length: usize,
+        compare: &mut dyn FnMut(usize, usize) -> ::core::result::Result<f64, E>,
+    ) -> ::core::result::Result<::std::vec::Vec<usize>, E> {
+        fn sort<E>(
+            source: &mut [usize],
+            target: &mut [usize],
+            compare: &mut dyn FnMut(usize, usize) -> ::core::result::Result<f64, E>,
+        ) -> ::core::result::Result<(), E> {
+            let middle = source.len() / 2;
+            let (left, right) = source.split_at_mut(middle);
+            let (low, high) = target.split_at_mut(middle);
+            if left.len() > 1 {
+                sort(low, left, compare)?;
+            }
+            if right.len() > 1 {
+                sort(high, right, compare)?;
+            }
+            let (mut first, mut second) = (0, 0);
+            for slot in target {
+                let take_first = match (left.get(first), right.get(second)) {
+                    (::core::option::Option::Some(&x), ::core::option::Option::Some(&y)) => {
+                        let order = compare(x, y)?;
+                        order <= 0.0 || order.is_nan()
+                    }
+                    (next, _) => next.is_some(),
+                };
+                if take_first {
+                    *slot = left[first];
+                    first += 1;
+                } else {
+                    *slot = right[second];
+                    second += 1;
+                }
+            }
+            ::core::result::Result::Ok(())
+        }
+        let mut order: ::std::vec::Vec<usize> = (0..length).collect();
+        if length > 1 {
+            let mut work = order.clone();
+            sort(&mut work, &mut order, compare)?;
+        }
+        ::core::result::Result::Ok(order)
+    }
+
+    // @end-helper
     // @helper array_timsort
     /// V8's `Array.prototype.sort` (third_party/v8/builtins/array-sort.tq): a TimSort over the
     /// positions `0..length`, calling `compare(x, y)` (two element positions) in exactly the

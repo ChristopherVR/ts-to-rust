@@ -449,7 +449,7 @@ const CANVAS: &str = "__tsr_host_canvas";
 /// Runtime modules another module's source uses (embedded along with it).
 const MODULE_NEEDS: &[(&str, &[&str])] = &[
     (URL, &[PATH]),
-    (FETCH, &[URL, PATH, BLOB, ABORT]),
+    (FETCH, &[URL, PATH, BLOB, ABORT, BASE64]),
     (CANVAS, &[BLOB]),
     (NODE_CRYPTO, &[NODE_BUFFER]),
     (ZLIB, &[NODE_BUFFER]),

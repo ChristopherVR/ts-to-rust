@@ -524,6 +524,36 @@ impl Emitter<'_> {
                 };
                 (Scalar::Void, call)
             }
+            "write_bytes" => {
+                arity(2)?;
+                let (handle, kind) = self.view_kind(&args[0], scope)?;
+                let bytes = self
+                    .owned_value(&args[1], scope)?
+                    .expect(Scalar::typed_of(crate::types::Typed::U8), "random bytes")?;
+                (
+                    view(kind),
+                    format!("{module}::write_bytes({handle}, &({bytes}))"),
+                )
+            }
+            "write_back" => {
+                arity(2)?;
+                let (handle, kind) = self.view_kind(&args[0], scope)?;
+                let call = if kind.is_bigint() {
+                    let values = self.owned_value(&args[1], scope)?.expect(
+                        Scalar::array(bigint).expect("bigint arrays"),
+                        "sorted elements",
+                    )?;
+                    format!(
+                        "{module}::write_back_bits({handle}, &({values}).iter().map({BIGINT}::to_u64).collect::<::std::vec::Vec<u64>>())"
+                    )
+                } else {
+                    let values = self
+                        .owned_value(&args[1], scope)?
+                        .expect(Scalar::NumberArray, "sorted elements")?;
+                    format!("{module}::write_back({handle}, &({values}))")
+                };
+                (view(kind), call)
+            }
             "set_view" => {
                 arity(3)?;
                 let (handle, _) = self.view_kind(&args[0], scope)?;

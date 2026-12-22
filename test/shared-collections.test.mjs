@@ -146,14 +146,27 @@ test('copies of shared values where the sharing cannot be observed', async t => 
     'returnedParameters', 'recordCells', 'optionalBytes', 'fieldCopies']);
 });
 
-test('sharing the copies would expose fails closed', async t => {
-  const prefix = 'interface T { kind: string; values: number[] }\nconst DATA = [1, 2];\n'
-    + 'function same(values: number[]): number[] { return values; }\n';
-  await rejects(t, [
-    ['a view of shared bytes the program writes',
-      'export function f(): number { const a = new Uint8Array(3); const b = a; b[0] = 1; const v = a.subarray(1); a[1] = 5; return v[0]!; }',
-      /subarray of a Uint8Array the program shares and writes/u],
-  ], prefix);
+test('copies the program could tell apart are shared', async t => {
+  await compareStrings(t, `
+interface T { kind: string; values: number[] }
+export function destructuredFieldLoop(): string {
+  const ts: T[] = [{ kind: 'a', values: [1] }, { kind: 'b', values: [2, 3] }];
+  let n = '';
+  for (const { values } of ts) { ts[0]!.values.push(1); n += values.length + ','; }
+  return n + ts[0]!.values.join();
+}
+export function writtenView(): string {
+  const a = new Uint8Array(3); const b = a; b[0] = 1;
+  const v = a.subarray(1); a[1] = 5; v[1] = 9;
+  return v[0] + ',' + b.join();
+}
+export async function changedLoopVariable(): Promise<string> {
+  let n = '';
+  for (let i = 0; i < 6; i++) { void Promise.resolve(0).then(() => { n += i + ','; }); i++; }
+  await 0; await 0;
+  return n;
+}
+`, ['destructuredFieldLoop', 'writtenView', 'changedLoopVariable'], {}, true);
 });
 
 // Collections two references hold at once: every reference sees every change and `===`

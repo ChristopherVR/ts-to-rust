@@ -428,19 +428,37 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
   // could let another value see it (passing, returning, storing it, a view, a closure) comes after
   // every write and in no loop with one. Nothing can observe such a write differently in a copy
   // and in a shared value.
+  // The same holds for the writes of an `ArrayBuffer`'s views (`new DataView(out).setUint8`,
+  // or through a `const` view of it).
   const initializers = new Map();
   function initializing(target) {
-    if (!ts.isIdentifier(target)) return false;
-    const symbol = checker.getSymbolAtLocation(target);
+    const buffer = viewedBuffer(target) ?? (ts.isIdentifier(target) && constDeclaration(target)?.initializer
+      ? viewedBuffer(strip(constDeclaration(target).initializer)) : undefined);
+    const root = buffer ?? target;
+    if (!ts.isIdentifier(root)) return false;
+    const symbol = checker.getSymbolAtLocation(root);
     const declaration = symbol?.valueDeclaration;
     if (!declaration || !ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name)) return false;
     if (!initializers.has(declaration)) initializers.set(declaration, initializesOnly(declaration, symbol));
     const writesOf = initializers.get(declaration);
     return Boolean(writesOf?.has(target));
   }
+  function constDeclaration(node) {
+    const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    return declaration && ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)
+      && declaration.parent.flags & ts.NodeFlags.Const ? declaration : undefined;
+  }
+  // `buffer` of `new DataView(buffer)` or `new Uint8Array(buffer)`, a view of a local ArrayBuffer.
+  function viewedBuffer(node) {
+    if (!ts.isNewExpression(node) || !ts.isIdentifier(node.expression)
+        || node.expression.text !== 'DataView' && !TYPED.has(node.expression.text)) return undefined;
+    const [first] = node.arguments ?? [];
+    return first && ts.isIdentifier(first) && /ArrayBuffer/u.test(typeName(checker.getTypeAtLocation(first)) ?? '')
+      && constDeclaration(first) ? first : undefined;
+  }
   const freshCollection = init => ts.isArrayLiteralExpression(init) || ts.isObjectLiteralExpression(init)
     || ts.isNewExpression(init) && ts.isIdentifier(init.expression)
-      && (TYPED.has(init.expression.text) || ['Map', 'Set', 'Array'].includes(init.expression.text))
+      && (TYPED.has(init.expression.text) || ['Map', 'Set', 'Array', 'ArrayBuffer'].includes(init.expression.text))
       && builtinDeclaration(checker.getResolvedSignature(init)?.declaration);
   // The identifiers of `declaration`'s initialization writes, or undefined.
   function initializesOnly(declaration, symbol) {
@@ -452,11 +470,26 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     const written = [];
     const escaping = [];
     let ok = true;
+    // The name and, for an ArrayBuffer, the `const` views of it.
+    const names = new Set([symbol]);
+    const declared = new Set([declaration.name]);
     (function walk(node) {
       if (!ok) return;
-      if (ts.isIdentifier(node) && node !== declaration.name && checker.getSymbolAtLocation(node) === symbol) {
+      if (ts.isIdentifier(node) && !declared.has(node) && names.has(checker.getSymbolAtLocation(node))) {
         if ((enclosingFunction(node) ?? node.getSourceFile()) !== owner) ok = false;
-        const use = useOf(node);
+        const view = node.parent && ts.isNewExpression(node.parent) && viewedBuffer(node.parent) === node
+          ? node.parent : undefined;
+        if (view && ts.isVariableDeclaration(view.parent) && constDeclaration(view.parent.name)) {
+          names.add(checker.getSymbolAtLocation(view.parent.name));
+          declared.add(view.parent.name);
+          return;
+        }
+        // A view made for one call stands where it is made.
+        const use = useOf(view ?? node);
+        if (view && use === 'write') {
+          written.push(view);
+          return;
+        }
         if (use === 'write') written.push(node);
         else if (use === 'escape') escaping.push(node);
         else if (use === 'assign') ok = false;
@@ -508,6 +541,8 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
         return parent.parent.arguments.some(arg => holdsAt(arg)) && elementsHoldAt(child) ? 'escape' : 'write';
       }
       if (name === 'length' || name === 'byteLength' || name === 'byteOffset' || name === 'size') return 'read';
+      if (call && /^set(?:Big)?(?:Uint|Int|Float)\d+$/u.test(name)) return 'write';
+      if (call && /^get(?:Big)?(?:Uint|Int|Float)\d+$/u.test(name)) return 'read';
       if (call && READING_METHODS.has(name) && !elementsHoldAt(child)) return 'read';
       return 'escape';
     }
@@ -668,7 +703,7 @@ export function createAliases({ checker, files, isDefaultLibrary, identity, skip
     const builtin = builtinDeclaration(declaration);
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(callee) && trackedAt(callee.expression) && builtin) {
       const name = callee.name.text;
-      if (CHANGING_METHODS.has(name) || /^set(?:U?Int|Float|BigU?Int)\d+$/u.test(name)) write(callee.expression);
+      if (CHANGING_METHODS.has(name) || /^set(?:Big)?(?:Uint|Int|Float)\d+$/u.test(name)) write(callee.expression);
       // Typed arrays compare numbers; arrays, Maps and Sets compare their argument's identity.
       if (IDENTITY_METHODS.has(name) && !bytesAt(callee.expression) && args[0] && !ts.isSpreadElement(args[0])
           && trackedAt(args[0])) observe(args[0]);

@@ -97,9 +97,6 @@ export function main(): string { return String(f({ length: callback => 7 + callb
 
 test('unsupported typed array semantics fail closed and preserve existing Rust output', async t => {
   for (const [label, body, expected] of [
-    ['window write', 'const part = bytes.subarray(1); part[0] = 5; return 1;', /assignment requires a mutable scalar/u],
-    ['method', 'bytes.fill(1, bytes.indexOf(2)); return 1;', /only be read by copying/u],
-    ['identity', 'if (bytes === bytes) return 1; return 0;', /identity/u],
     ['rest', 'const [first, ...rest] = bytes; return first ?? 0;', /unsupported Uint8Array binding/u],
     ['default', 'const [first = 0] = bytes; return first;', /unsupported Uint8Array binding/u],
     ['unchecked read', 'return bytes[0];', /expected f64, got optionalnumber/u],
@@ -281,22 +278,6 @@ test('DataView integer reads preserve the typed-array window, signedness and byt
   const executable = join(root, process.platform === 'win32' ? 'native.exe' : 'native');
   success(run('rustc', ['--edition=2024', 'main.rs', '-o', executable]));
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), results);
-});
-
-test('DataView fails closed on arbitrary backing buffers, view identity, or unsupported reads', async t => {
-  for (const body of [
-    'return new DataView(bytes.buffer).getUint32(0);',
-    'return new DataView(bytes.buffer, other.byteOffset, other.byteLength).getUint32(0);',
-    'const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength); return view === view ? 1 : 0;',
-  ]) await t.test(body, child => {
-    const { root, write, compile } = workspace(child);
-    write('entry.ts', 'export function f(bytes: Uint8Array, other: Uint8Array): number { ' + body + ' }');
-    write('generated.rs', 'previous output');
-    const result = compile();
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /DataView|unsupported statement|unsupported call/u);
-    assert.equal(readFileSync(join(root, 'generated.rs'), 'utf8'), 'previous output');
-  });
 });
 
 test('generated borrowed subarrays match JavaScript window clamping and nesting', async t => {

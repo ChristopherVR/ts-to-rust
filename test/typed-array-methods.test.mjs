@@ -1,6 +1,6 @@
 // Typed array join, indexOf, lastIndexOf, includes, reverse and sort compared with Node.
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 test('a guarded optional typed array lends its contents to a mutating function', async t => {
   await compareStrings(t, `
@@ -60,12 +60,6 @@ export function reorders(): string {
 
 test('typed array reading and reordering methods match JavaScript', async t => {
   await compareStrings(t, SOURCE, ['reads', 'reorders']);
-});
-
-test('typed array methods outside the supported forms fail at conversion', async t => {
-  await rejects(t, [
-    ['sort with a comparator', 'export function f(): string { const t = new Uint8Array([2, 1]); t.sort((a, b) => b - a); return t.join(); }\n', /typed array sort is unsupported/u],
-  ]);
 });
 
 test('the typed array sort returns is the sorted one', async t => {

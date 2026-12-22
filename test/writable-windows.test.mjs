@@ -1,24 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 // `const w = o.subarray(a, b)` written through while its owned source `o` is not used is a mutable
 // borrow of `o`'s window: every write lands in `o`, as through a view.
 test('writable windows of owned bytes match JavaScript', async t => {
   await compareStrings(t, readFileSync(new URL('./fixtures/writable-windows.ts', import.meta.url), 'utf8'), ['main']);
-});
-
-// Where the source is used while the window is (or the window escapes, or outlives a suspension),
-// a borrow cannot stand for the view.
-test('writable windows whose source is used meanwhile fail at conversion', async t => {
-  await rejects(t, [
-    ['a window in use across an await', `export async function f(): Promise<number> {
-  const o = new Uint8Array(4); const w = o.subarray(1); w[0] = 5; await Promise.resolve(); w[1] = 6; return o[1] ?? 0;
-}`, /await or a yield/u],
-    ['the window kept', `export function f(): Uint8Array[] {
-  const o = new Uint8Array(4); const w = o.subarray(1); w[0] = 5; return [w];
-}`, /./u],
-  ]);
 });
 
 // A source used while the window is in use: the window is a view sharing it (each use borrows

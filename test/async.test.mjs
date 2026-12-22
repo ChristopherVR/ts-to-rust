@@ -4094,16 +4094,18 @@ async function lastBlock(data: Uint8Array): Promise<string> {
 export async function views(): Promise<string> {
   return (await lastBlock(Uint8Array.of(1, 2, 3, 4, 5))) + '|' + (await lastBlock(Uint8Array.of(9, 8, 7, 6)));
 }`, ['views']);
-  rejects(t, `export function f(): string {
+  // Reassigned in the loop the view is taken in, the view still shows the bytes it was taken of.
+  await compare(t, `export async function f(): Promise<string> {
   let data = Uint8Array.of(1, 2, 3);
   const out: string[] = [];
   for (let i = 0; i < 2; i++) {
     const last = data.subarray(1);
     out.push(last.join(','));
     data = Uint8Array.of(7, 8);
+    out.push(last.join(','));
   }
-  return out.join('|');
-}`, /a view of a typed array that changes later/u);
+  return out.join('|') + data.join();
+}`, ['f']);
 });
 
 // `return await f()` returns the awaited outcome as it is; Clippy (needless_question_mark)
@@ -4197,16 +4199,18 @@ async function lastBlock(data: Uint8Array): Promise<string> {
 export async function views(): Promise<string> {
   return (await lastBlock(Uint8Array.of(1, 2, 3, 4, 5))) + '|' + (await lastBlock(Uint8Array.of(9, 8, 7, 6)));
 }`, ['views']);
-  rejects(t, `export function f(): string {
+  // Reassigned in the loop the view is taken in, the view still shows the bytes it was taken of.
+  await compare(t, `export async function f(): Promise<string> {
   let data = Uint8Array.of(1, 2, 3);
   const out: string[] = [];
   for (let i = 0; i < 2; i++) {
     const last = data.subarray(1);
     out.push(last.join(','));
     data = Uint8Array.of(7, 8);
+    out.push(last.join(','));
   }
-  return out.join('|');
-}`, /a view of a typed array that changes later/u);
+  return out.join('|') + data.join();
+}`, ['f']);
 });
 
 
