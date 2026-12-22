@@ -8238,8 +8238,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (reason) return { type: 'f64', ir: { kind: 'errorpart', value: reason, part: 'domcode' } };
     }
     if (ts.isPropertyAccessExpression(node) && !q(node) && node.name.text === 'cause' && !primitivePart(node.expression)
-        && builtinErrorMember(node)) {
-      const reason = rejectionReason(node.expression, locals);
+        && (builtinErrorMember(node) || assertedReason(node.expression, locals))) {
+      const reason = rejectionReason(node.expression, locals) ?? assertedReason(node.expression, locals);
       if (reason) return readReason(node, locals, { kind: 'errorpart', value: reason, part: 'cause' });
     }
     // `e.error` and `e.suppressed` of a `SuppressedError` (`undefined` for other errors).
@@ -8293,7 +8293,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isPropertyAccessExpression(node) && ['name', 'message', 'stack'].includes(node.name.text)
         && !primitivePart(node.expression) && !narrowedInstance(node.expression)) {
-      const reason = rejectionReason(node.expression, locals) ?? errorResult(node.expression, locals);
+      const reason = rejectionReason(node.expression, locals) ?? assertedReason(node.expression, locals)
+        ?? errorResult(node.expression, locals);
       if (reason) {
         // An unguarded reason can be a primitive. Its display text isn't a JS property.
         const unknown = checker.getTypeAtLocation(node.expression).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown);
@@ -9524,6 +9525,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
       // Type assertions are erased at runtime; the value must already have a compatible type.
+      const claimed = assertedInstance(node, locals);
+      if (claimed) return claimed;
       const value = expression(node.expression, locals);
       if (ts.isAsExpression(node) && ts.isConstTypeReference(node.type) || ts.isSatisfiesExpression(node)) return value;
       const target = valueType(checker.getTypeAtLocation(node));
@@ -21505,6 +21508,49 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return statements;
   }
 
+  // The catch binding `node` asserts to a class extending Error (`e as AppError`).
+  function assertedCaught(node, locals) {
+    if (!errorRoot || !node || !ts.isAsExpression(node) && !ts.isTypeAssertionExpression(node)) return undefined;
+    const inner = stripParens(node.expression);
+    const local = ts.isIdentifier(inner) && locals.get(checker.getSymbolAtLocation(inner));
+    const type = local?.caught && valueType(checker.getTypeAtLocation(node));
+    return type && classOf(type) === errorRoot.name && node.type.kind !== K.AnyKeyword
+      && !['Error', errorRoot.name].includes(checker.getTypeAtLocation(node).symbol?.name)
+      && classBySymbol.has(canonical(checker.getTypeAtLocation(node).symbol)) ? { local, type, inner } : undefined;
+  }
+
+  // The Error `name`, `message`, `cause` and `stack` are read of in `(e as AppError).message`.
+  function assertedReason(node, locals) {
+    while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) node = node.expression;
+    const found = assertedCaught(node, locals);
+    return found && { kind: 'caughterror', name: found.local.name };
+  }
+
+  // `(e as AppError).code`: the thrown object, whose member the assertion claims; the program stops
+  // where the caught value is not of the class. (`name`, `message`, `cause` and `stack` are read of
+  // whatever Error was caught.)
+  function assertedInstance(node, locals) {
+    const found = assertedCaught(node, locals);
+    if (!found) return undefined;
+    let site = node;
+    while (ts.isParenthesizedExpression(site.parent) || ts.isNonNullExpression(site.parent)) site = site.parent;
+    const access = site.parent;
+    if (!ts.isPropertyAccessExpression(access) || access.expression !== site
+        || ['name', 'message', 'cause', 'stack'].includes(access.name.text)) return undefined;
+    return { type: found.type, ir: { kind: 'caughtobject', name: found.local.name, type: found.type } };
+  }
+
+  // `const error = e as AppError` of a catch binding, for a class extending Error: the caught
+  // value under another name, whose members read as those of `(e as AppError)` do.
+  function errorAlias(list, decl, locals) {
+    if (!(list.flags & ts.NodeFlags.Const) || !ts.isIdentifier(decl.name) || decl.type || !decl.initializer) return false;
+    const found = assertedCaught(stripParens(decl.initializer), locals);
+    if (!found || reassigned(found.inner)) return false;
+    locals.set(checker.getSymbolAtLocation(decl.name), found.local);
+    errorAliases.add(decl);
+    return true;
+  }
+
   function declarationsIr(list, locals) {
     const scope = list.flags & ts.NodeFlags.BlockScoped;
     if (scope !== ts.NodeFlags.Const && scope !== ts.NodeFlags.Let) fail(list, 'only const or let local declarations are supported');
@@ -21574,6 +21620,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // `const b = (o.f ??= v)`: the assignment, then the declaration reading the field.
       const settled = decl.initializer ? settleLogical(decl.initializer, locals) : [];
       if (settled.length) return [...settled, ...declarationsIr({ ...list, flags: list.flags, declarations: [decl] }, locals)];
+      if (errorAlias(list, decl, locals)) return [];
       // A local keeping a caught value (src/reason-locals.mjs).
       const reason = !units && reasonLocals().kind(decl);
       if (reason) return reasonDeclaration(decl, reason, locals);
@@ -23289,6 +23336,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return local?.type === 'error' && !local.caught ? local : undefined;
   }
 
+  // `result.reason` of a rejected `Promise.allSettled` result.
+  function settledReason(node) {
+    return ts.isPropertyAccessExpression(node) && node.name.text === 'reason' && !q(node)
+      && Boolean(libraryResult(typeAt(node.expression), 'PromiseRejectedResult'));
+  }
+
   // `node` without parentheses, `!` and assertions to a built-in Error of a member of an Error
   // (`(wrapped.cause as Error)`).
   function errorAsserted(node, locals) {
@@ -23298,7 +23351,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       else if ((ts.isAsExpression(current) || ts.isTypeAssertionExpression(current))
           && valueType(checker.getTypeAtLocation(current)) === 'error') current = current.expression;
       else return ts.isPropertyAccessExpression(current) && ['cause', 'error', 'suppressed'].includes(current.name.text)
-        || reasonLocal(current, locals)?.reason ? current : stripParens(node);
+        || settledReason(current) || reasonLocal(current, locals)?.reason ? current : stripParens(node);
     }
   }
 
@@ -23420,6 +23473,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // A catch binding, promise rejection or abort reason, before narrowing.
   // Field reads rejectionReason is lowering (it reads them as values first).
   const reasonFields = new Set();
+  // Declarations naming a catch binding asserted to a class extending Error (see errorAlias).
+  const errorAliases = new Set();
   // An object of a class extending Error as the error a throw of it makes, which holds its cause.
   function thrownObject(node, locals) {
     if (!errorRoot?.cause || !errorInstance(node, 'cause')) return undefined;
@@ -23953,13 +24008,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     while (ts.isParenthesizedExpression(base) || ts.isNonNullExpression(base)) base = base.expression;
     let reason;
     if (ts.isAsExpression(base) || ts.isTypeAssertionExpression(base)) {
-      const caught = caughtBase(base, locals);
+      const caught = caughtBase(base, locals) ?? assertedCaught(base, locals)?.local;
       if (caught) reason = { kind: 'caughterror', name: caught.name };
       // An `unknown` parameter given a reason (see caughtArgument).
       const inner = stripParens(base.expression);
       const held = !caught && ts.isIdentifier(inner) && reasonParameters.has(checker.getSymbolAtLocation(inner)?.valueDeclaration)
         && reasonLocal(inner, locals);
       if (held) reason = { kind: 'variable', name: held.name };
+      if (!reason && settledReason(inner)) reason = rejectionReason(inner, locals);
     } else if (ts.isIdentifier(base)) {
       // A handler's parameter declared `Error`, not a binding narrowed by `instanceof Error`.
       const caught = caughtBase(base, locals);
@@ -23977,6 +24033,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (asserted) {
         reason = { kind: 'caughterror', name: asserted.name };
         base = initializer;
+      }
+      if (!reason && errorAliases.has(declaration)) {
+        reason = { kind: 'caughterror', name: caughtBase(base, locals).name };
+        base = declaration.initializer;
       }
     }
     if (!reason) return undefined;
