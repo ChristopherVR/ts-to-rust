@@ -5,6 +5,9 @@ use std::fmt;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Module {
     pub version: u32,
+    /// The types whose objects dynamic values hold (src/instance-dynamic.mjs).
+    #[serde(default)]
+    pub hosts: Vec<Host>,
     #[serde(default)]
     pub records: Vec<Record>,
     #[serde(default)]
@@ -140,6 +143,58 @@ pub(crate) struct EnvironmentAssumption {
     pub name: String,
     /// Where the module read it (`file:line:column`).
     pub origin: String,
+}
+
+/// A type whose objects dynamic values hold: the dynamic value holds the object itself.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Host {
+    #[serde(rename = "type")]
+    pub ty: Scalar,
+    pub kind: HostKind,
+    /// The concrete classes of a class hierarchy.
+    #[serde(default)]
+    pub classes: Vec<HostClass>,
+    /// The json table entry ordering the properties of a record whose fields change.
+    #[serde(default)]
+    pub record: Option<usize>,
+    /// What `JSON.stringify` writes, where the program uses it.
+    #[serde(default)]
+    pub json: Option<JsonShape>,
+    /// What `console.log` shows, where the program prints dynamic values.
+    #[serde(default)]
+    pub inspect: Option<InspectShape>,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum HostKind {
+    Class,
+    Record,
+    Date,
+    Map,
+    Set,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct HostClass {
+    pub class: String,
+    pub label: String,
+    /// The own string-keyed properties, in order.
+    #[serde(default)]
+    pub keys: Vec<HostKey>,
+    /// The methods and accessors of the prototypes.
+    #[serde(default)]
+    pub inherited: Vec<String>,
+    #[serde(default, rename = "toString")]
+    pub to_string: Option<String>,
+    #[serde(default, rename = "toJson")]
+    pub to_json: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct HostKey {
+    pub key: String,
+    pub field: String,
 }
 
 /// How `JSON.stringify` writes an object of one concrete class: its own fields, or what its
@@ -725,6 +780,8 @@ pub(crate) enum DynOp {
     /// The static value (`type`) TypeScript proved a `dyn` value is; a value of another kind
     /// panics. `null`: an optional target's `None` is `null`.
     Unbox,
+    /// `value instanceof` a `Date`, `Map`, `Set` (`name`) or a class hierarchy (`type`).
+    IsHost,
     /// `undefined` and `null` as `dyn` values.
     Undefined,
     Null,

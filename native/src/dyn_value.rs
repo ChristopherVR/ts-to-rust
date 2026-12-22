@@ -27,6 +27,45 @@ pub mod __tsr_dyn {
         Function(u16),
         /// A caught built-in error, symbol or bigint behind an unknown binding.
         Reason(Arc<Thrown>),
+        /// An object the program also holds with its static type: a class instance, a `Date`,
+        /// a `Map` or a `Set`.
+        Host(Arc<dyn HostObject>),
+    }
+
+    /// What a dynamic value can do with an object of the program. Reading a property reads
+    /// the object at that moment, as JavaScript does.
+    pub trait HostObject: ::core::any::Any + Send + Sync {
+        /// The object's address: its identity.
+        fn address(&self) -> usize;
+        /// The name of the object's constructor.
+        fn constructor(&self) -> &'static str;
+        /// The own enumerable string-keyed properties, in order.
+        fn keys(&self) -> Vec<Vec<u16>>;
+        /// An own property, or an inherited one the dynamic value can read.
+        fn property(&self, key: &[u16]) -> Option<Value>;
+        /// `key in value` beyond its own keys: a prototype member.
+        fn inherits(&self, key: &[u16]) -> bool;
+        /// Whether every own property can be read, so `JSON.stringify` can write the object
+        /// property by property.
+        fn readable(&self) -> bool {
+            false
+        }
+        /// `JSON.stringify(value)` of an object that is not written property by property.
+        fn json(&self, out: &mut Vec<u16>) -> Result<(), Thrown>;
+        /// What `toJSON` gives a replacer, for the objects that have one.
+        fn to_json(&self) -> Option<Value> {
+            None
+        }
+        /// `String(value)`.
+        fn text(&self) -> Vec<u16>;
+        /// `Number(value)`.
+        fn number(&self) -> f64 {
+            to_number(&self.text())
+        }
+        /// The console runtime's tree of the object, where the program can show it.
+        fn shown(&self, _path: &mut Vec<usize>) -> Option<::std::boxed::Box<dyn ::core::any::Any>> {
+            None
+        }
     }
 
     /// `undefined`, as a variable nothing was assigned to holds.
@@ -146,6 +185,7 @@ pub mod __tsr_dyn {
                 Self::Object(object) => Self::Object(Arc::clone(object)),
                 Self::Function(row) => Self::Function(*row),
                 Self::Reason(reason) => Self::Reason(reason.clone()),
+                Self::Host(object) => Self::Host(Arc::clone(object)),
             }
         }
     }
@@ -169,6 +209,7 @@ pub mod __tsr_dyn {
                 Self::Object(_) => f.write_str("[object]"),
                 Self::Reason(reason) => write!(f, "{reason}"),
                 Self::Function(row) => write!(f, "[function {}]", BUILTINS[*row as usize].3),
+                Self::Host(object) => write!(f, "[object {}]", object.constructor()),
             }
         }
     }
@@ -343,7 +384,7 @@ pub mod __tsr_dyn {
             Value::Text(_) => &["String", "Object"],
             Value::Number(_) => &["Number", "Object"],
             Value::Bool(_) => &["Boolean", "Object"],
-            Value::Object(_) | Value::Reason(_) => &["Object"],
+            Value::Object(_) | Value::Reason(_) | Value::Host(_) => &["Object"],
             Value::Undefined | Value::Null | Value::Function(_) => &[],
         }
     }
@@ -468,6 +509,7 @@ pub mod __tsr_dyn {
                 Shown::Object(Object { id: 0, class: None, fields: fields?, accessors: &[] })
             }
             Value::Function(_) | Value::Reason(_) => return None,
+            Value::Host(object) => *object.shown(stack)?.downcast::<Shown>().ok()?,
         })
     }
     // @uncaught-data-end
@@ -569,7 +611,7 @@ pub mod __tsr_dyn {
     }
 
     /// A `TypeError` with V8's message.
-    fn type_error(message: Vec<u16>) -> Thrown {
+    pub fn type_error(message: Vec<u16>) -> Thrown {
         super::__tsr_error::Error::new("TypeError", message)
     }
 
@@ -738,7 +780,7 @@ pub mod __tsr_dyn {
         pub fn type_of(&self) -> &'static str {
             match self {
                 Self::Undefined => "undefined",
-                Self::Null | Self::Array(_) | Self::Object(_) => "object",
+                Self::Null | Self::Array(_) | Self::Object(_) | Self::Host(_) => "object",
                 Self::Bool(_) => "boolean",
                 Self::Number(_) => "number",
                 Self::Text(_) => "string",
@@ -770,6 +812,27 @@ pub mod __tsr_dyn {
         }
 
         /// `Array.isArray(value)`.
+        /// The object of the program's own type `T` the value is, if it is one.
+        pub fn host_object<T: ::core::clone::Clone + 'static>(&self) -> Option<T> {
+            match self {
+                Self::Host(object) => (&**object as &dyn ::core::any::Any).downcast_ref::<T>().cloned(),
+                _ => None,
+            }
+        }
+
+        /// The object TypeScript proved this value is.
+        pub fn as_host<T: ::core::clone::Clone + 'static>(&self) -> T {
+            match self.host_object() {
+                Some(object) => object,
+                None => panic!("expected an object of the program's type, got {}", self.type_of()),
+            }
+        }
+
+        /// `value instanceof Map` or `Set`.
+        pub fn is_host(&self, constructor: &str) -> bool {
+            matches!(self, Self::Host(object) if object.constructor() == constructor)
+        }
+
         pub fn is_array(&self) -> bool {
             matches!(self, Self::Array(_))
         }
@@ -781,7 +844,7 @@ pub mod __tsr_dyn {
                 Self::Bool(value) => *value,
                 Self::Number(value) => *value != 0.0 && !value.is_nan(),
                 Self::Text(value) => !value.is_empty(),
-                Self::Array(_) | Self::Object(_) | Self::Function(_) => true,
+                Self::Array(_) | Self::Object(_) | Self::Function(_) | Self::Host(_) => true,
                 Self::Reason(reason) => self.type_of() != "bigint" || !is(&reason.message, "0"),
             }
         }
@@ -811,6 +874,7 @@ pub mod __tsr_dyn {
                 (Self::Array(a), Self::Array(b)) => Arc::ptr_eq(a, b),
                 (Self::Object(a), Self::Object(b)) => Arc::ptr_eq(a, b),
                 (Self::Reason(a), Self::Reason(b)) => a.same_reason(b),
+                (Self::Host(a), Self::Host(b)) => a.address() == b.address(),
                 (Self::Function(a), Self::Function(b)) => {
                     let (a, b) = (BUILTINS[*a as usize], BUILTINS[*b as usize]);
                     a.2 == b.2 && a.3 == b.3
@@ -908,6 +972,14 @@ pub mod __tsr_dyn {
                     }
                     if is(key, "length") {
                         return Ok(Value::Number(f64::from(row.4)));
+                    }
+                }
+                Self::Host(object) => {
+                    if let Some(value) = object.property(key) {
+                        return Ok(value);
+                    }
+                    if object.inherits(key) {
+                        unsupported("reading the inherited property", key);
                     }
                 }
                 Self::Bool(_) | Self::Number(_) => {}
@@ -1058,7 +1130,7 @@ pub mod __tsr_dyn {
                     }
                     Ok(true)
                 }
-                Self::Function(_) | Self::Reason(_) => unsupported("deleting the property", key),
+                Self::Function(_) | Self::Reason(_) | Self::Host(_) => unsupported("deleting the property", key),
                 _ => Ok(true),
             }
         }
@@ -1072,6 +1144,7 @@ pub mod __tsr_dyn {
             }
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
+                Self::Host(object) => self.has_own(key)? || object.inherits(key),
                 Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
                     || constructor_property(reason, key)
                     || is(key, "code") && reason.is_dom_exception() || reason.own_property(key).is_some()
@@ -1114,6 +1187,7 @@ pub mod __tsr_dyn {
                     is(key, "name") || is(key, "length") || BUILTINS[*row as usize].2.is_empty() && is(key, "prototype")
                 }
                 Self::Bool(_) | Self::Number(_) => false,
+                Self::Host(object) => object.keys().iter().any(|own| own == key),
             })
         }
 
@@ -1185,6 +1259,7 @@ pub mod __tsr_dyn {
                 Self::Number(_) => "Number",
                 Self::Bool(_) => "Boolean",
                 Self::Function(_) => "Function",
+                Self::Host(object) => object.constructor(),
                 Self::Reason(reason) => match reason.reason() {
                     Some(Primitive::BigInt) => "BigInt",
                     Some(Primitive::Symbol(_)) => "Symbol",
@@ -1266,6 +1341,14 @@ pub mod __tsr_dyn {
                     None => reason_properties(reason),
                 },
                 Self::Bool(_) | Self::Number(_) | Self::Function(_) => Vec::new(),
+                Self::Host(object) => object
+                    .keys()
+                    .into_iter()
+                    .map(|key| {
+                        let value = object.property(&key).unwrap_or(Value::Undefined);
+                        (key, value)
+                    })
+                    .collect(),
             })
         }
 
@@ -1448,6 +1531,7 @@ pub mod __tsr_dyn {
             match self {
                 Self::Array(items) => Arc::as_ptr(items).cast::<()>(),
                 Self::Object(object) => Arc::as_ptr(object).cast::<()>(),
+                Self::Host(object) => object.address() as *const (),
                 _ => ::core::ptr::null(),
             }
         }
@@ -1615,6 +1699,7 @@ pub mod __tsr_dyn {
                 Self::Function(row) => {
                     out.extend(units(&::std::format!("function {}() {{ [native code] }}", BUILTINS[*row as usize].3)));
                 }
+                Self::Host(object) => out.extend(object.text()),
                 _ => out.extend(self.primitive_text()),
             }
             Ok(())
@@ -1631,6 +1716,7 @@ pub mod __tsr_dyn {
                 Self::Object(_) => to_number(&self.object_primitive()?),
                 Self::Reason(_) if self.type_of() == "symbol" => return Err(type_error(units("Cannot convert a Symbol value to a number"))),
                 Self::Reason(_) | Self::Array(_) | Self::Function(_) => to_number(&self.to_text()?),
+                Self::Host(object) => object.number(),
             })
         }
 
@@ -1700,6 +1786,10 @@ pub mod __tsr_dyn {
         }
     }
 
+    pub fn is_circular(error: &Thrown) -> bool {
+        error.message.starts_with(&units("Converting circular"))
+    }
+
     /// The array replacer of `JSON.stringify`: its strings and numbers (as strings), without
     /// repeats, in order.
     pub fn json_keys(replacer: &Value) -> Vec<Vec<u16>> {
@@ -1763,6 +1853,15 @@ pub mod __tsr_dyn {
             if let Some(Value::Function(_)) = value.own_method("toJSON") {
                 panic!("JSON.stringify of a dynamically typed object whose toJSON is a built-in function is unsupported");
             }
+            // An object is read property by property (after its `toJSON`) where it can be, so
+            // that a structure holding itself is found; others have their own writer.
+            let walked = |object: &Arc<dyn HostObject>| {
+                self.replacer.is_some() || self.keys.is_some() || object.readable()
+            };
+            let value = match &value {
+                Value::Host(object) if walked(object) => object.to_json().unwrap_or(value),
+                _ => value,
+            };
             let value = match self.replacer.as_mut() {
                 Some(replacer) => replacer(holder.clone(), &key.text(), value)?,
                 None => value,
@@ -1797,6 +1896,11 @@ pub mod __tsr_dyn {
                     Some(super::__tsr_error::Primitive::BigInt) => return Err(type_error(units("Do not know how to serialize a BigInt"))),
                     _ => self.out.extend(units("{}")),
                 },
+                Value::Host(object)
+                    if self.replacer.is_none() && self.keys.is_none() && !object.readable() =>
+                {
+                    object.json(self.out)?;
+                }
                 Value::Null => self.out.extend(units("null")),
                 Value::Bool(value) => self.out.extend(units(if *value { "true" } else { "false" })),
                 Value::Number(value) => {
@@ -1823,8 +1927,12 @@ pub mod __tsr_dyn {
                     self.out.push(93);
                     self.stack.pop();
                 }
-                Value::Object(_) => {
-                    self.enter(key, value.identity(), "Object")?;
+                Value::Object(_) | Value::Host(_) => {
+                    let constructor = match &value {
+                        Value::Host(object) => object.constructor(),
+                        _ => "Object",
+                    };
+                    self.enter(key, value.identity(), constructor)?;
                     let keys = match &self.keys {
                         Some(keys) => keys.clone(),
                         None => value.keys()?,

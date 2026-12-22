@@ -220,5 +220,5 @@ export function createInstanceProperties(ctx) {
     return { type: 'bool', ir: { kind: 'bind', name, value: object.ir, then: test } };
   }
 
-  return { jsonShape, enumerate, has, ownProperties, hierarchyOf };
+  return { jsonShape, enumerate, has, ownProperties, hierarchyOf, declaredType, toJson };
 }

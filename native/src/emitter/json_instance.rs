@@ -85,7 +85,9 @@ impl Emitter<'_> {
                 return invalid(format!("missing toJSON method {}", method.function));
             };
             if self.fallible.contains(method.function.as_str()) {
-                return invalid("JSON.stringify of an object whose toJSON can throw is unsupported");
+                return invalid(
+                    "JSON.stringify of an object whose toJSON can throw is unsupported",
+                );
             }
             let Some(emitted) = self.emitted_globals.get(method.function.as_str()) else {
                 return invalid(format!("missing toJSON method {}", method.function));
@@ -114,8 +116,8 @@ impl Emitter<'_> {
             while let Some(inner) = base.defined() {
                 base = inner;
             }
-            let copied = matches!(base, Scalar::F64 | Scalar::Bool)
-                || matches!(property.v, JsonShape::Null);
+            let copied =
+                matches!(base, Scalar::F64 | Scalar::Bool) || matches!(property.v, JsonShape::Null);
             let read = if copied {
                 format!("__tsr_json_0.with(|o| *o.ref_{rust}())")
             } else {

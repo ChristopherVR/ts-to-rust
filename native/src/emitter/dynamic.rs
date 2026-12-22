@@ -155,6 +155,7 @@ impl Emitter<'_> {
             D::Array | D::Object => 0..=usize::MAX,
             D::Concat => 1..=usize::MAX,
             D::Box | D::Join => 1..=2,
+            D::IsHost => 1..=1,
             D::IndexOf | D::LastIndexOf | D::Includes => 2..=3,
             D::Slice => 1..=3,
             D::Parse => 1..=2,
@@ -233,6 +234,17 @@ impl Emitter<'_> {
                 };
                 let rendered = self.dyn_value(&args[0], scope)?;
                 (target, self.unboxed(&rendered, target, null)?)
+            }
+            // `value instanceof Date`, `Map`, `Set` or a class of the hierarchy `type`.
+            D::IsHost => {
+                let test = match (name, ty) {
+                    (Some(constructor), _) => format!("{}.is_host({constructor:?})", receiver()?),
+                    (None, Some(held)) => {
+                        format!("{}.host_object::<{held}>().is_some()", receiver()?)
+                    }
+                    (None, None) => return invalid("ishost needs a type or a name"),
+                };
+                (Scalar::Bool, test)
             }
             D::Undefined => (value, format!("{module}::Value::Undefined")),
             D::Null => (value, format!("{module}::Value::Null")),
@@ -752,6 +764,13 @@ impl Emitter<'_> {
             _ if ty == Scalar::unit() => {
                 format!("{{ let _: () = {value}; {module}::Value::{empty} }}")
             }
+            // The object itself (see `host_objects`).
+            _ if ty == Scalar::date() || ty.class_name().is_some() => {
+                if !self.host_types.contains(&ty.to_string()) {
+                    return invalid(format!("a {ty} value cannot become a dynamic value"));
+                }
+                format!("{module}::Value::Host(::std::sync::Arc::new({value}))")
+            }
             _ => {
                 let item = format!("__tsr_box_{depth}");
                 if let Some(inner_ty) = ty.defined() {
@@ -924,6 +943,9 @@ impl Emitter<'_> {
             Scalar::F64 => format!("{value}.as_number()"),
             Scalar::Bool => format!("{value}.as_bool()"),
             Scalar::Text => format!("{value}.as_text()"),
+            _ if ty == Scalar::date() || ty.class_name().is_some() => {
+                format!("{value}.as_host::<{ty}>()")
+            }
             _ if ty == Scalar::unit() => format!("{{ let _ = {value}; }}"),
             _ => {
                 if let Some(inner) = ty.defined() {

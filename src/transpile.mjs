@@ -64,6 +64,7 @@ import { createStringMethods } from './string-methods.mjs';
 import { createMixedLogical } from './mixed-logical.mjs';
 import { createHeldCallbacks } from './held-callbacks.mjs';
 import { createReadOnlyUnknown } from './readonly-unknown.mjs';
+import { createDynamicHosts } from './instance-dynamic.mjs';
 import { createInstanceProperties } from './instance-properties.mjs';
 import { IntlUnsupported, collatorSpec, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
 
@@ -993,7 +994,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: local.type, ir: localRead(local) };
     },
     nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf,
-    boxRecords: (value, node) => boxRecords(value, node) });
+    boxRecords: (value, node) => boxRecords(value, node), get hosts() { return dynamicHosts(); },
+    coerce: (value, target, node) => ({ type: target, ir: coerce(value, target, node) }) });
+  // Objects held by dynamic values (src/instance-dynamic.mjs).
+  let hostObjects;
+  // Whether a dynamic value is written as JSON or printed.
+  let dynamicInspected = false;
+  const dynamicHosts = () => hostObjects ??= createDynamicHosts({ checker, fail, classList: () => classList,
+    errorRoot: () => errorRoot, classOf: type => classOf(type), definedOf, nullishOf, unionOf, elementOf,
+    mapOf: type => mapOf(type), setOf: type => setOf(type), heldMember, valueType: type => valueType(type),
+    sharedCollectionOf: type => sharedCollectionOf(type), sharedRecordOf: type => sharedRecordOf(type),
+    symbolRecord: type => indexedRecords.has(recordOf(type)) || recordFields(type).some(field => symbolNames.has(field.name)),
+    sharedType: type => sharedCollections.has(type) ? `class<${sharedCollections.get(type).name}>` : undefined,
+    recordFields: type => recordFields(type), shareableKind: type => shareableKind(type), failShared,
+    stripParens: node => stripParens(node), builtin: identifier => builtin(identifier),
+    classNamed: node => classBySymbol.get(targetSymbol(node)), next: () => chainCount++,
+    sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)),
+    properties: () => instanceProperties(), className: info => inspectedClassName(info),
+    boxedRecord: id => boxedRecords.add(id), jsonShape: (type, irType, node) => jsonShape(type, irType, node),
+    inspectShape: (type, irType, node) => inspectShape(type, irType, node) });
   // Methods of strings beyond the text operations (src/string-methods.mjs).
   const strings = createStringMethods({ ts, fail, textLiteral, expression: (node, locals) => expression(node, locals),
     stripAssertions: node => stripAssertions(node), isUndefined: node => isUndefined(node),
@@ -1227,6 +1246,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     sourceFiles: () => [...modules.keys()], isCollection: type => isCollection(type),
     classMembers,
     boxCopy: (value, type, node) => boxCopy(value, type, node), dynamicPrimitive: type => dynamic.unboxable(type),
+    dynamicHeld: type => dynamicHosts().isHost(type),
     ownedType, notePrimitiveReason, optionalOf,
     resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
     unionAt, unionType, unionPrimitives: UNION_PRIMITIVES, fnOf, funcOf, fnFromFunc, condition: (node, locals) => condition(node, locals),
@@ -11251,7 +11271,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const shape = jsonShape(type, irType, node);
     const seen = new Set();
     (function check(part) {
-      if (['number', 'bool', 'text', 'dyn'].includes(part.t)) return;
+      if (['number', 'bool', 'text', 'dyn', 'date', 'empty'].includes(part.t)) return;
+      // (A shared Map or Set.)
+      if (part.t === 'shared' && part.v.t === 'empty') return;
       if (part.t === 'union') return (part.members ?? []).forEach(check);
       if (part.t === 'opt' || part.t === 'array' || part.t === 'dict') return check(part.v);
       if (part.t === 'tuple') return part.items.forEach(item => check(item.v));
@@ -11261,8 +11283,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (indexedRecords.has(jsonTable[part.id].name) && (part !== shape || !table)) {
           fail(node, 'boxing nested records with an open symbol index is unsupported');
         }
-        if (sharedRecords.has(jsonTable[part.id].name)) fail(node, 'an object whose fields change cannot become a dynamically typed value (JavaScript would share it)');
-        if (jsonTable[part.id].t === 'instance') fail(node, 'a record holding a class instance cannot become a dynamically typed value');
+        // Objects with identity are held as they are (registered by the caller).
+        if (sharedRecords.has(jsonTable[part.id].name) || jsonTable[part.id].t === 'instance') return;
         boxedRecords.add(part.id);
         return jsonTable[part.id].fields.forEach(field => check(field.v));
       }
@@ -11275,11 +11297,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function boxCopy(value, type, node) {
     if (isCollection(value.type) && value.ir.kind === 'variable') value = { type: value.type, ir: { kind: 'move', name: value.ir.name } };
     if (!holdsRecords(value.type)) {
+      dynamicHosts().register(value.type, type, node, { share: false });
       if (!dynamic.boxable(value.type)) return undefined;
       const part = flag => (type.isUnion() ? type.types : [type]).some(member => member.flags & flag);
       const empty = value.type === 'nullunit' || definedOf(value.type) && part(ts.TypeFlags.Null) && !part(ts.TypeFlags.Undefined | ts.TypeFlags.Void);
       return { kind: 'dyn', op: 'box', args: [value.ir], ...(empty ? { null: true } : {}) };
     }
+    dynamicHosts().register(value.type, type, node);
     const shape = boxedShape(value.type, type, node);
     return { kind: 'dyn', op: 'box', args: [value.ir], shape, ...(shape.null ? { null: true } : {}) };
   }
@@ -11289,6 +11313,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (nestedSymbolIndex(value.type, node)) shareIndexedLiteral(bare, true);
     if (table && sharedRecordOf(value.type)) shareIndexedLiteral(bare);
     if (!holdsRecords(value.type)) return undefined;
+    dynamicHosts().register(value.type, checker.getTypeAtLocation(node), node);
     const shape = boxedShape(value.type, checker.getTypeAtLocation(node), node, table);
     // A function that only reads what it is given gets a copy while the record stays in use.
     if (!table && readOnlyUnknown.readOnlyArgumentOf(bare)) {
@@ -11753,7 +11778,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return { t: 'ref', id: entry.id };
     }
-    if (irType === DYN) return { t: 'dyn', v: errorShaping().errorShape(node) };
+    if (irType === DYN) {
+      dynamicInspected = true;
+      return { t: 'dyn', v: errorShaping().errorShape(node) };
+    }
     unsupported(sharedRecordOf(irType) ? 'a record whose fields change' : 'this value');
   }
 
@@ -31422,6 +31450,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
   keepHiddenFields();
+  const hosts = hostObjects?.finish({ inspect: dynamicInspected,
+    json: program.getSourceFiles().some(file => !file.isDeclarationFile && file.text.includes('stringify')) }) ?? [];
   decideSpreads();
   decideRecordOrders();
   decideBoxedFields();
@@ -31501,6 +31531,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ...(host.processEvents() ? { processevents: true } : {}),
     ...(jsonTable.length ? { json: jsonTable } : {}),
     ...(inspectTable.length ? { inspect: inspectTable } : {}),
+    ...(hosts.length ? { hosts } : {}),
     ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size && !load ? { typeonly: true } : {}),
     ...(load ? { load: loadName() } : {}),
     ...(isCommonJsEntry(source, program.getCompilerOptions()) ? { commonjs: true } : {}),

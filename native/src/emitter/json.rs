@@ -209,7 +209,7 @@ impl Emitter<'_> {
     }
 
     /// Whether a shape writes a dynamic value somewhere (through the records it names).
-    fn json_dynamic(&self, shape: &JsonShape, seen: &mut Vec<usize>) -> Result<bool> {
+    pub(super) fn json_dynamic(&self, shape: &JsonShape, seen: &mut Vec<usize>) -> Result<bool> {
         Ok(match shape {
             JsonShape::Dyn => true,
             JsonShape::Opt { v, .. }
@@ -260,7 +260,9 @@ impl Emitter<'_> {
     /// hold itself, through the records it names.
     pub(super) fn json_cyclic(&self, shape: &JsonShape, seen: &mut Vec<usize>) -> Result<bool> {
         Ok(match shape {
-            JsonShape::Record { cyclic: true, .. } | JsonShape::Instance { cyclic: true, .. } => true,
+            JsonShape::Record { cyclic: true, .. } | JsonShape::Instance { cyclic: true, .. } => {
+                true
+            }
             JsonShape::Opt { v, .. }
             | JsonShape::Array { v }
             | JsonShape::Dict { v }

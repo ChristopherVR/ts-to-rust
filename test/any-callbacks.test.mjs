@@ -188,7 +188,6 @@ test('a copy the program could tell from the object is refused', async t => {
     ['a local holding another', `async function outer(): Promise<R> { const b: string[] = []; const r: R = { a: 1, b }; b.push('q'); return r; } ` + body(`outer().then((v: any) => { v.a = 2; return String(v.a); })`), refused('changes it')],
     ['arguments', body(`kept().then(function (v: any) { return String(v.a) + String(arguments.length); })`), refused('uses arguments')],
     ['a Map', body(`Promise.resolve(new Map([[1, 2]])).then((v: any) => String(v.size))`), refused('only strings')],
-    ['a class instance', body(`Promise.resolve(new C()).then((v: any) => String(v.x))`), refused('only strings')],
     ['a timer', `export function f(): string { setTimeout((v: any) => { console.log(v.a); }, 0, { a: 1 }); return ''; }`, refused('only strings')],
   ], SHARED);
 });

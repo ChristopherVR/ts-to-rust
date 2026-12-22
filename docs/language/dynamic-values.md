@@ -4,7 +4,7 @@ title: Dynamically typed values
 
 # Dynamically typed values
 
-Most values have a static shape, and compile to the Rust type their TypeScript type gives (see [the value model](../how-it-works.md#the-value-model)). Where TypeScript itself gives a value no shape, the value is **dynamic**: a tagged JavaScript value, `self::__tsr_dyn::Value`, that is `undefined`, `null`, a boolean, a number, a string, an array (whose elements may be holes), a plain object, or a built-in function read from a prototype (`value.toString`).
+Most values have a static shape, and compile to the Rust type their TypeScript type gives (see [the value model](../how-it-works.md#the-value-model)). Where TypeScript itself gives a value no shape, the value is **dynamic**: a tagged JavaScript value, `self::__tsr_dyn::Value`, that is `undefined`, `null`, a boolean, a number, a string, an array (whose elements may be holes), a plain object, a built-in function read from a prototype (`value.toString`), or [an object of the program](#objects-of-the-program) (a class instance, a record whose fields change, a `Date`, a `Map` or a `Set`).
 
 ```ts
 export function names(json: string): string[] {
@@ -79,7 +79,7 @@ Array aliases share named and symbol properties. Keys such as `"01"`, `-1`, `1.5
 
 A dynamic value TypeScript is told is a record, class or array type (`data as Config`, a local or callback parameter declared with such a type, a property of one) stays dynamic: it is a view of the same object, not a copy. Reading a property reads the object at that moment, so a missing property is `undefined` and reading through it throws JavaScript's `TypeError` (`config.child.id` with no `child`); a change through any alias is seen through all of them. A read TypeScript types as a primitive is read out as one (a value of another kind panics, as for any narrowed read). Such a view can be passed and returned only where a dynamic value is expected (`unknown`, `Record<string, unknown>`); calling its methods, `instanceof` of a class, and passing it as the static record type fail at conversion.
 
-A record (or an optional or array of records) becomes a dynamic value where one is expected: a new object with the record's properties in the order the program creates them (as `JSON.stringify` writes records), with its arrays and records becoming dynamic values in turn. Except for the typed views of open symbol indexes described above, the record must not be used afterwards (a fresh object literal or call result, or a local's last use, outside any loop or closure that does not declare it), so the dynamic object is its only reference, as in JavaScript. When a record becomes a dynamic object, [optional fields](records.md#optional-fields-and-spreads) retain their presence. An explicit `undefined` remains visible to `in` and `Object.keys`. Its tuples become dynamic arrays and its dictionaries dynamic objects (integer keys first, as JavaScript orders them). Records holding dates, typed arrays, maps or sets, records whose property order the program does not fix, and class instances fail at conversion.
+A record (or an optional or array of records) becomes a dynamic value where one is expected: a new object with the record's properties in the order the program creates them (as `JSON.stringify` writes records), with its arrays and records becoming dynamic values in turn. Except for the typed views of open symbol indexes described above, the record must not be used afterwards (a fresh object literal or call result, or a local's last use, outside any loop or closure that does not declare it), so the dynamic object is its only reference, as in JavaScript. When a record becomes a dynamic object, [optional fields](records.md#optional-fields-and-spreads) retain their presence. An explicit `undefined` remains visible to `in` and `Object.keys`. Its tuples become dynamic arrays and its dictionaries dynamic objects (integer keys first, as JavaScript orders them). The Dates, Maps, Sets, class instances and records whose fields change that it holds stay [the objects they are](#objects-of-the-program). Records holding typed arrays and records whose property order the program does not fix fail at conversion.
 
 A record (or a variable holding an array of records) given to an `unknown` parameter of a function of the program that only reads it stays in use: the function gets a copy, which nothing can tell apart. Reading means testing it (`typeof`, `in`, `Array.isArray`, comparing with `null`, `undefined` or a primitive), reading its properties and looping over it, `Object.keys`, `values` and `entries`, `String`, templates, `JSON.stringify`, console output and passing it on to another function that only reads it. A function that could keep it (store or return it, or a part of it), compare it by identity or change it needs a record that is not used afterwards. A function that only serializes, prints or tests the type of the value (`JSON.stringify`, `console.log`, `typeof`) takes a record as it is, also one holding Dates, Maps or Sets.
 
@@ -109,7 +109,36 @@ Supported operations on a dynamic value:
 
 ## Static values in dynamic places
 
-A number, string, boolean, `undefined`, `null`, an optional or union of them, or an array of them becomes a dynamic value where one is expected (an `unknown` field, an element of an `unknown[]`, a property of a `Record<string, unknown>`). An array becomes a new dynamic array, so the static array must not be used afterwards (its last use, or a fresh array). Records do as [above](#records-as-dynamic-values); class instances fail at conversion: their methods and prototype would not carry over.
+A number, string, boolean, `undefined`, `null`, an optional or union of them, or an array of them becomes a dynamic value where one is expected (an `unknown` field, an element of an `unknown[]`, a property of a `Record<string, unknown>`). An array becomes a new dynamic array, so the static array must not be used afterwards (its last use, or a fresh array). Records do as [above](#records-as-dynamic-values).
+
+## Objects of the program
+
+A class instance, a record whose fields change (one with [identity](records.md)), a `Date`, a `Map` or a `Set` becomes a dynamic value by being held, not copied: `===` compares it with itself and with the static value, and a change through any reference is seen through all of them. A `Map` or `Set` that reaches a dynamic value is compiled as a shared handle.
+
+```ts
+class Account {
+  constructor(public owner: string, public balance = 0) {}
+}
+function describe(value: unknown): string {
+  if (value instanceof Account) return `${value.owner}: ${value.balance}`;
+  if (value instanceof Date) return value.toISOString();
+  return String(value);
+}
+const account = new Account('ann');
+const log: unknown[] = [account, new Date(0)];
+account.balance = 5;
+// log.map(describe) gives ['ann: 5', '1970-01-01T00:00:00.000Z'] and log[0] === account.
+```
+
+On such a value:
+
+- `instanceof` of a class of the program (not an Error class or a generic class), `Date`, `Map` and `Set` tells it apart, and a value `instanceof` narrows to a class or a `Date` is read back as the object, with its fields and methods. (A class that a type predicate of the program asserts is not read back this way.) `typeof` gives `'object'`.
+- `JSON.stringify` writes it as Node.js does (a `toJSON` method, a Date's ISO text, `{}` for a Map or Set), with a replacer, a list of keys or indentation too.
+- `console.log` and `util.inspect` show it as they show the static value.
+- `String(value)`, templates and `+` call a class's `toString`, give a Date's text and `[object Object]`, `[object Map]` or `[object Set]` otherwise; `Number(date)` is its time.
+- `Object.keys`, `values` and `entries`, `in` and property reads see the object's own properties, read when asked for. A property that is a number, string, boolean, `undefined`, `null`, a dynamic value or an object of the program (or an optional or union of those) can be read; reading an array, dictionary or plain record property through a dynamic value stops the program, since the value read would be a copy. `size` of a Map or Set can be read.
+
+A class with `valueOf`, `Symbol.toPrimitive` or `Symbol.toStringTag`, or whose `toString` takes parameters or can throw, fails at conversion, as do Error classes (a [caught error](errors.md) is a dynamic value of its own) and writing or deleting a property of a held object (which stops the program).
 
 ## JSON
 
@@ -149,5 +178,5 @@ A replacer works on dynamic values (a static value becomes one first, as above).
 
 The dynamic lane models plain data. What it cannot reproduce exactly fails:
 
-- At conversion: calling other methods of a dynamic value (narrow it to a static type first), `instanceof` other than `Array`, methods, accessors and prototype setters (`__proto__: value`) in dynamic object literals, spreading statically typed iterables other than supported arrays and strings into dynamic arrays, class instances becoming dynamic values, a dynamic value passed or returned as a record, class or array type, and a destructured or defaulted reviver context parameter.
-- At run time (panics, where JavaScript would keep going in a way not modelled): reading `__proto__` or what a function inherits from `Function.prototype` (`value.toString.call`), setting or deleting a property of a built-in function, calling a built-in function stored as an own property, an own `toString` or `hasOwnProperty` that is not a function when the call is not a chain of names, `this`, property and element reads and calls (V8 names the callee in its message), `map` over a hole when the result requires a static vector, an array longer than 2^26 elements, `for...of` over a dynamic value that is not an array, and a narrowed read of a value of another kind.
+- At conversion: calling other methods of a dynamic value (narrow it to a static type first), `instanceof` other than `Array`, `Date`, `Map`, `Set` and classes of the program, methods, accessors and prototype setters (`__proto__: value`) in dynamic object literals, spreading statically typed iterables other than supported arrays and strings into dynamic arrays, a dynamic value passed or returned as a record, class or array type, and a destructured or defaulted reviver context parameter.
+- At run time (panics, where JavaScript would keep going in a way not modelled): reading `__proto__` or what a function inherits from `Function.prototype` (`value.toString.call`), setting or deleting a property of a built-in function, calling a built-in function stored as an own property, an own `toString` or `hasOwnProperty` that is not a function when the call is not a chain of names, `this`, property and element reads and calls (V8 names the callee in its message), `map` over a hole when the result requires a static vector, an array longer than 2^26 elements, `for...of` over a dynamic value that is not an array, and a narrowed read of a value of another kind, writing a property of an [object of the program](#objects-of-the-program) or reading one that would be a copy, and a circular structure that passes through an object holding arrays, dictionaries or records and through a dynamic value inside it.

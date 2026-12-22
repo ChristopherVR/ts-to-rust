@@ -4,6 +4,7 @@ mod bigints;
 mod buffers;
 mod classes;
 mod dynamic;
+mod dynamic_host;
 mod error_inspect;
 mod errors;
 mod generators;
@@ -174,6 +175,8 @@ pub(crate) struct Emitter<'m> {
     function_identities: RefCell<Vec<String>>,
     /// The functions making dynamic objects of records, by their json table entry.
     box_functions: RefCell<std::collections::BTreeMap<usize, String>>,
+    /// The Rust types of the objects dynamic values may hold.
+    host_types: std::collections::BTreeSet<String>,
     /// The records and class hierarchies `util.inspect` shows, and the functions generated
     /// for them.
     inspect_shapes: &'m [crate::ir::InspectShape],
@@ -562,6 +565,7 @@ impl<'m> Emitter<'m> {
             json_functions: RefCell::default(),
             function_identities: RefCell::default(),
             box_functions: RefCell::default(),
+            host_types: std::collections::BTreeSet::new(),
             inspect_shapes: &module.inspect,
             inspect_functions: RefCell::default(),
             shows_added: std::cell::Cell::default(),
@@ -648,6 +652,11 @@ impl<'m> Emitter<'m> {
             capture_buffers: RefCell::default(),
             entry_read: std::cell::Cell::new(None),
         };
+        emitter.host_types = module
+            .hosts
+            .iter()
+            .map(|host| host.ty.to_string())
+            .collect();
         for record in &module.records {
             emitter.record(&record.name, &mut Vec::new())?;
         }
@@ -656,6 +665,7 @@ impl<'m> Emitter<'m> {
             emitter.item(item)?;
         }
         emitter.namespace_enum(module)?;
+        emitter.host_objects(&module.hosts)?;
         for function in emitter.json_functions.borrow().values() {
             emitter.output.borrow_mut().push_str(function);
         }

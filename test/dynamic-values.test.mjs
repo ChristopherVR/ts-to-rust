@@ -1042,19 +1042,16 @@ export function root(): string {
 test('dynamic values outside the exact forms fail at conversion', async t => {
   await rejects(t, [
     ['method call', "export function f(x: unknown): string { return String((x as Record<string, unknown>).valueOf()); }\nexport function g(): string { return f(1); }\n", /unsupported/u],
-    ['comparison with class', "class C { x = 1; }\nexport function f(): boolean { const x: unknown = JSON.parse('1'); return x == new C(); }\n", /comparing a dynamically typed value/u],
     ['proto literal', "export function f(): unknown[] { const x: Record<string, unknown> = { __proto__: null }; return [x]; }\n", /__proto__/u],
     ['quoted proto literal', "export function f(): unknown { const x: Record<string, unknown> = { ...{ '__proto__': null } }; return x; }\n", /__proto__/u],
     ['unsupported iterable', "export function f(): string { const a: unknown[] = [...new Set([1])]; return JSON.stringify(a); }\n", /array or string/u],
     ['accessor literal', "export function f(): string { const b: Record<string, unknown> = { get x() { return 1; } }; return JSON.stringify(b); }\n", /accessors/u],
-    ['prototype spread', "class C { a = 1; }\nexport function f(): string { const b: Record<string, unknown> = { ...new C() }; return JSON.stringify(b); }\n", /class|cannot become/u],
     ['extra reviver argument', "export function f(): string { return JSON.parse('1', (k, v, context?: unknown, extra?: unknown) => extra); }\n", /fourth argument/u],
     ['invalid reviver context', "export function f(): string { return JSON.parse('1', (k, v, context?: number) => context); }\n", /reviver context/u],
     ['extra replacer argument', "export function f(): string { return JSON.stringify({}, (k, v, extra?: unknown) => extra); }\n", /third argument/u],
     ['type guard to a record', "interface P { a: number }\nexport function f(): number { const x: unknown = JSON.parse('[1]'); if (Array.isArray(x)) return x.filter((v): v is P => typeof v === 'object').length; return 0; }\n", /type guard/u],
     ['record parameter to dynamic', "interface P { a: number }\nexport function f(p: P): string { const x: Record<string, unknown> = { p }; return JSON.stringify(x); }\n", /share/u],
     ['record used after it became dynamic', "interface P { a: number }\nexport function f(): string { const p: P = { a: 1 }; const x: unknown = p; return JSON.stringify(x) + p.a; }\n", /afterwards/u],
-    ['class instance to dynamic', "class C { a = 1; get b(): number { return 2; } }\nexport function f(): string { const x: unknown = new C(); return JSON.stringify(x); }\n", /class|cannot become/u],
     ['view passed as a record', "interface P { a: number }\nfunction g(p: P): number { return p.a; }\nexport function f(): number { const x = JSON.parse('{\"a\":1}') as P; return g(x); }\n", /cannot be used as/u],
   ]);
 });

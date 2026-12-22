@@ -164,8 +164,9 @@ export function createDynamic(ctx) {
     node = ctx.stripParens(node);
     if (ts.isIdentifier(node)) {
       const symbol = checker.getSymbolAtLocation(node);
-      // Narrowed to a primitive (a type guard), it is read out as one.
-      return Boolean(symbol && marked.has(symbol)) && !primitive(node);
+      // Narrowed to a primitive (a type guard), it is read out as one; `instanceof` reads
+      // out a class instance or a Date.
+      return Boolean(symbol && marked.has(symbol)) && !primitive(node) && !object(node);
     }
     if (ts.isAsExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node)
         || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
@@ -177,6 +178,10 @@ export function createDynamic(ctx) {
   }
   // Whether a node's checked type is one a dynamic value is read out as (a primitive, or an
   // optional or union of them).
+  function object(node) {
+    const type = ctx.valueType(ctx.typeAt(node));
+    return type !== undefined && type !== DYN && ctx.hosts.narrowable(type, node);
+  }
   function primitive(node) {
     const type = ctx.valueType(ctx.typeAt(node));
     return type !== undefined && type !== DYN && unboxable(type);
@@ -210,7 +215,9 @@ export function createDynamic(ctx) {
     const members = ctx.unionOf(type);
     if (members) return members.every(boxable);
     const element = ctx.elementOf(type);
-    return Boolean(element) && boxable(element);
+    if (element) return boxable(element);
+    // An object the dynamic value holds as it is (src/instance-dynamic.mjs).
+    return ctx.hosts.isHost(type) && ctx.hosts.kindOf(type) !== 'collection';
   }
 
   // A static value where a dynamic one is expected.
@@ -218,11 +225,14 @@ export function createDynamic(ctx) {
     if (value.type === DYN) return value;
     if (value.type === 'error') return { type: DYN, ir: { kind: 'errorpart', value: value.ir, part: 'data' } };
     if (value.type === 'undefined') return { type: DYN, ir: dyn(value.null ? 'null' : 'undefined') };
+    // A Map or Set becomes a shared one (the lowering restarts); other objects are noted. (A
+    // new one is still a plain value here: it becomes the handle first.)
+    if (ctx.hosts.sharedType(value.type)) value = ctx.coerce(value, ctx.hosts.sharedType(value.type), node);
+    if (node) ctx.hosts.register(value.type, checker.getTypeAtLocation(node), node);
     if (!boxable(value.type)) {
       const boxed = node && ctx.boxRecords(value, node);
       if (boxed) return boxed;
-      fail(node, `a ${value.type} value cannot become a dynamically typed value (only primitives, records, `
-        + 'arrays of them and other dynamic values do: a class instance has methods and a prototype the dynamic value would not have)');
+      fail(node, `a ${value.type} value cannot become a dynamically typed value`);
     }
     // An array becomes a new dynamic array: the static one must not be used again.
     if (node && (ctx.elementOf(value.type) || ctx.unionOf(value.type) || ctx.unionOf(ctx.definedOf(value.type)))) {
@@ -233,9 +243,9 @@ export function createDynamic(ctx) {
   }
 
   // A dynamic value read as the static `target` TypeScript gives it.
-  function unbox(value, target, node, declared = node && checker.getTypeAtLocation(node)) {
+  function unbox(value, target, node, declared = node && checker.getTypeAtLocation(node), narrowed = false) {
     if (target === DYN) return value;
-    if (!unboxable(target)) {
+    if (!unboxable(target) && !narrowed) {
       fail(node, `a dynamically typed value cannot be used as ${target}: only primitives (and optionals and unions of them) `
         + 'are read out of a dynamic value; a record or array type keeps it dynamic only in locals, property reads and callbacks '
         + '(keep it unknown or Record<string, unknown> where it is passed or returned)');
@@ -255,8 +265,10 @@ export function createDynamic(ctx) {
     const declared = checker.getTypeAtLocation(node);
     if (declared.flags & F.Any) return value;
     const target = ctx.valueType(declared);
-    if (!target || target === DYN || !unboxable(target)) return value;
-    return unbox(value, target, node, declared);
+    if (!target || target === DYN) return value;
+    const object = !unboxable(target) && ctx.hosts.narrowable(target, node);
+    if (!unboxable(target) && !object) return value;
+    return unbox(value, target, node, declared, object);
   }
 
   const lower = (node, locals) => ctx.expression(node, locals);
@@ -376,6 +388,7 @@ export function createDynamic(ctx) {
       const elName = fresh('el');
       const declared = checker.getTypeAtLocation(arg.expression);
       const elemType = checker.isArrayType(declared) ? checker.getTypeArguments(declared)[0] : undefined;
+      ctx.hosts.register(element, elemType, arg.expression);
       const nullish = element === 'nullunit' || (ctx.definedOf(element) && elemType && nullEmpty(elemType));
       return {
         kind: 'arraycallback', op: 'map', input: value.ir,
@@ -740,7 +753,7 @@ export function createDynamic(ctx) {
       if (value.type !== DYN) return undefined;
       const right = ctx.stripParens(node.right);
       if (ts.isIdentifier(right) && right.text === 'Array' && ctx.builtin(right)) return { type: 'bool', ir: dyn('isarray', [value.ir]) };
-      fail(node, 'instanceof of a dynamically typed value is supported only for Array');
+      return ctx.hosts.instanceTest(node, value);
     }
     const constructorIs = constructorTest(node, locals);
     if (constructorIs) return constructorIs;
@@ -758,7 +771,9 @@ export function createDynamic(ctx) {
         ir = dyn('isnullish', [left.type === DYN ? left.ir : right.ir]);
       } else {
         for (const [side, sideNode] of [[left, node.left], [right, node.right]]) {
-          if (side.type !== DYN && side.type !== 'undefined' && !unboxable(side.type)) {
+          // (An object a dynamic value holds as it is compares by identity.)
+          if (side.type !== DYN && side.type !== 'undefined' && !unboxable(side.type)
+              && !['class', 'record', 'date', 'map', 'set', 'collection'].includes(ctx.hosts.kindOf(side.type))) {
             fail(sideNode, `comparing a dynamically typed value with ${side.type} is unsupported`);
           }
         }

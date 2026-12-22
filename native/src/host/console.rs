@@ -1003,6 +1003,10 @@ pub mod __tsr_host_console {
             Dynamic::Text(value) => Value::Text(value.clone()),
             Dynamic::Reason(reason) => error(reason, path),
             Dynamic::Function(_) => panic!("printing a function value is unsupported"),
+            Dynamic::Host(object) => *object
+                .shown(path)
+                .and_then(|shown| shown.downcast::<Value>().ok())
+                .expect("printing this object held by a dynamic value is unsupported"),
             Dynamic::Array(_) | Dynamic::Object(_) => {
                 let id = value.identity() as usize;
                 let is_array = matches!(value, Dynamic::Array(_));
