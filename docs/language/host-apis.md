@@ -30,6 +30,7 @@ A host module is imported by name, or as a namespace or default (`import fs from
 | `__tsr_host_console` | Console output, inspection of primitives, groups and assertions | none (std) |
 | `__tsr_host_path` | `node:path` | none (std) |
 | `__tsr_host_process` | `process` | none (std) |
+| `__tsr_host_stdio` | `process.stdout` and `process.stderr` writes, `isTTY`, `columns` and `rows` | none (std); `terminal_size = "=0.4.4"` for `columns` and `rows` on targets other than `wasm32` |
 | `__tsr_host_localtime` | local time of `Date` (see [Dates](dates.md#local-time)) | `jiff = "=0.2.22"` (features `std`, `tz-system`, `tzdb-bundle-always`), `jiff-tzdb = "=0.1.5"`, `windows-registry = "=0.6.1"` (not wasm32), plus `current_locale = "=0.1.1"` for [strings with time zone names](dates.md#strings-with-time-zone-names) |
 | `__tsr_async` (the event loop) | timer ids, `setInterval`, `clearTimeout`, `clearInterval` | none (std) |
 | `__tsr_host_buffer` | `new Uint8Array(buffer, offset, length)` of an `ArrayBuffer` result | none (std) |
@@ -372,6 +373,14 @@ You can store these iterators, use `.next()`, or resume after `break`. Each entr
 
 Domain names go through UTS #46 processing (the `idna` crate 1.1.0 with ICU4X 2.4.0 data). Node.js 24.14.1 uses Unicode 17 data; ICU4X 2.4.0's is newer, so a domain that uses a character assigned after Unicode 17 is accepted where Node.js rejects it.
 
+### File streams
+
+`createReadStream(path, options?)` and `createWriteStream(path, options?)`, imported from `node:fs` or read from its namespace, make [`node:stream`](#node-js-streams-nodestream) streams (`src/node-streams-fs.ts`): a `Readable<Buffer>` (a `Readable<string>` with the utf8 encoding) and a `Writable<Buffer>`, with `pipe`, `pipeline`, `for await`, `events.once` and [`readline`](#node-js-readline-nodereadline). Each open, read, write and close runs in a later turn of the event loop. The options are an object literal of `flags`, `encoding` (utf8 only), `start`, `end` (reading) and `highWaterMark`, or the encoding itself. Errors are Node.js's, on the stream's `'error'` event. The `'open'` and `'ready'` events, `path`, `bytesRead`, `fd` options and the other options fail at conversion.
+
+### `fs.promises` and `node:timers/promises`
+
+`fs.promises` is `node:fs/promises`. `setTimeout(delay, value?)`, `setImmediate(value?)` and `scheduler.wait(delay)` of `node:timers/promises` resolve from the timer's or immediate's callback, as Node.js's do; their options (`signal`, `ref`) and `setInterval` fail at conversion.
+
 ### `import.meta`, `__dirname` and `__filename`
 
 `import.meta.url` is the `file:` URL of the module's source file, and `import.meta.dirname` and `import.meta.filename` its directory and path, fixed when the program is compiled (as Node.js reports the location of the module it runs). `new URL('data.json', import.meta.url)` therefore names a file next to the source. [`import.meta.resolve()`](../modules/resolution.md#module-loading) resolves paths, URLs, Node builtins and package specifiers at conversion time. It accepts constant strings and finite string literal unions, including calls through local constant aliases. `__dirname` and `__filename` are the same in a CommonJS module (`.cts`) and fail at conversion in an ES module, where Node.js throws a `ReferenceError`.
@@ -389,7 +398,10 @@ Node.js's `process` global (from `@types/node`, or the compiler's own declaratio
 | `process.arch` | Node.js's CPU architecture name (`'x64'`, `'arm64'`, ...). |
 | `process.pid` | The current process identifier. |
 | `process.uptime()` | Seconds since the process started measuring uptime. |
-| `process.hrtime.bigint()` | Monotonic nanoseconds as a `bigint`. |
+| `process.hrtime.bigint()`, `process.hrtime(previous?)` | Monotonic nanoseconds as a `bigint`, or `[seconds, nanoseconds]` (less those of `previous`). |
+| `process.stdout.write(chunk, encoding?, callback?)`, `process.stderr.write` | A string (UTF-8) or a `Buffer` or `Uint8Array`, written at once; returns `true`. The callback runs from a `process.nextTick` callback with `null`, as when Node.js's operating system takes the bytes synchronously (files, and pipes and terminals that are not full). |
+| `process.stdout.isTTY`, `columns`, `rows` (and `stderr`'s) | As Node.js: `isTTY` is `true` or `undefined`; `columns` and `rows` are the terminal's size. Where the output is not a terminal they are `undefined`, so read them with a fallback (`process.stdout.columns ?? 80`). |
+| `source.pipe(process.stdout)`, `pipeline(..., process.stdout)` (and `stderr`) | A [`node:stream`](#node-js-streams-nodestream) or node:zlib stream piped into the output. `pipe` never ends it, and must be a statement; `pipeline` ends it, and a second `pipeline` into the same output throws (in Node.js it never completes, and leaves the stream broken). |
 | `process.chdir(directory)` | Changes the current working directory. |
 | `process.version` | `'v24.14.1'`, the Node.js release the host layer is verified against. |
 | `process.versions.NAME` | Node.js 24.14.1's versions (`node`, `v8`, `uv`, `unicode`, `tz`, ...), read by name. |
@@ -398,7 +410,11 @@ Node.js's `process` global (from `@types/node`, or the compiler's own declaratio
 | `process.on(event, listener)`, `once`, `addListener`, `prependListener`, `prependOnceListener`, `off`, `removeListener` | Of the [`'beforeExit'` and `'exit'` events](#exit-events), named by a literal. |
 | `process.getBuiltinModule(name)` | A literal name of a module above (`'node:fs'`, `'path'`, `'node:url'`, ...), called directly (`process.getBuiltinModule('node:path').join(a, b)`) or bound to a `const` whose functions are called; the module is resolved as an import of it is. Other names fail at conversion (Node.js would return the module). |
 
-On Windows the strings are the operating system's UTF-16 exactly; elsewhere they are decoded from UTF-8 with U+FFFD for malformed bytes, as Node.js decodes them. See [Async functions and promises](async.md#built-ins) for `process.nextTick`. Other members (`process.memoryUsage`, `process.emit`, ...) fail at conversion, and so do listeners of other events (`'uncaughtException'`, `'unhandledRejection'`, `'SIGINT'`, ...).
+On Windows the strings are the operating system's UTF-16 exactly; elsewhere they are decoded from UTF-8 with U+FFFD for malformed bytes, as Node.js decodes them. See [Async functions and promises](async.md#built-ins) for `process.nextTick`. Other members (`process.memoryUsage`, `process.emit`, `process.emitWarning`, ...) fail at conversion, and so do listeners of other events (`'SIGINT'` and the other signals, `'warning'`, ...).
+
+### Errors nothing else handles
+
+`process.on('uncaughtException', (error, origin) => ...)` and `process.on('unhandledRejection', reason => ...)` (also `once`, `addListener`, `prependListener` and `prependOnceListener`) follow Node.js: the listeners receive the error, and the program goes on. A listener that throws ends the program with status 7. An `unhandledRejection` no listener takes goes to the `uncaughtException` listeners (a reason that is not an `Error` as Node.js's `UnhandledPromiseRejection` error, without its `code`). Removing these listeners fails at conversion. A named function as the listener is wrapped in an arrow function calling it. Errors that the compiled program itself cannot continue from (a runtime refusal, a failed internal check) do not reach the listeners.
 
 ### Exit events
 
@@ -620,7 +636,7 @@ The promise forms are `util.promisify(inflate)`, `util.promisify(gzip)` and the 
   - Node.js calls the callbacks of `pipeline`, `finished` and `close` with `undefined`, not `null`, when nothing failed (the callbacks of `write` and `end` get `null`). The declarations say so (`(error: Error | undefined) => void`); a callback whose parameter cannot be `undefined`, such as `(error: Error | null) => ...` (the type `@types/node` gives it), fails at conversion.
   - Output chunks are Node.js's: each pass of the handle fills at most one 16 KiB chunk. Each pass completes in a [host task](#async-operations-and-the-event-loop), as Node.js's thread pool completes it; a pass started from a host task completes in the next turn of the event loop, after the immediates. Errors in the data destroy the stream with zlib's error (`incorrect header check`, `Z_DATA_ERROR`, ...) or the Brotli decoder's, as Node.js does.
   - These streams mix with the streams the program builds (see [`node:stream`](#node-js-streams-nodestream)): `pipe`, `pipeline` and `finished` take both.
-  Fails at conversion: other members (`read`, `setEncoding`, `flush`, `params`, `reset`, `removeListener`, `off`, `emit`, `cork`, ...), other events (`'readable'`, `'pipe'`, `'unpipe'`), encodings, piping to or from other streams (`process.stdout`, `fs` streams), options of `pipeline` and `finished`, streams used in more than one module, and a stream method read as a value. In a program with immediates, the order between a pass and an immediate is the one Node.js shows when its thread pool finishes the pass at once; in Node.js a pass that takes long can arrive later.
+  Fails at conversion: other members (`read`, `setEncoding`, `flush`, `params`, `reset`, `removeListener`, `off`, `emit`, `cork`, ...), other events (`'readable'`, `'pipe'`, `'unpipe'`), encodings, options of `pipeline` and `finished`, streams used in more than one module, and a stream method read as a value. In a program with immediates, the order between a pass and an immediate is the one Node.js shows when its thread pool finishes the pass at once; in Node.js a pass that takes long can arrive later.
 
 ## Node.js streams: `node:stream`
 
@@ -635,12 +651,30 @@ The chunk type is the class's type argument: `Readable<T>`, `Writable<T>`, `Dupl
 - `on`, `once` and `addListener` of `'data'`, `'readable'`, `'end'`, `'pause'`, `'resume'`, `'finish'`, `'prefinish'`, `'drain'`, `'close'` and `'error'`, with the event name as a string literal. An `'error'` with no listener is thrown as uncaught, as in Node.js.
 - `pipeline(...streams, callback)`, `finished(stream, callback)` and their `node:stream/promises` forms, of these streams and node:zlib's.
 - `Readable.from(iterable, options?)` of an array, a `Set`, a `Map`, an iterator of one, a generator or an async generator (one chunk per value, as Node.js's `from` reads them, closing a generator when the stream is destroyed), or of a string or a `Buffer` (one chunk). The options are an object literal of `objectMode` (`false` only for `Buffer` chunks), `highWaterMark`, `emitClose` and `autoDestroy`.
+- `await once(stream, name)` of [`node:events`](#node-js-events-nodeevents) for `'finish'`, `'close'`, `'drain'` and `'end'`, rejecting on `'error'`; `end(resolve)` of a `new Promise<void>`.
+- [File streams](#file-streams), and `process.stdout` and `process.stderr` as a destination of `pipe` and `pipeline`.
 - `for await` over a readable stream (also a `Transform`, `PassThrough`, a zlib stream or a `Duplex`), and its `[Symbol.asyncIterator]()`, as Node.js's iterator: it reads with `read()` on `'readable'`, throws the stream's error, and leaving the loop early destroys the stream (with an `AbortError` when it had not finished).
 - Piping an object stream of strings into a byte stream (`Readable.from(lines).pipe(createGzip())`, `pipeline`), which writes each string as UTF-8, and a byte stream into another byte stream. Other differences of chunk types fail at conversion.
 
 These must hold, or the program fails at conversion: the callback of `write` is a function written in the call (Node.js counts the writes that share one callback function together); a hook's callback is called, not kept; an object-mode `_write` or `_transform` leaves its encoding parameter unused (Node.js passes what the program wrote, which compiled streams do not keep); a `Uint8Array` chunk is made where it is written (`new Uint8Array(...)`, `slice`, `TextEncoder.encode`), since Node.js keeps a view of its memory and compiled streams copy it; a class with a construct hook calls nothing else in its constructor or field initializers; a class extends a stream class directly; and the streams live in one module. A hook that throws something other than an `Error` stops the program.
 
-Fails at conversion: `Readable.from` of other iterables (a value typed `Iterable<T>`, a class with an iterator method), of promises or of `null`, `Duplex.from`, `setEncoding` and the `encoding` option, `writev`, `decodeStrings: false`, `signal`, `removeListener`, `off` and `emit`, the `'pipe'` and `'unpipe'` events, `compose`, `Readable.toWeb` and the other web stream adapters, `instanceof` of the classes, piping to `process.stdout` or `fs` streams, and programs that must be typed by `@types/node`, which gives chunks the type `any`: in a project that has `@types/node`, a program importing node:stream is checked with the compiler's own declarations (which give the chunk type) when they accept it, and with `@types/node` only when it uses something they do not declare.
+Fails at conversion: `Readable.from` of other iterables (a value typed `Iterable<T>`, a class with an iterator method), of promises or of `null`, `Duplex.from`, `setEncoding` and the `encoding` option, `writev`, `decodeStrings: false`, `signal`, `removeListener`, `off` and `emit`, the `'pipe'` and `'unpipe'` events, `compose`, `Readable.toWeb` and the other web stream adapters, `instanceof` of the classes, using `process.stdout` as a stream other than as a destination (its events, `write` through a `Writable` type), and programs that must be typed by `@types/node`, which gives chunks the type `any`: in a project that has `@types/node`, a program importing node:stream is checked with the compiler's own declarations (which give the chunk type) when they accept it, and with `@types/node` only when it uses something they do not declare.
+
+## Node.js events: `node:events`
+
+`EventEmitter` and `once`, from `node:events` (or `events`). `src/node-events.mjs` compiles an emitter from the events the program names on it: each event has a list of listeners typed by its arguments, and `on`, `once`, `addListener`, `prependListener`, `prependOnceListener`, `off`, `removeListener`, `removeAllListeners`, `emit`, `listenerCount`, `eventNames` and `setMaxListeners` follow `lib/events.js`, including an `'error'` emitted with no listener. Each class extending `EventEmitter`, and the plain `new EventEmitter()`, is its own family of emitters. `await once(emitter, name)` waits for an event.
+
+Fails at conversion: event names that are not literals, the listeners of one event and its `emit` calls disagreeing on argument types, a listener using `this`, a value that may be an emitter of several classes, an emitter printed or serialized, `listeners` and `rawListeners`, the `'newListener'` and `'removeListener'` events, and the options of `once` and of the constructor.
+
+## Node.js readline: `node:readline`
+
+`createInterface({ input, crlfDelay })` over a readable stream of `Buffer`s or strings that the program builds (a [file stream](#file-streams), `Readable.from`, `PassThrough`, ...): lines split as Node.js's `Interface` splits them, `on`, `once` and `addListener` of `'line'`, `'close'` and `'error'`, `close()`, and `for await (const line of rl)` with its queueing and backpressure. Terminals, `output`, `process.stdin`, `question`, `prompt`, `pause`, `resume` and `node:readline/promises` fail at conversion.
+
+## Node.js assert: `node:assert`
+
+`assert`, `ok`, `equal`, `notEqual`, `strictEqual`, `notStrictEqual`, `deepStrictEqual`, `notDeepStrictEqual`, `fail`, `ifError`, `match`, `doesNotMatch`, `throws`, `rejects`, `doesNotThrow` and `doesNotReject` of `node:assert` (and `node:assert/strict`), written as tests that throw an `Error` named `AssertionError` with Node.js's message and diff (`src/node-assert.mjs`). `throws` and `rejects` take an Error class, a regular expression or an object of `name` and `message`.
+
+Fails at conversion: legacy (non-strict) `deepEqual`, and legacy `equal` of objects; validation functions; `assert` used as a value; comparisons of unrelated types; a multi-line assertion without a message where the message can be read (Node.js builds it from the source text); and non-`Error` thrown values with a class or object matcher.
 
 ## Node.js util: `node:util`
 
@@ -701,7 +735,7 @@ Everything not listed above fails at conversion, among them:
 - Web Crypto: algorithm names (other than `digest`'s) and key formats computed at run time other than from a union of string literals, algorithm objects that are not literals (or `const` locals used only as `crypto.subtle` arguments), members of `key.algorithm` other than those above, Node.js's experimental algorithms (`Ed448`, `X448`, `AES-OCB`, `ChaCha20-Poly1305`, KMAC, ML-DSA, ML-KEM, Argon2), a `cSHAKE128`/`cSHAKE256` digest with a `length`, and importing or exporting PBKDF2/HKDF keys as JWK;
 - `structuredClone` transfer lists other than `[x.buffer]` of the typed array local `x` it clones under the rules in [`structuredClone`](#structuredclone), and of the values listed above;
 - `TextDecoder` for Shift_JIS, EUC-JP, Big5, EUC-KR and ISO-2022-JP with a label that is not a literal (see [`TextDecoder`](#textdecoder));
-- `AbortSignal` events other than `abort` listeners and `onabort`, the stream forms listed under [Streams](#streams), workers, other `performance` members (besides `now()`, `timeOrigin` and the [user timing](#timers-and-performance-now) functions), the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:buffer`, `node:crypto`, `node:fs`, `node:os`, `node:path`, `node:url`, `node:util` and `node:zlib` functions above.
+- `AbortSignal` events other than `abort` listeners and `onabort`, the stream forms listed under [Streams](#streams), workers, other `performance` members (besides `now()`, `timeOrigin` and the [user timing](#timers-and-performance-now) functions), the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:assert`, `node:buffer`, `node:crypto`, `node:events`, `node:fs`, `node:os`, `node:path`, `node:readline`, `node:stream`, `node:timers/promises`, `node:url`, `node:util` and `node:zlib` functions above (`node:worker_threads` among the rest).
 
 ### Compression
 
