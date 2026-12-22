@@ -85,6 +85,19 @@ export function findEarlyUses({ modules, checker, position }) {
     return list;
   };
 
+  // `const id = setInterval(() => clearInterval(id), 5)`: the callback a timer or a promise
+  // is given never runs during the call, so by then the binding it names holds the result.
+  const runsLater = (use, declaration) => {
+    const call = declaration.initializer && ts.skipOuterExpressions(declaration.initializer);
+    if (!call || !ts.isCallExpression(call)) return false;
+    const callee = call.expression;
+    const name = ts.isPropertyAccessExpression(callee) ? callee.name : callee;
+    const library = checker.getSymbolAtLocation(name)?.declarations?.every(d => d.getSourceFile().isDeclarationFile);
+    if (!library || !(ts.isPropertyAccessExpression(callee) ? ['then', 'catch', 'finally']
+      : ['setTimeout', 'setInterval', 'setImmediate']).includes(name.text)) return false;
+    return Boolean(ts.findAncestor(use, node => ts.isFunctionLike(node) && node.parent === call && call.arguments.includes(node)));
+  };
+
   // Bindings that code running earlier mentions (functions it registered may run later).
   let pending = new Map();
   const run = (running, code) => {
@@ -97,6 +110,7 @@ export function findEarlyUses({ modules, checker, position }) {
         // The class's own code has its name from the start.
         const within = ts.isClassDeclaration(declaration) && ts.findAncestor(node, ancestor => ancestor === declaration);
         if (!within && !ts.isFunctionDeclaration(declaration) && !early.has(declaration) && !ranBefore(declaration, running)
+            && !(declaration === running && runsLater(node, declaration))
             && !(isStaticField(declaration) && !declaration.initializer)) early.set(declaration, node);
         if (seen.has(declaration)) continue;
         seen.add(declaration);

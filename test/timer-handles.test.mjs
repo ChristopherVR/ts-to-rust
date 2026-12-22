@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import { matchesNode } from './support/host.mjs';
+import { rejects } from './support/compare.mjs';
 
 test('Node timer handles retain identity, reference state and callback arguments across refresh', async t => {
   await matchesNode(t, `
@@ -91,3 +92,44 @@ class Cancel {
 }
 `, 'order: ba true\n');
 });
+
+test('timer handles held by fields, module bindings and annotated locals', async t => {
+  await matchesNode(t, `
+class Debouncer {
+  private timer: NodeJS.Timeout | null = null;
+  calls: string[] = [];
+  run(v: string): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.calls.push(v), 3);
+  }
+}
+let pending: ReturnType<typeof setTimeout> | undefined;
+let handle: NodeJS.Timeout | null = null;
+const seen: string[] = [];
+function debounce(v: string): void {
+  clearTimeout(pending);
+  pending = setTimeout(() => seen.push(v), 3);
+}
+export async function held(): Promise<string> {
+  const d = new Debouncer();
+  d.run('a'); d.run('b');
+  debounce('c'); debounce('d');
+  let ticks = 0;
+  await new Promise<void>(resolve => {
+    handle = setInterval(() => { if (++ticks === 3) { clearInterval(handle!); handle = null; resolve(); } }, 2);
+  });
+  await new Promise<void>(resolve => { setTimeout(resolve, 20); });
+  let local: NodeJS.Timeout | undefined;
+  local = setTimeout(() => seen.push('never'), 1);
+  clearTimeout(local);
+  return [d.calls.join(), seen.join(), ticks, handle === null].join(' ');
+}
+`, 'held: b d 3 true\n');
+});
+
+test('printing a timer handle fails at conversion', t => rejects(t, [
+  ['console.log', 'export function f(): void { const t = setTimeout(() => {}, 1); console.log(t); }', /timer handle/u],
+  ['a record holding one', 'export function f(): void { const t = setTimeout(() => {}, 1); console.log({ t }); }', /timer handle/u],
+  ['a template', 'export function f(): string { const t = setTimeout(() => {}, 1); return `${t}`; }', /timer handle/u],
+  ['JSON.stringify', 'export function f(): string { return JSON.stringify([setTimeout(() => {}, 1)]); }', /timer handle/u],
+]));

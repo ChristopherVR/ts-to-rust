@@ -86,6 +86,30 @@ export async function later(): Promise<string> {
 
 test('object literal methods using this match Node.js', t => compareAwaited(t, RECEIVER_METHODS, ['aliases', 'counter', 'nested', 'later']));
 
+test('module-level object literals with methods using this match Node.js', t => compareAwaited(t, `
+import registry, { counter } from './registry.js';
+const store = {
+  data: {} as Record<string, number>,
+  set(k: string, v: number) { this.data[k] = v; },
+  get(k: string) { return this.data[k] ?? 0; },
+};
+const api = { user: { name: 'x', visits: 0, visit() { this.visits++; return this.visits; } }, ping() { return this.user.visit(); } };
+interface Cart { items: string[]; add(item: string): void; total(): number }
+const cart: Cart = { items: [], add(item) { this.items.push(item); }, total() { return this.items.length; } };
+store.set('loaded', counter.inc());
+export function run(): string {
+  api.user.visit();
+  cart.add('p'); cart.add('q');
+  registry.add('a'); registry.add('b');
+  store.set('a', store.get('loaded') + counter.inc());
+  return [store.get('a'), store.get('loaded'), api.ping(), api.user.visits, cart.total(), cart.items.join(), registry.all().join(),
+    registry.count, counter.n, counter.value()].join(' ');
+}`, ['run', 'run'], {
+  'registry.ts': `const step = 2;
+    export const counter = { n: 0, inc() { this.n += step; return this.n; }, value(): number { return this.n * 10; } };
+    export default { list: [] as string[], count: 0, add(s: string): void { this.list.push(s); this.count++; }, all(): string[] { return this.list; } };`,
+}));
+
 test('object literal methods that another receiver could reach fail closed', async t => {
   const prefix = 'interface C { n: number; read(): number }\nfunction make(): C { return { n: 1, read() { return this.n; } }; }\n';
   await rejects(t, [
@@ -95,4 +119,9 @@ test('object literal methods that another receiver could reach fail closed', asy
     ['copied', 'export function f(): number { const d = Object.assign({ n: 2 }, make()); return d.read(); }', /`this`/u],
     ['bound', 'export function f(): number { const c = make(); return c.read.call({ n: 3, read: () => 0 }); }', /`this`/u],
   ], prefix);
+  await rejects(t, [
+    ['a module object method read as a value',
+      'const o = { n: 1, inc() { return ++this.n; } };\nconst f = o.inc;\nexport function g(): number { return f.call({ n: 10, inc: o.inc }); }',
+      /`this`|scalar literals/u],
+  ]);
 });

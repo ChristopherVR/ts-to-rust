@@ -274,8 +274,8 @@ export async function order(): Promise<string> {
 
 test('node:zlib forms that are not supported fail at conversion', async t => {
   await rejects(t, [
-    ['namespace import', "import * as zlib from 'node:zlib'; export function f(): number { return zlib.crc32('x'); }",
-      /import named functions of node:zlib/u],
+    ['a module function read as a value', "import * as zlib from 'node:zlib'; export function f(): number { const g = zlib.crc32; return g('x'); }",
+      /unsupported/u],
     ['inflate with options', "import { inflate } from 'node:zlib'; export function f(): void { inflate('x', {}, () => {}); }",
       /TS2769|TS2554|options/u],
     ['a callback that is not inline', "import { inflate } from 'node:zlib';\nfunction done(error: Error | null, result?: Buffer): void {}\nexport function f(): void { inflate('x', done); }",

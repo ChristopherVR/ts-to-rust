@@ -7183,3 +7183,27 @@ export function main(): string {
   try { parse(''); } catch (e) { if (e instanceof ParseError) out += e.name + e.message + e.line + String(e instanceof Error); }
   return out;
 }`, ['--compile-package', 'kit']));
+
+// `const f = x => ..` and `module.exports = { f, g }`, typed by the `index.d.ts` beside the
+// entry that no package.json field names.
+test('arrow functions bound to constants and shorthand exports take declaration evidence', async t => {
+  await matchesNode(t, [{ shorthand: {
+    'package.json': JSON.stringify({ name: 'shorthand', main: 'index.js' }),
+    'index.d.ts': `
+      export declare function double(n: number): number;
+      export declare function make(k?: number): number;
+      export declare function label(s: string): string;
+      export declare function countdown(n: number): number;
+    `,
+    'index.js': `
+      let double = n => n * 2;
+      const make = (k = 3) => double(k) + 1;
+      const label = function (s) { return '<' + s + '>'; };
+      function countdown(n) { return n > 0 ? countdown(n - 1) : n; }
+      module.exports = { double, make, label, countdown };
+    `,
+  } }], `
+    import { double, make, label, countdown } from 'shorthand';
+    export function read(): string { return [double(2), make(), make(5), label('a'), countdown(3)].join(); }
+  `, ['--compile-package', 'shorthand']);
+});

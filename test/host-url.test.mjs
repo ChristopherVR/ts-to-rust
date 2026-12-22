@@ -454,6 +454,12 @@ import { fileURLToPath } from 'node:url';
 
 const { url: sourceUrl, filename, resolve: locate } = import.meta;
 const sourceFolder = import.meta.dirname;
+const meta = import.meta;
+export function aliased(): string {
+  const local = import.meta;
+  return [meta.url, local['dirname'], meta.filename, meta.main, meta.resolve('./a'), local.resolve('node:fs'),
+    typeof meta.resolve].join('|');
+}
 export function located(): string {
   const field = 'dirname';
   const { [field]: folder, url } = import.meta;
@@ -477,13 +483,13 @@ export function notFile(): string {
 `;
   space.write('entry.ts', source);
   space.write('run.mjs', `import * as app from './entry.ts';
-for (const name of ['located', 'notFile']) console.log(name + ': ' + app[name]());
+for (const name of ['located', 'aliased', 'notFile']) console.log(name + ': ' + app[name]());
 `);
   const node = spawnSync(process.execPath, ['run.mjs'], { cwd: space.root, encoding: 'utf8' });
   assert.equal(node.status, 0, node.stderr);
   const compiled = space.compile();
   assert.equal(compiled.status, 0, compiled.stderr);
-  const rust = runRust(space.read('generated.rs'), dependencies(space), ['located', 'notFile'], space.root);
+  const rust = runRust(space.read('generated.rs'), dependencies(space), ['located', 'aliased', 'notFile'], space.root);
   assert.equal(rust.status, 0, rust.stderr);
   assert.equal(rust.stdout, node.stdout);
 });

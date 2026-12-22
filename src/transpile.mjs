@@ -23,6 +23,7 @@ import { createLoadPlan, findLoadEffect, findLoadLeftover, literalInitializer, l
 import { findLoadWrites } from './load-writes.mjs';
 import { jsonHost } from './json-modules.mjs';
 import { findEarlyUses } from './early-uses.mjs';
+import { isTimerType, refusePrintedTimers } from './timer-handles.mjs';
 import { constructedName, namesConstructor, prototypeReset, stackCapture } from './error-constructors.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { assignedWithin, constantPerIteration, iterationCells, madeInIteration, selfReadingTimer, bindNested } from './captures.mjs';
@@ -2650,6 +2651,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function plainValueType(type) {
     const F = ts.TypeFlags;
     if (isErrorOptions(type)) return 'optional<error>';
+    if (isTimerType(type)) return 'f64';
     // An enum member's type is its value's, and an enum object is a dictionary (src/enums.mjs).
     const enumerated = enumLiteralType(type)
       ?? enums.objectType(type, kinds => `dict<${kinds.length === 1 ? kinds[0] : unionType(kinds)}>`);
@@ -5952,7 +5954,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             for (const id of ids) {
               const name = moduleBindingName(id);
               const publicId = exported || root && exportedBinding === checker.getSymbolAtLocation(id);
-              if (load && !literalInitializer(declaration.initializer, staticName)) {
+              // (Compile-time evaluation could not run the module's other code.)
+              if (load) {
                 const binding = loadedBinding(id, declaration, module, index, publicId);
                 binding.bindingName = id;
                 declare(id, binding, symbols);
@@ -6158,6 +6161,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         ts.forEachChild(node, visit);
       })(declaration.parent);
     }
+  }
+
+  // Module data (by IR name) whose objects lazy creation might copy (see below).
+  const sharedAtLoad = new Set();
+  // Whether a destructuring pattern that binds module data has a default, which may name an
+  // object the data would then copy.
+  const patternDefaults = binding => Boolean(binding.bindingName) && (function defaults(pattern) {
+    return !ts.isIdentifier(pattern) && pattern.elements.some(element => !ts.isOmittedExpression(element)
+      && (element.initializer && !literalInitializer(element.initializer, staticName) || defaults(element.name)));
+  })(binding.declaration.name);
+  // Whether building module data when it is first used cannot be told from building it as the
+  // module loads, objects included: an initializer of literals alone, which nothing the
+  // modules run at load changes.
+  function freshWhenFirstUsed(binding) {
+    return !binding.bindingName && !topLevelCode.length && !loadsEarly && !loadValues.has(binding.declaration)
+      && literalInitializer(binding.declaration.initializer ?? binding.declaration.expression, staticName);
   }
 
   // Module data is built lazily on first use, while JavaScript builds it as the module loads.
@@ -19629,7 +19648,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       && declaration.parent.flags & ts.NodeFlags.Const && declaration.initializer && missingBuiltinMember(declaration.initializer));
   }
 
-  function hostTypeof(subject) {
+  function hostTypeof(subject, truthiness) {
     subject = stripParens(subject);
     if (missingBuiltinMember(subject) || missingBuiltinBinding(subject)) return 'undefined';
     const namespace = !ts.isMetaProperty(subject) && namespaceOf(subject);
@@ -19638,6 +19657,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (timerHandle(subject)) {
       const type = typeAt(subject);
       const nullable = type.isUnion() && type.types.some(member => member.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void));
+      // A handle that may be missing is tested as the value it is.
+      if (nullable && truthiness) return undefined;
       if (nullable) fail(subject, 'typeof of a timer id that may be undefined is unsupported (a Timeout object in Node.js)');
       return 'object';
     }
@@ -19822,7 +19843,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     while (ts.isParenthesizedExpression(node)) node = node.expression;
     // A global the target does not have (see `hostTypeof`) tests false; a host function or
     // object, true. A host value (`signal.aborted`) is tested.
-    const hosted = hostTypeof(node);
+    const hosted = hostTypeof(node, true);
     if (hosted === 'undefined') return { type: 'bool', ir: FALSE };
     if (hosted === 'function' || hosted === 'object' || host.truthy(node)) return { type: 'bool', ir: TRUE };
     const typeofIr = typeofTest(node, locals);
@@ -31304,6 +31325,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const value = dataValue(binding);
       if (binding.exported) exposed.add(binding.irName);
+      if (load ? patternDefaults(binding) : !freshWhenFirstUsed(binding)) sharedAtLoad.add(binding.irName);
       emitted.push({ kind: 'constant', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
     }
     if (emitPending()) changed = true;
@@ -31457,6 +31479,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
   }
+  refusePrintedTimers({ modules: modules.keys(), checker, timerHandle, fail });
   const ir = { version: 1, records, regexes: regexPrograms, classes: [...classIr, ...sharedClassIr(), ...disposableStackClassIr()], items: emitted,
     ...(dataReasons ? { datareasons: true } : {}),
     ...(host.processEvents() ? { processevents: true } : {}),
@@ -31485,9 +31508,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A weak collection or reference starts empty (or holds its target weakly).
     const changed = item.kind === 'constant' && !weakOf(item.type) && [...JSON.stringify(item.type ?? '').matchAll(/record<([A-Za-z0-9]+)>/gu)]
       .map(match => sharedRecords.get(match[1])).filter(info => info?.mutated);
-    if (changed?.length) {
+    // An object literal is built when first used with nothing else holding it, and `init()`
+    // assigns everything else where its declaration stands: both share objects as Node.js does.
+    // Data computed at compile time, or built lazily from other data, might copy one.
+    if (changed?.length && sharedAtLoad.has(item.name)) {
       // As a shared handle, a collection field changes without its object (`rows[0]!.items.push(x)`).
       const kind = changed.map(info => info.changedKind).find(Boolean);
+      if (!kind && !load) throw NEEDS_LOAD;
       throw Object.assign(new Error(`${source.fileName}: module data ${item.name} holds an object whose fields change, which module data cannot be`),
         kind ? { shareKind: kind } : {});
     }

@@ -170,6 +170,7 @@ export function findLoadLeftover({ modules, checker, effects }) {
     const value = outward(node);
     const parent = value.parent;
     if (ts.isAwaitExpression(parent)) return true;
+    if (ts.isVariableDeclaration(parent) && parent.initializer === value) return awaitedBelow(parent);
     // Returned: the caller's call is looked at too.
     if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent) && parent.body === value) return returnsPromise(value);
     if (ts.isPropertyAccessExpression(parent) && parent.expression === value && ts.isCallExpression(parent.parent)
@@ -177,6 +178,34 @@ export function findLoadLeftover({ modules, checker, effects }) {
     if (ts.isSpreadElement(parent)) return ts.isArrayLiteralExpression(parent.parent) && awaited(parent.parent);
     if (ts.isArrayLiteralExpression(parent)) return awaited(parent);
     return ts.isCallExpression(parent) && combinator(parent, ['all', 'allSettled', 'resolve']) && awaited(parent);
+  };
+  // `const p = load(); ... await p;`: a later top-level statement of the module waits for the
+  // promise, so the module has not finished while the work is pending. (A rejection nothing has
+  // handled by then ends the process there as in Node.js.)
+  const awaitedBelow = declaration => {
+    const list = declaration.parent;
+    if (!ts.isIdentifier(declaration.name) || !(list.flags & ts.NodeFlags.Const) || !ts.isSourceFile(list.parent.parent)) return false;
+    const symbol = checker.getSymbolAtLocation(declaration.name);
+    const holds = node => {
+      node = ts.skipOuterExpressions(node);
+      if (ts.isIdentifier(node)) return checker.getSymbolAtLocation(node) === symbol;
+      if (ts.isArrayLiteralExpression(node)) return node.elements.some(holds);
+      return ts.isCallExpression(node) && combinator(node, ['all', 'allSettled']) && node.arguments.length === 1 && holds(node.arguments[0]);
+    };
+    // An `await` the statement always reaches.
+    const waits = node => {
+      if (ts.isFunctionLike(node) || ts.isClassLike(node)) return false;
+      if (ts.isAwaitExpression(node) && holds(node.expression)) return true;
+      if (ts.isConditionalExpression(node)) return waits(node.condition);
+      if (ts.isBinaryExpression(node) && [K.QuestionQuestionToken, K.BarBarToken, K.AmpersandAmpersandToken, K.QuestionQuestionEqualsToken,
+        K.BarBarEqualsToken, K.AmpersandAmpersandEqualsToken].includes(node.operatorToken.kind)) return waits(node.left);
+      if (ts.isCallExpression(node) && node.questionDotToken) return waits(node.expression);
+      return Boolean(ts.forEachChild(node, waits));
+    };
+    const statements = list.parent.parent.statements;
+    const reached = statement => ts.isTryStatement(statement) ? Boolean(statement.tryBlock.statements[0]) && reached(statement.tryBlock.statements[0])
+      : (ts.isExpressionStatement(statement) || ts.isVariableStatement(statement)) && waits(statement);
+    return statements.slice(statements.indexOf(list.parent) + 1).some(reached);
   };
   const hostDeclaration = call => {
     const declaration = checker.getResolvedSignature(call)?.declaration;
@@ -231,8 +260,9 @@ export function findLoadLeftover({ modules, checker, effects }) {
     if (!host) return;
     if (['listen', 'createServer', 'createReadStream', 'createWriteStream', 'connect', 'request', 'watch', 'spawn', 'exec', 'execFile', 'fork']
       .includes(name)) return report(`${name} leaves work pending`);
-    // (`console` and EventEmitter call what they are given at once or not at all.)
-    if (callbacks.some(signatures => signatures.length) && !/[\\/](events|console)\.d\.ts$/u.test(host)) {
+    // (`console` and EventEmitter call what they are given at once or not at all, as `forEach`
+    // of a host collection such as URLSearchParams does.)
+    if (callbacks.some(signatures => signatures.length) && name !== 'forEach' && !/[\\/](events|console)\.d\.ts$/u.test(host)) {
       report('the host may call this after the modules have loaded');
     }
   };

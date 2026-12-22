@@ -153,8 +153,11 @@ const FLOAT_TYPED = new Map([['Float16Array', 'typed<f16>'], ['Float32Array', 't
 // The Node.js built-in modules the layer provides, and the declarations of them it adds to a
 // program without `@types/node` (they declare only the supported functions).
 const PATH_MODULES = new Set(['node:path', 'path', 'node:path/posix', 'path/posix', 'node:path/win32', 'path/win32']);
+// `import process from 'node:process'` names the global `process`.
+const PROCESS_MODULES = new Set(['node:process', 'process']);
 const HOST_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises', 'node:url', 'url',
-  'node:os', 'os', 'buffer', 'node:buffer', 'node:crypto', 'crypto', 'node:zlib', 'zlib', ...PATH_MODULES]);
+  'node:os', 'os', 'buffer', 'node:buffer', 'node:crypto', 'crypto', 'node:zlib', 'zlib', ...PATH_MODULES,
+  ...PROCESS_MODULES]);
 // Node.js's milestones (`performance.nodeTiming`), which `performance.measure` reads by name.
 const MILESTONES = ['nodeStart', 'v8Start', 'environment', 'loopStart', 'loopExit', 'bootstrapComplete'];
 // The decompressions of node:zlib, by the mode the runtime (native/src/host/zlib.rs) takes.
@@ -236,9 +239,9 @@ export function moduleLocationValue(fileName, name) {
 export const isDateDeclarationFile = file => normalized(file.fileName) === normalized(DATE_DECLARATIONS);
 
 export const isHostModule = specifier => HOST_MODULES.has(specifier);
-// Whether a host module is imported only by named imports of its functions (`node:fs`); the
-// others also have default and namespace imports (`import path from 'node:path'`).
-export const namedImportsOnly = specifier => !PATH_MODULES.has(specifier);
+// Whether a host module is imported only as a whole (`import process from 'node:process'`): the
+// others also have named imports of their functions.
+export const wholeImportsOnly = specifier => PROCESS_MODULES.has(specifier);
 
 // A program's root files: the input, Date, and the layer's Node.js declarations unless the program
 // has `@types/node`.
@@ -2421,7 +2424,9 @@ export function createHost(ctx) {
   // `process` (Node.js's global, from its declarations).
   function isProcess(node) {
     node = strip(node);
-    if (!ts.isIdentifier(node) || node.text !== 'process') return false;
+    if (!ts.isIdentifier(node)) return false;
+    if (PROCESS_MODULES.has(importedModule(node))) return true;
+    if (node.text !== 'process') return false;
     const declarations = checker.getSymbolAtLocation(node)?.declarations;
     return Boolean(declarations?.length) && declarations.every(declaration => isNodeDeclarationFile(declaration.getSourceFile()));
   }
@@ -2439,9 +2444,35 @@ export function createHost(ctx) {
     if (!HOST_MODULES.has(name.text)) fail(name, `process.getBuiltinModule('${name.text}'): the host layer does not provide that module`);
     return name.text;
   }
+  // The module a name imported whole stands for (`import * as fs from 'node:fs'`,
+  // `import os from 'os'`, `import { promises } from 'node:fs'`).
+  function importedModule(node) {
+    node = strip(node);
+    if (!ts.isIdentifier(node)) return undefined;
+    const declaration = checker.getSymbolAtLocation(node)?.declarations?.[0];
+    if (!declaration) return undefined;
+    let specifier;
+    let member;
+    if (ts.isNamespaceImport(declaration)) specifier = declaration.parent.parent.moduleSpecifier;
+    else if (ts.isImportClause(declaration)) specifier = declaration.parent.moduleSpecifier;
+    else if (ts.isImportSpecifier(declaration)) {
+      specifier = declaration.parent.parent.parent.moduleSpecifier;
+      member = (declaration.propertyName ?? declaration.name).text;
+    } else if (ts.isImportEqualsDeclaration(declaration) && ts.isExternalModuleReference(declaration.moduleReference)) {
+      specifier = declaration.moduleReference.expression;
+    }
+    if (!specifier || !ts.isStringLiteral(specifier) || !HOST_MODULES.has(specifier.text)) return undefined;
+    if (member === undefined) return specifier.text;
+    if (member === 'default') return specifier.text;
+    return member === 'promises' && /^(node:)?fs$/u.test(specifier.text) ? 'node:fs/promises' : undefined;
+  }
   function builtinModule(node) {
     node = strip(node);
+    if (ts.isPropertyAccessExpression(node) && node.name.text === 'promises'
+        && /^(node:)?fs$/u.test(builtinModule(node.expression) ?? '')) return 'node:fs/promises';
     if (!ts.isIdentifier(node)) return builtinCall(node);
+    const imported = importedModule(node);
+    if (imported !== undefined) return imported;
     const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
     if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
         || !(declaration.parent.flags & ts.NodeFlags.Const)) return undefined;
@@ -2504,8 +2535,10 @@ export function createHost(ctx) {
     }
     const builtin = builtinCall(node);
     if (builtin !== undefined) fail(node, 'a module from process.getBuiltinModule is not a value in compiled code; call its functions');
-    if (ts.isIdentifier(node) && builtinModule(node) !== undefined) {
-      fail(node, 'a module from process.getBuiltinModule is not a value in compiled code; call its functions');
+    if (ts.isIdentifier(node) && builtinModule(node) !== undefined && !isProcess(node)) {
+      fail(node, importedModule(node) === undefined
+        ? 'a module from process.getBuiltinModule is not a value in compiled code; call its functions'
+        : `the module ${importedModule(node)} is not a value in compiled code; call its functions`);
     }
     if (!ts.isPropertyAccessExpression(node) || !isProcess(node.expression)) return undefined;
     if (ts.isCallExpression(node.parent) && node.parent.expression === node) return undefined;

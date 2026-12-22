@@ -190,8 +190,10 @@ export function loadPackage(name, fromDirectory, projectRoot, { builtinPackages 
   const entry = packageFile(root, name, '');
   const declared = exportTypes(data, name);
   const typesTarget = data.types ?? data.typings;
+  // With neither, TypeScript reads the declaration file beside the entry (`index.d.ts`).
+  const beside = entry.replace(/\.([cm]?)js$/u, '.d.$1ts');
   const types = declared ? fileURLToPath(new URL(declared, pathToFileURL(join(folder, 'package.json'))))
-    : typesTarget && resolve(folder, typesTarget);
+    : typesTarget ? resolve(folder, typesTarget) : beside !== entry && regularFile(beside) ? beside : undefined;
   if (types && (!regularFile(types) || !inside(folder, realpathSync.native(types)))) {
     throw packageError(name, 'declared types file is missing or outside the package');
   }

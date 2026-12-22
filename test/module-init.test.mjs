@@ -267,6 +267,27 @@ test('a script without exports runs the work its module code leaves pending', as
   assert.equal(success(runRustMain(space.read('generated.rs'), dependencies(space), main, space.root)), success(node));
 });
 
+test('a script clears the interval or timeout whose own callback names it', async t => {
+  const space = workspace(t);
+  space.write('entry.ts', `let ticks = 0;
+    const timer = setInterval(() => {
+      ticks++;
+      console.log('tick', ticks);
+      if (ticks === 3) clearInterval(timer);
+    }, 2);
+    const guard = setTimeout(() => console.log('never'), 500);
+    const done = new Promise<string>(resolve => setTimeout(() => resolve('ok'), 50));
+    done.then(value => { clearTimeout(guard); console.log(value); });
+    console.log('scheduled');
+    export {};`);
+  await build({ absWorkingDir: space.root, entryPoints: ['entry.ts'], outfile: 'bundle.mjs', bundle: true, format: 'esm',
+    platform: 'node', logLevel: 'silent' });
+  const node = spawnSync(process.execPath, ['bundle.mjs'], { cwd: space.root, encoding: 'utf8' });
+  success(space.compile());
+  const main = '#![deny(warnings)]\nmod generated;\nfn main() { generated::init(); }\n';
+  assert.equal(success(runRustMain(space.read('generated.rs'), dependencies(space), main, space.root)), success(node));
+});
+
 test('top-level await on I/O and timers', t => loadMatches(t, {
   'entry.ts': `import { readFile, writeFile } from 'node:fs/promises';
     import { value } from './dependency.js';
@@ -352,10 +373,48 @@ test('a CommonJS entry runs what it requires where the require stands', async t 
   assert.equal(success(runRust(space.read('generated.rs'), dependencies(space), ['get'], space.root)), 'nested\nentry 7\nget: 7\n');
 });
 
+test('a promise kept in a constant and awaited by a later statement of the module', t => loadMatches(t, {
+  'entry.ts': `const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+    async function load(name: string, ms: number): Promise<string> {
+      console.log('start', name);
+      await sleep(ms);
+      console.log('end', name);
+      return name.toUpperCase();
+    }
+    async function fail(): Promise<string> { await null; throw new Error('nope'); }
+    const users = load('users', 20);
+    const posts = load('posts', 5);
+    console.log('both started');
+    const u = await users;
+    const p = await posts;
+    const third = load('x', 1), fourth = load('y', 2);
+    const [a, b] = await Promise.all([third, fourth]);
+    const later = load('z', 1).then(v => v + '!');
+    console.log(await later);
+    const job = fail();
+    let message = 'ok';
+    try { await job; } catch (e) { message = (e as Error).message; }
+    export function run(): string { return [u, p, a, b, message].join(); }`,
+}, ['run']));
+
+test('forEach of a host collection runs its callback while the module loads', t => loadMatches(t, {
+  'entry.ts': `const keys: string[] = [];
+    new URLSearchParams('a=1&b=2').forEach((value, key) => keys.push(key + value));
+    console.log(keys.join());
+    export function run(): string { return keys.join(); }`,
+}, ['run']));
+
 test('module code that init() cannot reproduce fails conversion', t => rejects(t, [
   ['an unawaited promise', `async function work(): Promise<void> { console.log('w'); }
     void work();
     export function run(): string { return 'r'; }`, /this promise is not awaited/u],
+  ['a promise a later statement only awaits in a branch', `async function work(): Promise<void> { console.log('w'); }
+    const job = work();
+    if (Date.now() > 0) await job;
+    export function run(): string { return 'r'; }`, /this promise is not awaited/u],
+  ['a promise awaited only by a function', `async function work(): Promise<void> { console.log('w'); }
+    const job = work();
+    export async function run(): Promise<string> { await job; return 'r'; }`, /this promise is not awaited/u],
   ['a promise dropped by a function returning nothing', `async function work(): Promise<void> { console.log('w'); }
     function start(job: () => void): void { job(); }
     console.log('a');
@@ -399,3 +458,17 @@ export async function main(): Promise<string> {
   return names.join() + first;
 }
 `, 'main'));
+
+test('destructuring with rest and defaults in module code that runs at load', t => loadMatches(t, {
+  'entry.ts': `const merged = { host: 'h', port: 1, debug: true, name: 'n' };
+    const { debug, name, ...connection } = merged;
+    const [primary = 'none', ...others] = ['a', 'b', 'c'];
+    const [x, y] = [1, 2];
+    const sum = x + y;
+    const { a, ...tail } = { a: 1, b: [1, 2], c: 'c' };
+    const [{ n }, { m }] = [{ n: 3 }, { m: 5 }];
+    console.log('starting', name, debug, connection, others, sum, tail, n, m);
+    export function run(): string {
+      return JSON.stringify(connection) + String(debug) + primary + others.join() + sum + JSON.stringify(tail) + a + n + m;
+    }`,
+}, ['run']));

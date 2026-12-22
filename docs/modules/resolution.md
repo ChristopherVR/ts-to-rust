@@ -138,9 +138,9 @@ const find = locate;
 const asset = find('./data.json');
 ```
 
-Use a separate `const` declaration for each alias and keep resolver aliases local. Both `typeof find` and `typeof import.meta.resolve` yield `"function"`. Destructuring accepts constant property names. Rest bindings, defaults and runtime keys remain unsupported.
+`const meta = import.meta` (at module scope or in a function, not exported) reads the same members: `meta.url`, `meta.dirname`, `meta.filename`, `meta.main` and calls of `meta.resolve`; the alias itself cannot be passed on. Use a separate `const` declaration for each alias and keep resolver aliases local. Both `typeof find` and `typeof import.meta.resolve` yield `"function"`. Destructuring accepts constant property names. Rest bindings, defaults and runtime keys remain unsupported.
 
-At conversion time the compiler asks Node’s ESM resolver to resolve each specifier against its source file URL. This respects the nearest installation, the package’s `imports` and `exports` maps, and the `import` condition. Resolution does not load the target or grant permission to import it. A URL can name a file that does not exist. If Node throws for any candidate, conversion fails with its error code. At runtime, `import.meta.resolve(choose())` evaluates `choose()` once and selects the corresponding URL, even when its return type has only one possible value. Unbounded strings, escaping resolver functions and the full metadata object remain unsupported.
+At conversion time the compiler asks Node’s ESM resolver to resolve each specifier against its source file URL. This respects the nearest installation, the package’s `imports` and `exports` maps, and the `import` condition. Resolution does not load the target or grant permission to import it. A URL can name a file that does not exist. If Node throws for any candidate, conversion fails with its error code. At runtime, `import.meta.resolve(choose())` evaluates `choose()` once and selects the corresponding URL, even when its return type has only one possible value. Unbounded strings, escaping resolver functions and `import.meta` as a value (printed, passed on or returned) remain unsupported.
 
 ### Import cycles
 

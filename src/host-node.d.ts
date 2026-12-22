@@ -237,6 +237,7 @@ declare module 'node:fs' {
   type Callback<T> = (error: Error | null, result: T) => void;
   type VoidCallback = (error: Error | null) => void;
   type Promises = typeof import('node:fs/promises');
+  export const promises: Promises;
   export function readFile(path: string | URL, callback: Callback<Uint8Array<ArrayBuffer>>): void;
   export function readFile(path: string | URL, encoding: 'utf8' | 'utf-8' | 'latin1', callback: Callback<string>): void;
   export namespace readFile { const __promisify__: Promises['readFile']; }
@@ -274,6 +275,24 @@ declare module 'node:fs' {
 
 declare module 'fs' {
   export * from 'node:fs';
+}
+
+declare module 'node:process' {
+  export default process;
+  // Named imports type-check; the compiler asks for the default import instead.
+  export const argv: typeof process.argv;
+  export const env: typeof process.env;
+  export const cwd: typeof process.cwd;
+  export const exit: typeof process.exit;
+}
+
+declare module 'process' {
+  export default process;
+  // Named imports type-check; the compiler asks for the default import instead.
+  export const argv: typeof process.argv;
+  export const env: typeof process.env;
+  export const cwd: typeof process.cwd;
+  export const exit: typeof process.exit;
 }
 
 declare module 'node:fs/promises' {
