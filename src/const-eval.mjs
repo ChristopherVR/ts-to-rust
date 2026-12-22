@@ -17,6 +17,7 @@
 import vm from 'node:vm';
 import ts from 'typescript';
 import { moduleLocationValue } from './host.mjs';
+import { scriptEntry } from './load-init.mjs';
 
 const TIME_BUDGET_MS = 5_000;
 
@@ -379,7 +380,7 @@ export function transpileForEvaluation(text, fileName, options = {}) {
       importsNotUsedAsValues: undefined, verbatimModuleSyntax: false, isolatedModules: false, sourceMap: false,
       experimentalDecorators: Boolean(options.experimentalDecorators), emitDecoratorMetadata: false },
     reportDiagnostics: false,
-    transformers: { before: [evaluationSyntax(fileName)] },
+    transformers: { before: [evaluationSyntax(fileName, options.mainModule)] },
   }).outputText;
   return declareLexicalExports(output, lexicalExports(ts.createSourceFile(fileName, text, ts.ScriptTarget.ES2022, false)).names);
 }
@@ -630,7 +631,7 @@ function awaitsAtTopLevel(module) {
 export const PRIVATE_STATIC_READER = '__tsr_private';
 // The evaluator runs CommonJS. Materialize the same import.meta fields the host
 // layer uses so an ESM source containing them remains valid in the evaluator.
-const evaluationSyntax = fileName => context => {
+const evaluationSyntax = (fileName, main) => context => {
   const f = context.factory;
   const helper = (name, args) => f.createExpressionStatement(f.createCallExpression(
     f.createPropertyAccessExpression(f.createIdentifier('__tsr_early'), name), undefined, args));
@@ -656,10 +657,9 @@ const evaluationSyntax = fileName => context => {
   let standIns;
   const visit = node => {
     if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword) {
-      // `main` is false: the entry module rejects it (src/modules.mjs).
       return f.createObjectLiteralExpression([...['url', 'dirname', 'filename'].map(name =>
         f.createPropertyAssignment(name, f.createStringLiteral(moduleLocationValue(fileName, name)))),
-      f.createPropertyAssignment('main', f.createFalse())]);
+      f.createPropertyAssignment('main', main ? f.createTrue() : f.createFalse())]);
     }
     const original = node;
     if (ts.isIdentifier(node) && classObjects.has(node.text)) {
@@ -794,7 +794,8 @@ export function createModuleEvaluator(program, checker, source, modules) {
     const options = program.getCompilerOptions();
     for (const module of modules) {
       const file = module.fileName;
-      sources[file] = transpileForEvaluation(evaluatedTexts.get(program)?.get(file) ?? module.text, file, options);
+      sources[file] = transpileForEvaluation(evaluatedTexts.get(program)?.get(file) ?? module.text, file,
+        module === source && scriptEntry(source, checker) ? { ...options, mainModule: true } : options);
       links[file] = moduleLinks(module, checker, modules);
     }
     const asyncFiles = [...modules].filter(awaitsAtTopLevel).map(module => module.fileName);

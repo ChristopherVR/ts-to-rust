@@ -47,6 +47,17 @@ function ambientCall(node, isGlobal) {
 const isStatic = member => Boolean(member.modifiers?.some(modifier => modifier.kind === K.StaticKeyword));
 const declares = statement => Boolean(statement.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword));
 
+/**
+ * Whether the entry module is the program itself rather than a library: it exports no value, so
+ * running it is all there is to do, and its `import.meta.main` is true. A module with exports
+ * is compiled to be imported (by Rust code), where `main` is false.
+ */
+export function scriptEntry(source, checker) {
+  const symbol = checker.getSymbolAtLocation(source);
+  return !symbol || !checker.getExportsOfModule(symbol).some(element =>
+    (element.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(element) : element).flags & ts.SymbolFlags.Value);
+}
+
 /** The top-level code of `module` that runs when it loads: statements, initializers and static members. */
 export function loadCode(module) {
   const code = [];

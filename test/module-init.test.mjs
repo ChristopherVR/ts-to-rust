@@ -7,6 +7,7 @@ import { build } from 'esbuild';
 import { rejects } from './support/compare.mjs';
 import { frontEnd } from './support/front-end.mjs';
 import { dependencies, runRust, runRustMain, SHOW_JS, success, workspace } from './support/host.mjs';
+import { compareWasm } from './support/wasm.mjs';
 
 // The program (an ES module, so it may use top-level `await`) run by Node.js, importing it and
 // calling each export of `names` in turn, and the compiled program calling the same ones.
@@ -98,6 +99,25 @@ test('a static block changing a module let', t => loadMatches(t, {
     class A { static n = 0; static { seen++; A.n = 1; } }
     export function run(): string { return A.n + ':' + seen; }`,
 }, ['run']));
+
+test('import.meta.main is false in an entry module with exports, which Rust imports', t => loadMatches(t, {
+  'entry.ts': `export const atLoad = import.meta.main;
+    if (import.meta.main) console.log('run as a program');
+    export function run(): string { return String(import.meta.main) + atLoad; }`,
+}, ['run']));
+
+test('import.meta.main is true in an entry module without exports, which runs as a program', async t => {
+  const space = workspace(t);
+  space.write('entry.ts', `import { label } from './lib.js';
+    function main(): void { console.log('main', label()); }
+    if (import.meta.main) main();
+    export {};`);
+  space.write('lib.ts', 'export function label(): string { return String(import.meta.main); }');
+  success(space.compile());
+  const main = '#![deny(warnings)]\nmod generated;\nfn main() { generated::init(); }\n';
+  // As `node entry.ts` prints it: the entry is the main module, the one it imports is not.
+  assert.equal(success(runRustMain(space.read('generated.rs'), dependencies(space), main, space.root)), 'main false\n');
+});
 
 test('statements of every kind at the top level', t => loadMatches(t, {
   'entry.ts': `console.log('start');
@@ -317,3 +337,15 @@ test('module code that init() cannot reproduce fails conversion', t => rejects(t
     value = 'x';
     export function run(): string { return value; }`, /assign it first/u],
 ]));
+
+test('wasm32: module code runs in init() before the export', t => compareWasm(t, `
+const names: string[] = [];
+function register(name: string): number { names.push(name); return names.length; }
+const first = register('a' + (Date.now() > 0));
+console.log('loading', first, Math.random() < 1);
+export async function main(): Promise<string> {
+  register('b');
+  await Promise.resolve();
+  return names.join() + first;
+}
+`, 'main'));

@@ -1292,11 +1292,8 @@ function checkModuleSyntax(module, entry, fail, dynamicImport, asyncModule) {
       while (ts.isParenthesizedExpression(parent)) parent = parent.parent;
       const field = importMetaField(parent);
       if (field === 'resolve') fail(node, 'import.meta.resolve needs a direct call with a constant string or finite string union');
-      if (field === 'main' && entry) {
-        fail(node, 'import.meta.main in the entry module depends on how the program starts (true for `node entry.js`, false when another module imports it); it is compiled in the modules the entry imports, where it is false');
-      }
       if (!ts.isTypeOfExpression(parent) && !field) {
-        fail(node, 'import.meta is unsupported here: use url, dirname, filename, main (outside the entry module) or a direct resolve call');
+        fail(node, 'import.meta is unsupported here: use url, dirname, filename, main or a direct resolve call');
       }
     }
     if (!inFunction && (ts.isAwaitExpression(node) || ts.isForOfStatement(node) && node.awaitModifier)) {

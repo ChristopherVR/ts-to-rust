@@ -864,8 +864,6 @@ export function main(): string { return JSON.stringify(lib, null, gap()); }` }, 
     ['a runtime key selecting exports of different types', { ...lib, 'entry.ts': `import * as lib from './lib.js';
 export async function main(path: './lib.js', key: 'label' | 'count'): Promise<string> { const m = await import(path); return String(m[key]); }` },
     /must have matching types/u],
-    ['import.meta.main in the entry module', { 'entry.ts': 'export function main(): string { return String(import.meta.main); }' },
-      /import\.meta\.main in the entry module depends on how the program starts/u],
     ['a cycle reading a binding evaluated later', cycle('export const X = A0 + 1;'), /may not be initialized yet \(a TDZ ReferenceError/u],
     ['a cycle calling a function that reads a binding evaluated later', cycle('export const Y = helper();'), /reads A0 from a\.ts/u],
     ['a cycle extending a class evaluated later', cycle('export class C extends ABase {}'), /reads ABase from a\.ts/u],

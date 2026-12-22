@@ -2613,9 +2613,11 @@ export function createHost(ctx) {
       }
       name = node.text.slice(2);
     } else if (!name) return undefined;
-    // Only the module Node.js starts with is `main`, and that is never a module the entry
-    // module imports (src/modules.mjs rejects it in the entry module itself).
-    if (name === 'main') return { type: 'bool', ir: { kind: 'literal', type: 'bool', value: 'false' } };
+    // Only the module Node.js starts with is `main`: never a module the entry module imports,
+    // and the entry module itself when it is a script (see `scriptEntry` in src/load-init.mjs).
+    if (name === 'main') {
+      return { type: 'bool', ir: { kind: 'literal', type: 'bool', value: String(ctx.isMainModule(node.getSourceFile())) } };
+    }
     const value = moduleLocationValue(node.getSourceFile().fileName, name);
     return { type: 'text', ir: textLiteral(value) };
   }

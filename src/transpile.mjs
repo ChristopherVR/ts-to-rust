@@ -14,7 +14,7 @@ import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { createLoadEffects } from './load-effects.mjs';
-import { createLoadPlan, findLoadEffect, findLoadLeftover, literalInitializer, loadCode, LOAD, loadSetter } from './load-init.mjs';
+import { createLoadPlan, findLoadEffect, findLoadLeftover, literalInitializer, loadCode, LOAD, loadSetter, scriptEntry } from './load-init.mjs';
 import { findLoadWrites } from './load-writes.mjs';
 import { jsonHost } from './json-modules.mjs';
 import { findEarlyUses } from './early-uses.mjs';
@@ -879,6 +879,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     asyncClosure: (node, locals, type) => closureExpression(node, locals, type, true) });
   // Host APIs that are not ECMAScript (src/host.mjs).
   const host = createHost({ checker, fail, isDefaultLibrary, unionOf, definedOf, expression: (node, locals) => expression(node, locals),
+    isMainModule: file => file === source && scriptEntry(source, checker),
     // Whether an array expression names a local array that may have holes (src/holes.mjs).
     holeyArray: (node, locals) => holes.holeyInput(node, locals),
     // Whether values of a record type are shared (have identity), by its compiler type.
@@ -994,8 +995,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       && statement.moduleSpecifier && dependencies.get(statement.moduleSpecifier)).filter(Boolean);
     const commonjs = module => module.fileName.endsWith('.cts') || isCommonJsEntry(module, program.getCompilerOptions());
     load = createLoadPlan({ modules, order: runOrder(), imports, waiting: asyncStatements, commonjs, fail });
-    const entry = checker.getSymbolAtLocation(source);
-    if (entry && checker.getExportsOfModule(entry).some(element => canonical(element)?.flags & ts.SymbolFlags.Value)) {
+    if (!scriptEntry(source, checker)) {
       const left = findLoadLeftover({ modules, checker, effects: createLoadEffects({ checker, modules, canonical }) });
       if (left) {
         fail(left.node, `${left.what}: Node.js runs work the module code leaves pending after the code that imports the module, `
