@@ -2869,6 +2869,7 @@ impl<'m> Emitter<'m> {
                             }
                             | Expr::YieldFrom { .. }
                             | Expr::GenNext { .. }
+                            | Expr::GenTake { .. }
                             | Expr::GenResume { .. }
                             | Expr::OptionalChain { .. }
                     )
@@ -7934,6 +7935,7 @@ impl<'m> Emitter<'m> {
             | Expr::SetTimeout { .. } => unreachable!("promise expressions are rendered above"),
             Expr::Generator { .. }
             | Expr::GenNext { .. }
+            | Expr::GenTake { .. }
             | Expr::GenReturn { .. }
             | Expr::GenDrain { .. }
             | Expr::GenIterable { .. }

@@ -2428,6 +2428,12 @@ pub(crate) enum Expr {
     GenReturn {
         input: Box<Expr>,
     },
+    /// The first `count` values of an iterator, as an array (`const [a, b] = iterator`), then
+    /// `return()` unless it was done before them.
+    GenTake {
+        input: Box<Expr>,
+        count: usize,
+    },
     /// Every value an iterator has left, as an array (spread, `Array.from`).
     GenDrain {
         input: Box<Expr>,

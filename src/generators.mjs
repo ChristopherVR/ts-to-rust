@@ -628,7 +628,11 @@ export function createGeneratorLowering(ctx) {
     while (ts.isNonNullExpression(base) || ts.isAsExpression(base) || ts.isSatisfiesExpression(base)) base = ctx.stripParens(base.expression);
     if (ts.isPropertyAccessExpression(base) || ts.isElementAccessExpression(base)) {
       if (ctx.dataRoot(base)) return;
-      fail(node, `${what} keeps a copy of this value, which JavaScript would share with the field it is read from; pass a copy (for example [...x])`);
+      // As a shared handle the field's collection is the iterator's too, as in JavaScript.
+      const message = `${what} keeps a copy of this value, which JavaScript would share with the field it is read from; pass a copy (for example [...x])`;
+      const kind = ctx.shareableKind(type);
+      if (kind) ctx.failShared(node, kind, message);
+      fail(node, message);
     }
     if (!ts.isIdentifier(base)) return;
     const symbol = ctx.referenced(base);
@@ -892,6 +896,22 @@ export function createGeneratorLowering(ctx) {
   function iterate(value) {
     const parts = generatorParts(value.type);
     return parts ? { ...value, ir: { kind: 'geniterate', input: value.ir } } : value;
+  }
+
+  // `const [a, b] = iterator`: the values the pattern takes, as an array (every value, for a
+  // rest element); then the iterator's `return()`, unless it was done first. JavaScript runs a
+  // default between two steps, so a default that does anything is refused.
+  function takeValues(pattern, value) {
+    const parts = generatorParts(value.type);
+    for (const item of pattern.elements) {
+      if (!ts.isOmittedExpression(item) && item.initializer && !ctx.isPure(item.initializer)) {
+        fail(item.initializer, 'a default in a pattern bound to an iterator must not call or change anything (JavaScript evaluates it between the steps)');
+      }
+    }
+    const input = iterate(value).ir;
+    const rest = pattern.elements.some(item => !ts.isOmittedExpression(item) && item.dotDotDotToken);
+    return { type: `array<${parts.yields}>`, ir: rest ? { kind: 'gendrain', input }
+      : { kind: 'gentake', input, count: pattern.elements.length } };
   }
 
   // Generator expressions: `yield` used as a value, `iterator.next(value)`,
@@ -1532,7 +1552,7 @@ export function createGeneratorLowering(ctx) {
     ];
   }
 
-  return { stepShape, stepPattern, valueType, body, statement, expression, suspendsInside, fromArray, fromAsyncClass, reiterable, iterate, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
+  return { takeValues, stepShape, stepPattern, valueType, body, statement, expression, suspendsInside, fromArray, fromAsyncClass, reiterable, iterate, forOf, adapter, asyncReturn, asyncIterable, entries, objectIterator, forAwaitMethods, checkArguments, checkCaptures,
     isGenerator, resultOf, resolvedResult, containsIterator, paramsIterator, collectionInput,
     checkSuspendedLoop };
 }

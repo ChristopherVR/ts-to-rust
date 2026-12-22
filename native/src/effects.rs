@@ -730,6 +730,7 @@ impl<'a> Effects<'a> {
             Expr::GenNext { input }
             | Expr::GenReturn { input }
             | Expr::GenDrain { input }
+            | Expr::GenTake { input, .. }
             | Expr::GenIterate { input } => {
                 self.fatal = true;
                 self.throws = true;
@@ -1793,6 +1794,7 @@ pub(crate) fn is_generator_expression(expr: &Expr) -> bool {
         expr,
         Expr::Generator { .. }
             | Expr::GenNext { .. }
+            | Expr::GenTake { .. }
             | Expr::GenReturn { .. }
             | Expr::GenDrain { .. }
             | Expr::GenIterable { .. }

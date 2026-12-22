@@ -1372,7 +1372,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!type) fail(fn, 'unsupported generator function signature');
       return invokeIr({ type, ir: ownedFunction(closure, type, fn) }, args, call, locals);
     },
-    checker, fail, isDefaultLibrary, hasFn, elementOf, definedOf, optionalOf,
+    checker, fail, isDefaultLibrary, hasFn, elementOf, definedOf, optionalOf, isPure: node => isPure(node),
     shareableKind: type => shareableKind(type), failShared: (node, kind, message) => failShared(node, kind, message),
     sharedHandle: type => Boolean(sharedCollectionOf(definedOf(type) ?? type)),
     readsLive: loop => Boolean(liveLoops.get(loop)),
@@ -1478,7 +1478,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const taken = candidate => [...symbols.values(), ...locals.values()].some(other => other.name === candidate)
       || [...funcs.values()].some(other => other.name === candidate && usesFunction(other));
     let name = base;
-    for (let index = 1; taken(name); index++) name = `${base}_${index}`;
+    for (let index = 1; taken(name); index++) name = `${base}${base.endsWith('_') ? '' : '_'}${index}`;
     const binding = { name, ...value };
     locals.set(symbol, binding);
     if (value.type === DYN) dynamic.mark(symbol);
@@ -21080,6 +21080,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (tupleOf(expr.type)) return tuplePattern(pattern, expr, mutable, locals);
     if (elementOf(expr.type)) return arrayPattern({ name: pattern }, expr, mutable, locals);
     if (expr.type === 'match' && !mutable) return matchPattern(pattern, expr, locals);
+    if (generatorParts(expr.type)?.async === false) return arrayPattern({ name: pattern }, generators.takeValues(pattern, expr), mutable, locals);
     fail(pattern, 'array destructuring requires an array or tuple value');
   }
   // One target of a pattern: a name (a local of its checked type) or a nested pattern.
@@ -21772,6 +21773,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return arrayPattern(decl, expr, mutable, locals);
       }
       if (ts.isArrayBindingPattern(decl.name) && tupleOf(expr.type)) return tuplePattern(decl.name, expr, mutable, locals);
+      if (ts.isArrayBindingPattern(decl.name) && generatorParts(expr.type)?.async === false) return destructure(decl.name, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name) && expr.type === 'match' && !mutable) return matchPattern(decl.name, expr, locals);
       if (ts.isObjectBindingPattern(decl.name) && recordOf(expr.type) && !tupleOf(expr.type)) {
         return objectPattern(decl.name, expr, mutable, locals);

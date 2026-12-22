@@ -391,6 +391,20 @@ pub mod __tsr_gen {
                 .map(Step::into_option)
         }
 
+        /// The first `count` values (`const [a, b] = iterator`), then `return()` unless the
+        /// iterator was done before them.
+        pub fn take_first(&self, count: usize) -> Result<Vec<T>, Error> {
+            let mut values = Vec::new();
+            while values.len() < count {
+                match self.next()? {
+                    Some(value) => values.push(value),
+                    None => return Ok(values),
+                }
+            }
+            self.finish()?;
+            Ok(values)
+        }
+
         /// `next(value)`: the iterator result.
         pub fn step(&self, sent: N) -> Result<Step<T, R>, Error> {
             self.resume(Resume::Next(sent))
