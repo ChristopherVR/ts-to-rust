@@ -244,3 +244,25 @@ export function main(): string {
   return String(box.fs[0]!());
 }
 `, ['main']));
+
+test('defaulted function parameters that are kept', t => compareStrings(t, `
+const out: Array<() => string> = [];
+function keep(f: () => string = () => 'none'): void { out.push(f); }
+function noop(): string { return 'noop'; }
+class Button {
+  handler: () => string;
+  constructor(h: () => string = noop) { this.handler = h; }
+  click(cb: (s: string) => string = s => s + '!'): () => string { return () => cb(this.handler()); }
+}
+function format(n: number, f: (x: number) => number = Math.abs): () => number { return () => f(n); }
+export function main(): string {
+  out.length = 0;
+  let k = 2;
+  keep(() => 'k' + k);
+  keep();
+  k = 3;
+  const b = new Button(() => 'h' + k);
+  k = 4;
+  return [out[0]!(), out[1]!(), new Button().handler(), b.click()(), b.click(s => '<' + s)(), format(-2)(), format(-3, x => x * 2)()].join();
+}
+`, ['main']));

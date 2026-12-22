@@ -4705,7 +4705,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!type) fail(parameter, 'unsupported parameter type: ' + unsupportedType(declared));
       if (parameter.dotDotDotToken && (!elementOf(unshared(type)) || tupleOf(type))) fail(parameter, 'a rest parameter must be an array');
       if (hasFn(type) && !fnOf(definedOf(type) ?? type)) fail(parameter, 'function values inside parameter types are unsupported');
-      if (fnOf(definedOf(type) ?? type) && !parameter.initializer && parameterEscapes(parameter, implementation)) {
+      if (fnOf(definedOf(type) ?? type) && parameterEscapes(parameter, implementation)) {
         // A function parameter the body stores, returns or captures in a value: owned.
         type = toFunc(type);
         if (!type) fail(parameter, 'a stored function parameter needs an owned signature');
@@ -28811,7 +28811,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (fn.defaults[index]) {
         const type = definedOf(fn.params[index]);
         let value = fnOf(type) ? functionDefault(param.initializer, type, locals)
-          : coerce(expression(param.initializer, locals), type, param.initializer);
+          // A stored parameter defaulting to a Math function holds it in an owned value.
+          : funcOf(type) && mathReference(stripParens(param.initializer))
+            ? { kind: 'func', type, value: functionDefault(param.initializer, fnFromFunc(type), locals) }
+            : coerce(expression(param.initializer, locals), type, param.initializer);
         if (elementOf(type) && value?.kind === 'variable') value = { kind: 'arrayconcat', type, parts: [value] };
         const binding = bindLocal(param.name, { type, parameter: true }, locals);
         return { name: binding.name, type, default: value };
