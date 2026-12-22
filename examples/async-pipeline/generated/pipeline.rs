@@ -2733,13 +2733,22 @@ pub mod __tsr_async {
     /// `name: message` (ending with CRLF on Windows, as Node.js's does). In a test build
     /// (`cfg(test)`) it panics with that line instead, so a test harness reports it rather
     /// than exiting.
-    fn uncaught(error: &Error) -> ! {
+    fn uncaught(error: &Error) {
+        if ERROR_EVENTS
+            .get()
+            .is_some_and(|(uncaught, _)| uncaught(error, "uncaughtException"))
+        {
+            return;
+        }
         fatal(error.uncaught_line())
     }
 
     /// An unhandled rejection: Node.js's `UnhandledPromiseRejection` line for a reason that is
     /// not an Error (see `Error::rejection_line`), else the error's own line.
-    fn unhandled_rejection(error: &Error) -> ! {
+    fn unhandled_rejection(error: &Error) {
+        if ERROR_EVENTS.get().is_some_and(|(_, rejection)| rejection(error)) {
+            return;
+        }
         match error.rejection_line() {
             ::core::option::Option::Some(line) => fatal(line),
             ::core::option::Option::None => uncaught(error),
@@ -2758,6 +2767,31 @@ pub mod __tsr_async {
         pub ended: fn() -> bool,
     }
 
+    /// The listeners of a program's 'uncaughtException' and 'unhandledRejection': whether
+    /// one took the error, given its origin for the first.
+    type ErrorEvents = (fn(&Error, &str) -> bool, fn(&Error) -> bool);
+
+    static ERROR_EVENTS: ::std::sync::OnceLock<ErrorEvents> = ::std::sync::OnceLock::new();
+
+    pub fn listen_errors(uncaught: fn(&Error, &str) -> bool, rejection: fn(&Error) -> bool) {
+        ERROR_EVENTS.get_or_init(|| (uncaught, rejection));
+    }
+
+    /// What the module code threw, unless an 'uncaughtException' listener takes it, with the
+    /// origin Node.js gives it (an ES module's evaluation is a promise).
+    pub fn caught_load(result: Result<(), Error>, origin: &str) -> Result<(), Error> {
+        match result {
+            Err(error)
+                if ERROR_EVENTS
+                    .get()
+                    .is_some_and(|(uncaught, _)| uncaught(&error, origin)) =>
+            {
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
     static PROCESS_EVENTS: ::std::sync::OnceLock<ProcessEvents> = ::std::sync::OnceLock::new();
 
     pub fn listen_process(events: ProcessEvents) {
@@ -2766,7 +2800,7 @@ pub mod __tsr_async {
 
     /// An uncaught error of code the loop does not run (an 'exit' listener in `process.exit`).
     pub fn report_uncaught(error: &Error) -> ! {
-        uncaught(error)
+        fatal(error.uncaught_line())
     }
 
     fn fatal(line: ::std::string::String) -> ! {
@@ -4371,10 +4405,13 @@ pub mod __tsr_async {
                 uncaught(&error);
             }
             if with_loop(|state| state.microtasks.is_empty() && state.ticks.is_empty()) {
-                break;
+                // What an 'unhandledRejection' listener queues runs now, as in Node.js.
+                check_rejections();
+                if with_loop(|state| state.microtasks.is_empty() && state.ticks.is_empty()) {
+                    break;
+                }
             }
         }
-        check_rejections();
     }
 
     /// Ends the program if a promise rejected so far is still unhandled.
