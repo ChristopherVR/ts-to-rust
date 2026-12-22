@@ -258,6 +258,18 @@ test('top-level await on I/O and timers', t => loadMatches(t, {
     console.log('dependency');`,
 }, ['run', 'later']));
 
+test('a top-level rejection without an Error keeps its reason', async t => {
+  for (const [source, output] of [
+    ['await Promise.reject();', 'run: <undefined>\n'],
+    ["await Promise.reject('no name');", 'run: <no name>\n'],
+  ]) {
+    const space = workspace(t);
+    space.write('entry.ts', `${source} export function run(): string { return 'a'; }`);
+    success(space.compile());
+    assert.equal(success(runRust(space.read('generated.rs'), dependencies(space), ['run'], space.root)), output);
+  }
+});
+
 test('a rejected top-level await fails the import', async t => {
   const space = workspace(t);
   space.write('entry.ts', `console.log('x');

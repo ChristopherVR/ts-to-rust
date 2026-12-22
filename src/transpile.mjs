@@ -591,7 +591,8 @@ export function analyzeSource(source, program, project, options = {}) {
     return lowerToFixpoint(source, program, project, { ...options, state });
   } catch (error) {
     if (error === NEEDS_LOAD) return lowerToFixpoint(source, program, project, { ...options, runtimeLoad: true });
-    if (!state.loadCode) throw error;
+    // (An await that nothing settles stays unsettled when the program runs, too.)
+    if (!state.loadCode || /top-level await waits for something other than promise jobs/u.test(error.message)) throw error;
     original = error;
   }
   try {
