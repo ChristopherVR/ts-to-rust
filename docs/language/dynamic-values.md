@@ -109,7 +109,7 @@ Supported operations on a dynamic value:
 
 ## Static values in dynamic places
 
-A number, string, boolean, `undefined`, `null`, an optional or union of them, or an array of them becomes a dynamic value where one is expected (an `unknown` field, an element of an `unknown[]`, a property of a `Record<string, unknown>`). An array becomes a new dynamic array, so the static array must not be used afterwards (its last use, or a fresh array). Records do as [above](#records-as-dynamic-values); class instances fail at conversion: their methods and prototype would not carry over.
+A number, string, boolean, `undefined`, `null`, an optional or union of them, or an array of them becomes a dynamic value where one is expected (an `unknown` field, an element of an `unknown[]`, a property of a `Record<string, unknown>`). An array becomes a new dynamic array, so the static array must not be used afterwards (its last use, or a fresh array). Records do as [above](#records-as-dynamic-values); class instances fail at conversion, their methods and prototype not carrying over, except as arguments of [`unknown` parameters that test and read them as their classes](classes.md#supported).
 
 ## JSON
 
@@ -149,5 +149,5 @@ A replacer works on dynamic values (a static value becomes one first, as above).
 
 The dynamic lane models plain data. What it cannot reproduce exactly fails:
 
-- At conversion: calling other methods of a dynamic value (narrow it to a static type first), `instanceof` other than `Array`, methods, accessors and prototype setters (`__proto__: value`) in dynamic object literals, spreading statically typed iterables other than supported arrays and strings into dynamic arrays, class instances becoming dynamic values, a dynamic value passed or returned as a record, class or array type, and a destructured or defaulted reviver context parameter.
+- At conversion: calling other methods of a dynamic value (narrow it to a static type first), `instanceof` other than `Array` (and, of an [`unknown` parameter that only tests and reads class instances](classes.md#supported), the program's classes and `Error`), methods, accessors and prototype setters (`__proto__: value`) in dynamic object literals, spreading statically typed iterables other than supported arrays and strings into dynamic arrays, class instances becoming dynamic values, a dynamic value passed or returned as a record, class or array type, and a destructured or defaulted reviver context parameter.
 - At run time (panics, where JavaScript would keep going in a way not modelled): reading `__proto__` or what a function inherits from `Function.prototype` (`value.toString.call`), setting or deleting a property of a built-in function, calling a built-in function stored as an own property, an own `toString` or `hasOwnProperty` that is not a function when the call is not a chain of names, `this`, property and element reads and calls (V8 names the callee in its message), `map` over a hole when the result requires a static vector, an array longer than 2^26 elements, `for...of` over a dynamic value that is not an array, and a narrowed read of a value of another kind.
