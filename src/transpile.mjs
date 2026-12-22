@@ -11542,7 +11542,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // How JSON.stringify writes a value of the TypeScript type `type` (compiled as `irType`).
   // Records are entries of `jsonTable` (named by `ref`), so recursive types terminate.
   // A type parameter of generic code stands for the type it is instantiated with.
-  const substituted = type => type.flags & ts.TypeFlags.TypeParameter ? typeSources.get(typeSubst)?.get(type) ?? type : type;
+  const substituted = type => type && type.flags & ts.TypeFlags.TypeParameter ? typeSources.get(typeSubst)?.get(type) ?? type : type;
 
   function jsonShape(type, irType, node) {
     type = substituted(type);
