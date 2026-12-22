@@ -1570,7 +1570,7 @@ impl<'m> Emitter<'m> {
                         );
                     }
                     if param.default.is_some()
-                        && (param.ty.defined().is_some() || Scalar::optional(param.ty).is_none())
+                        && Scalar::optional(param.ty).is_none()
                     {
                         return invalid("a defaulted parameter has the defined type");
                     }
@@ -1723,6 +1723,10 @@ impl<'m> Emitter<'m> {
                                 }
                                 _ => false,
                             };
+                            // `= null` of a parameter that may be `null`.
+                            let empty = empty
+                                || parameter.ty.defined().is_some()
+                                    && value == "::core::option::Option::None";
                             defaults.push(if empty {
                                 format!(
                                     "let {emitted}: {} = {emitted}.unwrap_or_default();",

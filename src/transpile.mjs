@@ -11,6 +11,7 @@ import { instantiated, rewriteNamespaces } from './namespaces.mjs';
 import { fieldAccessorBindings, fieldAccessorFunctions, implementsAbstract } from './abstract-fields.mjs';
 import { createConstructorReads } from './constructor-reads.mjs';
 import { createUnknownInstances } from './unknown-instances.mjs';
+import { createClassSerialization } from './class-serialization.mjs';
 import { createEnums, enumDeclarations, enumLiteralType, isAmbientEnum, isConstEnum, isEnumSymbol } from './enums.mjs';
 import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
 import { findNamespaceParameters, findRuntimeNamespaces, namespaceTypeModules } from './namespace-values.mjs';
@@ -162,6 +163,9 @@ const definedOf = type => type === 'optionalnumber' ? 'f64' : type === 'optional
 const isHoleSlot = type => Boolean(type?.startsWith('optional<') && definedOf(definedOf(type)));
 // `T | null | undefined`: an optional of an optional in Rust (None is undefined, Some(None) null).
 const nullishOf = type => /^nullish<(.*)>$/u.exec(type ?? '')?.[1];
+// What the body of a function sees of a defaulted parameter passed as `type`: the value, or for a
+// parameter that may also be `null`, the value or `null`.
+const defaultedOf = type => nullishOf(type) !== undefined ? optionalOf(nullishOf(type)) : definedOf(type);
 const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
 // `union<f64;text>`: a union of `f64`, `bool`, `text` and `date`, or of the primitives and at
 // most one ordinary array, optionally alongside numeric typed arrays and Buffer.
@@ -1008,6 +1012,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     },
     definedOf: type => definedOf(type), interop: () => interopPackages.length > 0, fail,
     fresh: () => '__tsr_instance' + chainCount++ });
+  // JSON.stringify and Object.keys of class instances (src/class-serialization.mjs).
+  const serialization = createClassSerialization({ checker, classes: () => classList, classOf: type => classOf(type),
+    classByType: (type, node) => classOfType(type, node), ownFields: info => ownFields(info),
+    extendsClass: (info, ancestor) => extendsClass(info, ancestor), dispatch: (member, which) => dispatch(member, which),
+    recordFields: type => recordFields(type), recordOf: type => recordOf(type), elementOf, definedOf, nullishOf, DYN,
+    jsonShape: (type, irType, node) => jsonShape(type, irType, node),
+    emit: fn => emitted.push(fn), textLiteral: text => textLiteral(text), fail,
+    fresh: prefix => '__tsr_' + prefix + chainCount++ });
   // Methods of strings beyond the text operations (src/string-methods.mjs).
   const strings = createStringMethods({ ts, fail, textLiteral, expression: (node, locals) => expression(node, locals),
     stripAssertions: node => stripAssertions(node), isUndefined: node => isUndefined(node),
@@ -5117,11 +5129,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!type) fail(parameter, 'a stored function parameter needs an owned signature');
       }
       defaults.push(Boolean(parameter.initializer));
-      if (parameter.initializer) {
-        const external = definedOf(type) ? type : optionalOf(type);
-        if (!external || definedOf(type)) fail(parameter, 'a defaulted parameter must have a defined type');
-        return external;
-      }
+      if (parameter.initializer) return defaultedParameter(parameter, type, declared);
       return type;
     });
     const signature = checker.getSignatureFromDeclaration(implementation);
@@ -5198,6 +5206,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // call that does not keep it, or testing it (`if (f)`, `!f`, `typeof f`, `f === undefined`,
   // `f && ...`). Comparing it with another function needs its identity. A closure that
   // captures it and is not passed straight to a call uses it as a value too.
+  // The type a parameter with a default is passed as: missing (`undefined`) takes the default,
+  // and `null`, where its type has it, stays `null`.
+  function defaultedParameter(parameter, type, declared) {
+    if (nullishOf(type) !== undefined) return type;
+    const inner = definedOf(type);
+    if (inner === undefined) return optionalOf(type);
+    const parts = declared.isUnion() ? declared.types : [declared];
+    if (!parts.some(part => part.flags & ts.TypeFlags.Null)) return type;
+    if (/^(?:optional|union)</u.test(inner)) fail(parameter, 'a defaulted parameter must have a defined type');
+    return `nullish<${inner}>`;
+  }
+
   function parameterEscapes(parameter, implementation, visiting = new Set()) {
     if (visiting.has(parameter)) return false;
     visiting.add(parameter);
@@ -7278,7 +7298,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(replacer, 'JSON.stringify of a value holding a module namespace with a replacer function is unsupported: the function would receive the namespace object and its function exports; pass a key list instead');
       }
     }
-    const shape = jsonShape(checker.getTypeAtLocation(valueNode), value.type, valueNode);
+    const shape = copy ? { t: 'dyn' } : jsonShape(checker.getTypeAtLocation(valueNode), value.type, valueNode);
     if (shape.t === 'opt' && !shape.null) {
       fail(valueNode, 'JSON.stringify of a value that may be undefined returns undefined, not a string; test it first');
     }
@@ -10577,6 +10597,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && target.expression.text === 'Object' && builtin(target.expression) && args.length === 1
           && ['keys', 'values', 'entries', 'getOwnPropertySymbols'].includes(target.name.text)) {
         if (recordOf(args[0].type) && !tupleOf(args[0].type)) return enumerateRecord(node, target.name.text, args[0], locals);
+        const names = target.name.text !== 'getOwnPropertySymbols' && classOf(args[0].type)
+          && serialization.enumerate(target.name.text, args[0], node.arguments[0], target.name.text === 'keys' ? arrayOf('text')
+            : arrayOf(target.name.text === 'values' ? DYN : tupleFromFields([{ name: '_0', type: 'text' }, { name: '_1', type: DYN }])),
+            element => tupleOf(element)?.[1]?.type);
+        if (names) return names;
         if (target.name.text === 'getOwnPropertySymbols' && classOf(args[0].type)) {
           const info = classAtValue(node.arguments[0]);
           if (info) return classOwnSymbols(info, args[0], locals);
@@ -11149,8 +11174,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // again, as boxing an array moves it).
     const replacing = replacer && !isUndefined(replacer);
     if (holdsNamespaceShape(value.type)) return namespaceValueJson(node, valueNode, value, locals);
+    const copy = serialization.json(value, valueNode);
+    if (copy) {
+      if (replacing && (ts.isArrowFunction(stripParens(replacer)) || ts.isFunctionExpression(stripParens(replacer)))) {
+        fail(replacer, 'a JSON.stringify replacer function for class instances is unsupported (it would see a copy)');
+      }
+      value = copy;
+    }
     if (replacing) value = dynamic.box(value, valueNode);
-    const shape = jsonShape(checker.getTypeAtLocation(valueNode), value.type, valueNode);
+    const shape = copy ? { t: 'dyn' } : jsonShape(checker.getTypeAtLocation(valueNode), value.type, valueNode);
     if (shape.t === 'opt' && !shape.null) {
       fail(valueNode, 'JSON.stringify of a value that may be undefined returns undefined, not a string; test it first');
     }
@@ -29708,14 +29740,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             // A destructured constructor parameter: a hidden parameter, unpacked first.
             const name = '__tsr_param' + forOfEntries++;
             const defaulted = owner.ctorSignature.defaults[index];
-            const type = defaulted ? definedOf(owner.ctorSignature.params[index]) : owner.ctorSignature.params[index];
+            const type = defaulted ? defaultedOf(owner.ctorSignature.params[index]) : owner.ctorSignature.params[index];
             const value = defaulted ? coerce(expression(param.initializer, locals), type, param.initializer) : undefined;
             locals.set(Symbol(name), { name, type, mutable: false, parameter: true });
             unpackedCtor.push({ pattern: param.name, entry: { type, ir: { kind: 'variable', name } } });
             return value ? { name, type, default: value } : { name, type };
           }
           if (owner.ctorSignature.defaults[index]) {
-            const type = definedOf(owner.ctorSignature.params[index]);
+            const type = defaultedOf(owner.ctorSignature.params[index]);
             const value = coerce(expression(param.initializer, locals), type, param.initializer);
             const local = bindLocal(param.name, { type, parameter: true }, locals);
             bindParameterProperty(param, local, locals);
@@ -29811,7 +29843,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           let type = signature.params[index];
           let value = values[index];
           if (signature.defaults[index]) {
-            type = definedOf(type);
+            type = defaultedOf(type);
             // A missing argument is the default; one that cannot be `undefined` is itself.
             if (index >= args.length) value = coerce(expression(param.initializer, scope), type, param.initializer);
             else if (!mayBeEmpty(checker.getTypeAtLocation(argNodes[index]))) value = coerce(owned(args[index], argNodes[index]), type, argNodes[index]);
@@ -30735,7 +30767,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const params = implementation.parameters.map((param, index) => {
       if (!ts.isIdentifier(param.name)) {
         const name = '__tsr_param' + forOfEntries++;
-        const type = fn.defaults[index] ? definedOf(fn.params[index]) : fn.params[index];
+        const type = fn.defaults[index] ? defaultedOf(fn.params[index]) : fn.params[index];
         if (isCollection(type) && mutatedParams.get(implementation)?.has(index)) fail(param, 'a destructured parameter cannot be changed in place');
         const value = fn.defaults[index] ? coerce(expression(param.initializer, locals), type, param.initializer) : undefined;
         locals.set(Symbol(name), { name, type, mutable: false, parameter: true });
@@ -30743,7 +30775,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return value ? { name, type, default: value } : { name, type };
       }
       if (fn.defaults[index]) {
-        const type = definedOf(fn.params[index]);
+        const type = defaultedOf(fn.params[index]);
         let value = fnOf(type) ? functionDefault(param.initializer, type, locals)
           // A stored parameter defaulting to a Math function holds it in an owned value.
           : funcOf(type) && mathReference(stripParens(param.initializer))
