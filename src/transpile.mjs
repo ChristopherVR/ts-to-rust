@@ -1089,6 +1089,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return found;
   };
   const promises = createPromiseLowering({
+    sourceFiles: () => [...modules.keys()], isCollection: type => isCollection(type),
     classMembers,
     boxCopy: (value, type, node) => boxCopy(value, type, node), dynamicPrimitive: type => dynamic.unboxable(type),
     ownedType, notePrimitiveReason, optionalOf,
@@ -10846,7 +10847,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!holdsRecords(value.type)) return undefined;
     const shape = boxedShape(value.type, checker.getTypeAtLocation(node), node, table);
     if (elementOf(value.type)) value = owned(value, node);
-    else if (value.ir.kind === 'variable') movedRecord(bare, node, table);
+    else if (value.ir.kind === 'variable') {
+      if (!value.moved) movedRecord(bare, node, table);
+    }
     else if (!ts.isObjectLiteralExpression(bare) && !ts.isCallExpression(bare) && !ts.isNewExpression(bare)) {
       fail(node, 'a record read from another value cannot become a dynamically typed value (JavaScript would share the object); copy it into a new object literal');
     }

@@ -418,6 +418,7 @@ impl Emitter<'_> {
                 rejected,
                 view,
                 seen,
+                once,
             } => {
                 let input_ty = self.expression_type(input, scope)?;
                 let (Some(value), Some(result)) = (input_ty.promised(), ty.promised()) else {
@@ -433,7 +434,11 @@ impl Emitter<'_> {
                         ty: *ty,
                         rust: format!(
                             "{ASYNC}::Promise::{}({promise}, {map})",
-                            if *seen { "seen_as" } else { "adopting" }
+                            match (seen, once) {
+                                (true, true) => "seen_once_as",
+                                (true, false) => "seen_as",
+                                _ => "adopting",
+                            }
                         ),
                     });
                 }
