@@ -103,6 +103,33 @@ pub mod __tsr_object {
 
     pub struct Handle<T: Object>(Arc<Node<T>>);
 
+    ::std::thread_local! {
+        static JSON_OPEN: ::std::cell::RefCell<::std::vec::Vec<usize>> =
+            const { ::std::cell::RefCell::new(::std::vec::Vec::new()) };
+    }
+
+    /// An object `JSON.stringify` is writing: one met again closes a circular structure.
+    pub struct JsonOpen;
+
+    impl JsonOpen {
+        pub fn new(address: usize) -> Self {
+            JSON_OPEN.with(|open| {
+                assert!(
+                    !open.borrow().contains(&address),
+                    "TypeError: Converting circular structure to JSON"
+                );
+                open.borrow_mut().push(address);
+            });
+            Self
+        }
+    }
+
+    impl Drop for JsonOpen {
+        fn drop(&mut self) {
+            JSON_OPEN.with(|open| open.borrow_mut().pop());
+        }
+    }
+
     /// Passes an operand evaluated before a lock is taken into the read made under it.
     pub fn operand<A, R>(value: A, read: impl FnOnce(A) -> R) -> R {
         read(value)

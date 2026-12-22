@@ -25,6 +25,7 @@ import { createDynamic, DYN } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
 import { unionShape } from './json-shapes.mjs';
 import { collectionKeyType } from './collection-keys.mjs';
+import { recordCycle } from './json-records.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
 import { createCatchReach, DATA as DATA_REACHES, INSTANCE as INSTANCE_REACHES, PRIMITIVE as PRIMITIVE_REACHES } from './catch-reach.mjs';
@@ -10154,10 +10155,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const group = operation === 'Object.getOwnPropertySymbols' ? 'symbols' : 'names';
       const dynamic = order.length !== keys.length || group === 'names' && dynamicNames;
-      if (dynamic) trackRanks(shape.name, group, entry.node, operation);
+      if (dynamic || !entry.items && entry.mutableOrder) trackRanks(shape.name, group, entry.node, operation);
       shape.fields = [...indexed, ...(dynamic ? keys : order)].map(key => shape.fields.find(field => field.field === key));
       if (!entry.items) {
-        if (dynamic) for (const item of shape.fields) {
+        if (dynamic || entry.mutableOrder) for (const item of shape.fields) {
           if (index(item.field) === undefined) item.rank = presenceBit(shape.name, item.field);
         }
         continue;
@@ -10369,6 +10370,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (indexedRecords.has(jsonTable[part.id].name) && (part !== shape || !table)) {
           fail(node, 'boxing nested records with an open symbol index is unsupported');
         }
+        if (sharedRecords.has(jsonTable[part.id].name)) fail(node, 'an object whose fields change cannot become a dynamically typed value (JavaScript would share it)');
         boxedRecords.add(part.id);
         return jsonTable[part.id].fields.forEach(field => check(field.v));
       }
@@ -10595,12 +10597,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (mapOf(irType) || setOf(irType)) return { t: 'empty' };
     if (numericTyped(irType) || irType === 'bytes') return { t: 'typed' };
     const record = recordOf(irType);
-    if (record && !sharedRecordOf(irType)) {
+    const shared = record && sharedRecords.get(record);
+    if (record && !shared?.unionBase) {
       const key = record + '|' + checker.typeToString(defined);
       if (jsonRecords.has(key)) return { t: 'ref', id: jsonRecords.get(key).id };
       const entry = { id: jsonTable.length, shape: { t: 'record', name: record, fields: [] }, node };
       jsonTable.push(entry.shape);
       jsonRecords.set(key, entry);
+      if (shared) {
+        const held = type => type.replace(/class<([\w$]+)>/gu, (match, name) => sharedCollectionByName.get(name)?.items.type ?? match);
+        if (recordCycle(record, recordList, held)) entry.shape.cyclic = true;
+        // A property added later goes last, so optional fields need their positions.
+        entry.mutableOrder = recordFields(irType).length > 1
+          && recordFields(irType).some(field => checker.getPropertyOfType(defined, field.name)?.flags & ts.SymbolFlags.Optional);
+      }
       for (const field of recordFields(irType)) {
         if (symbolNames.has(field.name)) continue;
         // JSON.stringify leaves functions out.
@@ -10608,19 +10618,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (hasFn(field.type)) fail(node, `JSON.stringify of a record with the function field ${field.name} is unsupported`);
         const property = checker.getPropertyOfType(defined, field.name);
         if (!property && /^tsrOwn\d/u.test(field.name)) continue;
+        // A field of an object with identity is read by its member's name.
+        const ir = shared ? { ir: shared.members.get(field.name).ir } : {};
         if (!property || field.hidden) {
           const v = undeclaredShape(field, jsonShape, node) ?? unsupported('this record');
-          entry.shape.fields.push({ field: field.name, v });
+          entry.shape.fields.push({ field: field.name, v, ...ir });
           continue;
         }
         const propertyType = checker.getTypeOfSymbolAtLocation(property, node);
         let shape = jsonShape(propertyType, field.type, node);
         // A missing optional property is `undefined`, which JSON.stringify skips.
         if (shape.t === 'opt' && property.flags & ts.SymbolFlags.Optional) shape = { ...shape, null: false };
-        entry.shape.fields.push({ field: field.name, v: shape });
+        entry.shape.fields.push({ field: field.name, v: shape, ...ir });
       }
       return { t: 'ref', id: entry.id };
     }
+    // A shared collection is written from a copy of what its handle holds.
+    const held = sharedCollectionOf(irType);
+    if (held) return { t: 'shared', v: jsonShape(defined, held.items.type, node) };
     if (classOf(irType) || sharedRecordOf(irType)) unsupported('an object whose fields change (a class instance)');
     unsupported(irType);
   }

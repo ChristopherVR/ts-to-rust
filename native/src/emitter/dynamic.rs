@@ -804,6 +804,7 @@ impl Emitter<'_> {
         let Some(JsonShape::Record {
             name: record,
             fields: order,
+            ..
         }) = self.json_shapes.get(id)
         else {
             return invalid(format!("missing record shape {id}"));
