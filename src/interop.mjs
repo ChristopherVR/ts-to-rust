@@ -526,7 +526,8 @@ export function createInterop(names, env) {
       else if (rest.every(part => part.flags & F.BooleanLike)) inner = addType({ t: 'boolean' }, 'bool');
       else if (rest.every(isHandleType)) inner = handle(rest, node);
       else if (rest.length === 1) inner = describe(rest[0], node, where, callback);
-      else if (/^record</u.test(env.valueType(rest.length === parts.length ? type : checker.getUnionType(rest)) ?? '')) {
+      else if (/^record</u.test(env.valueType(rest.length === parts.length ? type : checker.getUnionType(rest)) ?? '')
+          && !env.looseRecord(env.valueType(rest.length === parts.length ? type : checker.getUnionType(rest)))) {
         // A union of records the program holds as one record (a discriminated union): its
         // fields, each optional where a member lacks it, are copied.
         inner = describeScalar(env.valueType(rest.length === parts.length ? type : checker.getUnionType(rest)), node, where);

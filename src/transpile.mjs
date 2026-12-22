@@ -858,6 +858,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     valueType: type => valueType(type), typeAt: node => typeAt(node), stripParens: node => stripParens(node),
     q: node => q(node), checkClosureArguments: (node, args, locals) => checkClosureArguments(node, args, locals),
     recordFields: name => recordList.find(record => record.name === name).fields,
+    looseRecord: type => looseUnionRecords.has(recordOf(type)),
     ownedFunction: (value, type, node) => ownedFunction(value, type, node),
     closure: (node, locals, type) => closureExpression(node, locals, type),
     asyncClosure: (node, locals, type) => closureExpression(node, locals, type, true) });
@@ -2104,6 +2105,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const unionOfMember = new Map();
   // The variants each union record was made of, by its name.
   const unionMembersOf = new Map();
+  // Those of a union no literal tells apart, which the interop boundary does not copy.
+  const looseUnionRecords = new Set();
   const anonymousMember = member => member.isIntersection()
     ? !member.aliasSymbol : !member.aliasSymbol && (!member.symbol || member.symbol.name === '__type');
   // `loose`: also a union no literal tells apart (`{ x } | { y }`), read with `'x' in value`.
@@ -2199,6 +2202,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     recordList.push({ name, fields: list });
     unionRecordNames.add(name);
     unionMembersOf.set(name, members);
+    if (!discriminant && !relativePart) looseUnionRecords.add(name);
     const result = 'record<' + name + '>';
     if (!open) {
       recordsByType.set(key, result);

@@ -59,3 +59,12 @@ test('mixed-kind logical operators of primitives match Node', t => compareString
 test('mixed-kind logical operators of objects match Node', t => compareStrings(t, OBJECTS, ['a', 'b', 'c']));
 test('a length or the array itself matches Node', t => compareStrings(t, LENGTH_OR_ARRAY, ['a']));
 test('objects are truthy as conditions', t => compareStrings(t, CONDITIONS, ['a']));
+
+// A byte array is an object: truthy, also when empty.
+const BYTES = `
+function f(b: Uint8Array): number { while (b) { break; } return b.length; }
+function g(b: Uint8Array): string { let n = 0; while (b && n < 2) n++; return \`\${n}\${!b}\${b ? 'y' : 'n'}\`; }
+export function a(): string { const b = new Uint8Array(0); return \`\${f(b)}\${g(b)}\${g(new Uint8Array(3))}\`; }
+`;
+
+test('byte arrays are truthy conditions', t => compareStrings(t, BYTES, ['a']));
