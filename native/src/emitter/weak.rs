@@ -54,6 +54,7 @@ impl Emitter<'_> {
         let arity = match op {
             // `new WeakMap([[k, v], ..])` and `new WeakSet([k, ..])`: the entries, flattened.
             WeakOp::New => 0..=usize::MAX,
+            WeakOp::NewFrom => 1..=1,
             WeakOp::NewRef
             | WeakOp::NewRegistry
             | WeakOp::Deref
@@ -70,7 +71,7 @@ impl Emitter<'_> {
         }
         // A constructor names the type it makes; a method reads its receiver's.
         let made = match op {
-            WeakOp::New | WeakOp::NewRef | WeakOp::NewRegistry => {
+            WeakOp::New | WeakOp::NewFrom | WeakOp::NewRef | WeakOp::NewRegistry => {
                 let Some(ty) = ty else {
                     return invalid("a weak constructor needs its type");
                 };
@@ -179,6 +180,35 @@ impl Emitter<'_> {
                     "let {collection} = <{ty}>::new(); {adds}{collection} }}"
                 ));
                 (ty, parts)
+            }
+            // `new WeakSet(array)` and `new WeakMap(pairs)`: each entry is added in order.
+            WeakOp::NewFrom => {
+                let ty = made.expect("a constructor's type");
+                let Some((kind @ ("weakmap" | "weakset"), _, _)) = ty.weak_parts() else {
+                    return invalid(format!("new needs a WeakMap or WeakSet type, got {ty}"));
+                };
+                let array = self.expression_type(&args[0], scope)?;
+                let Some(element) = array.element() else {
+                    return invalid("weak collection entries come in an array");
+                };
+                let values = if super::is_fresh(&args[0]) {
+                    self.expression(&args[0], scope)?.rust
+                } else {
+                    format!("{}.to_vec()", self.array_view(&args[0], scope)?)
+                };
+                let add = if kind == "weakmap" {
+                    let (_, key) = self.field(element, "_0")?;
+                    let (_, value) = self.field(element, "_1")?;
+                    format!("entries.set(&entry.{key}, entry.{value});")
+                } else {
+                    "entries.add(&entry);".to_owned()
+                };
+                (
+                    ty,
+                    format!(
+                        "{{ let entries = <{ty}>::new(); for entry in {values} {{ {add} }} entries }}"
+                    ),
+                )
             }
             WeakOp::NewRef => {
                 let ty = made.expect("a constructor's type");

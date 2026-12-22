@@ -37,6 +37,7 @@ import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { createDynamic, DYN } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
+import { createKeyedUpdates } from './keyed-updates.mjs';
 import { unionShape } from './json-shapes.mjs';
 import { collectionKeyType } from './collection-keys.mjs';
 import { recordCycle } from './json-records.mjs';
@@ -236,11 +237,19 @@ const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string, boolean or symbol keys.
 // Objects (`class<Root>`: class instances and the objects standing for classes) are keys by
 // identity.
-const mapOf = type => /^map<(f64|bool|text|symbol|module|date|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
-const setOf = type => /^set<(f64|bool|text|symbol|module|date|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
+const mapOf = type => /^map<(f64|bool|text|symbol|module|date|union<[\w;]+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
+const setOf = type => /^set<(f64|bool|text|symbol|module|date|union<[\w;]+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
 // A module namespace value (its module's number) compares by identity, as a key must.
 const collectionKeys = new Set(['f64', 'bool', 'text', 'symbol', 'module', 'date']);
-const isCollectionKey = key => collectionKeys.has(key) || /^class<[\w$]+>$/u.test(key ?? '') || Boolean(funcOf(key));
+// A union of numbers, strings and booleans, or one of them or such a union that may be
+// `undefined` or `null`: a key compared by value.
+const isValueKey = key => {
+  const primitive = member => ['f64', 'bool', 'text'].includes(member);
+  const union = type => Boolean(unionOf(type)?.every(primitive));
+  const defined = definedOf(key) ?? nullishOf(key);
+  return union(key) || Boolean(defined) && (primitive(definedOf(defined) ?? defined) || union(definedOf(defined) ?? defined));
+};
+const isCollectionKey = key => collectionKeys.has(key) || isValueKey(key) || /^class<[\w$]+>$/u.test(key ?? '') || Boolean(funcOf(key));
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
 // The weak collections and references, by their compiler type's name.
@@ -994,9 +1003,36 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     checkFieldWrite: (left, operands) => {
       const effects = { direct: new Set(), callees: new Set() };
       for (const operand of operands) scanEffects(operand, effects);
-      if (effects.callees.size || effects.direct.has(ALL_FIELDS)) fail(left, 'changes of an array field need operands that cannot replace the array');
+      // Code the operands run cannot replace a field the program never assigns again.
+      const field = ts.isElementAccessExpression(left) && stripParens(left.expression);
+      const member = field && ts.isPropertyAccessExpression(field) && memberAt(field, true);
+      if ((effects.callees.size || effects.direct.has(ALL_FIELDS))
+          && (!member || keyedUpdates.replaceable(member, field, operands))) {
+        fail(left, 'changes of an array field need operands that cannot replace the array');
+      }
     },
     comparator: (call, locals) => type => lowerCallback(call.arguments[0], locals, { element: type, result: 'f64', owner: 'sort' }) });
+  // Compound assignments and increments of dictionary entries and array field elements
+  // (src/keyed-updates.mjs).
+  const keyedUpdates = createKeyedUpdates({ checker, fail, q: node => q(node), stripParens: node => stripParens(node),
+    get assignment() { return assignment; }, get chainValues() { return chainValues; },
+    expression: (node, locals) => expression(node, locals), coerce: (value, target, node) => coerce(value, target, node),
+    owned: (value, node) => owned(value, node), toText: (value, node) => toText(value, node),
+    dictOf: type => dictOf(type), elementOf, definedOf, optionalOf, handleOf: type => handleOf(type),
+    isCollection: type => isCollection(type), isDynamic: node => dynamic.isDynamicNode(node),
+    receiverType: node => unshared(safeValueType(checker.getNonNullableType(typeAt(node)))),
+    symbolSignature: node => symbolSignature(checker.getNonNullableType(typeAt(node))),
+    handleAt: (node, locals) => sharedCollections.size ? handleAt(node, locals) : undefined,
+    definedReceiver: (object, node) => definedReceiver(object, node),
+    stateCollectionAt: node => stateCollectionAt(node), useData: binding => usedData.add(binding),
+    namedAccess: node => namedAccess(node), memberAt: (node, quiet) => memberAt(node, quiet),
+    ctorFieldLocal: (receiver, member) => ctorFieldLocal(receiver, member),
+    fieldTarget: (access, member, locals) => fieldTarget(access, member, locals),
+    insideCaughtBlock: node => insideCaughtBlock(node), isPure: node => isPure(node), sourceFiles: () => [...modules.keys()],
+    assignedIn: (symbol, node) => assignedIn(symbol, node),
+    dictRead: type => dictRead(type), optionalType: type => optionalOf(type),
+    runsNoCode: node => runsNoCode(node),
+    logicalCondition: (op, read, node) => logicalCondition(op, read, node), constantOf: ir => constantOf(ir) });
   const selectedMembers = new Map();
   const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups,
     importGroupReads, staticModules, asyncStatements, valueImports, position, runOrder } = discoverModules(source,
@@ -4703,7 +4739,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A Map or Set names its unsupported key or value rather than its first method.
     if (COLLECTIONS.has(defined.symbol?.name) && defined.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
       const [key, value] = checker.getTypeArguments(defined);
-      if (key && !isCollectionKey(valueType(key))) return `${name} (key ${typeName(key)}: only numbers, strings, booleans, symbols and class instances)`;
+      if (key && !isCollectionKey(valueType(key))) return `${name} (key ${typeName(key)}: only numbers, strings, booleans, symbols and class instances, and unions of numbers, strings and booleans)`;
       return value && !ownedType(value) ? `${name} (value ${unsupportedType(value, depth + 1)})` : name;
     }
     for (const property of checker.getPropertiesOfType(defined)) {
@@ -4769,6 +4805,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The type expected of the value `node` makes. Where an async function returns it or a `then`
   // callback does, TypeScript expects `T | PromiseLike<T>`: a literal without a `then` is a `T`.
   function valueContext(node) {
+    // `Object.keys({ a: 1 })`: the parameter is any `object`, so the literal keeps its own type.
+    const call = node.parent;
+    if (ts.isObjectLiteralExpression(node) && ts.isCallExpression(call) && call.arguments[0] === node
+        && ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === 'keys'
+        && ts.isIdentifier(call.expression.expression) && call.expression.expression.text === 'Object'
+        && builtin(call.expression.expression)) return undefined;
     const type = checker.getContextualType(node);
     if (!type?.isUnion()) return type;
     const like = type.types.filter(part => part.symbol?.name === 'PromiseLike'
@@ -7301,6 +7343,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (value?.type === DYN && dynamic.snapshot(node, locals)) return { type: arrayOf(DYN), ir: { kind: 'dyn', op: 'snapshot', args: [value.ir] } };
     if (value?.type === DYN) return dynamic.narrow(value, node);
     return readsCollection(node) ? readShared(value, node) : value;
+  }
+
+  // The type of `new Array(n).fill(v)`, which TypeScript gives `any[]`: where the place it goes
+  // names an array type (`const dp: number[] = ...`), that one.
+  function filledArrayType(node) {
+    const made = checker.getTypeAtLocation(node);
+    const element = checker.isArrayType(made) && checker.getTypeArguments(made)[0];
+    if (!element || !(element.flags & ts.TypeFlags.Any)) return made;
+    const wanted = checker.getContextualType(node);
+    const item = wanted && checker.isArrayType(wanted) && checker.getTypeArguments(wanted)[0];
+    return item && !(item.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) ? wanted : made;
   }
 
   // `const items: T[] = new Array(n);` followed at once by a loop that writes every element in
@@ -9956,7 +10009,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (ts.isNewExpression(made) && ts.isIdentifier(made.expression) && made.expression.text === 'Array'
             && builtin(made.expression) && made.arguments?.length === 1) {
           // `new Array(length).fill(value)`: every element is the same primitive value.
-          const type = unshared(valueType(checker.getTypeAtLocation(node)));
+          const type = unshared(valueType(filledArrayType(node)));
           const element = elementOf(type);
           if (!['f64', 'bool', 'text'].includes(element)) fail(node, 'new Array(n).fill(value) supports numbers, booleans and strings');
           const length = expression(made.arguments[0], locals);
@@ -11176,7 +11229,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { t: 'array', v: jsonShape(element, elementOf(irType), node) };
     }
     if (dictOf(irType)) {
-      const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String);
+      // (`Record<number, T>` has a numeric index: its keys are the same property names.)
+      const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String) ?? checker.getIndexTypeOfType(defined, ts.IndexKind.Number);
       if (!element) unsupported('this dictionary');
       return { t: 'dict', v: jsonShape(element, dictOf(irType), node) };
     }
@@ -15673,10 +15727,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // `new WeakMap([[key, value], ..])`, `new WeakSet([key, ..])`: an array literal, whose
         // entries are evaluated before any is added (as the iteration of the array does).
         const entries = args.length ? stripAssertions(args[0]) : undefined;
-        if (entries && !(ts.isArrayLiteralExpression(entries) && !entries.elements.some(ts.isSpreadElement))) {
-          fail(args[0], `new ${name}(entries) needs an array literal of ${kind === 'weakmap' ? '[key, value] pairs' : 'objects'}`);
-        }
         const [key, value] = kind === 'weakmap' ? split(inner) : [inner];
+        if (entries && !(ts.isArrayLiteralExpression(entries) && !entries.elements.some(ts.isSpreadElement))) {
+          // Entries built elsewhere (an array, a Set, a Map): each is added in iteration order.
+          const source = readShared(iterableArray(entries, locals), entries);
+          const element = elementOf(source.type);
+          const fields = element && tupleOf(element);
+          const taken = held => held === key || key === 'object' && Boolean(classOf(held) || recordOf(held) && !tupleOf(held));
+          const fits = key !== 'symbol' && key !== 'weakkey' && element
+            && (kind === 'weakset' ? taken(element) : fields?.length === 2 && taken(fields[0].type) && fields[1].type === value);
+          if (!fits) fail(entries, `new ${name}(entries) of ${source.type} needs ${kind === 'weakmap' ? '[object, value] tuples of its types' : 'its object type'}`);
+          return { type, ir: { kind: 'weakcall', op: 'newfrom', type, args: [source.ir], symbolcheck: false } };
+        }
         const lowered = (entries?.elements ?? []).flatMap(element => {
           if (kind === 'weakset') return [object(element, key)];
           const pair = stripAssertions(element);
@@ -21820,7 +21882,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const held = heldFieldUpdate(update, locals, statement);
     if (held) return held;
     const changed = holes.update(update, locals) ?? interop.update(update, locals) ?? symbolDictionaryUpdate(update, locals)
-      ?? symbolEntryCompound(update, locals, statement)
+      ?? symbolEntryCompound(update, locals, statement) ?? keyedUpdates.update(update, locals, statement)
       ?? sharedUpdate(update, locals) ?? classUpdate(update, locals)
       ?? stateUpdate(update, locals);
     if (changed) return changed;
@@ -27473,22 +27535,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(inner, member, locals), op: 'typedset',
           args: [index.ir, value.ir] } }];
       }
-      if (member && member.kind === 'field' && ['f64', 'bool', 'text'].includes(elementOf(member.type))
+      // (An array with holes is written by src/holes.mjs, so an optional element stays refused.)
+      const element = member && elementOf(member.type);
+      if (member && (member.kind === 'field' || member.kind === 'static') && element && !definedOf(element) && !hasFn(element)
           && !tupleOf(member.type)
           && ts.isElementAccessExpression(left) && update.operatorToken.kind === K.EqualsToken
           && !ctorFieldLocal(inner.expression, member)) {
         if (insideCaughtBlock(left)) fail(left, 'an array element write inside a try block with a catch clause is unsupported');
-        // The runtime locks the field after evaluating the operands. A call
-        // or a getter could have replaced the array in the meantime.
+        // The runtime locks the field after evaluating the operands. Code run by them could
+        // have replaced the array in the meantime, where the program ever assigns the field.
         const effects = { direct: new Set(), callees: new Set() };
         scanEffects(left.argumentExpression, effects);
         scanEffects(update.right, effects);
-        if (effects.callees.size || effects.direct.has(ALL_FIELDS)) {
+        if ((effects.callees.size || effects.direct.has(ALL_FIELDS))
+            && keyedUpdates.replaceable(member, inner, [left.argumentExpression, update.right])) {
           fail(left, 'array field writes need an index and value that cannot replace the array');
         }
         const index = expression(left.argumentExpression, locals);
         if (index.type !== 'f64') fail(left, 'array writes need a numeric index');
-        const value = coerce(owned(expression(update.right, locals), update.right), elementOf(member.type), update.right);
+        const value = coerce(owned(expression(update.right, locals), update.right), element, update.right);
         return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(inner, member, locals), op: 'setindex',
           args: [index.ir, value] } }];
       }

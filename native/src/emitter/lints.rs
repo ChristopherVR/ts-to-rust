@@ -70,6 +70,24 @@ fn shapes(item: &str) -> Vec<&'static str> {
     if item.contains("::NAN") {
         lints.push("invalid_nan_comparisons");
     }
+    // `if (x) {}`, and `return;` at the end of a branch.
+    if empty_branch(item) {
+        lints.extend(["clippy::needless_ifs", "clippy::needless_else"]);
+    }
+    if tail_return(item) {
+        lints.push("clippy::needless_return");
+    }
+    // `x > 0 && x > 1`, `x > 1 || x == 1`, `x > 0 && x < 0`.
+    if item
+        .lines()
+        .any(|line| (line.contains(" && ") || line.contains(" || ")) && repeated_comparison(line))
+    {
+        lints.extend([
+            "clippy::double_comparisons",
+            "clippy::redundant_comparisons",
+            "clippy::impossible_comparisons",
+        ]);
+    }
     let boolean = [
         "return true",
         "return false",
@@ -126,6 +144,90 @@ fn identical_branches(item: &str) -> bool {
             && item[before + 1..at]
                 .split_whitespace()
                 .eq(item[start + 1..after].split_whitespace())
+    })
+}
+
+/// Whether an `if` or `else` block is empty.
+fn empty_branch(item: &str) -> bool {
+    let lines: Vec<&str> = item.lines().map(str::trim).collect();
+    lines.windows(2).any(|pair| {
+        pair[0].ends_with('{')
+            && (pair[0].starts_with("if ") || pair[0].contains("else"))
+            && pair[1].starts_with('}')
+    })
+}
+
+/// Whether a `return;` has nothing but the ends of blocks, and `else` blocks, after it.
+fn tail_return(item: &str) -> bool {
+    let lines: Vec<&str> = item.lines().map(str::trim).collect();
+    lines.iter().enumerate().any(|(at, line)| {
+        if *line != "return;" {
+            return false;
+        }
+        // The depth inside an `else` block being skipped.
+        let mut skipped = 0_usize;
+        lines[at + 1..].iter().all(|line| {
+            if skipped > 0 {
+                skipped += line.matches('{').count();
+                skipped = skipped.saturating_sub(line.matches('}').count());
+                return true;
+            }
+            if line.starts_with("} else") {
+                skipped = 1;
+                return true;
+            }
+            line.is_empty() || *line == "}"
+        })
+    })
+}
+
+/// Whether two comparisons of a line are of one name, and make one another pointless: with the
+/// same operand on the right, or joined by `&&` with numbers that bound the same side or leave
+/// nothing between them.
+fn repeated_comparison(line: &str) -> bool {
+    let number = |text: &str| {
+        let digits = text.trim_end_matches("_f64").trim_end_matches("_i32");
+        digits.parse::<f64>().ok()
+    };
+    let mut seen: Vec<(&str, &str, &str)> = Vec::new();
+    for op in [" < ", " > ", " <= ", " >= ", " == "] {
+        for (at, _) in line.match_indices(op) {
+            let before = &line[..at];
+            let start = before
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                .map_or(0, |index| index + 1);
+            if start == at {
+                continue;
+            }
+            let rest = &line[at + op.len()..];
+            let right = rest.split([')', ' ']).next().unwrap_or(rest);
+            seen.push((&before[start..], op.trim(), right));
+        }
+    }
+    let joined = line.contains(" && ");
+    seen.iter().enumerate().any(|(index, (left, op, right))| {
+        seen[index + 1..]
+            .iter()
+            .any(|(other, other_op, other_right)| {
+                if other != left {
+                    return false;
+                }
+                if other_right == right {
+                    return true;
+                }
+                let (Some(a), Some(b)) = (number(right), number(other_right)) else {
+                    return false;
+                };
+                if !joined || *op == "==" || *other_op == "==" {
+                    return false;
+                }
+                let lower = |op: &str| op.starts_with('>');
+                if lower(op) == lower(other_op) {
+                    return true;
+                }
+                let (from, to) = if lower(op) { (a, b) } else { (b, a) };
+                from >= to
+            })
     })
 }
 

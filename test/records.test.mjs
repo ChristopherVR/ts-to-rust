@@ -255,3 +255,16 @@ test('records fail closed where object identity or sharing would be observable',
     assert.match(result.stderr, message, source);
   }
 });
+
+test('Object.keys, values and entries of an inline literal match JavaScript', async t => {
+  await compareStrings(t, `
+let calls = '';
+function tick(x: number): number { calls += x; return x; }
+export function literal(): string {
+  const keys = Object.keys({ b: 'x', a: 'y', 10: 'z', 2: 'w' });
+  const values = Object.values({ one: tick(1), two: tick(2) });
+  const entries = Object.entries({ k: tick(3), j: tick(4) });
+  return keys.join() + '|' + values.join() + '|' + JSON.stringify(entries) + '|' + Object.keys({ z: tick(5) }).length + calls;
+}
+`, ['literal']);
+});

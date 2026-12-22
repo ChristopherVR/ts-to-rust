@@ -1106,10 +1106,25 @@ impl Scalar {
 
     fn is_map_key(self) -> bool {
         matches!(self, Self::F64 | Self::Bool | Self::Text)
+            || self.is_value_key()
             || matches!(
                 self.def(),
                 Def::Symbol | Def::Class(_) | Def::Date | Def::Func(..)
             )
+    }
+
+    /// A union of numbers, strings and booleans, or one of them or such a union that may be
+    /// `undefined` or `null`: a key compared by value.
+    fn is_value_key(self) -> bool {
+        let primitive = |ty: Self| matches!(ty, Self::F64 | Self::Bool | Self::Text);
+        match self.def() {
+            Def::Union(members) => members.iter().all(|member| primitive(*member)),
+            Def::Optional(inner) => {
+                let inner = inner.defined().unwrap_or(inner);
+                primitive(inner) || matches!(inner.def(), Def::Union(_)) && inner.is_value_key()
+            }
+            _ => false,
+        }
     }
 
     /// A `Map` with keys compared using SameValueZero.
