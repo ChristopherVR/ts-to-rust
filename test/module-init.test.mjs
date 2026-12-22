@@ -97,7 +97,8 @@ test('classes, static fields and blocks, default and destructured constants run 
 test('a static block changing a module let', t => loadMatches(t, {
   'entry.ts': `let seen = 0;
     class A { static n = 0; static { seen++; A.n = 1; } }
-    export function run(): string { return A.n + ':' + seen; }`,
+    class B { static n = 0; static { seen++; B.n = seen; } }
+    export function run(): string { return [A.n, B.n, seen].join(':'); }`,
 }, ['run']));
 
 test('import.meta.main is false in an entry module with exports, which Rust imports', t => loadMatches(t, {
@@ -118,6 +119,15 @@ test('import.meta.main is true in an entry module without exports, which runs as
   // As `node entry.ts` prints it: the entry is the main module, the one it imports is not.
   assert.equal(success(runRustMain(space.read('generated.rs'), dependencies(space), main, space.root)), 'main false\n');
 });
+
+test('a cycle of objects made by a static block', t => loadMatches(t, {
+  'entry.ts': `class P {
+      next: P | undefined = undefined;
+      static root: P | undefined;
+      static { const p = new P(); p.next = p; P.root = p; }
+    }
+    export function run(): string { return String(P.root?.next === P.root) + String(P.root?.next?.next === P.root); }`,
+}, ['run', 'run']));
 
 test('statements of every kind at the top level', t => loadMatches(t, {
   'entry.ts': `console.log('start');
