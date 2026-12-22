@@ -34,7 +34,7 @@ Function types may end with a rest parameter (`type Join = (separator: string, .
 
 ## Destructured parameters
 
-A parameter may be an object or array pattern (`function area({ w, h = 1 }: Size)`, `([x, y]: Point) => ...`), with nested patterns and defaults, in module functions, arrows, closures, methods and constructors. The function takes the whole value as a hidden parameter and unpacks it at the start of the body, as JavaScript does after binding its arguments:
+A parameter may be an object or array pattern (`function area({ w, h = 1 }: Size)`, `([x, y]: Point) => ...`), with nested patterns and defaults, in module functions, arrows, closures, methods and constructors. An object pattern may read a class instance (its fields and getters are read in the pattern's order), as in declarations in functions and `for...of` heads. The function takes the whole value as a hidden parameter and unpacks it at the start of the body, as JavaScript does after binding its arguments:
 
 - a default (`{ size = 10 }`, `[a, b = 7]`) applies only when the value is `undefined` (not `null`), and is evaluated only then;
 - a nested pattern reads from the field or element (`{ inner: { x } }`, `{ tags: [head, ...rest] }`); a nested pattern of an array element that may be missing needs a default;
@@ -50,7 +50,8 @@ Object rest (`{ a, ...rest }`) is a new record of the other fields (a shallow co
 - A branded primitive (`number & { readonly [brand]: 'twips' }`, with no methods in the object part) is the primitive itself, and ambient `declare const` statements (such as a `unique symbol` brand key) are skipped: they have no run-time value.
 - `typeof` tests on such parameters, and conditions that fold to constants, remove dead branches.
 - An exported generic function whose type parameters all have defaults (`<F extends File = File>`) is exposed as its instance at the defaults. Other exported generic functions are not exposed.
-- An indexed access on a type parameter (`kind: F['kind']`) takes that property's type in the type the parameter stands for.
+- An indexed access on a type parameter (`kind: F['kind']`) takes that property's type in the type the parameter stands for. A key that is itself a type parameter (`get<T, K extends keyof T>(obj: T, key: K): T[K]`) gives one instance per literal key the calls pass, in which `obj[key]` is the property; a call whose key may name fields of different types fails. `Record<K, V>` in generic code is a dictionary when `K` stands for `string` or `number`.
+- A generic class's field over its parameters that has no type of its own, such as a typed event emitter's `{ [K in keyof T]?: ((value: T[K]) => void)[] }`, has the type each instance gives it (`Emitter<Events>`), and `this.listeners[name]` in a method instance for a literal `name` is that field.
 
 ## Function values
 
@@ -191,6 +192,6 @@ A local closure that changes a local read between its calls, or reads one change
 - A byte array as a cell. A record an owned closure changes is an [object with identity](records.md#records-whose-fields-change), and an array, `Map` or `Set` it changes is shared: the function and the closure hold one object.
 - Owned functions that need a borrowed callback to escape and owned closures that require a dynamically bound `this`.
 - Class field initializers that capture `this` before the object exists, other than a field holding an arrow function (`handle = () => this.name`, which is assigned as soon as the object exists; a later field initializer reading it, or code calling it before every field is assigned, fails).
-- `this` in borrowed closures other than arrows in methods, using the `arguments` object beyond its count, reading the count through arbitrary function values, and generic functions as values without a contextual function type, or of a type whose optional parameter the function requires.
+- `this` in borrowed closures other than arrows in methods, using the `arguments` object beyond its count, reading the count through arbitrary function values, and generic functions as values without a contextual function type (other than through a `const` naming one, see [generics](#generics-and-branded-types)), or of a type whose optional parameter the function requires.
 
 All of these fail at conversion. Async arrows and promise callbacks have their own capture rules; see [Async](async.md#captures).
