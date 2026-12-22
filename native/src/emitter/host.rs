@@ -7365,8 +7365,8 @@ impl Emitter<'_> {
                 return invalid("console.table takes data");
             };
             self.require_helpers(&["host_console_widths"]);
-            let columns = columns
-                .unwrap_or_else(|| String::from("None::<&[::std::vec::Vec<u16>]>"));
+            let columns =
+                columns.unwrap_or_else(|| String::from("None::<&[::std::vec::Vec<u16>]>"));
             return Ok((
                 Scalar::Void,
                 format!("self::{CONSOLE}::table(&{data}, {columns})"),

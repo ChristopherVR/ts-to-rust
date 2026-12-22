@@ -1983,7 +1983,10 @@ impl<'m> Emitter<'m> {
         };
         // The thrown object may be of any class of the hierarchy.
         let opaque = if self.data_reasons
-            && self.classes.values().any(|class| class.root == root && class.members)
+            && self
+                .classes
+                .values()
+                .any(|class| class.root == root && class.members)
         {
             ".opaque()"
         } else {
