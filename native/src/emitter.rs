@@ -11,6 +11,7 @@ mod inspect;
 mod integers;
 pub(crate) mod interop;
 mod json;
+mod keys;
 mod lints;
 mod locks;
 mod moves;
@@ -1063,6 +1064,8 @@ impl<'m> Emitter<'m> {
         if keyed_functions {
             emitter.output.borrow_mut().push_str(FUNC_KEY);
         }
+        let value_keys = keys::value_keys(&emitter.output.borrow());
+        emitter.output.borrow_mut().push_str(&value_keys);
         let uncaught_conflict = emitter.uses_global_name("__tsr_uncaught");
         let dict_helper = emitter.dict_helper;
         let enabled = emitter.helper_fragments.into_inner();

@@ -234,11 +234,19 @@ const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string, boolean or symbol keys.
 // Objects (`class<Root>`: class instances and the objects standing for classes) are keys by
 // identity.
-const mapOf = type => /^map<(f64|bool|text|symbol|module|date|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
-const setOf = type => /^set<(f64|bool|text|symbol|module|date|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
+const mapOf = type => /^map<(f64|bool|text|symbol|module|date|union<[\w;]+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
+const setOf = type => /^set<(f64|bool|text|symbol|module|date|union<[\w;]+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
 // A module namespace value (its module's number) compares by identity, as a key must.
 const collectionKeys = new Set(['f64', 'bool', 'text', 'symbol', 'module', 'date']);
-const isCollectionKey = key => collectionKeys.has(key) || /^class<[\w$]+>$/u.test(key ?? '') || Boolean(funcOf(key));
+// A union of numbers, strings and booleans, or one of them or such a union that may be
+// `undefined` or `null`: a key compared by value.
+const isValueKey = key => {
+  const primitive = member => ['f64', 'bool', 'text'].includes(member);
+  const union = type => Boolean(unionOf(type)?.every(primitive));
+  const defined = definedOf(key) ?? nullishOf(key);
+  return union(key) || Boolean(defined) && (primitive(definedOf(defined) ?? defined) || union(definedOf(defined) ?? defined));
+};
+const isCollectionKey = key => collectionKeys.has(key) || isValueKey(key) || /^class<[\w$]+>$/u.test(key ?? '') || Boolean(funcOf(key));
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
 // The weak collections and references, by their compiler type's name.
@@ -4633,7 +4641,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A Map or Set names its unsupported key or value rather than its first method.
     if (COLLECTIONS.has(defined.symbol?.name) && defined.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) {
       const [key, value] = checker.getTypeArguments(defined);
-      if (key && !isCollectionKey(valueType(key))) return `${name} (key ${typeName(key)}: only numbers, strings, booleans, symbols and class instances)`;
+      if (key && !isCollectionKey(valueType(key))) return `${name} (key ${typeName(key)}: only numbers, strings, booleans, symbols and class instances, and unions of numbers, strings and booleans)`;
       return value && !ownedType(value) ? `${name} (value ${unsupportedType(value, depth + 1)})` : name;
     }
     for (const property of checker.getPropertiesOfType(defined)) {
