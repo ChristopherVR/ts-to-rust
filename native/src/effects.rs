@@ -522,7 +522,7 @@ impl<'a> Effects<'a> {
                 | Stmt::BreakTo { .. }
                 | Stmt::ContinueTo { .. }
                 | Stmt::Declare { .. }
-                | Stmt::Unreachable => {}
+                | Stmt::Unreachable { .. } => {}
                 Stmt::Yield { value } => {
                     self.fatal = true;
                     self.throws = true;

@@ -7,6 +7,10 @@ import { consumerFiles, originalCalleeText, lowerPackages, originOf, packageHost
 import { domTypeEdits, domTypeNote, receiverAssertions, XMLDOM } from './dom-types.mjs';
 import { JsError } from './js-model.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
+import { instantiated, rewriteNamespaces } from './namespaces.mjs';
+import { fieldAccessorBindings, fieldAccessorFunctions, implementsAbstract } from './abstract-fields.mjs';
+import { createConstructorReads } from './constructor-reads.mjs';
+import { createEnums, enumDeclarations, enumLiteralType, isAmbientEnum, isConstEnum, isEnumSymbol } from './enums.mjs';
 import { discoverModules, linkConstantImports, namespaceAccessKey as constantAccessKey, namespaceBindingKey, typeOnlyStatement } from './modules.mjs';
 import { findNamespaceParameters, findRuntimeNamespaces, namespaceTypeModules } from './namespace-values.mjs';
 import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './host.mjs';
@@ -183,6 +187,10 @@ function splitTypes(inner) {
   return parts;
 }
 const callableHandle = type => ['date', 'regexp', 'host<buffer>'].includes(type) || Boolean(promisedOf(type));
+// Whether a value of `narrow` is stored in a slot of `wide` as one of its values.
+const holds = (wide, narrow) => Boolean(wide && narrow) && (nullishOf(wide) ? [nullishOf(wide), optionalOf(nullishOf(wide))].includes(narrow)
+  : definedOf(wide) ? definedOf(wide) === narrow || holds(definedOf(wide), narrow)
+    : Boolean(unionOf(wide)?.includes(narrow) || unionOf(narrow)?.every(member => unionOf(wide)?.includes(member))));
 const unionOf = type => {
   if (!type?.startsWith('union<') || !type.endsWith('>')) return undefined;
   const members = splitTypes(type.slice(6, -1));
@@ -525,6 +533,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     source = program.getSourceFile(input);
     const errors = errorsOf(program);
     if (errors.length) throw new Error(errors.map(formatDiagnostic).join('\n'));
+  }
+  // Namespaces with values are written as module-level declarations (src/namespaces.mjs).
+  const unwrapped = rewriteNamespaces(program, source, host, errorsOf, fail);
+  if (unwrapped) {
+    program = unwrapped;
+    source = program.getSourceFile(input);
   }
   // Decorated classes, `accessor` fields and mixins are written another way first (see
   // src/class-rewrite.mjs); the rewritten program must check too.
@@ -890,6 +904,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const keyed = () => units ? new UnitMap(units.key) : new Map();
   // A symbol or declaration by its identity in the unit that declares it.
   const identity = units ? units.key : item => item;
+  // TypeScript enums (src/enums.mjs). Computed members take what loading the modules computes.
+  const enums = createEnums({ checker, fail, evaluate: (module, name) => {
+    evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
+    return evaluateModules(module, name);
+  } });
+  // `constructor.name` and `constructor === C` of class instances (src/constructor-reads.mjs).
+  const constructorRead = createConstructorReads({ checker, typeAt: node => typeAt(node), classes: () => classList,
+    builtin: identifier => builtin(identifier), value: (node, locals) => expression(node, locals), nameOf: info => jsClassName(info),
+    targetOf: node => classBySymbol.get(targetSymbol(node))?.node, fresh: () => '__tsr_constructed' + chainCount++ });
   // Packages kept as JavaScript (--interop-package, src/interop.mjs).
   const interop = createInterop(interopPackages, { checker, fail, isDefaultLibrary,
     expression: (node, locals) => expression(node, locals), coerce: (value, target, node) => coerce(value, target, node),
@@ -1435,6 +1458,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             if (ts.isIdentifier(declaration.name)) names.add(declaration.name.text);
           }
         }
+        // (A const enum or a declared enum has no object to export: its members are inlined.)
+        if (ts.isEnumDeclaration(statement) && !isConstEnum(statement) && !isAmbientEnum(statement)) names.add(statement.name.text);
       }
     }
     return names;
@@ -2625,6 +2650,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function plainValueType(type) {
     const F = ts.TypeFlags;
     if (isErrorOptions(type)) return 'optional<error>';
+    // An enum member's type is its value's, and an enum object is a dictionary (src/enums.mjs).
+    const enumerated = enumLiteralType(type)
+      ?? enums.objectType(type, kinds => `dict<${kinds.length === 1 ? kinds[0] : unionType(kinds)}>`);
+    if (enumerated) return enumerated;
     // A namespace object is its module's number (see runtimeNamespace).
     const namespaces = !(type.flags & F.TypeParameter) && namespaceTypeModules(checker, modules, type);
     if (namespaces) {
@@ -2722,7 +2751,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (type.types.every(part => part.flags & F.Object)) return recordType(type);
       return undefined;
     }
-    if (type.flags & (F.Number | F.NumberLiteral) && !(type.flags & F.EnumLiteral)) return 'f64';
+    if (type.flags & (F.Number | F.NumberLiteral)) return 'f64';
     if (type.flags & (F.Boolean | F.BooleanLiteral)) return 'bool';
     // (A template literal type such as `${number}`, Intl.StringNumericLiteral's, is a string.)
     if (type.flags & (F.String | F.StringLiteral | F.TemplateLiteral)) return 'text';
@@ -3002,8 +3031,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // always has each required key, independently of that option.
   function presentRead(node, receiver, read) {
     const type = checker.getNonNullableType(typeAt(receiver));
-    if (checker.getIndexInfosOfType(type).length) {
-      if (!optionsAt(node).noUncheckedIndexedAccess) {
+    // (A key of an enum object may be no key of it: a cast of any string gives `keyof typeof E`.)
+    const enumObject = isEnumSymbol(type.symbol);
+    if (checker.getIndexInfosOfType(type).length || enumObject) {
+      if (!enumObject && !optionsAt(node).noUncheckedIndexedAccess) {
         // A declared symbol property keeps its required type even when
         // unchecked reads through the open index are not narrowed.
         const key = ts.isElementAccessExpression(node) && symbolField(stripParens(node.argumentExpression));
@@ -5058,7 +5089,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A method's `unknown` parameter (not compiled per use) takes dynamic values; so does an
       // `object` parameter given something other than an object with identity.
       let type = declared.flags & ts.TypeFlags.Any && unknownTypes[index] === DYN ? DYN
-        : declared.flags & ts.TypeFlags.Unknown ? unknownTypes[index] ?? DYN
+        // A `never` parameter (`assertNever(value: never)`) takes what its callers pass, which
+        // types cannot rule out (a cast, a number no member of an enum has).
+        : declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Never) ? unknownTypes[index] ?? DYN
         : objectParameter(declared) ? unknownTypes[index] ?? valueType(declared) : valueType(declared);
       if (!type) fail(parameter, 'unsupported parameter type: ' + unsupportedType(declared));
       if (parameter.dotDotDotToken && (!elementOf(unshared(type)) || tupleOf(type))) fail(parameter, 'a rest parameter must be an array');
@@ -5369,7 +5402,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // Generic functions, and functions with `unknown` parameters, are compiled once per
     // combination of types they are called with.
     const generic = Boolean(implementation.typeParameters?.length) || implementation.parameters
-      .some(parameter => checker.getTypeAtLocation(parameter).flags & ts.TypeFlags.Unknown
+      .some(parameter => checker.getTypeAtLocation(parameter).flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Never)
         || objectParameter(checker.getTypeAtLocation(parameter)));
     const signature = exported && module === source && runtimeNamespaceModules.length
       && checker.getSignatureFromDeclaration(implementation);
@@ -5523,6 +5556,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     };
     if (index(declared) && index(actual)) bindTypes(index(declared), index(actual), subst);
   }
+  // The type of `node`, or, where narrowing leaves `never`, the declared type of what it names:
+  // the value that reaches it has that representation.
+  function typeOfNever(node) {
+    const type = checker.getTypeAtLocation(node);
+    if (!(type.flags & ts.TypeFlags.Never)) return type;
+    const named = stripParens(node);
+    const symbol = ts.isIdentifier(named) ? checker.getSymbolAtLocation(named)
+      : ts.isPropertyAccessExpression(named) ? checker.getSymbolAtLocation(named.name) : undefined;
+    return symbol ? checker.getTypeOfSymbol(symbol) : type;
+  }
+
   function instantiate(fn, node) {
     const implementation = fn.declaration;
     const resolved = checker.getResolvedSignature(node);
@@ -5540,8 +5584,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     implementation.parameters.forEach((parameter, index) => {
       const declared = checker.getTypeAtLocation(parameter);
       const argument = node.arguments[index];
-      if (declared.flags & ts.TypeFlags.Unknown) {
+      if (declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Never)) {
         if (!argument) {
+          if (declared.flags & ts.TypeFlags.Never) fail(node, 'a never parameter needs an argument');
           unknownTypes[index] = DYN;
           return;
         }
@@ -5551,11 +5596,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return;
         }
         // A dynamic value TypeScript types as a record (a view) is passed as the dynamic value.
-        unknownTypes[index] = (dynamic.isDynamicNode(argument) ? DYN : undefined) ?? valueType(checker.getTypeAtLocation(argument));
+        unknownTypes[index] = (dynamic.isDynamicNode(argument) ? DYN : undefined) ?? valueType(typeOfNever(argument));
         // A record passed as `unknown` becomes a dynamic object (the function reads it as one).
         // (One that only serializes or prints it takes the record itself.)
         // (Not a literal, which is a dynamic value from the start, nor an array.)
-        if (holdsRecords(unknownTypes[index]) && !(recordOf(unknownTypes[index]) && !ts.isObjectLiteralExpression(stripParens(argument))
+        // (A `never` parameter keeps the record: nothing reads it as another type.)
+        if (holdsRecords(unknownTypes[index]) && !(declared.flags & ts.TypeFlags.Never) && !(recordOf(unknownTypes[index]) && !ts.isObjectLiteralExpression(stripParens(argument))
             && readOnlyUnknown.staticParameter(parameter))) unknownTypes[index] = DYN;
         if (!unknownTypes[index]) fail(argument, 'unsupported argument type: ' + typeName(checker.getTypeAtLocation(argument)));
         return;
@@ -5836,6 +5882,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && statement.declarationList.declarations.every(declaration => missingBuiltinBinding(declaration.name))) continue;
       if (ts.isImportDeclaration(statement) || ts.isExportAssignment(statement)
           || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
+      // A declared namespace, or one of types only, has no code.
+      if (ts.isModuleDeclaration(statement) && ts.isIdentifier(statement.name)
+          && (statement.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword) || !instantiated(statement))) continue;
       if (ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.Using) {
         // `using r = ...` at module level: JavaScript disposes it when the module finishes
         // loading. Like other top-level code it runs at compile time (src/const-eval.mjs), so the
@@ -6037,6 +6086,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       } else if (ts.isClassDeclaration(statement)) {
         // Declared above.
+      } else if (ts.isEnumDeclaration(statement)) {
+        // Declared below, with the enums declared inside functions.
+        ensureModifiers(statement, [K.ExportKeyword, K.DeclareKeyword, K.ConstKeyword]);
       } else if (ts.isFunctionDeclaration(statement) && statement.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword)) {
         // An ambient function has no run-time value (decorators are erased this way).
       } else if (ts.isFunctionDeclaration(statement) && !statement.body && overloadSignature(statement)) {
@@ -6067,6 +6119,44 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (exportedBinding && !symbols.has(exportedBinding) && !funcs.has(exportedBinding)) {
       fail(assignments[0], 'CommonJS export = does not resolve to a supported scalar binding');
+    }
+  }
+
+  // The objects of the program's enums are module data (those declared inside functions too:
+  // nothing changes an enum, so each call's object would be alike).
+  {
+    let nested = 0;
+    const exportedModule = checker.getSymbolAtLocation(source);
+    const entryExports = new Map((exportedModule ? checker.getExportsOfModule(exportedModule) : []).map(item => [item.name, canonical(item)]));
+    for (const [module, index] of modules) {
+      (function visit(node) {
+        if (ts.isEnumDeclaration(node) && !isConstEnum(node)) declareEnum(node, module, index);
+        ts.forEachChild(node, visit);
+      })(module);
+    }
+    function declareEnum(declaration, module, index) {
+      const symbol = checker.getSymbolAtLocation(declaration.name);
+      if (symbols.has(symbol) || enumDeclarations(symbol)[0] !== declaration) return;
+      const found = enums.info(symbol);
+      if (found.ambient) return;
+      const type = valueType(checker.getTypeOfSymbol(symbol));
+      const top = found.topLevel;
+      const name = moduleBindingName(declaration.name);
+      const irName = !top ? joinName('__tsr_enum' + nested++, name) : module === source ? name : joinName('__tsr_m' + index, name);
+      if (!top) checkLocalEnum(symbol, declaration);
+      // (Exported under another name, it is exported as an alias, below.)
+      symbols.set(symbol, { declaration, name: top ? name : irName, irName, module, exported: entryExports.get(name) === symbol,
+        data: true, type, enumObject: symbol });
+    }
+    // A local enum read before its declaration has run is a TypeError in Node.js.
+    function checkLocalEnum(symbol, declaration) {
+      (function visit(node) {
+        if (ts.isTypeNode(node)) return;
+        if (ts.isIdentifier(node) && node.pos < declaration.pos && canonical(checker.getSymbolAtLocation(node)) === symbol) {
+          fail(node, `enum ${symbol.name} is used before its declaration in this function; declare it first`);
+        }
+        ts.forEachChild(node, visit);
+      })(declaration.parent);
     }
   }
 
@@ -7354,8 +7444,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // A dynamically typed value is read as the static type TypeScript narrowed it to here.
+  // A constant member of an enum (`Color.Red`), its value (src/enums.mjs).
+  function enumMember(node) {
+    const read = enums.member(node);
+    if (!read) return undefined;
+    if (typeof read.value === 'string') return { type: 'text', ir: textUnits(read.value) };
+    return { type: 'f64', ir: numberIr('f64', Object.is(read.value, -0) ? '-0' : String(read.value)) };
+  }
+
   function expression(node, locals) {
     if (ts.isIdentifier(node) && isErrorOptions(checker.getTypeAtLocation(node))) errorOptions(node, locals);
+    const member_ = enumMember(node);
+    if (member_) return member_;
     const listed = namespaceKeys(node, locals);
     if (listed) return listed;
     if (ts.isCallExpression(node)) awaitedResult(node);
@@ -7368,7 +7468,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (selected) return node === member && readsCollection(node) ? readShared(selected, node) : selected;
     }
     if (ctorState && constructedName(node)) return { type: 'text', ir: textLiteral(className_(ctorState.info, node)) };
-    const special = caughtSpecial(node, locals);
+    const special = caughtSpecial(node, locals) ?? constructorRead(node, locals);
     if (special) return special;
     const instanceRead = caughtInstanceRead(node, locals);
     if (instanceRead) return instanceRead;
@@ -11378,6 +11478,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (dictOf(irType)) {
       // (`Record<number, T>` has a numeric index: its keys are the same property names.)
       const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String) ?? checker.getIndexTypeOfType(defined, ts.IndexKind.Number);
+      // An enum object's values are numbers and strings (src/enums.mjs).
+      if (!element && isEnumSymbol(defined.symbol)) return { t: 'dict', v: { t: unionOf(dictOf(irType)) ? 'union' : 'text' } };
       if (!element) unsupported('this dictionary');
       return { t: 'dict', v: jsonShape(element, dictOf(irType), node) };
     }
@@ -11499,6 +11601,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (dictOf(irType)) {
       const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String);
+      if (!element && isEnumSymbol(defined.symbol)) return { t: 'dict', v: { t: unionOf(dictOf(irType)) ? 'union' : 'text' } };
       if (!element) unsupported('this dictionary');
       return { t: 'dict', v: inspectShape(element, dictOf(irType), node) };
     }
@@ -21782,7 +21885,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // would only be unwrapped again.
       const narrowed = declared && definedOf(declared) === expr.type && ts.isIdentifier(decl.name)
         && (!mutable || !reassigned(decl.name));
-      let type = !narrowed && (decl.type || expr.type === 'undefined' || mutable && declared && definedOf(declared) === expr.type)
+      // `const unreached: never = value` (an exhaustiveness check) holds the value that reaches it.
+      let type = !narrowed && !(checker.getTypeAtLocation(decl.name).flags & ts.TypeFlags.Never)
+        && (decl.type || expr.type === 'undefined' || mutable && declared && definedOf(declared) === expr.type)
         ? declared : expr.type;
       // A function read from a dictionary already owns its captured state.
       if (hasFn(type) && toFunc(type) === expr.type) type = expr.type;
@@ -23060,12 +23165,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (!fallback && groups.length) {
       const type = checker.getTypeAtLocation(subject);
-      const values = (type.isUnion() ? type.types : [type]).map(part => part.isLiteral() ? part.value : undefined);
+      const parts = type.isUnion() ? type.types : [type];
+      const values = parts.map(part => part.isLiteral() ? part.value : undefined);
       const covered = new Set(groups.flatMap(group => group.tests).map(test => {
         const value = checker.getTypeAtLocation(test);
         return value.isLiteral() ? value.value : Symbol('unknown');
       }));
-      if (values.every(value => value !== undefined && covered.has(value))) fallback = groups.pop().body;
+      if (values.every(value => value !== undefined && covered.has(value))) {
+        // Cases covering a type need not cover its values: a cast lets in other strings and
+        // numbers, and any number is a numeric enum's. A value no case matches does nothing;
+        // where the function's end then has no value to return, reaching it panics.
+        // (TypeScript's booleans, `true | false`, are only ever booleans.)
+        if (returnsAtEnd(node) && result !== 'void' && !definedOf(result) && !nullishOf(result)) {
+          fallback = [{ kind: 'unreachable', message: 'no case of a switch matched: the value is outside its type,'
+            + ' and the function has no value to return (Node.js returns undefined)' }];
+          return finish(groups.reduceRight((no, group) => [{ kind: 'if', test: testIr(group.tests), yes: scoped(group.body), no }], fallback));
+        }
+      }
     }
     let chain = fallback ? scoped(fallback) : undefined;
     for (const group of groups.reverse()) {
@@ -23074,6 +23190,24 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       chain = [ir];
     }
     return finish(chain ?? []);
+  }
+
+  // Whether nothing follows `node` in its function: control leaving it reaches the end.
+  function returnsAtEnd(node) {
+    for (;;) {
+      const parent = node.parent;
+      if (ts.isFunctionLike(parent)) return true;
+      if (ts.isBlock(parent) || ts.isCaseClause(parent) || ts.isDefaultClause(parent)) {
+        if (parent.statements.at(-1) !== node) return false;
+        if (ts.isBlock(parent)) node = parent;
+        else if (parent.parent.clauses.at(-1) === parent) node = parent.parent.parent;
+        else return false;
+      } else if (ts.isCatchClause(node)) node = parent;
+      else if (ts.isIfStatement(parent) || ts.isLabeledStatement(parent) || ts.isTryStatement(parent) || ts.isCatchClause(parent)) {
+        // (A `finally` block runs on the way out, so what follows its statement decides too.)
+        node = parent;
+      } else return false;
+    }
   }
 
   // `try { } catch (e) { } finally { }`. The catch binding is not a general value: it supports
@@ -25267,6 +25401,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return [{ kind: 'while', test: test.ir, body: block(node.statement, true) }];
     }
     if (ts.isSwitchStatement(node)) return switchIr(node, locals, result, inLoop);
+    // The object of an enum declared here is module data (see `declareEnum`).
+    if (ts.isEnumDeclaration(node)) return [];
     if (ts.isFunctionDeclaration(node) && node.name && node.body) return [localClosure(node.name, node, locals)];
     if (ts.isTryStatement(node)) return [tryIr(node, locals, result, inLoop)];
     if (ts.isThrowStatement(node)) {
@@ -27119,7 +27255,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const previous = key && inheritedMember(info, key);
         let type = previous?.kind === 'field' && ownedType(checker.getTypeOfSymbol(checker.getSymbolAtLocation(member.name)));
         if (type && member.questionToken && !definedOf(type)) type = optionalOf(type);
-        if (!type || toFunc(type) !== previous.type) {
+        if (!type || toFunc(type) !== previous.type && !holds(previous.type, toFunc(type))) {
           fail(modifier, '`declare` fields are unsupported, other than one restating the type of an inherited field (a `declare` field defines no property)');
         }
       }
@@ -27189,14 +27325,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(member, 'overriding toString on an Error subclass is unsupported');
       }
       if (ts.isPropertyDeclaration(member) && isAbstract) {
-        // `abstract readonly kind: Kind`: an abstract getter, which each concrete subclass
-        // implements with `get kind()` (a subclass field of that name fails as a redeclaration).
+        // `abstract kind: Kind`: an abstract getter (and, unless `readonly`, setter), which each
+        // concrete subclass implements (src/abstract-fields.mjs).
         const readonly = member.modifiers?.some(modifier => modifier.kind === K.ReadonlyKeyword);
-        if (!readonly || isStatic || member.initializer || member.questionToken || ts.isPrivateIdentifier(name)) {
-          fail(member, 'abstract properties must be readonly, without initializer, and implemented by getters');
+        if (isStatic || member.initializer || member.questionToken || ts.isPrivateIdentifier(name)) {
+          fail(member, 'abstract properties must be required, not static and without initializer');
         }
         if (inheritedMember(info, key)) fail(member, 'redeclaring or overriding an inherited field is unsupported: ' + key);
-        const accessor = { kind: 'accessor', key, class: info, abstract: true, get: member };
+        const accessor = { kind: 'accessor', key, class: info, abstract: true, get: member, ...!readonly && { set: member } };
         info.members.set(key, accessor);
         info.methods.push(accessor);
         memberByDecl.set(member, accessor);
@@ -27222,14 +27358,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           continue;
         }
         const previous = inheritedMember(info, key);
-        if (previous) {
+        const abstracted = implementsAbstract(previous) && !ts.isPrivateIdentifier(name);
+        if (previous && !abstracted) {
           if (previous.kind === 'field' && previous.class === errorRoot && !ts.isPrivateIdentifier(name) && type === 'text') {
             // `name = 'MyError'`: Error's own field, set when this class's fields initialize.
             info.redeclared.push({ field: previous, decl: member });
             memberByDecl.set(member, previous);
             continue;
           }
-          if (previous.kind === 'field' && previous.class !== errorRoot && !ts.isPrivateIdentifier(name) && type === previous.type
+          // A narrower type (`override value: number` over `number | string`) is stored as the
+          // inherited field's; reads through this class narrow it, as TypeScript types them.
+          if (previous.kind === 'field' && previous.class !== errorRoot && !ts.isPrivateIdentifier(name)
+              && (type === previous.type || holds(previous.type, type))
               && member.initializer && !member.exclamationToken) {
             // `override kind = 'circle'`: the inherited property, given a new value when this class's
             // fields initialize (it keeps its place among the object's properties, as in JavaScript).
@@ -27240,7 +27380,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           fail(member, 'redeclaring or overriding an inherited field is unsupported: ' + key);
         }
         const field = { kind: 'field', key, ir: fieldIrName(info, key), type, class: info, decl: member,
-          initializer: member.initializer, definite: Boolean(member.exclamationToken) };
+          initializer: member.initializer, definite: Boolean(member.exclamationToken), ...abstracted && { base: previous } };
         info.fields.push(field);
         info.members.set(key, field);
         memberByDecl.set(member, field);
@@ -27300,7 +27440,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!modifiers.length) continue;
       if (!ts.isIdentifier(param.name)) fail(param, 'parameter properties must be plain names');
       const key = param.name.text;
-      if (info.members.has(key) || inheritedMember(info, key)) fail(param, 'redeclaring or overriding an inherited field is unsupported: ' + key);
+      const previous = inheritedMember(info, key);
+      if (info.members.has(key) || previous && !implementsAbstract(previous)) {
+        fail(param, 'redeclaring or overriding an inherited field is unsupported: ' + key);
+      }
       const symbols = checker.getSymbolsOfParameterPropertyDeclaration(param, key);
       const property = symbols.find(symbol => symbol.flags & ts.SymbolFlags.Property) ?? symbols[1];
       let type = property && ownedType(checker.getTypeOfSymbol(property));
@@ -27309,7 +27452,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       type = toFunc(type);
       if (!type || hasFn(type)) fail(param, 'a function-valued field needs an owned signature');
       if (type === 'bytes' || type === 'dataview') fail(param, 'fields holding a Uint8Array or DataView are unsupported');
-      const field = { kind: 'field', key, ir: fieldIrName(info, key), type, class: info, decl: param, paramProperty: param };
+      const field = { kind: 'field', key, ir: fieldIrName(info, key), type, class: info, decl: param, paramProperty: param,
+        ...previous && { base: previous } };
       info.fields.push(field);
       info.members.set(key, field);
       memberByDecl.set(param, field);
@@ -27392,9 +27536,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const decl = member[which];
         if (!decl) continue;
         // An abstract property reads like a getter of its type.
-        const signature = ts.isPropertyDeclaration(decl)
-          ? { params: [], defaults: [], optional: [], rest: false, result: ownedType(checker.getTypeAtLocation(decl)) }
-          : signatureOf(decl);
+        const declaredType = ts.isPropertyDeclaration(decl) && ownedType(checker.getTypeAtLocation(decl));
+        const signature = !ts.isPropertyDeclaration(decl) ? signatureOf(decl)
+          : which === 'get' ? { params: [], defaults: [], optional: [], rest: false, result: declaredType }
+            : { params: [declaredType], defaults: [false], optional: [false], rest: false, result: 'void' };
         if (!signature.result || ['bytes', 'dataview'].includes(signature.result) || hasFn(signature.result)) {
           fail(decl, 'unsupported field type: ' + unsupportedType(checker.getTypeAtLocation(decl)));
         }
@@ -27405,12 +27550,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // A getter may narrow the optional result of the getter it overrides (the dispatcher
         // wraps it).
         const narrows = which === 'get' && inherited
-          && ((definedOf(inherited.result) ?? nullishOf(inherited.result)) === signature.result
+          && (holds(inherited.result, signature.result) || (definedOf(inherited.result) ?? nullishOf(inherited.result)) === signature.result
             || nullishOf(inherited.result) && optionalOf(nullishOf(inherited.result)) === signature.result);
         if (inherited && !narrows && JSON.stringify([inherited.params, inherited.result]) !== JSON.stringify([signature.params, signature.result])) {
           fail(decl, 'an overriding accessor must keep the type of the accessor it overrides');
         }
       }
+    }
+    for (const field of info.fields) {
+      if (!field.base) continue;
+      const prefixed = which => memberFnName(joinName(`${prefix}_${which}`, snake(field.key)));
+      fieldAccessorBindings(field, thisType, prefixed, fail);
     }
   }
 
@@ -27673,14 +27823,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       let link = own;
       while (link && link !== member) link = link.base;
       if (!link) continue;
-      if (which === 'method' ? own.decl?.body : own[which]?.body) found.push(own);
+      if (which === 'method' ? own.decl?.body : own[which]?.body || own.kind === 'field') found.push(own);
     }
     return found.sort((a, b) => b.class.depth - a.class.depth);
   }
 
   function implementationOf(member, which) {
     if (which === 'method') return member.decl.body ? member.binding : undefined;
-    return member[which]?.body ? member[which + 'Binding'] : undefined;
+    return member[which]?.body || member.kind === 'field' ? member[which + 'Binding'] : undefined;
   }
 
   // The function a call of `member` goes to: its implementation when nothing overrides it,
@@ -27710,7 +27860,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (fn.result !== binding.result && nullishOf(binding.result) === fn.result) return { kind: 'some', value: { kind: 'some', value: ir } };
       // `T | null` into `T | null | undefined`: null stays null.
       if (fn.result !== binding.result && nullishOf(binding.result) && optionalOf(nullishOf(binding.result)) === fn.result) return { kind: 'some', value: ir };
-      return fn.result !== binding.result && definedOf(binding.result) === fn.result ? { kind: 'some', value: ir } : ir;
+      if (fn.result !== binding.result && definedOf(binding.result) === fn.result) return { kind: 'some', value: ir };
+      // A getter of a member of the property's union.
+      return fn.result !== binding.result && holds(binding.result, fn.result)
+        ? coerce({ type: fn.result, ir }, binding.result, implementation?.declaration) : ir;
     };
     const leave = fn => binding.result === 'void'
       ? [{ kind: 'expr', value: call(fn) }, { kind: 'return', value: { kind: 'void' } }]
@@ -30109,7 +30262,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // An initializer creating objects (`static registry = new Registry()`) runs as the class is
         // defined, while the modules load: the field holds what it leaves (see `materialize`).
         for (const item of [...usedData]) if (!before.has(item)) usedData.delete(item);
-        if (ts.isPrivateIdentifier(field.decl.name) || !containsClassConstructor(initializer)) throw error;
+        // (`static ZERO = Money.of(0)` or `= makeZero()` likewise makes its object then.)
+        const calls = node => ts.isCallExpression(node) && ts.isFunctionLike(checker.getResolvedSignature(node)?.declaration ?? node)
+          && modules.has(checker.getResolvedSignature(node).declaration?.getSourceFile()) || Boolean(ts.forEachChild(node, child => calls(child) || undefined));
+        if (ts.isPrivateIdentifier(field.decl.name) || error.shareKind || !containsClassConstructor(initializer) && !calls(initializer)) throw error;
         evaluateModules ??= createModuleEvaluator(program, checker, source, new Set(modules.keys()));
         const result = evaluateModules(field.class.node.getSourceFile(), `${field.class.tsName}.${field.key}`);
         value = !result.error && materialize(result.value, field.type, field.decl);
@@ -30121,6 +30277,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   function emitClass(info) {
     if (!info.abstract) emitConstructor(info);
+    for (const field of info.fields) if (field.base) emitted.push(...fieldAccessorFunctions(field, coerce));
     for (const member of info.methods) {
       const bindings = member.kind === 'method' ? [member.decl.body && member.binding]
         : [member.get?.body && member.getBinding, member.set?.body && member.setBinding];
@@ -30730,7 +30887,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (exposed.has(name) || !valueNames.has(name)) continue;
       const actual = canonical(element);
       if (!actual || !(actual.flags & ts.SymbolFlags.Value)) continue;
-      if (classBySymbol.has(actual)) continue;
+      // A const enum or a declared enum has no object: its members are inlined where read.
+      if (classBySymbol.has(actual) || isEnumSymbol(actual) && !symbols.has(actual)) continue;
       if (!NAME.test(name) || RESERVED.has(name) || name.startsWith('__tsr_m')) {
         fail(source, 'export identifier cannot be emitted as Rust: ' + name);
       }
@@ -30771,6 +30929,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // A data constant's value: lowered from its initializer, or else, when it is plain data, the
   // value Node computes for it when the modules load (see src/const-eval.mjs).
   function dataValue(binding) {
+    if (binding.enumObject) {
+      // (A dictionary the program shares is a handle holding it.)
+      const type = sharedCollectionOf(binding.type)?.sharedCollection ?? binding.type;
+      const item = dictOf(type);
+      const entries = enums.entries(binding.enumObject, binding.declaration.name).map(([key, value]) => ({
+        key: Array.from({ length: key.length }, (_, i) => key.charCodeAt(i)),
+        value: coerce(typeof value === 'string' ? { type: 'text', ir: textUnits(value) }
+          : { type: 'f64', ir: numberIr('f64', Object.is(value, -0) ? '-0' : String(value)) }, item, binding.declaration.name) }));
+      return coerce({ type, ir: { kind: 'dictliteral', type, entries } }, binding.type, binding.declaration.name);
+    }
     const initializer = binding.declaration.initializer;
     if (binding.decoder) {
       const { encoding, fatal, ignoreBOM } = binding.decoder;
@@ -31130,6 +31298,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const value = dataValue(binding);
       if (binding.exported) exposed.add(binding.irName);
       emitted.push({ kind: 'constant', name: binding.irName, type: binding.type, exported: Boolean(binding.exported), value });
+    }
+  }
+  // Members of an enum are compiled as constants: nothing may change the object.
+  for (const binding of emittedData) {
+    if (binding.enumObject && !aliasesOf().constant(binding.enumObject)) {
+      fail(binding.declaration.name, `changing the object of enum ${binding.enumObject.name} (through a cast or a wider type), or comparing it by identity, is unsupported`);
     }
   }
   checkEarlyUses();

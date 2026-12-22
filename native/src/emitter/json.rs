@@ -49,7 +49,10 @@ impl Emitter<'_> {
         let (binding, ty) = match self.place(value, scope)? {
             Some((place, ty))
                 if borrowed
-                    && (ty.record_name().is_some() || ty.element().is_some() || ty.is_class()) =>
+                    && (ty.record_name().is_some()
+                        || ty.element().is_some()
+                        || ty.is_class()
+                        || ty == Scalar::Text) =>
             {
                 (
                     format!("let __tsr_json_0: &{} = {place};", Self::json_view(ty)),

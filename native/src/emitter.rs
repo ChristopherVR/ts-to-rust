@@ -2224,7 +2224,7 @@ impl<'m> Emitter<'m> {
                     self.line(depth, &tail);
                 }
             }
-            Stmt::Unreachable => self.line(depth, UNREACHABLE),
+            Stmt::Unreachable { message } => self.unreachable(depth, message.as_deref()),
             Stmt::Expr {
                 value: Expr::Diverge { .. },
             } => self.statements(
@@ -2326,6 +2326,11 @@ impl<'m> Emitter<'m> {
         output.push_str(&"    ".repeat(depth));
         output.push_str(text);
         output.push('\n');
+    }
+
+    fn unreachable(&self, depth: usize, message: Option<&str>) {
+        let message = message.unwrap_or(UNREACHABLE);
+        self.line(depth, &format!("::core::unreachable!({message:?})"));
     }
 
     fn statement(
@@ -3658,7 +3663,7 @@ impl<'m> Emitter<'m> {
                     ),
                 );
             }
-            Stmt::Unreachable => self.line(depth, UNREACHABLE),
+            Stmt::Unreachable { message } => self.unreachable(depth, message.as_deref()),
             Stmt::BreakTo { label } => {
                 let statement = self.labeled_jump(label, true)?;
                 self.line(depth, &statement);
@@ -5779,7 +5784,11 @@ impl<'m> Emitter<'m> {
             lines.push(format!("let __tsr_live_{label} = {handle};"));
             lines.join(" ")
         } else if let Some(name) = &owner
-            && is_fresh(input)
+            && (is_fresh(input)
+                // A computed value (an element of a field's array of arrays) is a temporary.
+                || !matches!(input, Expr::Variable { .. })
+                    && self.place(input, scope)?.is_none()
+                    && self.selected_data(input, scope)?.is_none())
         {
             let source = self.expression(input, scope)?.rust;
             let values = format!("__tsr_values_{label}");
@@ -7322,11 +7331,21 @@ impl<'m> Emitter<'m> {
                 let Some(variant) = union_type.union_variant(ty) else {
                     return invalid(format!("{ty} is not a member of {union_type}"));
                 };
+                // (A block as the scrutinee is bound first, as Clippy asks.)
+                let (before, scrutinee, after) = if subject.starts_with('{') {
+                    (
+                        format!("{{ let __tsr_member = {subject}; "),
+                        "__tsr_member".to_owned(),
+                        " }",
+                    )
+                } else {
+                    (String::new(), subject.clone(), "")
+                };
                 (
                     // A namespace member is its module's number, as a lone namespace value.
                     if ty.is_module() { Scalar::F64 } else { ty },
                     format!(
-                        "match {subject} {{ {union}::{variant}(value) => {}, _ => ::core::panic!(\"value is not {}\") }}",
+                        "{before}match {scrutinee} {{ {union}::{variant}(value) => {}, _ => ::core::panic!(\"value is not {}\") }}{after}",
                         take("value", ty),
                         match ty {
                             Scalar::F64 => "a number",
@@ -12705,7 +12724,7 @@ fn decided_comparisons(left: &Expr, right: &Expr, constants: &HashMap<&str, f64>
 
 const UNWRAP_MESSAGE: &str = "\"value is not undefined\"";
 
-const UNREACHABLE: &str = "::core::unreachable!(\"abstract method without an implementation\")";
+const UNREACHABLE: &str = "abstract method without an implementation";
 
 /// Whether the first of `rest` to use the local `name` sets it whole (`name = value`, at the top
 /// of the list, with a value that does not read it): then the value `name` held before is never
@@ -13627,7 +13646,10 @@ fn fallen_off(result: Scalar) -> &'static str {
 fn returns_in_tail(body: &[Stmt]) -> bool {
     match body.last() {
         Some(
-            Stmt::Return { .. } | Stmt::Throw { .. } | Stmt::Rethrow { .. } | Stmt::Unreachable,
+            Stmt::Return { .. }
+            | Stmt::Throw { .. }
+            | Stmt::Rethrow { .. }
+            | Stmt::Unreachable { .. },
         ) => true,
         // A call that never returns (the block diverges).
         Some(Stmt::Expr {

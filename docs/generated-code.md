@@ -30,6 +30,8 @@ Exported functions get a snake_case Rust name, and a `pub use` re-export under t
 |---|---|
 | `number`, `boolean` | `f64`, `bool` |
 | `string` | `Vec<u16>` (UTF-16; build one with `"text".encode_utf16().collect()`, read one with `String::from_utf16_lossy`) |
+| An [enum](language/enums.md) type | `f64`, `Vec<u16>`, or the union enum of both |
+| An exported enum | a `pub static` dictionary of its object: members by name, numbers by value |
 | `readonly T[]` parameter | `&[T]` |
 | `T[]` result | `Vec<T>` |
 | `Uint8Array` parameter | `&[u8]` (or `&mut Vec<u8>` when the function writes into it) |

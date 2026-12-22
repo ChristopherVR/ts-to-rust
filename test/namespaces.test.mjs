@@ -1,0 +1,77 @@
+// TypeScript `namespace` blocks with values: a program that reads their members behaves as one
+// declaring them where the block stands.
+import test from 'node:test';
+import { compareStrings, rejects } from './support/compare.mjs';
+
+test('namespace members: values, functions, state, classes, enums, types and nesting', async t => {
+  await compareStrings(t, `
+namespace Shapes {
+  export interface Point { x: number; y: number }
+  export const origin: Point = { x: 0, y: 0 };
+  let counter = 0;
+  export let last = '';
+  export function next(): number { counter++; last = 'n' + counter; return counter; }
+  export class Circle { constructor(public r: number) {} area(): number { return 3 * this.r * this.r; } }
+  export enum Kind { A, B }
+  export namespace Inner { export const depth = 2; export function twice(): number { return depth * next(); } }
+}
+namespace Units.Length { export const cm = 0.01; }
+namespace Types { export interface P { x: number } export type Q = P; }
+declare namespace Ambient { interface T { n: number } }
+const log: string[] = [];
+log.push('before');
+namespace Setup { log.push('in'); export const table: number[] = []; for (let i = 0; i < 3; i++) table.push(i * i); }
+log.push('after');
+export function members(): string {
+  const p: Shapes.Point = { x: 1, y: Shapes.origin.y };
+  const c: Shapes.Circle = new Shapes.Circle(2);
+  Shapes.next(); Shapes.next();
+  const k: Shapes.Kind = Shapes.Kind.B;
+  return \`\${p.x}\${p.y} \${c.area()} \${Shapes.last} \${k} \${Shapes.Kind[k]} \${Shapes.Inner.twice()} \${Shapes.Inner.depth} \${Units.Length.cm * 5}\`;
+}
+export function types(): string { const p: Types.Q = { x: 1 }; const t: Ambient.T = { n: 2 }; return String(p.x + t.n); }
+export function order(): string { return log.join() + Setup.table.join(); }
+`, ['members', 'types', 'order']);
+});
+
+test('a namespace merged with an enum, a function or a class adds members to it', async t => {
+  await compareStrings(t, `
+enum Color { Red, Green }
+namespace Color { export function parse(s: string): Color { return s === 'r' ? Color.Red : Color.Green; } }
+function greet(name: string): string { return 'hi ' + name + greet.suffix; }
+namespace greet { export const suffix = '!'; }
+class Box { constructor(public w: number) {} }
+namespace Box { export const unit = new Box(1); export function of(w: number): Box { return new Box(w); } }
+export function run(): string { return \`\${Color.parse('r')} \${Color.parse('g')} \${greet('a')} \${Box.unit.w + Box.of(3).w}\`; }
+`, ['run']);
+});
+
+test('namespaces are exported and imported across modules', async t => {
+  await compareStrings(t, `
+import { Geo, Fmt } from './geo';
+import * as lib from './geo';
+import { Geo as G2 } from './barrel';
+export { Fmt };
+export namespace Api {
+  export function run(): string { return Fmt.money(Geo.twice(Geo.unit)) + lib.Geo.Deep.d + lib.Fmt.money(1) + G2.unit.x; }
+  export const version = 3;
+}
+export function run(): string { const p: Geo.P = { x: 5 }; const q: lib.Geo.P = p; return Api.run() + Api.version + Geo.twice(q); }
+`, ['run'], { 'geo.ts': `
+export namespace Geo {
+  export interface P { x: number }
+  export const unit: P = { x: 1 };
+  export function twice(p: P): number { return p.x * 2; }
+  export namespace Deep { export const d = 4; }
+}
+export namespace Fmt { export function money(n: number): string { return '$' + n.toFixed(2); } }
+`, 'barrel.ts': "export * from './geo';\n" });
+});
+
+test('uses of a namespace that would see its object, or see it too early, are refused', async t => {
+  await rejects(t, [
+    ['the object as a value', 'namespace N { export const a = 1; }\nexport function f(): string { return Object.keys(N).join(); }', /using the namespace N as a value is unsupported/u],
+    ['a merged function as a value', 'function g(): void {}\nnamespace g { export const a = 1; }\nexport function f(): string { const h = g; return String(h.a); }', /g is declared with a namespace too/u],
+    ['a load-time use before the block', 'const early = use();\nfunction use(): number { return N.a(); }\nnamespace N { export function a(): number { return 1; } }\nexport function f(): string { return String(early); }', /reaches namespace N before its block has run/u],
+  ]);
+});

@@ -366,7 +366,7 @@ impl Emitter<'_> {
             | Stmt::Continue
             | Stmt::BreakTo { .. }
             | Stmt::ContinueTo { .. }
-            | Stmt::Unreachable
+            | Stmt::Unreachable { .. }
             | Stmt::Expr {
                 value: Expr::Diverge { .. },
             } => true,
