@@ -101,7 +101,10 @@ impl Emitter<'_> {
         }
         body.push_str("out.push(123); ");
         for property in &class.fields {
-            let (ty, rust, _) = self.class_field(root, &property.field)?;
+            let (ty, read) = match &property.getter {
+                Some(getter) => self.json_getter(getter)?,
+                None => self.json_field(root, &property.field, &property.v)?,
+            };
             let mut units = Vec::new();
             json_quote_units(&property.key, &mut units);
             units.push(58);
@@ -112,17 +115,6 @@ impl Emitter<'_> {
                     property.key
                 ));
             }
-            let mut base = ty;
-            while let Some(inner) = base.defined() {
-                base = inner;
-            }
-            let copied =
-                matches!(base, Scalar::F64 | Scalar::Bool) || matches!(property.v, JsonShape::Null);
-            let read = if copied {
-                format!("__tsr_json_0.with(|o| *o.ref_{rust}())")
-            } else {
-                format!("__tsr_json_0.with(|o| o.ref_{rust}().clone())")
-            };
             body.push_str(&format!(
                 "{{ let __tsr_json_1: &{} = &{read}; ",
                 Self::json_view(ty)
@@ -132,5 +124,35 @@ impl Emitter<'_> {
         }
         body.push_str("out.push(125); ");
         Ok(body)
+    }
+
+    /// A field's type and the expression reading it from the object being written.
+    fn json_field(&self, root: &str, field: &str, shape: &JsonShape) -> Result<(Scalar, String)> {
+        let (ty, rust, _) = self.class_field(root, field)?;
+        let mut base = ty;
+        while let Some(inner) = base.defined() {
+            base = inner;
+        }
+        let copied = matches!(base, Scalar::F64 | Scalar::Bool) || matches!(shape, JsonShape::Null);
+        let read = if copied {
+            format!("__tsr_json_0.with(|o| *o.ref_{rust}())")
+        } else {
+            format!("__tsr_json_0.with(|o| o.ref_{rust}().clone())")
+        };
+        Ok((ty, read))
+    }
+
+    /// A getter's result type and the call reading it.
+    fn json_getter(&self, getter: &str) -> Result<(Scalar, String)> {
+        let Some(Global::Function { result, .. }) = self.globals.get(getter) else {
+            return invalid(format!("missing getter {getter}"));
+        };
+        if self.fallible.contains(getter) {
+            return invalid("JSON.stringify of an object whose getter can throw is unsupported");
+        }
+        let Some(emitted) = self.emitted_globals.get(getter) else {
+            return invalid(format!("missing getter {getter}"));
+        };
+        Ok((*result, format!("self::{emitted}(__tsr_json_0)")))
     }
 }

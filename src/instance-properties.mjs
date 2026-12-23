@@ -7,6 +7,7 @@
 // (native/src/emitter/json_instance.rs).
 import ts from 'typescript';
 import { isErrorHierarchy, toJsonWrites } from './instance-writes.mjs';
+import { fieldRead, isLiteralClass, literalFields } from './literal-properties.mjs';
 
 export function createInstanceProperties(ctx) {
   const { checker, fail } = ctx;
@@ -38,6 +39,7 @@ export function createInstanceProperties(ctx) {
 
   // The own string-keyed properties of an object of exactly the class `info`.
   function ownProperties(info, node) {
+    if (isLiteralClass(info)) return literalFields(info, ctx.ownFields(info));
     const fields = isErrorHierarchy(info, ctx.errorRoot()) ? ctx.errorOwnFields(info, node, false, false) : ctx.ownFields(info);
     // A redeclared field (`override x = 2`) keeps the position its base gave it.
     const seen = new Set();
@@ -129,7 +131,7 @@ export function createInstanceProperties(ctx) {
           let shape = ctx.jsonShape(declared, field.type, node);
           // A missing optional property is `undefined`, which JSON.stringify skips.
           if (shape.t === 'opt' && field.decl?.questionToken) shape = { ...shape, null: false };
-          fields.push({ field: field.ir, key: field.key, v: shape });
+          fields.push({ field: field.ir ?? '', key: field.key, v: shape, ...field.getter ? { getter: field.getter } : {} });
         }
         entry.shape.classes.push({ class: info.name, label, fields });
       }
@@ -170,6 +172,8 @@ export function createInstanceProperties(ctx) {
           : ctx.tupleFromFields([{ name: '_0', type: 'text' }, { name: '_1', type: value }]);
         type = ctx.arrayOf(element);
       }
+      const absent = all.find(field => field.absent);
+      if (absent) fail(node, `${operation} of an object whose property ${absent.key} is ${absent.absent} is unsupported`);
       const copied = all.find(field => ctx.isCollection(field.type) || functionValued(field.type));
       if (copied) fail(node, `${operation} of an object with the field ${copied.key} of type ${copied.type} is unsupported (JavaScript would share it)`);
     }
@@ -177,13 +181,13 @@ export function createInstanceProperties(ctx) {
     const listed = fields => ({ kind: 'arrayliteral', type, items: fields.map(field => {
       const key = ctx.textLiteral(field.key);
       if (method === 'keys') return key;
-      const read = { kind: 'load', target: { kind: 'field', object, field: field.ir } };
+      const read = fieldRead(field, object);
       const item = ctx.coerce({ type: field.type, ir: read }, value, node);
       if (method === 'values') return item;
       return ctx.tupleOf(element) ? { kind: 'recordliteral', type: element, fields: [key, item] }
         : { kind: 'arrayliteral', type: element, items: [key, item] };
     }) });
-    const same = (a, b) => a.length === b.length && a.every((field, i) => field.key === b[i].key && field.ir === b[i].ir);
+    const same = (a, b) => a.length === b.length && a.every((field, i) => field.key === b[i].key && field.ir === b[i].ir && field.getter === b[i].getter);
     let ir = listed(classes.at(-1)?.fields ?? []);
     for (let index = classes.length - 2; index >= 0; index--) {
       if (classes.slice(index + 1).every(item => same(item.fields, classes[index].fields))) continue;
@@ -225,7 +229,7 @@ export function createInstanceProperties(ctx) {
   function spreadFields(node, irType) {
     const concrete = hierarchyOf(ctx.classOf(irType), node, 'spreading');
     const lists = concrete.map(info => ownProperties(info, node));
-    const same = (a, b) => a.length === b.length && a.every((field, i) => field.key === b[i].key && field.ir === b[i].ir);
+    const same = (a, b) => a.length === b.length && a.every((field, i) => field.key === b[i].key && field.ir === b[i].ir && field.getter === b[i].getter);
     if (!lists.length || lists.some(list => !same(list, lists[0]))) {
       fail(node, 'spreading an object of a class hierarchy whose classes have different fields is unsupported');
     }

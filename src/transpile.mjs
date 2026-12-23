@@ -41,6 +41,8 @@ import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
 import { rewriteIntlOptions } from './intl-options-inline.mjs';
 import { rewriteConsoleAliases } from './console-aliases.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
+import { rewriteLiteralClasses } from './literal-classes.mjs';
+import { fieldRead, inspectedProperty, isLiteralClass, literalProperties } from './literal-properties.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
 import { createDictLogical } from './dict-logical.mjs';
 import { rewriteStaticThis } from './static-this.mjs';
@@ -558,6 +560,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const unwrapped = rewriteNamespaces(program, source, host, errorsOf, fail, classNames);
   if (unwrapped) {
     program = unwrapped;
+    source = program.getSourceFile(input);
+  }
+  // Object literals with getters and setters are written as classes (src/literal-classes.mjs).
+  const literals = rewriteLiteralClasses(program, source, host, errorsOf);
+  if (literals) {
+    program = literals;
     source = program.getSourceFile(input);
   }
   // An interface with data members or generic methods passed class instances is their union
@@ -9356,7 +9364,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               }
               const held = definedOf(own.type) ?? own.type;
               if (isCollection(held)) failShared(spread, shareableKind(held), 'spreading a class instance shares its collections');
-              const read = { type: own.type, ir: { kind: 'load', target: { kind: 'field', object: input.ir, field: own.ir } } };
+              if (own.absent) fail(spread, `spreading an object whose property ${own.key} is ${own.absent} is unsupported`);
+              const read = { type: own.type, ir: fieldRead(own, input.ir) };
               assign(field.name, { ir: coerce(read, field.type, spread), pure: true, origin: written(read) }, property);
             }
             continue;
@@ -12146,7 +12155,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (info.abstract) continue;
         const label = inspectedClassName(info);
         if (!label) unsupported('an object of an anonymous class');
-        const fields = ownFields(info).map(field => {
+        let fields = ownFields(info).map(field => {
           if (hasFn(field.type) || /^func</u.test(field.type)) unsupported(`an object with the function field ${field.key}`);
           const symbol = field.decl && (ts.isParameter(field.decl)
             ? checker.getSymbolsOfParameterPropertyDeclaration(field.decl, field.key).find(item => item.flags & ts.SymbolFlags.Property)
@@ -12173,7 +12182,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
           for (const member of current.members.values()) if (member.kind !== 'accessor') keys.add(member.key);
         }
-        entry.shape.classes.push({ class: info.name, label, fields, ...accessors.length ? { accessors } : {} });
+        // An object literal's class (src/literal-classes.mjs) shows as the literal did: a plain
+        // object with every property its own.
+        const literal = isLiteralClass(info);
+        if (literal) {
+          const data = new Map(fields.map(field => [field.key ?? field.field, field]));
+          fields = literalProperties(info).map(({ key, kind }) => kind === 'field' ? data.get(key) : inspectedProperty(key, kind));
+          accessors.length = 0;
+        }
+        entry.shape.classes.push({ class: info.name, label, fields, ...accessors.length ? { accessors } : {}, ...literal ? { literal } : {} });
       }
       return { t: 'ref', id: entry.id };
     }
@@ -12242,6 +12259,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
       if (table.t === 'class') {
+        // An object literal's class: `%j` would not call its getters, and `%o` shows more of a
+        // function than its name.
+        const computed = table.classes.filter(item => item.literal).flatMap(item => item.fields).map(item => item.text ?? '');
+        if (computed.some(text => text.startsWith('[Getter'))) found.json ??= 'an object with getters';
+        if (computed.some(text => /^\[(?:Async)?Function/u.test(text))) found.hidden ??= 'an object with methods';
         const { conversions, classValue } = [...inspectClasses.values()].find(entry => entry.id === current.id);
         // A class converts to its source text (`%s` of it, `%d` of an array holding it), and
         // `%o` (showHidden) lists its `length`, `name` and `prototype`.
@@ -24665,6 +24687,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The name JavaScript gives a class: its own name, else the binding's; a class the rewrite
   // declared for an anonymous class (a mixin applied in a module-level const) has ''.
   function jsClassName(info) {
+    if (isLiteralClass(info)) return 'Object';
     const declared = info.node && classNames?.get(`${info.node.getSourceFile().fileName}\0${info.tsName}`);
     if (declared !== undefined) return declared;
     return info.node?.name?.text ?? info.tsName;

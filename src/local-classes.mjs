@@ -162,7 +162,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       if (printed) classNames.set(`\0print\0${item.name}`, printed);
       if (!item.needsEnv) continue;
       item.envClass = fresh(`${item.binding.text}_env`);
-      item.envVar = fresh(`__tsr_${item.binding.text}_env`);
+      item.envVar = fresh(`__tsr_${item.binding.text.replace(/^_+/u, '')}_env`);
       item.envOf = fresh('__tsr_env_of');
       // The environment's fields: captured variables, then the environments of local classes used.
       const names = new Set(item.node.members.filter(isStaticMember).map(member => member.name.text));
@@ -1029,7 +1029,7 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       if (!parts.every(plain)) return `it uses ${name} from the function, which holds neither a primitive nor an object of a class`;
       if (changed && !cells.has(symbol)) {
         const text = checker.typeToString(checker.getBaseTypeOfLiteralType(type), declaration, ts.TypeFormatFlags.NoTruncation);
-        cells.set(symbol, { declaration, type: text, name: fresh(`__tsr_${name}_cell`), className: fresh(`${name}_cell`) });
+        cells.set(symbol, { declaration, type: text, name: fresh(`__tsr_${name.replace(/^_+/u, '')}_cell`), className: fresh(`${name}_cell`) });
       }
       return undefined;
     }

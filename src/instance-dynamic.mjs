@@ -192,6 +192,8 @@ export function createDynamicHosts(ctx) {
       if (!label) fail(host.node, 'a dynamic value cannot hold an object of an anonymous class');
       const { inherited, toString } = prototypeOf(info, host.node);
       const fields = ctx.properties().ownProperties(info, host.node);
+      const computed = fields.find(field => field.getter || field.absent);
+      if (computed) fail(host.node, `a dynamic value cannot hold an object with the accessor or method ${computed.key}`);
       for (const field of fields) {
         const declared = ctx.properties().declaredType(info, field, host.node, 'a dynamic value');
         register(field.type, declared, host.node, { share: false });

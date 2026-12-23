@@ -5,6 +5,7 @@
 // type the program gives it. Each use of a hierarchy is one generated function testing the
 // object's class, subclasses before their bases.
 import ts from 'typescript';
+import { isLiteralClass, literalFields } from './literal-properties.mjs';
 
 const FUNCTION = /func<|fn</u;
 
@@ -49,6 +50,8 @@ export function createInstanceViews(ctx) {
   // The fields an object of `info` owns: `own` adds an Error's properties that are not enumerable.
   function fields(info, node, own) {
     const root = ctx.errorRoot();
+    // (Only `hasOwn` lists these here, which needs no values.)
+    if (isLiteralClass(info)) return literalFields(info, ctx.ownFields(info));
     return root && info.root === root ? ctx.errorOwnFields(info, node, own) : ctx.ownFields(info);
   }
 

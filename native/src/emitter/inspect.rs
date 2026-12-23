@@ -521,6 +521,13 @@ impl Emitter<'_> {
                     let mut bindings = Vec::new();
                     let mut entries = Vec::new();
                     for (index, item) in class.fields.iter().enumerate() {
+                        if let Some(text) = &item.text {
+                            entries.push(format!(
+                                "({}, {VALUE}::Class({text:?}))",
+                                key_text(item.key.as_deref().unwrap_or(&item.field))
+                            ));
+                            continue;
+                        }
                         let Some((declared, emitted)) = info
                             .chain
                             .iter()
@@ -550,9 +557,13 @@ impl Emitter<'_> {
                         .iter()
                         .map(|(name, kind)| format!("({name:?}, {kind})"))
                         .collect();
+                    let label = if class.literal {
+                        String::from("::core::option::Option::None")
+                    } else {
+                        format!("::core::option::Option::Some({:?})", class.label)
+                    };
                     arms.push(format!(
-                        "{pattern} => {VALUE}::Object({OBJECT} {{ id: __tsr_id, class: ::core::option::Option::Some({:?}), fields: ::std::vec![{}], accessors: &[{}] }})",
-                        class.label,
+                        "{pattern} => {VALUE}::Object({OBJECT} {{ id: __tsr_id, class: {label}, fields: ::std::vec![{}], accessors: &[{}] }})",
                         entries.join(", "),
                         accessors.join(", ")
                     ));
