@@ -191,8 +191,8 @@ function rewriteInnermost(program, entry, host, chosen, counter) {
       ts.forEachChild(node, visit);
     })(file);
   }
-  // The properties of the literals a spread may be rewritten from, by the literal or the
-  // interface naming its type.
+  const literalTargets = new Map();
+  const usesThis = property => Boolean(functionOf(property)) && ownThis(functionOf(property)).length > 0;
   // The closures of src/object-methods.mjs cannot stand for a conversion method using `this`
   // (the language calls it, not the program by name), nor be printed or serialized as the
   // methods of an object with data.
@@ -201,8 +201,6 @@ function rewriteInnermost(program, entry, host, chosen, counter) {
     || CONVERSIONS.has(propertyName(property)) && usesThis(property)) || literal.properties.some(usesThis)
     && (shown ??= shownValues(checker, program, files)) && (shown.has(literal)
       || Boolean(literalTargets.get(literal)?.some(declaration => shown.has(declaration))));
-  const literalTargets = new Map();
-  const usesThis = property => Boolean(functionOf(property)) && ownThis(functionOf(property)).length > 0;
   if (!chosen.size && !literals.some(item => item.literal.properties.some(property => ts.isAccessor(property) || usesThis(property)))) {
     return undefined;
   }
