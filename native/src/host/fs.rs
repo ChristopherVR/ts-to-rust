@@ -406,8 +406,8 @@ pub mod __tsr_host_fs {
     pub fn read_file_text(path: &[u16], latin1: bool) -> Result<Vec<u16>, Error> {
         Ok(decode(&read(&path_of(path))?, latin1))
     }
-
     // @helper host_fs_stdin
+
     /// `readFileSync(0)`: the rest of standard input.
     pub fn read_stdin() -> Result<Vec<u8>, Error> {
         // A `wasm32-unknown-unknown` program would read an empty input.
