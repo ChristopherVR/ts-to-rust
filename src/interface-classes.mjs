@@ -8,6 +8,7 @@ import { dirname, relative, resolve } from 'node:path';
 import { projectModules } from './class-rewrite.mjs';
 import { rebuild } from './binding-rewrite.mjs';
 import { evaluatedTextsOf } from './const-eval.mjs';
+import { LITERAL_CLASS } from './literal-properties.mjs';
 
 const K = ts.SyntaxKind;
 const has = (node, kind) => Boolean(node.modifiers?.some(modifier => modifier.kind === kind));
@@ -34,7 +35,7 @@ export function rewriteInterfaceClasses(program, entry, host, errorsOf) {
   }
   for (const file of files) {
     for (const statement of file.statements) {
-      if (!ts.isInterfaceDeclaration(statement) || statement.typeParameters || statement.heritageClauses
+      if (!ts.isInterfaceDeclaration(statement) || statement.typeParameters
           || has(statement, K.DefaultKeyword) || has(statement, K.DeclareKeyword)) continue;
       const symbol = checker.getSymbolAtLocation(statement.name);
       const type = checker.getDeclaredTypeOfSymbol(symbol);
@@ -49,6 +50,8 @@ export function rewriteInterfaceClasses(program, entry, host, errorsOf) {
   if (!interfaces.size) return undefined;
   const clauses = [];
   const dropped = new Set();
+  // The interfaces extending each interface.
+  const extenders = [];
   const visitAll = visit => {
     for (const file of files) (function walk(node) { visit(node, file); ts.forEachChild(node, walk); })(file);
   };
@@ -62,7 +65,8 @@ export function rewriteInterfaceClasses(program, entry, host, errorsOf) {
       if (node.parent.token === K.ImplementsKeyword && !owner.typeParameters && nameOf(owner)) {
         found.classes.push(owner);
         clauses.push({ clause: node.parent, type: node, symbol, file });
-      } else dropped.add(symbol);
+      } else if (ts.isInterfaceDeclaration(owner)) extenders.push({ base: symbol, extender: checker.getSymbolAtLocation(owner.name) });
+      else dropped.add(symbol);
     }
   });
   // Where each interface is expected: instances of its classes, and nothing that makes one.
@@ -70,7 +74,10 @@ export function rewriteInterfaceClasses(program, entry, host, errorsOf) {
   const expected = type => (type?.isUnion() ? type.types : type ? [type] : []).map(part => part.symbol)
     .filter(symbol => interfaces.has(symbol));
   visitAll(node => {
-    if ((ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) && !ts.isConstTypeReference(node.type)) {
+    if ((ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) && !ts.isConstTypeReference(node.type)
+        // (An assertion of an object written as a class gives that object.)
+        && !(ts.isNewExpression(node.expression) && ts.isIdentifier(node.expression.expression)
+          && node.expression.expression.text.startsWith(LITERAL_CLASS))) {
       for (const symbol of expected(checker.getTypeFromTypeNode(node.type))) dropped.add(symbol);
     }
     if (!ts.isExpression(node) || ts.isParenthesizedExpression(node)) return;
@@ -85,7 +92,24 @@ export function rewriteInterfaceClasses(program, entry, host, errorsOf) {
     if (!declaration || !ts.isClassLike(declaration)) return;
     for (const symbol of wanted) if (interfaces.get(symbol).classes.includes(declaration)) flows.add(symbol);
   });
-  const chosen = new Map([...interfaces].filter(([symbol, item]) => !dropped.has(symbol) && item.classes.length && flows.has(symbol)));
+  // The classes written for literals implement what their objects are given to, through other
+  // interfaces too, so those need no instance passed directly. An interface that extends others
+  // is a union only of such classes.
+  const literal = item => item.classes.every(node => node.name?.text.startsWith(LITERAL_CLASS));
+  // An extended interface is a union only where the ones extending it are such unions too,
+  // which then no longer extend it.
+  const union = symbol => {
+    const item = interfaces.get(symbol);
+    return item && item.classes.length && !dropped.has(symbol) && literal(item);
+  };
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const { base, extender } of extenders) {
+      if (!dropped.has(base) && !union(extender)) changed = Boolean(dropped.add(base));
+    }
+  }
+  const chosen = new Map([...interfaces].filter(([symbol, item]) => !dropped.has(symbol) && item.classes.length
+    && (literal(item) || flows.has(symbol) && !item.declaration.heritageClauses)));
   if (!chosen.size) return undefined;
 
   const edits = new Map();
