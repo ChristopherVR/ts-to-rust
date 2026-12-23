@@ -54,6 +54,7 @@ import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { createDynamic, DYN } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
+import { createTupleArrays } from './tuple-arrays.mjs';
 import { createKeyedUpdates } from './keyed-updates.mjs';
 import { readsBack as readsBackAssigned } from './reads-back.mjs';
 import { unionShape } from './json-shapes.mjs';
@@ -1006,6 +1007,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     valueType: type => valueType(type), typeAt: node => typeAt(node), stripParens: node => stripParens(node),
     q: node => q(node), checkClosureArguments: (node, args, locals) => checkClosureArguments(node, args, locals),
     recordFields: name => recordList.find(record => record.name === name).fields,
+    heldTuple: type => tupleArrays.held(type),
     looseRecord: type => looseUnionRecords.has(recordOf(type)),
     ownedFunction: (value, type, node) => ownedFunction(value, type, node),
     closure: (node, locals, type) => closureExpression(node, locals, type),
@@ -1127,6 +1129,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     expression: (node, locals) => expression(node, locals), stripAssertions: node => stripAssertions(node),
     isUndefined: node => isUndefined(node),
     sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) });
+  // Tuples with optional or rest elements, held as arrays (src/tuple-arrays.mjs).
+  const tupleArrays = createTupleArrays({ checker, fail, elementOf, elementRead, definedOf, nullishOf, optionalOf, arrayOf, hasFn,
+    ownedType: type => ownedType(type), toFunc: type => toFunc(type), typeAt: node => typeAt(node), valueType: type => valueType(type),
+    optionsAt: node => optionsAt(node), mayBeEmpty: type => mayBeEmpty(type), stripParens: node => stripParens(node),
+    unionAt: type => unionAt(type), unionNarrowed: (value, target, node) => unionNarrowed(value, target, node),
+    coerce: (value, target, node) => coerce(value, target, node) });
   // Local arrays with holes (src/holes.mjs).
   const holes = createHoles({ checker, fail, stripParens: node => stripParens(node), elementOf, definedOf, nullishOf, optionalOf,
     arrayOf, builtin: identifier => builtin(identifier), valueType: type => valueType(type), unshared: type => unshared(type),
@@ -2812,6 +2820,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (bound) return bound;
     if (isErrorOptions(type)) return 'optional<error>';
     if (isTimerType(type)) return 'f64';
+    const heldTuple = tupleArrays.compiled(type);
+    if (heldTuple !== undefined) return heldTuple ?? undefined;
     // An enum member's type is its value's, and an enum object is a dictionary (src/enums.mjs).
     const enumerated = enumLiteralType(type)
       ?? enums.objectType(type, kinds => `dict<${kinds.length === 1 ? kinds[0] : unionType(kinds)}>`);
@@ -3112,7 +3122,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // must keep its identity across copies and subsequent narrowing.
         const record = recordOf(unionObject(union));
         if (record) {
-          if (tupleRecords.has(record) || unionRecordNames.has(record)) return undefined;
+          // (A record still being built, one that holds itself in such a union, cannot be shared.)
+          if (tupleRecords.has(record) || unionRecordNames.has(record) || !recordList.some(known => known.name === record)) return undefined;
           shareRecord(record);
         }
         return defined.length === type.types.length ? union : optionalOf(union);
@@ -7782,6 +7793,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const claimed = claimedErrorRead(node, locals);
     if (claimed) return claimed;
     let value = lowerExpression(node, locals);
+    if (ts.isElementAccessExpression(node)) value = tupleArrays.read(node, value);
     if (ts.isCallExpression(node)) liveUnsupported(node);
     if (ts.isCallExpression(node) && value?.type) value = overloadResult(node, value);
     // An array with holes that also stores `undefined` (src/holes.mjs): an element read flattens
@@ -12735,6 +12747,32 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         const tsType = checker.getNonNullableType(typeAt(arg.expression));
         const elem = elementOf(spread.type);
+        const positions = elem && tupleArrays.held(tsType) && tupleArrays.positions(tsType);
+        if (positions) {
+          // Positions past the end are passed as `undefined`, which a parameter's default takes.
+          const callee = ts.isCallExpression(arg.parent) && checker.getResolvedSignature(arg.parent)?.declaration;
+          if (!tupleArrays.fixedOnly(tsType) && callee && readsCount(callee)) {
+            fail(arg, 'a spread of a tuple with optional elements into a function that reads arguments.length is unsupported');
+          }
+          let source = spread.ir;
+          if (source.kind !== 'variable') {
+            source = { kind: 'variable', name: '__tsr_spread' + chainCount++ };
+            bindings.push({ kind: 'bind', name: source.name, value: spread.ir });
+          }
+          // A later argument can change the tuple: its positions are read first.
+          const snapshot = argNodes.slice(index + 1).some(next => !isPure(ts.isSpreadElement(next) ? next.expression : next));
+          positions.forEach((position, at) => {
+            const read = { type: elementRead(spread.type), ir: { kind: 'arrayat', input: source, index: numberIr('f64', String(at)) } };
+            const value = tupleArrays.as(read, position.type, arg);
+            if (snapshot) {
+              const slot = '__tsr_spread' + chainCount++;
+              bindings.push({ kind: 'bind', name: slot, value: value.ir });
+              value.ir = { kind: 'variable', name: slot };
+            }
+            values.push({ ...value, node: arg });
+          });
+          continue;
+        }
         if (elem && checker.isTupleType(tsType) && !tsType.target.hasRestElement
             && tsType.target.elementFlags.every(flag => Boolean(flag & ts.ElementFlags.Required))) {
           const length = tsType.target.fixedLength;
@@ -21694,7 +21732,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // One target of a pattern: a name (a local of its checked type) or a nested pattern.
   function bindTarget(target, value, mutable, locals) {
     if (!ts.isIdentifier(target)) {
-      if (value.ir.kind !== 'variable') {
+      // (An array pattern copies an array held elsewhere into its own hidden local.)
+      if (value.ir.kind !== 'variable' && !(ts.isArrayBindingPattern(target) && elementOf(value.type))) {
         const name = '__tsr_part' + forOfEntries++;
         locals.set(Symbol(name), { name, type: value.type, mutable: false });
         return [{ kind: 'let', name, type: value.type, mutable: false, value: value.ir },
@@ -22064,6 +22103,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function arrayPattern(decl, expr, mutable, locals) {
     const statements = [];
     let source = expr.ir;
+    const held = tupleArrays.patternTuple(decl.name, expr.type);
     // A side-effect-free read (`pairs[i]!`, `a.b`) is read again for each element.
     const reread = node => {
       node = stripParens(node);
@@ -22083,6 +22123,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       statements.push({ kind: 'let', name, type: expr.type, mutable: false, value });
       source = { kind: 'variable', name };
       locals.set(Symbol(name), { name, type: expr.type, mutable: false });
+    }
+    if (held) {
+      return statements.concat(tupleArrays.pattern(decl, source, expr.type, {
+        // (A `let` name of a string, number or boolean is mutable only when it is assigned.)
+        bind: (name, value, type) => bindTarget(name, value,
+          mutable && /^(?:optional<)?(?:f64|text|bool)>?$|^optional(?:number|text)$/u.test(type) ? undefined : mutable, locals),
+        lower: node => expression(node, locals), temporary: () => '__tsr_item' + chainCount++,
+      }));
     }
     const index = value => ({ kind: 'literal', type: 'f64', value: String(value) });
     decl.name.elements.forEach((item, position) => {
@@ -23449,7 +23497,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // could otherwise observe.
       fail(left, 'an array element write inside a try block with a catch clause is unsupported');
     }
-    if (checker.isTupleType(checker.getNonNullableType(typeAt(left.expression)))) fail(left, 'tuple elements cannot change');
+    // (A position of a tuple of one element type, or of one with optional or rest elements as
+    // src/tuple-arrays.mjs allows it, is written in place.)
+    const written = checker.getNonNullableType(typeAt(left.expression));
+    if (checker.isTupleType(written) && !tupleArrays.held(written)) {
+      const position = stripParens(left.argumentExpression);
+      if (!ts.isNumericLiteral(position) || !(Number(position.text) < written.target.minLength)) fail(left, 'tuple elements cannot change');
+    }
     for (const part of [left.argumentExpression, right].filter(Boolean)) {
       (function scan(node) {
         if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && isWriteSite(node, local)) {
@@ -32830,6 +32884,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Every program checks its writes past the end of arrays (src/holes.mjs), with or without
   // functions taking parameters.
   holes.prepare();
+  for (const module of modules.keys()) tupleArrays.check(module);
   // Every export runs the load first; an async one's wrapper does (see the emitter).
   if (load) {
     for (const item of emitted) {

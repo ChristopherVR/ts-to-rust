@@ -1,7 +1,7 @@
 // Module-level collections changed through a parameter, a loop or pattern binding, or a namespace
 // value that may be one of several modules: the change reaches every other name, as in Node.js.
 import test from 'node:test';
-import { compareAwaited, compareStrings, rejects } from './support/compare.mjs';
+import { compareAwaited, compareStrings } from './support/compare.mjs';
 
 const ES2023 = { target: 'ES2023' };
 const compare = (t, source, modules = {}) => compareStrings(t, source, ['f'], modules, false, ES2023);
@@ -115,8 +115,7 @@ export async function f(): Promise<string> {
 }
 `, ['f']));
 
-test('module collections that still fail at conversion', t => rejects(t, [
-  ['a tuple parameter', `const pair: [number, number] = [1, 2]; function g(x: [number, number]): void { x[0] = 5; }
+test('a module tuple written through a parameter is shared', t => compareStrings(t, `const pair: [number, number] = [1, 2];
+function g(x: [number, number]): void { x[0] = 5; }
 export function f(): string { g(pair); return pair.join(); }
-`, /tuple elements cannot change/u],
-]));
+`, ['f']));

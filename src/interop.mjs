@@ -596,7 +596,9 @@ export function createInterop(names, env) {
     if (checker.isTupleType(type)) {
       const compiled = env.valueType(type);
       const elements = checker.getTypeArguments(type);
-      if (compiled?.startsWith('array<') || compiled?.startsWith('array:')) {
+      // (Optional and rest elements beside other types: the boundary does not check how many
+      // elements arrive, which positional reads rely on.)
+      if (!env.heldTuple(type) && (compiled?.startsWith('array<') || compiled?.startsWith('array:'))) {
         const element = describe(checker.getUnionType(elements), node, `an element of ${where}`, false);
         return addType({ t: 'array', of: element.index }, `array<${element.scalar}>`);
       }
