@@ -22,9 +22,21 @@ export function createTupleArrays({ checker, fail, ownedType, toFunc, hasFn, typ
   unionAt, unionNarrowed, elementOf, elementRead, definedOf, nullishOf, optionalOf, arrayOf, valueType, coerce }) {
   const required = flag => Boolean(flag & ts.ElementFlags.Required);
   const open = tuple => tuple.target.elementFlags.some(flag => !required(flag));
+  // The tuples whose element types are being compiled: a tuple type that holds itself
+  // (`type Chain = [number, Chain?]`) has no compiled form here.
+  const compiling = new Set();
+  const guarded = (type, make) => {
+    if (compiling.has(type)) return undefined;
+    compiling.add(type);
+    try {
+      return make();
+    } finally {
+      compiling.delete(type);
+    }
+  };
   // Whether the element types differ, `undefined` aside.
-  const mixed = tuple => new Set(checker.getTypeArguments(tuple)
-    .map(item => ownedType(checker.getNonNullableType(item)))).size > 1;
+  const mixed = tuple => guarded(tuple, () => new Set(checker.getTypeArguments(tuple)
+    .map(item => ownedType(checker.getNonNullableType(item)))).size > 1) ?? true;
 
   // The tuples a type stands for, when it is held as an array here; else undefined.
   function parts(type) {
@@ -33,8 +45,9 @@ export function createTupleArrays({ checker, fail, ownedType, toFunc, hasFn, typ
       const all = type.types;
       if (all.length < 2 || !all.every(part => checker.isTupleType(part))) return undefined;
       // (Tuples of one shape, such as the rows of an `as const` table, stay one record.)
-      const shapes = new Set(all.map(part => checker.getTypeArguments(part).map(item => ownedType(item)).join(';')));
-      return shapes.size > 1 || all.some(open) ? all : undefined;
+      const shapes = all.some(open) ? undefined : guarded(type,
+        () => new Set(all.map(part => checker.getTypeArguments(part).map(item => ownedType(item)).join(';'))));
+      return !shapes || shapes.size > 1 ? all : undefined;
     }
     if (!checker.isTupleType(type) || !open(type)) return undefined;
     const optional = type.target.elementFlags.some(flag => flag & ts.ElementFlags.Optional);
@@ -55,7 +68,7 @@ export function createTupleArrays({ checker, fail, ownedType, toFunc, hasFn, typ
   function compiled(type) {
     if (!held(type)) return undefined;
     const element = checker.getIndexTypeOfType(type, ts.IndexKind.Number);
-    const item = element && toFunc(ownedType(element));
+    const item = element && guarded(type, () => toFunc(ownedType(element)));
     return item && item !== 'bytes' && item !== 'dataview' && !hasFn(item) ? arrayOf(item) : null;
   }
 

@@ -308,6 +308,10 @@ test('changes that would move tuple elements fail at conversion', async t => {
       /written at a literal index no further than its required elements/u],
     ['a computed write', 'export function f(): number { const r: [number, number?] = [1]; for (let i = 0; i < 2; i++) r[i] = i; return r.length; }',
       /written at a literal index no further than its required elements/u],
+    ['a tuple holding itself', 'export function f(): string { type Chain = [number, Chain?]; const c: Chain = [1, [2]]; return JSON.stringify(c); }',
+      /Chain/u],
+    ['a record holding itself through a mixed tuple', 'interface Item { pair: [Item?, number?] }\nexport function f(): string { const t: Item = { pair: [] }; return JSON.stringify(t); }',
+      /supported/u],
     ['a mutable array view', `${head} function add(list: (number | string | undefined)[]): void { list.push('x'); }
 export function f(): number { const r: R = [1]; add(r); return r.length; }`,
       /cannot be given where an array that can change is expected/u],

@@ -3108,7 +3108,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // must keep its identity across copies and subsequent narrowing.
         const record = recordOf(unionObject(union));
         if (record) {
-          if (tupleRecords.has(record) || unionRecordNames.has(record)) return undefined;
+          // (A record still being built, one that holds itself in such a union, cannot be shared.)
+          if (tupleRecords.has(record) || unionRecordNames.has(record) || !recordList.some(known => known.name === record)) return undefined;
           shareRecord(record);
         }
         return defined.length === type.types.length ? union : optionalOf(union);
