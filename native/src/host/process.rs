@@ -544,6 +544,21 @@ pub mod __tsr_host_process {
         Ok(())
     }
 
+    /// Module code threw and nothing took it: the process would end with status 1.
+    pub fn load_failed() {
+        *stored() = Some(1);
+    }
+
+    /// `process.exitCode ??= 13`, for a top-level `await` nothing settles: whether it was unset.
+    pub fn unsettled() -> bool {
+        let mut code = stored();
+        let unset = code.is_none();
+        if unset {
+            *code = Some(13);
+        }
+        unset
+    }
+
     /// The status the process ends with when the program returns normally: `process.exitCode`,
     /// or 0. A Rust `main` that runs compiled code ends with it as Node.js would
     /// (`std::process::exit(generated::__tsr_host_process::exit_status())`).

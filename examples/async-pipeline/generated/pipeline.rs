@@ -2635,9 +2635,13 @@ pub mod __tsr_async {
     ///
     /// When this thread's loop holds no such job (it belongs to another thread's loop).
     pub fn run_parked(id: u64) {
-        let job = with_loop(|state| state.parked.remove(&id))
-            .expect("a shared promise job runs on the thread that queued it");
-        job();
+        match with_loop(|state| state.parked.remove(&id)) {
+            Some(job) => job(),
+            None => assert!(
+                HALTED.get(),
+                "a shared promise job runs on the thread that queued it"
+            ),
+        }
     }
 
     /// `setImmediate(callback)`: runs in the loop's check phase, after timers and host tasks
@@ -2821,19 +2825,56 @@ pub mod __tsr_async {
         ERROR_EVENTS.get_or_init(|| (uncaught, rejection));
     }
 
-    /// What the module code threw, unless an 'uncaughtException' listener takes it, with the
+    /// Whether an 'uncaughtException' listener takes what the module code threw, with the
     /// origin Node.js gives it (an ES module's evaluation is a promise).
-    pub fn caught_load(result: Result<(), Error>, origin: &str) -> Result<(), Error> {
-        match result {
-            Err(error)
-                if ERROR_EVENTS
-                    .get()
-                    .is_some_and(|(uncaught, _)| uncaught(&error, origin)) =>
-            {
-                Ok(())
-            }
-            other => other,
-        }
+    pub fn taken(error: &Error, origin: &str) -> bool {
+        ERROR_EVENTS
+            .get()
+            .is_some_and(|(uncaught, _)| uncaught(error, origin))
+    }
+
+    /// What `init` needs of the program's `process` when the module code fails.
+    #[derive(Clone, Copy)]
+    pub struct ModuleProcess {
+        /// Nothing took what the module code threw: `process.exitCode` is 1.
+        pub failed: fn(),
+        /// `process.exitCode ??= 13`, for a top-level `await` nothing settles: whether it was
+        /// unset.
+        pub unsettled: fn() -> bool,
+        /// The status the process ends with.
+        pub status: fn() -> i32,
+    }
+
+    impl ModuleProcess {
+        /// A program that does not use `process.exitCode` or `process.exit`.
+        pub const NONE: Self = Self {
+            failed: || {},
+            unsettled: || true,
+            status: || 13,
+        };
+    }
+
+    ::std::thread_local! {
+        /// Module code threw and nothing took it: no more work of the program runs.
+        static HALTED: Cell<bool> = const { Cell::new(false) };
+        /// The module of `init` has a top-level `await` that has not settled.
+        static EVALUATING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Drops all queued work, as Node.js's process ending does.
+    fn halt() {
+        HALTED.set(true);
+        let dropped = with_loop(|state| {
+            let kept = EventLoop {
+                running: state.running,
+                origin: state.origin,
+                external: state.external.clone(),
+                ..EventLoop::default()
+            };
+            ::core::mem::replace(state, kept)
+        });
+        // (Dropped outside the borrow: what a job holds may use the loop.)
+        drop(dropped);
     }
 
     /// Runs `report` in the last of `jobs` promise jobs, each queued by the one before.
@@ -2845,26 +2886,151 @@ pub mod __tsr_async {
         }
     }
 
-    /// `caught_load` of an ES module: Node.js reports the rejection of its evaluation four
-    /// promise jobs later, among the jobs the module queued.
-    pub fn caught_module(result: Result<(), Error>) -> Result<(), Error> {
-        match result {
-            Err(error) if ERROR_EVENTS.get().is_some() => {
-                after_jobs(4, Box::new(move || uncaught_as(&error, "unhandledRejection")));
-                Ok(())
-            }
-            other => other,
+    /// The module code threw `error`: unless a listener `takes` it, the error is kept for
+    /// `init` to return, and nothing queued runs, as Node.js runs nothing before it exits.
+    fn module_threw<E: Clone>(
+        error: E,
+        origin: &str,
+        take: fn(&E, &str) -> bool,
+        exports: bool,
+        failure: &Mutex<Option<E>>,
+    ) {
+        let handled = take(&error, origin);
+        // A library whose module failed is never used, however the error was handled.
+        if exports || !handled {
+            *lock(failure) = Some(error);
+        }
+        if handled {
+            LOADING.set(false);
+        } else {
+            halt();
         }
     }
 
-    /// `caught_module` of a module with a top-level `await`.
-    pub fn caught_evaluation(module: Promise<()>) -> Promise<()> {
-        let (promise, resolver) = Promise::with_resolvers();
-        module.subscribe(Box::new(move |outcome| match caught_module(outcome) {
-            Ok(()) => resolver.resolve(()),
-            Err(error) => resolver.reject(error),
+    /// `process`'s 'exit' with status 1, when the module code halted the program.
+    fn module_exit(process: ModuleProcess) {
+        if !HALTED.get() {
+            return;
+        }
+        match PROCESS_EVENTS.get() {
+            Some(events) => {
+                (events.fatal)();
+            }
+            None => (process.failed)(),
+        }
+        // What the 'exit' listeners queued does not run.
+        halt();
+    }
+
+    /// `init` of module code without a top-level `await` that can throw: `run` runs it.
+    /// Node.js ends a CommonJS module's program at once, and an ES module's four promise jobs
+    /// later, running only the promise jobs queued until then: no `process.nextTick`
+    /// callbacks, timers or immediates. `exports`: the program goes on after it.
+    ///
+    /// # Panics
+    ///
+    /// As `run` does.
+    pub fn load_module<E: Clone + Send + 'static>(
+        entry: Entry,
+        exports: bool,
+        take: fn(&E, &str) -> bool,
+        process: ModuleProcess,
+        run: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        if running() {
+            return run();
+        }
+        begin();
+        let _running = Running;
+        LOADING.set(exports);
+        let failure = Arc::new(Mutex::new(None));
+        if let Err(error) = run() {
+            if entry == Entry::PromiseJob {
+                let failure = Arc::clone(&failure);
+                after_jobs(
+                    4,
+                    Box::new(move || {
+                        module_threw(error, "unhandledRejection", take, exports, &failure);
+                    }),
+                );
+            } else {
+                module_threw(error, "uncaughtException", take, exports, &failure);
+            }
+        }
+        drive_entry(entry);
+        module_exit(process);
+        LOADING.set(false);
+        lock(&failure).take().map_or(Ok(()), Err)
+    }
+
+    /// `load_module` of an ES module with a top-level `await`: `run` starts its evaluation.
+    /// One that nothing settles ends the process with status 13 (or `process.exitCode`) and
+    /// Node.js's warning, after 'beforeExit' and 'exit'.
+    ///
+    /// # Panics
+    ///
+    /// As `run` does.
+    pub fn load_waiting_module(
+        exports: bool,
+        process: ModuleProcess,
+        run: impl FnOnce() -> Promise<()>,
+    ) -> Result<(), Error> {
+        begin();
+        let _running = Running;
+        LOADING.set(exports);
+        EVALUATING.set(true);
+        let failure = Arc::new(Mutex::new(None));
+        let module = run();
+        let kept = Arc::clone(&failure);
+        module.subscribe(Box::new(move |outcome| {
+            EVALUATING.set(false);
+            if let Err(error) = outcome {
+                after_jobs(
+                    4,
+                    Box::new(move || {
+                        module_threw(error, "unhandledRejection", taken, exports, &kept);
+                    }),
+                );
+            }
         }));
-        promise
+        drive_entry(Entry::PromiseJob);
+        if !HALTED.get() && EVALUATING.get() {
+            unsettled_exit(process);
+        }
+        module_exit(process);
+        LOADING.set(false);
+        lock(&failure).take().map_or(Ok(()), Err)
+    }
+
+    /// The loop ran out of work while the entry module still waits.
+    #[cfg_attr(test, allow(unused_variables))]
+    fn unsettled_exit(process: ModuleProcess) -> ! {
+        let warning = "Warning: Detected unsettled top-level await";
+        #[cfg(test)]
+        ::std::panic!("{warning}");
+        #[cfg(not(test))]
+        {
+            flush_warnings();
+            if (process.unsettled)() {
+                ::std::eprintln!("{warning}");
+            }
+            emit_exit();
+            ::std::process::exit((process.status)())
+        }
+    }
+
+    /// Node.js's 'exit' once the loop has ended, and the promise jobs (not `process.nextTick`
+    /// callbacks) its listeners queued.
+    fn emit_exit() {
+        if let Some(events) = PROCESS_EVENTS.get() {
+            if let Err(error) = (events.exit)() {
+                uncaught(&error);
+            }
+            while let Some(job) = next_microtask() {
+                job();
+            }
+            check_rejections();
+        }
     }
 
     static PROCESS_EVENTS: ::std::sync::OnceLock<ProcessEvents> = ::std::sync::OnceLock::new();
@@ -4648,6 +4814,8 @@ pub mod __tsr_async {
             !PROCESS_EVENTS.get().is_some_and(|events| (events.ended)()),
             "a run after the process's 'exit': a program that listens for 'beforeExit' or 'exit' runs one entry export"
         );
+        HALTED.set(false);
+        EVALUATING.set(false);
         with_loop(|state| {
             assert!(!state.running, "__tsr_async::run cannot be nested");
             *state = EventLoop {
@@ -4696,7 +4864,8 @@ pub mod __tsr_async {
                 return Step::Yield;
             }
             if !alive() {
-                if LOADING.get() {
+                // (A module that still waits has 'beforeExit' before the process ends.)
+                if HALTED.get() || LOADING.get() && !EVALUATING.get() {
                     return Step::Exit;
                 }
                 // Out of work: Node.js's 'beforeExit', which may queue more, then 'exit'.
@@ -4720,22 +4889,15 @@ pub mod __tsr_async {
                         continue;
                     }
                 }
+                if EVALUATING.get() {
+                    return Step::Exit;
+                }
                 if let Some(external) = &external
                     && let Err(error) = external.exit()
                 {
                     uncaught(&error);
                 }
-                if let Some(events) = events {
-                    if let Err(error) = (events.exit)() {
-                        uncaught(&error);
-                    }
-                    // Once the loop has ended, Node.js still runs the promise jobs the
-                    // 'exit' listeners queued, but no `process.nextTick` callbacks.
-                    while let Some(job) = next_microtask() {
-                        job();
-                    }
-                    check_rejections();
-                }
+                emit_exit();
                 return Step::Exit;
             }
             // Timers phase.
@@ -4856,12 +5018,13 @@ pub mod __tsr_async {
     }
 
     ::std::thread_local! {
-        /// Whether the run is of module code whose exports are used after it.
+        /// Whether the run is of module code whose exports are used after it: when it is out
+        /// of work the process goes on, so 'beforeExit' and 'exit' wait for the end of the
+        /// export's run.
         static LOADING: ::core::cell::Cell<bool> = const { ::core::cell::Cell::new(false) };
     }
 
-    /// A run of the module code of a program with exports: when it is out of work the process
-    /// goes on, so 'beforeExit' and 'exit' wait for the end of the export's run.
+    /// A run of module code that cannot throw, of a program with exports.
     pub fn loading<T>(run: impl FnOnce() -> T) -> T {
         LOADING.set(true);
         let result = run();

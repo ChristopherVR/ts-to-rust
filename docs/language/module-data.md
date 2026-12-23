@@ -33,8 +33,8 @@ export function run(): number {
 
 - The code of all modules runs once, in Node.js's order: each module after the modules it imports, depth first in import order, statement by statement. A CommonJS module runs what it requires where the `require` stands.
 - Every export runs `init()` first, so nothing is used before it is set. A module binding is set where its declaration stands.
-- An error thrown at load fails `init()` and every export with that error.
-- Top-level `await` (also on file I/O, `fetch` and timers) runs the event loop inside `init()` until the module code finishes. One that nothing ever settles panics, where Node.js exits with code 13 and a warning.
+- An error thrown at load fails `init()` and every export with that error ([Module code that fails](#module-code-that-fails)).
+- Top-level `await` (also on file I/O, `fetch` and timers) runs the event loop inside `init()` until the module code finishes.
 - Programs that do not need any of this have the same output as before: no `init()`.
 
 These fail at conversion:
@@ -43,6 +43,28 @@ These fail at conversion:
 - Code that may use a binding before its declaration has run, and a `let` without a value that code may read before it is first assigned.
 - A module that does not import a module with a top-level `await` evaluated before it, and has code to run (Node.js runs it while the other waits).
 - A CommonJS module running code before a `require`, top-level code of a module only `import()` loads, `using` at module level, and top-level `await` on `wasm32`.
+
+### Module code that fails
+
+`init()` runs what Node.js runs between the error and the end of its process, and nothing more, then returns the error:
+
+- A CommonJS entry module: nothing queued runs.
+- An ES module entry: only the promise jobs (and `queueMicrotask` callbacks) Node.js runs before it reports the error, a few turns of the queue after the module threw. `process.nextTick` callbacks, timers, immediates and I/O callbacks do not run. A rejected top-level `await` is the same; where a timer rejected it, the `process.nextTick` callbacks queued in that timer run first, as in Node.js.
+- [`'exit'`](host-apis.md#exit-events) listeners run with status 1, and what they queue does not run; `'beforeExit'` listeners do not run. [`process.exitCode`](host-apis.md#process) becomes 1, which an `'exit'` listener may change.
+- An [`'uncaughtException'`](host-apis.md#errors-nothing-else-handles) listener takes the error, and the work goes on as in Node.js.
+
+The host gets the error where Node.js prints it and exits with status 1 (or `process.exitCode`), so end `main` the same way:
+
+```rust
+if let Err(error) = generated::init() {
+    eprintln!("{error}");
+    std::process::exit(1); // generated::__tsr_host_process::exit_status() where the module has it
+}
+```
+
+A binding of the failed module is not to be read: in Node.js nothing can import it. An exported `static` or getter of a binding the load did not assign panics.
+
+A top-level `await` that nothing ever settles ends the process as Node.js does: after `'beforeExit'` (whose listeners may still settle it), `init()` writes `Warning: Detected unsettled top-level await` to standard error (without the source position Node.js shows), sets `process.exitCode` to 13, emits `'exit'` and exits. With a `process.exitCode` the program set, it exits with that code without the warning.
 
 ## Module data computed at compile time
 

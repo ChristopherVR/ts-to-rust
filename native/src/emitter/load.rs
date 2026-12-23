@@ -118,45 +118,54 @@ impl Emitter<'_> {
 
     /// `init` (named `public`) and the cell type of the bindings it assigns. `event_loop`: the
     /// program has one, and the load runs every job and timer it leads to. `exports`: the program
-    /// goes on after it (a script ends with it).
-    pub(super) fn load_runtime(&self, public: &str, event_loop: bool, exports: bool) -> String {
+    /// goes on after it (a script ends with it). `process`: the output has the process runtime.
+    pub(super) fn load_runtime(
+        &self,
+        public: &str,
+        event_loop: bool,
+        exports: bool,
+        process: bool,
+    ) -> String {
         let entry = if self.commonjs { "Task" } else { "PromiseJob" };
         // Module code with a top-level `await`: a promise the loop runs until it settles.
         let waits = self.load_waits;
-        // An 'uncaughtException' listener takes what the module code throws: at once for a
-        // CommonJS module, and as the rejection of an ES module's evaluation.
+        // Module code that fails ends the program as Node.js does: an 'uncaughtException'
+        // listener may take what it throws, and nothing else queued runs without one.
         let listens = self
             .helper_fragments
             .borrow()
-            .contains("host_process_errors")
-            && (waits || self.load_error().as_deref() == Some("self::__tsr_error::Error"));
-        let origin = if self.commonjs {
-            "uncaughtException"
+            .contains("host_process_errors");
+        let module_process = if process {
+            "self::__tsr_async::ModuleProcess { failed: self::__tsr_host_process::load_failed, unsettled: self::__tsr_host_process::unsettled, status: self::__tsr_host_process::exit_status }"
         } else {
-            "unhandledRejection"
-        };
-        let body = if !listens || !event_loop && !waits {
-            format!("self::{BODY}")
-        } else if waits {
-            format!("|| self::__tsr_async::caught_evaluation(self::{BODY}())")
-        } else if self.commonjs {
-            format!("|| self::__tsr_async::caught_load(self::{BODY}(), \"{origin}\")")
-        } else {
-            format!("|| self::__tsr_async::caught_module(self::{BODY}())")
+            "self::__tsr_async::ModuleProcess::NONE"
         };
         let run = if waits {
-            format!("self::__tsr_async::run_in(self::__tsr_async::Entry::{entry}, {body})")
+            format!(
+                "self::__tsr_async::load_waiting_module({exports}, {module_process}, self::{BODY})"
+            )
+        } else if let Some(error) = self.load_error().filter(|_| event_loop) {
+            let take = if listens && error == "self::__tsr_error::Error" {
+                "self::__tsr_async::taken"
+            } else {
+                "|_, _| false"
+            };
+            format!(
+                "self::__tsr_async::load_module(self::__tsr_async::Entry::{entry}, {exports}, {take}, {module_process}, self::{BODY})"
+            )
         } else if event_loop {
-            format!("self::__tsr_async::run_sync_in(self::__tsr_async::Entry::{entry}, {body})")
-        } else if listens {
-            format!("self::__tsr_async::caught_load({body}(), \"{origin}\")")
+            let run = format!(
+                "self::__tsr_async::run_sync_in(self::__tsr_async::Entry::{entry}, self::{BODY})"
+            );
+            if exports {
+                format!("self::__tsr_async::loading(|| {run})")
+            } else {
+                run
+            }
+        } else if process && self.load_error().is_some() {
+            format!("self::{BODY}().inspect_err(|_| self::__tsr_host_process::load_failed())")
         } else {
-            format!("{body}()")
-        };
-        let run = if exports && (waits || event_loop) {
-            format!("self::__tsr_async::loading(|| {run})")
-        } else {
-            run
+            format!("self::{BODY}()")
         };
         let error = if waits {
             Some("self::__tsr_error::Error".to_owned())
@@ -191,7 +200,7 @@ impl Emitter<'_> {
             };
             write!(
                 text,
-                "\n/// A module binding `{public}` assigns. Reading it before then runs `{public}`.\n#[doc(hidden)]\npub struct {LOADED}<T>(::std::sync::OnceLock<T>);\n\nimpl<T> {LOADED}<T> {{\n    const fn new() -> Self {{\n        Self(::std::sync::OnceLock::new())\n    }}\n\n    fn set(&self, value: T) {{\n        let _ = self.0.set(value);\n    }}\n}}\n\nimpl<T> ::core::ops::Deref for {LOADED}<T> {{\n    type Target = T;\n\n    fn deref(&self) -> &T {{\n        if self.0.get().is_none() {{\n            {load}\n        }}\n        self.0\n            .get()\n            .expect(\"a module binding was read before its declaration ran, or loading failed\")\n    }}\n}}\n"
+                "\n/// A module binding `{public}` assigns. Reading it before then runs `{public}`.\n#[doc(hidden)]\npub struct {LOADED}<T>(::std::sync::OnceLock<T>);\n\nimpl<T> {LOADED}<T> {{\n    const fn new() -> Self {{\n        Self(::std::sync::OnceLock::new())\n    }}\n\n    fn set(&self, value: T) {{\n        let _ = self.0.set(value);\n    }}\n\n    #[allow(dead_code)]\n    fn __tsr_value(&self) -> T\n    where\n        T: Copy,\n    {{\n        **self\n    }}\n}}\n\nimpl<T> ::core::ops::Deref for {LOADED}<T> {{\n    type Target = T;\n\n    fn deref(&self) -> &T {{\n        if self.0.get().is_none() {{\n            {load}\n        }}\n        self.0\n            .get()\n            .expect(\"a module binding was read before its declaration ran, or loading failed\")\n    }}\n}}\n"
             )
             .expect("writing to a String cannot fail");
         }

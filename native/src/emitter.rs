@@ -924,7 +924,8 @@ impl<'m> Emitter<'m> {
             || emitter.interop.is_some()
             || module.processevents;
         if let Some(public) = emitter.load {
-            let init = emitter.load_runtime(public, event_loop, has_exports);
+            let process = host_runtimes.contains("pub mod __tsr_host_process");
+            let init = emitter.load_runtime(public, event_loop, has_exports, process);
             emitter.output.borrow_mut().push_str(&init);
         }
         if event_loop {
@@ -8035,12 +8036,16 @@ impl<'m> Emitter<'m> {
                 // A parameter the body reassigns is read once, into the local that replaces it.
                 let rebound = name.starts_with("__tsr_in_")
                     && scope.get(name).is_some_and(|local| !local.borrowed);
-                let global_data = scope.get(name).is_none()
-                    && (is_data(ty) && !ty.is_owned()
-                        || matches!(ty, Scalar::F64 | Scalar::Bool) && self.loaded_constant(name));
+                let loaded = scope.get(name).is_none()
+                    && matches!(ty, Scalar::F64 | Scalar::Bool)
+                    && self.loaded_constant(name);
+                let global_data = scope.get(name).is_none() && is_data(ty) && !ty.is_owned();
                 let name = self.emitted_name(name, scope);
                 let value = if global_text {
                     format!("{name}.to_vec()")
+                } else if loaded {
+                    // (A call, not `*`: a method of the value may follow.)
+                    format!("{name}.__tsr_value()")
                 } else if global_data {
                     // A copied value read out of its `LazyLock`.
                     format!("*{name}")
