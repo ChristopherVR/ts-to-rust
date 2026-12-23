@@ -9332,11 +9332,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             continue;
           }
           // (The first property's source runs first either way, so it can be any expression.)
-          // (As does one after values written as literals, which nothing it does could change.)
-          const after = node.properties.slice(0, node.properties.indexOf(property)).every(earlier => ts.isPropertyAssignment(earlier)
-            && (ts.isStringLiteral(earlier.initializer) || ts.isNumericLiteral(earlier.initializer)
-              || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(earlier.initializer.kind)));
-          if (!isPure(spread) && !after) fail(spread, 'spread source must be a side-effect-free read');
+          if (!isPure(spread) && property !== node.properties[0]) fail(spread, 'spread source must be a side-effect-free read');
           let input = expression(spread, locals);
           if (!isPure(spread)) {
             const name = '__tsr_spread' + chainCount++;
