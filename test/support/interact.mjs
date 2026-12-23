@@ -125,7 +125,6 @@ ${exit}}
     assert.equal(compiled.status, node.status, seen);
     assert.equal(compiled.signal, node.signal, seen);
     assert.deepEqual(compiled.alive, node.alive, seen);
-    // Node.js's result, with the compiled program's standard error.
-    return { ...node, compiledStderr: compiled.stderr };
+    return node;
   };
 }
