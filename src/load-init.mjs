@@ -5,6 +5,7 @@
 // module once, in the order Node.js evaluates them, and assigns each module binding where its
 // declaration stands. Every export runs it first (see docs/language/module-data.md).
 import ts from 'typescript';
+import { madeFunctions } from './made-functions.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -140,7 +141,7 @@ export function findLoadEffect({ modules, checker, effects, canonical }) {
  * promise, a callback of I/O) after the code importing it, which `init()` cannot do. The first
  * place where module code may leave such work, or undefined.
  */
-export function findLoadLeftover({ modules, checker, effects }) {
+export function findLoadLeftover({ modules, checker, canonical, effects }) {
   const thenable = type => Boolean(type.isUnion() ? type.types.some(thenable) : type.getProperty('then'));
   const promises = type => thenable(type) || checker.isArrayLikeType(type) && thenable(checker.getIndexTypeOfType(type, ts.IndexKind.Number) ?? type);
   // The expression whose value is `node`'s: through parentheses, assertions and choices.
@@ -238,6 +239,21 @@ export function findLoadLeftover({ modules, checker, effects }) {
     })(callback);
     return settles;
   };
+  // The function `node` is in, and whether `node` runs at most once: in a
+  // top-level statement, outside loops and functions.
+  const enclosing = node => {
+    let fn = node.parent;
+    while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
+    return fn;
+  };
+  const once = node => {
+    for (let parent = node.parent; parent; parent = parent.parent) {
+      if (ts.isFunctionLike(parent) || ts.isIterationStatement(parent, false) || ts.isClassLike(parent)) return false;
+    }
+    return true;
+  };
+  let listeners = 0;
+  let warning;
   let found;
   const visit = node => {
     if (found || !(ts.isCallExpression(node) || ts.isNewExpression(node)) || node.expression.kind === K.ImportKeyword) return;
@@ -251,6 +267,15 @@ export function findLoadLeftover({ modules, checker, effects }) {
     }
     if (['setTimeout', 'setImmediate'].includes(name) && ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
       if (!settlingTimer(node)) report(`this ${name} is not one an awaited promise settles from`);
+      return;
+    }
+    // An emitter warns in a next tick when an event gets more than 10 listeners.
+    if (/^__tsr(?:On\d+|SetMax)$/u.test(name ?? '')) {
+      if (name === '__tsrSetMax' || !once(node)) listeners = Infinity;
+      listeners++;
+    }
+    if (name === 'nextTick' && enclosing(node)?.name?.text === '__tsrEmitterWarning') {
+      warning = node;
       return;
     }
     if (['setInterval', 'queueMicrotask'].includes(name) && host || name === 'nextTick' && host) return report(`${name} leaves work pending`);
@@ -270,13 +295,14 @@ export function findLoadLeftover({ modules, checker, effects }) {
       report('the host may call this after the modules have loaded');
     }
   };
-  for (const module of modules.keys()) {
-    for (const code of loadCode(module)) {
-      effects.reach(code, visit);
-      if (found) return found;
-    }
+  // A function the load only makes (a method of an object a factory returns) leaves nothing.
+  const made = madeFunctions({ checker, modules, canonical });
+  const code = [...modules.keys()].flatMap(loadCode);
+  for (let next = code; next.length && !found; next = made.called()) {
+    for (const root of next) if (!found) effects.reach(root, visit, made);
   }
-  return undefined;
+  if (warning && listeners > 10) found ??= { node: warning, what: 'the warning about more than 10 listeners of an event leaves work pending' };
+  return found;
 }
 
 /**

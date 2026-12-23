@@ -1216,7 +1216,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const commonjs = module => module.fileName.endsWith('.cts') || isCommonJsEntry(module, program.getCompilerOptions());
     load = createLoadPlan({ modules, order: runOrder(), imports, waiting: asyncStatements, commonjs, fail });
     if (!scriptEntry(source, checker)) {
-      const left = findLoadLeftover({ modules, checker, effects: createLoadEffects({ checker, modules, canonical }) });
+      const left = findLoadLeftover({ modules, checker, canonical, effects: createLoadEffects({ checker, modules, canonical }) });
       if (left) {
         fail(left.node, `${left.what}: Node.js runs work the module code leaves pending after the code that imports the module, `
           + 'which init() cannot; await it, or start it in an exported function');
@@ -25404,7 +25404,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const signature = checker.getResolvedSignature(call);
     const declaration = signature?.declaration;
     const index = call.arguments.indexOf(argument);
-    const parameter = declaration && ts.isFunctionDeclaration(declaration) && declaration.parameters[index];
+    // (A module's `const report = (reason: unknown) => ...` is compiled as a declared function is.)
+    const declared = declaration && (ts.isFunctionDeclaration(declaration) || ts.isArrowFunction(declaration)
+      && ts.isVariableDeclaration(declaration.parent) && declaration.parent.parent.flags & ts.NodeFlags.Const
+      && ts.isSourceFile(declaration.parent.parent.parent.parent));
+    const parameter = declared && declaration.parameters[index];
     return parameter && !parameter.dotDotDotToken && checker.getTypeAtLocation(parameter).flags & ts.TypeFlags.Unknown;
   }
 
