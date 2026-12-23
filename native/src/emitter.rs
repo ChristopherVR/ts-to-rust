@@ -2596,7 +2596,6 @@ impl<'m> Emitter<'m> {
                         self.expression(value, scope)?
                     }
                     .expect(*ty, "local initializer")?;
-                    // An `fn` pointer (`(f as fn(..))`) needs no parentheses of its own here.
                     (ty.to_string(), expr)
                 };
                 // A local nested functions borrow, which a suspending body could not move into
