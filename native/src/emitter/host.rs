@@ -7847,15 +7847,24 @@ impl Emitter<'_> {
         Ok(Some(format!("self::{CONSOLE}::typed({name:?}, {items})")))
     }
 
-    /// `structuredClone(value)` of a clonable value: an owned copy (values never share).
-    fn structured_clone(&self, args: &[Expr], scope: &Scopes) -> Result<(Scalar, String)> {
-        let [value] = args else {
-            return invalid("structuredClone takes one value");
-        };
+    /// Whether `structuredClone` copies a value of the type exactly (see `clonable`).
+    pub(super) fn clonable_value(&self, ty: Scalar) -> bool {
         let records = |name: &str| {
             self.records
                 .get(name)
                 .map(|fields| fields.iter().map(|(field, _)| field.ty).collect())
+        };
+        clonable(ty, &records, 0)
+    }
+
+    /// `structuredClone(value)` of a clonable value: an owned copy (values never share).
+    pub(super) fn structured_clone(
+        &self,
+        args: &[Expr],
+        scope: &Scopes,
+    ) -> Result<(Scalar, String)> {
+        let [value] = args else {
+            return invalid("structuredClone takes one value");
         };
         let ty = self.expression_type(value, scope)?;
         if ty == Scalar::date() {
@@ -7878,7 +7887,7 @@ impl Emitter<'_> {
                 format!("({rendered}).as_ref().map(|__tsr_d| __tsr_d.copy())"),
             ));
         }
-        if !clonable(ty, &records, 0) {
+        if !self.clonable_value(ty) {
             return invalid(format!("structuredClone cannot copy {ty}"));
         }
         if let Some((place, ty)) = self.place(value, scope)? {

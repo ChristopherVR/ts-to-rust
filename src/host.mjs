@@ -3593,7 +3593,7 @@ export function createHost(ctx) {
       if (node.arguments.length === 2 && !noTransfer(node.arguments[1])) return ctx.transferClone(node, locals);
       if (node.arguments.length !== 1 && node.arguments.length !== 2) fail(node, 'structuredClone takes a value and optional options');
       const value = ctx.expression(strip(node.arguments[0]), locals);
-      return { type: value.type, ir: { kind: 'host', op: 'structuredClone', args: [value.ir] } };
+      return { type: value.type, ir: ctx.cloneCall(value) ?? { kind: 'host', op: 'structuredClone', args: [value.ir] } };
     }
     const target = node.expression;
     if (!ts.isPropertyAccessExpression(target)) return undefined;
@@ -4242,7 +4242,9 @@ export function createHost(ctx) {
           || primitiveStep(value.type);
         const later = !fresh && inputs.slice(index + 1).find(next => ts.isSpreadElement(next) ? !ctx.isPure(strip(next.expression)) : !settled(next));
         if (later) fail(later, `${what} output of an object followed by an argument that may change it is unsupported (the object is shown after every argument runs)`);
-        const read = checker.isArrayType(checker.getTypeAtLocation(arg)) ? ctx.readShared(value, arg) : value;
+        const argument = checker.getTypeAtLocation(arg);
+        // (An array that may have gaps is shown with what it holds beside its elements.)
+        const read = checker.isArrayType(argument) && !ctx.gapped(argument) ? ctx.readShared(value, arg) : value;
         let shape = typedArray(arg, read) ? undefined : ctx.inspectShape(checker.getTypeAtLocation(arg), read.type, arg);
         // A local array with holes: its missing elements are holes, not `undefined`.
         if (shape?.t === 'array' && ctx.holeyArray(strip(arg), locals)) {

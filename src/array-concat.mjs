@@ -1,0 +1,103 @@
+// `items.concat(more, item)`: a new array of the elements of `items`, then those of each argument
+// that is an array, and each other argument itself. JavaScript reads the arrays after every
+// argument is evaluated, so an argument that runs code is only taken where that code cannot
+// change an array already named.
+import ts from 'typescript';
+
+export function createArrayConcat(ctx) {
+  const { checker, fail, isPure, stripParens, elementOf, unshared, valueType, safeValueType, expression, readShared,
+    owned, coerce } = ctx;
+  const F = ts.TypeFlags;
+  let count = 0;
+
+  // Whether an argument is an array (whose elements are added), or never one. Undefined for a
+  // value whose type does not tell.
+  function spreads(node) {
+    const type = checker.getTypeAtLocation(node);
+    const parts = type.isUnion() ? type.types : [type];
+    if (parts.some(part => part.flags & (F.Any | F.Unknown | F.TypeParameter | F.NonPrimitive))) return undefined;
+    const arrays = parts.filter(part => checker.isArrayLikeType(part));
+    if (!arrays.length) return parts.some(part => part.flags & F.Object && !part.getProperties().length) ? undefined : false;
+    return arrays.length === parts.length ? true : undefined;
+  }
+
+  // Whether evaluating an argument runs no code that could change anything.
+  function quiet(node) {
+    node = stripParens(node);
+    if (ts.isArrayLiteralExpression(node)) return node.elements.every(item => quiet(ts.isSpreadElement(item) ? item.expression : item));
+    return isPure(node);
+  }
+
+  // Whether running `later` may change the array `node` names: it names the same variable, or
+  // the variable is one a closure uses, or the array is held by an object.
+  function changes(later, node) {
+    if (quiet(later)) return false;
+    node = stripParens(node);
+    if (ts.isArrayLiteralExpression(node) || ts.isCallExpression(node)) return false;
+    if (!ts.isIdentifier(node)) return true;
+    const symbol = checker.getSymbolAtLocation(node);
+    const declaration = symbol?.valueDeclaration;
+    const owner = declaration && ts.findAncestor(declaration, ts.isFunctionLike);
+    if (!owner) return true;
+    let found = false;
+    (function scan(at, nested) {
+      if (found) return;
+      if (ts.isIdentifier(at) && at.text === node.text && checker.getSymbolAtLocation(at) === symbol
+          && (nested || at.pos >= later.pos && at.end <= later.end)) found = true;
+      ts.forEachChild(at, child => scan(child, nested || child !== owner && ts.isFunctionLike(child)));
+    })(owner, false);
+    return found;
+  }
+
+  // The call `target.concat(...)` of an array, or undefined when it is another `concat`.
+  function lower(node, target, locals) {
+    const own = unshared(safeValueType(checker.getTypeAtLocation(target.expression)) ?? '');
+    if (!elementOf(own)) return undefined;
+    const type = unshared(valueType(checker.getTypeAtLocation(node)));
+    if (!elementOf(type)) return undefined;
+    const inputs = [{ node: target.expression, spread: true }];
+    for (const argument of node.arguments) {
+      if (ts.isSpreadElement(argument)) return fail(argument, 'concat of spread arguments is unsupported; add the arrays with [...a, ...b]');
+      const spread = spreads(argument);
+      if (spread === undefined) return fail(argument, 'concat of a value that may or may not be an array is unsupported');
+      inputs.push({ node: argument, spread });
+    }
+    const parts = [];
+    const bindings = [];
+    inputs.forEach((input, index) => {
+      const later = inputs.slice(index + 1).filter(other => !quiet(other.node));
+      const literal = stripParens(input.node);
+      if (input.spread && ts.isArrayLiteralExpression(literal) && !literal.elements.length) return;
+      if (input.spread && index && ts.isArrayLiteralExpression(literal) && !literal.elements.some(ts.isOmittedExpression)) {
+        const ir = ctx.arrayElements(literal.elements, type, locals);
+        return void parts.push(later.length ? bound(ir) : ir);
+      }
+      let value = expression(input.node, locals);
+      if (!input.spread) {
+        let ir = coerce(owned(value, input.node), elementOf(type), input.node);
+        if (later.length) ir = bound(ir);
+        return void parts.push({ kind: 'arrayliteral', type, items: [ir] });
+      }
+      if (later.some(other => changes(other.node, input.node))) {
+        fail(input.node, 'concat with an argument that may change the array is unsupported; evaluate the argument first');
+      }
+      value = readShared(value, input.node);
+      const element = elementOf(value.type);
+      if (!element) fail(input.node, `concat of ${value.type} is unsupported`);
+      if (value.type !== type) {
+        const name = '__tsr_concat_item' + count++;
+        parts.push({ kind: 'arraycallback', op: 'map', input: value.ir, callback: { type: elementOf(type), element: name,
+          body: [{ kind: 'return', value: coerce({ type: element, ir: { kind: 'variable', name } }, elementOf(type), input.node) }] } });
+      } else parts.push(value.ir);
+    });
+    function bound(ir) {
+      const name = '__tsr_concat' + count++;
+      bindings.push({ name, value: ir });
+      return { kind: 'variable', name };
+    }
+    const made = parts.length ? { kind: 'arrayconcat', type, parts } : { kind: 'arrayliteral', type, items: [] };
+    return { type, ir: bindings.reduceRight((then, { name, value }) => ({ kind: 'bind', name, value, then }), made) };
+  }
+
+  return { lower };
+}

@@ -386,9 +386,12 @@ pub(crate) enum InspectShape {
         root: String,
         classes: Vec<InspectObjectClass>,
     },
-    /// A collection held by a shared handle.
+    /// A collection held by a shared handle; an array with `gaps` has plain properties and
+    /// stored `undefined` elements beside it (see native/src/gap_extras.rs).
     Shared {
         v: Box<InspectShape>,
+        #[serde(default)]
+        gaps: bool,
     },
     /// The record or class hierarchy at this index of the module's `inspect` table.
     Ref {
@@ -978,6 +981,20 @@ pub(crate) enum WeakOp {
     Register,
     /// `registry.unregister(token)`.
     Unregister,
+    /// What an array written at any index holds beside its elements, by its identity (see
+    /// native/src/gap_extras.rs): sets, reads or removes a plain property, or lists their keys.
+    GapPut,
+    GapRead,
+    GapDrop,
+    GapKeys,
+    /// Records an `undefined` element as stored, or as not, asks for one, or lists them.
+    GapMark,
+    GapUnmark,
+    GapMarked,
+    GapMarks,
+    /// `structuredClone` of a value holding shared handles, with the extras of its arrays or not.
+    GapClone,
+    Clone,
 }
 
 /// The numeric fields in a resolved Gregorian Date format.
@@ -2048,6 +2065,9 @@ pub(crate) enum Expr {
         symbolcheck: bool,
         #[serde(rename = "type", default)]
         ty: Option<Scalar>,
+        /// The classes that stand for plain arrays and objects (`Clone`).
+        #[serde(default)]
+        classes: Vec<String>,
     },
     /// `items.map(callback)` and the other callback methods; `initial` is reduce's start value.
     ArrayCallback {

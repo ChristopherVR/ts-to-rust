@@ -83,6 +83,15 @@ export function createTypes(checker, isLibrary) {
     return found;
   }
 
+  // The types a type holds: its type arguments, properties and indexed values.
+  function inner(part) {
+    if (!(part.flags & F.Object)) return [];
+    if (isReference(part) && checker.getTypeArguments(part).length) return [...checker.getTypeArguments(part), ...isLibraryType(part) ? [] : fields(part)];
+    return isLibraryType(part) ? [] : fields(part);
+  }
+  const fields = part => [...part.getProperties().filter(property => !(property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor))).map(property => checker.getTypeOfSymbol(property)),
+    ...checker.getIndexInfosOfType(part).map(info => info.type)];
+
   // The places where `have` admits a gap and `lack` does not: each a path of steps (`0` the element
   // of an array or the first type argument, `index` the value of a dictionary, `{ tuple }`) from
   // the declaration `base` of a property on the way, or from the root where there is none.
@@ -166,7 +175,7 @@ export function createTypes(checker, isLibrary) {
     }
     return stop(at, 'a type that may have gaps cannot be written here');
   }
-  return { isArray, elementOf, gapped, holdsGaps, missing, text, textAt, members, isLibraryType };
+  return { isArray, elementOf, gapped, holdsGaps, inner, missing, text, textAt, members, isLibraryType };
 }
 
 // Writes the gap into the source: `changes` receives `{ start, end, edits, file }`.

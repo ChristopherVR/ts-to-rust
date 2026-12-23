@@ -761,7 +761,6 @@ test('arrays with holes outside the exact forms fail at conversion', async t => 
   await rejects(t, [
     ['returned when it stores undefined alongside holes', 'function f(x: (number | undefined)[]): (number | undefined)[] { return x; }\nexport function g(): string { const a = [1, , undefined]; const b = f(a); return b.join(); }',
       /cannot be returned when it stores undefined alongside holes/u],
-    ['element increment as a value', `export function g(): string { ${holey} const x = a[1]!++; return a.join() + x; }`, /element increments only as statements/u],
     ['find taking an array that stores both', 'export function g(): string { const a = [1, , 2]; a.push(undefined); return String(a.find((x, i, all) => all.length > i)); }',
       /find of an array that stores both holes and undefined cannot take the array as an argument/u],
     ['sorted as a value kept while the array still changes', 'export function g(): string { const a = [3, , 1]; const b = a.sort(); a.push(1); return b.join() + a.length; }', /can be sorted as a value only to read the result at once/u],
@@ -1099,10 +1098,12 @@ class LengthIncrementParameterGivenFieldK { xs: string[] = []; }
 function lengthIncrementParameterGivenFieldF(a: string[]): void { a.length++; }
 export function lengthIncrementParameterGivenFieldG(): string { const k = new LengthIncrementParameterGivenFieldK(); lengthIncrementParameterGivenFieldF(k.xs); return k.xs.join(); }
 export function lengthIncrementParameterGivenField(): string { return [String(lengthIncrementParameterGivenFieldG())].join(' ; '); }
+export function incrementAsValueG(): string { const a: number[] = []; a[a.length + 1] = 2; const x = a[1]!++; return a.join() + x; }
+export function incrementAsValue(): string { return [String(incrementAsValueG())].join(' ; '); }
 function h(): number[] { return [1]; }
 export function lengthGrowthCallResultG(): string { const a = h(); a.length += 2; return a.join(); }
 export function lengthGrowthCallResult(): string { return [String(lengthGrowthCallResultG())].join(' ; '); }
-export function run(): string { return [fieldAliased(), fieldPassedFunction(), fieldReturned(), fieldDestructured(), fieldReadThroughOptionalChaining(), fieldSortedAsValue(), fieldSpliced(), fieldGivenSpread(), moduleDataCopied(), spreadIntoDenseArray(), parameterGivenModuleData(), parameterFunctionUsedAsValue(), moduleDataMadeAnotherWay(), lengthIncrementParameterGivenField(), lengthGrowthCallResult()].join('\\n@@'); }
+export function run(): string { return [fieldAliased(), fieldPassedFunction(), fieldReturned(), fieldDestructured(), fieldReadThroughOptionalChaining(), fieldSortedAsValue(), fieldSpliced(), fieldGivenSpread(), moduleDataCopied(), spreadIntoDenseArray(), parameterGivenModuleData(), parameterFunctionUsedAsValue(), moduleDataMadeAnotherWay(), lengthIncrementParameterGivenField(), lengthGrowthCallResult(), incrementAsValue()].join('\\n@@'); }
 `;
 test('arrays with holes handed to other code match Node', t => compareStrings(t, HANDED, ['run']));
 test('arrays with holes stored and aliased match Node', t => compareStrings(t, STORED, ['run']));

@@ -999,8 +999,6 @@ export function createHoles(ctx) {
     // Dynamically typed arrays keep their own holes (src/dynamic.mjs).
     const element = checker.getTypeArguments(type)[0];
     if (!element || element.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
-    // (Generic code is analyzed for each instance.)
-    for (let at = node; at; at = at.parent) if (at.typeParameters?.length) return false;
     const receiver = stripParens(ctx.stripAssertions(array));
     const declaration = ts.isIdentifier(receiver) && checker.getSymbolAtLocation(receiver)?.valueDeclaration;
     if (declaration && ts.isVariableDeclaration(declaration) && declared(declaration)) return false;

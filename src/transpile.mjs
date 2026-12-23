@@ -34,6 +34,7 @@ import { assignedWithin, constantPerIteration, iterationCells, madeInIteration, 
 import { isolateExports } from './isolated-exports.mjs';
 import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteGapArrays } from './gap-arrays.mjs';
+import { createGapExtras, readsGaps } from './gap-extras.mjs';
 import { liftsIndexRefusal, rewriteIndexWrites } from './index-writes.mjs';
 import { rewriteDestructuring } from './destructuring-forms.mjs';
 import { rewriteGenericMembers, writtenMemberNames } from './generic-members.mjs';
@@ -45,6 +46,8 @@ import { rewriteObjectMethods } from './object-methods.mjs';
 import { rewriteLiteralClasses } from './literal-classes.mjs';
 import { fieldRead, inspectedProperty, isLiteralClass, literalProperties } from './literal-properties.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
+import { createArrayConcat } from './array-concat.mjs';
+import { rewriteCastElements } from './cast-elements.mjs';
 import { createDictLogical } from './dict-logical.mjs';
 import { rewriteStaticThis } from './static-this.mjs';
 import { rewriteComputedMembers } from './computed-members.mjs';
@@ -649,6 +652,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     program = intlOptions;
     source = program.getSourceFile(input);
   }
+  // Array literals whose elements are cast where they are read (src/cast-elements.mjs).
+  const casts = rewriteCastElements(program, source, host, errorsOf);
+  if (casts) {
+    program = casts;
+    source = program.getSourceFile(input);
+  }
   // Names given to console methods (src/console-aliases.mjs).
   const consoles = rewriteConsoleAliases(program, source, host, errorsOf);
   if (consoles) {
@@ -680,14 +689,18 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     }
     // Arrays held in records, passed and returned are given gaps (src/gap-arrays.mjs). (A program
     // without a write that needs them has nothing to rewrite, whatever it is refused for.)
-    const gapped = rewriteGapArrays(program, source, host, errorsOf);
-    if (!gapped) throw error;
-    try {
-      return analyze(gapped.getSourceFile(input), gapped);
-    } catch (failure) {
-      if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('gaps: ' + failure.message);
-      throw error;
+    // Arrays that only the first rewrite takes and arrays that only this one takes may meet in one
+    // program: then this one runs on what the first wrote.
+    for (const written of guarded ? [program, guarded] : [program]) {
+      const gapped = rewriteGapArrays(written, written.getSourceFile(input), host, errorsOf);
+      if (!gapped) continue;
+      try {
+        return analyze(gapped.getSourceFile(input), gapped);
+      } catch (failure) {
+        if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('gaps: ' + failure.message);
+      }
     }
+    throw error;
   }
 }
 
@@ -1037,6 +1050,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     failShared: (node, kind, message) => failShared(node, kind, message),
     jsonPayload,
     inspectShape: (type, irType, node) => inspectShape(type, irType, node),
+    gapped: type => gaps.holdsGaps(type) && gaps.keepsExtras(),
+    // `structuredClone`, which copies the shared handles that stand for plain arrays and objects.
+    cloneCall: value => {
+      const classes = [...sharedCollections.values(), ...sharedRecords.values()].map(info => info.name);
+      return classes.length ? { kind: 'weakcall', op: gaps.keepsExtras() ? 'gapclone' : 'clone', args: [value.ir], classes } : undefined;
+    },
     inspectHazards: shape => inspectHazards(shape),
     // `--target browser`: `document`, `window` and the canvas classes exist.
     browser,
@@ -4256,6 +4275,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return reads ? [node] : [];
   }
 
+  // The locals the value of `node` may be that were made by such a read (`const row = rows[i]; return row;`).
+  function heldLocals(node) {
+    node = stripAssertions(node);
+    while (ts.isNonNullExpression(node)) node = stripAssertions(node.expression);
+    if (ts.isConditionalExpression(node)) return [...heldLocals(node.whenTrue), ...heldLocals(node.whenFalse)];
+    if (ts.isBinaryExpression(node) && [K.QuestionQuestionToken, K.BarBarToken, K.AmpersandAmpersandToken].includes(node.operatorToken.kind)) {
+      return [...heldLocals(node.left), ...heldLocals(node.right)];
+    }
+    const declaration = ts.isIdentifier(node) && checker.getSymbolAtLocation(node)?.valueDeclaration;
+    return declaration && ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name) && declaration.initializer
+      && heldReads(declaration.initializer).length ? [node] : [];
+  }
+
   // Module data stored in a value, returned or kept by a callee is copied, which is exact unless
   // the program changes or compares it, or a collection inside it, under the new name
   // (`x.v.push(1)` after `{ v: list }`, `get().push(1)` of `() => list`). Then its kind is shared.
@@ -6618,6 +6650,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           && ['map', 'filter', 'slice', 'concat', 'flat', 'flatMap', 'toSorted', 'toReversed', 'split'].includes(init.expression.name.text)
           && isLibrary(checker.getSymbolAtLocation(init.expression.name)));
     };
+    // Whether the object made by the class `name` names is only stored by the initializer `start`, so
+    // that no code of the initializer can run its accessors.
+    const stored = (name, start) => {
+      let at = name.parent;
+      if (!ts.isNewExpression(at) || at.expression !== name) return false;
+      while (at !== start) {
+        const { parent } = at;
+        if (!(ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isSatisfiesExpression(parent)
+          || ts.isObjectLiteralExpression(parent) || ts.isPropertyAssignment(parent) || ts.isArrayLiteralExpression(parent)
+          || ts.isNewExpression(parent) && /^__tsrObject\d/u.test(parent.expression.getText()))) return false;
+        at = parent;
+      }
+      return true;
+    };
     const visitReads = (start, binding) => {
       const seen = new Set();
       const bodies = new Set();
@@ -6632,8 +6678,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
                 && ts.isFunctionLike(stripAssertions(declaration.initializer)) ? declaration.initializer : undefined;
             if (body) {
               seen.add(declaration);
-              bodies.add(body);
-              visit(body, false);
+              // (Making an object literal's class runs no accessor or method of it: src/literal-classes.mjs.)
+              for (const part of ts.isClassLike(body) && /^__tsrObject\d/u.test(body.name?.text ?? '') && stored(node, start)
+                ? body.members.filter(member => ts.isConstructorDeclaration(member) || ts.isPropertyDeclaration(member)) : [body]) {
+                bodies.add(part);
+                visit(part, false);
+              }
             }
           }
         }
@@ -7838,7 +7888,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const checked = value?.type === DYN && dynamic.checkedReceiver(node);
     if (checked) return { type: checked.type, ir: checked.check(value.ir) };
     if (value?.type === DYN) return dynamic.narrow(value, node);
-    return readsCollection(node) ? readShared(value, node) : value;
+    return readsCollection(node) && !(gaps.keepsExtras() && gaps.shown(node)) ? readShared(value, node) : value;
   }
 
   // The type of `new Array(n).fill(v)`, which TypeScript gives `any[]`: where the place it goes
@@ -8774,7 +8824,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && !q(node.expression) && !q(node)
         && ['push', 'pop', 'shift', 'unshift', 'splice', 'fill', 'copyWithin', 'sort', 'reverse'].includes(node.expression.name.text)) {
       const receiver = stripParens(node.expression.expression);
-      let info = handleAt(receiver, locals);
+      // (`Array(3).fill(null)` makes its array as `new Array(3).fill(null)` does.)
+      let info = isArrayConstruction(receiver) ? undefined : handleAt(receiver, locals);
       if (!info && node.expression.name.text === 'copyWithin') {
         // A fresh typed array needs a handle too when copyWithin returns it.
         const kind = shareableKind(plainValueType(typeAt(receiver)));
@@ -9917,6 +9968,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (claimed) return claimed;
       const value = expression(node.expression, locals);
       if (ts.isAsExpression(node) && ts.isConstTypeReference(node.type) || ts.isSatisfiesExpression(node)) return value;
+      // `undefined as void`: the gap of an array (src/gap-arrays.mjs).
+      if (value.type === 'undefined' && checker.getTypeAtLocation(node).flags & ts.TypeFlags.Void) return value;
       const target = valueType(checker.getTypeAtLocation(node));
       // An `unknown` parameter holding whatever was thrown, claimed to be an Error where the claim
       // outlives this expression: reads of the kept Error would give the text of another value.
@@ -10622,7 +10675,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (absentGlobalChain(node)) return { type: 'undefined', ir: null };
       // Explicit type arguments are fine for a generic module function: instances follow the
       // checker's resolved signature.
-      if (q(node) || node.typeArguments && !funcs.get(targetSymbol(node.expression))?.generic) {
+      if (q(node) || node.typeArguments && !funcs.get(targetSymbol(node.expression))?.generic && !isArrayConstruction(node)) {
         fail(node, 'optional and generic calls are not supported');
       }
       const target = node.expression;
@@ -12098,7 +12151,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (elementOf(irType)) {
       const element = checker.getIndexTypeOfType(defined, ts.IndexKind.Number);
       if (!element) unsupported('this array');
-      return { t: 'array', v: inspectShape(element, elementOf(irType), node) };
+      const shape = inspectShape(element, elementOf(irType), node);
+      return { t: 'array', v: shape.t === 'opt' && gaps.holdsGaps(defined) ? { t: 'hole', v: shape.v } : shape };
     }
     if (dictOf(irType)) {
       const element = checker.getIndexTypeOfType(defined, ts.IndexKind.String);
@@ -12121,7 +12175,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     // A shared collection is shown from a copy of what its handle holds.
     const held = sharedCollectionOf(irType);
-    if (held) return { t: 'shared', v: inspectShape(type, held.items.type, node) };
+    if (held) {
+      const v = inspectShape(type, held.items.type, node);
+      return { t: 'shared', v, ...v.v?.t === 'hole' && gaps.keepsExtras() ? { gaps: true } : {} };
+    }
     if (settledTypes.has(irType)) return settledShape(type, irType, node);
     const record = recordOf(irType);
     const shared = record && sharedRecords.get(record);
@@ -16169,6 +16226,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: bigTyped(readType) ? optionalOf('bigint') : 'optionalnumber',
         ir: { kind: 'arrayat', input: { kind: 'typedtoarray', input: input.ir }, index, relative: true } };
     }
+    if (elementOf(readType) && name === 'concat') {
+      const joined = arrayConcat.lower(node, target, locals);
+      if (joined) return joined;
+    }
     if (elementOf(readType) && (name === 'toReversed' || name === 'toSorted')) {
       const reverse = name === 'toReversed';
       if (reverse && node.arguments.length) fail(node, 'toReversed takes no arguments');
@@ -16692,7 +16753,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     weakref: { deref: ['deref', 0] },
     finreg: { register: ['register', 2, 3], unregister: ['unregister', 1] },
   };
+  // Arrays that may have gaps (src/gap-extras.mjs).
+  const gaps = createGapExtras({ checker, fail, failShared, sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile), sharedCollectionOf, elementOf, coerce,
+    expression: (node, locals) => expression(node, locals), owned: (value, node) => owned(value, node) });
   function weakExpression(node, locals) {
+    const extras = gaps.lower(node, locals);
+    if (extras) return extras;
     const weakType = target => {
       const type = typeAt(target);
       const lowered = safeValueType(type);
@@ -21772,6 +21838,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (tupleOf(expr.type)) return tuplePattern(pattern, expr, mutable, locals);
     if (elementOf(expr.type)) return arrayPattern({ name: pattern }, expr, mutable, locals);
+    // A shared array (a parameter, or a field of an outer pattern): its elements as they are now.
+    const shared = sharedCollectionOf(expr.type);
+    if (shared && elementOf(shared.sharedCollection)) {
+      const pure = pattern.elements.every(item => ts.isOmittedExpression(item) || ts.isIdentifier(item.name) && (!item.initializer || isPure(item.initializer)));
+      return arrayPattern({ name: pattern }, pure ? consumeShared(expr, shared) : readShared(expr, pattern), mutable, locals);
+    }
     if (expr.type === 'match' && !mutable) return matchPattern(pattern, expr, locals);
     if (generatorParts(expr.type)?.async === false) return arrayPattern({ name: pattern }, generators.takeValues(pattern, expr), mutable, locals);
     fail(pattern, 'array destructuring requires an array or tuple value');
@@ -27513,6 +27585,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const settledLogical = new Set();
   const readBackContext = { checker, isLibrary: isDefaultLibrary,
     files: program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) };
+  const arrayConcat = createArrayConcat({ arrayElements: (elements, type, locals) => arrayElements(elements, type, locals), checker, fail, isPure: node => isPure(node), stripParens, elementOf, unshared, valueType, safeValueType,
+    expression: (node, locals) => expression(node, locals), readShared: (value, node) => readShared(value, node),
+    owned: (value, node) => owned(value, node), coerce: (value, type, node) => coerce(value, type, node) });
   const dictLogical = createDictLogical({ checker, fail, stripParens, q, isPure: node => isPure(node), dictOf, definedOf, optionalOf,
     expression: (node, locals) => expression(node, locals), coerce: (value, target, node) => coerce(value, target, node),
     owned: (value, node) => owned(value, node), valueType: type => valueType(type), chainValues,
@@ -30838,7 +30913,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         const fn = funcs.get(targetSymbol(callee));
         if (fn) {
-          into.callees.add(fn.declaration);
+          if (!readsGaps(fn.declaration)) into.callees.add(fn.declaration);
           known = true;
         }
         // A local `const f = (...) => ...` (or conditional over known functions) changes what its body changes.
@@ -31870,7 +31945,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function returned(value, node) {
     ownData(value, node);
     if (!sharedRead(value) && isCollection(definedOf(value.type) ?? value.type ?? '') && !unsharedFieldReturn(node)
-        && !frozenStateReturn(node)) for (const part of heldReads(node)) exactHeld(value.type, part, spreadReturn);
+        && !frozenStateReturn(node)) for (const part of [...heldReads(node), ...heldLocals(node)]) exactHeld(value.type, part, spreadReturn);
     // A flatMap callback's array is read for its elements at once: a copy reads the same.
     if (sharedRead(value) && elementOf(value.type) && (spreadReturn || unsharedFieldReturn(node))) {
       return { type: value.type, ir: { kind: 'arrayslice', input: value.ir, start: { kind: 'literal', type: 'f64', value: '0' } } };
