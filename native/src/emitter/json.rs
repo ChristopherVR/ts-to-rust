@@ -44,22 +44,14 @@ impl Emitter<'_> {
         if (json.replacer.is_some() || json.keys.is_some()) && !matches!(shape, JsonShape::Dyn) {
             return invalid("a JSON.stringify replacer needs a dynamic value");
         }
-        // A borrowed record or array parameter is a reference already.
+        // A borrowed record or array parameter is a reference already, and so is the value an
+        // optional chain names.
         let borrowed = matches!(value, Expr::Variable { name } if scope.get(name).is_some_and(|local| local.borrowed));
         let (binding, ty) = match self.place(value, scope)? {
-            Some((place, ty))
-                if borrowed
-                    && (ty.record_name().is_some()
-                        || ty.element().is_some()
-                        || ty.is_class()
-                        || ty == Scalar::error()
-                        || ty == Scalar::Text) =>
-            {
-                (
-                    format!("let __tsr_json_0: &{} = {place};", Self::json_view(ty)),
-                    ty,
-                )
-            }
+            Some((place, ty)) if borrowed && ty.is_owned() => (
+                format!("let __tsr_json_0: &{} = {place};", Self::json_view(ty)),
+                ty,
+            ),
             Some((place, ty)) => (
                 format!("let __tsr_json_0: &{} = &{place};", Self::json_view(ty)),
                 ty,

@@ -5,6 +5,12 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Everyday forms that failed at conversion work: `sort`, `reverse` and `fill` on an array field
+  (`this.items.sort(compare)`), `return (cache[key] = value)` on a dictionary, `JSON.stringify` and
+  `Object.keys` of objects made with `{ ...item, ...patch }`, `Object.entries` and `Object.values` of
+  objects holding arrays, and `JSON.stringify` of a value that may be `undefined`.
+- Fixed: `flat()` left arrays the program shares unflattened, and rows that are tuples or only
+  sometimes arrays; the first now flatten and the others fail at conversion.
 - Async functions, callbacks and generators share the variables and collections they capture or are
   passed when the program changes them, instead of failing at conversion. Each `for` iteration keeps
   its own variable: a generator made inside a loop saw the last one's.

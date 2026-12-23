@@ -6,7 +6,7 @@
 //                                              origin/main), plus files whose name matches a
 //                                              changed source file, plus the core set below
 //   node scripts/test.mjs <name|file>...       the named files (`classes` = test/classes.test.mjs)
-//   node scripts/test.mjs --shard 1/2          every second test file (CI splits the run so)
+//   node scripts/test.mjs --shard 1/4          every fourth test file (CI splits the run so)
 //
 // --jobs N sets how many files run at once (default: a third of the CPUs, at least 2; the
 // TS_TO_RUST_TEST_JOBS environment variable also sets it). Each file builds and runs Rust, so

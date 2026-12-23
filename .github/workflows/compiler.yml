@@ -32,8 +32,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2025]
-        # Each shard runs every second test file; together they run all of them.
-        shard: [1, 2]
+        # Each shard runs every fourth test file; together they run all of them.
+        shard: [1, 2, 3, 4]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -51,7 +51,7 @@ jobs:
       - run: cargo install wasm-bindgen-cli --version =0.2.130 --locked
       - run: npm ci --ignore-scripts
       - run: npx playwright install --with-deps chromium
-      - run: npm test -- --shard ${{ matrix.shard }}/2
+      - run: npm test -- --shard ${{ matrix.shard }}/4
   package:
     # The crates.io package: its file list, and a build of it alone (what `cargo install` does).
     runs-on: ubuntu-24.04
