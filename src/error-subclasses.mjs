@@ -4,7 +4,7 @@
 // Each built-in type a program extends is an abstract class below the root of the Error classes,
 // which gives its objects `name` ("TypeError") and lets `instanceof` find them. An override of
 // `toString` is reached through one function testing the object's class, which every Error made of
-// such an object carries (native/src/emitter/errors.rs): `String(e)`, a template and `+` call it,
+// such an object carries (native/src/emitter/classes.rs): `String(e)`, a template and `+` call it,
 // while `stack`, console output and the report of an uncaught error keep `name: message`, as in
 // Node.js.
 import ts from 'typescript';
@@ -51,8 +51,36 @@ export function createErrorSubclasses({ errorRoot, className, classType, classLi
       value: { kind: 'textliteral', units: units(info.builtinError) } };
   }
 
-  // A declaration of `toString` on a class extending Error. It runs where JavaScript converts the
-  // object, which compiled code treats as reading only. `valueOf` and `[Symbol.toPrimitive]`
+  // A conversion is lowered as a read of the Error, which nothing orders against writes: the
+  // override, and the program's functions it calls, may only change their own locals.
+  function checkReads(body, seen) {
+    const local = node => {
+      while (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isParenthesizedExpression(node)
+          || ts.isNonNullExpression(node) || ts.isAsExpression(node)) node = node.expression;
+      const declaration = ts.isIdentifier(node) && checker.getSymbolAtLocation(node)?.valueDeclaration;
+      return Boolean(declaration) && declaration.pos >= body.pos && declaration.end <= body.end;
+    };
+    (function scan(node) {
+      const assigned = ts.isBinaryExpression(node) && node.operatorToken.kind >= K.FirstAssignment
+        && node.operatorToken.kind <= K.LastAssignment ? node.left
+        : (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) ? node.operand
+        : ts.isDeleteExpression(node) ? node.expression
+        : ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && CHANGING.has(node.expression.name.text)
+          ? node.expression.expression : undefined;
+      if (assigned && !local(assigned)) fail(node, 'a toString of a class extending Error that changes state is unsupported');
+      if (ts.isCallExpression(node)) {
+        const called = checker.getResolvedSignature(node)?.declaration;
+        if (called?.body && !called.getSourceFile().isDeclarationFile && !seen.has(called.body)) {
+          seen.add(called.body);
+          checkReads(called.body, seen);
+        }
+      }
+      ts.forEachChild(node, scan);
+    })(body);
+  }
+
+  // A declaration of `toString` on a class extending Error. `valueOf` and `[Symbol.toPrimitive]`
   // would decide some conversions instead, which compiled errors do not follow.
   function checkConversion(member, key) {
     if (key !== 'toString') {
@@ -61,26 +89,7 @@ export function createErrorSubclasses({ errorRoot, className, classType, classLi
     if (!ts.isMethodDeclaration(member) || member.asteriskToken || member.typeParameters?.length || member.parameters.length) {
       fail(member, 'toString of a class extending Error must be a method without parameters');
     }
-    const body = member.body;
-    if (body) {
-      const local = node => {
-        while (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isParenthesizedExpression(node)
-            || ts.isNonNullExpression(node) || ts.isAsExpression(node)) node = node.expression;
-        const declaration = ts.isIdentifier(node) && checker.getSymbolAtLocation(node)?.valueDeclaration;
-        return Boolean(declaration) && declaration.pos >= body.pos && declaration.end <= body.end;
-      };
-      (function scan(node) {
-        const assigned = ts.isBinaryExpression(node) && node.operatorToken.kind >= K.FirstAssignment
-          && node.operatorToken.kind <= K.LastAssignment ? node.left
-          : (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-            && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) ? node.operand
-          : ts.isDeleteExpression(node) ? node.expression
-          : ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && CHANGING.has(node.expression.name.text)
-            ? node.expression.expression : undefined;
-        if (assigned && !local(assigned)) fail(node, 'a toString of a class extending Error that changes state is unsupported');
-        ts.forEachChild(node, scan);
-      })(body);
-    }
+    if (member.body) checkReads(member.body, new Set([member.body]));
     overridden = true;
   }
 

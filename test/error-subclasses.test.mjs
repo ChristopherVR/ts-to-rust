@@ -303,6 +303,24 @@ export async function run(): Promise<string> {
 `, ['run']);
 });
 
+test('module data, generic classes and assert.throws see the built-in type', async t => {
+  await compareStrings(t, `
+import assert from 'node:assert/strict';
+class Invalid<T> extends TypeError { constructor(readonly value: T) { super('invalid ' + String(value)); } }
+class Named extends RangeError { override toString(): string { return 'Named ' + this.message; } }
+const NAMED = new Named('module');
+export function run(): string {
+  const all: Error[] = [new Invalid<number>(3), new Invalid<string>('s'), NAMED];
+  const out = all.map(e => \`\${e.name} \${e.message} \${e instanceof TypeError} \${e instanceof RangeError} \${e instanceof Invalid} \${e}\`);
+  try { throw NAMED; } catch (e) { out.push(String(e === NAMED), String(e instanceof RangeError), String(e)); }
+  assert.throws(() => { throw new Invalid('a'); }, TypeError);
+  assert.throws(() => { throw new Invalid('b'); }, Invalid);
+  assert.throws(() => { throw new Invalid('c'); }, { name: 'TypeError', message: 'invalid c' });
+  return out.join(',');
+}
+`, ['run']);
+});
+
 // Node.js prints an uncaught error from its stack, not through `toString`; the compiled program's
 // error shows the same `name: message`.
 test('an error that nothing catches keeps its name and message', t => {
@@ -327,6 +345,8 @@ test('forms compiled errors would not follow fail at conversion', async t => {
     ['parameters', 'class V extends Error { override toString(verbose?: boolean): string { return verbose ? "v" : "s"; } }\nexport function f(): string { return String(new V()); }',
       /must be a method without parameters/u],
     ['a change of state', 'class V extends Error { count = 0; override toString(): string { this.count++; return "v"; } }\nexport function f(): string { return String(new V()); }',
+      /changes state is unsupported/u],
+    ['a change of state in a method it calls', 'class V extends Error { count = 0; next(): number { return ++this.count; } override toString(): string { return "v" + this.next(); } }\nexport function f(): string { return String(new V()); }',
       /changes state is unsupported/u],
     ['a throw', 'class V extends Error { override toString(): string { if (!this.message) throw new Error("x"); return "v"; } }\nexport function f(): string { return String(new V()); }',
       /can throw is unsupported/u],

@@ -33,7 +33,7 @@ class ApiError extends Error {
 }
 ```
 
-The override is what `String(e)`, a template, `+`, `e.toString()` and `String` of a value holding the object give, and `super.toString()` above it gives `name: message`. As in Node.js, `stack`, `console.log`, `util.inspect` and the report of an uncaught error do not call it. The override takes no parameters, cannot throw, and cannot assign, increment or delete anything, or call an array, `Map` or `Set` method that changes what is not its own local; `%s` of such an object after a format string fails at conversion. `valueOf` and `[Symbol.toPrimitive]` on a class extending `Error` fail at conversion.
+The override is what `String(e)`, a template, `+`, `e.toString()` and `String` of a value holding the object give, and `super.toString()` above it gives `name: message`. As in Node.js, `stack`, `console.log`, `util.inspect` and the report of an uncaught error do not call it. The override takes no parameters, cannot throw, and (with the functions of the program it calls) cannot assign, increment or delete anything but its locals, or call an array, `Map` or `Set` method that changes one that is not; `%s` of such an object after a format string fails at conversion. `valueOf` and `[Symbol.toPrimitive]` on a class extending `Error` fail at conversion.
 
 ## `try`, `catch` and `finally`
 
