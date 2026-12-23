@@ -143,10 +143,10 @@ fn shapes(item: &str) -> Vec<&'static str> {
 /// Whether the function matches the `Infallible` result of a call that never returns, or holds a
 /// closure returning one.
 fn calls_never(item: &str) -> bool {
-    item.contains("::core::convert::Infallible")
-        || item.lines().any(|line| {
-            line.contains("match ") && (line.contains(") {}") || line.contains("? {}"))
-        })
+    item.lines().skip(1).any(|line| {
+        line.contains("Result<::core::convert::Infallible")
+            || line.contains("match ") && (line.contains(") {}") || line.contains("? {}"))
+    })
 }
 
 /// Whether an `if` has an `else` block with the text of the block before it.
