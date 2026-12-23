@@ -38,7 +38,7 @@ export function createErrorShapes({ inspectTable, classes, errorRoot, errorOwnFi
   });
 
   function errorClasses() {
-    return classes().filter(info => errorRoot() && info.root === errorRoot() && !info.synthetic && !info.template && !info.abstract);
+    return classes().filter(info => errorRoot() && info.root === errorRoot() && !info.synthetic && !info.generic && !info.abstract);
   }
 
   function classShape(info, node) {

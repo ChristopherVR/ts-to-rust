@@ -8,12 +8,32 @@ title: Errors and exceptions
 
 - `throw new Error(message, { cause })` and the other built-in error constructors (including `AggregateError`, also called without `new`) make the function return Rust `Result<T, Error>`, where the error's `Display` matches `Error.prototype.toString`. Callers propagate the error with `?`. A class extending `Error` can take `options?: ErrorOptions` and pass them on (`super(message, options)`); such a value can only be passed on. A class that leaves its constructor to `Error` takes them too (`new ServiceError(message, { cause })`). `e.cause` returns the attached cause (or `undefined` when absent), and `e.errors` returns an `AggregateError`'s error array. Its elements can be claimed as Errors (`e.errors as Error[]`, `e.errors.map((x: Error) => x.message)`) where the program lists and rejects with nothing else; elsewhere the claim fails at conversion, as does `return v as Error` of an `unknown` parameter given a caught value that may be something else.
 
-- Classes extending `Error` can be thrown too (see [Classes](classes.md#error-classes)).
+- Classes extending `Error` and the built-in error types can be thrown too (see [Classes extending the built-in errors](#classes-extending-the-built-in-errors)).
 - You can throw plain data objects and arrays. A local literal and its caught value share identity. Mutating a property through either reference changes what the other sees, even after a rethrow. A module-level record cannot be thrown or passed as `unknown` itself (the catch could change it, and here it would change a copy); `throw { ...data }`, a new object, works when its fields are strings, numbers and booleans.
 - You can throw a string, number, boolean, bigint, symbol, `null` or `undefined`. The value keeps its type through function calls, rethrows and `finally`. In an async function it becomes the [promise rejection reason](async.md#rejection-reasons). A conditional choosing among such values and errors (`throw error === undefined ? null : error`, an Error's `cause`) throws the one it chooses; elsewhere `c ? error : null` is an `Error | null` like any other.
 - You can throw or reject with an object of a class that does not extend `Error` (see [Class instances and functions](#class-instances-and-functions)), and with a function.
 - Module-level data that calls a fallible function panics on error, and data is initialized lazily on first use.
 - A function typed `never` returns `Result<Infallible, _>`; see [Functions](functions.md#never).
+
+## Classes extending the built-in errors
+
+A class can extend `Error`, `TypeError`, `RangeError`, `SyntaxError`, `ReferenceError`, `EvalError` or `URIError`, and further classes can extend it (see [Classes](classes.md#error-classes)). Its objects are `instanceof` its classes, the built-in type and `Error`, whether they are held as their class, as `Error` or `TypeError`, as `unknown`, or caught. Their `name` is the built-in type's until a constructor, a field or an assignment gives them one of their own. `AggregateError` and `SuppressedError` cannot be extended.
+
+Any of these classes can override `toString`:
+
+```ts
+class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+  }
+  override toString(): string {
+    return `${this.name}(${this.status}): ${this.message}`;
+  }
+}
+```
+
+The override is what `String(e)`, a template, `+`, `e.toString()` and `String` of a value holding the object give, and `super.toString()` above it gives `name: message`. As in Node.js, `stack`, `console.log`, `util.inspect` and the report of an uncaught error do not call it. The override takes no parameters, cannot throw, and (with the functions of the program it calls) cannot assign, increment or delete anything but its locals, or call an array, `Map` or `Set` method that changes one that is not; `%s` of such an object after a format string fails at conversion. `valueOf` and `[Symbol.toPrimitive]` on a class extending `Error` fail at conversion.
 
 ## `try`, `catch` and `finally`
 
@@ -32,7 +52,7 @@ The catch binding (`unknown` or `any`) supports:
 - `e.message`, `e.name` and data properties such as `e.detail` and `e[0]` on thrown data, including reads through a record or array assertion
 - `Array.isArray(e)` and `JSON.stringify(e)` for data
 - the same reads of a thrown [class instance](#class-instances-and-functions), without narrowing first
-- `String(e)`, template and `+` conversion (`Error.prototype.toString`);
+- `String(e)`, template and `+` conversion (`Error.prototype.toString`, or the thrown object's [`toString` override](#classes-extending-the-built-in-errors));
 - assertions to `Error`, or to a built-in subclass with no members of its own (`TypeError`, `RangeError`, `SyntaxError`, ...), such as `(e as Error).message` (see below for programs that throw primitives), and `name` or `message` of the Error a call gives (`toError(e).message`) where the function it calls asserts nothing;
 - `typeof e`, strict equality with a primitive, [loose equality](dynamic-values.md#narrowing) with a dynamic value, string, number, boolean, `null` or `undefined`, and operations on strings, numbers, booleans, bigints or symbols after a `typeof` check;
 - `e instanceof Error` (false for a primitive), `Error.isError(e)`, `e instanceof TypeError` and the other built-in error constructors;
@@ -181,4 +201,4 @@ A failed non-null assertion whose value is read at once by a property read (`x!.
 
 ## Not supported
 
-Objects with callable fields are outside the supported data shapes. A statically typed record copied across a function boundary can lose its identity. The uses of a caught value listed under [Class instances and functions](#class-instances-and-functions) fail at conversion. For the data shapes that preserve identity when thrown across the JavaScript boundary, see [interop](../modules/interop.md). Other uses of the catch binding (such as passing it where a type other than `unknown` or `Error` is expected before narrowing it), destructuring it other than as above, Error options other than an object literal `{ cause }`, overriding `toString` on a class extending `Error`, and the non-null assertions inside a `try` block with a `catch` not listed under [Panics versus errors](#panics-versus-errors) fail at conversion. Writing an Error's `stack`, `cause` or `errors` outside its class's constructor fails at conversion: the compiled Error holds these as its own values. Make a new Error instead.
+Objects with callable fields are outside the supported data shapes. A statically typed record copied across a function boundary can lose its identity. The uses of a caught value listed under [Class instances and functions](#class-instances-and-functions) fail at conversion. For the data shapes that preserve identity when thrown across the JavaScript boundary, see [interop](../modules/interop.md). Other uses of the catch binding (such as passing it where a type other than `unknown` or `Error` is expected before narrowing it), destructuring it other than as above, Error options other than an object literal `{ cause }`, the forms listed under [Classes extending the built-in errors](#classes-extending-the-built-in-errors), and the non-null assertions inside a `try` block with a `catch` not listed under [Panics versus errors](#panics-versus-errors) fail at conversion. Writing an Error's `stack`, `cause` or `errors` outside its class's constructor fails at conversion: the compiled Error holds these as its own values. Make a new Error instead.

@@ -519,7 +519,12 @@ pub mod __tsr_error {
         ::core::sync::atomic::AtomicBool,
         /// The address of the object of a class extending `Error`, or 0.
         ::core::sync::atomic::AtomicUsize,
+        /// `String(error)` of an object whose class overrides `toString`.
+        ::std::sync::OnceLock<Describe>,
     );
+
+    /// The string of a thrown object of a class extending `Error`, as its class gives it.
+    pub type Describe = fn(&(dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync)) -> ::std::vec::Vec<u16>;
 
     /// The frame `error.stack` shows where Node.js lists the frames of the running program.
     pub const FRAME: &str = "\n    at <compiled>";
@@ -575,7 +580,7 @@ pub mod __tsr_error {
         /// then), and one frame.
         pub fn stack(&self) -> ::std::vec::Vec<u16> {
             let mut stack = self.identity.1.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
-            stack.get_or_insert_with(|| framed(self.to_text())).clone()
+            stack.get_or_insert_with(|| framed(self.header())).clone()
         }
 
         /// `error.stack = value`.
@@ -585,7 +590,7 @@ pub mod __tsr_error {
 
         /// An error Node.js makes outside any call of the program, whose stack has no frames.
         pub fn frameless(self) -> Self {
-            self.set_stack(self.to_text());
+            self.set_stack(self.header());
             self
         }
 
@@ -843,8 +848,23 @@ pub mod __tsr_error {
             self.value.as_deref().is_none_or(|value| value.is::<NodeCode>())
         }
 
-        /// `String(error)`: `Error.prototype.toString`, or Node.js's for an internal error.
+        /// A thrown object whose class overrides `toString`.
+        pub fn described(self, describe: Describe) -> Self {
+            let _ = self.identity.5.set(describe);
+            self
+        }
+
+        /// `String(error)`: what the object's `toString` returns, else its `header`.
         pub fn to_text(&self) -> ::std::vec::Vec<u16> {
+            match (self.identity.5.get(), self.value.as_deref()) {
+                (::core::option::Option::Some(describe), ::core::option::Option::Some(value)) => describe(value),
+                _ => self.header(),
+            }
+        }
+
+        /// `Error.prototype.toString`, or Node.js's for an internal error: the first line of
+        /// `stack` and of the report of an uncaught error.
+        pub fn header(&self) -> ::std::vec::Vec<u16> {
             match self.value.as_deref().and_then(|value| value.downcast_ref::<NodeCode>()) {
                 ::core::option::Option::Some(NodeCode { code, tagged: true, .. }) => {
                     let mut text = self.name();
@@ -1012,7 +1032,7 @@ pub mod __tsr_error {
             }
             // `Error.prototype.toString`: the name and the message, joined by `: ` when both
             // are non-empty (Node.js's internal errors show their code too).
-            write_units(f, &self.to_text())
+            write_units(f, &self.header())
         }
     }
 

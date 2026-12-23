@@ -781,6 +781,23 @@ impl Emitter<'_> {
             .map(|info| info.root.clone())
     }
 
+    /// Whether a caught error is an object of a class extending the built-in type `builtin`.
+    fn subclass_of(&self, caught: &str, builtin: &str) -> Result<Option<String>> {
+        let Some(class) = self
+            .class_order
+            .iter()
+            .find(|name| self.classes[*name].builtin == Some(builtin))
+        else {
+            return Ok(None);
+        };
+        let root = self.classes[class].root.clone();
+        Ok(Some(format!(
+            "{}.is_some_and(|object| object.with({}))",
+            Self::caught_object(caught, &root),
+            self.instance_test(&root, class)?
+        )))
+    }
+
     /// The thrown object of a caught error, if it is an instance of a class extending `Error`.
     fn caught_object(caught: &str, root: &str) -> String {
         format!("{caught}.value.as_deref().and_then(|value| value.downcast_ref::<{root}>())")
@@ -976,8 +993,11 @@ impl Emitter<'_> {
                 )?;
                 Ok(format!("{{ {check}; {text} }}"))
             }
-            CaughtPart::Text if self.error_root().is_none() => Ok(format!("{caught}.to_text()")),
-            CaughtPart::Text => Ok(format!(
+            // (An error carries the `toString` its object's class declares.)
+            CaughtPart::Text if self.error_root().is_none() || self.error_text.is_some() => {
+                Ok(format!("{caught}.to_text()"))
+            }
+            CaughtPart::Text | CaughtPart::Header => Ok(format!(
                 "self::__tsr_error::text(&{}, &{})",
                 self.caught_field(caught, "name")?,
                 self.caught_field(caught, "message")?
@@ -1086,7 +1106,12 @@ impl Emitter<'_> {
                             return invalid(format!("unsupported error constructor {builtin}"));
                         }
                         let units = builtin.encode_utf16().collect::<Vec<_>>();
-                        format!("{caught}.is_builtin() && {caught}.name == {units:?}")
+                        let built = format!("{caught}.is_builtin() && {caught}.name == {units:?}");
+                        match self.subclass_of(caught, builtin)? {
+                            // (Without parentheses of its own, which an `if` would not want.)
+                            Some(thrown) => format!("::core::ops::BitOr::bitor({built}, {thrown})"),
+                            None => built,
+                        }
                     }
                     _ => return invalid("instanceof needs one class or built-in error"),
                 };

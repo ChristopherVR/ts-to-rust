@@ -28,6 +28,7 @@ import { createInstanceViews } from './instance-views.mjs';
 import { findEarlyUses } from './early-uses.mjs';
 import { isTimerType, refusePrintedTimers } from './timer-handles.mjs';
 import { constructedName, namesConstructor, prototypeReset, stackCapture } from './error-constructors.mjs';
+import { createErrorSubclasses, ERROR_BASES, ERROR_CONVERSIONS } from './error-subclasses.mjs';
 import { rewriteClasses, THEN_PROMISE } from './class-rewrite.mjs';
 import { assignedWithin, constantPerIteration, iterationCells, madeInIteration, selfReadingTimer, bindNested } from './captures.mjs';
 import { isolateExports } from './isolated-exports.mjs';
@@ -1314,6 +1315,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   let assignedCount = 0;
   let inlineSuffix = '';
   let errorRoot;
+  const errorSubclasses = createErrorSubclasses({ errorRoot: () => errorClass(), className: name => className(name),
+    classType: info => classType(info), classList: () => classList, dispatch: (member, which) => dispatch(member, which),
+    emitFunction: (name, params, result, body) => emitFunction(name, params, result, body),
+    inheritedMember: (info, key) => inheritedMember(info, key), checker, fail });
   // Synthetic abstract roots joining class hierarchies that a union type mixes (see
   // `mergeClassUnions`).
   const unionRoots = [];
@@ -19194,6 +19199,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const held = { kind: 'variable', name };
     const texts = members.map(member => {
       const input = { type: member, ir: { kind: 'union', op: 'get', value: held, type: member } };
+      // An object of a class extending Error converts as the Error it is.
+      if (errorRoot && member === classType(errorRoot)) return toText(input, node);
       if (/^(class|record)</u.test(member)) {
         // The class the checker gives the union's object member.
         const type = checker.getNonNullableType(typeAt(node));
@@ -19735,9 +19742,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(node, 'converting a caught value to a string is unsupported in a program that throws or rejects with functions'
           + ' (a function\'s text is its source text); narrow it with typeof or instanceof first');
       }
-      if (errorRoot && classList.some(info => extendsClass(info, errorRoot) && info.members.has('toString'))) {
-        fail(node, 'converting a caught error to a string with an overridden toString is unsupported');
-      }
       const explicit = ts.isCallExpression(node.parent) && ts.isIdentifier(node.parent.expression)
         && node.parent.expression.text === 'String' && builtin(node.parent.expression);
       let reason = value.type === 'caught' || value.ir?.kind === 'caughtobject' ? { kind: 'caughterror', name: value.ir.name } : value.ir;
@@ -20049,6 +20053,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
       if (tags.has(type)) return word(tags.get(type));
+      // An object of a class extending Error (one with its own tag is refused below).
+      if (errorRoot && type === classType(errorRoot) && !classList.some(info => info.root === errorRoot
+          && info.members.has('@@toStringTag'))) {
+        return ir.kind === 'variable' ? word('Error') : { kind: 'bind', name: '__tsr_tagged' + chainCount++, value: ir, then: word('Error') };
+      }
       // A buffer handle of a program with views (src/buffer-views.mjs): shared or not.
       if (type === 'host<arraybuffer>') {
         return { kind: 'conditional', test: { kind: 'host', op: 'views.is_shared', args: [ir] },
@@ -20466,7 +20475,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // `null` (always falsy) is a constant.
     if (isPure(node)) {
       // A method of a compiled class always exists (`impl.createDocumentType` as a test).
+      // (`error.cause` of an object extending Error is Error's own, no member of the program.)
       if (ts.isPropertyAccessExpression(node) && !q(node) && node.expression.kind !== K.SuperKeyword
+          && !(node.name.text === 'cause' && errorInstance(node.expression, 'cause'))
           && memberAt(node)?.kind === 'method') return { type: 'bool', ir: TRUE };
       const type = valueType(checker.getTypeAtLocation(node));
       if (type && hasFn(type) && !definedOf(type)) return { type: 'bool', ir: TRUE };
@@ -22907,9 +22918,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Whether `node` is an object of a class extending Error whose `stack` (or `member`) is the
   // built-in one.
   function errorInstance(node, member = 'stack') {
-    const root = errorRoot && classOf(safeValueType(checker.getNonNullableType(typeAt(node))));
+    let type = checker.getNonNullableType(typeAt(node));
+    // (`this` has a type of its own, constrained to the class.)
+    if (type.flags & ts.TypeFlags.TypeParameter && type.isThisType) type = checker.getBaseConstraintOfType(type) ?? type;
+    const root = errorRoot && classOf(safeValueType(type));
     if (root !== errorRoot?.name || !errorRoot) return false;
-    const info = classBySymbol.get(canonical(checker.getNonNullableType(typeAt(node)).symbol));
+    const info = classBySymbol.get(canonical(type.symbol));
     for (let current = info; current && current !== errorRoot; current = current.base) {
       if (current.members.has(member)) return false;
     }
@@ -24907,7 +24921,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const unsupported = why => printing && /message|name/u.test(why) || fail(node, `enumerating the properties of a caught value that may be an object of ${info.tsName ?? 'a class'}`
       + ` extending Error is unsupported (${why}); narrow it with instanceof first`);
     const chain = [];
-    for (let current = info; current && current !== errorRoot; current = current.base) chain.unshift(current);
+    for (let current = info; current && current !== errorRoot; current = current.base) {
+      if (!current.builtinError) chain.unshift(current);
+    }
     const root = errorRoot.members;
     const keys = [];
     const add = (key, field) => { if (!keys.some(entry => entry.key === key)) keys.push({ key, ...field }); };
@@ -26707,8 +26723,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // (a thenable job calling its then), which the compiled promises do not model.
         fail(heritage, 'subclassing Promise is unsupported: Node.js constructs the subclass for each then, catch and finally (Symbol.species) and awaiting or resolving with one of its objects takes extra jobs, which compiled promises do not reproduce');
       }
+      if (ERROR_BASES.includes(target.text)) {
+        info.base = errorSubclasses.base(target.text);
+        return;
+      }
       if (target.text !== 'Error') {
-        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error, Array, Map, Set, WeakMap and WeakSet can be extended)`);
+        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error and its subclasses ${ERROR_BASES.join(', ')}, Array, Map, Set, WeakMap and WeakSet can be extended)`);
       }
       info.base = errorClass();
       return;
@@ -28330,9 +28350,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(member, kind === 'method' ? 'overloaded methods are unsupported' : 'duplicate member: ' + key);
       }
       kinds.set(slot, kind);
-      if (info.root === errorRoot && key === 'toString' && !isStatic) {
-        fail(member, 'overriding toString on an Error subclass is unsupported');
-      }
+      if (info.root === errorRoot && !isStatic && ERROR_CONVERSIONS.has(key)) errorSubclasses.checkConversion(member, key);
       if (ts.isPropertyDeclaration(member) && isAbstract) {
         // `abstract kind: Kind`: an abstract getter (and, unless `readonly`, setter), which each
         // concrete subclass implements (src/abstract-fields.mjs).
@@ -28894,12 +28912,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
     const isSuper = callee.expression.kind === K.SuperKeyword;
+    const inherited = !isSuper && errorToString(node, callee, locals);
+    if (inherited) return inherited;
     if (!isSuper && forcedMember?.node !== callee) {
       const union = unionDispatch(node, callee, locals, () => classCall(node, locals));
       if (union) return union;
     }
     const member = memberAt(callee);
-    if (!member) return undefined;
+    if (!member) return isSuper ? superErrorText(node, callee) : undefined;
     if ((member.kind === 'field' || member.kind === 'static') && funcOf(definedOf(member.type) ?? member.type)) return undefined;
     if (member.kind !== 'method') fail(node, 'calling a field or accessor value is unsupported; declare a method');
     // A generic method: the instance for this call's types (it is never overridden).
@@ -28928,6 +28948,27 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const call = { kind: 'call', name: callName(fn, args.count ?? node.arguments.length),
       args: [receiverName ? { kind: 'variable', name: receiverName } : receiver, ...callArguments(fn, node, args, locals)] };
     return { type: fn.result, ir: wrapBindings(prefix, call) };
+  }
+
+  // `error.toString()` of an object whose class, and those above it, declare none: the string
+  // of the Error it is, through the override of a subclass it may belong to.
+  function errorToString(node, callee, locals) {
+    if (!errorRoot || callee.name?.text !== 'toString' || node.arguments.length) return undefined;
+    let type = checker.getNonNullableType(typeAt(callee.expression));
+    if (type.flags & ts.TypeFlags.TypeParameter && type.isThisType) type = checker.getBaseConstraintOfType(type) ?? type;
+    const info = classInstance(type);
+    if (info?.root !== errorRoot || info.members.has('toString') || inheritedMember(info, 'toString')) return undefined;
+    const value = expression(callee.expression, locals);
+    return value.type === classType(errorRoot) ? { type: 'text', ir: toText(value, callee.expression) } : undefined;
+  }
+
+  // `super.toString()` of a class extending Error where no class above declares one:
+  // `Error.prototype.toString`.
+  function superErrorText(node, callee) {
+    if (callee.name?.text !== 'toString' || node.arguments.length) return undefined;
+    const receiver = thisValue(callee.expression);
+    return errorRoot && receiver?.type === classType(errorRoot)
+      ? { type: 'text', ir: errorSubclasses.header(receiver.ir) } : undefined;
   }
 
   // Members that override `member` in subclasses, deepest class first.
@@ -29172,6 +29213,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || TYPED_ARRAYS.has(right.text)) && builtin(right)) return builtinInstanceTest(node.left, right.text, locals);
     let info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
     if (!info && ts.isIdentifier(right) && right.text === 'Error' && builtin(right) && errorRoot) info = errorRoot;
+    // An object of a class extending Error is a TypeError (and so on) where its class extends it.
+    if (!info && ts.isIdentifier(right) && ERROR_BASES.includes(right.text) && builtin(right) && errorRoot) {
+      const value = expression(node.left, locals);
+      if (objectOf(value.type) === errorRoot.name) {
+        const built = errorSubclasses.existing(right.text);
+        return built ? classInstanceTest(node, built, value) : presentTest(value, value.type, () => FALSE);
+      }
+    }
     // GetMethod on the right happens after evaluating the left operand.
     // TypeScript requires a boolean result and accepts one operand.
     const method = staticHook(info, '@@hasInstance');
@@ -30994,6 +31043,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // One class's part of a construction. `args` are the lowered `super(...)` arguments, or
   // undefined when this class's constructor parameters are the function's own.
   function constructLevel(cls, args, argNodes, callNode, body, locals) {
+    if (cls.builtinError) {
+      constructLevel(cls.base, args, argNodes, callNode, body, locals);
+      body.push(errorSubclasses.construct(cls, ctorState.fieldLocals));
+      return;
+    }
     if (cls.synthetic) {
       initializeFields(cls, body, locals);
       if (args && args.length > 1 && !argNodes[1]) {
@@ -32655,6 +32709,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
 
+  // (Lowered last: every class and override is known.)
+  const errorText = errorSubclasses.finish();
+  emitPending();
   if (functionComparisons.length && remadeFunction) {
     fail(functionComparisons[0], 'comparing function values is unsupported in a program that passes a method, or a class instance'
       + ' as an interface of functions: the compiled value is a new function, where JavaScript passes the same one');
@@ -32696,7 +32753,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Only records the emitted code names, directly or through other records' fields.
   const named = text => [...text.matchAll(/record<([A-Za-z0-9]+)>/gu)].map(match => match[1]);
   finalizeProperties();
-  const classIr = [...(errorRoot ? [errorRoot] : []), ...unionRoots, ...classList].map(info => ({ name: info.name,
+  const classIr = [...(errorRoot ? [errorRoot] : []), ...errorSubclasses.classes(), ...unionRoots, ...classList].map(info => ({ name: info.name,
+    ...info.builtinError ? { builtin: info.builtinError } : {},
     ...(info.base ?? info.unionBase ? { base: (info.base ?? info.unionBase).name } : {}), abstract: Boolean(info.abstract),
     error: Boolean(info.error),
     ...ownMembers(info) ? { members: true } : {},
@@ -32766,6 +32824,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ...(hosts.length ? { hosts } : {}),
     ...(interopIr ? { interop: interopIr } : {}), ...(!exposed.size && !load ? { typeonly: true } : {}),
     ...(load ? { load: loadName() } : {}),
+    ...(errorText ? { errorText } : {}),
     ...(isCommonJsEntry(source, program.getCompilerOptions()) ? { commonjs: true } : {}),
     ...(environment.length ? { environment } : {}),
     ...(entryNamespaces.length ? { namespaces: { variants: namespaceVariants(), exports: entryNamespaces } } : {}),

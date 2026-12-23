@@ -67,6 +67,10 @@ pub(crate) struct Module {
     /// `emitter/load.rs`.
     #[serde(default)]
     pub load: Option<String>,
+    /// The function giving the string of an object of a class extending `Error`, where a class
+    /// overrides `toString` (src/error-subclasses.mjs).
+    #[serde(rename = "errorText", default)]
+    pub error_text: Option<String>,
 }
 
 /// Module namespaces at the entry point: inside the program a namespace is its module's number;
@@ -479,6 +483,10 @@ pub(crate) struct Class {
     /// The root of the `Error` hierarchy: its `name` and `message` fields describe a throw.
     #[serde(default)]
     pub error: bool,
+    /// The built-in error type this abstract class below the `Error` root stands for
+    /// (`TypeError`): its objects are instances of that type too.
+    #[serde(default)]
+    pub builtin: Option<String>,
     /// Its objects have members a dynamic value of a caught one does not give.
     #[serde(default)]
     pub members: bool,
@@ -2709,8 +2717,10 @@ pub(crate) enum CaughtPart {
     IsError,
     Number,
     Boolean,
-    /// `Error.prototype.toString`.
+    /// `String(error)`.
     Text,
+    /// `Error.prototype.toString`, whatever the object's class declares.
+    Header,
 }
 
 /// The `catch` clause of a `try` statement, binding the caught error to `name` when given.
