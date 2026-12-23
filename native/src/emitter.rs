@@ -5441,10 +5441,12 @@ impl<'m> Emitter<'m> {
                             "let {emitted} = ::std::borrow::ToOwned::to_owned({emitted}); "
                         )
                         .expect("writing to a String cannot fail");
-                        // Only slice-backed values (`&[u8]`, `&[u16]`, `&[T]`) deref after `ToOwned`.
+                        // Only slice-backed values (`&[u8]`, `&[u16]`, `&[T]`) deref after
+                        // `ToOwned`; another borrowed string is a `&Vec<u16>`, as an element is.
                         let deref =
-                            if matches!(local.ty, Scalar::Bytes | Scalar::DataView | Scalar::Text)
+                            if matches!(local.ty, Scalar::Bytes | Scalar::DataView)
                                 || local.ty.element().is_some()
+                                || scope.text_slices.iter().any(|slice| *slice == emitted)
                             {
                                 "*"
                             } else {
