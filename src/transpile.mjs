@@ -624,7 +624,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   }
   // Generic functions held in plain objects are named where the object's members are read
   // (src/generic-holders.mjs).
-  const held = rewriteGenericHolders(program, source, host, errorsOf);
+  const held = rewriteGenericHolders(program, source, host, errorsOf, classNames);
   if (held) {
     program = held;
     source = program.getSourceFile(input);
@@ -25290,6 +25290,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (!ts.isFunctionDeclaration(target) && !ts.isFunctionExpression(target) && !ts.isArrowFunction(target)) return undefined;
     name = target.name?.text ?? name;
+    // (A function written out of an object is named as the member was: src/generic-holders.mjs.)
+    name = classNames?.get(`${target.getSourceFile().fileName}\0${name}`) ?? name;
     const isAsync = target.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword);
     const kind = (isAsync ? 'Async' : '') + (target.asteriskToken ? 'Generator' : '') + 'Function';
     return name ? `[${kind}: ${name}]` : `[${kind} (anonymous)]`;

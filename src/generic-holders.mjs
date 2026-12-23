@@ -15,7 +15,9 @@ import { genericFunctions } from './generic-aliases.mjs';
 
 const K = ts.SyntaxKind;
 
-export function rewriteGenericHolders(program, entry, host, errorsOf) {
+// `names` records, per declaring file, the property each written-out function was, which is its
+// `name` in JavaScript.
+export function rewriteGenericHolders(program, entry, host, errorsOf, names) {
   const checker = program.getTypeChecker();
   const root = program.getSourceFile(entry.fileName);
   const files = [...projectModules(program, checker, root)];
@@ -77,14 +79,32 @@ export function rewriteGenericHolders(program, entry, host, errorsOf) {
       }
       members.set(name, { ...found, property, name: found.ref ? found.ref.text : fresh(`${statement.declarationList.declarations[0].name.text}_${name}`) });
     }
-    return members;
+    // A method kept on the object could list or pass on `this`, without the members that left.
+    return members.size && literal.properties.some(property => !members.has(memberName(property)) && seesMembers(property, members))
+      ? new Map() : members;
+  }
+
+  // Whether a method or function expression of the object uses `this` other than to read a
+  // member that stays.
+  function seesMembers(property, members) {
+    const own = ts.isMethodDeclaration(property) ? property
+      : ts.isPropertyAssignment(property) && ts.isFunctionExpression(unwrap(property.initializer)) ? unwrap(property.initializer) : undefined;
+    let seen = false;
+    const visit = node => {
+      if (node !== own && (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isClassLike(node))) return;
+      if (node.kind === K.ThisKeyword
+          && !(ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node && !members.has(node.parent.name.text))) seen = true;
+      ts.forEachChild(node, visit);
+    };
+    if (own) visit(own);
+    return seen;
   }
 
   // The uses of the constant `symbol`: member reads and destructurings, or undefined where it is
   // used another way.
   function usesOf(symbol, declaration) {
     const reads = [], destructured = [];
-    let usable = true, exported = false;
+    let usable = true, exported = false, fromEntry = false;
     for (const file of files) {
       walk(file, node => {
         if (!usable || !ts.isIdentifier(node) || node === declaration.name || resolve(node) !== symbol) return;
@@ -92,6 +112,7 @@ export function rewriteGenericHolders(program, entry, host, errorsOf) {
         if (ts.isImportSpecifier(parent) || ts.isImportClause(parent)) return;
         if (ts.isExportSpecifier(parent)) {
           exported = true;
+          if (file === root) fromEntry = true;
           return;
         }
         if (ts.isTypeQueryNode(parent)) {
@@ -128,7 +149,7 @@ export function rewriteGenericHolders(program, entry, host, errorsOf) {
         usable = false;
       });
     }
-    return usable ? { reads, destructured, exported } : undefined;
+    return usable ? { reads, destructured, exported, fromEntry } : undefined;
   }
 
   // How `file` names the generic member written as `member`, noting the export and import that
@@ -169,6 +190,9 @@ export function rewriteGenericHolders(program, entry, host, errorsOf) {
     const uses = usesOf(symbol, declaration);
     if (!uses) return;
     const exported = uses.exported || Boolean(statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword));
+    const empty = literal.properties.every(property => members.has(memberName(property)));
+    // (The entry's `export { ops }` would have nothing left to export.)
+    if (empty && uses.fromEntry) return;
     const inFile = [...uses.reads.filter(read => read.file === home).map(read => read.node),
       ...uses.destructured.filter(item => item.file === home).map(item => item.declaration)];
     // (A read before the constant would throw a ReferenceError.)
@@ -218,9 +242,10 @@ export function rewriteGenericHolders(program, entry, host, errorsOf) {
     }
     for (const [file, edit] of local) push(file, edit);
     const written = [];
-    for (const member of members.values()) {
+    for (const [key, member] of members) {
       if (!member.body) continue;
       const source = member.body;
+      if (!source.name || ts.isMethodDeclaration(source)) names.set(`${home.fileName}\0${member.name}`, key);
       if (ts.isMethodDeclaration(source)) {
         const async = source.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword) ? 'async ' : '';
         const rest = home.text.slice(home.text.lastIndexOf('<', source.typeParameters.pos), source.end);
@@ -231,7 +256,6 @@ export function rewriteGenericHolders(program, entry, host, errorsOf) {
     }
     const start = statement.getStart(home);
     if (written.length) push(home, { start, end: start, text: written.join('') });
-    const empty = literal.properties.every(property => members.has(memberName(property)));
     if (empty && !exported) {
       push(home, { start, end: statement.end, text: '' });
     } else if (empty && home === root && !uses.exported && !pending.imports.size) {

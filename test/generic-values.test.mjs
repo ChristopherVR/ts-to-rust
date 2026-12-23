@@ -62,6 +62,20 @@ export function run(): string {
 `, ['run']);
 });
 
+test('written-out members keep their names, beside methods using this', t => compareStrings(t, `const ops = {
+  first: <T>(xs: T[]) => xs[0],
+  wrap<T>(x: T) { return [x]; },
+  base: 2,
+  double(n: number): number { return n * this.base; },
+};
+export function run(): string {
+  const f: (xs: number[]) => number | undefined = ops.first;
+  const w: (x: string) => string[] = ops.wrap;
+  const { first, wrap } = ops;
+  return \`\${ops.first.name} \${ops.wrap.name} \${f.name} \${w.name} \${first.name} \${wrap.name} \${f.length} \${ops.double(4)}\`;
+}
+`, ['run']));
+
 test('generic members used in async code', async t => {
   await compareAwaited(t, `async function delay<T>(value: T): Promise<T> { return value; }
 const api = { delay, load: async <T>(value: T): Promise<T[]> => [value], async one<T>(v: T) { return v; } };
@@ -95,6 +109,9 @@ const ops = { identity };
 function size(value: object): number { return Object.keys(value).length; }
 export function f(): number { return size(ops); }
 `, /generic|object literal/u],
+    ['this enumerated', `const ops = { id<T>(x: T) { return x; }, keys(): string { return Object.keys(this).join(); } };
+export function f(): string { return ops.keys() + ops.id(1); }
+`, /generic/u],
     ['a member replaced', `function identity<T>(x: T): T { return x; }
 function other<T>(x: T): T { return x; }
 export function f(): number { const ops = { identity }; ops.identity = other; return ops.identity(1); }
