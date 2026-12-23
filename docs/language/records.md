@@ -61,7 +61,7 @@ A record whose fields hold records of its own type, directly or through other re
 
 ## Object literals with getters and setters
 
-An object literal with a `get` or `set` accessor is one object with identity, in a function or at module level. So is one whose methods use `this` where `JSON.stringify` or a console method is given the object (directly or in an array), or where one of those methods is `toString`, `toJSON` or `valueOf` (other [methods using `this`](./functions.md#owned-function-values) are closures over their object):
+An object literal with a `get` or `set` accessor is one object with identity, in a function or at module level. So is one whose methods use `this` where `JSON.stringify` or a console method is given the object (directly or in an array), where one of those methods is `toString`, `toJSON` or `valueOf`, or in a generic function whose type parameters they name (other [methods using `this`](./functions.md#owned-function-values) are closures over their object):
 
 ```ts
 interface Cart { items: number[]; readonly total: number; add(n: number): void }
