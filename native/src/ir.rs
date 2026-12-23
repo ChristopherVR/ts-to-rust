@@ -449,6 +449,9 @@ pub(crate) struct InspectObjectClass {
     pub class: String,
     pub label: String,
     pub fields: Vec<InspectEntry>,
+    /// For a class extending Date (src/date-subclasses.mjs): the field holding its Date.
+    #[serde(default)]
+    pub date: Option<String>,
     #[serde(default)]
     pub accessors: Vec<(String, u8)>,
     /// An object standing for a class (a constructor value): shown as the class, `label`.

@@ -544,6 +544,20 @@ impl Emitter<'_> {
                             Self::inspect_view(declared.ty)
                         ));
                     }
+                    let date = match &class.date {
+                        Some(field) => {
+                            let Some((_, emitted)) = info
+                                .chain
+                                .iter()
+                                .find(|(declared, _)| declared.name == *field)
+                            else {
+                                return invalid(format!("unknown class field {field}"));
+                            };
+                            bindings.push(format!("{emitted}: __tsr_date"));
+                            true
+                        }
+                        None => false,
+                    };
                     let pattern = if bindings.is_empty() {
                         format!("{root}TsrObject::{variant} {{ .. }}")
                     } else {
@@ -562,11 +576,17 @@ impl Emitter<'_> {
                     } else {
                         format!("::core::option::Option::Some({:?})", class.label)
                     };
-                    arms.push(format!(
-                        "{pattern} => {VALUE}::Object({OBJECT} {{ id: __tsr_id, class: {label}, fields: ::std::vec![{}], accessors: &[{}] }})",
+                    let mut object = format!(
+                        "{VALUE}::Object({OBJECT} {{ id: __tsr_id, class: {label}, fields: ::std::vec![{}], accessors: &[{}] }})",
                         entries.join(", "),
                         accessors.join(", ")
-                    ));
+                    );
+                    if date {
+                        object = format!(
+                            "{VALUE}::Dated(::std::boxed::Box::new((__tsr_date.time(), __tsr_date.to_json(), {object})))"
+                        );
+                    }
+                    arms.push(format!("{pattern} => {object}"));
                 }
                 format!(
                     "\n#[allow(unused_variables)]\nfn {name}(__tsr_object: &{ty}, __tsr_path: &mut ::std::vec::Vec<usize>) -> {VALUE} {{\n    let __tsr_id = __tsr_object.address();\n    if __tsr_path.contains(&__tsr_id) {{\n        return {VALUE}::Circular(__tsr_id);\n    }}\n    __tsr_path.push(__tsr_id);\n    let __tsr_value = __tsr_object.with(|__tsr_o| match __tsr_o {{ {} }});\n    __tsr_path.pop();\n    __tsr_value\n}}\n",

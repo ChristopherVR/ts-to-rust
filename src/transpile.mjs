@@ -12222,7 +12222,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           fields = literalProperties(info).map(({ key, kind }) => kind === 'field' ? data.get(key) : inspectedProperty(key, kind));
           accessors.length = 0;
         }
-        entry.shape.classes.push({ class: info.name, label, fields, ...accessors.length ? { accessors } : {}, ...literal ? { literal } : {} });
+        // A class extending Date (src/date-subclasses.mjs) shows its Date before its fields.
+        const date = /^__TsrDate_\d+$/u.test(info.root.tsName) ? info.root.fields.find(field => field.key === '#date')?.ir : undefined;
+        entry.shape.classes.push({ class: info.name, label, fields, ...date ? { date } : {},
+          ...accessors.length ? { accessors } : {}, ...literal ? { literal } : {} });
       }
       return { t: 'ref', id: entry.id };
     }
@@ -26852,7 +26855,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return;
       }
       if (target.text !== 'Error') {
-        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error and its subclasses ${ERROR_BASES.join(', ')}, Array, Map, Set, WeakMap and WeakSet can be extended)`);
+        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error and its subclasses ${ERROR_BASES.join(', ')}, Array, Date, Map, Set, WeakMap and WeakSet can be extended)`);
       }
       info.base = errorClass();
       return;
