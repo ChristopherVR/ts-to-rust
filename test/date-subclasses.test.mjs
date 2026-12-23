@@ -104,6 +104,9 @@ class Fixed extends Date {
   override valueOf(): number { return 7; }
   override toJSON(): string { return 'fixed'; }
 }
+class Hidden extends Date {
+  override valueOf(): number { return NaN; }
+}
 export function strings(): string {
   const a = new Day(0);
   const b: Day = new Stamp(86400000);
@@ -116,7 +119,7 @@ export function numbers(): string {
   const bad = new Yearly(NaN);
   const f = new Fixed(1000);
   const others = [f, new Fixed(5)];
-  return [y.toISOString(), JSON.stringify(y), JSON.stringify([y, bad]), f.getTime(), f.valueOf(), +f, f.getUTCSeconds(),
+  return [JSON.stringify([new Hidden(0)]), y.toISOString(), JSON.stringify(y), JSON.stringify([y, bad]), f.getTime(), f.valueOf(), +f, f.getUTCSeconds(),
     f < others[1]!, JSON.stringify(others), new Date(f).getTime()].join(' ');
 }
 `, ['strings', 'numbers']);

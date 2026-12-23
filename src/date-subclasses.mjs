@@ -138,11 +138,14 @@ export function lowerDateSubclasses({ program, checker, files, fail, edits, fres
   const declaresInChain = (node, name) => chain(node).some(current => current.members.some(member => !isStatic(member) && nameOf(member) === name));
   const declaresStatic = (node, name) => chain(node).some(current => current.members.some(member => isStatic(member) && nameOf(member) === name));
 
+  // Whether Date.prototype.toJSON would call a member the program declares (it takes the
+  // number `valueOf` gives, then calls `toISOString`).
+  const ownToJson = () => overridden.has('toISOString') || overridden.has('valueOf');
   // The forwarding members the generated classes need.
   const needed = new Set();
   const forward = (name, node) => {
     if (name === 'toJSON') {
-      if (overridden.has('toISOString')) { needed.add('toISOString'); needed.add('valueOf'); }
+      if (ownToJson()) { needed.add('toISOString'); needed.add('valueOf'); }
     } else if (!TEXT_MEMBERS.includes(name) && !NUMBER_MEMBERS.includes(name)) {
       fail(node, `${name} of a class extending Date is overridden in one class and used through a class that inherits Date's, which is unsupported`);
     }
@@ -631,7 +634,7 @@ export function lowerDateSubclasses({ program, checker, files, fail, edits, fres
     let statement = node;
     while (statement.parent && !ts.isSourceFile(statement.parent)) statement = statement.parent;
     const at = statement.getStart(file);
-    edits.get(file).push({ start: at, end: at, text: dateClass(root.helper, forwarders.get(node), overridden) + '\n', order: -1 });
+    edits.get(file).push({ start: at, end: at, text: dateClass(root.helper, forwarders.get(node), ownToJson()) + '\n', order: -1 });
   }
   for (const file of files) {
     (function visit(node) {
@@ -645,11 +648,11 @@ export function lowerDateSubclasses({ program, checker, files, fail, edits, fres
   return true;
 }
 
-function dateClass(name, needed, overridden) {
+function dateClass(name, needed, ownToJson) {
   const members = [...needed].sort().map(member => {
     if (member === 'toJSON') {
-      return overridden.has('toISOString')
-        ? '  toJSON(): string | null { return Number.isNaN(this.valueOf()) ? null : this.toISOString(); }'
+      return ownToJson
+        ? '  toJSON(): string | null { return Number.isFinite(this.valueOf()) ? this.toISOString() : null; }'
         : '  toJSON(): string | null { return this.#date.toJSON(); }';
     }
     return `  ${member}(): ${TEXT_MEMBERS.includes(member) ? 'string' : 'number'} { return this.#date.${member}(); }`;

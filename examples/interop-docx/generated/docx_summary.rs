@@ -38665,6 +38665,9 @@ pub mod __tsr_host_console {
         /// or bigints).
         Typed(&'static str, usize, Vec<Value>),
         Object(Object),
+        /// An object of a class extending Date: its time, ISO string (`None` when invalid) and
+        /// own properties.
+        Dated(::std::boxed::Box<(f64, Option<Vec<u16>>, Value)>),
         Map(Vec<(Value, Value)>),
         Set(Vec<Value>),
         /// An object already open on the path from the inspected value to here (its `id`).
@@ -39115,6 +39118,10 @@ pub mod __tsr_host_console {
             let o = self.o;
             let within = recurse as f64 <= o.depth;
             let mut base = Vec::new();
+            let (date, value) = match value {
+                Value::Dated(dated) => (Some(&dated.1), &dated.2),
+                _ => (None, value),
+            };
             let (name, mut open, close, extras): (Vec<u16>, Vec<u16>, &str, Extras) = match value {
                 Value::Array(items) => {
                     if items.is_empty() && !o.show_hidden {
@@ -39153,12 +39160,22 @@ pub mod __tsr_host_console {
                         Some(class) => units(&format!("{class} {{")),
                         None => units("{"),
                     };
-                    if object.fields.is_empty() && !shown {
+                    if let Some(iso) = date {
+                        // A Date's text comes before its own properties.
+                        let mut text = units(&format!("{} ", object.class.unwrap_or("Date")));
+                        text.extend(iso.clone().unwrap_or_else(|| units("Invalid Date")));
+                        if object.fields.is_empty() && !shown {
+                            return text;
+                        }
+                        base = text;
+                        (name, units("{"), "}", Extras::Object)
+                    } else if object.fields.is_empty() && !shown {
                         let mut out = open;
                         out.push(125);
                         return out;
+                    } else {
+                        (name, open, "}", Extras::Object)
                     }
-                    (name, open, "}", Extras::Object)
                 }
                 Value::Date(_, iso) => {
                     return iso.clone().unwrap_or_else(|| units("Invalid Date"));
@@ -39572,6 +39589,10 @@ pub mod __tsr_host_console {
             Value::BigInt(digits) => out.extend_from_slice(digits),
             Value::Date(_, Some(iso)) => super::__tsr_text_ops::json_quote(out, iso),
             Value::Date(_, None) => push(out, "null"),
+            Value::Dated(dated) => match &dated.1 {
+                Some(iso) => super::__tsr_text_ops::json_quote(out, iso),
+                None => push(out, "null"),
+            },
             Value::Array(items) => {
                 out.push(91);
                 for (index, item) in items.iter().enumerate() {
@@ -39632,7 +39653,7 @@ pub mod __tsr_host_console {
             Value::Number(n) => super::__tsr_int_ops::number_text(*n),
             Value::Text(text) | Value::BigInt(text) | Value::Symbol(text) => text.clone(),
             // A class's string is its source text (the front end rejects it).
-            Value::Date(..) | Value::Class(_) => return None,
+            Value::Date(..) | Value::Dated(_) | Value::Class(_) => return None,
             Value::Array(items) | Value::Typed(_, _, items) => {
                 let mut out = Vec::new();
                 for (index, item) in items.iter().enumerate() {
@@ -39700,6 +39721,7 @@ pub mod __tsr_host_console {
         match value {
             Arg::Symbol(_) => return f64::NAN,
             Arg::Date(time, _) => return if specifier == 100 { *time } else { f64::NAN },
+            Arg::Dated(dated) => return if specifier == 100 { dated.0 } else { f64::NAN },
             // `%f`: parseFloat of the digits (`%d` and `%i` show the bigint).
             Arg::BigInt(digits) => return super::__tsr_text_ops::parse_float(digits),
             _ => {}
@@ -39783,6 +39805,7 @@ pub mod __tsr_host_console {
                             | Arg::Map(_)
                             | Arg::Set(_)
                             | Arg::Date(..)
+                            | Arg::Dated(_)
                             | Arg::Circular(_) => text.extend(inspect(
                                 value,
                                 Options {
@@ -39940,7 +39963,7 @@ pub mod __tsr_host_console {
                 columns.push(index(items.len()).into_iter().map(Some).collect());
                 columns.push(items.iter().map(|item| Some(cell(item))).collect());
             }
-            Value::Array(_) | Value::Object(_) | Value::Typed(..) | Value::Date(..) | Value::Error(_) | Value::Class(_) => {
+            Value::Array(_) | Value::Object(_) | Value::Typed(..) | Value::Date(..) | Value::Dated(_) | Value::Error(_) | Value::Class(_) => {
                 let rows = table_entries(data);
                 let mut keys: Vec<(Vec<u16>, Cells)> = Vec::new();
                 let mut values: Cells = ::std::vec![None; rows.len()];
@@ -40028,7 +40051,7 @@ pub mod __tsr_host_console {
     fn table_object(value: &Value) -> bool {
         matches!(
             value,
-            Value::Array(_) | Value::Object(_) | Value::Typed(..) | Value::Date(..) | Value::Error(_)
+            Value::Array(_) | Value::Object(_) | Value::Typed(..) | Value::Date(..) | Value::Dated(_) | Value::Error(_)
                 | Value::Map(_) | Value::Set(_) | Value::Class(_) | Value::Circular(_)
         )
     }
@@ -40120,6 +40143,7 @@ pub mod __tsr_host_console {
                 | Arg::Map(_)
                 | Arg::Set(_)
                 | Arg::Date(..)
+                | Arg::Dated(_)
                 | Arg::Circular(_)
                 | Arg::Class(_)
                 | Arg::Error(_),

@@ -97,8 +97,10 @@ export function createErrorSubclasses({ errorRoot, className, classType, classLi
   }
 
   // Whether a class, or a base of it below Error, declares `toString`.
+  // (`errorRoot()` would create the root: a program need not have one.)
   const overriddenBy = info => {
-    for (let current = info; current && current !== errorRoot(); current = current.base) {
+    if (!info?.root.error) return false;
+    for (let current = info; current && current !== info.root; current = current.base) {
       if (current.members.has('toString')) return true;
     }
     return false;
