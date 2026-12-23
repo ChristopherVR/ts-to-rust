@@ -266,10 +266,16 @@ function rewriteInnermost(program, entry, host, chosen, counter) {
   // (the language calls it, not the program by name), nor be printed or serialized as the
   // methods of an object with data.
   let shown;
+  // In a generic function they cannot stand for an object whose members name its type
+  // parameters either: the closures' record would be one type for every instance.
+  const generic = literal => {
+    const expected = checker.getContextualType(literal) ?? checker.getTypeAtLocation(literal);
+    return namedTypeParameters(literal, `${literal.getText()} ${checker.typeToString(expected, literal)}`).length > 0;
+  };
   const needed = literal => literal.properties.some(property => ts.isAccessor(property)
     || usesThis(property) && CONVERSIONS.has(propertyName(checker, property))) || literal.properties.some(usesThis)
-    && (shown ??= shownValues(checker, program, files)) && (shown.has(literal)
-      || Boolean(literalTargets.get(literal)?.some(declaration => shown.has(declaration))));
+    && (generic(literal) || (shown ??= shownValues(checker, program, files)) && (shown.has(literal)
+      || Boolean(literalTargets.get(literal)?.some(declaration => shown.has(declaration)))));
   if (!chosen.size && !literals.some(item => item.literal.properties.some(property => ts.isAccessor(property) || usesThis(property)))) {
     return undefined;
   }

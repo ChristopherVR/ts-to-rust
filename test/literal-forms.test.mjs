@@ -130,7 +130,20 @@ export function counters(): string {
   const list: Counter<string>[] = [c, counter<string>()];
   return list.map(x => x.total).join();
 }
-`, ['stacks', 'queues', 'signals', 'repos', 'counters']);
+interface Bag<T> { items: T[]; add(x: T): void; count(): number }
+function bag<T>(): Bag<T> { return { items: [], add(x) { this.items.push(x); }, count() { return this.items.length; } }; }
+function chained<T>() {
+  return { items: [] as T[], push(x: T) { this.items.push(x); return this; }, pop(): T | undefined { return this.items.pop(); } };
+}
+export function methodsOnly(): string {
+  const b = bag<number>();
+  b.add(1); b.add(2);
+  const s = chained<number>().push(1).push(2);
+  const t = chained<string>();
+  t.push('a');
+  return \`\${b.count()}\${b.items.join()}\${s.pop()}\${s.items.length}\${t.pop()}\`;
+}
+`, ['stacks', 'queues', 'signals', 'repos', 'counters', 'methodsOnly']);
 });
 
 test('interfaces with extends, assertions and inline object types name objects with accessors', async t => {
