@@ -132,4 +132,7 @@ test('printing a timer handle fails at conversion', t => rejects(t, [
   ['a record holding one', 'export function f(): void { const t = setTimeout(() => {}, 1); console.log({ t }); }', /timer handle/u],
   ['a template', 'export function f(): string { const t = setTimeout(() => {}, 1); return `${t}`; }', /timer handle/u],
   ['JSON.stringify', 'export function f(): string { return JSON.stringify([setTimeout(() => {}, 1)]); }', /timer handle/u],
+  ['an unknown parameter', 'function kind(x: unknown): string { return typeof x; }\nexport function f(): string { const t = setTimeout(() => {}, 1); return kind(t); }', /timer handle/u],
+  ['a generic parameter', 'function show<T>(x: T): void { console.log(x); }\nexport function f(): void { const t = setTimeout(() => {}, 1); show(t); }', /timer handle/u],
+  ['an unknown local', 'export function f(): void { const t: unknown = setTimeout(() => {}, 1); console.log(t); }', /timer handle/u],
 ]));

@@ -26588,7 +26588,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function genericInstance(template, args, node, sources = [], reference = undefined) {
     // (A Uint8Array argument is owned bytes in generic code; see `plainValueType`.)
     args = args.map(heldMember);
-    const key = JSON.stringify(args);
+    // The property names a `K extends keyof T` argument gives: `this.o[this.k]` reads another
+    // field in each instance. Names of other parameters (`K extends string`) are left out: the
+    // instance stands for all of them.
+    // (An argument written inside generic code stands for what the instance around it has.)
+    sources = sources.map(source => source && substituted(source));
+    const names = template.typeParams.map((parameter, index) => sources[index] && literalNames(sources[index]));
+    const keyed = names.map((list, index) => {
+      if (!list) return undefined;
+      const constraint = template.node.typeParameters?.[index]?.constraint;
+      const byKey = node => ts.isTypeOperatorNode(node) && node.operator === K.KeyOfKeyword || Boolean(ts.forEachChild(node, byKey));
+      if (constraint && byKey(constraint)) return list;
+      sources = sources.map((source, at) => at === index ? undefined : source);
+      return undefined;
+    });
+    const key = JSON.stringify(keyed.some(Boolean) ? [args, keyed] : args);
     const known = template.instances.get(key);
     if (known) return known;
     if (template.instances.size >= 32) fail(node ?? template.node, 'too many instantiations of a generic class');
@@ -27131,10 +27145,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return anonymousRecords.get(name);
   }
   function comparesByIdentity(name) {
+    const F = ts.TypeFlags;
+    // (A value of generic code, or typed `unknown`, may be one too.)
+    const open = type => type.flags & (F.Unknown | F.Any | F.NonPrimitive)
+      || type.flags & F.TypeParameter && (type => !type || type.flags & (F.Unknown | F.Any | F.Object | F.NonPrimitive))(checker.getBaseConstraintOfType(type));
     const holds = node => {
+      // (`NonNullable<T>` is `T & {}`.)
       const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
       return (type.isUnion() ? type.types : [type])
-        .some(part => part.flags & ts.TypeFlags.Object && recordOf(safeValueType(part)) === name);
+        .some(part => open(part.isIntersection() ? part.types[0] : part) || part.flags & F.Object && recordOf(safeValueType(part)) === name);
+    };
+    const keysCollection = node => {
+      if (!ts.isNewExpression(node)) return false;
+      const type = checker.getTypeAtLocation(node);
+      return ['Map', 'Set', 'WeakMap', 'WeakSet'].includes(type.symbol?.name) && type.objectFlags & ts.ObjectFlags.Reference
+        && Boolean(checker.getTypeArguments(type)[0]?.flags & F.TypeParameter && open(checker.getTypeArguments(type)[0]));
     };
     const equality = new Set([K.EqualsEqualsToken, K.EqualsEqualsEqualsToken, K.ExclamationEqualsToken,
       K.ExclamationEqualsEqualsToken]);
@@ -27145,6 +27170,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && /^(includes|indexOf|lastIndexOf|is)$|equal/iu.test((node.expression.name ?? node.expression).text ?? '')
         && node.arguments.some(holds)
       || ts.isSwitchStatement(node) && holds(node.expression)
+      || keysCollection(node)
       || ts.forEachChild(node, scan));
     return [...modules.keys()].some(module => scan(module));
   }

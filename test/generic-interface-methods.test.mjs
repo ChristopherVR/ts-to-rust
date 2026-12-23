@@ -85,6 +85,14 @@ test('a recursive interface of methods whose values are compared keeps its refus
   ['identity', `interface Node { self(): Node }
 class Leaf implements Node { self(): Node { return this; } }
 export function f(): string { const a = new Leaf(); return String(a.self() === a.self()); }`, /its objects are compared/u],
+  ['identity in generic code', `interface Node { self(): Node }
+class Leaf implements Node { self(): Node { return this; } }
+function same<T>(a: T, b: T): boolean { return a === b; }
+export function f(): string { const a = new Leaf(); return String(same(a.self(), a.self())); }`, /its objects are compared/u],
+  ['a Set of generic code', `interface Node { self(): Node }
+class Leaf implements Node { self(): Node { return this; } }
+function uniq<T>(items: T[]): T[] { return [...new Set(items)]; }
+export function f(): string { const a = new Leaf(); return String(uniq([a.self(), a.self()]).length); }`, /its objects are compared/u],
 ]));
 
 test('a run-time error names a generic member as written', t => compareStrings(t, `

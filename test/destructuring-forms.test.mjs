@@ -1,6 +1,6 @@
 // Object destructuring of class instances, Map entry patterns, tuple rest and tuple length.
 import { test } from 'node:test';
-import { compareStrings } from './support/compare.mjs';
+import { compareStrings, rejects } from './support/compare.mjs';
 
 test('object destructuring of class instances reads each property in order', t => compareStrings(t, `
 class Point { constructor(readonly x: number, readonly y: number) {} }
@@ -51,3 +51,14 @@ export function rest(): string {
   return [s, others.length, others[0], others[1], t.length, first, third, more.join(), more.length].join('|');
 }
 `, ['entries', 'rest']));
+
+test('parameter patterns whose reads could not move into the body fail at conversion', t => rejects(t, [
+  ['a later default', `const log: string[] = [];
+class P { get a(): number { log.push('a'); return 1; } }
+function next(): number { log.push('default'); return 2; }
+function f({ a }: P, b = next()): number { return a + b; }
+export function run(): string { return f(new P()) + log.join(); }`, /object destructuring requires a record value/u],
+  ['a generator', `class P { n = 1; }
+function* f({ n }: P): Generator<number> { yield n; }
+export function run(): string { const p = new P(); const g = f(p); p.n = 9; return [...g].join(); }`, /object destructuring requires a record value/u],
+]));

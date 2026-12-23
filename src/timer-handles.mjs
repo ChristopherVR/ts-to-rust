@@ -17,7 +17,11 @@ export function isTimerType(type) {
   return Boolean(symbol && HANDLES.has(symbol.name) && symbol.declarations?.every(fromNode));
 }
 
-/** Refuses the places that would print a timer handle, or a value holding one. */
+/**
+ * Refuses the places that would print a timer handle, or a value holding one, and those that
+ * give one to code that cannot know it is one (an `unknown` or generic parameter), where
+ * `typeof` and printing would show the number.
+ */
 export function refusePrintedTimers({ modules, checker, timerHandle, fail }) {
   const holds = new Map();
   const holdsTimer = type => {
@@ -37,6 +41,41 @@ export function refusePrintedTimers({ modules, checker, timerHandle, fail }) {
     holds.set(type, found);
     return found;
   };
+  const F = ts.TypeFlags;
+  const parts = type => type.isUnionOrIntersection() ? type.types : [type];
+  const opaque = type => parts(type).some(part => part.flags & (F.Any | F.Unknown | F.NonPrimitive));
+  // A type parameter of the program itself: its body may show the value.
+  const ownParameter = type => parts(type).some(part => part.flags & F.TypeParameter && !part.isThisType
+    && part.symbol?.declarations?.some(declaration => !declaration.getSourceFile().isDeclarationFile));
+  const isTimer = node => timerHandle(node) || isTimerType(checker.getNonNullableType(checker.getTypeAtLocation(node)));
+  // The type of the place `node` is written to, as declared (`T` of `show<T>(value: T)`).
+  const placeOf = node => {
+    const { parent } = node;
+    if ((ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.arguments?.includes(node)) {
+      const declaration = checker.getResolvedSignature(parent)?.declaration;
+      const parameters = declaration?.parameters ?? [];
+      const parameter = parameters[Math.min(parent.arguments.indexOf(node), parameters.length - 1)];
+      if (declaration && !declaration.getSourceFile().isDeclarationFile && parameter?.type) return checker.getTypeFromTypeNode(parameter.type);
+    }
+    return checker.getContextualType(node);
+  };
+  const cleared = node => {
+    let { parent } = node;
+    while (ts.isAsExpression(parent) || ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent)) parent = parent.parent;
+    return ts.isCallExpression(parent) && ts.isIdentifier(parent.expression)
+      && ['clearTimeout', 'clearInterval', 'clearImmediate'].includes(parent.expression.text);
+  };
+  const checkPlace = node => {
+    if (!(ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node)
+        || ts.isNonNullExpression(node)) || ts.isPropertyAccessExpression(node.parent) && node.parent.name === node
+        || ts.isExpressionStatement(node.parent)) return;
+    if (!isTimer(node)) return;
+    const place = placeOf(node);
+    if (place && (opaque(place) || ownParameter(place)) && !cleared(node)) {
+      fail(node, 'a timer handle given to code that does not know its type is unsupported: Node.js has a Timeout object there, '
+        + 'which compiled code holds as a number');
+    }
+  };
   const check = node => {
     const value = ts.isSpreadElement(node) ? node.expression : node;
     if (timerHandle(value) || holdsTimer(checker.getTypeAtLocation(value))) {
@@ -52,6 +91,7 @@ export function refusePrintedTimers({ modules, checker, timerHandle, fail }) {
   };
   const visit = node => {
     if (ts.isTypeNode(node)) return;
+    checkPlace(node);
     if (ts.isCallExpression(node) && prints(node.expression)) node.arguments.forEach(check);
     else if (ts.isTemplateExpression(node) && !ts.isTaggedTemplateExpression(node.parent)) {
       for (const span of node.templateSpans) check(span.expression);

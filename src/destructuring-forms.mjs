@@ -67,6 +67,17 @@ export function rewriteDestructuring(program, entry, host, errorsOf) {
     return out;
   }
 
+  // Whether a parameter's reads may move to the start of the body: a generator's body runs only at
+  // the first `next()`, and the defaults of later parameters come after the reads.
+  const movable = parameter => {
+    const fn = parameter.parent;
+    const effects = node => Boolean(node.initializer && !ts.isLiteralExpression(node.initializer)
+      && ![ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(node.initializer.kind))
+      || !ts.isIdentifier(node.name) && node.name.elements.some(element => ts.isOmittedExpression(element) ? false
+        : effects(element) || Boolean(element.propertyName && ts.isComputedPropertyName(element.propertyName)));
+    return !fn.asteriskToken && !fn.parameters.slice(fn.parameters.indexOf(parameter) + 1).some(effects);
+  };
+
   const add = (file, ...list) => {
     if (!edits.has(file)) edits.set(file, []);
     edits.get(file).push(...list);
@@ -118,7 +129,7 @@ export function rewriteDestructuring(program, entry, host, errorsOf) {
       } else if (ts.isParameter(node) && ts.isObjectBindingPattern(node.name) && !node.dotDotDotToken && !node.initializer
           && (ts.isArrowFunction(node.parent) || ts.isFunctionExpression(node.parent) || ts.isFunctionDeclaration(node.parent)
             || ts.isMethodDeclaration(node.parent))
-          && node.parent.body && isInstance(checker.getTypeAtLocation(node.name))) {
+          && node.parent.body && movable(node) && isInstance(checker.getTypeAtLocation(node.name))) {
         const holder = `__tsrObject${count++}`;
         const list = reads(node.name, holder, file);
         const body = node.parent.body;

@@ -50,3 +50,19 @@ export function demo(): string {
     JSON.stringify(group(['ab', 'ac'], s => s.charAt(0))), JSON.stringify(group([1, 2, 3], n => String(n % 2)))].join('|');
 }
 `, ['demo']));
+
+test('generic classes keep one field per key', t => compareStrings(t, `
+interface O { a: number; b: number; c: string }
+class Accessor<T, K extends keyof T> {
+  constructor(protected object: T, protected key: K) {}
+  get(): T[K] { return this.object[this.key]; }
+}
+class Twice<T, K extends keyof T> extends Accessor<T, K> { both(): T[K][] { return [this.get(), this.object[this.key]]; } }
+class Fixed extends Accessor<O, 'b'> { constructor(object: O) { super(object, 'b'); } }
+function read<K extends keyof O>(object: O, key: K): O[K] { return new Accessor(object, key).get(); }
+export function demo(): string {
+  const o: O = { a: 1, b: 2, c: 'z' };
+  const all = [new Accessor(o, 'a').get(), new Accessor(o, 'b').get(), new Accessor(o, 'c').get(), new Fixed(o).get(), read(o, 'a'), read(o, 'b')];
+  return all.join() + new Twice(o, 'a').both().join() + new Twice(o, 'b').both().join();
+}
+`, ['demo']));

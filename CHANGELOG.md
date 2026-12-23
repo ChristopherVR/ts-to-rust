@@ -917,6 +917,96 @@ Host APIs:
 - Generated crates pass Clippy with `-D warnings` for empty branches, bare returns, repeated
   comparisons, `JSON.stringify` of borrowed strings and objects, and union members read from block
   expressions. A callback over an element of a field of arrays generated Rust that did not compile.
+- Element writes at any index (`this.items[i] = x` with a public parameter, negative, fractional or
+  `NaN` indexes) in class fields, `const` locals and module constants compile where the program uses
+  the array only in ways that cannot see its plain properties. Arrays of optional elements can be
+  written past their end where nothing tells a hole from `undefined`.
+- More writes are shown to stay inside their array: tables of length `n + 1` indexed up to `n`,
+  stacks with a guarded `--top`, and loops that append from an offset, after seeding elements or
+  into rows. Fixed: a write into grid rows of differing lengths could be accepted and then panic; it
+  fails at conversion.
+- `push(...xs)` and `unshift(...xs)` work on array fields. `Array(n).fill(v)` works without `new`,
+  and an unannotated `new Array(n).fill(0)` takes the fill value's type where the program still
+  type-checks.
+- `JSON.stringify`, `Object.keys`, `values`, `entries` and `hasOwn` work on class instances and
+  Errors, also when their fields change, and `Response.json` writes them. Fixed: `Object.hasOwn(new
+  Error(''), 'message')` is `true`; it was `false`.
+- Class instances, Errors, changing records, Dates, Maps and Sets can be held in `unknown` and `any`
+  values as the objects they are: `===` and `instanceof` see the same object, also after it was
+  thrown and caught. `equals(other: unknown)` with `other instanceof Point` compiles.
+- Values typed `any` support array, string and number methods (with callbacks and `flatMap`),
+  arithmetic, comparisons and compound assignments, and throw Node.js's `TypeError` where a method
+  is missing.
+- Class instances spread into records, and a dictionary the program shares spreads into a new one.
+  `add` and `set` chain on shared collections, arrays of tuples and of class instances join,
+  `Object.fromEntries` takes number keys, and `forEach`, `map`, `filter` and `flatMap` work through
+  optional chains. Assignments of collections and in-place array methods can be used as values.
+- A loop over a field's `Set`, `Map` or array reads it live when the loop or a callback it calls
+  changes it.
+- Fixed: the `detail` of `performance.mark` and `performance.measure` is a structured clone, as in
+  Node.js; it was the live value.
+- Module constants can hold functions a call returns (`const isOdd = not(isEven)`), a `const` naming
+  a generic function (`const u = uniq`, `identity<number>`) can be used with several types, and a
+  module arrow takes its signature from its annotation (`const run: Handler = async (x) => ...`).
+- Object destructuring works on class instances (declarations, `for...of` and parameters) and inside
+  `Map` entries, and tuples destructure with a rest element.
+- Generic code can use `T[K]`, `Record<K, V>` and mapped-type fields (typed event emitters), with
+  one instance per literal key. Fixed: a second instance of a generic function or class could drop
+  `??=` statements or refer to an undeclared temporary.
+- Generic methods declared in interfaces, object types and abstract classes (visitors) compile, as
+  do methods a generic constraint declares. Interfaces with data members can hold instances of the
+  classes that implement them.
+- Arrays and `switch` statements over unions of numbers and strings compile, and object unions whose
+  discriminants mix the two. `<`, `>`, `<=` and `>=` compare objects through `valueOf`, `toString`
+  or `Symbol.toPrimitive`.
+- Object literal methods can return `this` (`builder.add('a').add('b')`), and exported, nested and
+  module-level object literals can have methods using `this`.
+- `obj.m.call(obj, ...)`, `apply` and `super.m.call(this, ...)` compile. Fixed: `super.m.bind(this)`
+  no longer calls the override and recurses. A field arrow function passed to the program stays the
+  same function, so handlers can be removed.
+- Static methods with a `this` parameter run with the class each call names. Namespaces can be
+  aliased in constants, destructured and listed with `Object.keys`. More classes work as values: for
+  constructor types of interfaces, in object literals with static members, in lists of classes that
+  look alike, and by a key a call makes (`new registry[pick()]()`).
+- Members of computed unions of classes (`pick().area()`) can be read and called, and calls through
+  a union work as statements. Fixed: a compound assignment or increment used as a value, and
+  `JSON.stringify` and `Object.keys`, panicked through a union of classes.
+- Module constants holding objects whose fields change share one object across every name, running
+  in `init()` where needed. A module-level promise kept in a `const` and awaited by a later
+  statement compiles, and so does object rest and defaults destructured from module constants.
+- Node.js built-in modules can be imported whole (`import * as fs from 'node:fs'`, `import os from
+  'os'`, `import process from 'node:process'`, `{ promises }` of `node:fs`), and `import.meta` can
+  be read through an alias.
+- Timer handles can be declared with their Node.js types (`NodeJS.Timeout`, `ReturnType<typeof
+  setTimeout>`) in fields, module bindings and locals. Fixed: printing a timer handle, or giving one
+  to an `unknown` or generic parameter, fails at conversion; it showed its number where Node.js has
+  the `Timeout` object.
+- JavaScript packages: `module.exports = { a, b }`, `const` arrow function exports and an
+  `index.d.ts` beside the entry are read.
+- Members of a catch binding asserted to an Error subclass can be read (`(e as AppError).code`); the
+  program stops if the value is not of that class. Classes that inherit the Error constructor accept
+  `{ cause }`, and `error.toString()`, `'key' in error` and module-level Error constants compile.
+- `console.table` compiles, names given to console methods (`const log = console.log`, `const {
+  error } = console`) can be called, and reading calls are accepted as later console arguments.
+- `Promise.allSettled` results can be filtered by `status`. `then`, `catch` and `finally` accept a
+  parameter or `const` holding a function, `Promise.resolve` widens to the expected promise type,
+  and async callbacks may change the objects they capture.
+- Iterator results have the `{ value, done }` shape: console output and destructuring of `next()`
+  match Node.js. `const [a, b] = iterator` calls `return()` as JavaScript does, and `yield*` works
+  over an array field.
+- `Intl`: a currency code known only at run time works with a locale known only at run time (this
+  adds about 1.4 MB of source, only to programs that do it), and options can be held in an annotated
+  `const` and passed or spread into formatting calls.
+- `process.stdout.write` and `process.stderr.write`, `isTTY`, `columns` and `rows`,
+  `process.hrtime()`, `node:timers/promises` and `fs.promises` compile, and `node:stream` streams
+  can pipe into `process.stdout` and `process.stderr`.
+- `node:events` (`EventEmitter` and `once`, also of streams), `node:assert` and `node:assert/strict`
+  with Node.js's messages, `node:fs` file streams, `node:readline` over readable streams,
+  `Blob.stream()`, and `process` listeners for `'uncaughtException'` and `'unhandledRejection'`
+  compile.
+- Fixed: a local closure that refers to itself and is kept past a call (rescheduling itself with
+  `setImmediate`) no longer panics in programs with classes, a `try` block that only returns passes
+  Clippy, and a class field declared `unknown` without an initializer is `undefined`.
 
 ## 0.1.0
 
