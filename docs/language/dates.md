@@ -21,6 +21,26 @@ title: Dates
 - A `Date` in a condition is always truthy, including an invalid date. The condition still evaluates its receiver.
 - `<`, `<=`, `>`, `>=` of Dates. Both operands are evaluated from left to right before the comparison reads their time values.
 
+## Classes extending Date
+
+`class Day extends Date` adds fields, methods and getters to a date, and further classes can extend it:
+
+```ts
+class Day extends Date {
+  label(): string { return this.toISOString().slice(0, 10); }
+}
+class Holiday extends Day {
+  constructor(readonly title: string, when: string) { super(when); }
+}
+const postpone = (date: Date) => date.setTime(date.getTime() + 86_400_000);
+const day = new Day(2024, 0, 15);
+postpone(day); // the same object: day.label() is now the 16th
+```
+
+The compiler writes a class of its own holding a `Date`, which the subclass extends instead, so instances are class objects (shared, compared by identity) with their own fields, overriding, `super.method()`, `instanceof` and dispatch as for any hierarchy. Every argument form of `new Date(...)` works through `new` and `super`. `Date`'s members, comparisons, `+`, templates, `String`, `Number`, `JSON.stringify` and `Intl` formatting act on the held date, and `console.log` shows an instance as Node.js does (`Day 2024-01-15T00:00:00.000Z`, then its own fields).
+
+Where a `Date` is expected (a parameter, a `Date[]` element, a `Map<Date, V>` key), an instance gives the held date: changes and `===` agree through either name. That reference no longer knows the class, so conversion fails when the program could tell: it overrides a member (`toString`, `valueOf`, `getTime`, ...) that is used on a `Date`; it prints a value holding a `Date` (or of a type parameter), compares `Date`s deeply, tests one with `instanceof` of the class, reads its `constructor` or, for classes with fields, lists its properties. Also refused: arrays, Maps and records of instances given as ones of `Date` (convert each: `days.map(day => new Date(day))` copies them), a literal mixing Dates and instances without a type (`const all: Date[] = [...]`), storing an instance as `unknown`, `any` or `object` (console and `JSON.stringify` arguments excepted), `throw`, `structuredClone`, `console.table`, `[Symbol.toPrimitive]`, fields named like `Date`'s members, spread arguments to `Date`'s constructor, an overridden `Date` member with parameters called through a class that inherits `Date`'s, a generic function constrained to `Date` given an instance, and arithmetic between two instances written without `.getTime()` or `+` (TypeScript itself rejects it for Dates).
+
 ## Strings with time zone names
 
 `date.toString()`, `date.toTimeString()` and `Date()` use the local time and include a time zone name. `Date()` reads the current clock. For example, with `TZ=America/New_York` and the US English locale, `new Date(0).toString()` gives `Wed Dec 31 1969 19:00:00 GMT-0500 (Eastern Standard Time)`. An invalid Date gives `Invalid Date`.

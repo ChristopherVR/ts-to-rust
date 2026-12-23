@@ -1057,6 +1057,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return classes.length ? { kind: 'weakcall', op: gaps.keepsExtras() ? 'gapclone' : 'clone', args: [value.ir], classes } : undefined;
     },
     inspectHazards: shape => inspectHazards(shape),
+    errorString: (node, value) => errorSubclasses.formatted(node, value),
     // `--target browser`: `document`, `window` and the canvas classes exist.
     browser,
     // Whether the program's own sources call `fetch` (Node.js then records resource timing entries).
@@ -1365,7 +1366,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const errorSubclasses = createErrorSubclasses({ errorRoot: () => errorClass(), className: name => className(name),
     classType: info => classType(info), classList: () => classList, dispatch: (member, which) => dispatch(member, which),
     emitFunction: (name, params, result, body) => emitFunction(name, params, result, body),
-    inheritedMember: (info, key) => inheritedMember(info, key), checker, fail });
+    inheritedMember: (info, key) => inheritedMember(info, key), checker, fail, classInstance: type => classInstance(type), toText: (value, node) => toText(value, node),
+    callWithDefaults: (method, self) => ({ kind: 'call', name: callName(method, 0), args: [self, ...method.params.map(omittedArgument)] }) });
   // Synthetic abstract roots joining class hierarchies that a union type mixes (see
   // `mergeClassUnions`).
   const unionRoots = [];
@@ -12279,7 +12281,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           fields = literalProperties(info).map(({ key, kind }) => kind === 'field' ? data.get(key) : inspectedProperty(key, kind));
           accessors.length = 0;
         }
-        entry.shape.classes.push({ class: info.name, label, fields, ...accessors.length ? { accessors } : {}, ...literal ? { literal } : {} });
+        // A class extending Date (src/date-subclasses.mjs) shows its Date before its fields.
+        const date = /^__TsrDate_\d+$/u.test(info.root.tsName) ? info.root.fields.find(field => field.key === '#date')?.ir : undefined;
+        entry.shape.classes.push({ class: info.name, label, fields, ...date ? { date } : {},
+          ...accessors.length ? { accessors } : {}, ...literal ? { literal } : {} });
       }
       return { t: 'ref', id: entry.id };
     }
@@ -19415,6 +19420,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const text = (type, ir) => {
       // A dynamic element joins as the one element of an array does (`''` when nullish).
       if (type === DYN) return { kind: 'dyn', op: 'join', args: [{ kind: 'dyn', op: 'array', args: [ir] }] };
+      // An error joins as `String` gives it.
+      if (array && (type === 'error' || errorRoot && type === `class<${errorRoot.name}>`)) return toText({ type, ir }, array);
       if (classOf(type) && array) {
         const declared = checker.getIndexTypeOfType(checker.getNonNullableType(typeAt(array)), ts.IndexKind.Number);
         const primitive = declared && objectPrimitive({ type, ir }, array, 'string', undefined, checker.getNonNullableType(declared));
@@ -19482,7 +19489,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // An array of arrays or of unions: each element converts to a string first (a literal
       // separator, so converting before it is evaluated cannot be observed).
       const argument = node.arguments[0] && stripParens(node.arguments[0]);
-      const joined = (!argument || ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))
+      // Converting an error changes nothing, so a separator in a variable may follow it.
+      const errors = errorRoot && (element === 'error' || element === `class<${errorRoot.name}>`);
+      const joined = (!argument || ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument)
+        || errors && ts.isIdentifier(argument))
         && joinTexts(items, node, target.expression);
       if (joined) return joinedArray(joined, node.arguments[0], locals);
     }
@@ -26928,7 +26938,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return;
       }
       if (target.text !== 'Error') {
-        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error and its subclasses ${ERROR_BASES.join(', ')}, Array, Map, Set, WeakMap and WeakSet can be extended)`);
+        fail(heritage, `subclassing the built-in ${target.text} is unsupported (only Error and its subclasses ${ERROR_BASES.join(', ')}, Array, Date, Map, Set, WeakMap and WeakSet can be extended)`);
       }
       info.base = errorClass();
       return;
@@ -28226,8 +28236,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const type = checker.getNonNullableType(typeAt(node.expression));
     if (!type.isUnion()) return undefined;
     const parts = type.types.map(part => classInstance(part) ?? unionRecordMembers.get(part.symbol));
-    if (parts.length < 2 || !parts.every(Boolean) || new Set(parts.map(info => info.root)).size !== 1
-        || !parts[0].root.unionRoot) return undefined;
+    if (parts.length < 2 || !parts.every(Boolean) || new Set(parts.map(info => info.root)).size !== 1) return undefined;
     const key = node.name?.text ?? symbolAccess(node);
     const members = parts.map(info => {
       for (let current = info; current; current = current.base) {
@@ -28237,6 +28246,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return undefined;
     });
     if (!members.every(Boolean)) return undefined;
+    // Classes of one hierarchy (not merged from several) dispatch only where their base
+    // declares no member to read: siblings declaring it each, or errors (`Invalid | Missing`).
+    const inherited = member => { while (member.base) member = member.base; return member; };
+    const root = parts[0].root;
+    if (!root.unionRoot && root !== errorRoot && new Set(members.map(inherited)).size === 1) return undefined;
     return parts.map((info, index) => ({ info, member: members[index] }));
   }
 

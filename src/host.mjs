@@ -4197,6 +4197,13 @@ export function createHost(ctx) {
 
   // The format specifiers the first of `inputs` may hold: none when it is not a string, the
   // letters after its `%` signs when it is a literal, and all of them ('all') otherwise.
+  // The specifier each argument after a literal format string is converted with.
+  function argumentSpecifiers(inputs) {
+    const bare = inputs[0] && !ts.isSpreadElement(inputs[0]) && strip(inputs[0]);
+    if (!bare || !ts.isStringLiteralLike(bare)) return [];
+    return [undefined, ...[...bare.text.matchAll(/%(.)/gsu)].map(match => match[1]).filter(letter => 'sdifjoOc'.includes(letter))];
+  }
+
   function formatSpecifiers(inputs) {
     const first = inputs[0];
     if (!first || ts.isSpreadElement(first)) return inputs.length ? 'all' : new Set();
@@ -4217,6 +4224,7 @@ export function createHost(ctx) {
       && [...TYPED.keys(), ...FLOAT_TYPED.keys()].includes(checker.getTypeAtLocation(arg).symbol?.name);
     const may = letters => specifiers === 'all' || [...letters].some(letter => specifiers.has(letter));
     const args = [];
+    const converted = argumentSpecifiers(inputs);
     for (const [index, arg] of inputs.entries()) {
       if (ts.isSpreadElement(arg)) {
         const source = copyBuffer(ctx.readShared(ctx.expression(arg.expression, locals), arg.expression));
@@ -4242,6 +4250,12 @@ export function createHost(ctx) {
           || primitiveStep(value.type);
         const later = !fresh && inputs.slice(index + 1).find(next => ts.isSpreadElement(next) ? !ctx.isPure(strip(next.expression)) : !settled(next));
         if (later) fail(later, `${what} output of an object followed by an argument that may change it is unsupported (the object is shown after every argument runs)`);
+        // `%s` of an Error whose class converts itself prints what `String` gives.
+        const text = converted[index] === 's' && ctx.errorString(strip(arg), value);
+        if (text) {
+          args.push(text);
+          continue;
+        }
         const argument = checker.getTypeAtLocation(arg);
         // (An array that may have gaps is shown with what it holds beside its elements.)
         const read = checker.isArrayType(argument) && !ctx.gapped(argument) ? ctx.readShared(value, arg) : value;

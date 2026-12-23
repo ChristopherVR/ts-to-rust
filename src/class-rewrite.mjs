@@ -13,6 +13,7 @@ import { lowerDecorators, lowerLocalDecorators } from './decorators.mjs';
 import { lowerMixins } from './mixins.mjs';
 import { hasBuiltinSubclasses, lowerBuiltinSubclasses } from './builtin-subclasses.mjs';
 import { hasPromiseSubclasses, lowerPromiseSubclasses } from './promise-subclasses.mjs';
+import { hasDateSubclasses, lowerDateSubclasses } from './date-subclasses.mjs';
 import { hasStreams, lowerStreams } from './streams.mjs';
 import { hasNodeUtil, lowerNodeUtil } from './node-util.mjs';
 import { hasNodeStreams, lowerNodeStreams } from './node-streams.mjs';
@@ -730,6 +731,7 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
     })(file);
   }
   const builtins = [...files].some(file => hasBuiltinSubclasses(file.text));
+  const dates = [...files].some(file => hasDateSubclasses(file.text));
   const thens = [...files].some(file => /\bthen\b/u.test(file.text));
   const streams = [...files].some(file => hasStreams(file.text));
   const util = [...files].some(file => hasNodeUtil(file.text));
@@ -737,7 +739,7 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
   const classValues = [...files].some(file => /\bclass\b/u.test(file.text));
   const errorsReads = [...files].some(file => hasErrorsRead(file.text));
   const nodeModules = [...files].some(file => hasNodeModules(file.text));
-  if (!nodeModules && !errorsReads && !found.decorators && !found.mixins && !receivers.size && !builtins && !thens && !streams && !util && !nodeStreams && !classValues) return undefined;
+  if (!nodeModules && !errorsReads && !found.decorators && !found.mixins && !receivers.size && !builtins && !dates && !thens && !streams && !util && !nodeStreams && !classValues) return undefined;
   const edits = new Map([...files].map(file => [file, []]));
   const runtimeNodes = [];
   const decoratorNodes = [];
@@ -822,6 +824,17 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
         if (!evaluationExtras.has(file)) evaluationExtras.set(file, []);
         evaluationExtras.get(file).push(...moduleTexts.get(file).map(part => part.text));
       }
+    }
+    const first = rebuild(program, host, edits, evaluationExtras, sources);
+    return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
+  }
+  // Classes extending Date extend a generated class holding a Date (src/date-subclasses.mjs).
+  if (dates && lowerDateSubclasses({ program, checker, files, fail, edits, fresh })) {
+    // The modules loading at compile time run the rewritten text, so their objects have the
+    // generated class's private Date.
+    const sources = new Map(originals ?? [...files].map(file => [file.fileName, file.text]));
+    for (const [file, list] of edits) {
+      if (list.length && sources.get(file.fileName) === file.text) sources.set(file.fileName, applyEdits(file.text, list).text);
     }
     const first = rebuild(program, host, edits, evaluationExtras, sources);
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;

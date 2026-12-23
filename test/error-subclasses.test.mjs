@@ -342,15 +342,13 @@ test('forms compiled errors would not follow fail at conversion', async t => {
       /valueOf on a class extending Error is unsupported/u],
     ['toPrimitive', 'class V extends Error { [Symbol.toPrimitive]() { return "p"; } }\nexport function f(): string { return String(new V()); }',
       /\[Symbol\.toPrimitive\] on a class extending Error is unsupported/u],
-    ['parameters', 'class V extends Error { override toString(verbose?: boolean): string { return verbose ? "v" : "s"; } }\nexport function f(): string { return String(new V()); }',
-      /must be a method without parameters/u],
+    ['a rest parameter', 'class V extends Error { override toString(...parts: string[]): string { return parts.join(); } }\nexport function f(): string { return String(new V()); }',
+      /whose parameters are all optional/u],
     ['a change of state', 'class V extends Error { count = 0; override toString(): string { this.count++; return "v"; } }\nexport function f(): string { return String(new V()); }',
       /changes state is unsupported/u],
     ['a change of state in a method it calls', 'class V extends Error { count = 0; next(): number { return ++this.count; } override toString(): string { return "v" + this.next(); } }\nexport function f(): string { return String(new V()); }',
       /changes state is unsupported/u],
     ['a throw', 'class V extends Error { override toString(): string { if (!this.message) throw new Error("x"); return "v"; } }\nexport function f(): string { return String(new V()); }',
       /can throw is unsupported/u],
-    ['%s of an override', 'class V extends Error { override toString(): string { return "v"; } }\nexport function f(): string { console.log("%s", new V()); return ""; }',
-      /an Error class with its own toString/u],
   ]);
 });

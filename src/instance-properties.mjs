@@ -108,8 +108,11 @@ export function createInstanceProperties(ctx) {
           const shape = ctx.jsonShape(returned, method.result, node);
           // `toJSON`'s result is written without calling its own `toJSON`.
           const direct = shape.t === 'ref' ? ctx.table()[shape.id] : shape;
+          // A string or `null` is written as it is; `undefined` would leave the property out.
+          const textOrNull = direct.t === 'opt' && direct.v.t === 'text'
+            && !(returned.isUnion() ? returned.types : [returned]).some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void));
           if (direct.t === 'instance' || direct.t === 'date' || direct.t === 'union' && direct.members?.length
-              || direct.t === 'opt') {
+              || direct.t === 'opt' && !textOrNull) {
             fail(node, 'JSON.stringify of an object whose toJSON may return undefined, null, a Date or a class instance is unsupported');
           }
           entry.shape.classes.push({ class: info.name, label, fields: [], to_json: { function: method.name, v: shape } });
