@@ -173,6 +173,7 @@ impl<'m> Emitter<'m> {
                     base: class.base.as_deref(),
                     is_abstract: class.is_abstract,
                     error: class.error,
+                    builtin: class.builtin.as_deref(),
                     members: class.members,
                     chain: fields,
                 },
@@ -2026,8 +2027,9 @@ impl<'m> Emitter<'m> {
         } else {
             (String::new(), "")
         };
+        let described = self.error_text(&root)?;
         let error = format!(
-            "self::__tsr_error::Error::object({temp}.with(|o| o.ref_{name}().clone()), {temp}.with(|o| o.ref_{message}().clone()), {temp}){at}{opaque}"
+            "self::__tsr_error::Error::object({temp}.with(|o| o.ref_{name}().clone()), {temp}.with(|o| o.ref_{message}().clone()), {temp}){at}{opaque}{described}"
         );
         let cause = format!("{address}{cause}");
         Ok(if cause == address {
@@ -2037,6 +2039,25 @@ impl<'m> Emitter<'m> {
                 "{{ let {temp} = {value}; {cause}let __tsr_error = {error}; match __tsr_cause {{ ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error }} }}"
             )
         })
+    }
+}
+
+impl Emitter<'_> {
+    /// What gives an error made of an object of the hierarchy `root` the string its class's
+    /// `toString` returns, where a class overrides it.
+    fn error_text(&self, root: &str) -> Result<String> {
+        let Some(name) = self.error_text else {
+            return Ok(String::new());
+        };
+        let Some(function) = self.emitted_globals.get(name) else {
+            return invalid(format!("unknown function {name}"));
+        };
+        if self.fallible.contains(name) {
+            return invalid("a toString of a class extending Error that can throw is unsupported");
+        }
+        Ok(format!(
+            ".described(|__tsr_value| {function}(__tsr_value.downcast_ref::<{root}>().expect(\"a thrown object of its class\")))"
+        ))
     }
 }
 
