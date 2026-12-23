@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.135
+
+- Stop compression tests depending on the order threads finish in (90263bbc)
+
+Built from main commit 90263bbc0fb0ee26193431ae2b17786f82ded4da.
+
 ## Unreleased
 
 - Everyday forms that failed at conversion work: `sort`, `reverse` and `fill` on an array field
