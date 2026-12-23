@@ -104,10 +104,12 @@ export function dependencies(space) {
   return nativeDependencies(space.read('generated.deps.toml'));
 }
 
-// The dependency lines of a `.deps.toml` a native build needs: `[dependencies]` and the section
-// for targets other than wasm32.
+// The dependency lines of a `.deps.toml` a native build needs: `[dependencies]`, the section for
+// targets other than wasm32 and the one for this operating system's family.
 export function nativeDependencies(toml) {
-  const sections = ['[dependencies]', `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`];
+  const family = process.platform === 'win32' ? 'windows' : 'unix';
+  const sections = ['[dependencies]', `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`,
+    `[target.'cfg(${family})'.dependencies]`];
   const lines = [];
   let taken = false;
   for (const line of toml.split(/\r?\n/u)) {
@@ -124,8 +126,9 @@ export function runRust(rust, deps, names, cwd = undefined, envs = undefined) {
   return runRustMain(rust, deps, mainRust(names), cwd, envs);
 }
 
-// `runRust` with the crate's `main.rs` given (`mod generated;` and a `main` calling it).
-export function runRustMain(rust, deps, main, cwd = undefined, envs = undefined) {
+// Builds the program of `runRustMain` without running it: the path of its executable, which the
+// next build replaces.
+export function buildRustMain(rust, deps, main) {
   mkdirSync(join(crate, 'src'), { recursive: true });
   const manifest = join(crate, 'Cargo.toml');
   const toml = `[package]\nname = "${appName}"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[dependencies]\n${deps.join('\n')}\n\n[workspace]\n`;
@@ -137,6 +140,12 @@ export function runRustMain(rust, deps, main, cwd = undefined, envs = undefined)
   cargo('clippy', '--', '-D', 'warnings');
   cargo('build');
   const executable = join(targetDir, 'debug', process.platform === 'win32' ? `${appName}.exe` : appName);
+  return executable;
+}
+
+// `runRust` with the crate's `main.rs` given (`mod generated;` and a `main` calling it).
+export function runRustMain(rust, deps, main, cwd = undefined, envs = undefined) {
+  const executable = buildRustMain(rust, deps, main);
   if (envs) return envs.map(env => run(executable, [], { cwd, env: withEnv(env) }));
   return run(executable, [], { cwd });
 }

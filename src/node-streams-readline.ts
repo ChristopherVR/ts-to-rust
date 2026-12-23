@@ -1,5 +1,6 @@
 // node:readline's Interface over a stream (no terminal): Node.js's line splitting of
-// lib/internal/readline/interface.js, and its async iterator of events.on(rl, 'line').
+// lib/internal/readline/interface.js, its prompts and questions, and its async iterator of
+// events.on(rl, 'line').
 
 class __TsrNodeLines {
   queue: string[] = [];
@@ -95,11 +96,77 @@ class __TsrReadline {
   iterator: __TsrNodeLines | null = null;
   pauseInput: () => void;
   resumeInput: () => void;
+  // `pause()` was called, or the interface is closed.
+  paused: boolean = false;
+  // Writes to the `output` stream, if the interface has one.
+  writeOutput: ((text: string) => void) | null = null;
+  promptText: string = '> ';
+  oldPrompt: string = '> ';
+  questionCallback: ((answer: string) => void) | null = null;
+  // Removes what a terminal's Ctrl+C is taken with.
+  releaseTerminal: (() => void) | null = null;
 
   constructor(crlfDelay: number, pauseInput: () => void, resumeInput: () => void) {
     this.crlfDelay = Math.max(100, crlfDelay);
     this.pauseInput = pauseInput;
     this.resumeInput = resumeInput;
+  }
+
+  setPrompt(prompt: string): void {
+    this.promptText = prompt;
+  }
+
+  _withPrompt(prompt: string): __TsrReadline {
+    this.promptText = prompt;
+    this.oldPrompt = prompt;
+    return this;
+  }
+
+  getPrompt(): string {
+    return this.promptText;
+  }
+
+  prompt(preserveCursor?: boolean): void {
+    if (this.paused) this.resume();
+    const write = this.writeOutput;
+    if (write !== null) write(this.promptText);
+  }
+
+  question(query: string, callback: (answer: string) => void): void {
+    if (this.closed) throw __tsrNodeReadlineClosed();
+    if (this.questionCallback !== null) {
+      this.prompt();
+      return;
+    }
+    this.oldPrompt = this.promptText;
+    this.promptText = query;
+    this.questionCallback = callback;
+    this.prompt();
+  }
+
+  // node:readline/promises's `question`.
+  _ask(query: string): Promise<string> {
+    return new Promise<string>((resolve) => {
+      this.question(query, (answer: string): void => resolve(answer));
+    });
+  }
+
+  pause(): __TsrReadline {
+    if (this.closed) throw __tsrNodeReadlineClosed();
+    if (!this.paused) {
+      this.pauseInput();
+      this.paused = true;
+    }
+    return this;
+  }
+
+  resume(): __TsrReadline {
+    if (this.closed) throw __tsrNodeReadlineClosed();
+    if (this.paused) {
+      this.resumeInput();
+      this.paused = false;
+    }
+    return this;
   }
 
   writeBytes(chunk: Buffer): void {
@@ -130,16 +197,29 @@ class __TsrReadline {
     this.sawReturnAt = text.endsWith('\r') ? Date.now() : 0;
     lines[0] = this.pending + lines[0]!;
     this.pending = lines.pop()!;
-    for (const line of lines) this.line(line);
+    for (const line of lines) this._onLine(line);
   }
 
-  line(line: string): void {
+  // A line answers the question asked, if any; else it is a 'line' event.
+  _onLine(line: string): void {
+    const callback = this.questionCallback;
+    if (callback !== null) {
+      this.questionCallback = null;
+      this.promptText = this.oldPrompt;
+      callback(line);
+    } else {
+      this._emitLine(line);
+    }
+  }
+
+  _emitLine(line: string): void {
     for (const listener of this.lineListeners.slice()) listener(line);
     if (this.iterator !== null) this.iterator.push(line);
   }
 
   inputEnd(): void {
-    if (this.pending.length > 0) this.line(this.pending);
+    // The last line of an input without a line ending does not answer a question.
+    if (this.pending.length > 0) this._emitLine(this.pending);
     this.pending = '';
     this.close();
   }
@@ -154,7 +234,11 @@ class __TsrReadline {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.pauseInput();
+    if (!this.paused) this.pauseInput();
+    this.paused = true;
+    const release = this.releaseTerminal;
+    this.releaseTerminal = null;
+    if (release !== null) release();
     for (const listener of this.closeListeners.slice()) listener();
     if (this.iterator !== null) this.iterator.end();
   }
@@ -192,6 +276,43 @@ class __TsrReadline {
     }
     return iterator;
   }
+}
+
+// ERR_USE_AFTER_CLOSE.
+function __tsrNodeReadlineClosed(): Error {
+  return new Error('readline was closed');
+}
+
+// @part once
+// events.once(rl, 'close'): its error listener goes with the close.
+function __tsrNodeReadlineOnce(lines: __TsrReadline): Promise<void[]> {
+  return new Promise<void[]>((resolve, reject) => {
+    const at = lines.errorListeners.length;
+    lines._on_error((error: Error): void => reject(error), true);
+    lines._on_close((): void => {
+      lines.errorListeners.splice(at, 1);
+      resolve([]);
+    }, true);
+  });
+}
+
+// @part output
+// The interface's `output`.
+function __tsrNodeReadlineOutput(lines: __TsrReadline, write: (text: string) => void): __TsrReadline {
+  lines.writeOutput = write;
+  return lines;
+}
+
+// @part terminal
+// With a terminal on both sides, Node.js reads the keys itself, and Ctrl+C closes the
+// interface instead of ending the program.
+function __tsrNodeReadlineTerminal(lines: __TsrReadline, terminal: boolean): __TsrReadline {
+  if (terminal) {
+    const interrupted = (): void => { lines.close(); };
+    process.on('SIGINT', interrupted);
+    lines.releaseTerminal = (): void => { process.off('SIGINT', interrupted); };
+  }
+  return lines;
 }
 
 // @part bytes

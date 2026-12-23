@@ -1,6 +1,7 @@
 // `process.on('beforeExit' | 'exit', listener)` and the other ways to add and remove those two
 // listeners (see docs/language/host-apis.md#process). The listeners are kept by the host layer
-// (native/src/host/process.rs), which the event loop calls when it runs out of work.
+// (native/src/host/process.rs), which the event loop calls when it runs out of work. Those of
+// signals (`'SIGINT'`, `'SIGTERM'`, ...) are kept by native/src/host/signals.rs.
 import ts from 'typescript';
 
 const K = ts.SyntaxKind;
@@ -9,6 +10,7 @@ const ADD = new Map([['on', { once: false, prepend: false }], ['addListener', { 
   ['prependOnceListener', { once: true, prepend: true }]]);
 const REMOVE = new Set(['off', 'removeListener']);
 const EVENTS = new Set(['exit', 'beforeExit']);
+const SIGNALS = new Set(['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK', 'SIGQUIT', 'SIGUSR2']);
 // The events of errors nothing else handles, with their listener's parameters.
 const ERROR_EVENTS = new Map([['uncaughtException', ['error', 'text']], ['unhandledRejection', ['error']]]);
 
@@ -37,14 +39,52 @@ export function wrapErrorListeners({ checker, file, fail, override }) {
   })(file);
 }
 
-export function lowerProcessListener(node, method, locals, { ctx, fail, host, strip }) {
+// The signals an event name may be: a literal, or a value whose type is a union of them (as a
+// loop over `['SIGINT', 'SIGTERM'] as const` gives).
+function signalEvent(node, checker) {
+  if (ts.isStringLiteralLike(node)) return SIGNALS.has(node.text);
+  const type = checker.getTypeAtLocation(node);
+  const parts = type.isUnion() ? type.types : [type];
+  return parts.every(part => part.isStringLiteral() && SIGNALS.has(part.value));
+}
+
+// `process.on(signal, listener)`, `once`, `off` and the rest. The listener takes the signal's
+// name and number, its name, or nothing.
+function lowerSignalListener(node, method, locals, { ctx, fail, host, strip, lower }) {
+  if (ctx.browser) fail(node, 'process signal listeners are not available with --target browser, which has no signals');
+  const [eventNode, listenerNode] = node.arguments;
+  const bare = strip(listenerNode);
+  let value;
+  if (ts.isArrowFunction(bare) || ts.isFunctionExpression(bare)) {
+    const result = bare.modifiers?.some(modifier => modifier.kind === K.AsyncKeyword) ? 'promise<void>' : 'void';
+    const count = bare.parameters.length;
+    value = ctx.closure(bare, locals, `fn<${result}${count ? ';text' : ''}${count > 1 ? ';f64' : ''}>`);
+  } else {
+    value = ctx.expression(bare, locals);
+  }
+  const shape = /^(?:fn|func)<(void|promise<void>)(;text)?(;f64)?>$/u.exec(value.type);
+  if (!shape || shape[3] && !shape[2]) fail(listenerNode, 'a signal listener takes the signal\'s name and number, its name, or nothing, and returns nothing');
+  const type = `func<${shape[1]}${shape[2] ?? ''}${shape[3] ?? ''}>`;
+  const listener = value.type === type ? value.ir : ctx.ownedFunction(value, type, listenerNode);
+  const suffix = `${shape[2] ? 'Name' : ''}${shape[3] ? 'Number' : ''}${shape[1] === 'void' ? '' : 'Async'}`;
+  const name = lower(eventNode, locals, 'text', 'the signal');
+  if (REMOVE.has(method)) return host(`process.unsignal${suffix}`, [name, listener], 'void');
+  const { once, prepend } = ADD.get(method);
+  return host(`process.signal${suffix}`, [name, listener, bool(once), bool(prepend)], 'void');
+}
+
+export function lowerProcessListener(node, method, locals, { ctx, fail, host, strip, lower, checker }) {
   if (node.arguments.length !== 2 || node.arguments.some(ts.isSpreadElement)) {
     fail(node, `process.${method} takes an event name and a listener`);
   }
   const [eventNode, listenerNode] = node.arguments;
   const event = strip(eventNode);
+  if (signalEvent(event, checker)) {
+    if (!ts.isExpressionStatement(node.parent)) fail(node, `the process object process.${method} returns is not supported`);
+    return lowerSignalListener(node, method, locals, { ctx, fail, host, strip, lower });
+  }
   if (!ts.isStringLiteralLike(event) || !EVENTS.has(event.text) && !ERROR_EVENTS.has(event.text)) {
-    fail(eventNode, "process listeners are supported for the 'exit', 'beforeExit', 'uncaughtException' and 'unhandledRejection' events, named by a literal");
+    fail(eventNode, "process listeners are supported for the 'exit', 'beforeExit', 'uncaughtException', 'unhandledRejection' and signal (SIGINT, SIGTERM, SIGHUP, SIGBREAK, SIGQUIT, SIGUSR2) events, named by a literal or a union of them");
   }
   if (!ts.isExpressionStatement(node.parent)) fail(node, `the process object process.${method} returns is not supported`);
   const bare = strip(listenerNode);

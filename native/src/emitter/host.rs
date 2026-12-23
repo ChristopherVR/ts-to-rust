@@ -201,6 +201,25 @@ fn async_code_listener() -> Scalar {
     Scalar::func(vec![Scalar::F64], promised_void()).expect("an async process listener")
 }
 
+/// A signal listener taking the signal's name.
+fn name_listener() -> Scalar {
+    Scalar::func(vec![Scalar::Text], Scalar::Void).expect("a signal listener")
+}
+
+/// One taking its name and number.
+fn numbered_listener() -> Scalar {
+    Scalar::func(vec![Scalar::Text, Scalar::F64], Scalar::Void).expect("a signal listener")
+}
+
+fn async_name_listener() -> Scalar {
+    Scalar::func(vec![Scalar::Text], promised_void()).expect("an async signal listener")
+}
+
+fn async_numbered_listener() -> Scalar {
+    Scalar::func(vec![Scalar::Text, Scalar::F64], promised_void())
+        .expect("an async signal listener")
+}
+
 fn signals() -> Scalar {
     Scalar::array(abort_signal()).expect("an array of abort signals")
 }
@@ -461,6 +480,8 @@ const LOCALE_TEXTS: &str = "__tsr_host_locale_texts";
 pub(super) const ICU: &str = "__tsr_host_icu";
 const PROCESS: &str = "__tsr_host_process";
 const STDIO: &str = "__tsr_host_stdio";
+const STDIN: &str = "__tsr_host_stdin";
+const SIGNALS: &str = "__tsr_host_signals";
 const URL: &str = "__tsr_host_url";
 const FETCH: &str = "__tsr_host_fetch";
 const FORMDATA: &str = "__tsr_host_formdata";
@@ -529,6 +550,19 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
         ],
     ),
     (FORMDATA, include_str!("../host/formdata.rs"), &[]),
+    (STDIN, include_str!("../host/stdin.rs"), &[]),
+    // signal-hook on Unix and tokio's console events on Windows: neither needs `unsafe` here.
+    (
+        SIGNALS,
+        include_str!("../host/signals.rs"),
+        &[(
+            None,
+            &[
+                r#"unix:signal-hook = "=0.3.18""#,
+                r#"windows:tokio = { version = "=1.55.0", default-features = false, features = ["signal"] }"#,
+            ],
+        )],
+    ),
     (OS, include_str!("../host/os.rs"), &[]),
     (
         ZLIB,
@@ -2632,6 +2666,186 @@ const OPS: &[Op] = &[
         Some("host_process_errors"),
         [ErrorListener(false), Bool, Bool],
         Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.signal",
+        SIGNALS,
+        "listen",
+        Some("host_signals_plain"),
+        [Text, Value(abort_listener), Bool, Bool],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.unsignal",
+        SIGNALS,
+        "unlisten",
+        Some("host_signals_plain"),
+        [Text, Value(abort_listener)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.signalName",
+        SIGNALS,
+        "listen",
+        Some("host_signals_named"),
+        [Text, Value(name_listener), Bool, Bool],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.unsignalName",
+        SIGNALS,
+        "unlisten",
+        Some("host_signals_named"),
+        [Text, Value(name_listener)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.signalNameNumber",
+        SIGNALS,
+        "listen",
+        Some("host_signals_numbered"),
+        [Text, Value(numbered_listener), Bool, Bool],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.unsignalNameNumber",
+        SIGNALS,
+        "unlisten",
+        Some("host_signals_numbered"),
+        [Text, Value(numbered_listener)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.signalAsync",
+        SIGNALS,
+        "listen",
+        Some("host_signals_plain_async"),
+        [Text, Value(async_listener), Bool, Bool],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.unsignalAsync",
+        SIGNALS,
+        "unlisten",
+        Some("host_signals_plain_async"),
+        [Text, Value(async_listener)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.signalNameAsync",
+        SIGNALS,
+        "listen",
+        Some("host_signals_named_async"),
+        [Text, Value(async_name_listener), Bool, Bool],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.unsignalNameAsync",
+        SIGNALS,
+        "unlisten",
+        Some("host_signals_named_async"),
+        [Text, Value(async_name_listener)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.signalNameNumberAsync",
+        SIGNALS,
+        "listen",
+        Some("host_signals_numbered_async"),
+        [Text, Value(async_numbered_listener), Bool, Bool],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.unsignalNameNumberAsync",
+        SIGNALS,
+        "unlisten",
+        Some("host_signals_numbered_async"),
+        [Text, Value(async_numbered_listener)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.stdinIsTTY",
+        STDIN,
+        "is_tty",
+        Some("host_stdin_terminal"),
+        [],
+        Returns::Type(optional_bool),
+        false
+    ),
+    op!(
+        "process.stdinIsTerminal",
+        STDIN,
+        "is_terminal",
+        Some("host_stdin_terminal"),
+        [],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "process.stdinKind",
+        STDIN,
+        "kind",
+        Some("host_stdin_read"),
+        [],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "process.stdinRead",
+        STDIN,
+        "read",
+        Some("host_stdin_read"),
+        [Value(abort_listener)],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.stdinStop",
+        STDIN,
+        "stop",
+        Some("host_stdin_read"),
+        [],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.stdinTake",
+        STDIN,
+        "take",
+        Some("host_stdin_read"),
+        [],
+        Returns::Type(bytes),
+        false
+    ),
+    op!(
+        "process.stdinFailed",
+        STDIN,
+        "failed",
+        Some("host_stdin_read"),
+        [],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "process.stdinError",
+        STDIN,
+        "error",
+        Some("host_stdin_read"),
+        [],
+        Returns::Type(Scalar::error),
         false
     ),
     op!(

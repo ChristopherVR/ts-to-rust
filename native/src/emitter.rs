@@ -1253,6 +1253,10 @@ impl<'m> Emitter<'m> {
                 format!("// Cargo dependency (wasm32): {dependency}\n")
             } else if let Some(dependency) = dependency.strip_prefix("native:") {
                 format!("// Cargo dependency (not wasm32): {dependency}\n")
+            } else if let Some(dependency) = dependency.strip_prefix("unix:") {
+                format!("// Cargo dependency (unix): {dependency}\n")
+            } else if let Some(dependency) = dependency.strip_prefix("windows:") {
+                format!("// Cargo dependency (windows): {dependency}\n")
             } else {
                 format!("// Cargo dependency: {dependency}\n")
             };
@@ -5443,15 +5447,14 @@ impl<'m> Emitter<'m> {
                         .expect("writing to a String cannot fail");
                         // Only slice-backed values (`&[u8]`, `&[u16]`, `&[T]`) deref after
                         // `ToOwned`; another borrowed string is a `&Vec<u16>`, as an element is.
-                        let deref =
-                            if matches!(local.ty, Scalar::Bytes | Scalar::DataView)
-                                || local.ty.element().is_some()
-                                || scope.text_slices.iter().any(|slice| *slice == emitted)
-                            {
-                                "*"
-                            } else {
-                                ""
-                            };
+                        let deref = if matches!(local.ty, Scalar::Bytes | Scalar::DataView)
+                            || local.ty.element().is_some()
+                            || scope.text_slices.iter().any(|slice| *slice == emitted)
+                        {
+                            "*"
+                        } else {
+                            ""
+                        };
                         write!(inside, "let {emitted} = &{deref}{emitted}; ")
                             .expect("writing to a String cannot fail");
                     } else if local.ty.is_owned() {

@@ -189,6 +189,12 @@ pub mod __tsr_async {
         fn fill(&self, job: Job) {
             *lock(&self.job) = Some(job);
             self.done.notify_all();
+            #[cfg(not(target_arch = "wasm32"))]
+            if LISTENING.load(Ordering::SeqCst) {
+                // Taking the lock first: the loop is either waiting or yet to look.
+                drop(lock(&OUTSIDE));
+                ARRIVED.notify_all();
+            }
             #[cfg(target_arch = "wasm32")]
             wake_runs();
         }
@@ -308,6 +314,77 @@ pub mod __tsr_async {
         pub fn done(self, outcome: Result<T, Error>) {
             let target = self.target;
             self.slot.fill(Box::new(move || target.complete(outcome)));
+        }
+    }
+
+    /// What other threads deliver besides host operations (signals, standard input): callbacks
+    /// that run in the loop's poll phase, in the order they arrived.
+    struct Outside {
+        events: VecDeque<Job>,
+        /// An event the loop must not end before is expected (a read of standard input).
+        awaited: bool,
+    }
+
+    static OUTSIDE: Mutex<Outside> = Mutex::new(Outside {
+        events: VecDeque::new(),
+        awaited: false,
+    });
+    static ARRIVED: Condvar = Condvar::new();
+    /// Whether the program takes outside events at all.
+    static LISTENING: AtomicBool = AtomicBool::new(false);
+
+    /// Has the loop take outside events.
+    pub fn listen_outside() {
+        LISTENING.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the loop must wait for an outside event before it can end.
+    pub fn await_outside(awaited: bool) {
+        lock(&OUTSIDE).awaited = awaited;
+        ARRIVED.notify_all();
+    }
+
+    /// Delivers a callback from any thread: the loop runs it in its poll phase, and an error
+    /// it returns is uncaught.
+    pub fn post_outside(callback: impl FnOnce() -> Result<(), Error> + Send + 'static) {
+        lock(&OUTSIDE).events.push_back(Box::new(move || {
+            if let Err(error) = callback() {
+                uncaught(&error);
+            }
+        }));
+        ARRIVED.notify_all();
+    }
+
+    fn next_outside() -> Option<Job> {
+        if !LISTENING.load(Ordering::SeqCst) {
+            return None;
+        }
+        lock(&OUTSIDE).events.pop_front()
+    }
+
+    fn outside_awaited() -> bool {
+        LISTENING.load(Ordering::SeqCst) && lock(&OUTSIDE).awaited
+    }
+
+    /// Waits until an outside event arrives, the host operation finishes or `deadline` passes.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_outside(host: Option<&HostSlot>, deadline: Option<Instant>) {
+        let mut outside = lock(&OUTSIDE);
+        while outside.events.is_empty() && !host.is_some_and(HostSlot::finished) {
+            outside = match deadline {
+                Some(deadline) => {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        return;
+                    };
+                    ARRIVED
+                        .wait_timeout(outside, left)
+                        .unwrap_or_else(::std::sync::PoisonError::into_inner)
+                        .0
+                }
+                None => ARRIVED
+                    .wait(outside)
+                    .unwrap_or_else(::std::sync::PoisonError::into_inner),
+            };
         }
     }
 
@@ -2499,6 +2576,14 @@ pub mod __tsr_async {
                     break;
                 }
             }
+            // Signals and input that have arrived (libuv takes them in its poll phase too).
+            while let Some(job) = next_outside() {
+                job();
+                run_microtasks();
+                if yield_requested() {
+                    break;
+                }
+            }
             with_loop(|state| state.polling = false);
             if yield_requested() {
                 continue;
@@ -2525,6 +2610,9 @@ pub mod __tsr_async {
                         }
                     });
                 }
+                if expiry.is_none() && outside_awaited() {
+                    return Step::Wait(None, None);
+                }
                 continue;
             }
             return Step::Wait(host, expiry);
@@ -2547,6 +2635,10 @@ pub mod __tsr_async {
                 let origin = with_loop(|state| state.origin).unwrap_or_else(Instant::now);
                 origin + Duration::from_millis(expiry.max(0.0) as u64)
             });
+            if LISTENING.load(Ordering::SeqCst) {
+                wait_outside(host.as_deref(), deadline);
+                continue;
+            }
             match (host, deadline) {
                 (Some(slot), Some(deadline)) => slot.wait_until(deadline),
                 (Some(slot), None) => slot.take_wait(),
@@ -2582,6 +2674,7 @@ pub mod __tsr_async {
                     .iter()
                     .any(|(id, _)| !state.unrefed.contains(id))
         }) || refed_timers()
+            || outside_awaited()
     }
 
     /// Runs a synchronous export (in a program that keeps packages as JavaScript): when no

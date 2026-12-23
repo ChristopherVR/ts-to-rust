@@ -126,6 +126,7 @@ interface NodeStdioStream {
 interface NodeProcess {
   readonly stdout: NodeStdioStream;
   readonly stderr: NodeStdioStream;
+  readonly stdin: import('node:stream').NodeStdinStream;
   readonly argv: string[];
   readonly env: { readonly [name: string]: string | undefined };
   cwd(): string;
@@ -160,6 +161,13 @@ interface NodeProcess {
   addListener(event: 'unhandledRejection', listener: (reason: unknown) => void): this;
   prependListener(event: 'unhandledRejection', listener: (reason: unknown) => void): this;
   prependOnceListener(event: 'unhandledRejection', listener: (reason: unknown) => void): this;
+  on(event: NodeListenedSignal, listener: (signal: NodeJS.Signals, number: number) => void): this;
+  once(event: NodeListenedSignal, listener: (signal: NodeJS.Signals, number: number) => void): this;
+  addListener(event: NodeListenedSignal, listener: (signal: NodeJS.Signals, number: number) => void): this;
+  prependListener(event: NodeListenedSignal, listener: (signal: NodeJS.Signals, number: number) => void): this;
+  prependOnceListener(event: NodeListenedSignal, listener: (signal: NodeJS.Signals, number: number) => void): this;
+  off(event: NodeListenedSignal, listener: (signal: NodeJS.Signals, number: number) => void): this;
+  removeListener(event: NodeListenedSignal, listener: (signal: NodeJS.Signals, number: number) => void): this;
   getBuiltinModule(id: 'node:fs' | 'fs'): typeof import('node:fs');
   getBuiltinModule(id: 'node:fs/promises' | 'fs/promises'): typeof import('node:fs/promises');
   getBuiltinModule(id: 'node:path' | 'path'): typeof import('node:path');
@@ -174,6 +182,9 @@ interface NodeProcess {
   nextTick<Args extends unknown[]>(callback: (...args: NoInfer<Args>) => void, ...args: Args): void;
 }
 declare var process: NodeProcess;
+
+/** The signals compiled code listens for. */
+type NodeListenedSignal = 'SIGINT' | 'SIGTERM' | 'SIGHUP' | 'SIGBREAK' | 'SIGQUIT' | 'SIGUSR2';
 
 /** Handles also fit numeric timer slots used by DOM-typed code. */
 type NodeImmediateHandle = number & {
@@ -207,6 +218,10 @@ type BufferEncoding =
   | 'base64' | 'base64url' | 'latin1' | 'binary' | 'hex';
 
 declare namespace NodeJS {
+  type Signals = 'SIGABRT' | 'SIGALRM' | 'SIGBUS' | 'SIGCHLD' | 'SIGCONT' | 'SIGFPE' | 'SIGHUP' | 'SIGILL' | 'SIGINT'
+    | 'SIGIO' | 'SIGIOT' | 'SIGKILL' | 'SIGPIPE' | 'SIGPOLL' | 'SIGPROF' | 'SIGPWR' | 'SIGQUIT' | 'SIGSEGV' | 'SIGSTKFLT'
+    | 'SIGSTOP' | 'SIGSYS' | 'SIGTERM' | 'SIGTRAP' | 'SIGTSTP' | 'SIGTTIN' | 'SIGTTOU' | 'SIGUNUSED' | 'SIGURG' | 'SIGUSR1'
+    | 'SIGUSR2' | 'SIGVTALRM' | 'SIGWINCH' | 'SIGXCPU' | 'SIGXFSZ' | 'SIGBREAK' | 'SIGLOST' | 'SIGINFO';
   /** `setTimeout` and `setInterval`'s handle, and `setImmediate`'s. */
   type Timeout = NodeTimeoutHandle;
   type Immediate = NodeImmediateHandle;
@@ -230,11 +245,48 @@ declare module 'node:readline' {
     addListener(event: 'line', listener: (line: string) => void): this;
     addListener(event: 'close', listener: () => void): this;
     addListener(event: 'error', listener: (error: Error) => void): this;
+    question(query: string, callback: (answer: string) => void): void;
+    prompt(preserveCursor?: boolean): void;
+    setPrompt(prompt: string): void;
+    getPrompt(): string;
+    pause(): this;
+    resume(): this;
     close(): void;
     [Symbol.asyncIterator](): AsyncIterableIterator<string>;
   }
-  export function createInterface(options: { input: import('node:stream').Readable<Buffer>; crlfDelay?: number }): Interface;
-  export function createInterface(options: { input: import('node:stream').Readable<string>; crlfDelay?: number }): Interface;
+  export function createInterface(options: ReadLineOptions): Interface;
+  export interface ReadLineOptions {
+    input: import('node:stream').Readable<Buffer> | import('node:stream').Readable<string>;
+    output?: NodeStdioStream;
+    prompt?: string;
+    crlfDelay?: number;
+    terminal?: boolean;
+  }
+}
+declare module 'node:readline/promises' {
+  export interface Interface {
+    on(event: 'line', listener: (line: string) => void): this;
+    on(event: 'close', listener: () => void): this;
+    on(event: 'error', listener: (error: Error) => void): this;
+    once(event: 'line', listener: (line: string) => void): this;
+    once(event: 'close', listener: () => void): this;
+    once(event: 'error', listener: (error: Error) => void): this;
+    addListener(event: 'line', listener: (line: string) => void): this;
+    addListener(event: 'close', listener: () => void): this;
+    addListener(event: 'error', listener: (error: Error) => void): this;
+    question(query: string): Promise<string>;
+    prompt(preserveCursor?: boolean): void;
+    setPrompt(prompt: string): void;
+    getPrompt(): string;
+    pause(): this;
+    resume(): this;
+    close(): void;
+    [Symbol.asyncIterator](): AsyncIterableIterator<string>;
+  }
+  export function createInterface(options: import('node:readline').ReadLineOptions): Interface;
+}
+declare module 'readline/promises' {
+  export * from 'node:readline/promises';
 }
 declare module 'readline' {
   export * from 'node:readline';
@@ -333,7 +385,11 @@ declare module 'fs' {
 
 declare module 'node:process' {
   export default process;
-  // Named imports type-check; the compiler asks for the default import instead.
+  // `stdin`, `stdout` and `stderr` are compiled from named imports too; the compiler asks for
+  // the default import instead of the others.
+  export const stdin: typeof process.stdin;
+  export const stdout: typeof process.stdout;
+  export const stderr: typeof process.stderr;
   export const argv: typeof process.argv;
   export const env: typeof process.env;
   export const cwd: typeof process.cwd;
@@ -342,7 +398,11 @@ declare module 'node:process' {
 
 declare module 'process' {
   export default process;
-  // Named imports type-check; the compiler asks for the default import instead.
+  // `stdin`, `stdout` and `stderr` are compiled from named imports too; the compiler asks for
+  // the default import instead of the others.
+  export const stdin: typeof process.stdin;
+  export const stdout: typeof process.stdout;
+  export const stderr: typeof process.stderr;
   export const argv: typeof process.argv;
   export const env: typeof process.env;
   export const cwd: typeof process.cwd;
@@ -896,6 +956,11 @@ declare module 'node:stream' {
     addListener(event: 'error', listener: (error: Error) => void): this;
     addListener(event: 'end' | 'close' | 'pause' | 'resume' | 'readable', listener: () => void): this;
   }
+  /** `process.stdin` (see docs/language/host-apis.md#standard-input). */
+  export interface NodeStdinStream extends Readable<any> {
+    readonly isTTY: boolean | undefined;
+    setEncoding(encoding: 'utf8' | 'utf-8'): this;
+  }
   /** A stream taking chunks of type `T`. */
   export class Writable<T = Buffer> {
     constructor(options?: WritableOptions<T>);
@@ -1081,6 +1146,8 @@ declare module 'node:events' {
     getMaxListeners(): number;
   }
   export function once(emitter: EventEmitter, event: string): Promise<any[]>;
+  export function once(emitter: import('node:readline').Interface | import('node:readline/promises').Interface,
+    event: 'close'): Promise<void[]>;
   export function once(emitter: import('node:stream').Readable<any> | import('node:stream').Writable<any>,
     event: 'finish' | 'close' | 'drain' | 'end'): Promise<void[]>;
   export default EventEmitter;
