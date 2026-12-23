@@ -4171,6 +4171,8 @@ pub mod __tsr_error {
         ::core::sync::atomic::AtomicBool,
         /// A thrown object with members a dynamic value of it does not give.
         ::core::sync::atomic::AtomicBool,
+        /// The address of the object of a class extending `Error`, or 0.
+        ::core::sync::atomic::AtomicUsize,
     );
 
     /// The frame `error.stack` shows where Node.js lists the frames of the running program.
@@ -4307,7 +4309,9 @@ pub mod __tsr_error {
             match (self.reason(), other.reason()) {
                 (Some(Primitive::BigInt), Some(Primitive::BigInt)) | (Some(Primitive::String), Some(Primitive::String)) => self.message == other.message,
                 (Some(a), Some(b)) => a == b,
-                (None, None) => ::std::sync::Arc::ptr_eq(&self.identity, &other.identity),
+                (None, None) => {
+                    ::std::sync::Arc::ptr_eq(&self.identity, &other.identity) || self.object_address() != 0 && self.object_address() == other.object_address()
+                }
                 _ => false,
             }
         }
@@ -4351,6 +4355,17 @@ pub mod __tsr_error {
         pub fn opaque(self) -> Self {
             self.identity.3.store(true, ::core::sync::atomic::Ordering::Relaxed);
             self
+        }
+
+        /// The object of the program this is, by its address: each use of the object makes an
+        /// error of its own.
+        pub fn at(self, address: usize) -> Self {
+            self.identity.4.store(address, ::core::sync::atomic::Ordering::Relaxed);
+            self
+        }
+
+        fn object_address(&self) -> usize {
+            self.identity.4.load(::core::sync::atomic::Ordering::Relaxed)
         }
 
         pub fn is_opaque(&self) -> bool {

@@ -40689,6 +40689,12 @@ pub mod __tsr_dyn {
         }
     }
 
+    /// The object of the program's class `T` a caught value is, thrown as the object or as a
+    /// dynamic value holding it.
+    pub fn reason_object<T: ::core::clone::Clone + 'static>(reason: &Thrown) -> Option<T> {
+        reason.instance_object::<T>().cloned().or_else(|| data(reason)?.host_object())
+    }
+
     pub fn data(reason: &Thrown) -> Option<&Value> {
         reason.value.as_deref()?.downcast_ref::<Value>()
     }
@@ -40762,7 +40768,9 @@ pub mod __tsr_dyn {
     pub fn same_reason(left: &Thrown, right: &Thrown) -> bool {
         match (data(left), data(right)) {
             (Some(a), Some(b)) => a == b,
-            _ => left.same_reason(right),
+            (Some(value), None) => *value == reason_value(right),
+            (None, Some(value)) => reason_value(left) == *value,
+            (None, None) => left.same_reason(right),
         }
     }
 
@@ -41140,6 +41148,8 @@ pub mod __tsr_dyn {
         pub fn host_object<T: ::core::clone::Clone + 'static>(&self) -> Option<T> {
             match self {
                 Self::Host(object) => (&**object as &dyn ::core::any::Any).downcast_ref::<T>().cloned(),
+                // (One a `throw` took and a `catch` gave back.)
+                Self::Reason(reason) => reason.instance_object::<T>().cloned(),
                 _ => None,
             }
         }
@@ -41199,6 +41209,9 @@ pub mod __tsr_dyn {
                 (Self::Object(a), Self::Object(b)) => Arc::ptr_eq(a, b),
                 (Self::Reason(a), Self::Reason(b)) => a.same_reason(b),
                 (Self::Host(a), Self::Host(b)) => a.address() == b.address(),
+                (Self::Host(object), Self::Reason(reason)) | (Self::Reason(reason), Self::Host(object)) => {
+                    matches!(reason.reason(), Some(super::__tsr_error::Primitive::Object(address)) if *address == object.address())
+                }
                 (Self::Function(a), Self::Function(b)) => {
                     let (a, b) = (BUILTINS[*a as usize], BUILTINS[*b as usize]);
                     a.2 == b.2 && a.3 == b.3
@@ -41493,6 +41506,16 @@ pub mod __tsr_dyn {
             }
             let own = match self {
                 Self::Object(_) | Self::Array(_) | Self::Function(_) => self.has_own(key)?,
+                Self::Reason(reason) if reason.is_opaque() => {
+                    if reason.reason().is_none() && (is(key, "name") || is(key, "message") || is(key, "stack")) {
+                        true
+                    } else {
+                        match view_property(reason, key) {
+                            Some(found) => found.is_some(),
+                            None => unsupported("testing for the property of a caught object of a class:", key),
+                        }
+                    }
+                }
                 Self::Host(object) => self.has_own(key)? || object.inherits(key),
                 Self::Reason(reason) if reason.reason().is_none() => is(key, "name") || is(key, "message") || is(key, "stack")
                     || constructor_property(reason, key)
@@ -43030,6 +43053,8 @@ pub mod __tsr_error {
         ::core::sync::atomic::AtomicBool,
         /// A thrown object with members a dynamic value of it does not give.
         ::core::sync::atomic::AtomicBool,
+        /// The address of the object of a class extending `Error`, or 0.
+        ::core::sync::atomic::AtomicUsize,
     );
 
     /// The frame `error.stack` shows where Node.js lists the frames of the running program.
@@ -43166,7 +43191,9 @@ pub mod __tsr_error {
             match (self.reason(), other.reason()) {
                 (Some(Primitive::BigInt), Some(Primitive::BigInt)) | (Some(Primitive::String), Some(Primitive::String)) => self.message == other.message,
                 (Some(a), Some(b)) => a == b,
-                (None, None) => ::std::sync::Arc::ptr_eq(&self.identity, &other.identity),
+                (None, None) => {
+                    ::std::sync::Arc::ptr_eq(&self.identity, &other.identity) || self.object_address() != 0 && self.object_address() == other.object_address()
+                }
                 _ => false,
             }
         }
@@ -43210,6 +43237,17 @@ pub mod __tsr_error {
         pub fn opaque(self) -> Self {
             self.identity.3.store(true, ::core::sync::atomic::Ordering::Relaxed);
             self
+        }
+
+        /// The object of the program this is, by its address: each use of the object makes an
+        /// error of its own.
+        pub fn at(self, address: usize) -> Self {
+            self.identity.4.store(address, ::core::sync::atomic::Ordering::Relaxed);
+            self
+        }
+
+        fn object_address(&self) -> usize {
+            self.identity.4.load(::core::sync::atomic::Ordering::Relaxed)
         }
 
         pub fn is_opaque(&self) -> bool {
@@ -44169,9 +44207,13 @@ pub mod __tsr_async {
     /// (`cfg(test)`) it panics with that line instead, so a test harness reports it rather
     /// than exiting.
     fn uncaught(error: &Error) {
+        uncaught_as(error, "uncaughtException");
+    }
+
+    fn uncaught_as(error: &Error, origin: &str) {
         if ERROR_EVENTS
             .get()
-            .is_some_and(|(uncaught, _)| uncaught(error, "uncaughtException"))
+            .is_some_and(|(uncaught, _)| uncaught(error, origin))
         {
             return;
         }
@@ -44225,6 +44267,37 @@ pub mod __tsr_async {
             }
             other => other,
         }
+    }
+
+    /// Runs `report` in the last of `jobs` promise jobs, each queued by the one before.
+    fn after_jobs(jobs: u32, report: Job) {
+        if jobs == 0 {
+            report();
+        } else {
+            enqueue(Box::new(move || after_jobs(jobs - 1, report)));
+        }
+    }
+
+    /// `caught_load` of an ES module: Node.js reports the rejection of its evaluation four
+    /// promise jobs later, among the jobs the module queued.
+    pub fn caught_module(result: Result<(), Error>) -> Result<(), Error> {
+        match result {
+            Err(error) if ERROR_EVENTS.get().is_some() => {
+                after_jobs(4, Box::new(move || uncaught_as(&error, "unhandledRejection")));
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    /// `caught_module` of a module with a top-level `await`.
+    pub fn caught_evaluation(module: Promise<()>) -> Promise<()> {
+        let (promise, resolver) = Promise::with_resolvers();
+        module.subscribe(Box::new(move |outcome| match caught_module(outcome) {
+            Ok(()) => resolver.resolve(()),
+            Err(error) => resolver.reject(error),
+        }));
+        promise
     }
 
     static PROCESS_EVENTS: ::std::sync::OnceLock<ProcessEvents> = ::std::sync::OnceLock::new();
