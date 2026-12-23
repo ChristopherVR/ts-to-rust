@@ -20,6 +20,7 @@ mod load;
 mod locks;
 mod moves;
 mod namespaces;
+mod outside;
 mod promises;
 mod regexp;
 mod spills;
@@ -978,6 +979,10 @@ impl<'m> Emitter<'m> {
             } else {
                 runtime.replacen("    // @object-cycles\n", "", 1)
             };
+            runtime = outside::with_outside_events(
+                runtime,
+                host_runtimes.contains("super::__tsr_async::listen_outside"),
+            );
             emitter.output.borrow_mut().push_str(&runtime);
             if object_cycles {
                 let thrown = emitter.thrown_trace();
@@ -1254,6 +1259,10 @@ impl<'m> Emitter<'m> {
                 format!("// Cargo dependency (wasm32): {dependency}\n")
             } else if let Some(dependency) = dependency.strip_prefix("native:") {
                 format!("// Cargo dependency (not wasm32): {dependency}\n")
+            } else if let Some(dependency) = dependency.strip_prefix("unix:") {
+                format!("// Cargo dependency (unix): {dependency}\n")
+            } else if let Some(dependency) = dependency.strip_prefix("windows:") {
+                format!("// Cargo dependency (windows): {dependency}\n")
             } else {
                 format!("// Cargo dependency: {dependency}\n")
             };
@@ -5442,15 +5451,16 @@ impl<'m> Emitter<'m> {
                             "let {emitted} = ::std::borrow::ToOwned::to_owned({emitted}); "
                         )
                         .expect("writing to a String cannot fail");
-                        // Only slice-backed values (`&[u8]`, `&[u16]`, `&[T]`) deref after `ToOwned`.
-                        let deref =
-                            if matches!(local.ty, Scalar::Bytes | Scalar::DataView | Scalar::Text)
-                                || local.ty.element().is_some()
-                            {
-                                "*"
-                            } else {
-                                ""
-                            };
+                        // Only slice-backed values (`&[u8]`, `&[u16]`, `&[T]`) deref after
+                        // `ToOwned`; another borrowed string is a `&Vec<u16>`, as an element is.
+                        let deref = if matches!(local.ty, Scalar::Bytes | Scalar::DataView)
+                            || local.ty.element().is_some()
+                            || scope.text_slices.contains(&emitted)
+                        {
+                            "*"
+                        } else {
+                            ""
+                        };
                         write!(inside, "let {emitted} = &{deref}{emitted}; ")
                             .expect("writing to a String cannot fail");
                     } else if local.ty.is_owned() {

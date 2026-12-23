@@ -14,11 +14,13 @@ export const bundlePath = fileURLToPath(new URL('../native/frontend/ts-to-rust.m
 const typescriptShim = fileURLToPath(new URL('bundle/typescript.mjs', import.meta.url));
 
 // The runtimes written in TypeScript (src/streams-runtime.ts, src/node-streams-runtime.ts and
-// its parts, src/node-assert-runtime.ts) are source text the front end adds to programs: a bundle
-// carries them inline, as neither the installed binary nor the playground has src/.
+// its parts, src/node-streams-stdin.ts, src/node-assert-runtime.ts) are source text the front
+// end adds to programs: a bundle carries them inline, as neither the installed binary nor the
+// playground has src/.
 const RUNTIMES = [
   ['streams', ['streams-runtime.ts']],
   ['node-streams', ['node-streams-runtime.ts', 'node-streams-iterate.ts', 'node-streams-fs.ts', 'node-streams-readline.ts']],
+  ['node-streams-stdin', ['node-streams-stdin.ts']],
   ['node-assert', ['node-assert-runtime.ts']],
 ];
 

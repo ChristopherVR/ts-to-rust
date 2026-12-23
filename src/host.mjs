@@ -20,6 +20,7 @@ import { BROWSER_GLOBALS, CANVAS_TYPES, createCanvas } from './canvas.mjs';
 import { isProcessListenerMethod, lowerProcessListener } from './process-events.mjs';
 import { stepOf } from './generators.mjs';
 import { lowerStdio } from './stdio.mjs';
+import { STDIN_OPS } from './node-streams-stdin.mjs';
 
 // Host objects by their standard library interface, and their members (`typeof` results).
 const HOST_TYPES = new Map([
@@ -1473,6 +1474,7 @@ export function createHost(ctx) {
     ['__tsrBrotliEncoderChunk', ['zlib.brotliEncoderChunk', ['f64'], 'typed<u8>']],
     ['__tsrBrotliEncoderClose', ['zlib.brotliEncoderClose', ['f64'], 'void']],
     // The handles of node:zlib's stream classes (src/node-streams-runtime.ts).
+    ...STDIN_OPS,
     ['__tsrFsOpenStream', ['fs.openStream', ['text', 'text'], 'f64']],
     ['__tsrFsReadStream', ['fs.readStream', ['f64', 'f64', 'f64'], 'typed<u8>']],
     ['__tsrFsWriteStream', ['fs.writeStream', ['f64', 'bytes'], 'bool']],
@@ -1530,6 +1532,15 @@ export function createHost(ctx) {
   function inflaterCall(node, locals) {
     const opened = zlibStreamOpen(node);
     if (opened) return opened;
+    if (ts.isIdentifier(node.expression) && node.expression.text === '__tsrStdinRead' && node.arguments.length === 1) {
+      const declaration = checker.getResolvedSignature(node)?.declaration;
+      if (declaration && ts.isFunctionDeclaration(declaration) && !declaration.body) {
+        if (ctx.browser) fail(node, 'process.stdin is not available with --target browser, which has no standard input');
+        // A sync export that reads runs the event loop, as one with a listener does.
+        processEvents = true;
+        return host('process.stdinRead', [abortListener(node.arguments[0], locals)], 'void');
+      }
+    }
     if (ts.isIdentifier(node.expression) && node.expression.text === '__tsrZlibHandleTurn' && node.arguments.length === 1) {
       const declaration = checker.getResolvedSignature(node)?.declaration;
       if (declaration && ts.isFunctionDeclaration(declaration) && !declaration.body) {
@@ -2551,7 +2562,7 @@ export function createHost(ctx) {
       }
       if (isProcessListenerMethod(method)) {
         processEvents = true;
-        return lowerProcessListener(node, method, locals, { ctx, fail, host, strip });
+        return lowerProcessListener(node, method, locals, { ctx, fail, host, strip, lower, checker });
       }
       fail(node, `process.${method} is not supported by the host layer`);
     }

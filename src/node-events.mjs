@@ -276,6 +276,10 @@ export function lowerNodeEvents({ program, checker, files, fail, context }) {
       streamOnce(file, node);
       return;
     }
+    if (!family && isLineReader(checker.getTypeAtLocation(emitter))) {
+      lineReaderOnce(file, node);
+      return;
+    }
     if (!family) fail(emitter, 'once takes an EventEmitter');
     const name = literalName(nameNode);
     if (name === undefined) fail(nameNode, 'the event name of once must be a string literal');
@@ -290,9 +294,24 @@ export function lowerNodeEvents({ program, checker, files, fail, context }) {
 
   function isNodeStream(type) {
     const symbol = type?.symbol;
-    return Boolean(symbol && ['Readable', 'Writable', 'Duplex', 'Transform', 'PassThrough'].includes(symbol.name)
+    return Boolean(symbol && ['Readable', 'Writable', 'Duplex', 'Transform', 'PassThrough', 'NodeStdinStream'].includes(symbol.name)
       && symbol.declarations?.some(declaration => ts.isModuleBlock(declaration.parent)
         && /^(?:node:)?stream$/u.test(declaration.parent.parent.name.text)));
+  }
+
+  function isLineReader(type) {
+    const symbol = type?.symbol;
+    return Boolean(symbol?.name === 'Interface' && symbol.declarations?.some(declaration =>
+      ts.isModuleBlock(declaration.parent) && /^(?:node:)?readline(?:\/promises)?$/u.test(declaration.parent.parent.name.text)));
+  }
+
+  // `once(rl, 'close')` of a readline Interface, as node:readline's examples wait for one.
+  function lineReaderOnce(file, node) {
+    const [emitter, nameNode] = node.arguments;
+    if (literalName(nameNode) !== 'close') fail(nameNode, 'once of a readline Interface takes the close event');
+    const ctx = context(file);
+    ctx.helper('__tsrNodeReadlineOnce', 'declare function __tsrNodeReadlineOnce(lines: object): Promise<void[]>;');
+    ctx.override(node, () => `__tsrNodeReadlineOnce(${ctx.textOf(emitter)})`);
   }
 
   // `once(stream, event)` of a node:stream stream: the streams rewrite (src/node-streams.mjs)
@@ -302,6 +321,9 @@ export function lowerNodeEvents({ program, checker, files, fail, context }) {
     const name = literalName(nameNode);
     if (!['finish', 'close', 'drain', 'end'].includes(name)) {
       fail(nameNode, 'once of a stream takes the finish, close, drain or end event');
+    }
+    if (checker.getTypeAtLocation(emitter).symbol.name === 'NodeStdinStream' && name !== 'end') {
+      fail(nameNode, 'once of process.stdin takes the end event');
     }
     const ctx = context(file);
     ctx.helper('__tsrNodeStreamOnce', 'declare function __tsrNodeStreamOnce(stream: object, event: string): Promise<void[]>;');

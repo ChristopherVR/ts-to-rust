@@ -59,23 +59,27 @@ export function convert({ input, output, project, emitter, allowPackages, compil
   return rust;
 }
 
+// The targets a dependency line may name, with their sections in `.deps.toml`.
+const TARGETS = [
+  [undefined, '[dependencies]'],
+  ['not wasm32', `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`],
+  ['wasm32', `[target.'cfg(target_arch = "wasm32")'.dependencies]`],
+  ['unix', "[target.'cfg(unix)'.dependencies]"],
+  ['windows', "[target.'cfg(windows)'.dependencies]"],
+];
+
 // The `.deps.toml` of a generated module named `name`: the Cargo dependencies its
 // `// Cargo dependency:` lines (after its first line) name, or undefined when it has none. A
-// line naming a target (`// Cargo dependency (wasm32): ...`, `(not wasm32)`) is a dependency
-// of those targets only.
+// line naming a target (`// Cargo dependency (wasm32): ...`, `(not wasm32)`, `(unix)`,
+// `(windows)`) is a dependency of those targets only.
 export function cargoDependencies(rust, name) {
-  const header = [];
-  const wasm = [];
-  const native = [];
+  const found = new Map(TARGETS.map(([target]) => [target, []]));
   for (const line of rust.split('\n').slice(1)) {
-    const match = /^\/\/ Cargo dependency(?: \((wasm32|not wasm32)\))?: (.*)$/u.exec(line);
+    const match = /^\/\/ Cargo dependency(?: \((wasm32|not wasm32|unix|windows)\))?: (.*)$/u.exec(line);
     if (!match) break;
-    (match[1] === 'wasm32' ? wasm : match[1] ? native : header).push(match[2]);
+    found.get(match[1]).push(match[2]);
   }
-  if (!header.length && !wasm.length && !native.length) return undefined;
-  const sections = [];
-  if (header.length) sections.push(`[dependencies]\n${header.join('\n')}\n`);
-  if (native.length) sections.push(`[target.'cfg(not(target_arch = "wasm32"))'.dependencies]\n${native.join('\n')}\n`);
-  if (wasm.length) sections.push(`[target.'cfg(target_arch = "wasm32")'.dependencies]\n${wasm.join('\n')}\n`);
-  return `# Cargo dependencies of ${name}.\n${sections.join('\n')}`;
+  const sections = TARGETS.filter(([target]) => found.get(target).length)
+    .map(([target, section]) => `${section}\n${found.get(target).join('\n')}\n`);
+  return sections.length ? `# Cargo dependencies of ${name}.\n${sections.join('\n')}` : undefined;
 }

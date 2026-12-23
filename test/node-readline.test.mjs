@@ -80,9 +80,9 @@ test('other readline uses are refused', t => rejects(t, [
     import { createInterface } from 'node:readline';
     import { PassThrough } from 'node:stream';
     createInterface({ input: new PassThrough(), terminal: true });
-    `, /input and crlfDelay|does not exist|No overload/],
-  ['process.stdin', `
+    `, /terminal: true is not compiled/],
+  ['a completer', `
     import { createInterface } from 'node:readline';
-    createInterface({ input: process.stdin });
-    `, /stdin|not assignable|does not exist/],
+    createInterface({ input: process.stdin, completer: (line: string) => [[], line] });
+    `, /completer|No overload|does not exist/],
 ]));

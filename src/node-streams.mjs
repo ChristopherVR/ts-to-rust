@@ -36,10 +36,13 @@
 // - the types `Readable<T>`, `Gzip`, ... to the runtime's class.
 //
 // Everything else of these streams and of node:stream fails at conversion.
+//
+// process.stdin is a stream of the same runtime (src/node-streams-stdin.ts).
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { afterImports } from './rewrite-imports.mjs';
 import { emitNode } from './source-edits.mjs';
+import { checkSetEncoding, isStdin, STDIN_MEMBERS, stdinRuntime, USES_STDIN } from './node-streams-stdin.mjs';
 
 const RUNTIME = readFileSync(new URL('./node-streams-runtime.ts', import.meta.url), 'utf8')
   .replace(/^(?:\/\/[^\n]*\n)+/u, '');
@@ -79,7 +82,7 @@ const FILE_RUNTIME = readFileSync(new URL('./node-streams-fs.ts', import.meta.ur
 const fileRuntime = parts => FILE_RUNTIME[0] + FILE_RUNTIME.slice(1).reduce((text, piece, index, pieces) =>
   index % 2 === 0 && parts.has(piece) ? text + pieces[index + 1] : text, '');
 // node:readline's Interface over a stream (src/node-streams-readline.ts), in parts.
-const READLINE_MODULES = new Set(['node:readline', 'readline']);
+const READLINE_MODULES = new Set(['node:readline', 'readline', 'node:readline/promises', 'readline/promises']);
 const READLINE_RUNTIME = readFileSync(new URL('./node-streams-readline.ts', import.meta.url), 'utf8')
   .replace(/^(?:\/\/[^\n]*\n)+/u, '').split(/^\/\/ @part (\w+)\n/mu);
 const readlineRuntime = parts => READLINE_RUNTIME[0] + READLINE_RUNTIME.slice(1).reduce((text, piece, index, pieces) =>
@@ -153,7 +156,8 @@ const DUPLEX_ONLY = new Set(['readableObjectMode', 'writableObjectMode', 'readab
 const NOT_COMPILED = 'see docs/language/host-apis.md#node-js-streams-nodestream';
 
 export const hasNodeStreams = text => /\bcreate(?:Deflate|Inflate|Gzip|Gunzip|DeflateRaw|InflateRaw|Unzip|BrotliCompress|BrotliDecompress|ZstdCompress|ZstdDecompress)\b/u.test(text)
-  || /['"](?:node:)?stream(?:\/promises)?['"]/u.test(text) || /\bcreate(?:Read|Write)Stream\b|\bcreateInterface\b/u.test(text);
+  || /['"](?:node:)?stream(?:\/promises)?['"]/u.test(text) || /\bcreate(?:Read|Write)Stream\b|\bcreateInterface\b/u.test(text)
+  || USES_STDIN.test(text);
 
 const WEB_COMPRESSION = /\b(?:CompressionStream|DecompressionStream)\b/u;
 
@@ -202,6 +206,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
   const at = afterImports(file);
   const iterate = (families.iterate ? ITERATE + '\n' : '') + (families.stdio ? STDIO : '')
     + (families.files.size ? fileRuntime(families.files) : '')
+    + (families.stdin ? stdinRuntime(families.stdin) : '')
     + (families.readline.size ? readlineRuntime(families.readline) : '') + (families.once ? STREAM_ONCE : '');
   edits.get(file).push({ start: at, end: at, text: nodeZlibRuntime(families, web) + '\n' + iterate, order: -1 });
   return true;
@@ -298,7 +303,8 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       }
     }
     const usesFiles = fsImports.length > 0 || /\bcreate(?:Read|Write)Stream\b/u.test(file.text);
-    if (!streamImports.length && !usesFiles && !readlineImports.length
+    const usesStdin = USES_STDIN.test(file.text);
+    if (!streamImports.length && !usesFiles && !readlineImports.length && !usesStdin
         && !zlibImports.some(statement => usesStreams(statement))) return undefined;
 
     const overrides = new Map();
@@ -315,6 +321,9 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     // The parts of the file stream and readline runtimes used.
     const fileParts = new Set();
     const readlineParts = new Set();
+    // process.stdin: whether it is used, and whether its chunks are strings (setEncoding).
+    let stdin;
+    const textMode = usesStdin && checkSetEncoding({ file, checker, fail });
     // The callback parameters of hooks: symbol → { info, data } (data: `_transform` or `_flush`'s
     // callback, which takes a chunk too).
     const callbacks = new Map();
@@ -371,6 +380,10 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       return Boolean(symbol && symbol.name === 'Buffer' && symbol.declarations?.some(nodeDeclaration));
     };
     // A stream type: { cls, R, W, zlib } (R, W: ts.Type), or undefined.
+    const stdinInfo = () => {
+      const chunk = textMode ? checker.getStringType() : undefined;
+      return { cls: 'Readable', stdin: true, text: textMode, R: chunk, W: chunk };
+    };
     const streamOf = (input, seen = new Set()) => {
       let type = input;
       if (!type || seen.has(type)) return undefined;
@@ -388,6 +401,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       const symbol = type.symbol;
       if (!symbol) return undefined;
       if (symbol.declarations?.some(nodeDeclaration)) {
+        if (symbol.name === 'NodeStdinStream') return stdinInfo();
         if (STREAM_TYPES.has(symbol.name)) return { cls: 'Zlib', zlib: true };
         if (CLASSES.has(symbol.name)) {
           if (symbol.declarations.some(typesNode)) {
@@ -415,10 +429,11 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       if (info?.typesNode) fail(node, `streams the program builds need the compiler's node:stream declarations, which take the chunk type as a type argument; @types/node types chunks as any (remove @types/node from the program, ${NOT_COMPILED})`);
       return info;
     };
-    const byteR = info => info.zlib || info.stdio || isBuffer(info.R);
-    const byteW = info => info.zlib || info.stdio || isBuffer(info.W);
-    const rText = info => info.zlib || info.stdio ? 'Buffer' : typeName(info.R);
-    const wText = info => info.zlib || info.stdio ? 'Buffer' : typeName(info.W);
+    const bytes = info => info.zlib || info.stdio || info.stdin && !info.text;
+    const byteR = info => bytes(info) || isBuffer(info.R);
+    const byteW = info => bytes(info) || isBuffer(info.W);
+    const rText = info => bytes(info) ? 'Buffer' : typeName(info.R);
+    const wText = info => bytes(info) ? 'Buffer' : typeName(info.W);
     const streamText = info => `__TsrNodeStream<${rText(info)}, ${wText(info)}>`;
     const cbText = info => `__TsrNodeCb<${rText(info)}, ${wText(info)}>`;
     const hasR = info => info.zlib || info.cls !== 'Writable';
@@ -478,7 +493,16 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
         overrides.set(node, () => '');
         return;
       }
+      if (ts.isFunctionDeclaration(node) && node.name?.text === '__tsrNodeReadlineOnce' && !node.body) {
+        readlineParts.add('once');
+        overrides.set(node, () => '');
+        return;
+      }
       if (ts.isThisTypeNode?.(node)) return;
+      if (ts.isPropertyAccessExpression(node) && isStdin(node, checker)) {
+        standardInput(node);
+        return;
+      }
       if (node.kind === ts.SyntaxKind.ThisKeyword) {
         const self = selfOf(node);
         if (self) overrides.set(node, () => self);
@@ -533,12 +557,27 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       }
       if (ts.isPropertyAccessExpression(node) && isLineReader(checker.getTypeAtLocation(node.expression))) {
         const name = node.name.text;
+        // node:readline/promises's question returns a promise.
+        if (name === 'question' && lineReaderModule(checker.getTypeAtLocation(node.expression)).endsWith('/promises')) {
+          const call = node.parent;
+          if (!ts.isCallExpression(call) || call.expression !== node || call.arguments.length !== 1) {
+            fail(node, 'question of a node:readline/promises Interface takes the query (its options are unsupported)');
+          }
+          const [query] = call.arguments;
+          visit(node.expression);
+          visit(query);
+          overrides.set(call, () => `${textOf(node.expression)}._ask(${textOf(query)})`);
+          return;
+        }
         if (LISTENS.has(name)) {
           const call = node.parent;
           if (!ts.isCallExpression(call) || call.expression !== node || call.arguments.length !== 2 || !ts.isStringLiteralLike(call.arguments[0])) {
             fail(node, `${name} of a readline Interface takes an event name (a string literal) and a listener`);
           }
           const [event, fn] = call.arguments;
+          if (!['line', 'close', 'error'].includes(event.text)) {
+            fail(event, `the '${event.text}' event of a readline Interface is unsupported (line, close and error are compiled)`);
+          }
           listener(fn);
           visit(node.expression);
           visit(fn);
@@ -609,7 +648,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
       }
       list.push({ start: insertion.at, end: insertion.at, text: insertion.text });
     }
-    return { brotli, zlib, zstd, iterate, stdio, once, files: fileParts, readline: readlineParts };
+    return { brotli, zlib, zstd, iterate, stdio, once, stdin, files: fileParts, readline: readlineParts };
 
     function isAsyncIteratorAccess(access) {
       return ts.isElementAccessExpression(access) && ts.isPropertyAccessExpression(access.argumentExpression)
@@ -623,6 +662,19 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
         fail(node, 'iterating a stream of promises is unsupported: the iterator would await each chunk');
       }
       iterate = true;
+    }
+
+    // `process.stdin`: the program's one stream of it; `isTTY` alone needs none.
+    function standardInput(node) {
+      const parent = node.parent;
+      if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
+        if (parent.name.text === 'isTTY') return;
+      }
+      if (!streamOf(checker.getTypeAtLocation(node))?.stdin) {
+        fail(node, 'process.stdin needs the compiler\'s declarations of Node.js, which do not fit this program with @types/node');
+      }
+      stdin = textMode ? 'text' : 'bytes';
+      overrides.set(node, () => '__tsrNodeStdin()');
     }
 
     // `for await (... of stream)`: the stream's async iterator.
@@ -1209,10 +1261,16 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     }
 
     function isLineReader(type) {
+      return lineReaderModule(type) !== undefined;
+    }
+
+    // The module of a readline Interface's type, or undefined for another type.
+    function lineReaderModule(type) {
       const symbol = type?.getNonNullableType().symbol;
-      return Boolean(symbol && symbol.name === 'Interface' && symbol.declarations?.some(declaration =>
-        nodeDeclaration(declaration) && ts.isModuleBlock(declaration.parent)
-        && READLINE_MODULES.has(declaration.parent.parent.name.text)));
+      if (symbol?.name !== 'Interface') return undefined;
+      const found = symbol.declarations?.find(declaration => nodeDeclaration(declaration)
+        && ts.isModuleBlock(declaration.parent) && READLINE_MODULES.has(declaration.parent.parent.name.text));
+      return found?.parent.parent.name.text;
     }
 
     // `createInterface({ input, crlfDelay? })` over a stream.
@@ -1222,32 +1280,68 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
         fail(call, 'createInterface takes an object literal with input and crlfDelay');
       }
       const found = new Map();
+      let output;
+      let prompt;
+      // `terminal: false` leaves Ctrl+C to the process.
+      let cooked = false;
       for (const property of options.properties) {
         const key = property.name && ts.isIdentifier(property.name) ? property.name.text : undefined;
-        if ((key !== 'input' && key !== 'crlfDelay') || !(ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property))) {
-          fail(property, 'the options of createInterface supported are input and crlfDelay (terminals and output are not compiled)');
+        if (!['input', 'crlfDelay', 'output', 'prompt', 'terminal'].includes(key)
+            || !(ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property))) {
+          fail(property, 'the options of createInterface supported are input, output, prompt, crlfDelay and terminal: false');
         }
-        found.set(key, ts.isPropertyAssignment(property) ? property.initializer : property.name);
+        const value = ts.isPropertyAssignment(property) ? property.initializer : property.name;
+        if (key === 'output') {
+          output = stdioName(value);
+          if (!output) fail(value, 'the output of createInterface must be process.stdout or process.stderr, written so');
+        } else if (key === 'terminal') {
+          if (value.kind !== ts.SyntaxKind.FalseKeyword) fail(value, 'terminal: true is not compiled (a terminal edits the lines itself)');
+          cooked = true;
+        } else if (key === 'prompt') {
+          if (!ts.isStringLiteralLike(value)) fail(value, 'the prompt option of createInterface must be a string literal; use setPrompt for another');
+          prompt = value.getText(file);
+        } else {
+          found.set(key, value);
+        }
       }
       const input = found.get('input');
       if (!input) fail(options, 'createInterface needs an input stream');
       // A shorthand name's type is the variable's.
       const info = streamAt(input);
-      if (!info || !hasR(info)) fail(input, 'the input of createInterface must be a readable stream the program builds (process.stdin is not compiled)');
-      const bytes = byteR(info);
-      if (!bytes && !(info.R.flags & ts.TypeFlags.StringLike)) fail(input, 'createInterface reads a stream of Buffers or strings');
-      readlineParts.add(bytes ? 'bytes' : 'text');
+      if (!info || !hasR(info)) fail(input, 'the input of createInterface must be process.stdin or a readable stream the program builds');
+      const inBytes = byteR(info);
+      if (!inBytes && !(info.R.flags & ts.TypeFlags.StringLike)) fail(input, 'createInterface reads a stream of Buffers or strings');
+      readlineParts.add(inBytes ? 'bytes' : 'text');
+      if (output) {
+        readlineParts.add('output');
+        if (info.stdin && !cooked) readlineParts.add('terminal');
+      }
       // crlfDelay is 100 by default; its order of evaluation is that of the literal.
       const texts = [...found].map(([key, value]) => [key, () => textOf(value)]);
       overrides.set(call, () => {
         const values = Object.fromEntries(texts.map(([key, text]) => [key, text()]));
-        const reader = `__tsrNodeReadline${bytes ? 'Bytes' : 'Text'}`;
+        const reader = `__tsrNodeReadline${inBytes ? 'Bytes' : 'Text'}`;
         if (texts.length === 2 && texts[0][0] === 'crlfDelay' && !ts.isLiteralExpression(found.get('crlfDelay'))
             && !ts.isIdentifier(found.get('crlfDelay'))) {
           fail(options, 'put input before crlfDelay in createInterface\'s options');
         }
-        return `${reader}(${values.input}, ${values.crlfDelay ?? '100'})`;
+        let made = `${reader}(${values.input}, ${values.crlfDelay ?? '100'})`;
+        if (prompt !== undefined) made = `${made}._withPrompt(${prompt})`;
+        if (!output) return made;
+        made = `__tsrNodeReadlineOutput(${made}, (__tsrText: string): void => { process.${output}.write(__tsrText); })`;
+        // With a terminal on both sides Node.js reads keys, so Ctrl+C closes the interface.
+        if (!info.stdin || cooked) return made;
+        return `__tsrNodeReadlineTerminal(${made}, process.stdin.isTTY === true && process.${output}.isTTY === true)`;
       });
+    }
+
+    // `process.stdout` or `process.stderr`, by its name.
+    function stdioName(node) {
+      const bare = ts.skipParentheses(node);
+      if (!ts.isPropertyAccessExpression(bare) || bare.questionDotToken || !ts.isIdentifier(bare.expression)
+          || bare.expression.text !== 'process' || (bare.name.text !== 'stdout' && bare.name.text !== 'stderr')) return undefined;
+      const declarations = checker.getSymbolAtLocation(bare.expression)?.declarations;
+      return declarations?.every(decl => decl.getSourceFile().isDeclarationFile) ? bare.name.text : undefined;
     }
 
     // `createReadStream(path, options)` and `createWriteStream(path, options)`.
@@ -1407,13 +1501,24 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
         if (call.arguments.length !== 2 || !ts.isStringLiteralLike(event)) {
           fail(call, `${name} of ${what} takes an event name (a string literal) and a listener`);
         }
-        const events = ['error', 'close', ...(hasR(info) ? READABLE_EVENTS : []), ...(hasW(info) ? WRITABLE_EVENTS : [])];
+        const events = ['error', ...(info.stdin ? [] : ['close']), ...(hasR(info) ? READABLE_EVENTS : []), ...(hasW(info) ? WRITABLE_EVENTS : [])];
         if (!events.includes(event.text)) {
           fail(event, `the '${event.text}' event of ${what} is unsupported (the compiled events are ${events.join(', ')})`);
         }
         listener(fn);
         overrides.set(call, () => `${recv()}._on_${event.text}(${textOf(fn)}, ${LISTENS.get(name)})`);
         return;
+      }
+      // Lowered by src/stdio.mjs.
+      if (info.stdin && name === 'isTTY') return;
+      // Checked already (src/node-streams-stdin.mjs): the stream's chunks are strings.
+      if (info.stdin && name === 'setEncoding' && call) {
+        if (!isStdin(access.expression, checker)) fail(access, 'call setEncoding on process.stdin itself: the compiler reads from that call that the chunks are strings');
+        overrides.set(call, () => '__tsrNodeStdin()');
+        return;
+      }
+      if (info.stdin && !STDIN_MEMBERS.has(name)) {
+        fail(access, `process.stdin.${name} is not supported (the compiled members are ${[...STDIN_MEMBERS].join(', ')}, on, once, addListener, setEncoding and isTTY)`);
       }
       if (!CALLED.has(name) && !PROPERTIES.has(name) && !HOOKS.has(name)) {
         fail(access, `${name} of ${what} is not supported (the compiled members are on, once, addListener, ${[...CALLED, ...PROPERTIES].join(', ')}; ${NOT_COMPILED})`);

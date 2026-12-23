@@ -189,6 +189,7 @@ pub mod __tsr_async {
         fn fill(&self, job: Job) {
             *lock(&self.job) = Some(job);
             self.done.notify_all();
+            // @outside-finished
             #[cfg(target_arch = "wasm32")]
             wake_runs();
         }
@@ -311,6 +312,7 @@ pub mod __tsr_async {
         }
     }
 
+    // @outside-inbox
     ::std::thread_local! {
         static LOOP: RefCell<EventLoop> = RefCell::new(EventLoop::default());
     }
@@ -615,6 +617,7 @@ pub mod __tsr_async {
         });
         // (Dropped outside the borrow: what a job holds may use the loop.)
         drop(dropped);
+        // @outside-halt
     }
 
     /// Runs `report` in the last of `jobs` promise jobs, each queued by the one before.
@@ -2661,6 +2664,7 @@ pub mod __tsr_async {
                     break;
                 }
             }
+            // @outside-poll
             with_loop(|state| state.polling = false);
             if yield_requested() {
                 continue;
@@ -2687,6 +2691,7 @@ pub mod __tsr_async {
                         }
                     });
                 }
+                // @outside-idle
                 continue;
             }
             return Step::Wait(host, expiry);
@@ -2709,6 +2714,7 @@ pub mod __tsr_async {
                 let origin = with_loop(|state| state.origin).unwrap_or_else(Instant::now);
                 origin + Duration::from_millis(expiry.max(0.0) as u64)
             });
+            // @outside-wait
             match (host, deadline) {
                 (Some(slot), Some(deadline)) => slot.wait_until(deadline),
                 (Some(slot), None) => slot.take_wait(),
@@ -2744,6 +2750,7 @@ pub mod __tsr_async {
                     .iter()
                     .any(|(id, _)| !state.unrefed.contains(id))
         }) || refed_timers()
+            // @outside-alive
     }
 
     /// Runs a synchronous export (in a program that keeps packages as JavaScript): when no
