@@ -97,14 +97,14 @@ impl self::__tsr_map::Key for {path} {{
 }
 
 /// Whether the program has a `Map` or `Set` whose key type starts with `key`.
-fn keyed_by(output: &str, key: &str) -> bool {
+pub(super) fn keyed_by(output: &str, key: &str) -> bool {
     ["Map<", "Map::<", "Set<", "Set::<"]
         .iter()
         .any(|head| output.contains(&format!("__tsr_map::{head}{key}")))
 }
 
 /// The key implementations the program's `Map`s and `Set`s need.
-pub(super) fn value_keys(output: &str, error_root: Option<&str>) -> String {
+pub(super) fn value_keys(output: &str, errors: bool, error_root: Option<&str>) -> String {
     let mut code = String::new();
     let optional = keyed_by(output, "::core::option::Option<");
     for (name, variants) in UNIONS {
@@ -125,7 +125,7 @@ pub(super) fn value_keys(output: &str, error_root: Option<&str>) -> String {
     if optional {
         code.push_str(OPTIONAL_KEY);
     }
-    if output.contains("self::__tsr_map::") && output.contains("self::__tsr_error::Error") {
+    if errors {
         // An object of a class extending `Error` is one key however many times it was made an
         // error, as `===` finds it one object.
         let slot = error_root.map_or_else(
