@@ -151,6 +151,10 @@ test('what stays refused', t => rejects(t, [
     /process\.memoryUsage is not supported/u],
   ["'warning' listeners", `export function main(): void { process.on('warning', (warning: Error) => console.log(warning.name)); }`,
     /TS2769|process listeners are supported/u],
+  // `argv` taken off `process` is one array in Node.js, so a function cannot change a copy.
+  ['argv changed by a function', `function add(list: string[]): void { list.push('x'); }
+    export function main(): void { const { argv } = process; add(argv); console.log(argv.length); }`,
+    /aliasing is unsupported/u],
   ['the value of emitWarning', `export function main(): void { console.log(process.emitWarning('x')); }`,
     /call it as a statement/u],
 ]));

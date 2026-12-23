@@ -427,7 +427,7 @@ On Windows the strings are the operating system's UTF-16 exactly; elsewhere they
 
 ### Names taken off `process`
 
-A `const` may take members and streams off `process`, and each later use of the name is the member: `const { argv, env, exit } = process`, `const { stdin, stdout } = process`, `const input = process.stdin`, `const variables = process.env`. `const { PORT = '3000' } = process.env` and `const { columns = 80 } = process.stdout` read the values where the statement is, with their defaults; so does `const { exitCode, title } = process`. A name that is exported, used before its declaration or in a type (`typeof input`) leaves the declaration as written, which fails at conversion. The members are also named imports of `node:process`.
+A `const` may take members and streams off `process`, and each later use of the name is the member: `const { argv, env, exit } = process`, `const { stdin, stdout } = process`, `const input = process.stdin`, `const variables = process.env`. `const { PORT = '3000' } = process.env` and `const { columns = 80 } = process.stdout` read the values where the statement is, with their defaults; so do `const { argv } = process` (and `import { argv } from 'node:process'`), `exitCode` and `title`. A name that is exported, used before its declaration or in a type (`typeof input`) leaves the declaration as written, which fails at conversion. The members are also named imports of `node:process`.
 
 ### Process information
 

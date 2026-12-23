@@ -36,8 +36,11 @@ export function lowerProcessImports({ checker, file, override }) {
     const named = clause?.namedBindings;
     if (!clause || clause.isTypeOnly || clause.name || !named || !ts.isNamedImports(named)
         || !named.elements.every(element => PROCESS_MEMBERS.has((element.propertyName ?? element.name).text))) continue;
-    const imported = new Map(named.elements.map(element => [checker.getSymbolAtLocation(element.name),
-      (element.propertyName ?? element.name).text]));
+    // `argv` is one array in Node.js, where `process.argv` builds a new one each read: it is
+    // read once, where it is imported.
+    const once = named.elements.filter(element => (element.propertyName ?? element.name).text === 'argv');
+    const imported = new Map(named.elements.filter(element => !once.includes(element))
+      .map(element => [checker.getSymbolAtLocation(element.name), (element.propertyName ?? element.name).text]));
     (function visit(node) {
       if (node === statement) return;
       if (ts.isShorthandPropertyAssignment(node)) {
@@ -53,7 +56,7 @@ export function lowerProcessImports({ checker, file, override }) {
       }
       ts.forEachChild(node, visit);
     })(file);
-    override(statement, () => 'export {};');
+    override(statement, () => ['export {};', ...once.map(element => `const ${element.name.text} = process.argv;`)].join(' '));
   }
 }
 

@@ -11,8 +11,9 @@ import { evaluatedTextsOf } from './const-eval.mjs';
 import { projectModules } from './class-rewrite.mjs';
 import { isNodeProcess, PROCESS_MEMBERS } from './process-imports.mjs';
 
-// The members whose value is read once, where they are taken.
-const READ_ONCE = new Set(['exitCode', 'title']);
+// The members whose value is read once, where they are taken: those that change, and `argv`,
+// which is one array in Node.js while `process.argv` builds a new one each read.
+const READ_ONCE = new Set(['exitCode', 'title', 'argv']);
 const STREAMS = new Set(['stdin', 'stdout', 'stderr']);
 const ALIASED = new Set([...STREAMS, 'env']);
 const MENTIONS = /=\s*process\b/u;
@@ -58,8 +59,8 @@ function aliasEdits(file, checker) {
       const read = `${source === 'process' ? 'process' : `process.${source}`}.${property.text}`;
       if (source === 'process') {
         if (element.initializer) return undefined;
-        if (PROCESS_MEMBERS.has(property.text)) return { name: element.name, text: read };
-        return READ_ONCE.has(property.text) ? { declaration: `${element.name.text} = ${read}` } : undefined;
+        if (READ_ONCE.has(property.text)) return { declaration: `${element.name.text} = ${read}` };
+        return PROCESS_MEMBERS.has(property.text) ? { name: element.name, text: read } : undefined;
       }
       // A default applies when the variable or the size is undefined.
       const otherwise = element.initializer ? ` ?? (${element.initializer.getText(file)})` : '';
