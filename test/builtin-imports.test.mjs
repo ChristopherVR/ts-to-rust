@@ -16,6 +16,7 @@ test('namespace and default imports of fs, os, crypto, url, zlib and process', t
   import * as path from 'node:path';
   import * as zlib from 'node:zlib';
   import process from 'node:process';
+  import { env, platform as system } from 'node:process';
 
   export function files(): string {
     fs.writeFileSync('namespace.txt', 'one');
@@ -38,7 +39,7 @@ test('namespace and default imports of fs, os, crypto, url, zlib and process', t
       path.basename(url.fileURLToPath(url.pathToFileURL("probe.txt"))), zlib.gunzipSync(zlib.gzipSync('zip')).toString()].join();
   }
   export function environment(): string {
-    return [process.argv.length > 1, process.env['TS_TO_RUST_NOT_SET'] ?? 'unset', process.cwd().length > 0].join();
+    return [process.argv.length > 1, process.env['TS_TO_RUST_NOT_SET'] ?? 'unset', env['TS_TO_RUST_NOT_SET'] ?? 'none', system === process.platform, process.cwd().length > 0].join();
   }
 `));
 
@@ -49,8 +50,8 @@ test('a module imported whole is only used for its members', t => rejects(t, [
     /unsupported/u],
   ['an unsupported member', "import * as fs from 'node:fs'; export function f(): void { fs.readFile('a', () => {}); }",
     /readFile/u],
-  ['named imports of process', "import { env } from 'node:process'; export function f(): string { return env['A'] ?? ''; }",
-    /import process from 'node:process' as a whole/u],
+  ['named imports of process values that change', "import { exitCode } from 'node:process'; export function f(): string { return String(exitCode); }",
+    /no exported member 'exitCode'/u],
 ]));
 
 test('process imported whole reads and calls what the global does', t => matchesNode(t, `import process from 'node:process';
