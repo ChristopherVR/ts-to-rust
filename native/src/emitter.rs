@@ -924,7 +924,8 @@ impl<'m> Emitter<'m> {
             || emitter.interop.is_some()
             || module.processevents;
         if let Some(public) = emitter.load {
-            let init = emitter.load_runtime(public, event_loop, has_exports);
+            let process = host_runtimes.contains("pub mod __tsr_host_process");
+            let init = emitter.load_runtime(public, event_loop, has_exports, process);
             emitter.output.borrow_mut().push_str(&init);
         }
         if event_loop {
