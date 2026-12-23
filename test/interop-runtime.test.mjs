@@ -3,11 +3,14 @@
 // job queue shared with the Rust event loop, callbacks JavaScript keeps, the Node.js built-ins
 // interop packages get, and two real packages (jszip, @xmldom/xmldom). Each program's output
 // is compared with the same program run by Node.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { matchesNode } from './support/interop.mjs';
+import { build } from 'esbuild';
+import { matchesNode, runRust, success, workspace } from './support/interop.mjs';
 
 const repository = fileURLToPath(new URL('../', import.meta.url));
 const installed = name => [name, join(repository, 'node_modules', ...name.split('/'))];
@@ -494,6 +497,59 @@ export async function events(): Promise<string> {
   return String(handled) + ' ' + String(none) + ' ' + String(emitter.count('x')) + ' ' + log.entries.join(',');
 }
 `);
+});
+
+// Work a synchronous export starts, in the package and in the program, runs before the call
+// returns, also when a callback of the package or a function value the host holds starts it.
+test('synchronous exports start work with an interop package', async t => {
+  const source = `
+import { delay, failing, schedule, settleWith, sumAsync } from 'async-kit';
+
+async function wait(name: string): Promise<string> { const text = await delay(2, name); return text + '!'; }
+export function start(): string {
+  delay(1, 'kit').then(text => { console.log('then', text); queueMicrotask(() => console.log('job after', text)); });
+  void wait('program').then(text => console.log(text));
+  failing('nope').catch((error: Error) => console.log('caught', error.message));
+  console.log('body');
+  return 'sync';
+}
+export function callbacks(): number {
+  sumAsync([1, 2], async (value: number) => { await delay(value, 'x'); console.log('callback', value); return value * 10; })
+    .then(total => console.log('total', total));
+  return 2;
+}
+export function order(): void {
+  void settleWith(Promise.resolve('settled')).then(text => console.log(text));
+  void schedule(entry => console.log('entry', entry));
+}
+export function recorder(): (name: string) => void {
+  return name => { void Promise.resolve(name).then(text => console.log('job', text)); setTimeout(() => console.log('timer', name), 1); };
+}
+`;
+  const space = workspace(t, ['async-kit']);
+  space.write('entry.ts', source);
+  await build({ absWorkingDir: space.root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs', bundle: true,
+    platform: 'node', format: 'cjs', logLevel: 'silent' });
+  space.write('show.cjs', `const app = require('./bundle.cjs');
+    let record;
+    const steps = [() => app.start(), () => app.callbacks(), () => app.order(), () => { record = app.recorder(); record('a'); }, () => record('b')];
+    let line;
+    // Each call comes from a macrotask of its own, once the work of the one before is done.
+    process.on('beforeExit', () => {
+      if (line) console.log(line);
+      const step = steps.shift();
+      line = undefined;
+      if (step) setImmediate(() => { const result = step(); if (result !== undefined) line = 'result: ' + result; });
+    });`);
+  const node = success(spawnSync(process.execPath, ['show.cjs'], { cwd: space.root, encoding: 'utf8' }));
+  success(space.compile(['async-kit']));
+  const rust = success(runRust(space.read('generated.rs'), [], `
+    println!("result: {}", generated::start().show());
+    println!("result: {}", generated::callbacks().show());
+    let _ = generated::order();
+    let recorder = generated::recorder();
+    for name in ["a", "b"] { recorder(name.encode_utf16().collect()); }`));
+  assert.equal(rust.replace(/\r\n/gu, '\n'), node);
 });
 
 // loadAsync then generateAsync of a .docx (upstream e2e/docx/support/chart.docx): jszip runs

@@ -496,6 +496,7 @@ pub mod __tsr_gen {
         }
 
         fn resume(&self, how: Resume<N, R>) -> Result<Step<T, R>, Error> {
+            // @host-run
             if let Some((next, ret, throw)) = self.methods() {
                 return match (how, ret) {
                     (Resume::Next(sent), _) => next(sent),

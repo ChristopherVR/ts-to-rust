@@ -36,7 +36,7 @@ pub(super) fn entry_namespaces<'m>(
     for export in &namespaces.exports {
         if wrapped(&export.name) {
             return invalid(format!(
-                "the exported function {} takes or returns a module namespace and runs the event loop: unsupported",
+                "the exported function {} takes or returns a module namespace and returns a promise: unsupported",
                 export.name
             ));
         }
@@ -118,7 +118,7 @@ impl Emitter<'_> {
             params.push(format!("{binding}: {public_ty}"));
             args.push(arg);
         }
-        let call = format!("{internal}({})", args.join(", "));
+        let (before, call) = self.namespace_call(name, format!("{internal}({})", args.join(", ")));
         let (body, arrow) = match export.result {
             None => (call, arrow.to_owned()),
             Some(shape) => {
@@ -153,7 +153,7 @@ impl Emitter<'_> {
         };
         writeln!(
             self.output.borrow_mut(),
-            "\n/// Runs `{name}`, taking and returning module namespaces as `{ENUM}` values.\npub fn {public}({}){arrow} {{\n    {body}\n}}",
+            "\n/// Runs `{name}`, taking and returning module namespaces as `{ENUM}` values.\npub fn {public}({}){arrow} {{\n{before}    {body}\n}}",
             params.join(", ")
         )
         .expect("writing to a String cannot fail");

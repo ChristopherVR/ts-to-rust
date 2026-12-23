@@ -106,6 +106,20 @@ export async function fails(): Promise<string> {
 `, 'fails');
 });
 
+test('wasm32: a synchronous export returns, and the host runs the work it started', async t => {
+  await compareWasm(t, `
+const wait = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+async function work(name: string): Promise<string> { console.log('begin', name); await wait(5); return name.toUpperCase(); }
+export function run(): string {
+  work('a').then(name => { console.log('then', name); setTimeout(() => console.log('last'), 5); });
+  Promise.reject(new Error('handled')).catch((error: Error) => console.log('caught', error.message));
+  console.log('body');
+  if (Date.now() < 0) throw new Error('never');
+  return 'sync';
+}
+`, 'run', { sync: true });
+});
+
 test('wasm32: the async pipeline example', async t => {
   const source = readFileSync(new URL('../examples/async-pipeline/ts/pipeline.ts', import.meta.url), 'utf8');
   await compareWasm(t, source, 'runPipeline');

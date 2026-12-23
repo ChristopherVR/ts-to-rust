@@ -103,7 +103,7 @@ Some JavaScript behaviour that a `catch` could observe cannot be reproduced as a
 
 ### Async
 
-Async functions are Rust `async` blocks run by an embedded, thread-local event loop that reproduces Node's job ordering exactly (microtasks before timers, the extra ticks of resolving with a promise). Exported async functions get a synchronous wrapper that runs the loop to completion. See [Async functions and promises](language/async.md).
+Async functions are Rust `async` blocks run by an embedded, thread-local event loop that reproduces Node's job ordering exactly (microtasks before timers, the extra ticks of resolving with a promise). Exported async functions, and synchronous exports that can start asynchronous work, get a synchronous wrapper that runs the loop to completion. (To find the latter, `emitter/event_loop.rs` reads the emitted module and follows its calls; the module is then emitted a second time with the wrappers.) See [Async functions and promises](language/async.md).
 
 ## The JavaScript lane
 

@@ -7,6 +7,7 @@ mod dynamic;
 mod dynamic_host;
 mod error_inspect;
 mod errors;
+mod event_loop;
 mod generators;
 pub(crate) mod host;
 mod inspect;
@@ -295,6 +296,9 @@ pub(crate) struct Emitter<'m> {
     environments: classes::Environments,
     /// Promises and async functions.
     promises: promises::PromiseState,
+    /// What leaves work for the event loop, when the host can start it by calls the emitter
+    /// wraps (see `event_loop`).
+    loops: Option<event_loop::LoopUse>,
     /// Exported functions that take or return module namespaces (see `namespaces`).
     namespaces: namespaces::NamespaceState<'m>,
     /// Generators and iteration.
@@ -392,7 +396,21 @@ impl<'m> Emitter<'m> {
         )
     }
 
+    /// The Rust module of a program. One with asynchronous work is emitted again once its text
+    /// has shown which synchronous exports, and which function values and generators the host
+    /// can hold, must run the event loop (see `event_loop`).
     pub(crate) fn compile(module: &'m Module) -> Result<String> {
+        let (output, loops) = Self::compile_with(module, None)?;
+        match loops.filter(|loops| promises::runs_loop(module, loops)) {
+            Some(loops) => Ok(Self::compile_with(module, Some(loops))?.0),
+            None => Ok(output),
+        }
+    }
+
+    fn compile_with(
+        module: &'m Module,
+        mut loops: Option<event_loop::LoopUse>,
+    ) -> Result<(String, Option<event_loop::LoopUse>)> {
         let mut globals = HashMap::new();
         let mut reexported_constants = HashSet::new();
         let mut constant_aliases = HashMap::new();
@@ -473,12 +491,19 @@ impl<'m> Emitter<'m> {
             }
             emitted_globals.insert(load::LOAD, public.clone());
         }
-        let promise_state =
-            promises::exported_promises(module, &mut emitted_globals, &mut used_names);
+        let promise_state = promises::exported_promises(
+            module,
+            loops.as_ref(),
+            &mut emitted_globals,
+            &mut used_names,
+        );
         let namespace_state =
             namespaces::entry_namespaces(module, &mut emitted_globals, &mut used_names, |name| {
                 promise_state.wraps(name)
             })?;
+        if let Some(loops) = &mut loops {
+            loops.rename(&emitted_globals);
+        }
         let (failing, data_view, throws) = fallible_functions(module);
         let fallible = failing.functions;
         let mut records = HashMap::new();
@@ -647,6 +672,7 @@ impl<'m> Emitter<'m> {
             caught: RefCell::default(),
             environments: classes::Environments::default(),
             promises: promise_state,
+            loops,
             namespaces: namespace_state,
             generators: generators::GeneratorState::default(),
             interop: module.interop.as_ref(),
@@ -759,6 +785,11 @@ impl<'m> Emitter<'m> {
                 )
             } else {
                 runtime.replacen("    // @object-cycles\n", "", 1)
+            };
+            let runtime = if emitter.commonjs {
+                runtime.replacen("Entry::PromiseJob", "Entry::Task", 1)
+            } else {
+                runtime
             };
             emitter.output.borrow_mut().push_str(&runtime);
         }
@@ -984,6 +1015,19 @@ impl<'m> Emitter<'m> {
             } else {
                 runtime.replacen("    // @object-cycles\n", "", 1)
             };
+            // How the program's `process` ends a run whose promise nothing settles.
+            if host_runtimes.contains("pub mod __tsr_host_process") {
+                runtime = runtime.replacen(
+                    "const PROCESS: ModuleProcess = ModuleProcess::NONE;",
+                    &format!(
+                        "const PROCESS: ModuleProcess = {};",
+                        load::PROCESS
+                            .replace("self::", "super::")
+                            .replace("super::__tsr_async::", "")
+                    ),
+                    1,
+                );
+            }
             runtime = outside::with_outside_events(
                 runtime,
                 host_runtimes.contains("super::__tsr_async::listen_outside"),
@@ -1032,6 +1076,19 @@ impl<'m> Emitter<'m> {
             } else {
                 runtime.replacen("    // @object-cycles\n", "", 1)
             };
+            // The body of a generator the host resumes may start asynchronous work.
+            let runtime = runtime.replacen(
+                "            // @host-run\n",
+                &if emitter.loops.as_ref().is_some_and(|loops| loops.lends_generators) {
+                    format!(
+                        "            if !super::__tsr_async::running() {{\n                return super::__tsr_async::run_sync_in(super::__tsr_async::Entry::{}, || self.resume(how));\n            }}\n",
+                        emitter.entry()
+                    )
+                } else {
+                    String::new()
+                },
+                1,
+            );
             emitter.output.borrow_mut().push_str(&runtime);
         }
         // The console runtime measures text in NFC (see `host_console_widths`).
@@ -1273,7 +1330,8 @@ impl<'m> Emitter<'m> {
             };
             output.insert_str(header, &line);
         }
-        Ok(lints::allow_source_shapes(&output))
+        let loops = event_loop::LoopUse::new(&output, &emitter.emitted_globals, emitter.load);
+        Ok((lints::allow_source_shapes(&output), loops))
     }
 
     /// The aliases of the owned function value types the output names (`__TsrFnN`), and the
@@ -5490,13 +5548,18 @@ impl<'m> Emitter<'m> {
                     }
                 }
                 let closure = self.closure_with(value, borrowed, true, scope, inside.trim_end())?;
+                let mut closure = format!("move {closure}");
+                if let Some((body, run)) = self.host_call(&closure, &params) {
+                    outside.push_str(&body);
+                    closure = format!("move {run}");
+                }
                 let held = if environment.is_some() {
                     "__tsr_environment.env()"
                 } else {
                     "::core::default::Default::default()"
                 };
                 Ok(format!(
-                    "{{ {outside}{ty} {{ 0: ::std::sync::Arc::new(move {closure}), 1: {held}, 2: {identity} }} }}"
+                    "{{ {outside}{ty} {{ 0: ::std::sync::Arc::new({closure}), 1: {held}, 2: {identity} }} }}"
                 ))
             }
             Expr::FnRef { name } => {
@@ -5523,6 +5586,15 @@ impl<'m> Emitter<'m> {
                     (false, true) => format!("{{ {call}; ::core::result::Result::Ok(()) }}"),
                     (false, false) => format!("::core::result::Result::Ok({call})"),
                 };
+                let body = if self.host_runs(emitted) {
+                    if body == format!("{emitted}()") {
+                        format!("{}{emitted})", self.run_sync())
+                    } else {
+                        format!("{}|| {body})", self.run_sync())
+                    }
+                } else {
+                    body
+                };
                 let identity = self.function_identity(name);
                 Ok(format!(
                     "<{ty}>::module(::std::sync::Arc::new(|{signature}| -> ::core::result::Result<{result}, {error}> {{ {body} }}), {identity})"
@@ -5530,6 +5602,58 @@ impl<'m> Emitter<'m> {
             }
             _ => invalid("an owned function value is made from a closure or a module function"),
         }
+    }
+
+    /// How Node.js runs the entry module's code (see `__tsr_async::Entry`).
+    fn entry(&self) -> &'static str {
+        if self.commonjs { "Task" } else { "PromiseJob" }
+    }
+
+    /// The start of a call running a body in the event loop, unless it runs already.
+    fn run_sync(&self) -> String {
+        format!(
+            "self::__tsr_async::run_sync_in(self::__tsr_async::Entry::{}, ",
+            self.entry()
+        )
+    }
+
+    /// Whether the code of a function value may leave work for the event loop when the host
+    /// calls it.
+    fn host_runs(&self, code: &str) -> bool {
+        self.loops
+            .as_ref()
+            .is_some_and(|loops| loops.lends_functions && loops.starts_work(code))
+    }
+
+    /// A function value the host can hold whose `closure` may leave work for the event loop: a
+    /// statement binding the closure, and a closure running that one in the loop.
+    fn host_call(&self, closure: &str, params: &[Scalar]) -> Option<(String, String)> {
+        if !self.host_runs(closure) {
+            return None;
+        }
+        let names: Vec<String> = (0..params.len())
+            .map(|index| format!("__tsr_arg{index}"))
+            .collect();
+        let signature: Vec<String> = names
+            .iter()
+            .zip(params)
+            .map(|(name, param)| format!("{name}: {}", param.parameter()))
+            .collect();
+        let body = event_loop::BODY;
+        let run = self.run_sync();
+        // (Whether Clippy wants a closure without parameters passed itself depends on what it
+        // captures.)
+        let call = if names.is_empty() {
+            format!(
+                "{{ #[allow(clippy::redundant_closure, clippy::let_unit_value)] let __tsr_value = {run}|| {body}()); __tsr_value }}"
+            )
+        } else {
+            format!("{run}|| {body}({}))", names.join(", "))
+        };
+        Some((
+            format!("let {body} = {closure}; "),
+            format!("|{}| {call}", signature.join(", ")),
+        ))
     }
 
     /// The identity of a module function used as a value.
@@ -9964,6 +10088,16 @@ impl<'m> Emitter<'m> {
                     return invalid("a function value stored in data cannot throw");
                 }
                 let closure = self.closure(expr, *ty, false, scope)?;
+                let closure = match ty
+                    .signature()
+                    .and_then(|(params, _)| self.host_call(&closure, &params))
+                {
+                    Some((body, run)) => {
+                        let (params, call) = run.split_once("| ").unwrap_or(("|", &run));
+                        format!("{params}| {{ {body}{call} }}")
+                    }
+                    None => closure,
+                };
                 (*ty, format!("(({closure}) as fn{})", self.callable(*ty)?))
             }
             Expr::FnRef { name } => {
@@ -9972,7 +10106,15 @@ impl<'m> Emitter<'m> {
                     return invalid("a function value stored in data cannot throw");
                 }
                 let emitted = &self.emitted_globals[name.as_str()];
-                (ty, format!("({emitted} as fn{})", self.callable(ty)?))
+                let function = match ty
+                    .signature()
+                    .filter(|_| self.host_runs(emitted))
+                    .and_then(|(params, _)| self.host_call(emitted, &params))
+                {
+                    Some((_, run)) => format!("({})", run.replace(event_loop::BODY, emitted)),
+                    None => emitted.clone(),
+                };
+                (ty, format!("({function} as fn{})", self.callable(ty)?))
             }
             Expr::Invoke {
                 callee: target,

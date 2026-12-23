@@ -13,6 +13,8 @@ use crate::types::Scalar;
 pub(super) const LOAD: &str = "__tsr_load";
 /// Its Rust name (calls of `__tsr_load` in the program call `init`).
 pub(super) const BODY: &str = "__tsr_load_run";
+/// The program's `process` as the event loop uses it.
+pub(super) const PROCESS: &str = "self::__tsr_async::ModuleProcess { failed: self::__tsr_host_process::load_failed, unsettled: self::__tsr_host_process::unsettled, status: self::__tsr_host_process::exit_status }";
 /// The prefix of the IR functions assigning the bindings the load sets.
 const SETTER: &str = "__tsr_set_";
 const LOADED: &str = "__TsrLoaded";
@@ -136,7 +138,7 @@ impl Emitter<'_> {
             .borrow()
             .contains("host_process_errors");
         let module_process = if process {
-            "self::__tsr_async::ModuleProcess { failed: self::__tsr_host_process::load_failed, unsettled: self::__tsr_host_process::unsettled, status: self::__tsr_host_process::exit_status }"
+            PROCESS
         } else {
             "self::__tsr_async::ModuleProcess::NONE"
         };

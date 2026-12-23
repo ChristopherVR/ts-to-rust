@@ -106,8 +106,9 @@ export function createLoadEffects({ checker, modules, canonical }) {
 
   // What running `root` may reach: `references` (declaration -> 'write', 'maybe', 'call',
   // 'read' or 'copy') and `asynchronous`, the first async function it may run.
-  // `inspect`, if given, sees every node the walk visits.
-  function reach(root, inspect) {
+  // `inspect`, if given, sees every node the walk visits. `made`, if given (`madeFunctions()`),
+  // collects the functions the code only makes (src/made-functions.mjs), which are not followed.
+  function reach(root, inspect, made) {
     const references = new Map();
     const seen = new Set();
     let asynchronous;
@@ -135,7 +136,9 @@ export function createLoadEffects({ checker, modules, canonical }) {
       }
       for (const member of node.members) {
         if (ts.isConstructorDeclaration(member)) run(member);
-        else if (ts.isPropertyDeclaration(member) && !isStatic(member) && member.initializer) visit(member.initializer, false);
+        else if (ts.isPropertyDeclaration(member) && !isStatic(member) && member.initializer) {
+          if (!made?.keep(member)) visit(member.initializer, false);
+        }
         else if (!isStatic(member) && (isAccessor(member) || ts.isMethodDeclaration(member)
             && (ts.isComputedPropertyName(member.name) || IMPLICIT.has(memberName(member))))) run(member);
       }
@@ -161,7 +164,7 @@ export function createLoadEffects({ checker, modules, canonical }) {
     }
     function refer(node, symbol, top) {
       const declarations = symbol?.declarations ?? [];
-      const called = !top || underCall(node, root);
+      const called = (!top || underCall(node, root)) && !made?.sets(node);
       for (const declaration of declarations) {
         if (!modules.has(declaration.getSourceFile())) continue;
         const state = ts.isVariableDeclaration(declaration)
@@ -200,9 +203,13 @@ export function createLoadEffects({ checker, modules, canonical }) {
       } else if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {
         refer(node.argumentExpression, checker.getSymbolAtLocation(node.argumentExpression), top);
       }
-      ts.forEachChild(node, child => visit(child, top));
+      made?.call(node);
+      ts.forEachChild(node, child => {
+        if (!made || top && !underCall(child, root) || !made.keep(child)) visit(child, top);
+      });
     }
-    visit(root, true);
+    if (made?.runs(root)) run(root);
+    else visit(root, true);
     return { references, asynchronous };
   }
   return { reach };

@@ -4824,8 +4824,42 @@ pub mod __tsr_async {
 
     impl Drop for Running {
         fn drop(&mut self) {
-            with_loop(|state| *state = EventLoop::default());
+            end_run();
         }
+    }
+
+    /// Ends a run on this thread. The timers and immediates that did not keep it running
+    /// (unref'd ones) stay for the next run, as they would in a Node.js process that goes on,
+    /// and so do the ids handed out and the clock, which handles kept by the program refer to.
+    fn end_run() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let failed = ::std::thread::panicking();
+        #[cfg(target_arch = "wasm32")]
+        let failed = false;
+        let ended = with_loop(|state| {
+            let ended = ::core::mem::take(state);
+            if failed || HALTED.get() {
+                return ended;
+            }
+            let mut ended = ended;
+            let kept = EventLoop {
+                lists: ::core::mem::take(&mut ended.lists),
+                list_id: ended.list_id,
+                list_instance: ended.list_instance,
+                origin: ended.origin,
+                virtual_now: ended.virtual_now,
+                last_id: ended.last_id,
+                intervals: ::core::mem::take(&mut ended.intervals),
+                unrefed: ::core::mem::take(&mut ended.unrefed),
+                restart: ::core::mem::take(&mut ended.restart),
+                immediates: ::core::mem::take(&mut ended.immediates),
+                ..EventLoop::default()
+            };
+            *state = kept;
+            ended
+        });
+        // (Dropped outside the borrow: what a job holds may use the loop.)
+        drop(ended);
     }
 
     /// Starts a run on this thread.
@@ -4838,11 +4872,8 @@ pub mod __tsr_async {
         EVALUATING.set(false);
         with_loop(|state| {
             assert!(!state.running, "__tsr_async::run cannot be nested");
-            *state = EventLoop {
-                running: true,
-                origin: Some(origin_now()),
-                ..EventLoop::default()
-            };
+            state.running = true;
+            state.origin.get_or_insert_with(origin_now);
         });
     }
 
@@ -4852,16 +4883,22 @@ pub mod __tsr_async {
         Exit,
         /// The loop waits for the oldest unfinished host operation or the next timer list.
         Wait(Option<Arc<HostSlot>>, Option<f64>),
-        /// On `wasm32`, the loop gives the host a turn (a run's promise settled, so its caller
-        /// can see it) and goes on in a new host task.
+        /// The loop gives the host a turn (a run's promise settled, so its caller can see it):
+        /// on `wasm32` it goes on in a new host task, elsewhere a nested run is over.
         Yield,
     }
 
-    /// Whether the loop should give the host a turn (see `Step::Yield`; never on other
-    /// targets).
+    /// Whether the loop should give the host a turn (see `Step::Yield`; on other targets, when
+    /// a nested run is over).
     #[cfg(not(target_arch = "wasm32"))]
     fn yield_requested() -> bool {
-        false
+        SETTLED.get()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    ::std::thread_local! {
+        /// The promise a nested run waits for has settled (see `run_nested`).
+        static SETTLED: Cell<bool> = const { Cell::new(false) };
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -4980,9 +5017,8 @@ pub mod __tsr_async {
         run_microtasks();
         loop {
             let (host, expiry) = match run_ready() {
-                Step::Exit => break,
+                Step::Exit | Step::Yield => break,
                 Step::Wait(host, expiry) => (host, expiry),
-                Step::Yield => continue,
             };
             let deadline = expiry.map(|expiry| {
                 let origin = with_loop(|state| state.origin).unwrap_or_else(Instant::now);
@@ -5025,10 +5061,13 @@ pub mod __tsr_async {
         }) || refed_timers()
     }
 
-    /// Runs a synchronous export (in a program that keeps packages as JavaScript): when no
-    /// run is in progress, `body` runs in one, and every job and timer it leads to (a timer a
-    /// package sets) runs before this returns, as Node.js runs them before it exits. Inside a
-    /// run, `body` just runs.
+    /// Runs a synchronous export that may start asynchronous work: when no run is in progress,
+    /// `body` runs in one, and every job and timer it leads to runs before this returns, as
+    /// Node.js runs them before it exits. Inside a run (a call the program or a Rust callback
+    /// makes), `body` just runs, and what it starts is the running loop's.
+    ///
+    /// On `wasm32` the loop cannot wait: the work that is ready runs, and this returns while
+    /// the host's event loop runs the timers and host operations left.
     ///
     /// # Panics
     ///
@@ -5058,14 +5097,21 @@ pub mod __tsr_async {
     ///
     /// As `run` does.
     pub fn run_sync_in<T>(entry: Entry, body: impl FnOnce() -> T) -> T {
-        if running() {
-            return body();
+        #[cfg(target_arch = "wasm32")]
+        {
+            enter_run(entry, body)
         }
-        begin();
-        let _running = Running;
-        let value = body();
-        drive_entry(entry);
-        value
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if running() {
+                return body();
+            }
+            begin();
+            let _running = Running;
+            let value = body();
+            drive_entry(entry);
+            value
+        }
     }
 
     /// How Node.js runs the entry module's code, which decides when `process.nextTick`
@@ -5098,9 +5144,10 @@ pub mod __tsr_async {
     ///
     /// # Panics
     ///
-    /// When called while a run is in progress on this thread, and when the promise never
-    /// settles. An unhandled rejection or an uncaught exception in a callback ends the
-    /// process (see `uncaught`).
+    /// When called by a Rust callback of a run in progress whose own work the promise waits
+    /// for (see `run_nested`). A promise that never settles ends the process with status 13, as
+    /// a top-level `await` of it does in Node.js; an unhandled rejection or an uncaught
+    /// exception in a callback ends it too (see `uncaught`).
     pub fn run<T: Clone + Send + 'static>(start: impl FnOnce() -> Promise<T>) -> Result<T, Error> {
         run_in(Entry::Task, start)
     }
@@ -5114,14 +5161,59 @@ pub mod __tsr_async {
         entry: Entry,
         start: impl FnOnce() -> Promise<T>,
     ) -> Result<T, Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if running() {
+            return run_nested(start);
+        }
         begin();
         let _running = Running;
         let promise = start();
         promise.mark_handled();
+        if promise.outcome().is_none() {
+            EVALUATING.set(true);
+            promise.observe(|_| EVALUATING.set(false));
+        }
         drive_entry(entry);
-        promise
-            .outcome()
-            .expect("the promise settles before the event loop runs out of work")
+        match promise.outcome() {
+            Some(outcome) => outcome,
+            None => unsettled_exit(PROCESS),
+        }
+    }
+
+    /// The program's `process` (see `ModuleProcess`).
+    const PROCESS: ModuleProcess = ModuleProcess::NONE;
+
+    /// `run` inside a run: a Rust function the program calls back calls an exported async
+    /// function and wants its result, which JavaScript code could not wait for. The loop runs
+    /// until the promise settles; what is left goes on in the run in progress.
+    ///
+    /// # Panics
+    ///
+    /// When the loop runs out of work first: only the code that called back could settle the
+    /// promise. And in a program with interop packages, whose engine is in the middle of a call.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_nested<T: Clone + Send + 'static>(
+        start: impl FnOnce() -> Promise<T>,
+    ) -> Result<T, Error> {
+        assert!(!attached(), "__tsr_async::run cannot be nested");
+        let promise = start();
+        promise.mark_handled();
+        if promise.outcome().is_none() {
+            // (The process goes on after it: no 'beforeExit' or 'exit' yet.)
+            let loading = LOADING.replace(true);
+            let evaluating = EVALUATING.replace(false);
+            let polling = with_loop(|state| state.polling);
+            let settled = SETTLED.replace(false);
+            promise.observe(|_| SETTLED.set(true));
+            drive();
+            SETTLED.set(settled);
+            with_loop(|state| state.polling = polling);
+            EVALUATING.set(evaluating);
+            LOADING.set(loading);
+        }
+        promise.outcome().expect(
+            "an exported async function called inside another export waits for work only that export can do once the call has returned",
+        )
     }
 
     /// `run` for a start that can fail before it makes its promise (as a throw while
@@ -5158,8 +5250,6 @@ pub mod __tsr_async {
         running: bool,
         /// The host timer of the next `pump`, and the loop time it is for (`None`: at once).
         timer: Option<(Option<f64>, super::__tsr_js::Timeout)>,
-        /// The wakers of runs waiting for the loop to run out of work.
-        wakers: Vec<Waker>,
         /// A run's promise settled: the loop gives the host a turn at the next phase.
         yielding: bool,
         /// The timer whose callback is the running `pump`, dropped once it has returned.
@@ -5221,24 +5311,18 @@ pub mod __tsr_async {
         }
         run_microtasks();
         let step = run_ready();
-        let wakers = PUMP.with(|cell| {
+        PUMP.with(|cell| {
             let mut pump = cell.borrow_mut();
             pump.running = false;
-            if let Step::Exit = step {
-                if let Some((_, timer)) = pump.timer.take() {
-                    timer.cancel();
-                }
-                ::core::mem::take(&mut pump.wakers)
-            } else {
-                Vec::new()
+            if let Step::Exit = step
+                && let Some((_, timer)) = pump.timer.take()
+            {
+                timer.cancel();
             }
         });
         match step {
             Step::Exit => {
-                with_loop(|state| *state = EventLoop::default());
-                for waker in wakers {
-                    waker.wake();
-                }
+                end_run();
             }
             // A completion during the run already scheduled the next pump.
             Step::Yield => {
@@ -5262,29 +5346,51 @@ pub mod __tsr_async {
     ///
     /// # Panics
     ///
-    /// Awaiting the future panics when the loop runs out of work before the promise settles,
-    /// as `run` does.
+    /// As `run_sync` does. The future of a promise that never settles is never ready.
     #[cfg(target_arch = "wasm32")]
     pub fn run_future_in<T: Clone + Send + 'static>(
         entry: Entry,
         start: impl FnOnce() -> Promise<T>,
     ) -> Run<T> {
+        let promise = enter_run(entry, || {
+            let promise = start();
+            promise.mark_handled();
+            promise
+        });
+        Run {
+            promise,
+            watching: false,
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    ::std::thread_local! {
+        /// Code of the program the host called is running: a call it makes back joins it.
+        static ENTERED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Calls `body` as the host's call into the program, then runs the work that is ready; the
+    /// host's event loop runs the rest (see `pump`). A call made while code of the program runs
+    /// only runs `body`, and one made while the loop waits joins it.
+    #[cfg(target_arch = "wasm32")]
+    fn enter_run<T>(entry: Entry, body: impl FnOnce() -> T) -> T {
+        if ENTERED.get() || PUMP.with(|cell| cell.borrow().running) {
+            return body();
+        }
         let first = !running();
         if first {
             begin();
         }
-        let promise = start();
-        promise.mark_handled();
+        ENTERED.set(true);
+        let value = body();
+        ENTERED.set(false);
         if first && entry == Entry::PromiseJob {
             while let Some(job) = next_microtask() {
                 job();
             }
         }
         pump();
-        Run {
-            promise,
-            watching: false,
-        }
+        value
     }
 
     /// `run_result` on `wasm32` (see `run_future_in`).
@@ -5300,7 +5406,7 @@ pub mod __tsr_async {
     #[cfg(target_arch = "wasm32")]
     pub struct Run<T> {
         promise: Promise<T>,
-        /// Its promise and the loop's end wake this future.
+        /// Its promise wakes this future.
         watching: bool,
     }
 
@@ -5315,9 +5421,6 @@ pub mod __tsr_async {
             if let Some(outcome) = self.promise.outcome() {
                 return Poll::Ready(outcome);
             }
-            if !running() {
-                ::std::panic!("the promise settles before the event loop runs out of work");
-            }
             if !self.watching {
                 self.watching = true;
                 let waker = context.waker().clone();
@@ -5325,7 +5428,6 @@ pub mod __tsr_async {
                     PUMP.with(|cell| cell.borrow_mut().yielding = true);
                     waker.wake();
                 });
-                PUMP.with(|cell| cell.borrow_mut().wakers.push(context.waker().clone()));
             }
             Poll::Pending
         }
