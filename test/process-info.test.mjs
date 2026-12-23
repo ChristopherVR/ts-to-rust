@@ -94,6 +94,9 @@ test('emitWarning writes what Node.js writes, after the code that warns', async 
         this.name = 'ConfigWarning';
       }
     }
+    class ShownWarning extends Error {
+      override toString(): string { return 'shown: ' + this.message; }
+    }
     class Loader {
       load(path: string): number {
         if (!path.endsWith('.json')) process.emitWarning(\`odd path \${path}\`, 'PathWarning', 'P001');
@@ -114,6 +117,7 @@ test('emitWarning writes what Node.js writes, after the code that warns', async 
     async function later(): Promise<string> {
       await Promise.resolve();
       process.emitWarning(new ConfigWarning('late'));
+      process.emitWarning(new ShownWarning('own text'));
       process.emitWarning('old', { type: 'DeprecationWarning', code: 'DEP7' });
       [1, 2].forEach(n => process.emitWarning(\`item \${n}\`));
       console.error('also first');

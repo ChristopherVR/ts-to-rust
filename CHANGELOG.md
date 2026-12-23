@@ -1017,8 +1017,8 @@ Host APIs:
   copies and grid rows (`state.scores[i] = v`, `const items = s.items.slice(); items[i] = v`,
   `grid[y]![x] = v`). They replace, append, leave gaps or set a plain property as in JavaScript.
   Arrays such a write may leave with gaps hold `Option<T>` elements in generated Rust, also in
-  public structs and exported signatures. A program with a use that could not be exact, such as
-  printing the array, still fails at conversion.
+  public structs and exported signatures. A program with a use that could not be exact still
+  fails at conversion.
 - Length changes that may grow such an array or set an invalid length convert, as do writes past
   the end inside `try`.
 - Arrays can be `WeakMap`, `WeakSet` and `WeakRef` keys and targets. `filter` with a predicate that
@@ -1061,6 +1061,67 @@ Host APIs:
 - Fixed: numbers and booleans set by module code in `init()` compile when a method is applied to
   them (`Number.isNaN(port)`), and so does a closure capturing a string element of a `for...of`
   loop.
+- Asynchronous work a synchronous export starts runs as in Node.js: `export function main(): void {
+  void work(); }`, timers, `queueMicrotask`, `process.nextTick`, `promise.then(...)`,
+  `load().catch(report)`, `fetch` and emitters. The call runs the body, then the event loop until
+  nothing is left. Exported methods, getters, constructors and namespace functions, and closures and
+  generators returned to the host, do the same. These programs panicked with `outside
+  __tsr_async::run`.
+- An exported async function whose promise nothing settles ends the process with Node.js's warning
+  and status 13 (or `process.exitCode`) instead of panicking. Timers and immediates that were
+  `unref`ed stay for the next export called on the thread, and a Rust callback may call exports
+  back. On `wasm32` a synchronous export returns and the host's event loop runs what it left.
+- Module code may make functions that would start work (methods of objects and factories, listeners,
+  stored callbacks) as long as it does not call them while loading.
+- A caught error can be passed to a module-level `const report = (error: unknown) => ...`, and
+  `Promise.resolve(text)` of a string read again afterwards no longer generates Rust that fails to
+  compile.
+- Arrays other code holds that are written at any index can be printed and inspected (gaps and plain
+  properties shown as Node.js shows them), listed with `Object.keys`, `values`, `entries`, `in` and
+  `for...in`, cloned with `structuredClone`, joined with `concat`, destructured by position, and used
+  with `toReversed`, `toSorted`, `with`, `flat`, `copyWithin`, `||=` and `&&=`. A write can be used
+  as a value: `return cache[n] = v`, `groups[k] ?? (groups[k] = [])`.
+- Fixed: generic functions and classes that write past the end of an array panicked at run time; they
+  leave a gap as JavaScript does, or fail at conversion.
+- `concat` works on arrays with a declared element type, and `structuredClone` copies shared arrays and
+  objects once each, keeping identity inside the copy. Array literals of several object shapes whose
+  elements are cast in a callback or loop (`actions.reduce((s, a) => reduce(s, a as Action), init)`)
+  convert.
+- Fixed: returning a local read from an array of arrays (`const row = rows[i]; return row;`) returned a
+  copy.
+- Classes can extend `Date`: every constructor form, added fields and methods, `toString`, `toJSON` and
+  `valueOf` overrides, `instanceof`, and an instance given where a `Date` is expected. A program that
+  could tell such a `Date` from the instance fails at conversion.
+- Members can be read and called through unions of `Error` classes, or of sibling classes, that each
+  declare them. Arrays of errors can be joined, `%s` formats an `Error` class that overrides
+  `toString` with that override, and such an override may take optional parameters.
+- Records, errors and arrays are compared by identity as `Map` keys, `Set` elements, and in
+  `includes`, `indexOf`, `lastIndexOf` and `===`: two records with equal fields are different keys.
+- A const object may hold generic functions (`const ops = { identity, first: <T>(xs: T[]) => xs[0] }`)
+  where its members are read by name or destructured, also across modules, and an interface member with
+  a generic function type may name a generic function. `JSON.stringify(undefined)` and
+  `JSON.stringify(null)` written out convert.
+- Added `process.memoryUsage()` (with `memoryUsage.rss()`), `cpuUsage`, `resourceUsage`, `ppid`,
+  `title`, `execPath`, `argv0` and `emitWarning`. Heap numbers are the compiled program's own
+  allocations, not V8's. `process.uptime()` counts from the process's creation.
+- Added `readFileSync(0)`, a `Buffer` without an encoding, and `process.stdin.fd`. `process.stdin`,
+  `readline` and `node:stream` can be used from several modules, and `process` members and streams can
+  be destructured, held in a `const` and imported from `node:process`.
+- A Promise can be resolved directly by a `'close'`, `'end'`, `'finish'` or `'drain'` listener without
+  a type argument, and `for...of` works over a `Buffer`.
+- `process.on` accepts `SIGUSR1`, `SIGWINCH`, `SIGPIPE`, `SIGABRT`, `SIGALRM`, `SIGCHLD`, `SIGCONT`,
+  `SIGTSTP`, `SIGTTIN` and `SIGTTOU`.
+- Object literals with getters, setters or methods using `this` can spread an object with known keys,
+  use keys computed from constant strings, be returned by generic factories, and be typed by generic
+  or extended interfaces, `as Iface` or written object types; `for...in` works over them. A literal
+  method that does not use `this` can be passed as a callback.
+- Elements of mixed tuples such as `[string, number]` can be written (`=`, `+=`, `++`), also through
+  aliases, arrays and `Map` values, and `++` works on optional elements. A tuple of required elements
+  can be passed where an optional one is expected, a rest tuple can be spread into parameters before a
+  rest parameter, and `for (let [a, b] of pairs)` converts.
+- Fixed: Rust that failed to build with `-D warnings` (unreachable code) where the value of a call that
+  never returns was used; and `console.log` of a module constant whose getter replaces a spread
+  property, which showed the getter's value, fails at conversion.
 
 ## 0.1.0
 

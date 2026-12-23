@@ -76,11 +76,11 @@ const HELPERS = {
   __tsrProcessWarningHint: declared('__tsrProcessWarningHint', 'boolean'),
   // lib/internal/process/warning.js: the line Node.js's own 'warning' listener writes, from a
   // `process.nextTick` callback; only the first warning says how to trace it.
-  __tsrShowWarning: `function __tsrShowWarning(name: string, message: string, code: string | undefined, detail: string | undefined): void {
+  __tsrShowWarning: `function __tsrShowWarning(name: string, shown: string, code: string | undefined, detail: string | undefined): void {
   if (process.env.NODE_NO_WARNINGS === '1') return;
   let text = '(node:' + String(__tsrProcessWarningPid()) + ') ';
   if (code !== undefined && code !== '') text += '[' + code + '] ';
-  text += name === '' ? message : message === '' ? name : name + ': ' + message;
+  text += shown;
   if (detail !== undefined) text += '\\n' + detail;
   if (__tsrProcessWarningHint()) {
     const flag = name === 'DeprecationWarning' ? '--trace-deprecation' : '--trace-warnings';
@@ -88,19 +88,22 @@ const HELPERS = {
   }
   process.stderr.write(text + '\\n');
 }`,
+  __tsrWarningText: `function __tsrWarningText(name: string, message: string): string {
+  return message === '' ? name : name + ': ' + message;
+}`,
   __tsrEmitWarning: `function __tsrEmitWarning(message: string, type?: string, code?: string): void {
   const name = type === undefined || type === '' ? 'Warning' : type;
-  process.nextTick((): void => __tsrShowWarning(name, message, code, undefined));
+  process.nextTick((): void => __tsrShowWarning(name, __tsrWarningText(name, message), code, undefined));
 }`,
   __tsrEmitWarningOptions: `function __tsrEmitWarningOptions(message: string, options: { type?: string; code?: string; detail?: string }): void {
   const type = options.type;
   const name = type === undefined || type === '' ? 'Warning' : type;
   const code = options.code;
   const detail = options.detail;
-  process.nextTick((): void => __tsrShowWarning(name, message, code, detail));
+  process.nextTick((): void => __tsrShowWarning(name, __tsrWarningText(name, message), code, detail));
 }`,
   __tsrEmitWarningError: `function __tsrEmitWarningError(warning: Error): void {
-  process.nextTick((): void => __tsrShowWarning(warning.name, warning.message, undefined, undefined));
+  process.nextTick((): void => __tsrShowWarning(warning.name, String(warning), undefined, undefined));
 }`,
 };
 
@@ -110,8 +113,8 @@ const USES = {
   __tsrCpuUsage: ['__tsrProcessCpu'],
   __tsrResourceUsage: ['__tsrProcessResources'],
   __tsrShowWarning: ['__tsrProcessWarningPid', '__tsrProcessWarningHint'],
-  __tsrEmitWarning: ['__tsrShowWarning'],
-  __tsrEmitWarningOptions: ['__tsrShowWarning'],
+  __tsrEmitWarning: ['__tsrShowWarning', '__tsrWarningText'],
+  __tsrEmitWarningOptions: ['__tsrShowWarning', '__tsrWarningText'],
   __tsrEmitWarningError: ['__tsrShowWarning'],
 };
 

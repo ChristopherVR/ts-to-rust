@@ -88,7 +88,7 @@ These fail at conversion:
 - a generic literal reading a local that changes and other code uses, and a generic interface naming two literals;
 - copying its methods or a setter without a getter (a spread, `Object.values`), and storing an object with accessors or methods in a dynamic value (`unknown` in an array, say);
 - deep equality (`util.isDeepStrictEqual`, `assert.deepStrictEqual`) and `structuredClone`;
-- `%j` or `console.table` of one with getters, `%o` or `showHidden` of one with methods, and `JSON.stringify` of one whose getter can throw.
+- console output of a module constant whose getter takes the place of a property it spreads (`{ ...base, get id() { ... } }` where `base` has `id`), and `%j` or `console.table` of one with getters, `%o` or `showHidden` of one with methods, and `JSON.stringify` of one whose getter can throw.
 
 ## Tuples
 
