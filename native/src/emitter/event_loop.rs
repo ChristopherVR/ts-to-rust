@@ -133,9 +133,7 @@ fn items(output: &str) -> Vec<Part<'_>> {
         if let Some(name) = declared(line, ITEMS) {
             runtime = declared(line, &["mod"]).is_some() && line.trim_end().ends_with('{');
             parts.push((name, start));
-        } else if line.starts_with("impl") {
-            parts.push(("", start));
-        } else if line.starts_with("pub use ") {
+        } else if line.starts_with("impl") || line.starts_with("pub use ") {
             parts.push(("", start));
         }
     }
