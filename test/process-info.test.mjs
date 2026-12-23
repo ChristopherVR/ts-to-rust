@@ -32,8 +32,12 @@ test('memory, processor time, the process and its title', async t => {
     export function processor(): string {
       const start = process.cpuUsage();
       let sum = 0;
-      for (let i = 0; i < 30_000_000; i++) sum += i % 7;
-      const spent = process.cpuUsage(start);
+      let spent = process.cpuUsage(start);
+      // (Windows counts processor time in steps of about 15 ms.)
+      for (let round = 0; round < 1000 && spent.user + spent.system === 0; round++) {
+        for (let i = 0; i < 1_000_000; i++) sum += i % 7;
+        spent = process.cpuUsage(start);
+      }
       const total = cpuUsage();
       const used = resourceUsage();
       return [

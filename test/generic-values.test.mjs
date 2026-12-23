@@ -96,6 +96,15 @@ test('JSON.stringify of undefined and null written out', async t => {
   return [String(a), \`\${b}\`, String(a === undefined), a ?? 'none', typeof a, JSON.stringify(null), typeof JSON.stringify(null), JSON.stringify(void 0) ?? 'v'].join();
 }
 `, ['run']);
+  // Where a string is needed, the program would stop at run time.
+  await rejects(t, [
+    ['the call as an argument', `const twice = (text: string): string => text + text;
+export const run = (): string => twice(JSON.stringify(undefined));`, /JSON\.stringify\(undefined\) is undefined, not the string this needs/u],
+    ['a constant as an argument', `const twice = (text: string): string => text + text;
+export function run(): string { const a = JSON.stringify(void 0); return twice(a); }`, /JSON\.stringify\(undefined\) is undefined, not the string this needs/u],
+    ['a declared variable', `export function run(): number { const a: string | undefined = JSON.stringify(undefined); return a?.length ?? 0; }`,
+      /JSON\.stringify\(undefined\) is undefined, not the string TypeScript takes it for/u],
+  ]);
 });
 
 test('an object of generic functions used as a whole stays refused', async t => {

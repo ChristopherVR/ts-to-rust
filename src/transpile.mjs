@@ -3602,7 +3602,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (value.type === DYN) return dynamic.unbox(value, target, node).ir;
     // `JSON.stringify` of a dynamic value used as the string TypeScript types it as (an
     // `undefined` result panics).
-    if (value.type === 'optionaltext' && target === 'text' && node && isJsonText(node)) return { kind: 'unwrap', value: value.ir };
+    if (value.type === 'optionaltext' && target === 'text' && node && isJsonText(node)) {
+      if (isJsonText(node).arguments[0] && writtenUndefined(isJsonText(node).arguments[0])) {
+        fail(node, 'JSON.stringify(undefined) is undefined, not the string this needs');
+      }
+      return { kind: 'unwrap', value: value.ir };
+    }
     const ownedFn = funcOf(target) ? target : funcOf(definedOf(target)) ? definedOf(target) : undefined;
     const adapted = adaptedResult(value, ownedFn ? fnFromFunc(ownedFn) : definedOf(target) ?? target);
     if (adapted) return coerce(adapted, target, node);
@@ -5282,18 +5287,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return !replaced;
   }
 
-  // A `JSON.stringify` call, or a const local initialized by one.
+  // The `JSON.stringify` call `node` is, or the one initializing the const local it names.
   function isJsonText(node) {
     node = stripParens(node);
     if (ts.isIdentifier(node)) {
       const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
-      return Boolean(declaration && ts.isVariableDeclaration(declaration) && declaration.initializer
-        && declaration.parent.flags & ts.NodeFlags.Const && isJsonText(declaration.initializer));
+      return declaration && ts.isVariableDeclaration(declaration) && declaration.initializer
+        && declaration.parent.flags & ts.NodeFlags.Const ? isJsonText(declaration.initializer) : undefined;
     }
     return ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
       && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'JSON'
-      && node.expression.name.text === 'stringify';
+      && node.expression.name.text === 'stringify' ? node : undefined;
   }
+
+  // Whether `undefined` or `void 0` is written out (`isUndefined` takes `null` too).
+  const writtenUndefined = node => isUndefined(node) && !(checker.getTypeAtLocation(node).flags & ts.TypeFlags.Null);
 
   // The property name `x!.f` (or `x!['f']`) reads of the asserted value, if that is its use.
   function readProperty(node) {
@@ -11695,7 +11703,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (flags & ts.TypeFlags.Null) {
         return { type: 'text', ir: { kind: 'textliteral', units: Array.from('null', char => char.charCodeAt(0)) } };
       }
-      if (flags & ts.TypeFlags.Undefined) return { type: 'optionaltext', ir: { kind: 'undefined', type: 'optionaltext', annotated: true } };
+      if (flags & ts.TypeFlags.Undefined) {
+        // (TypeScript would narrow a variable declared `string | undefined` to the string it
+        // takes the result for.)
+        let site = node;
+        while (ts.isParenthesizedExpression(site.parent)) site = site.parent;
+        if (ts.isVariableDeclaration(site.parent) && site.parent.type
+            || ts.isBinaryExpression(site.parent) && site.parent.right === site && ts.isAssignmentOperator(site.parent.operatorToken.kind)) {
+          fail(node, 'JSON.stringify(undefined) is undefined, not the string TypeScript takes it for');
+        }
+        return { type: 'optionaltext', ir: { kind: 'undefined', type: 'optionaltext', annotated: true } };
+      }
     }
     let value = jsonInput(valueNode, locals);
     if (bigTyped(value.type)) {
@@ -12236,6 +12254,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!element) unsupported('this dictionary');
       return { t: 'dict', v: inspectShape(element, dictOf(irType), node) };
     }
+    // An object of module data read as a plain record: its accessors were read once, and Node.js
+    // shows them as `[Getter]`.
+    if (recordOf(irType) && checker.getPropertiesOfType(defined).some(property => property.declarations?.some(declaration =>
+      ts.isAccessor(declaration) && ts.isObjectLiteralExpression(declaration.parent)))) unsupported('an object with this accessor');
     const map = mapOf(irType);
     const set = setOf(irType);
     if (map || set) {

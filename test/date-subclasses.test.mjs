@@ -158,6 +158,18 @@ export async function later(): Promise<string> {
 `);
 });
 
+test('toJSON called directly calls the members the class overrides', async t => {
+  await compareStrings(t, `
+class Stamp extends Date { override toISOString(): string { return 'at ' + super.toISOString(); } }
+class Never extends Date { override valueOf(): number { return NaN; } }
+class Both extends Stamp { override toJSON(): string { return '<' + super.toJSON() + '>'; } }
+export function run(): string {
+  const stamp = new Stamp(7);
+  return [stamp.toJSON(), JSON.stringify(stamp), String(new Never(7).toJSON()), new Both(7).toJSON(), JSON.stringify([new Both(8)]), String(new Stamp(NaN).toJSON())].join();
+}
+`, ['run']);
+});
+
 test('uses of Date subclasses that would differ are rejected', async t => {
   await rejects(t, [
     ['printing a Date that is an instance', `function show(d: Date): void { console.log(d); }

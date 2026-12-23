@@ -425,7 +425,12 @@ export function lowerDateSubclasses({ program, checker, files, fail, edits, fres
           const declaring = targets.filter(target => target && declaresInChain(target, name));
           if (declaring.length === targets.length) {
             // The class's own member.
-          } else if (!superCall && overridden.has(name)) {
+          } else if (superCall && name === 'toJSON' && ownToJson()) {
+            // (As below: Date's toJSON calls the class's own members.)
+            if (!ts.isCallExpression(node.parent) || node.parent.expression !== node) fail(node, 'toJSON of a class extending Date is only called here');
+            forward('toJSON', node.name);
+            replacements.set(node.parent, () => '(Number.isFinite(this.valueOf()) ? this.toISOString() : null)');
+          } else if (!superCall && (overridden.has(name) || name === 'toJSON' && ownToJson())) {
             forward(name, node.name);
           } else if (superCall && declaring.length) {
             // Unreachable for a single base class.

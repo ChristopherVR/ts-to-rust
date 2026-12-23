@@ -164,7 +164,7 @@ export function kindHelpers(n, T, { props, marks, infers }) {
   const made: [string, ${marks ? `${T} | undefined` : T}][] = [];
   for (const key of __tsrKeys${n}(a)) {
     const v = ${read('Number(key)')};
-    ${marks ? '' : 'if (v !== undefined) '}made.push([key, v]);
+    ${marks ? 'made.push([key, v === undefined ? undefined : v]);' : 'if (v !== undefined) made.push([key, v]);'}
   }
   return made;
 }`;
