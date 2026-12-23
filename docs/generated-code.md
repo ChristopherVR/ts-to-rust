@@ -183,7 +183,7 @@ sha2 = "=0.10.9"
 sha3 = "=0.10.8"
 ```
 
-A crate only `wasm32` needs is listed as `// Cargo dependency (wasm32): ...` and goes in a target section. A program that uses timers, `console` or `Date.now` lists `wasm-bindgen`, for the [WebAssembly](#webassembly) host bridge:
+A crate only `wasm32` needs is listed as `// Cargo dependency (wasm32): ...` and goes in a target section, as do crates only other targets need (`(not wasm32)`, and `(unix)` and `(windows)` for [signal listeners](language/host-apis.md#signals)). A program that uses timers, `console` or `Date.now` lists `wasm-bindgen`, for the [WebAssembly](#webassembly) host bridge:
 
 ```toml
 [target.'cfg(target_arch = "wasm32")'.dependencies]
