@@ -1,11 +1,12 @@
-/// `process.on('SIGINT' | 'SIGTERM' | 'SIGHUP' | ..., listener)`, embedded in generated code
+/// `process.on('SIGINT' | 'SIGTERM' | 'SIGUSR1' | ..., listener)`, embedded in generated code
 /// that listens for signals (see docs/language/host-apis.md#signals).
 ///
 /// As in Node.js, a listener takes the place of the signal's default action, does not keep the
 /// event loop running, and runs from the loop. Without listeners (none added yet, or all
 /// removed) a signal ends the process. On Unix the signals are the operating system's; on
 /// Windows, as in libuv, Ctrl+C is `SIGINT`, Ctrl+Break is `SIGBREAK` and closing the console
-/// window is `SIGHUP`, and the other signals never arrive.
+/// window is `SIGHUP`, a new size of the console window is `SIGWINCH`, and the other signals
+/// never arrive.
 pub mod __tsr_host_signals {
     #![allow(dead_code)]
 
@@ -119,24 +120,60 @@ pub mod __tsr_host_signals {
     }
 
     /// The signal's name and Node.js's number for it (the front end only passes these names).
+    /// `SIGWINCH` is Windows's 28 there; the other signals Windows does not have never arrive,
+    /// and are only told apart.
     fn signal(name: &[u16]) -> (&'static str, i32) {
         match ::std::string::String::from_utf16_lossy(name).as_str() {
             "SIGHUP" => ("SIGHUP", 1),
             "SIGINT" => ("SIGINT", 2),
             "SIGQUIT" => ("SIGQUIT", 3),
-            "SIGUSR2" => (
-                "SIGUSR2",
-                if ::core::cfg!(target_os = "macos") {
-                    31
-                } else {
-                    12
-                },
-            ),
             "SIGTERM" => ("SIGTERM", 15),
-            "SIGBREAK" => ("SIGBREAK", 21),
-            other => ::std::unreachable!("no listeners for {other}"),
+            "SIGBREAK" => ("SIGBREAK", BREAK),
+            other => *NUMBERS
+                .iter()
+                .find(|(name, _)| *name == other)
+                .unwrap_or_else(|| ::std::unreachable!("no listeners for {other}")),
         }
     }
+
+    /// `SIGBREAK` is Windows's 21, which is another signal's number elsewhere.
+    const BREAK: i32 = if ::core::cfg!(windows) { 21 } else { -1 };
+
+    #[cfg(unix)]
+    const NUMBERS: &[(&str, i32)] = {
+        use ::signal_hook::consts::signal::{
+            SIGABRT, SIGALRM, SIGCHLD, SIGCONT, SIGPIPE, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1,
+            SIGUSR2, SIGWINCH,
+        };
+        &[
+            ("SIGABRT", SIGABRT),
+            ("SIGALRM", SIGALRM),
+            ("SIGCHLD", SIGCHLD),
+            ("SIGCONT", SIGCONT),
+            ("SIGPIPE", SIGPIPE),
+            ("SIGTSTP", SIGTSTP),
+            ("SIGTTIN", SIGTTIN),
+            ("SIGTTOU", SIGTTOU),
+            ("SIGUSR1", SIGUSR1),
+            ("SIGUSR2", SIGUSR2),
+            ("SIGWINCH", SIGWINCH),
+        ]
+    };
+
+    #[cfg(not(unix))]
+    const NUMBERS: &[(&str, i32)] = &[
+        ("SIGABRT", 22),
+        ("SIGALRM", 14),
+        ("SIGCHLD", 17),
+        ("SIGCONT", 18),
+        ("SIGPIPE", 13),
+        ("SIGTSTP", 20),
+        ("SIGTTIN", 23),
+        ("SIGTTOU", 24),
+        ("SIGUSR1", 10),
+        ("SIGUSR2", 12),
+        ("SIGWINCH", 28),
+    ];
 
     /// `process.on(name, listener)`, `once` and `prependListener`.
     pub fn listen<L: Listener>(name: &[u16], listener: L, once: bool, prepend: bool) {
@@ -203,38 +240,30 @@ pub mod __tsr_host_signals {
 
     #[cfg(unix)]
     mod watch {
-        use ::signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR2};
         use ::signal_hook::iterator::{Handle, Signals};
 
         static HANDLE: ::std::sync::OnceLock<Handle> = ::std::sync::OnceLock::new();
 
+        /// The name of an operating system's signal (which is Node.js's number for it).
         fn name_of(signal: i32) -> Option<(&'static str, i32)> {
+            use ::signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
             match signal {
-                SIGHUP => Some(("SIGHUP", 1)),
-                SIGINT => Some(("SIGINT", 2)),
-                SIGQUIT => Some(("SIGQUIT", 3)),
-                SIGTERM => Some(("SIGTERM", 15)),
-                SIGUSR2 => Some(("SIGUSR2", SIGUSR2)),
-                _ => None,
-            }
-        }
-
-        fn operating_system(number: i32) -> Option<i32> {
-            match number {
-                1 => Some(SIGHUP),
-                2 => Some(SIGINT),
-                3 => Some(SIGQUIT),
-                15 => Some(SIGTERM),
-                // `SIGBREAK` is Windows's.
-                21 => None,
-                _ => Some(SIGUSR2),
+                SIGHUP => Some(("SIGHUP", signal)),
+                SIGINT => Some(("SIGINT", signal)),
+                SIGQUIT => Some(("SIGQUIT", signal)),
+                SIGTERM => Some(("SIGTERM", signal)),
+                _ => super::NUMBERS
+                    .iter()
+                    .find(|(_, number)| *number == signal)
+                    .copied(),
             }
         }
 
         pub(super) fn watch(number: i32) {
-            let Some(signal) = operating_system(number) else {
+            // `SIGBREAK` is Windows's.
+            if number == super::BREAK {
                 return;
-            };
+            }
             let handle = HANDLE.get_or_init(|| {
                 let mut signals =
                     Signals::new(::core::iter::empty::<i32>()).expect("a signal handler");
@@ -248,14 +277,12 @@ pub mod __tsr_host_signals {
                 });
                 handle
             });
-            handle.add_signal(signal).expect("a signal handler");
+            handle.add_signal(number).expect("a signal handler");
         }
 
-        /// The process ends by the signal, as with no handler for it.
+        /// What the signal does with no handler: the process ends by it, stops or goes on.
         pub(super) fn default_action(number: i32) {
-            if let Some(signal) = operating_system(number) {
-                let _ = ::signal_hook::low_level::emulate_default_handler(signal);
-            }
+            let _ = ::signal_hook::low_level::emulate_default_handler(number);
         }
     }
 
@@ -317,13 +344,32 @@ pub mod __tsr_host_signals {
                     let mut events = ctrl_close().expect("a console control handler");
                     report("SIGHUP", 1, move |context| events.poll_recv(context));
                 }
+                28 => resizes(),
                 _ => {}
             }
         }
 
-        /// The process ends as Windows ends one without a handler (`STATUS_CONTROL_C_EXIT`).
-        pub(super) fn default_action(_: i32) {
-            ::std::process::exit(0xC000_013A_u32.cast_signed());
+        /// `SIGWINCH`, as libuv makes it on Windows: each change of the console window's size.
+        fn resizes() {
+            let mut size = ::terminal_size::terminal_size();
+            ::std::thread::spawn(move || {
+                loop {
+                    ::std::thread::sleep(::std::time::Duration::from_millis(100));
+                    let now = ::terminal_size::terminal_size();
+                    if now != size {
+                        size = now;
+                        super::arrived("SIGWINCH", 28);
+                    }
+                }
+            });
+        }
+
+        /// The process ends as Windows ends one without a handler (`STATUS_CONTROL_C_EXIT`); a
+        /// resize is ignored.
+        pub(super) fn default_action(number: i32) {
+            if number != 28 {
+                ::std::process::exit(0xC000_013A_u32.cast_signed());
+            }
         }
     }
 

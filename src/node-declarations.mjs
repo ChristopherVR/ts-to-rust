@@ -6,6 +6,7 @@
 import ts from 'typescript';
 import { hostRoots } from './host.mjs';
 import { USES_STDIN } from './node-streams-stdin.mjs';
+import { voidListenerPromises } from './listener-promises.mjs';
 
 const STREAM_MODULES = new Set(['node:stream', 'stream', 'node:stream/promises', 'stream/promises',
   'node:readline', 'readline', 'node:readline/promises', 'readline/promises']);
@@ -21,6 +22,7 @@ export function preferOwnNodeDeclarations(program, input, options, host, errorsO
   if (!streams) return program;
   const own = ts.createProgram({ rootNames: hostRoots(input, options, true), options, host });
   // A reference to `@types/node` would bring both declarations in.
-  if (own.getSourceFiles().some(typesNode) || errorsOf(own).length) return program;
-  return own;
+  if (own.getSourceFiles().some(typesNode)) return program;
+  if (!errorsOf(own).length) return own;
+  return voidListenerPromises(own, host, errorsOf) ?? program;
 }

@@ -128,8 +128,50 @@ test('a listener does not keep the program running', async t => {
   assert.equal(stdout, 'done\nexit 0\n');
 });
 
+// Signals Unix delivers that Windows has no name or delivery for: registering them there is
+// accepted, as Node.js accepts it, and no listener runs.
+test('listeners of other signals register everywhere, and do not keep the program running', async t => {
+  const run = await program(t, `
+    export function main(): void {
+      const note = (name: NodeJS.Signals): void => console.log('never', name);
+      let count = 0;
+      for (const signal of ['SIGUSR1', 'SIGUSR2', 'SIGWINCH', 'SIGPIPE', 'SIGALRM', 'SIGCHLD', 'SIGCONT', 'SIGTSTP'] as const) {
+        process.on(signal, note);
+        count++;
+      }
+      process.once('SIGABRT', note);
+      process.off('SIGUSR1', note);
+      process.on('exit', code => console.log('exit', code, count));
+      console.log('done');
+    }`);
+  const { stdout } = await run([]);
+  assert.equal(stdout, 'done\nexit 0 8\n');
+});
+
+test('Unix delivers the other signals to their listeners', { skip: WINDOWS && 'Windows has no such signals' }, async t => {
+  const run = await program(t, `
+    export function main(): void {
+      const server = setInterval(() => {}, 1000);
+      const note = (name: NodeJS.Signals, number: number): void => {
+        console.log('received', name, number > 0);
+      };
+      for (const signal of ['SIGUSR1', 'SIGUSR2', 'SIGWINCH', 'SIGPIPE', 'SIGALRM', 'SIGCONT'] as const) process.on(signal, note);
+      process.once('SIGTERM', () => clearInterval(server));
+      console.log('ready');
+    }`);
+  await run([
+    ['ready', 'SIGUSR1'],
+    ['received SIGUSR1', 'SIGUSR2'],
+    ['received SIGUSR2', 'SIGWINCH'],
+    ['received SIGWINCH', 'SIGPIPE'],
+    ['received SIGPIPE', 'SIGALRM'],
+    ['received SIGALRM', 'SIGCONT'],
+    ['received SIGCONT', 'SIGTERM'],
+  ]);
+});
+
 test('signal listener forms that are refused', t => rejects(t, [
-  ['a signal compiled code does not listen for', `export function main(): void { process.on('SIGWINCH', () => {}); }`,
+  ['a signal compiled code does not listen for', `export function main(): void { process.on('SIGSTOP', () => {}); }`,
     /SIGINT, SIGTERM, SIGHUP|TS\d+/u],
   ['a name that is not a signal', `export function main(name: string): void { process.on(name, () => {}); }`,
     /signal \(SIGINT|TS\d+/u],

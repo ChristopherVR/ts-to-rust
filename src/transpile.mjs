@@ -17,6 +17,9 @@ import { discoverModules, linkConstantImports, namespaceAccessKey as constantAcc
 import { findNamespaceParameters, findRuntimeNamespaces, namespaceTypeModules } from './namespace-values.mjs';
 import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './host.mjs';
 import { preferOwnNodeDeclarations } from './node-declarations.mjs';
+import { forOfBytes } from './buffer-iteration.mjs';
+import { voidListenerPromises } from './listener-promises.mjs';
+import { rewriteProcessAliases } from './process-aliases.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
@@ -520,6 +523,9 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const errorsOf = checked => preEmitDiagnostics(checked)
     .filter(d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d));
   let diagnostics = errorsOf(program);
+  // `new Promise(resolve => rl.on('close', resolve))` (src/listener-promises.mjs).
+  const settled = diagnostics.length && !dom && voidListenerPromises(program, host, errorsOf);
+  if (settled) [program, diagnostics] = [settled, []];
   if (!diagnostics.length && !dom) program = preferOwnNodeDeclarations(program, input, options, host, errorsOf);
   source = program.getSourceFile(input);
   // Receivers lib.dom declares present that xmldom's classes may leave null get a non-null
@@ -560,6 +566,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     source = program.getSourceFile(input);
     const errors = errorsOf(program);
     if (errors.length) throw new Error(errors.map(formatDiagnostic).join('\n'));
+  }
+  // Names taken off `process` are written as its members (src/process-aliases.mjs).
+  const aliased = rewriteProcessAliases(program, source, host, errorsOf);
+  if (aliased) {
+    program = aliased;
+    source = program.getSourceFile(input);
   }
   // Namespaces with values are written as module-level declarations (src/namespaces.mjs).
   // The names JavaScript gives classes and functions the rewrites declare under other names (a
@@ -26304,6 +26316,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const body = [...unpacked, ...lowerList(statements, bodyScope, result, true)];
           if (methods) return generators.forAwaitMethods(input, methods, { name, mutable }, body);
           return generators.forOf(input, { name, mutable }, body);
+        }
+        // A Buffer iterates its bytes (src/buffer-iteration.mjs).
+        if (input.type === 'host<buffer>' && !pattern && !fields) {
+          const bodyScope = new Map(locals);
+          const mutable = scope === ts.NodeFlags.Let;
+          const name = bindLocal(list.declarations[0].name, { type: 'f64', mutable }, bodyScope).name;
+          const body = lowerList(statements, bodyScope, result, true);
+          generators.checkSuspendedLoop(node, input);
+          return forOfBytes({ buffer: input.ir, handle: '__tsr_bytes' + forOfEntries++, counter: '__tsr_index' + forOfEntries++,
+            name, mutable, body });
         }
         // A string iterates its code points, each a string (computed once: strings are values).
         if (input.type === 'text') input = { type: arrayOf('text'), ir: { kind: 'textop', op: 'codepoints', input: input.ir, args: [] } };

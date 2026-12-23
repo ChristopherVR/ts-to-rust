@@ -19,7 +19,7 @@ export const STDIN_OPS = [
 ];
 
 // A use of `process.stdin` other than a test of `isTTY`, or an import of it.
-export const USES_STDIN = /\bprocess\s*\.\s*stdin\b(?!\s*\.\s*isTTY\b)|\bimport\s*\{[^}]*\bstdin\b[^}]*\}\s*from\s*['"](?:node:)?process['"]/u;
+export const USES_STDIN = /\bprocess\s*\.\s*stdin\b(?!\s*\.\s*(?:isTTY|fd)\b)|\bimport\s*\{[^}]*\bstdin\b[^}]*\}\s*from\s*['"](?:node:)?process['"]|\{[^{}]*\bstdin\b[^{}]*\}\s*=\s*process\b/u;
 
 // The stream's members compiled code provides, besides `on` and the other ways to listen.
 export const STDIN_MEMBERS = new Set(['read', 'pipe', 'unpipe', 'pause', 'resume', 'isPaused', 'destroy',
@@ -44,7 +44,7 @@ export function checkSetEncoding({ file, checker, fail }) {
     if (ts.isPropertyAccessExpression(node) && isStdin(node, checker)) {
       const parent = node.parent;
       if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
-        if (parent.name.text === 'isTTY') return;
+        if (parent.name.text === 'isTTY' || parent.name.text === 'fd') return;
         if (parent.name.text === 'setEncoding') {
           settings.push(parent);
           return;

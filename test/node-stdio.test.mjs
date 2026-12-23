@@ -112,11 +112,22 @@ test('node:timers/promises and fs.promises', t => matchesNode(t, `
   }
 `));
 
+test('a const names a standard stream', t => matchesNode(t, `
+  const out = process.stdout;
+  export function run(): string {
+    const { stderr } = process;
+    const written = [out.write('to out '), stderr.write('to stderr\\n')];
+    return String(written) + ' ' + (out.columns ?? 80);
+  }
+`));
+
 test('other uses of the standard streams are refused', t => rejects(t, [
-  ['process.stdout as a value', `
-    const out = process.stdout;
-    out.write('x');
-    `, /not a value in compiled code|unsupported module constant type: NodeStdioStream/],
+  ['process.stdout passed as a value', `
+    export function f(): void {
+      const streams = [process.stdout, process.stderr];
+      streams[0]!.write('x');
+    }
+    `, /not a value in compiled code|unsupported|NodeStdioStream/],
   ['listening to stdout', `
     process.stdout.on('drain', () => {});
     `, /is not supported|does not exist/],

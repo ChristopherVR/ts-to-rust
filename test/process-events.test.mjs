@@ -189,7 +189,7 @@ test('the events are refused where they are not compiled', async t => {
       process.off('uncaughtException' as 'exit', listener as unknown as (code: number) => void);
     }`, /removing a listener of 'uncaughtException' is unsupported|must be an arrow function/u],
     ['the rejected promise', "export function f(): void { process.on('unhandledRejection', (reason: unknown, promise: Promise<unknown>) => {}); }", /too many parameters|not assignable|No overload/u],
-    ['another event', "export function f(): void { process.on('SIGWINCH', () => {}); }", /process listeners are supported for the 'exit', 'beforeExit'|Argument of type|No overload/u],
+    ['another event', "export function f(): void { process.on('SIGSTOP', () => {}); }", /process listeners are supported for the 'exit', 'beforeExit'|Argument of type|No overload/u],
     ['a used result', "export function f(): void { const p = process.on('exit', () => {}); console.log(p === process); }", /the process object process.on returns/u],
     ['an event chosen at run time', "export function f(e: 'exit' | 'beforeExit'): void { process.on(e, () => {}); }", /named by a literal/u],
     ['this', "export function f(): void { process.on('exit', function () { console.log(String(this)); }); }", /this|implicitly has type/u],

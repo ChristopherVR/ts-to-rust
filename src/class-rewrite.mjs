@@ -17,6 +17,7 @@ import { hasDateSubclasses, lowerDateSubclasses } from './date-subclasses.mjs';
 import { hasStreams, lowerStreams } from './streams.mjs';
 import { hasNodeUtil, lowerNodeUtil } from './node-util.mjs';
 import { hasNodeStreams, lowerNodeStreams } from './node-streams.mjs';
+import { serveAddedModules } from './node-streams-shared.mjs';
 import { hasNodeModules, lowerNodeModules } from './node-modules-rewrite.mjs';
 import { lowerConstructorValues } from './constructor-values.mjs';
 import { setRewrittenOrigin } from './js-lane.mjs';
@@ -787,7 +788,7 @@ export function rewriteClasses(program, entry, host, fail, originals, instanceHo
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
   }
   // node:zlib's stream classes become a runtime compiled with the program (src/node-streams.mjs).
-  if (nodeStreams && lowerNodeStreams({ program, checker, files, fail, edits })) {
+  if (nodeStreams && lowerNodeStreams({ program, checker, files, entry, fail, edits })) {
     const sources = originals ?? new Map([...files].map(file => [file.fileName, file.text]));
     const first = rebuild(program, host, edits, evaluationExtras, sources);
     return rewriteClasses(first.program, first.program.getSourceFile(entry.fileName), first.host, fail, sources, instanceHooks, classNames) ?? first.program;
@@ -943,6 +944,8 @@ function rebuild(program, host, edits, evaluationExtras, originals) {
     return rewritten.sourceFile;
   };
   rewrittenHost.readFile = fileName => texts.get(resolve(fileName))?.text ?? host.readFile(fileName);
+  // A rewrite may add a module (src/node-streams-shared.mjs).
+  serveAddedModules(rewrittenHost, host, texts);
   const options = { ...program.getCompilerOptions(), noUnusedLocals: false, noUnusedParameters: false };
   const rewritten = ts.createProgram({ rootNames: program.getRootFileNames(), options, host: rewrittenHost, oldProgram: program });
   // Declarations an earlier pass added for the compile-time load stay.
