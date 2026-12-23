@@ -76,7 +76,7 @@ A tuple with optional elements (`[start: number, end?: number]`), a tuple with a
 - An element is written at a literal index no further than the required elements (`p[1] = 2` of `[string, number?]`). A tuple of one element type can also `push` and `unshift`.
 - Elements are numbers, strings, booleans, `bigint`s and other types a [union](dynamic-values.md) can hold, or all of one type.
 
-Fails at conversion: `pop`, `shift`, `splice`, `sort`, `reverse`, `fill`, `copyWithin`, setting `length` and `delete` (also `push` and `unshift` of mixed elements), which would move elements away from their positions' types; writes at a computed index or further along; passing one where an array another function could change is expected (`(string | number)[]`: declare it `readonly`, or pass `[...tuple]`); giving a tuple of required elements where one of these is expected; a default for an element that may be `null`; and a spread of a tuple with a rest element into parameters before a rest parameter.
+Fails at conversion: `pop`, `shift`, `splice`, `sort`, `reverse`, `fill`, `copyWithin`, setting `length` and `delete` (also `push` and `unshift` of mixed elements), which would move elements away from their positions' types; writes at a computed index or further along; compound assignments (`p[0] += 1`) of a tuple with optional elements or mixed types; passing one where an array another function could change is expected (`(string | number)[]`: declare it `readonly`, or pass `[...tuple]`); giving a tuple of required elements where one of these is expected; a default for an element that may be `null`; and a spread of a tuple with a rest element into parameters before a rest parameter.
 
 ## Dictionaries
 
