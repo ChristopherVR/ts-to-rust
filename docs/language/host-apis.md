@@ -32,9 +32,10 @@ A host module is imported by name, or as a namespace or default (`import fs from
 | `__tsr_host_console` | Console output, inspection of primitives, groups and assertions | none (std) |
 | `__tsr_host_path` | `node:path` | none (std) |
 | `__tsr_host_process` | `process` | none (std) |
+| `__tsr_host_procinfo` | [process information](#process-information) | `cap = "=0.1.2"` (feature `stats`) for the heap of `process.memoryUsage`, `memory-stats = "=1.2.0"` for `rss`; `nix = "=0.31.4"` (features `process`, `resource`) on Unix and `winsafe = "=0.0.29"` (features `kernel`, `psapi`) and `console = "=0.16.8"` on Windows for processor times, `uptime`, `ppid` and `title` |
 | `__tsr_host_stdio` | `process.stdout` and `process.stderr` writes, `isTTY`, `columns` and `rows` | none (std); `terminal_size = "=0.4.4"` for `columns` and `rows` on targets other than `wasm32` |
 | `__tsr_host_stdin` | [`process.stdin`](#standard-input) | none (std) |
-| `__tsr_host_signals` | [signal listeners](#signals) | `signal-hook = "=0.3.18"` on Unix; `tokio = "=1.55.0"` (feature `signal`) on Windows |
+| `__tsr_host_signals` | [signal listeners](#signals) | `signal-hook = "=0.3.18"` on Unix; `tokio = "=1.55.0"` (feature `signal`) on Windows; `terminal_size = "=0.4.4"` for `SIGWINCH` |
 | `__tsr_host_localtime` | local time of `Date` (see [Dates](dates.md#local-time)) | `jiff = "=0.2.22"` (features `std`, `tz-system`, `tzdb-bundle-always`), `jiff-tzdb = "=0.1.5"`, `windows-registry = "=0.6.1"` (not wasm32), plus `current_locale = "=0.1.1"` for [strings with time zone names](dates.md#strings-with-time-zone-names) |
 | `__tsr_async` (the event loop) | timer ids, `setInterval`, `clearTimeout`, `clearInterval` | none (std) |
 | `__tsr_host_buffer` | `new Uint8Array(buffer, offset, length)` of an `ArrayBuffer` result | none (std) |
@@ -278,7 +279,8 @@ Named imports of these functions (also from `fs` and `fs/promises`):
 
 | Function | Notes |
 |---|---|
-| `readFileSync(path)`, `readFile(path)` | The file's bytes, a `Uint8Array`. |
+| `readFileSync(path)`, `readFile(path)` | The file's bytes, a `Uint8Array` (Node.js returns a `Buffer`: decode with `readFileSync(path, encoding)` or `readFileSync(path).toString()` called at once, since the bytes kept in a variable print and convert as a `Uint8Array`'s). |
+| `readFileSync(0)`, `readFileSync(0, encoding)` | All of standard input, a `Buffer` or a string. The descriptor is the literal `0`, a constant holding it or `process.stdin.fd`; other descriptors fail at conversion. `readFileSync('/dev/stdin')` reads that path, where the system has it. |
 | `readFileSync(path, encoding)`, `readFile(path, encoding)` | `encoding` is the literal `'utf8'`, `'utf-8'` or `'latin1'` (or `{ encoding }`): malformed UTF-8 reads as U+FFFD, and a byte order mark is kept, as in Node.js. |
 | `writeFileSync(path, data)`, `writeFile(path, data)` | A string is written as UTF-8 (a lone surrogate as U+FFFD); a `Uint8Array` as is. |
 | `appendFileSync(path, data)`, `appendFile(path, data)` | Appends a string (UTF-8) or `Uint8Array` to a file, creating it if needed. |
@@ -400,12 +402,13 @@ Node.js's `process` global (from `@types/node`, or the compiler's own declaratio
 | Member | Notes |
 |---|---|
 | `process.argv` | A new `string[]` each read: the executable's path twice (where Node.js has its executable and the script), then the arguments. Changing it in place (`process.argv.push(...)`, assigning an element) fails at conversion; copy it first. |
-| `process.env.NAME`, `process.env[name]` | `string \| undefined`, read from the environment when the expression runs. `process.env` itself is not a value, and assigning to it fails at conversion. |
+| `process.env.NAME`, `process.env[name]` | `string \| undefined`, read from the environment when the expression runs. `process.env` itself is not a value (but see [names taken off `process`](#names-taken-off-process)), and assigning to it fails at conversion. |
 | `process.cwd()` | |
 | `process.platform` | Node.js's name of the operating system the program runs on (`'win32'`, `'linux'`, `'darwin'`, ...). |
 | `process.arch` | Node.js's CPU architecture name (`'x64'`, `'arm64'`, ...). |
-| `process.pid` | The current process identifier. |
-| `process.uptime()` | Seconds since the process started measuring uptime. |
+| `process.pid`, `process.ppid` | The identifiers of this process and its parent. |
+| `process.uptime()` | Seconds since the process was created (on systems other than Windows and Linux, since the first call). |
+| `process.memoryUsage()`, `process.memoryUsage.rss()`, `process.cpuUsage(previous?)`, `process.resourceUsage()`, `process.title`, `process.execPath`, `process.argv0`, `process.emitWarning(...)` | See [process information](#process-information). |
 | `process.hrtime.bigint()`, `process.hrtime(previous?)` | Monotonic nanoseconds as a `bigint`, or `[seconds, nanoseconds]` (less those of `previous`). |
 | `process.stdout.write(chunk, encoding?, callback?)`, `process.stderr.write` | A string (UTF-8) or a `Buffer` or `Uint8Array`, written at once; returns `true`. The callback runs from a `process.nextTick` callback with `null`, as when Node.js's operating system takes the bytes synchronously (files, and pipes and terminals that are not full). |
 | `process.stdout.isTTY`, `columns`, `rows` (and `stderr`'s) | As Node.js: `isTTY` is `true` or `undefined`; `columns` and `rows` are the terminal's size. Where the output is not a terminal they are `undefined`, so read them with a fallback (`process.stdout.columns ?? 80`). |
@@ -420,7 +423,26 @@ Node.js's `process` global (from `@types/node`, or the compiler's own declaratio
 | `process.on(signal, listener)`, `once`, `off` and the other ways to listen | Of [signals](#signals). |
 | `process.getBuiltinModule(name)` | A literal name of a module above (`'node:fs'`, `'path'`, `'node:url'`, ...), called directly (`process.getBuiltinModule('node:path').join(a, b)`) or bound to a `const` whose functions are called; the module is resolved as an import of it is. Other names fail at conversion (Node.js would return the module). |
 
-On Windows the strings are the operating system's UTF-16 exactly; elsewhere they are decoded from UTF-8 with U+FFFD for malformed bytes, as Node.js decodes them. See [Async functions and promises](async.md#built-ins) for `process.nextTick`. Other members (`process.memoryUsage`, `process.emit`, `process.emitWarning`, ...) fail at conversion, and so do listeners of other events (`'SIGWINCH'` and the signals not [listed](#signals), `'warning'`, ...).
+On Windows the strings are the operating system's UTF-16 exactly; elsewhere they are decoded from UTF-8 with U+FFFD for malformed bytes, as Node.js decodes them. See [Async functions and promises](async.md#built-ins) for `process.nextTick`. Other members (`process.emit`, `process.kill`, `process.umask`, ...) fail at conversion, and so do listeners of other events (`'warning'`, the signals not [listed](#signals), ...).
+
+### Names taken off `process`
+
+A `const` may take members and streams off `process`, and each later use of the name is the member: `const { argv, env, exit } = process`, `const { stdin, stdout } = process`, `const input = process.stdin`, `const variables = process.env`. `const { PORT = '3000' } = process.env` and `const { columns = 80 } = process.stdout` read the values where the statement is, with their defaults; so does `const { exitCode, title } = process`. A name that is exported, used before its declaration or in a type (`typeof input`) leaves the declaration as written, which fails at conversion. The members are also named imports of `node:process`.
+
+### Process information
+
+The readings are the compiled program's own, as they are the Node.js process's under Node.js, so their values differ as two runs' do; some also differ in kind:
+
+| Member | In a compiled program |
+|---|---|
+| `memoryUsage()` | `rss` is the resident set (`memoryUsage.rss()` alone too). `heapUsed` is the bytes the program has allocated and not freed, at least 1, and `heapTotal` the most it has had allocated at once: V8's heap has no counterpart, so the numbers are not Node.js's (`heapUsed <= heapTotal` holds). `external` and `arrayBuffers` are 0: buffers count in `heapUsed`. |
+| `cpuUsage(previous?)` | `{ user, system }` in microseconds, checking `previous` as Node.js does; to the millisecond on Windows, as libuv counts them. |
+| `resourceUsage()` | libuv's fields. On Windows the counters it keeps are read, and `fsRead` and `fsWrite` are 0. |
+| `title` | What was last assigned, else `argv0` (Node.js starts with `node`, or on Windows the console window's title). Assigning it also sets the console window's title on Windows and the name of the running thread on Linux (15 bytes). |
+| `execPath`, `argv0` | The compiled executable's, not Node.js's. |
+| `emitWarning(message, type?, code?)`, `(message, { type, code, detail })`, `(error)` | Writes Node.js's line to standard error from a `process.nextTick` callback: `(node:PID) [code] type: message`, the detail, and once per process the hint to use `--trace-warnings`. `NODE_NO_WARNINGS=1` silences it. No `'warning'` event is emitted (listeners of it fail at conversion), and it is called as a statement. |
+
+The program that reads the heap declares a global allocator ([cap](https://docs.rs/cap)) counting its allocations, so a Rust program that includes such a module cannot declare another; other programs declare none. These members fail at conversion with `--target browser` (and the generated module does not compile for `wasm32`) where they read the operating system.
 
 ### Errors nothing else handles
 
@@ -447,11 +469,11 @@ A program that returns normally ends with `process.exitCode` in Node.js. Compile
 
 ### Signals
 
-`process.on('SIGINT', listener)`, `once`, `addListener`, `prependListener`, `prependOnceListener`, `off` and `removeListener` of `'SIGINT'`, `'SIGTERM'`, `'SIGHUP'`, `'SIGBREAK'`, `'SIGQUIT'` and `'SIGUSR2'`, named by a literal or by a value whose type is a union of them (`for (const signal of ['SIGINT', 'SIGTERM'] as const)`), as statements. The listener takes the signal's name and Node.js's number for it (`'SIGINT', 2`), the name, or nothing; it is sync or async (an async listener's promise is ignored, so its rejection is unhandled).
+`process.on('SIGINT', listener)`, `once`, `addListener`, `prependListener`, `prependOnceListener`, `off` and `removeListener` of `'SIGINT'`, `'SIGTERM'`, `'SIGHUP'`, `'SIGBREAK'`, `'SIGQUIT'`, `'SIGUSR1'`, `'SIGUSR2'`, `'SIGWINCH'`, `'SIGPIPE'`, `'SIGABRT'`, `'SIGALRM'`, `'SIGCHLD'`, `'SIGCONT'`, `'SIGTSTP'`, `'SIGTTIN'` and `'SIGTTOU'`, named by a literal or by a value whose type is a union of them (`for (const signal of ['SIGINT', 'SIGTERM'] as const)`), as statements. The listener takes the signal's name and Node.js's number for it (`'SIGINT', 2`), the name, or nothing; it is sync or async (an async listener's promise is ignored, so its rejection is unhandled).
 
-As in Node.js, a listener takes the place of the signal's default action, does not keep the program running (a shutdown listener beside a timer or a pending promise runs; a program with only listeners ends), and runs from the event loop, so a signal that arrives while the program is busy waits. When every listener of a signal is removed, or a `once` listener has run, the next one ends the process as it would without any: by the signal on Linux and macOS, with status `0xC000013A` on Windows.
+As in Node.js, a listener takes the place of the signal's default action (a `SIGUSR1` listener also keeps Node.js's debugger from starting; compiled programs have none, and `SIGUSR1` without a listener ends them), does not keep the program running (a shutdown listener beside a timer or a pending promise runs; a program with only listeners ends), and runs from the event loop, so a signal that arrives while the program is busy waits. When every listener of a signal is removed, or a `once` listener has run, the next one ends the process as it would without any: by the signal on Linux and macOS, with status `0xC000013A` on Windows.
 
-On Linux and macOS these are the operating system's signals ([signal-hook](https://docs.rs/signal-hook)). Windows has none, and as in Node.js (libuv) Ctrl+C is `SIGINT`, Ctrl+Break is `SIGBREAK` and closing the console window is `SIGHUP` (Windows ends the process a few seconds later). `SIGTERM`, `SIGQUIT` and `SIGUSR2` never arrive there, and `taskkill` or `process.kill` end a process without running listeners, in Node.js too. The console events come through [tokio](https://docs.rs/tokio)'s handlers.
+On Linux and macOS these are the operating system's signals ([signal-hook](https://docs.rs/signal-hook)). Windows has none, and as in Node.js (libuv) Ctrl+C is `SIGINT`, Ctrl+Break is `SIGBREAK` and closing the console window is `SIGHUP` (Windows ends the process a few seconds later). A new size of the console window is `SIGWINCH` (looked for every 100 milliseconds). The other signals never arrive there, and `taskkill` or `process.kill` end a process without running listeners, in Node.js too. The console events come through [tokio](https://docs.rs/tokio)'s handlers.
 
 In a module a Rust program calls, listeners are kept while the export's event loop runs; a signal that arrives after it has ended, with listeners still registered, is ignored (Node.js would have exited). Signal listeners fail at conversion with `--target browser`, and the generated module does not compile for `wasm32`.
 
@@ -459,11 +481,15 @@ In a module a Rust program calls, listeners are kept while the export's event lo
 
 `process.stdin` is a `Readable` of the same runtime as [`node:stream`](#node-js-streams-nodestream) (`src/node-streams-stdin.ts`), reading descriptor 0 a chunk at a time, up to 65,536 bytes, on its own thread. It takes `for await`, `on`, `once` and `addListener` of `'data'`, `'readable'`, `'end'`, `'pause'`, `'resume'` and `'error'`, `read`, `pause`, `resume`, `isPaused`, `pipe`, `unpipe`, `destroy`, `readable`, `readableEnded`, `readableFlowing`, `readableLength`, `destroyed`, `pipeline`, `events.once(process.stdin, 'end')` and [`readline`](#node-js-readline-nodereadline). As in Node.js, it keeps the program running while it is being read: until the input ends, or the stream is paused or destroyed (a `for await` loop left early destroys it). Listening only for `'end'` reads nothing.
 
-Its chunks are `Buffer`s. `process.stdin.setEncoding('utf8')` makes them strings; it decides the type of every chunk in the program, so it is called on `process.stdin` itself, at the module's top level (before any top-level `await`) or before each use in the same block. Other encodings fail at conversion.
+Modules of one program share the stream, and one runtime module (`__tsr_node_streams`) holds it.
+
+Its chunks are `Buffer`s. `process.stdin.setEncoding('utf8')` makes them strings; it decides the type of every chunk in the program, so it is called on `process.stdin` itself, at the module's top level (before any top-level `await`) or before each use in the same block, and by every module that uses `process.stdin` if by any. Other encodings fail at conversion.
 
 As a module of a Rust program, the input is the Rust program's. `process.stdin` fails at conversion with `--target browser`, and the generated module does not compile for `wasm32`.
 
-Fails at conversion: `setRawMode` and the other terminal members, the `'close'` event, `fd`, and programs that `@types/node` types in a way the compiler's declarations do not (as for [`node:stream`](#node-js-streams-nodestream)). `readFileSync(0)` is not compiled.
+To read the input whole, `readFileSync(0, 'utf8')` needs no stream (see [`node:fs`](#node-js-file-system-node-fs-and-node-fs-promises)); `process.stdin.fd` is 0. A promise may be resolved by a listener without naming its type (`new Promise(resolve => process.stdin.on('end', resolve))`, and `rl.on('close', resolve)`).
+
+Fails at conversion: `setRawMode`, `'keypress'` events and the other terminal members, the `'close'` event, a module loaded by `import()` that uses the stream, and programs that `@types/node` types in a way the compiler's declarations do not (as for [`node:stream`](#node-js-streams-nodestream)).
 
 ## `structuredClone`
 
@@ -666,7 +692,7 @@ The promise forms are `util.promisify(inflate)`, `util.promisify(gzip)` and the 
   - Node.js calls the callbacks of `pipeline`, `finished` and `close` with `undefined`, not `null`, when nothing failed (the callbacks of `write` and `end` get `null`). The declarations say so (`(error: Error | undefined) => void`); a callback whose parameter cannot be `undefined`, such as `(error: Error | null) => ...` (the type `@types/node` gives it), fails at conversion.
   - Output chunks are Node.js's: each pass of the handle fills at most one 16 KiB chunk. Each pass completes in a [host task](#async-operations-and-the-event-loop), as Node.js's thread pool completes it; a pass started from a host task completes in the next turn of the event loop, after the immediates. Errors in the data destroy the stream with zlib's error (`incorrect header check`, `Z_DATA_ERROR`, ...) or the Brotli decoder's, as Node.js does.
   - These streams mix with the streams the program builds (see [`node:stream`](#node-js-streams-nodestream)): `pipe`, `pipeline` and `finished` take both.
-  Fails at conversion: other members (`read`, `setEncoding`, `flush`, `params`, `reset`, `removeListener`, `off`, `emit`, `cork`, ...), other events (`'readable'`, `'pipe'`, `'unpipe'`), encodings, options of `pipeline` and `finished`, streams used in more than one module, and a stream method read as a value. In a program with immediates, the order between a pass and an immediate is the one Node.js shows when its thread pool finishes the pass at once; in Node.js a pass that takes long can arrive later.
+  Fails at conversion: other members (`read`, `setEncoding`, `flush`, `params`, `reset`, `removeListener`, `off`, `emit`, `cork`, ...), other events (`'readable'`, `'pipe'`, `'unpipe'`), encodings, options of `pipeline` and `finished`, and a stream method read as a value. In a program with immediates, the order between a pass and an immediate is the one Node.js shows when its thread pool finishes the pass at once; in Node.js a pass that takes long can arrive later.
 
 ## Node.js streams: `node:stream`
 
@@ -686,7 +712,7 @@ The chunk type is the class's type argument: `Readable<T>`, `Writable<T>`, `Dupl
 - `for await` over a readable stream (also a `Transform`, `PassThrough`, a zlib stream or a `Duplex`), and its `[Symbol.asyncIterator]()`, as Node.js's iterator: it reads with `read()` on `'readable'`, throws the stream's error, and leaving the loop early destroys the stream (with an `AbortError` when it had not finished).
 - Piping an object stream of strings into a byte stream (`Readable.from(lines).pipe(createGzip())`, `pipeline`), which writes each string as UTF-8, and a byte stream into another byte stream. Other differences of chunk types fail at conversion.
 
-These must hold, or the program fails at conversion: the callback of `write` is a function written in the call (Node.js counts the writes that share one callback function together); a hook's callback is called, not kept; an object-mode `_write` or `_transform` leaves its encoding parameter unused (Node.js passes what the program wrote, which compiled streams do not keep); a `Uint8Array` chunk is made where it is written (`new Uint8Array(...)`, `slice`, `TextEncoder.encode`), since Node.js keeps a view of its memory and compiled streams copy it; a class with a construct hook calls nothing else in its constructor or field initializers; a class extends a stream class directly; and the streams live in one module. A hook that throws something other than an `Error` stops the program.
+These must hold, or the program fails at conversion: the callback of `write` is a function written in the call (Node.js counts the writes that share one callback function together); a hook's callback is called, not kept; an object-mode `_write` or `_transform` leaves its encoding parameter unused (Node.js passes what the program wrote, which compiled streams do not keep); a `Uint8Array` chunk is made where it is written (`new Uint8Array(...)`, `slice`, `TextEncoder.encode`), since Node.js keeps a view of its memory and compiled streams copy it; a class with a construct hook calls nothing else in its constructor or field initializers; and a class extends a stream class directly. Streams used in several modules share one runtime module; a module a program loads with `import()` cannot use them. A hook that throws something other than an `Error` stops the program.
 
 Fails at conversion: `Readable.from` of other iterables (a value typed `Iterable<T>`, a class with an iterator method), of promises or of `null`, `Duplex.from`, `setEncoding` and the `encoding` option, `writev`, `decodeStrings: false`, `signal`, `removeListener`, `off` and `emit`, the `'pipe'` and `'unpipe'` events, `compose`, `Readable.toWeb` and the other web stream adapters, `instanceof` of the classes, using `process.stdout` as a stream other than as a destination (its events, `write` through a `Writable` type), and programs that must be typed by `@types/node`, which gives chunks the type `any`: in a project that has `@types/node`, a program importing node:stream is checked with the compiler's own declarations (which give the chunk type) when they accept it, and with `@types/node` only when it uses something they do not declare.
 
