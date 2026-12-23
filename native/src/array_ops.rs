@@ -117,6 +117,17 @@ mod __tsr_array_ops {
             .any(|item| *item == needle || same_nan(item, &needle))
     }
 
+    /// `index_of` (or, from a test against -1, `includes`) of items compared by `same`.
+    pub(super) fn index_same<T>(items: &[T], start: f64, last: bool, same: impl Fn(&T) -> bool) -> f64 {
+        let bound = search_bound(items.len(), start, last);
+        let found = if last {
+            items[..bound].iter().rposition(&same)
+        } else {
+            items[bound..].iter().position(&same).map(|i| i + bound)
+        };
+        found.map_or(-1.0, |index| index as f64)
+    }
+
     pub(super) fn index_of<T: PartialEq<N>, N>(items: &[T], needle: N, start: f64, last: bool) -> f64 {
         let bound = search_bound(items.len(), start, last);
         let found = if last {

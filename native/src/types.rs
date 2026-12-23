@@ -1118,7 +1118,7 @@ impl Scalar {
             || self.is_value_key()
             || matches!(
                 self.def(),
-                Def::Symbol | Def::Class(_) | Def::Date | Def::Func(..)
+                Def::Symbol | Def::Class(_) | Def::Date | Def::Func(..) | Def::Error
             )
     }
 

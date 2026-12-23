@@ -60,6 +60,7 @@ import { createKeyedUpdates } from './keyed-updates.mjs';
 import { readsBack as readsBackAssigned } from './reads-back.mjs';
 import { unionShape } from './json-shapes.mjs';
 import { collectionKeyType } from './collection-keys.mjs';
+import { createIdentityRequests } from './identity-keys.mjs';
 import { recordCycle } from './json-records.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
@@ -270,8 +271,8 @@ const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string, boolean or symbol keys.
 // Objects (`class<Root>`: class instances and the objects standing for classes) are keys by
 // identity.
-const mapOf = type => /^map<(f64|bool|text|symbol|module|date|union<[\w;]+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
-const setOf = type => /^set<(f64|bool|text|symbol|module|date|union<[\w;]+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
+const mapOf = type => /^map<(f64|bool|text|symbol|module|date|error|union<[\w;]+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
+const setOf = type => /^set<(f64|bool|text|symbol|module|date|error|union<[\w;]+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
 // A module namespace value (its module's number) compares by identity, as a key must.
 const collectionKeys = new Set(['f64', 'bool', 'text', 'symbol', 'module', 'date']);
 // A union of numbers, strings and booleans, or one of them or such a union that may be
@@ -282,7 +283,8 @@ const isValueKey = key => {
   const defined = definedOf(key) ?? nullishOf(key);
   return union(key) || Boolean(defined) && (primitive(definedOf(defined) ?? defined) || union(definedOf(defined) ?? defined));
 };
-const isCollectionKey = key => collectionKeys.has(key) || isValueKey(key) || /^class<[\w$]+>$/u.test(key ?? '') || Boolean(funcOf(key));
+const isCollectionKey = key => collectionKeys.has(key) || isValueKey(key) || /^class<[\w$]+>$/u.test(key ?? '') || Boolean(funcOf(key))
+  || key === 'error';
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
 // The weak collections and references, by their compiler type's name.
@@ -739,6 +741,8 @@ export function analyzeSource(source, program, project, options = {}) {
 
 function lowerToFixpoint(source, program, project, options) {
   const shared = new Map();
+  // Record types compared by identity (see src/identity-keys.mjs).
+  const identities = new Set();
   const reasonBindings = new Set();
   const indexedViews = new Set();
   // A JavaScript package may throw data without a corresponding local throw.
@@ -772,9 +776,10 @@ function lowerToFixpoint(source, program, project, options) {
     return error;
   };
   for (;;) {
+    const wanted = new Set();
     try {
-      return analyzeSharing(source, program, project, { ...options, hiddenFields }, new Set(shared.keys()), reasonBindings, dataReasons, indexedViews,
-        instanceReasons, primitiveReasons, viewKinds);
+      return analyzeSharing(source, program, project, { ...options, hiddenFields, identityRequest: { known: identities, wanted } },
+        new Set(shared.keys()), reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds);
     } catch (error) {
       const views = error?.viewKinds?.filter(kind => !viewKinds.has(kind));
       if (views?.length) {
@@ -808,6 +813,18 @@ function lowerToFixpoint(source, program, project, options) {
       }
       const kind = error?.shareKind;
       if (!kind || shared.has(kind) || shared.size >= MAX_SHARED_KINDS) {
+        // Something was compared by identity that has none yet: before giving up, lower it
+        // again with identity. (Only then, so that no program is lowered another way that could
+        // be lowered without.)
+        const fresh = [...wanted].filter(item => !identities.has(item) && !shared.has(item));
+        if (fresh.length && identities.size + shared.size < MAX_SHARED_KINDS) {
+          if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`identity for ${fresh.length}: ${error.message}`);
+          for (const item of fresh) {
+            if (typeof item === 'string') shared.set(item, error.message);
+            else identities.add(item);
+          }
+          continue;
+        }
         // Sharing typed arrays is a part of JavaScript's model of them; views are all of it.
         const fallback = [...error?.viewFallback ?? [], ...shared.keys(), ...kind ? [kind] : []]
           .filter(kind => /^typed<\w+>$/u.test(kind) && !viewKinds.has(kind));
@@ -970,7 +987,7 @@ function rememberTypes(checker, stale) {
   return remembering;
 }
 
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), runtimeLoad = false, state: loadState } = {},
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), runtimeLoad = false, state: loadState, identityRequest } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // A primitive (or undefined) thrown or rejected with in this lowering, and whether a claimed
   // Error read was lowered as a plain string before one was (see `claimedErrorRead`).
@@ -1774,6 +1791,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const name = recordOf(definedOf(type) ?? type);
     return name && sharedRecords.has(name) ? name : undefined;
   };
+  const identityRequests = createIdentityRequests({ ...identityRequest, recordOf, definedOf, nullishOf, shareableKind,
+    isShared: name => sharedRecords.has(name), isValue: name => tupleRecords.has(name) || unionRecordNames.has(name),
+    recordsByType, substituted, safeValueType,
+    share: name => {
+      shareRecord(name, undefined, { mutated: false });
+      identityRecords.add(name);
+    } });
   // Fresh module symbols have declaration identity. Registry symbols share a key across
   // scopes and modules even when TypeScript gives each declaration its own unique type.
   const symbolFields = new Map();
@@ -3017,7 +3041,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const [keyType, valueTypeArgument] = checker.getTypeArguments(type);
       const key = keyType && toFunc(valueType(keyType));
       // A record used as a key is an object with identity (see findSharedRecords).
-      if (!isCollectionKey(key) && !(recordOf(key) && sharedRecords.has(recordOf(key)))) return undefined;
+      if (!isCollectionKey(key) && !(recordOf(key) && sharedRecords.has(recordOf(key)))) {
+        identityRequests.want(key, keyType);
+        return undefined;
+      }
       if (type.symbol.name.endsWith('Set')) return `set<${key}>`;
       const value = valueTypeArgument && toFunc(ownedType(valueTypeArgument));
       return value && value !== 'bytes' && value !== 'dataview' && !hasFn(value) ? `map<${key},${value}>` : undefined;
@@ -6037,6 +6064,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
     }
   }
+  identityRequests.apply();
   resolveClasses();
 
   // Module-level bindings that function code changes. JavaScript module state is one shared
@@ -10348,6 +10376,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
       }
       if (strictEquality.has(operator)) {
+        // Two objects written as records compare by identity, which they need to have.
+        const compared = [[left, node.left], [right, node.right]]
+          .filter(([side]) => recordOf(definedOf(side.type) ?? nullishOf(side.type) ?? side.type));
+        if (compared.length === 2 && compared.some(([side]) => identityRequests.needed(side.type))) {
+          for (const [side, operand] of compared) identityRequests.want(side.type, checker.getTypeAtLocation(operand));
+          fail(node, 'objects are compared by identity, which these records do not have');
+        }
         if ([left.type, right.type].includes('dataview')) views.unsupported(node, ['view'], 'DataView identity is not supported');
         for (const kind of ['weakkey', 'module']) {
           if (![left.type, right.type].some(type => (definedOf(type) ?? type) === kind)) continue;
@@ -16143,11 +16178,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         ?? (element === 'optionalnumber' ? 'f64' : element === 'optionaltext' ? 'text' : undefined));
       // (A union of numbers, strings and booleans compares the member held and its value.)
       const mixed = unionOf(held ?? element ?? '')?.every(member => ['f64', 'text', 'bool'].includes(member));
-      if (!collectionKeys.has(held ?? element) && !mixed && element !== 'bigint' && !funcOf(element)) {
-        fail(node, name + ' searches arrays of numbers, strings, booleans, bigints, symbols or functions');
+      // Objects are found by identity: records need it, and arrays and other collections are
+      // shared. (An `Error` in an `(Error | undefined)[]` has no comparison that way yet.)
+      const object = held ?? element;
+      const handle = Boolean(classOf(object) || sharedRecordOf(object)) || element === 'error';
+      if (!handle && identityRequests.needed(object)) {
+        identityRequests.want(object, checker.getIndexTypeOfType(checker.getNonNullableType(checker.getTypeAtLocation(target.expression)), ts.IndexKind.Number));
+        fail(node, name + ' of an array of objects compares them by identity, which these records do not have');
+      }
+      if (!handle && !collectionKeys.has(object) && !mixed && element !== 'bigint' && !funcOf(element)) {
+        const kind = shareableKind(object);
+        if (kind && !numericTyped(kind)) failShared(node, kind, name + ' of an array of arrays, dictionaries, Maps or Sets compares them by identity');
+        fail(node, name + ' searches arrays of numbers, strings, booleans, bigints, symbols, functions or objects');
       }
       let needle = expression(node.arguments[0], locals);
-      if ((held || mixed) && needle.type !== element) needle = { type: element, ir: coerce(needle, element, node.arguments[0]) };
+      if ((held || mixed || classOf(object) || element === 'error') && needle.type !== element) {
+        needle = { type: element, ir: coerce(needle, element, node.arguments[0]) };
+      }
       if (funcOf(element)) {
         // A function is found by its identity, as `===` compares it.
         functionComparisons.push(node);

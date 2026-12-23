@@ -1132,7 +1132,8 @@ impl<'m> Emitter<'m> {
         if keyed_functions {
             emitter.output.borrow_mut().push_str(FUNC_KEY);
         }
-        let value_keys = keys::value_keys(&emitter.output.borrow());
+        let error_root = emitter.error_root();
+        let value_keys = keys::value_keys(&emitter.output.borrow(), error_root.as_deref());
         emitter.output.borrow_mut().push_str(&value_keys);
         let uncaught_conflict = emitter.uses_global_name("__tsr_uncaught");
         let dict_helper = emitter.dict_helper;
@@ -9372,6 +9373,20 @@ impl<'m> Emitter<'m> {
                         };
                         (value, same_nan)
                     }
+                    // Objects and Dates are found by identity.
+                    _ if element.is_class() || element == Scalar::date() => (
+                        self.owned_value(needle, scope)?
+                            .expect(element, "search value")?,
+                        "|_, _| false".to_owned(),
+                    ),
+                    // An `Error` is found by identity too, which its `PartialEq` (name,
+                    // message and thrown object) is not.
+                    _ if element == Scalar::error() => {
+                        let value = self
+                            .owned_value(needle, scope)?
+                            .expect(element, "search value")?;
+                        return self.search_errors(op, input, value, start.as_deref(), scope);
+                    }
                     // `(number | string)[]`: the member held and its value, `NaN` found by
                     // `includes`.
                     _ if primitive_union(element) => (
@@ -13287,6 +13302,24 @@ pub mod __tsr_error {
                 Some(Primitive::Function(_)) => "function",
                 Some(Primitive::Null | Primitive::Object(_)) | None => "object",
             }.encode_utf16().collect()
+        }
+
+        /// The error as a `Map` key: the same for two errors that `same_reason` finds equal.
+        pub fn key_slot(&self) -> (u8, u64, ::std::vec::Vec<u16>) {
+            let none = ::std::vec::Vec::new();
+            match self.reason() {
+                None if self.object_address() != 0 => (0, self.object_address() as u64, none),
+                None => (1, ::std::sync::Arc::as_ptr(&self.identity) as usize as u64, none),
+                Some(Primitive::BigInt) => (2, 0, self.message.clone()),
+                Some(Primitive::String) => (3, 0, self.message.clone()),
+                Some(Primitive::Number(n)) => (4, if n.is_nan() { f64::NAN.to_bits() } else if *n == 0.0 { 0 } else { n.to_bits() }, none),
+                Some(Primitive::Boolean(value)) => (5, u64::from(*value), none),
+                Some(Primitive::Null) => (6, 0, none),
+                Some(Primitive::Undefined) => (7, 0, none),
+                Some(Primitive::Symbol(id)) => (8, *id, none),
+                Some(Primitive::Object(address)) => (9, *address as u64, none),
+                Some(Primitive::Function(identity)) => (10, *identity as u64, none),
+            }
         }
 
         pub fn same_reason(&self, other: &Self) -> bool {
