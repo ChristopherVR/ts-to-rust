@@ -759,81 +759,21 @@ test('random changes of arrays with holes in fields, module data, locals and par
 test('arrays with holes outside the exact forms fail at conversion', async t => {
   const holey = 'const a: number[] = []; a[a.length + 1] = 2;';
   await rejects(t, [
-    ['passed to an entry-point function', `export function f(x: number[]): string { return x.join(); }\nexport function g(): string { ${holey} return f(a); }`,
-      /an array that may have holes \(a write past the end\) cannot be passed here: an entry-point function cannot take or return an array with holes/u],
-    ['returned by an entry-point function', `export function g(): number[] { ${holey} return a; }`, /cannot be returned here: an entry-point function/u],
-    ['returned by the function it is passed to and read directly', `function f(x: number[]): number[] { return x; }\nexport function g(): string { ${holey} return f(a).join(); }`,
-      /the result of f may have holes: it can only initialize/u],
-    ['returned by the function it is passed to while still used', `function f(x: number[]): number[] { return x; }\nexport function g(): string { ${holey} const b = f(a); return b.join() + a.length; }`,
-      /f returns its parameter x, which may hold holes, as a copy: pass a new array or a local of the calling function used no more/u],
-    ['returned by a function that changes it while still used', `function f(x: number[]): number[] { x[0] = 1; return x; }\nexport function g(): string { ${holey} const b = f(a); return b.join() + a.length; }`,
-      /f returns its parameter x, which may hold holes, as a copy/u],
     ['returned when it stores undefined alongside holes', 'function f(x: (number | undefined)[]): (number | undefined)[] { return x; }\nexport function g(): string { const a = [1, , undefined]; const b = f(a); return b.join(); }',
       /cannot be returned when it stores undefined alongside holes/u],
-    ['sorted as a value by the function it is passed to', `function f(x: number[]): string { return x.sort().join(); }\nexport function g(): string { ${holey} return f(a) + a.join(); }`,
-      /can be sorted only as a statement in a function it is passed to/u],
-    ['passed to a function used as a value', `function f(x: number[]): string { return x.join(); }\nexport function g(): string { ${holey} const h = f; return f(a) + h([1]); }`,
-      /f takes or returns an array that may have holes, so it must be called directly/u],
-    ['passed to a generic function', `function f<T>(x: T[]): number { return x.length; }\nexport function g(): string { ${holey} return String(f(a)); }`,
-      /a generic, async or generator function cannot take or return an array with holes/u],
-    ['stored in a field', `class K { xs: number[] = []; }\nexport function g(): string { ${holey} const k = new K(); k.xs = a; return k.xs.join(); }`,
-      /it cannot be stored or captured by value/u],
-    ['a function result read directly', `function f(): number[] { ${holey} return a; }\nexport function g(): string { return f().join(); }`,
-      /the result of f may have holes: it can only initialize a const or let local of a function/u],
-    ['a function result held in module data', `function f(): number[] { ${holey} return a; }\nconst top = f();\nexport function g(): string { return top.join(); }`,
-      /the result of f may have holes: it can only initialize/u],
-    ['compound exponentiation', `export function g(): string { ${holey} a[1]! **= 2; return a.join(); }`, /other than \*\*=/u],
     ['element increment as a value', `export function g(): string { ${holey} const x = a[1]!++; return a.join() + x; }`, /element increments only as statements/u],
-    ['stored null', 'export function g(): string { const a: (number | null)[] = [1, null]; a[3] = 2; return a.join(); }', /needs an array of defined elements/u],
     ['find taking an array that stores both', 'export function g(): string { const a = [1, , 2]; a.push(undefined); return String(a.find((x, i, all) => all.length > i)); }',
       /find of an array that stores both holes and undefined cannot take the array as an argument/u],
-    ['find over defined elements', `export function g(): string { ${holey} return String(a.find((x) => x > 1)); }`,
-      /find visits the holes of an array as undefined/u],
     ['sorted as a value kept while the array still changes', 'export function g(): string { const a = [3, , 1]; const b = a.sort(); a.push(1); return b.join() + a.length; }', /can be sorted as a value only to read the result at once/u],
     ['sorted as a value kept while the result changes', 'export function g(): string { const a = [3, , 1]; const b = a.sort(); b.push(1); return b.join() + a.length; }', /can be sorted as a value only to read the result at once/u],
     ['sorted as a value kept in a loop', 'export function g(): string { const a = [3, , 1]; let s = \'\'; for (let i = 0; i < 2; i++) { const b = a.sort(); s += b.join(); } return s; }', /can be sorted as a value only/u],
     ['reversed as a value iterated by a loop that changes it', 'export function g(): string { const a = [3, , 1]; let s = \'\'; for (const x of a.reverse()) { s += String(x); a.push(1); } return s; }', /can be reversed as a value only to read the result at once/u],
-    ['stored null in a field', 'class K { xs: (number | null)[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = null; } }\nexport function g(): string { const k = new K(); k.put(3); return k.xs.join(); }',
-      /a field that may have holes \(a write at an index that may be past the end\) needs an array of defined elements/u],
-    ['a field aliased', 'class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }\nexport function g(): string { const k = new K(); k.put(3); const c = k.xs; return c.join(); }',
-      /a field that may have holes \(a write at an index that may be past the end\) can only be indexed, measured, iterated/u],
-    ['a field passed to a function', 'class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }\nfunction f(a: number[]): string { return a.join(); }\nexport function g(): string { const k = new K(); k.put(3); return f(k.xs); }',
-      /it cannot be stored, passed or returned/u],
-    ['a field returned', 'class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } all(): number[] { return this.xs; } }\nexport function g(): string { const k = new K(); k.put(3); return k.all().join(); }',
-      /it cannot be stored, passed or returned/u],
-    ['a field destructured', 'class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }\nexport function g(): string { const k = new K(); k.put(3); const { xs } = k; return xs.join(); }',
-      /it cannot be stored, passed or returned/u],
-    ['a field read through optional chaining', 'class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }\nexport function g(): string { const k: K | undefined = new K(); k.put(3); return String(k?.xs.length); }',
-      /can only be read and changed through its property/u],
-    ['a field sorted as a value', 'class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }\nexport function g(): string { const k = new K(); k.put(3); return k.xs.sort().join(); }',
-      /can be sorted only as a statement/u],
-    ['a field spliced', 'class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }\nexport function g(): string { const k = new K(); k.put(3); k.xs.splice(0, 1); return k.xs.join(); }',
-      /cannot use splice/u],
-    ['a field given a spread', 'class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } fill(ys: number[]): void { this.xs = [...ys]; } }\nexport function g(): string { const k = new K(); k.put(3); k.fill([1]); return k.xs.join(); }',
-      /can only be given an array literal \(without spreads\) or new Array\(n\)/u],
-    ['module data copied', 'const M: number[] = [];\nfunction put(i: number): void { if (Number.isInteger(i) && i >= 0) M[i] = 1; }\nexport function g(): string { put(2); const c = M; return c.join(); }',
-      /module data that may have holes \(a write at an index that may be past the end\) can only be indexed/u],
     ['assigned again', 'export function g(): string { let a = [3, , 1]; a = [1]; return a.join(); }', /cannot be assigned again/u],
-    ['spread into a dense array', `export function g(): string { ${holey} const b: number[] = [...a]; return b.join(); }`, /unsupported/u],
   ]);
 });
 
 // A write that always goes past the end of an array that cannot hold holes fails at conversion
 // (it would otherwise panic where JavaScript leaves holes).
-test('writes past the end of arrays that cannot hold holes fail at conversion', async t => {
-  const message = /a write past the end of an array would leave holes, and this array cannot hold them/u;
-  await rejects(t, [
-    ['a parameter given module data', 'const M = [1];\nfunction f(a: number[]): void { a[a.length + 2] = 1; }\nexport function g(): string { f(M); return M.join(); }',
-      /f may leave holes in the array it changes \(its parameter a\), so it needs a const or let local that can hold them/u],
-    ['a parameter of a function used as a value', 'function f(a: number[]): void { a[a.length + 2] = 1; }\nexport function g(): string { const h = f; const a = [1]; h(a); return a.join(); }',
-      /f takes or returns an array that may have holes, so it must be called directly/u],
-    ['module data made another way', 'const M: number[] = new Array<number>(1).fill(0);\nexport function g(): string { M[M.length + 1] = 1; return M.join(); }', message],
-    ['a length increment of a parameter given a field', 'class K { xs: string[] = []; }\nfunction f(a: string[]): void { a.length++; }\nexport function g(): string { const k = new K(); f(k.xs); return k.xs.join(); }',
-      /f may leave holes in the array it changes/u],
-    ['a length growth of a call result', 'function h(): number[] { return [1]; }\nexport function g(): string { const a = h(); a.length += 2; return a.join(); }', message],
-  ]);
-});
-
 // Element writes the program shows land inside the array or at its end keep the dense array.
 const INSIDE = `
 const TABLE = [0, 0, 0];
@@ -897,9 +837,6 @@ test('element writes shown to stay inside the array keep it dense, and other wri
 test('writes that may land past the end of arrays that cannot hold holes fail at conversion', async t => {
   const message = /an element write whose index may be past the end of the array is unsupported/u;
   await rejects(t, [
-    ['a field made another way', 'class K { xs?: number[] = []; put(i: number): void { if (this.xs && Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }\nexport function g(): string { const k = new K(); k.put(3); return String(k.xs?.join()); }', message],
-    ['a guarded write after a pop', 'export function g(a: number[]): string { for (let i = 0; i < a.length; i++) { a.pop(); a[i] = 1; } return a.join(); }', message],
-    ['a fraction', 'export function g(a: number[]): string { const i = a.length / 2; if (i < a.length) a[i] = 1; return a.join(); }', message],
     ['a value read from another collection', 'export function g(rows: number[][]): string { const row = rows[0]; if (row) row[2] = 1; return rows.join(); }', message],
     ['a length that may grow a value read from another collection', 'export function g(rows: number[][], n: number): string { const row = rows[0]; if (row) row.length = n; return rows.join(); }',
       /a length change that may grow the array or set an invalid length is unsupported/u],
@@ -1047,20 +984,8 @@ test('a pop in the test around a write undoes the length counted before it', asy
 
 test('writes from the end, remainders and decrements not shown in bounds fail at conversion', async t => {
   const message = /an element write whose index may be past the end of the array is unsupported/u;
-  const length = /a length change that may grow the array or set an invalid length is unsupported/u;
   await rejects(t, [
-    ['from the end of an array that may be too short', 'export function g(a: number[]): string { if (a.length >= 1) a[a.length - 2] = 5; return a.join(); }', message],
-    ['from the end of an array that may be empty', 'export function g(a: number[]): string { a[a.length - 1] = 5; return a.join(); }', message],
-    ['from the end after a pop', 'export function g(a: number[]): string { if (a.length > 0) { a.pop(); a[a.length - 1] = 5; } return a.join(); }', message],
-    ['a remainder by the length of an array that may be empty', 'export function g(buf: number[]): string { for (let i = 0; i < 10; i++) buf[i % buf.length] = i; return buf.join(); }', message],
-    ['a remainder of a value that may be negative', 'export function g(buf: number[], i: number): string { if (buf.length > 0 && Number.isInteger(i)) buf[i % buf.length] = 1; return buf.join(); }', message],
-    ['a decrement of an array that may be empty', 'export function g(a: number[]): string { a.length--; return a.join(); }', length],
-    ['a subtraction larger than the length shown', 'export function g(a: number[]): string { if (a.length > 0) a.length -= 2; return a.join(); }', length],
-    ['a fraction a caller passes', 'function set(xs: number[], i: number): void { if (i < xs.length) xs[i] = 1; }\nexport function g(): string { const a = [1, 2, 3]; set(a, 1.5); return a.join(); }',
-      /needs an element write whose index is an integer from 0/u],
-    ['an index an exported function takes', 'export function set(xs: number[], i: number): void { if (i < xs.length) xs[i] = 1; }', message],
     ['a value that may be NaN past an early exit', 'export function g(a: number[], o: { length: number }): string { const i = o.length; if (i >= a.length || i < 0) return \'\'; a[i] = 1; return a.join(); }', message],
-    ['a row of a grid the loop reorders', 'export function g(grid: number[][]): string { for (let y = 0; y < grid.length; y++) for (let x = 0; x < grid[y]!.length; x++) { grid.reverse(); grid[y]![x] = 1; } return String(grid.length); }', message],
     ['a row replaced after the test', 'export function g(grid: number[][], y: number): string { if (Number.isInteger(y) && y >= 0 && y < grid.length && grid[y]!.length > 0) { grid[y] = []; grid[y]![grid[y]!.length - 1] = 1; } return String(grid.length); }', message],
   ]);
 });
@@ -1081,3 +1006,141 @@ export function moduleData(): string { return [set(1), set(-1), set(3)].join(' '
 `;
 
 test('element writes at any index match Node', t => compareStrings(t, ANY_INDEX, ['field', 'stored', 'negative', 'parameter', 'moduleData']));
+
+// Arrays with holes that are passed, returned, copied and stored where an array without holes was expected.
+const HANDED = `
+export function f(x: number[]): string { return x.join(); }
+export function g(): string { const a: number[] = []; a[a.length + 1] = 2; return f(a); }
+export function passedEntryPointFunction(): string { return [String(f([1, 2, 3])), String(f([])), String(f([7])), String(g())].join(' ; '); }
+export function returnedEntryPointFunctionG(): number[] { const a: number[] = []; a[a.length + 1] = 2; return a; }
+export function returnedEntryPointFunction(): string { return [String(returnedEntryPointFunctionG())].join(' ; '); }
+function returnedFunctionPassedAndReadDirectlyF(x: number[]): number[] { return x; }
+export function returnedFunctionPassedAndReadDirectlyG(): string { const a: number[] = []; a[a.length + 1] = 2; return returnedFunctionPassedAndReadDirectlyF(a).join(); }
+export function returnedFunctionPassedAndReadDirectly(): string { return [String(returnedFunctionPassedAndReadDirectlyG())].join(' ; '); }
+function returnedFunctionPassedWhileStillUsedF(x: number[]): number[] { return x; }
+export function returnedFunctionPassedWhileStillUsedG(): string { const a: number[] = []; a[a.length + 1] = 2; const b = returnedFunctionPassedWhileStillUsedF(a); return b.join() + a.length; }
+export function returnedFunctionPassedWhileStillUsed(): string { return [String(returnedFunctionPassedWhileStillUsedG())].join(' ; '); }
+function returnedFunctionChangesWhileStillUsedF(x: number[]): number[] { x[0] = 1; return x; }
+export function returnedFunctionChangesWhileStillUsedG(): string { const a: number[] = []; a[a.length + 1] = 2; const b = returnedFunctionChangesWhileStillUsedF(a); return b.join() + a.length; }
+export function returnedFunctionChangesWhileStillUsed(): string { return [String(returnedFunctionChangesWhileStillUsedG())].join(' ; '); }
+function sortedAsValueFunctionPassedF(x: number[]): string { return x.sort().join(); }
+export function sortedAsValueFunctionPassedG(): string { const a: number[] = []; a[a.length + 1] = 2; return sortedAsValueFunctionPassedF(a) + a.join(); }
+export function sortedAsValueFunctionPassed(): string { return [String(sortedAsValueFunctionPassedG())].join(' ; '); }
+function passedFunctionUsedAsValueF(x: number[]): string { return x.join(); }
+export function passedFunctionUsedAsValueG(): string { const a: number[] = []; a[a.length + 1] = 2; const h = passedFunctionUsedAsValueF; return passedFunctionUsedAsValueF(a) + h([1]); }
+export function passedFunctionUsedAsValue(): string { return [String(passedFunctionUsedAsValueG())].join(' ; '); }
+function passedGenericFunctionF<T>(x: T[]): number { return x.length; }
+export function passedGenericFunctionG(): string { const a: number[] = []; a[a.length + 1] = 2; return String(passedGenericFunctionF(a)); }
+export function passedGenericFunction(): string { return [String(passedGenericFunctionG())].join(' ; '); }
+class K { xs: number[] = []; }
+export function storedInFieldG(): string { const a: number[] = []; a[a.length + 1] = 2; const k = new K(); k.xs = a; return k.xs.join(); }
+export function storedInField(): string { return [String(storedInFieldG())].join(' ; '); }
+function functionResultReadDirectlyF(): number[] { const a: number[] = []; a[a.length + 1] = 2; return a; }
+export function functionResultReadDirectlyG(): string { return functionResultReadDirectlyF().join(); }
+export function functionResultReadDirectly(): string { return [String(functionResultReadDirectlyG())].join(' ; '); }
+function functionResultHeldInModuleDataF(): number[] { const a: number[] = []; a[a.length + 1] = 2; return a; }
+const top = functionResultHeldInModuleDataF();
+export function functionResultHeldInModuleDataG(): string { return top.join(); }
+export function functionResultHeldInModuleData(): string { return [String(functionResultHeldInModuleDataG())].join(' ; '); }
+export function compoundExponentiationG(): string { const a: number[] = []; a[a.length + 1] = 2; a[1]! **= 2; return a.join(); }
+export function compoundExponentiation(): string { return [String(compoundExponentiationG())].join(' ; '); }
+export function storedNullG(): string { const a: (number | null)[] = [1, null]; a[3] = 2; return a.join(); }
+export function storedNull(): string { return [String(storedNullG())].join(' ; '); }
+export function findOverDefinedElementsG(): string { const a: number[] = []; a[a.length + 1] = 2; return String(a.find((x) => x > 1)); }
+export function findOverDefinedElements(): string { return [String(findOverDefinedElementsG())].join(' ; '); }
+class StoredNullInFieldK { xs: (number | null)[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = null; } }
+export function storedNullInFieldG(): string { const k = new StoredNullInFieldK(); k.put(3); return k.xs.join(); }
+export function storedNullInField(): string { return [String(storedNullInFieldG())].join(' ; '); }
+export function run(): string { return [passedEntryPointFunction(), returnedEntryPointFunction(), returnedFunctionPassedAndReadDirectly(), returnedFunctionPassedWhileStillUsed(), returnedFunctionChangesWhileStillUsed(), sortedAsValueFunctionPassed(), passedFunctionUsedAsValue(), passedGenericFunction(), storedInField(), functionResultReadDirectly(), functionResultHeldInModuleData(), compoundExponentiation(), storedNull(), findOverDefinedElements(), storedNullInField()].join('\\n@@'); }
+`;
+const STORED = `
+class K { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }
+export function g(): string { const k = new K(); k.put(3); const c = k.xs; return c.join(); }
+export function fieldAliased(): string { return [String(g())].join(' ; '); }
+class FieldPassedFunctionK { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }
+function f(a: number[]): string { return a.join(); }
+export function fieldPassedFunctionG(): string { const k = new FieldPassedFunctionK(); k.put(3); return f(k.xs); }
+export function fieldPassedFunction(): string { return [String(fieldPassedFunctionG())].join(' ; '); }
+class FieldReturnedK { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } all(): number[] { return this.xs; } }
+export function fieldReturnedG(): string { const k = new FieldReturnedK(); k.put(3); return k.all().join(); }
+export function fieldReturned(): string { return [String(fieldReturnedG())].join(' ; '); }
+class FieldDestructuredK { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }
+export function fieldDestructuredG(): string { const k = new FieldDestructuredK(); k.put(3); const { xs } = k; return xs.join(); }
+export function fieldDestructured(): string { return [String(fieldDestructuredG())].join(' ; '); }
+class FieldReadThroughOptionalChainingK { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }
+export function fieldReadThroughOptionalChainingG(): string { const k: FieldReadThroughOptionalChainingK | undefined = new FieldReadThroughOptionalChainingK(); k.put(3); return String(k?.xs.length); }
+export function fieldReadThroughOptionalChaining(): string { return [String(fieldReadThroughOptionalChainingG())].join(' ; '); }
+class FieldSortedAsValueK { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }
+export function fieldSortedAsValueG(): string { const k = new FieldSortedAsValueK(); k.put(3); return k.xs.sort().join(); }
+export function fieldSortedAsValue(): string { return [String(fieldSortedAsValueG())].join(' ; '); }
+class FieldSplicedK { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }
+export function fieldSplicedG(): string { const k = new FieldSplicedK(); k.put(3); k.xs.splice(0, 1); return k.xs.join(); }
+export function fieldSpliced(): string { return [String(fieldSplicedG())].join(' ; '); }
+class FieldGivenSpreadK { xs: number[] = []; put(i: number): void { if (Number.isInteger(i) && i >= 0) this.xs[i] = 1; } fill(ys: number[]): void { this.xs = [...ys]; } }
+export function fieldGivenSpreadG(): string { const k = new FieldGivenSpreadK(); k.put(3); k.fill([1]); return k.xs.join(); }
+export function fieldGivenSpread(): string { return [String(fieldGivenSpreadG())].join(' ; '); }
+const M: number[] = [];
+function put(i: number): void { if (Number.isInteger(i) && i >= 0) M[i] = 1; }
+export function moduleDataCopiedG(): string { put(2); const c = M; return c.join(); }
+export function moduleDataCopied(): string { return [String(moduleDataCopiedG())].join(' ; '); }
+export function spreadIntoDenseArrayG(): string { const a: number[] = []; a[a.length + 1] = 2; const b: number[] = [...a]; return b.join(); }
+export function spreadIntoDenseArray(): string { return [String(spreadIntoDenseArrayG())].join(' ; '); }
+const ParameterGivenModuleDataM = [1];
+function parameterGivenModuleDataF(a: number[]): void { a[a.length + 2] = 1; }
+export function parameterGivenModuleDataG(): string { parameterGivenModuleDataF(ParameterGivenModuleDataM); return ParameterGivenModuleDataM.join(); }
+export function parameterGivenModuleData(): string { return [String(parameterGivenModuleDataG())].join(' ; '); }
+function parameterFunctionUsedAsValueF(a: number[]): void { a[a.length + 2] = 1; }
+export function parameterFunctionUsedAsValueG(): string { const h = parameterFunctionUsedAsValueF; const a = [1]; h(a); return a.join(); }
+export function parameterFunctionUsedAsValue(): string { return [String(parameterFunctionUsedAsValueG())].join(' ; '); }
+const ModuleDataMadeAnotherWayM: number[] = new Array<number>(1).fill(0);
+export function moduleDataMadeAnotherWayG(): string { ModuleDataMadeAnotherWayM[ModuleDataMadeAnotherWayM.length + 1] = 1; return ModuleDataMadeAnotherWayM.join(); }
+export function moduleDataMadeAnotherWay(): string { return [String(moduleDataMadeAnotherWayG())].join(' ; '); }
+class LengthIncrementParameterGivenFieldK { xs: string[] = []; }
+function lengthIncrementParameterGivenFieldF(a: string[]): void { a.length++; }
+export function lengthIncrementParameterGivenFieldG(): string { const k = new LengthIncrementParameterGivenFieldK(); lengthIncrementParameterGivenFieldF(k.xs); return k.xs.join(); }
+export function lengthIncrementParameterGivenField(): string { return [String(lengthIncrementParameterGivenFieldG())].join(' ; '); }
+function h(): number[] { return [1]; }
+export function lengthGrowthCallResultG(): string { const a = h(); a.length += 2; return a.join(); }
+export function lengthGrowthCallResult(): string { return [String(lengthGrowthCallResultG())].join(' ; '); }
+export function run(): string { return [fieldAliased(), fieldPassedFunction(), fieldReturned(), fieldDestructured(), fieldReadThroughOptionalChaining(), fieldSortedAsValue(), fieldSpliced(), fieldGivenSpread(), moduleDataCopied(), spreadIntoDenseArray(), parameterGivenModuleData(), parameterFunctionUsedAsValue(), moduleDataMadeAnotherWay(), lengthIncrementParameterGivenField(), lengthGrowthCallResult()].join('\\n@@'); }
+`;
+test('arrays with holes handed to other code match Node', t => compareStrings(t, HANDED, ['run']));
+test('arrays with holes stored and aliased match Node', t => compareStrings(t, STORED, ['run']));
+
+// Indexes computed from a length that may be too small, remainders and lengths callers pass.
+const UNSHOWN = `
+class K { xs?: number[] = []; put(i: number): void { if (this.xs && Number.isInteger(i) && i >= 0) this.xs[i] = 1; } }
+export function g(): string { const k = new K(); k.put(3); return String(k.xs?.join()); }
+export function fieldMadeAnotherWay(): string { return [String(g())].join(' ; '); }
+export function guardedWriteAfterPopG(a: number[]): string { for (let i = 0; i < a.length; i++) { a.pop(); a[i] = 1; } return a.join(); }
+export function guardedWriteAfterPop(): string { return [String(guardedWriteAfterPopG([1, 2, 3])), String(guardedWriteAfterPopG([])), String(guardedWriteAfterPopG([7]))].join(' ; '); }
+export function fractionG(a: number[]): string { const i = a.length / 2; if (i < a.length) a[i] = 1; return a.join(); }
+export function fraction(): string { return [String(fractionG([1, 2, 3])), String(fractionG([])), String(fractionG([7]))].join(' ; '); }
+export function fromEndArrayTooShortG(a: number[]): string { if (a.length >= 1) a[a.length - 2] = 5; return a.join(); }
+export function fromEndArrayTooShort(): string { return [String(fromEndArrayTooShortG([1, 2, 3])), String(fromEndArrayTooShortG([])), String(fromEndArrayTooShortG([7]))].join(' ; '); }
+export function fromEndArrayEmptyG(a: number[]): string { a[a.length - 1] = 5; return a.join(); }
+export function fromEndArrayEmpty(): string { return [String(fromEndArrayEmptyG([1, 2, 3])), String(fromEndArrayEmptyG([])), String(fromEndArrayEmptyG([7]))].join(' ; '); }
+export function fromEndAfterPopG(a: number[]): string { if (a.length > 0) { a.pop(); a[a.length - 1] = 5; } return a.join(); }
+export function fromEndAfterPop(): string { return [String(fromEndAfterPopG([1, 2, 3])), String(fromEndAfterPopG([])), String(fromEndAfterPopG([7]))].join(' ; '); }
+export function remainderLengthArrayEmptyG(buf: number[]): string { for (let i = 0; i < 10; i++) buf[i % buf.length] = i; return buf.join(); }
+export function remainderLengthArrayEmpty(): string { return [String(remainderLengthArrayEmptyG([1, 2, 3])), String(remainderLengthArrayEmptyG([])), String(remainderLengthArrayEmptyG([7]))].join(' ; '); }
+export function remainderValueNegativeG(buf: number[], i: number): string { if (buf.length > 0 && Number.isInteger(i)) buf[i % buf.length] = 1; return buf.join(); }
+export function remainderValueNegative(): string { return [String(remainderValueNegativeG([1, 2, 3], 0)), String(remainderValueNegativeG([1, 2, 3], 1)), String(remainderValueNegativeG([1, 2, 3], -1)), String(remainderValueNegativeG([1, 2, 3], 4)), String(remainderValueNegativeG([1, 2, 3], 0.5)), String(remainderValueNegativeG([], 0)), String(remainderValueNegativeG([], 1)), String(remainderValueNegativeG([], -1)), String(remainderValueNegativeG([], 4)), String(remainderValueNegativeG([], 0.5)), String(remainderValueNegativeG([7], 0)), String(remainderValueNegativeG([7], 1))].join(' ; '); }
+// array-holes: a decrement of an array that may be empty
+export function decrementArrayEmptyG(a: number[]): string { a.length--; return a.join(); }
+const attempt = (what: () => string): string => { try { return what(); } catch (e) { return (e as Error).name; } };
+export function decrementArrayEmpty(): string { return [attempt(() => decrementArrayEmptyG([1, 2, 3])), attempt(() => decrementArrayEmptyG([])), attempt(() => decrementArrayEmptyG([7]))].join(' ; '); }
+// array-holes: a subtraction larger than the length shown
+export function subtractionLargerThanLengthShownG(a: number[]): string { if (a.length > 0) a.length -= 2; return a.join(); }
+const subtractionLargerThanLengthShownAttempt = (what: () => string): string => { try { return what(); } catch (e) { return (e as Error).name; } };
+export function subtractionLargerThanLengthShown(): string { return [subtractionLargerThanLengthShownAttempt(() => subtractionLargerThanLengthShownG([1, 2, 3])), subtractionLargerThanLengthShownAttempt(() => subtractionLargerThanLengthShownG([])), subtractionLargerThanLengthShownAttempt(() => subtractionLargerThanLengthShownG([7]))].join(' ; '); }
+function set(xs: number[], i: number): void { if (i < xs.length) xs[i] = 1; }
+export function fractionCallerPassesG(): string { const a = [1, 2, 3]; set(a, 1.5); return a.join(); }
+export function fractionCallerPasses(): string { return [String(fractionCallerPassesG())].join(' ; '); }
+export function indexExportedFunctionTakesSet(xs: number[], i: number): void { if (i < xs.length) xs[i] = 1; }
+export function indexExportedFunctionTakes(): string { return [(() => { const z: number[] = [1, 2, 3]; indexExportedFunctionTakesSet(z, 0); return JSON.stringify(z) + z.length; })(), (() => { const z: number[] = [1, 2, 3]; indexExportedFunctionTakesSet(z, 1); return JSON.stringify(z) + z.length; })(), (() => { const z: number[] = [1, 2, 3]; indexExportedFunctionTakesSet(z, -1); return JSON.stringify(z) + z.length; })(), (() => { const z: number[] = [1, 2, 3]; indexExportedFunctionTakesSet(z, 4); return JSON.stringify(z) + z.length; })(), (() => { const z: number[] = [1, 2, 3]; indexExportedFunctionTakesSet(z, 0.5); return JSON.stringify(z) + z.length; })(), (() => { const z: number[] = []; indexExportedFunctionTakesSet(z, 0); return JSON.stringify(z) + z.length; })(), (() => { const z: number[] = []; indexExportedFunctionTakesSet(z, 1); return JSON.stringify(z) + z.length; })(), (() => { const z: number[] = []; indexExportedFunctionTakesSet(z, -1); return JSON.stringify(z) + z.length; })(), (() => { const z: number[] = []; indexExportedFunctionTakesSet(z, 4); return JSON.stringify(z) + z.length; })(), (() => { const z: number[] = []; indexExportedFunctionTakesSet(z, 0.5); return JSON.stringify(z) + z.length; })(), (() => { const z: number[] = [7]; indexExportedFunctionTakesSet(z, 0); return JSON.stringify(z) + z.length; })(), (() => { const z: number[] = [7]; indexExportedFunctionTakesSet(z, 1); return JSON.stringify(z) + z.length; })()].join(' ; '); }
+export function rowGridLoopReordersG(grid: number[][]): string { for (let y = 0; y < grid.length; y++) for (let x = 0; x < grid[y]!.length; x++) { grid.reverse(); grid[y]![x] = 1; } return String(grid.length); }
+export function rowGridLoopReorders(): string { return [String(rowGridLoopReordersG([[1, 2], [3]])), String(rowGridLoopReordersG([])), String(rowGridLoopReordersG([[]]))].join(' ; '); }
+export function run(): string { return [fieldMadeAnotherWay(), guardedWriteAfterPop(), fraction(), fromEndArrayTooShort(), fromEndArrayEmpty(), fromEndAfterPop(), remainderLengthArrayEmpty(), remainderValueNegative(), decrementArrayEmpty(), subtractionLargerThanLengthShown(), fractionCallerPasses(), indexExportedFunctionTakes(), rowGridLoopReorders()].join('\\n@@'); }
+`;
+test('writes and lengths not shown in bounds match Node', t => compareStrings(t, UNSHOWN, ['run']));

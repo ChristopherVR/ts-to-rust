@@ -1,0 +1,557 @@
+// Arrays written at any index, held in records and class fields, passed, returned and copied
+// (src/gap-arrays.mjs): what the gaps and properties such writes leave do everywhere the array is
+// used, compared with Node.
+import { test } from 'node:test';
+import { compareAwaited, compareStrings, rejects } from './support/compare.mjs';
+
+// Application code whose writes stay inside the array when it runs.
+const ALGORITHMS = `
+interface Board { name: string; scores: number[]; }
+function makeBoard(name: string, n: number): Board { return { name, scores: new Array<number>(n).fill(0) }; }
+function setScore(b: Board, i: number, v: number): void { b.scores[i] = v; }
+function getScore(b: Board, i: number): number { return b.scores[i] ?? -1; }
+function total(b: Board): number { return b.scores.reduce((a, x) => a + x, 0); }
+function best(b: Board): number { let m = -Infinity; for (const s of b.scores) if (s > m) m = s; return m; }
+export function scores(): string {
+  const b = makeBoard('main', 4);
+  setScore(b, 0, 5); setScore(b, 3, 9); setScore(b, 1, 2);
+  const out = [b.scores.join(','), getScore(b, 3), getScore(b, 9), total(b), best(b), JSON.stringify(b)];
+  setScore(b, 6, 1); setScore(b, -1, 77); setScore(b, 1.5, 88);
+  out.push(b.scores.join(','), getScore(b, 5), getScore(b, -1), getScore(b, 1.5), getScore(b, -2), total(b), best(b), JSON.stringify(b), b.scores.length);
+  return out.join(' | ');
+}
+interface Item { id: number; label: string; done: boolean; }
+interface State { items: number[]; count: number; }
+type Action = { type: 'set'; i: number; v: number } | { type: 'add'; v: number } | { type: 'reset' };
+function reducer(s: State, a: Action): State {
+  switch (a.type) {
+    case 'set': { const items = s.items.slice(); items[a.i] = a.v; return { ...s, items }; }
+    case 'add': return { ...s, items: [...s.items, a.v], count: s.count + 1 };
+    case 'reset': return { items: [], count: 0 };
+  }
+}
+export function state(): string {
+  let s: State = { items: [], count: 0 };
+  const actions: Action[] = [{ type: 'add', v: 1 }, { type: 'add', v: 2 }, { type: 'set', i: 0, v: 10 }, { type: 'set', i: 2, v: 30 }, { type: 'set', i: 5, v: 60 }, { type: 'set', i: -1, v: 6 }];
+  const log: string[] = [];
+  for (const a of actions) { const next = reducer(s, a); log.push(JSON.stringify(next) + s.items.length); s = next; }
+  log.push(s.items.map(x => x * 2).join('/'), s.items.filter(x => x > 5).length + '');
+  s = reducer(s, { type: 'reset' });
+  return log.join(' ') + s.items.length;
+}
+type Matrix = number[][];
+function transpose(m: Matrix): Matrix {
+  const n = m[0]?.length ?? 0;
+  const out = Array.from({ length: n }, () => new Array<number>(m.length).fill(0));
+  for (let i = 0; i < m.length; i++) for (let j = 0; j < n; j++) out[j]![i] = m[i]![j]!;
+  return out;
+}
+function multiply(a: Matrix, b: Matrix): Matrix {
+  const result: Matrix = [];
+  for (let i = 0; i < a.length; i++) {
+    result[i] = [];
+    for (let j = 0; j < b[0]!.length; j++) {
+      let sum = 0;
+      for (let k = 0; k < b.length; k++) sum += a[i]![k]! * b[k]![j]!;
+      result[i]![j] = sum;
+    }
+  }
+  return result;
+}
+function identity(n: number): Matrix { const m = Array.from({ length: n }, () => new Array<number>(n).fill(0)); for (let i = 0; i < n; i++) m[i]![i] = 1; return m; }
+export function matrices(): string {
+  const m = [[1, 2, 3], [4, 5, 6]];
+  return JSON.stringify([transpose(m), multiply(m, transpose(m)), identity(3), transpose([])]);
+}
+interface Edge { to: number; w: number; }
+type Graph = Edge[][];
+function dijkstra(g: Graph, start: number): { dist: number[]; prev: number[] } {
+  const dist = new Array<number>(g.length).fill(Infinity);
+  const prev = new Array<number>(g.length).fill(-1);
+  const done = new Array<boolean>(g.length).fill(false);
+  dist[start] = 0;
+  for (;;) {
+    let u = -1;
+    for (let i = 0; i < g.length; i++) if (!done[i] && (u === -1 || dist[i]! < dist[u]!)) u = i;
+    if (u === -1 || dist[u] === Infinity) break;
+    done[u] = true;
+    for (const e of g[u]!) {
+      const d = dist[u]! + e.w;
+      if (d < dist[e.to]!) { dist[e.to] = d; prev[e.to] = u; }
+    }
+  }
+  return { dist, prev };
+}
+function pathTo(prev: number[], t: number): number[] { const p: number[] = []; for (let v = t; v !== -1; v = prev[v]!) p.unshift(v); return p; }
+export function paths(): string {
+  const g: Graph = [[{ to: 1, w: 4 }, { to: 2, w: 1 }], [{ to: 3, w: 1 }], [{ to: 1, w: 2 }, { to: 3, w: 5 }], [], []];
+  const { dist, prev } = dijkstra(g, 0);
+  return dist.join(',') + ' ' + prev.join(',') + ' ' + pathTo(prev, 3).join('>') + ' ' + dist.map(d => d === Infinity ? 'inf' : String(d)).join(' ');
+}
+class UnionFind {
+  private parent: number[];
+  private rank: number[];
+  constructor(n: number) { this.parent = Array.from({ length: n }, (_, i) => i); this.rank = new Array<number>(n).fill(0); }
+  find(x: number): number { while (this.parent[x] !== x) { this.parent[x] = this.parent[this.parent[x]!]!; x = this.parent[x]!; } return x; }
+  union(a: number, b: number): boolean {
+    const ra = this.find(a), rb = this.find(b);
+    if (ra === rb) return false;
+    if (this.rank[ra]! < this.rank[rb]!) this.parent[ra] = rb;
+    else if (this.rank[ra]! > this.rank[rb]!) this.parent[rb] = ra;
+    else { this.parent[rb] = ra; this.rank[ra]!++; }
+    return true;
+  }
+}
+function components(n: number, edges: [number, number][]): number {
+  const parent = Array.from({ length: n }, (_, i) => i);
+  const find = (x: number): number => { let r = x; while (parent[r]! !== r) r = parent[r]!; return r; };
+  let count = n;
+  for (const [a, b] of edges) { const ra = find(a), rb = find(b); if (ra !== rb) { parent[ra] = rb; count--; } }
+  return count;
+}
+export function sets(): string {
+  const u = new UnionFind(6);
+  const r = [u.union(0, 1), u.union(1, 2), u.union(0, 2), u.union(4, 5)];
+  return r.join() + ' ' + [0, 1, 2, 3, 4, 5].map(x => u.find(x)).join() + ' ' + components(6, [[0, 1], [1, 2], [0, 2], [4, 5]]);
+}
+interface Layer { weights: number[]; bias: number; }
+interface Net { layers: Layer[]; }
+function train(net: Net, l: number, grads: number[], rate: number): void {
+  const layer = net.layers[l]; if (!layer) return;
+  for (let i = 0; i < grads.length; i++) layer.weights[i] = layer.weights[i]! - rate * grads[i]!;
+  layer.bias -= rate;
+}
+function setLayer(net: Net, l: number, layer: Layer): Net { const layers = net.layers.slice(); layers[l] = layer; return { ...net, layers }; }
+export function layers(): string {
+  const net: Net = { layers: [{ weights: [1, 2], bias: 0 }] };
+  train(net, 0, [1, 1], 0.5); const n2 = setLayer(net, 1, { weights: [9], bias: 1 });
+  let s = 0; for (const l of n2.layers) for (const w of l.weights) s += w;
+  return JSON.stringify(n2) + s + net.layers.length;
+}
+interface Stats { buckets: number[]; labels: string[]; }
+function histogram(values: number[], size: number, count: number): Stats {
+  const buckets = new Array<number>(count).fill(0);
+  for (const v of values) { const b = Math.min(count - 1, Math.floor(v / size)); buckets[b] = (buckets[b] ?? 0) + 1; }
+  return { buckets, labels: buckets.map((_, i) => \`\${i * size}-\${(i + 1) * size}\`) };
+}
+function counts(text: string): number[] {
+  const freq = new Array<number>(26).fill(0);
+  for (const ch of text) { const i = ch.charCodeAt(0) - 97; if (i >= 0 && i < 26) freq[i]!++; }
+  return freq;
+}
+export function histograms(): string {
+  const s = histogram([1, 5, 12, 33, 7, 99], 10, 4);
+  return JSON.stringify(s) + Math.max(...s.buckets) + counts('hello world').join('');
+}
+function insertionSort(input: readonly number[]): number[] {
+  const a = [...input];
+  for (let i = 1; i < a.length; i++) { const x = a[i]!; let j = i - 1; while (j >= 0 && a[j]! > x) { a[j + 1] = a[j]!; j--; } a[j + 1] = x; }
+  return a;
+}
+function shuffle<T>(xs: T[], rnd: () => number): T[] { const a = xs.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [a[i], a[j]] = [a[j]!, a[i]!]; } return a; }
+function move<T>(xs: T[], from: number, to: number): T[] { const c = [...xs]; const [x] = c.splice(from, 1); c.splice(to, 0, x!); return c; }
+export function sorted(): string {
+  let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  return insertionSort([5, 2, 9, 1]).join() + shuffle([1, 2, 3, 4, 5], rnd).join() + move(['a', 'b', 'c'], 0, 2).join();
+}
+`;
+test('state updates, matrices and graph algorithms match Node', t => compareStrings(t, ALGORITHMS, ['scores', 'state', 'matrices', 'paths', 'sets', 'layers', 'histograms', 'sorted']));
+
+// Records, nullable cells and class fields.
+const APPLICATIONS = `
+type Cell = 'X' | 'O' | null;
+interface Game { grid: Cell[][]; turn: 'X' | 'O'; moves: number; }
+function newGame(size: number): Game { return { grid: Array.from({ length: size }, () => new Array<Cell>(size).fill(null)), turn: 'X', moves: 0 }; }
+function play(g: Game, x: number, y: number): boolean {
+  if (y < 0 || y >= g.grid.length || x < 0 || x >= g.grid[0]!.length) return false;
+  if (g.grid[y]![x] !== null) return false;
+  g.grid[y]![x] = g.turn;
+  g.turn = g.turn === 'X' ? 'O' : 'X';
+  g.moves++;
+  return true;
+}
+function winner(g: Game): Cell {
+  for (const row of g.grid) if (row[0] && row.every(c => c === row[0])) return row[0] ?? null;
+  for (let x = 0; x < g.grid.length; x++) { const c = g.grid[0]![x]; if (c && g.grid.every(r => r[x] === c)) return c; }
+  return null;
+}
+const show = (g: Game) => g.grid.map(row => row.map(c => c ?? '.').join('')).join('/');
+export function board(): string {
+  const g = newGame(3);
+  const r = [play(g, 0, 0), play(g, 1, 1), play(g, 0, 0), play(g, 1, 0), play(g, 5, 0), play(g, 2, 2), play(g, 2, 0)];
+  return r.join() + show(g) + winner(g) + g.moves;
+}
+class Seats {
+  readonly seats: (string | null)[];
+  constructor(readonly size: number) { this.seats = new Array<string | null>(size).fill(null); }
+  book(i: number, who: string): boolean {
+    if (i < 0 || i >= this.seats.length) return false;
+    if (this.seats[i]) return false;
+    this.seats[i] = who; return true;
+  }
+  free(): number { return this.seats.filter(s => s === null).length; }
+  list(): readonly (string | null)[] { return this.seats; }
+}
+export function seats(): string {
+  const s = new Seats(4);
+  const r = [s.book(1, 'ann'), s.book(1, 'bob'), s.book(4, 'x'), s.book(-1, 'y'), s.book(3, 'cy')];
+  return r.join() + s.free() + s.list().map(x => x ?? '-').join('') + JSON.stringify(s.list());
+}
+interface Slot { item: string; qty: number; }
+interface Player { name: string; slots: (Slot | null)[]; }
+function put(p: Player, i: number, slot: Slot | null): void { p.slots[i] = slot; }
+function swapSlots(p: Player, a: number, b: number): void { const t = p.slots[a] ?? null; p.slots[a] = p.slots[b] ?? null; p.slots[b] = t; }
+export function inventory(): string {
+  const p: Player = { name: 'x', slots: [null, null, null] };
+  put(p, 0, { item: 'sword', qty: 1 }); put(p, 2, { item: 'potion', qty: 3 }); swapSlots(p, 0, 1);
+  const names = p.slots.map(s => s ? s.item : '-');
+  return JSON.stringify(p) + names.join() + p.slots.filter(s => s !== null).length;
+}
+interface Todo { id: number; title: string; done: boolean; }
+interface Store { todos: Todo[]; }
+function update(store: Store, id: number, patch: Partial<Todo>): Store {
+  const index = store.todos.findIndex(t => t.id === id);
+  if (index === -1) return store;
+  const todos = [...store.todos];
+  todos[index] = { ...todos[index]!, ...patch };
+  return { ...store, todos };
+}
+function replaceAt(store: Store, index: number, todo: Todo): Store { const todos = [...store.todos]; todos[index] = todo; return { ...store, todos }; }
+export function todos(): string {
+  let s: Store = { todos: [{ id: 1, title: 'a', done: false }, { id: 2, title: 'b', done: false }] };
+  s = update(s, 2, { done: true }); s = update(s, 9, { done: true });
+  s = replaceAt(s, 0, { id: 5, title: 'z', done: true });
+  let n = 0; for (const t of s.todos) if (t.done) n++;
+  return JSON.stringify(s) + n + s.todos.map(t => t.title).join() + s.todos.filter(t => t.done).length;
+}
+interface Doc { lines: string[]; }
+interface Hist { past: Doc[]; now: Doc; }
+function edit(h: Hist, line: number, text: string): Hist { const lines = h.now.lines.slice(); lines[line] = text; return { past: [...h.past, h.now], now: { lines } }; }
+function undo(h: Hist): Hist { const prev = h.past[h.past.length - 1]; return prev ? { past: h.past.slice(0, -1), now: prev } : h; }
+export function document(): string {
+  let h: Hist = { past: [], now: { lines: ['a', 'b'] } };
+  h = edit(h, 1, 'B'); h = edit(h, 3, 'D'); const s = h.now.lines.map((l, i) => \`\${i + 1}: \${l.padEnd(3)}|\`).join('\\n'); const long = h.now.lines.reduce((m, l) => Math.max(m, l.length), 0);
+  h = undo(h); return s + long + JSON.stringify(h) + h.now.lines.join('\\n');
+}
+type PlayersPlayer = { hp: number; inv: string[]; pos: { x: number; y: number } };
+type PlayersGame = { players: PlayersPlayer[]; turn: number; log: string[] };
+export function damage(g: PlayersGame, i: number, d: number): PlayersGame { const players = g.players.slice(); const p = players[i]; if (!p) return g; players[i] = { ...p, hp: Math.max(0, p.hp - d) }; return { ...g, players, log: [...g.log, \`hit \${i}\`] }; }
+export function give(g: PlayersGame, i: number, slot: number, item: string): void { const p = g.players[i]; if (p) p.inv[slot] = item; }
+export function players(): string { let g: PlayersGame = { players: [{ hp: 10, inv: [], pos: { x: 0, y: 0 } }, { hp: 5, inv: ['a'], pos: { x: 1, y: 1 } }], turn: 0, log: [] }; g = damage(g, 1, 3); g = damage(g, 9, 3); give(g, 0, 0, 'sword'); give(g, 1, 2, 'bow'); return JSON.stringify(g) + g.players.map(p => p.inv.length).join() + g.players.filter(p => p.hp > 0).length; }
+const W = 10, H = 6;
+class Board {
+  readonly grid: number[][];
+  constructor() { this.grid = Array.from({ length: H }, () => Array(W).fill(0) as number[]); }
+  collides(shape: number[][], x: number, y: number): boolean {
+    for (let r = 0; r < shape.length; r++) for (let c = 0; c < shape[r]!.length; c++) {
+      if (!shape[r]![c]) continue; const nx = x + c, ny = y + r;
+      if (nx < 0 || nx >= W || ny >= H) return true;
+      if (ny >= 0 && this.grid[ny]![nx]) return true;
+    }
+    return false;
+  }
+  merge(shape: number[][], x: number, y: number): void { shape.forEach((row, r) => row.forEach((v, c) => { if (v) this.grid[y + r]![x + c] = v; })); }
+  clear(): number { let n = 0; for (let y = H - 1; y >= 0; y--) if (this.grid[y]!.every(v => v !== 0)) { this.grid.splice(y, 1); this.grid.unshift(Array(W).fill(0)); n++; y++; } return n; }
+  show(): string { return this.grid.map(r => r.map(v => v ? '#' : '.').join('')).join('\\n'); }
+}
+export function blocks(): string {
+  const b = new Board(); const s = [[1, 1], [1, 1]];
+  for (let x = 0; x < W; x += 2) { let y = 0; while (!b.collides(s, x, y + 1)) y++; b.merge(s, x, y); }
+  const a = b.show(); b.merge([[0, 2]], 3, 2); return a + b.clear() + b.show();
+}
+interface Node { key: number; pri: number; }
+class Heap {
+  private items: Node[] = [];
+  push(n: Node): void { this.items.push(n); let i = this.items.length - 1; while (i > 0) { const p = (i - 1) >> 1; if (this.items[p]!.pri <= this.items[i]!.pri) break; this.swap(i, p); i = p; } }
+  pop(): Node | undefined { const top = this.items[0]; const last = this.items.pop(); if (this.items.length > 0 && last) { this.items[0] = last; this.down(0); } return top; }
+  private down(i: number): void { for (;;) { const l = 2 * i + 1, r = l + 1; let m = i; if (l < this.items.length && this.items[l]!.pri < this.items[m]!.pri) m = l; if (r < this.items.length && this.items[r]!.pri < this.items[m]!.pri) m = r; if (m === i) return; this.swap(i, m); i = m; } }
+  private swap(a: number, b: number): void { const t = this.items[a]!; this.items[a] = this.items[b]!; this.items[b] = t; }
+  get size(): number { return this.items.length; }
+}
+export function heap(): string { const h = new Heap(); [5, 3, 8, 1, 9, 2].forEach((p, i) => h.push({ key: i, pri: p })); const o: string[] = []; while (h.size) { const n = h.pop()!; o.push(n.key + ':' + n.pri); } return o.join(); }
+interface Field { name: string; value: string; error?: string; }
+interface Form { fields: Field[]; touched: boolean[]; }
+function change(form: Form, index: number, value: string): Form {
+  const fields = form.fields.map((f, i) => i === index ? { ...f, value } : f);
+  const touched = [...form.touched]; touched[index] = true;
+  return { fields, touched };
+}
+function validate(form: Form): Form { return { ...form, fields: form.fields.map((f, i) => form.touched[i] && !f.value ? { ...f, error: 'required' } : f) }; }
+export function form(): string {
+  let f: Form = { fields: [{ name: 'a', value: '' }, { name: 'b', value: 'x' }], touched: [] };
+  f = change(f, 1, ''); f = validate(f); const t = f.touched.filter(Boolean).length; f = change(f, 0, 'q');
+  return f.fields.map(x => x.name + x.value + (x.error ?? '-')).join() + JSON.stringify(f.touched) + t + f.touched.every(x => x);
+}
+`;
+test('boards, inventories and documents match Node', t => compareStrings(t, APPLICATIONS, ['board', 'seats', 'inventory', 'todos', 'document', 'players', 'blocks', 'heap', 'form']));
+
+// Appends, gaps, negative, fractional and NaN indexes, evaluation order, compound writes.
+const USES = `
+interface B { v: number[]; }
+const log: string[] = [];
+const t = <T>(name: string, x: T): T => { log.push(name); return x; };
+function boom(): number { log.push('boom'); throw new Error('boom'); }
+export function order(): string {
+  const b: B = { v: [1, 2] };
+  t('b', b).v[t('i', 4)] = t('v', 9);
+  try { t('b', b).v[t('i', 7)] = boom(); } catch (e) { log.push((e as Error).message + b.v.length); }
+  t('b', b).v[t('i', 1)]! += t('v', 5);
+  let i = 0; b.v[i++] = i; b.v[i++] = i * 10; b.v[++i] = b.v.length;
+  return log.join() + JSON.stringify(b) + i;
+}
+interface Box { v: number[]; }
+const put = (b: Box, i: number, x: number): void => { b.v[i] = x; };
+function sum(b: Box): number { let t = 0; for (const x of b.v) t += x; return t; }
+function prod(b: Box): number { let t = 1; for (const x of b.v) t = t * x; return t; }
+function low(b: Box): number { let m = Infinity; for (const x of b.v) { if (x < m) m = x; } return m; }
+function minmax(b: Box): string { return Math.min(...b.v) + '/' + Math.max(...b.v); }
+function text(b: Box): string { let s = ''; for (const x of b.v) s += x + ';'; for (const x of b.v) s += \`<\${x}>\`; return s; }
+function neg(b: Box): string { return b.v.map(x => -x).join() + b.v.map((x, i) => x * i).join(); }
+function cnt(b: Box): string { return [b.v.filter(x => x > 0).length, b.v.some(x => x === 0), b.v.every(x => x > -100), b.v.indexOf(5), b.v.lastIndexOf(5), b.v.includes(5), b.v.findIndex(x => x === 5), b.v.find(x => x > 1), b.v.at(-1), b.v.at(1)].join(' '); }
+export function numbers(): string {
+  const out: string[] = [];
+  for (const at of [0, 2, 3, 6, -1, 0.5, NaN]) {
+    const b: Box = { v: [4, 1] };
+    put(b, at, 5);
+    out.push([at, b.v.length, sum(b), prod(b), low(b), minmax(b), text(b), neg(b), cnt(b), JSON.stringify(b.v), b.v[at], b.v[1]].join(' | '));
+  }
+  return out.join('\\n');
+}
+interface C { n: number[]; s: string[]; }
+function add(c: C, i: number, x: number): void { c.n[i]! += x; c.n[i]!++; c.n[i]! *= 2; --c.n[i]!; }
+function app(c: C, i: number, x: string): void { c.s[i]! += x; }
+function upd(c: C, i: number): void { c.n[i] = (c.n[i] ?? 0) + 1; c.s[i] = (c.s[i] ?? '') + 'z'; }
+function dflt(c: C, i: number): void { c.n[i] ??= 7; c.s[i] ??= 'd'; }
+export function compound(): string {
+  const out: string[] = [];
+  for (const at of [0, 1, 3, -2, 1.5]) {
+    const c: C = { n: [1], s: ['a'] };
+    add(c, at, 3); app(c, at, 'q');
+    out.push(JSON.stringify(c) + c.n[at] + c.s[at]);
+    upd(c, at); dflt(c, at + 1);
+    out.push(JSON.stringify(c) + c.n[at] + c.s[at] + c.n[at + 1] + c.s[at + 1]);
+  }
+  return out.join('\\n');
+}
+interface Q { q: number[]; }
+const mutatorsPut = (q: Q, i: number, v: number): void => { q.q[i] = v; };
+const seen = (q: Q): string => { const s: string[] = []; q.q.forEach((x, i) => { s.push(i + ':' + x); }); return s.join() + '#' + q.q.length; };
+export function mutators(): string {
+  const out: string[] = [];
+  const mk = (): Q => { const q: Q = { q: [3, 1, 2] }; mutatorsPut(q, 6, 9); mutatorsPut(q, 8, 0); return q; };
+  let q = mk(); out.push(seen(q), String(q.q.shift()), seen(q), String(q.q.pop()), seen(q), String(q.q.unshift(5)), seen(q));
+  q = mk(); out.push(JSON.stringify(q.q.splice(2, 3)), seen(q)); q.q.splice(1, 0, 7); out.push(seen(q));
+  q = mk(); q.q.sort((a, b) => a - b); out.push(seen(q), q.q.join()); q.q.reverse(); out.push(seen(q));
+  q = mk(); q.q.sort(); out.push(seen(q)); const c = q.q.slice(2, 7); out.push(JSON.stringify(c), c.map(x => x).join('/'));
+  q = mk(); q.q.length = 5; out.push(seen(q)); q.q.length = 7; out.push(seen(q)); q.q.push(4); out.push(seen(q)); q.q.length = 0; out.push(seen(q));
+  q = mk(); delete q.q[0]; out.push(seen(q)); 
+  try { q.q.length = 1.5; } catch (e) { out.push((e as Error).message); }
+  return out.join('\\n');
+}
+interface G { cells: string[][]; }
+const cellsPut = (g: G, y: number, x: number, c: string): boolean => { const row = g.cells[y]; if (!row) return false; row[x] = c; return true; };
+const get = (g: G, y: number, x: number): string => g.cells[y]?.[x] ?? '_';
+const show = (g: G): string => g.cells.map(r => r.map(c => c.toUpperCase()).join('')).join('/') + g.cells.flat().length + g.cells.flatMap(r => r).join('');
+export function cells(): string {
+  const g: G = { cells: [['a', 'b'], ['c', 'd']] };
+  const o = [cellsPut(g, 0, 1, 'x'), cellsPut(g, 1, 4, 'y'), cellsPut(g, 2, 0, 'z'), cellsPut(g, 0, -1, 'w'), cellsPut(g, -1, 0, 'v')];
+  const r: string[] = [];
+  for (let y = -1; y < 3; y++) for (let x = -1; x < 5; x++) r.push(get(g, y, x));
+  const col = g.cells.map(row => row[0]).join();
+  for (const [y, row] of g.cells.entries()) for (const [x, c] of row.entries()) r.push(\`\${y}\${x}\${c}\`);
+  return o.join() + show(g) + r.join('') + col + JSON.stringify(g);
+}
+interface T { id: number; name: string; tags: string[]; done: boolean; }
+interface S { items: T[]; sel: number; }
+const mk = (id: number): T => ({ id, name: 'n' + id, tags: ['t' + id], done: id % 2 === 0 });
+function set(s: S, i: number, t: T): void { s.items[i] = t; }
+function names(s: S): string { return s.items.map(t => t.name).join(); }
+function done(s: S): string { return s.items.filter(t => t.done).map(t => t.id).join(); }
+function count(s: S): number { let n = 0; for (const t of s.items) if (t.done) n++; return n; }
+function toggle(s: S, id: number): void { const t = s.items.find(x => x.id === id); if (t) t.done = !t.done; }
+function byId(s: S): Map<number, T> { const m = new Map<number, T>(); s.items.forEach(t => m.set(t.id, t)); return m; }
+function total(s: S): number { return s.items.reduce((a, t) => a + t.id, 0); }
+const attempt = (f: () => unknown): string => { try { return String(f()); } catch (e) { return (e as Error).name + ':' + (e as Error).message; } };
+export function records(): string {
+  const out: string[] = [];
+  for (const at of [1, 2, 4, -1]) {
+    const s: S = { items: [mk(1), mk(2)], sel: 0 };
+    set(s, at, mk(4));
+    out.push([names(s), done(s), attempt(() => count(s)), attempt(() => { toggle(s, 99); return 'ok'; }), attempt(() => { toggle(s, 2); return 'ok'; }), [...byId(s).keys()].join(), total(s), JSON.stringify(s), s.items.length].join(' | '));
+  }
+  return out.join('\\n');
+}
+`;
+test('every use of an array with gaps matches Node', t => compareStrings(t, USES, ['order', 'numbers', 'compound', 'mutators', 'cells', 'records']));
+
+// A copy by spreading stores `undefined` where the array had a gap.
+const STORED = `
+interface S { items: number[]; }
+const setAt = (s: S, i: number, v: number): S => { const items = [...s.items]; items[i] = v; return { ...s, items }; };
+const add = (s: S, v: number): S => ({ ...s, items: [...s.items, v] });
+const show = (s: S): string => [s.items.length, s.items.map(x => x + 1).join(), s.items.filter(x => x !== 3).length, s.items.reduce((a, x) => a + x, 0), s.items.some(x => x === undefined as unknown), JSON.stringify(s.items)].join(' ');
+export function storedUndefined(): string {
+  let s: S = { items: [1, 2] };
+  const out: string[] = [show(s)];
+  s = setAt(s, 5, 6); out.push(show(s));
+  let calls = 0; s.items.forEach(() => { calls++; }); out.push('' + calls);
+  s = add(s, 7); calls = 0; s.items.forEach(() => { calls++; }); out.push(calls + ' ' + show(s));
+  s = setAt(s, 9, 1); calls = 0; s.items.forEach(() => { calls++; }); out.push(calls + ' ' + show(s));
+  s = setAt(s, 3, 3); s = setAt(s, -1, 3); out.push(show(s));
+  return out.join('\\n');
+}
+interface Q { q: number[]; }
+const put = (q: Q, i: number, v: number): void => { q.q[i] = v; };
+const seen = (q: Q): string => { const s: string[] = []; q.q.forEach((x, i) => { s.push(i + ':' + x); }); return s.join() + '#' + q.q.length; };
+const copy = (q: Q): Q => ({ q: [...q.q] });
+export function storedMutators(): string {
+  const out: string[] = [];
+  const mk = (): Q => { let q: Q = { q: [3, 1, 2] }; put(q, 5, 9); q = copy(q); put(q, 8, 0); return q; };
+  let q = mk(); out.push(seen(q), String(q.q.shift()), seen(q), String(q.q.pop()), seen(q), String(q.q.unshift(5)), seen(q));
+  q = mk(); const cut = q.q.splice(2, 3); out.push(seen({ q: cut }), seen(q)); q.q.splice(1, 0, 7); out.push(seen(q));
+  q = mk(); q.q.sort((a, b) => a - b); out.push(seen(q), q.q.join());
+  q = mk(); out.push(seen({ q: q.q.slice(2, 8) }), seen({ q: q.q.slice(-5) }), seen({ q: q.q.filter(x => x !== 1) }), seen(copy(q)), seen({ q: q.q.slice().sort((a, b) => b - a) }));
+  put(q, 3, 33); put(q, 6, 66); out.push(seen(q));
+  return out.join('\\n');
+}
+interface B { v: number[]; }
+class Store { constructor(public b: B) {} at(i: number): number | undefined { return this.b.v[i]; } }
+export function aliases(): string {
+  const base = [1, 2, 3];
+  const b1: B = { v: base }; const b2: B = { v: base }; const st = new Store(b1);
+  const w = (b: B, i: number, x: number): void => { b.v[i] = x; };
+  w(b1, 5, 50); w(b2, -1, 7); base.push(99);
+  const cp: B = { ...b1 }; const sl: B = { v: b1.v.slice() };
+  w(cp, 0, 100); w(sl, 0, 200);
+  return [JSON.stringify(base) + JSON.stringify(b1) + JSON.stringify(b2) + JSON.stringify(cp) + JSON.stringify(sl), st.at(-1), st.at(5), st.at(0), sl.v[-1], cp.v[-1], b1.v === b2.v, b1.v === sl.v, base.length].join(' ');
+}
+interface Slot { item: string; qty: number }
+interface P { slots: (Slot | null)[]; names: (string | null)[]; }
+const nullablePut = (p: P, i: number, s: Slot | null): void => { p.slots[i] = s; p.names[i] = s ? s.item : null; };
+export function nullable(): string {
+  const p: P = { slots: new Array<Slot | null>(3).fill(null), names: [null, null, null] };
+  nullablePut(p, 1, { item: 'x', qty: 2 }); nullablePut(p, 5, null); nullablePut(p, 7, { item: 'y', qty: 1 }); nullablePut(p, -1, { item: 'z', qty: 1 });
+  let q = 0; for (const s of p.slots) if (s) q += s.qty;
+  let e = 0; for (const s of p.slots) if (s === null) e++;
+  const f = p.slots.filter(s => s === null).length, h = p.slots.filter((s): s is Slot => s !== null).map(s => s.item).join();
+  return JSON.stringify(p) + q + e + f + h + p.names.map(n => n ?? '-').join() + p.names.map(n => n === null ? 0 : n.length).join() + p.slots.findIndex(s => s === null) + p.names.join('|') + p.names.indexOf(null);
+}
+`;
+test('gaps and stored undefined elements are told apart as in Node', t => compareStrings(t, STORED, ['storedUndefined', 'storedMutators', 'aliases', 'nullable']));
+
+// TypeErrors and RangeErrors the program catches.
+const ERRORS = `
+interface Person { name: string; age: number }
+interface Team { people: Person[]; scores: number[] }
+const put = (t: Team, i: number, p: Person): void => { t.people[i] = p; };
+function total(t: Team): string { let s = 0; for (const p of t.people) s += p.age; return String(s); }
+function joined(t: Team): string { let s = ''; for (const { name } of t.people) s += name; return s; }
+function named(t: Team, age: number): string { return t.people.find(p => p.age === age)?.name ?? 'none'; }
+function placed(t: Team): string { return String(t.people.findIndex(({ age }) => age === 1)) + t.people.findIndex(({ age }) => age === 3); }
+function sized(t: Team, n: number): string { t.scores.length = n; return t.scores.length + JSON.stringify(t.scores); }
+function names(t: Team): string { return t.people.map(p => p.name).join(); }
+function ordered(t: Team): string { return [...t.people].sort((a, b) => b.age - a.age).map(p => p.name).join(); }
+function second(t: Team): string { const p = t.people[1]; if (!p) return 'missing'; return p.name; }
+function folded(t: Team): string { return t.people.reduce((a, p) => a + p.age, 0) + ' ' + t.scores.reduce((a, x) => a + x, 0); }
+const attempt = (what: () => string): string => { try { return what(); } catch (e) { return (e as Error).name + ': ' + (e as Error).message; } };
+export function run(): string {
+  const t: Team = { people: [{ name: 'a', age: 1 }], scores: [1] };
+  put(t, 2, { name: 'c', age: 3 });
+  t.scores[t.people.length] = 4;
+  const out: string[] = [];
+  out.push(attempt(() => total(t)), attempt(() => joined(t)), attempt(() => named(t, 1)), attempt(() => named(t, 3)), attempt(() => placed(t)));
+  out.push(attempt(() => sized(t, -1)), attempt(() => sized(t, 2.5)), attempt(() => sized(t, 5)), attempt(() => sized(t, 1)));
+  out.push(attempt(() => names(t)), attempt(() => ordered(t)), attempt(() => second(t)), attempt(() => folded(t)));
+  return out.join(' | ');
+}
+`;
+test('a gap reaches code that expects an element as in Node', t => compareStrings(t, ERRORS, ['run']));
+
+// `[...a].sort(...)`: every undefined of the copy is an element.
+const COPIES = `
+interface P { name: string; score: number }
+interface Board { rows: P[]; best: number[] }
+function put(b: Board, i: number, p: P): void { b.rows[i] = p; b.best[i] = p.score; }
+const top3 = (b: Board): string => [...b.rows].sort((x, y) => y.score - x.score).slice(0, 3).map((p, i) => \`\${i + 1}. \${p.name} \${p.score}\`).join('\\n');
+const nums = (b: Board): string => [...b.best].map(x => x * 2).join() + [...b.best].filter(x => x > 3).length + [...b.best, 5].reduce((a, x) => a + x, 0) + [...b.best].some(x => x === undefined) + [...b.best].filter(x => !(x > 3)).length;
+const later = (b: Board): string => { const s = [...b.best].sort((x, y) => x - y); let n = 0; s.forEach(() => { n++; }); return n + '/' + s.length + s.filter(x => !(x > 3)).length; };
+const attempt = (what: () => string): string => { try { return what(); } catch (e) { return (e as Error).name + ': ' + (e as Error).message; } };
+export function run(): string {
+  const b: Board = { rows: [{ name: 'a', score: 3 }, { name: 'b', score: 9 }], best: [] };
+  put(b, 1, { name: 'c', score: 5 }); const one = attempt(() => top3(b)) + nums(b) + later(b);
+  put(b, 4, { name: 'd', score: 7 }); return one + ' ' + attempt(() => top3(b)) + nums(b) + later(b);
+}
+`;
+test('sorted and filtered copies match Node', t => compareStrings(t, COPIES, ['run']));
+
+// Writes after an await, from closures and while an async generator reads.
+const ASYNC = `
+interface S { data: number[]; }
+const wait = (n: number): Promise<number> => new Promise(resolve => setTimeout(() => resolve(n), 0));
+async function fill(s: S, order: number[]): Promise<void> { for (const i of order) { const v = await wait(i); s.data[i] = v * 10; } }
+async function* steps(s: S): AsyncGenerator<string> { for (const x of s.data) { await wait(0); yield x === undefined ? 'gap' : String(x + 1); } }
+async function load(s: S): Promise<S> { const data = s.data.slice(); data[data.length + 1] = await wait(5); return { data }; }
+export async function main(): Promise<string> {
+  const s: S = { data: [] };
+  const later: (() => void)[] = [];
+  for (const k of [2, 0]) later.push(() => { s.data[k] = k; });
+  await fill(s, [1, 4]);
+  const before = JSON.stringify(s);
+  later.forEach(f => f());
+  const lengths: number[] = [];
+  for (const i of [6, 5]) { s.data[i] = await wait(i); lengths.push(s.data.length); }
+  const seen: string[] = [];
+  for await (const x of steps(s)) seen.push(x);
+  const t = await load(s);
+  let error = '';
+  try { await fill(s, [-1]); s.data.length = -1; } catch (e) { error = (e as Error).name + (e as Error).message; }
+  return [before, JSON.stringify(s), lengths.join(), seen.join(), JSON.stringify(t), error, s.data[-1], t.data[-1]].join(' ');
+}
+`;
+test('writes in async functions and closures match Node', t => compareAwaited(t, ASYNC, ['main']));
+
+test('arrays shared between modules match Node', t => compareStrings(t, `
+import { empty, place, without } from './table';
+import type { Table } from './types';
+const labels = (t: Table): string => t.rows.map(r => r.id + r.label).join() + '#' + t.rows.length + '/' + t.widths.map(w => w * 2).join();
+export function run(): string {
+  const t = empty(); place(t, 0, { id: 1, label: 'one' }); place(t, 3, { id: 2, label: 'three' }); place(t, -1, { id: 9, label: 'x' });
+  return [labels(t), labels(without(t, 0)), JSON.stringify(t), String(t.widths[-1]), t.rows[1]?.label].join(' ');
+}
+`, ['run'], { 'types.ts': `
+export interface Row { id: number; label: string }
+export interface Table { rows: Row[]; widths: number[] }
+`, 'table.ts': `
+import type { Row, Table } from './types';
+export const empty = (): Table => ({ rows: [], widths: [] });
+export function place(t: Table, i: number, row: Row): void { t.rows[i] = row; t.widths[i] = Math.max(t.widths[i] ?? 0, row.label.length); }
+export function without(t: Table, i: number): Table { const rows = t.rows.slice(); rows.splice(i, 1); return { ...t, rows }; }
+` }));
+
+// Without noUncheckedIndexedAccess an element read is typed as defined.
+test('element reads typed as defined match Node', t => compareStrings(t, `
+interface Meter { samples: number[]; labels: string[] }
+function record(m: Meter, i: number, v: number): void { m.samples[i] = v; m.labels[i] = 's' + v; }
+function average(m: Meter): number { let sum = 0; for (let i = 0; i < m.samples.length; i++) sum += m.samples[i]; return sum / m.samples.length; }
+function scaled(m: Meter, by: number): Meter { const samples = m.samples.slice(); for (let i = 0; i < samples.length; i++) samples[i] = samples[i] * by; return { ...m, samples }; }
+export function run(): string {
+  const m: Meter = { samples: [1, 2], labels: ['a', 'b'] };
+  record(m, 1, 4); record(m, 2, 6);
+  const before = average(m) + JSON.stringify(scaled(m, 2));
+  record(m, 5, 9);
+  const text = '' + m.labels[4] + m.labels[5];
+  return before + average(m) + JSON.stringify(scaled(m, 2)) + text + (m.samples[3] > 0) + (m.samples[0] > 0);
+}
+`, ['run'], {}, false, { noUncheckedIndexedAccess: false }));
+
+// What would show the gaps or the properties, or needs a dense array, stays refused.
+const REFUSED = /an element write whose index may be past the end|a field that may have holes/u;
+const BOARD = 'interface B { v: number[] }\nfunction put(b: B, i: number): void { b.v[i] = 1; }\n';
+test('uses that would show the gaps stay refused', t => rejects(t, [
+  ['printed', BOARD + 'export function f(i: number): void { const b: B = { v: [] }; put(b, i); console.log(b); }', REFUSED],
+  ['listed keys', BOARD + 'export function f(i: number): string { const b: B = { v: [] }; put(b, i); return Object.keys(b.v).join(); }', REFUSED],
+  ['membership', BOARD + 'export function f(i: number): boolean { const b: B = { v: [] }; put(b, i); return i in b.v; }', REFUSED],
+  ['for...in', BOARD + 'export function f(i: number): number { const b: B = { v: [] }; put(b, i); let n = 0; for (const k in b.v) n += k.length; return n; }', REFUSED],
+  ['cloned', BOARD + 'export function f(i: number): number { const b: B = { v: [] }; put(b, i); return structuredClone(b).v.length; }', REFUSED],
+  ['a write used as a value', 'interface B { v: number[] }\nexport function f(b: B, i: number): number { return (b.v[i] = 1); }', REFUSED],
+]));

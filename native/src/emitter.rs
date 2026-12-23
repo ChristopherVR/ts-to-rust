@@ -3255,11 +3255,18 @@ impl<'m> Emitter<'m> {
                         } else {
                             ""
                         };
-                        (
-                            element,
-                            format!("{}.iter(){adapter}", self.array_view(input, scope)?),
-                            false,
-                        )
+                        let view = self.array_view(input, scope)?;
+                        let items = match view.strip_suffix(".as_slice()") {
+                            // The copy a shared array gives is iterated itself.
+                            Some(copy)
+                                if adapter == ".copied()"
+                                    && copy.ends_with(".ref_items().clone())") =>
+                            {
+                                copy.to_owned()
+                            }
+                            _ => format!("{view}.iter(){adapter}"),
+                        };
+                        (element, items, false)
                     }
                 };
                 scope.enter();
@@ -4901,8 +4908,17 @@ impl<'m> Emitter<'m> {
                 return invalid("a function value cannot be copied into another local");
             }
             _ => (
-                self.expression(value, scope)?
-                    .expect(ty, "function local initializer")?,
+                // (`(f as fn(..))` needs no parentheses of its own here.)
+                match self
+                    .expression(value, scope)?
+                    .expect(ty, "function local initializer")?
+                {
+                    pointer if matches!(value, Expr::FnRef { .. }) => pointer
+                        .strip_prefix('(')
+                        .and_then(|rest| rest.strip_suffix(')'))
+                        .map_or_else(|| pointer.clone(), str::to_owned),
+                    other => other,
+                },
                 FunctionLocal {
                     kind: FunctionKind::Pointer,
                     fallible: false,

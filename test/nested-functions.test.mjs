@@ -40,16 +40,34 @@ export function main(): string {
 `, ['main']);
 });
 
-test('nested functions that change their parameters fail closed', t => {
-  rejects(t, [
-    ['lending what the function reads', `export function main(): string {
+test('nested functions given the collection they also read match JavaScript', async t => {
+  await compareStrings(t, `
+export function bytes(): string {
   const data = Uint8Array.of(1, 2, 3);
   function bump(target: Uint8Array): void {
     target[0] = data[1]! + 1;
+    data[1] = target[0]! + data[2]!;
   }
   bump(data);
-  return data.join(',');
-}`, /data is captured by closure bump and cannot change while bump can still be called/u],
+  const other = new Uint8Array(2);
+  bump(other);
+  return data.join(',') + '|' + other.join(',');
+}
+export function lists(): string {
+  const xs: number[] = [1, 2];
+  const add = (ys: number[]): void => { ys.push(xs.length); xs.push(9); };
+  add(xs);
+  const other: number[] = [];
+  add(other);
+  xs.push(4);
+  add(xs);
+  return xs.join() + '|' + other.join();
+}
+`, ['bytes', 'lists']);
+});
+
+test('nested functions that change their parameters fail closed', t => {
+  rejects(t, [
     ['used as a value', `export function main(): number {
   function grow(list: number[]): void { list.push(1); }
   const fns = [grow];

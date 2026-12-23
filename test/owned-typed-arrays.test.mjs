@@ -399,7 +399,6 @@ export function view(): string {
 
 test('typed array changes that JavaScript would share fail closed', async t => {
   for (const [body, expected] of [
-    ['const x = [1, 2]; try { x[5] = 1; } catch { return 1; } return 0;', /try block/u],
     ['const x = new Uint8Array(4); change2(x, x); return 0;', /cannot also be used in another argument/u],
   ]) await t.test(body, child => {
     const { write, read, compile } = workspace(child, 'ts-rust-typed-');
@@ -414,6 +413,17 @@ test('typed array changes that JavaScript would share fail closed', async t => {
     assert.equal(read('generated.rs'), 'previous output');
   });
 });
+
+test('writes past the end inside a try block match Node', t => compareStrings(t, `
+function write(x: number[], i: number, make: () => number): string {
+  try { x[i] = make(); return 'written ' + x.length + JSON.stringify(x); } catch (e) { return (e as Error).message + x.length; }
+}
+export function run(): string {
+  const x = [1, 2];
+  try { x[5] = 1; } catch { return 'caught'; }
+  return [x.length, write([1], 3, () => 4), write([1], 2, () => { throw new Error('no value '); }), write(x, 7, () => x.length)].join();
+}
+`, ['run']));
 
 // An element of a typed array read from an array (`rows[0]![i] = v`) is the array the outer
 // array holds, as in JavaScript: the typed array kind becomes a shared handle.
