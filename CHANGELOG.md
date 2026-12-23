@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.137
+
+- Compare output after a stdout pipeline only on Windows (440a7800)
+
+Built from main commit 440a78009aef4eef0c2a6ec02c1bf6e3450523ab.
+
 ## Unreleased
 
 - Everyday forms that failed at conversion work: `sort`, `reverse` and `fill` on an array field
