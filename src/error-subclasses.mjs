@@ -28,7 +28,7 @@ const CHANGING = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', '
   'set', 'add', 'delete', 'clear']);
 
 export function createErrorSubclasses({ errorRoot, className, classType, classList, dispatch, emitFunction, inheritedMember,
-  checker, fail }) {
+  checker, fail, classInstance, toText, callWithDefaults }) {
   const bases = new Map();
   let overridden = false;
 
@@ -86,11 +86,28 @@ export function createErrorSubclasses({ errorRoot, className, classType, classLi
     if (key !== 'toString') {
       fail(member, `${key === 'valueOf' ? 'valueOf' : '[Symbol.toPrimitive]'} on a class extending Error is unsupported; override toString`);
     }
-    if (!ts.isMethodDeclaration(member) || member.asteriskToken || member.typeParameters?.length || member.parameters.length) {
-      fail(member, 'toString of a class extending Error must be a method without parameters');
+    // A conversion calls it with no arguments, so each parameter takes its default.
+    if (!ts.isMethodDeclaration(member) || member.asteriskToken || member.typeParameters?.length
+        || member.parameters.some(parameter => parameter.dotDotDotToken || !parameter.questionToken && !parameter.initializer)) {
+      fail(member, 'toString of a class extending Error must be a method whose parameters are all optional');
     }
+    for (const parameter of member.parameters) if (parameter.initializer) checkReads(parameter.initializer, new Set());
     if (member.body) checkReads(member.body, new Set([member.body]));
     overridden = true;
+  }
+
+  // Whether a class, or a base of it below Error, declares `toString`.
+  const overriddenBy = info => {
+    for (let current = info; current && current !== errorRoot(); current = current.base) {
+      if (current.members.has('toString')) return true;
+    }
+    return false;
+  };
+
+  // What `%s` shows for an argument whose class declares `toString`: Node.js converts such an
+  // object with `String`. Undefined for any other value, which `%s` inspects.
+  function formatted(node, value) {
+    return overriddenBy(classInstance(checker.getTypeAtLocation(node))) ? toText(value, node) : undefined;
   }
 
   // `name: message` of an object of a class extending Error (`Error.prototype.toString`).
@@ -107,12 +124,12 @@ export function createErrorSubclasses({ errorRoot, className, classType, classLi
     const body = classList().filter(info => info.root === root && !info.generic
         && info.members.get('toString')?.class === info && !inheritedMember(info, 'toString'))
       .map(info => ({ kind: 'if', test: { kind: 'instanceof', value, class: info.name }, yes: [{ kind: 'return',
-        value: { kind: 'call', name: dispatch(info.members.get('toString'), 'method').name, args: [value] } }] }));
+        value: callWithDefaults(dispatch(info.members.get('toString'), 'method'), value) }] }));
     body.push({ kind: 'return', value: header(value) });
     emitFunction(TEXT_FUNCTION, [{ name: value.name, type: classType(root) }], 'text', body);
     return TEXT_FUNCTION;
   }
 
-  return { base, existing: name => bases.get(name), construct, checkConversion, header, finish,
+  return { base, existing: name => bases.get(name), construct, checkConversion, header, finish, formatted,
     classes: () => [...bases.values()] };
 }

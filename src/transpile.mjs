@@ -1038,6 +1038,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     jsonPayload,
     inspectShape: (type, irType, node) => inspectShape(type, irType, node),
     inspectHazards: shape => inspectHazards(shape),
+    errorString: (node, value) => errorSubclasses.formatted(node, value),
     // `--target browser`: `document`, `window` and the canvas classes exist.
     browser,
     // Whether the program's own sources call `fetch` (Node.js then records resource timing entries).
@@ -1346,7 +1347,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const errorSubclasses = createErrorSubclasses({ errorRoot: () => errorClass(), className: name => className(name),
     classType: info => classType(info), classList: () => classList, dispatch: (member, which) => dispatch(member, which),
     emitFunction: (name, params, result, body) => emitFunction(name, params, result, body),
-    inheritedMember: (info, key) => inheritedMember(info, key), checker, fail });
+    inheritedMember: (info, key) => inheritedMember(info, key), checker, fail, classInstance: type => classInstance(type), toText: (value, node) => toText(value, node),
+    callWithDefaults: (method, self) => ({ kind: 'call', name: callName(method, 0), args: [self, ...method.params.map(omittedArgument)] }) });
   // Synthetic abstract roots joining class hierarchies that a union type mixes (see
   // `mergeClassUnions`).
   const unionRoots = [];
@@ -19352,6 +19354,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const text = (type, ir) => {
       // A dynamic element joins as the one element of an array does (`''` when nullish).
       if (type === DYN) return { kind: 'dyn', op: 'join', args: [{ kind: 'dyn', op: 'array', args: [ir] }] };
+      // An error joins as `String` gives it.
+      if (array && (type === 'error' || errorRoot && type === `class<${errorRoot.name}>`)) return toText({ type, ir }, array);
       if (classOf(type) && array) {
         const declared = checker.getIndexTypeOfType(checker.getNonNullableType(typeAt(array)), ts.IndexKind.Number);
         const primitive = declared && objectPrimitive({ type, ir }, array, 'string', undefined, checker.getNonNullableType(declared));
@@ -19419,7 +19423,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // An array of arrays or of unions: each element converts to a string first (a literal
       // separator, so converting before it is evaluated cannot be observed).
       const argument = node.arguments[0] && stripParens(node.arguments[0]);
-      const joined = (!argument || ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))
+      // Converting an error changes nothing, so a separator in a variable may follow it.
+      const errors = errorRoot && (element === 'error' || element === `class<${errorRoot.name}>`);
+      const joined = (!argument || ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument)
+        || errors && ts.isIdentifier(argument))
         && joinTexts(items, node, target.expression);
       if (joined) return joinedArray(joined, node.arguments[0], locals);
     }
