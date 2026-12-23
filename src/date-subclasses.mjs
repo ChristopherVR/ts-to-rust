@@ -339,6 +339,15 @@ export function lowerDateSubclasses({ program, checker, files, fail, edits, fres
       return;
     }
     if (!expected.date) return;
+    // Code outside the compiled modules (a package) could tell the Date from the instance.
+    let argument = node;
+    while (ts.isParenthesizedExpression(argument.parent)) argument = argument.parent;
+    if (ts.isCallExpression(argument.parent) || ts.isNewExpression(argument.parent)) {
+      const declaration = checker.getResolvedSignature(argument.parent)?.declaration;
+      if (declaration?.getSourceFile().isDeclarationFile && !isLibrary(declaration)) {
+        fail(node, 'an instance of a class extending Date cannot be given to a package as a Date; copy it with new Date(x)');
+      }
+    }
     const consumed = copiesTime(node);
     const name = consumed === 'format' && overridden.has('valueOf') ? 'valueOf' : '__tsrDate';
     if (name === 'valueOf') forward('valueOf', node);
@@ -396,7 +405,6 @@ export function lowerDateSubclasses({ program, checker, files, fail, edits, fres
     }
     return checker.getNonNullableType(typeOf(date));
   };
-  let usesJson = false;
   for (const file of files) {
     (function visit(node) {
       // Members of Date on instances of the family (and uses of Date references).
@@ -487,7 +495,6 @@ export function lowerDateSubclasses({ program, checker, files, fail, edits, fres
           if (global === 'Number' || global === 'isNaN' || global === 'isFinite') convert(first, false);
         }
         if (isJsonStringify(callee)) {
-          usesJson = true;
           if (first && holdsDate(typeOf(first))) use('toJSON');
         }
         const printing = consoleLike(callee) || (ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee)) && ts.isCallExpression(node) && isUtil(callee);
@@ -561,7 +568,8 @@ export function lowerDateSubclasses({ program, checker, files, fail, edits, fres
       ts.forEachChild(node, visit);
     })(file);
   }
-  if (usesJson) forward('toJSON', roots[0].node);
+  // JSON.stringify, `%j` and Response.json serialize an instance as its Date.
+  forward('toJSON', roots[0].node);
 
   if (upcasts.length) {
     const [{ node, class: declared }] = upcasts;
