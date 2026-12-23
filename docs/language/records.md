@@ -64,7 +64,19 @@ A record whose fields hold records of its own type, directly or through other re
 - A tuple of one element type (`readonly [number, number]`, also with element names) is an array of that type.
 - A tuple of different element types (`[string, number]`) is a record with fields `_0`, `_1`, ... (immutable, like other records).
 - Tuple literals, `as const` tuples, reads by a literal index of a required element (typed exactly, not optional), the `length` of a tuple of fixed length, and destructuring in declarations (also a rest element, `const [head, ...tail] = row`) and `for (const [a, b] of pairs)` are supported.
-- Optional and rest elements, reads by a computed index of a mixed tuple, `pop` of a tuple and `let` destructuring in `for...of` fail at conversion. A `for...of` head assigning existing names (`for ([k, v] of pairs)`) and destructuring assignments (`[a, b] = pair`) are supported (see [Values and control flow](control-flow.md#locals-and-statements)).
+- Reads by a computed index of a tuple of mixed required elements, `pop` of such a tuple and `let` destructuring in `for...of` fail at conversion. A `for...of` head assigning existing names (`for ([k, v] of pairs)`) and destructuring assignments (`[a, b] = pair`) are supported (see [Values and control flow](control-flow.md#locals-and-statements)).
+
+### Optional and rest elements
+
+A tuple with optional elements (`[start: number, end?: number]`), a tuple with a rest element beside other types (`[string, ...number[]]`) and a union of tuples of different shapes (`[ok: true, value: number] | [ok: false, error: string]`), `readonly` or not, is an [array](arrays.md) of the union of its element types. So it behaves as in JavaScript: its `length` counts the elements it has, an element it lacks differs from one holding `undefined` (in `length`, `JSON.stringify` and printing), and aliases see its writes.
+
+- Reads by a literal index, destructuring (with defaults, holes, rest and nested patterns, in declarations, parameters, callbacks and `for...of`) and narrowing by a discriminating element take the type TypeScript gives each position.
+- `length`, `for...of`, `includes`, `indexOf`, `map`, `filter`, `find`, `join`, `String`, `JSON.stringify`, `console.log`, spreads into arrays, and spreads into parameters (positions past the end are passed as `undefined`, which defaults take) work as they do on arrays.
+- They can be parameters (also `...args: [name: string, count?: number]`), results, locals, fields, and elements of arrays and `Map` values.
+- An element is written at a literal index no further than the required elements (`p[1] = 2` of `[string, number?]`). A tuple of one element type can also `push` and `unshift`.
+- Elements are numbers, strings, booleans, `bigint`s and other types a [union](dynamic-values.md) can hold, or all of one type.
+
+Fails at conversion: `pop`, `shift`, `splice`, `sort`, `reverse`, `fill`, `copyWithin`, setting `length` and `delete` (also `push` and `unshift` of mixed elements), which would move elements away from their positions' types; writes at a computed index or further along; passing one where an array another function could change is expected (`(string | number)[]`: declare it `readonly`, or pass `[...tuple]`); giving a tuple of required elements where one of these is expected; a default for an element that may be `null`; and a spread of a tuple with a rest element into parameters before a rest parameter.
 
 ## Dictionaries
 
