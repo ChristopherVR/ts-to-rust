@@ -191,7 +191,7 @@ impl Emitter<'_> {
             };
             write!(
                 text,
-                "\n/// A module binding `{public}` assigns. Reading it before then runs `{public}`.\n#[doc(hidden)]\npub struct {LOADED}<T>(::std::sync::OnceLock<T>);\n\nimpl<T> {LOADED}<T> {{\n    const fn new() -> Self {{\n        Self(::std::sync::OnceLock::new())\n    }}\n\n    fn set(&self, value: T) {{\n        let _ = self.0.set(value);\n    }}\n}}\n\nimpl<T> ::core::ops::Deref for {LOADED}<T> {{\n    type Target = T;\n\n    fn deref(&self) -> &T {{\n        if self.0.get().is_none() {{\n            {load}\n        }}\n        self.0\n            .get()\n            .expect(\"a module binding was read before its declaration ran, or loading failed\")\n    }}\n}}\n"
+                "\n/// A module binding `{public}` assigns. Reading it before then runs `{public}`.\n#[doc(hidden)]\npub struct {LOADED}<T>(::std::sync::OnceLock<T>);\n\nimpl<T> {LOADED}<T> {{\n    const fn new() -> Self {{\n        Self(::std::sync::OnceLock::new())\n    }}\n\n    fn set(&self, value: T) {{\n        let _ = self.0.set(value);\n    }}\n\n    #[allow(dead_code)]\n    fn __tsr_value(&self) -> T\n    where\n        T: Copy,\n    {{\n        **self\n    }}\n}}\n\nimpl<T> ::core::ops::Deref for {LOADED}<T> {{\n    type Target = T;\n\n    fn deref(&self) -> &T {{\n        if self.0.get().is_none() {{\n            {load}\n        }}\n        self.0\n            .get()\n            .expect(\"a module binding was read before its declaration ran, or loading failed\")\n    }}\n}}\n"
             )
             .expect("writing to a String cannot fail");
         }

@@ -148,3 +148,15 @@ test('state holding functions built at load is filled by init()', t => compareSt
 const handlers: Array<(x: number) => number> = [];
 handlers.push(x => x + 1);
 export function run(): string { let s = ''; for (const h of handlers) s += h(2); return s; }`, ['run']));
+
+test('numbers and booleans module code sets are used as values anywhere', t => compareStrings(t, `
+  const port = Number(process.env.TS_TO_RUST_NOT_SET ?? '8080');
+  const debug = process.env.TS_TO_RUST_NOT_SET === '1';
+  const workers = Number(process.env.TS_TO_RUST_NOT_SET ?? '4');
+  if (Number.isNaN(port) || !Number.isInteger(port) || port <= 0) throw new Error(\`bad port \${port}\`);
+  const half = Math.floor(workers / 2);
+  export function run(): string {
+    return [port, debug, -workers, !debug, workers ** 2, half, Number.isFinite(workers), Math.abs(-port), port % 7,
+      debug ? 'd' : 'p', Math.max(workers, 2), Math.sqrt(workers), workers.toFixed(2), String(port), port.toString(16)].join();
+  }
+`, ['run']));
