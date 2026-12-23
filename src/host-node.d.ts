@@ -254,9 +254,10 @@ declare module 'node:readline' {
     close(): void;
     [Symbol.asyncIterator](): AsyncIterableIterator<string>;
   }
-  export function createInterface(options: ReadLineOptions): Interface;
-  export interface ReadLineOptions {
-    input: import('node:stream').Readable<Buffer> | import('node:stream').Readable<string>;
+  export function createInterface(options: ReadLineOptions<Buffer>): Interface;
+  export function createInterface(options: ReadLineOptions<string>): Interface;
+  export interface ReadLineOptions<T = any> {
+    input: import('node:stream').Readable<T>;
     output?: NodeStdioStream;
     prompt?: string;
     crlfDelay?: number;
@@ -283,7 +284,8 @@ declare module 'node:readline/promises' {
     close(): void;
     [Symbol.asyncIterator](): AsyncIterableIterator<string>;
   }
-  export function createInterface(options: import('node:readline').ReadLineOptions): Interface;
+  export function createInterface(options: import('node:readline').ReadLineOptions<Buffer>): Interface;
+  export function createInterface(options: import('node:readline').ReadLineOptions<string>): Interface;
 }
 declare module 'readline/promises' {
   export * from 'node:readline/promises';
