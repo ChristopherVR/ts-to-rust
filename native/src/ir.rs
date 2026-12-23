@@ -218,6 +218,9 @@ pub(crate) struct JsonProperty {
     /// The property's name in JavaScript.
     pub key: String,
     pub v: JsonShape,
+    /// A property read by calling this function (a getter) instead of reading `field`.
+    #[serde(default)]
+    pub getter: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -425,6 +428,10 @@ pub(crate) struct InspectEntry {
     /// Optional insertion position for records created in several key orders.
     #[serde(default)]
     pub rank: Option<String>,
+    /// A property that is not data (an accessor or method of an object literal's class): what
+    /// shows for it, instead of a field's value.
+    #[serde(default)]
+    pub text: Option<String>,
     /// Boolean or nonnegative insertion position tracking presence.
     #[serde(default)]
     pub presence: Option<String>,
@@ -443,6 +450,9 @@ pub(crate) struct InspectObjectClass {
     /// An object standing for a class (a constructor value): shown as the class, `label`.
     #[serde(default)]
     pub text: bool,
+    /// The class of an object literal, whose objects show as plain objects.
+    #[serde(default)]
+    pub literal: bool,
 }
 
 #[derive(Debug, Deserialize)]
