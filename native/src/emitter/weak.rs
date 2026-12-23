@@ -62,6 +62,17 @@ impl Emitter<'_> {
             | WeakOp::KeyType => 1..=1,
             WeakOp::Get | WeakOp::Has | WeakOp::Add | WeakOp::Delete | WeakOp::Unregister => 2..=2,
             WeakOp::Set => 3..=3,
+            WeakOp::GapPut
+            | WeakOp::GapRead
+            | WeakOp::GapDrop
+            | WeakOp::GapKeys
+            | WeakOp::GapMark
+            | WeakOp::GapUnmark
+            | WeakOp::GapMarked
+            | WeakOp::GapMarks => return self.gap_call(op, args, scope),
+            WeakOp::Clone | WeakOp::GapClone => {
+                return invalid("structuredClone is not a weak operation");
+            }
             WeakOp::Register => 3..=4,
         };
         if !arity.contains(&args.len()) {
@@ -402,6 +413,16 @@ impl Emitter<'_> {
                     ),
                 )
             }
+            WeakOp::GapPut
+            | WeakOp::GapRead
+            | WeakOp::GapDrop
+            | WeakOp::GapKeys
+            | WeakOp::GapMark
+            | WeakOp::GapUnmark
+            | WeakOp::GapMarked
+            | WeakOp::GapMarks
+            | WeakOp::Clone
+            | WeakOp::GapClone => unreachable!("lowered by gap_call or clone_call"),
         })
     }
 }

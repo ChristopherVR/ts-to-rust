@@ -168,7 +168,7 @@ An index `i++` reads `i`, as JavaScript does. Between the test (or the making of
 
 A length change of such an array must keep a valid length no greater than the array's: `a.length = 0`, a length the array had before (`const mark = a.length; ...; a.length = mark`, with nothing shortening it in between), `Math.min(a.length, n)` of a non-negative integer `n`, `a.length = n` with `n` an integer shown to be from 0 to the length (`if (Number.isInteger(n) && n >= 0 && n < a.length)`), or `a.length--`, `a.length -= k` and `a.length = a.length - k` (`k` a literal) of an array shown to have at least `k` elements as for writes from the end. A length change of a field or a parameter makes arrays of its kind [shared handles](sharing.md); on a `const` or `let` local, any length change makes it an array with [holes](#holes).
 
-A write that the program does not show this for makes a `const` or `let` local made by an array literal, `new Array(n)` or `map` an array with [holes](#holes), which is exact for every index from 0, and so does a write to a parameter of a module function that its callers lend such locals, to a class field, or to module data made by an array literal (see [Fields and module data](#fields-and-module-data)). On other arrays it is written with a test of the index where [Any index](#any-index) allows, and otherwise (a record field, a parameter of a method, a value read from another collection) as [Arrays other code holds](#arrays-other-code-holds) describes, or fails at conversion. No element write shown here panics at run time (in generic code, whose elements have a type parameter's type, a write that leaves a gap still does).
+A write that the program does not show this for makes a `const` or `let` local made by an array literal, `new Array(n)` or `map` an array with [holes](#holes), which is exact for every index from 0, and so does a write to a parameter of a module function that its callers lend such locals, to a class field, or to module data made by an array literal (see [Fields and module data](#fields-and-module-data)). On other arrays it is written with a test of the index where [Any index](#any-index) allows, and otherwise (a record field, a parameter of a method, a value read from another collection) as [Arrays other code holds](#arrays-other-code-holds) describes, or fails at conversion. No element write shown here panics at run time.
 
 ## Any index
 
@@ -178,7 +178,7 @@ A write that the program does not show this for makes a `const` or `let` local m
 - Elements that admit `undefined` (and not `null`) can stay dense: a write past the end first fills the gap with `undefined`. This applies when nothing tells a hole from a stored `undefined`: no method that skips holes or keeps them (`forEach`, `map`, `filter`, `indexOf`, `slice`, `splice`, `keys` and the like), and no console output or inspection of an object holding the field. `new Array(n)` without a fill is then filled with `undefined`.
 - Another index writes a dictionary beside the array, and a read at an index that may not be an array index reads it there, so `items[-1]` reads what `items[-1] = v` stored. `length`, iteration and `JSON.stringify` do not see these properties, as in JavaScript.
 
-The write must be a statement `array[index] = value;` with a number index that reads the same however often it runs (or `i++`, `--i`). The array may only be indexed, measured, iterated, spread, given to `Array.from` or `JSON.stringify`, changed by the array methods that do not hand it to other code, or given a new array (which has no properties). Passing, returning, storing or destructuring it, `in`, `Object.keys`, and console output or inspection of it or of an object holding it could see the properties, so such a program is converted as below, or refused.
+The write must be a statement `array[index] = value;` with a number index that reads the same however often it runs (or `i++`, `--i`). The array may only be indexed, measured, iterated, spread, given to `Array.from` or `JSON.stringify`, changed by the array methods that do not hand it to other code, or given a new array (which has no properties). Passing, returning, storing or destructuring it, `in`, `Object.keys`, and console output or inspection of it or of an object holding it could see the properties, so such a program is converted as below.
 
 ## Arrays other code holds
 
@@ -194,17 +194,24 @@ The compiler then gives the elements a type that includes the gap, in every decl
 - The write replaces an element, appends one, or leaves a gap before it. A length change that may grow the array does the same, and an invalid length throws the `RangeError`. The array and the index are evaluated once, before the value.
 - `a[i]`, `at`, `for...of`, `keys`, `entries`, spreads, `Array.from` and `includes` read a gap as `undefined`. `forEach`, `map` (which keeps the gap), `filter`, `some`, `every`, `reduce`, `reduceRight`, `flatMap` and `indexOf` skip it. `push`, `pop`, `shift`, `unshift`, `splice`, `slice` and `fill` work as in JavaScript. `sort` moves a gap to the end without calling the comparator, `join` writes an empty string and `JSON.stringify` writes `null`.
 - An `undefined` read where the program computes gives `NaN`, in text it gives `undefined`, and a property read of it throws JavaScript's `TypeError`, which a `catch` sees. Elsewhere, an asserted element (`a[i]!`) that is missing follows the rule for [non-null assertions](control-flow.md#non-null-assertions).
+- `console.log`, `util.inspect` and `util.format` show gaps and plain properties as Node.js does (`[ 1, <1 empty item>, 3, '-1': 5 ]`), also inside records, class instances, Maps and other arrays. `String(a)`, templates and `toString` join the elements.
+- `Object.keys`, `Object.values`, `Object.entries`, `Object.hasOwn`, `in` (with a number) and `for...in` see the elements that are there, then the plain properties in the order they were made.
+- `concat` (on either side) and `copyWithin` keep gaps; `toReversed`, `toSorted` and `with` store `undefined` for them; `flat` leaves them out. `structuredClone` copies gaps and properties, and an array held twice stays one array in the copy.
+- A write is a value (`return cache[n] = v`, `groups[k] ?? (groups[k] = [])`, `a[i]++`), `a[i] ||= v` and `a[i] &&= v` read and write one element, and `const [first, second = 0, ...rest] = a` reads elements by position, also in a parameter, a `for...of` variable or a nested pattern.
+- Elements can have a type declared inside a function, or a type parameter's type: `function put<T>(xs: T[], i: number, v: T) { xs[i] = v; }` and `class Grid<T>` leave gaps as JavaScript does.
 - When the program stores `undefined` in such an array (a spread copy `[...a]` has `undefined` where `a` had a gap), and uses it in a way that tells the two apart, those positions are remembered beside the array.
 - When a write's index may be negative, fractional or `NaN` and the program may read such an index, the write sets a plain property, held beside the array. It does not count for `length`, iteration or `JSON.stringify`, and a copy does not have it, as in JavaScript.
 - Elements can be numbers, booleans, strings, records, class instances, other arrays, and values that may be `null` (a board of `string | null` cells).
 
 The whole program must use such arrays in ways that stay exact. It is refused, with the message for the write, when it:
 
-- gives one, or an object holding one, to `console.log`, `util.inspect`, `structuredClone`, `Object.keys` and the other `Object` functions, `in`, `for...in`, or a place that takes a dynamic value (`unknown`, `any`), all of which could show the gaps or the properties;
-- uses `concat`, `copyWithin`, `with`, `toReversed`, `flat` or `toString` on one, `reverse` on one that may also store `undefined`, `sort` on one whose elements may be `null`, or a logical assignment of an element that may be a gap (`a[i] ||= v`; `??=` works);
-- uses the write as a value (`x = a[i] = v`);
-- destructures elements by position (`const [first] = a`);
-- holds elements of a type declared inside a function;
+- stores one, or an object holding one, in a place that takes a dynamic value (`unknown`, `any`). Passing one to a function whose `unknown` parameter is only shown, serialized or tested works;
+- passes a type that may be `undefined` to generic code that writes such arrays (`put<number | undefined>(xs, i, v)`), as generic code could not tell its stored `undefined` from a gap;
+- sorts one whose elements may be `null`, or calls a method such as `forEach` or `sort` on one whose own elements may be `undefined`;
+- joins arrays with spread arguments (`a.concat(...rows)`) or a value that may or may not be an array, or turns one of objects into text;
+- loops with `for...in` over one while the loop calls functions or methods that may take elements out;
+- takes elements apart by position with a default that runs code inside a parameter or a nested pattern, or in a declaration of several variables;
+- uses `a[i] &&= v`, or a compound write whose array or index runs code, as a value;
 - without `noUncheckedIndexedAccess`, uses an element that may be a gap where a value is needed (check it, or use `??` or `!`).
 
 Prove the index, copy with `Array.from({ length: n }, (_, i) => a[i] ?? 0)`, or fill the array first (`while (a.length <= i) a.push(0)`) to keep such an array dense.

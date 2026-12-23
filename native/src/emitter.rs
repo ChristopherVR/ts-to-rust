@@ -3,11 +3,13 @@ mod appends;
 mod bigints;
 mod buffers;
 mod classes;
+mod clones;
 mod dynamic;
 mod dynamic_host;
 mod error_inspect;
 mod errors;
 mod event_loop;
+mod gaps;
 mod generators;
 pub(crate) mod host;
 mod inspect;
@@ -768,8 +770,13 @@ impl<'m> Emitter<'m> {
             // (the object runtime comes later, on the condition below; see
             // `async_generator_cycles.rs`).
             let output = emitter.output.borrow();
-            let cycles =
-                output.contains("self::__tsr_object::") || output.contains("self::__tsr_weak::");
+            let cycles = [
+                "self::__tsr_object::",
+                "self::__tsr_weak::",
+                "self::__tsr_gaps::",
+            ]
+            .iter()
+            .any(|path| output.contains(path));
             drop(output);
             agen_cycles = Some(cycles);
             let runtime = if cycles {
@@ -934,7 +941,10 @@ impl<'m> Emitter<'m> {
             let module = union_module(&emitter.output.borrow());
             emitter.output.borrow_mut().push_str(&module);
         }
-        let weak = emitter.output.borrow().contains("self::__tsr_weak::");
+        // (The extras of arrays with gaps are kept in weak maps.)
+        let weak = ["self::__tsr_weak::", "self::__tsr_gaps::"]
+            .iter()
+            .any(|path| emitter.output.borrow().contains(path));
         if weak || emitter.output.borrow().contains("self::__tsr_object::") {
             if emitter.uses_global_name("__tsr_object") {
                 return invalid("module binding conflicts with the object helper");
@@ -1037,6 +1047,16 @@ impl<'m> Emitter<'m> {
                 let thrown = emitter.thrown_trace();
                 emitter.output.borrow_mut().push_str(&thrown);
             }
+        }
+        if emitter.output.borrow().contains("self::__tsr_gaps::") {
+            if emitter.uses_global_name("__tsr_gaps") {
+                return invalid("module binding conflicts with the runtime of arrays with gaps");
+            }
+            emitter.output.borrow_mut().push('\n');
+            emitter
+                .output
+                .borrow_mut()
+                .push_str(include_str!("gap_extras.rs"));
         }
         if weak {
             if emitter.uses_global_name("__tsr_weak") {
@@ -12130,6 +12150,12 @@ impl<'m> Emitter<'m> {
                 )?;
                 (ty, wrap(rust))
             }
+            Expr::WeakCall {
+                op: op @ (crate::ir::WeakOp::Clone | crate::ir::WeakOp::GapClone),
+                args,
+                classes,
+                ..
+            } => self.clone_call(*op, args, classes, scope)?,
             Expr::WeakCall { op, args, ty, .. } => self.weak_call(*op, args, *ty, scope)?,
             Expr::MathCall { name, args } => {
                 let numbers = || {
@@ -13977,6 +14003,7 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::Undefined { .. }
             | Expr::Js { .. }
             | Expr::Host { .. }
+            | Expr::WeakCall { op: crate::ir::WeakOp::GapKeys | crate::ir::WeakOp::GapMarks | crate::ir::WeakOp::GapClone | crate::ir::WeakOp::Clone, .. }
             | Expr::RegexCall { .. }
             | Expr::RegExpLiteral { .. }
             | Expr::RegExpNew { .. }

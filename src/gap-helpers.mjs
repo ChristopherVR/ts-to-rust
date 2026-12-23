@@ -1,11 +1,11 @@
 // The functions src/gap-arrays.mjs writes into a program whose arrays may have gaps.
 //
 // An array that may have gaps holds `undefined` in them (`(T | __TsrGap)[]`, with `T` never
-// `undefined`). What a dense array of these cannot hold is kept beside it, in a WeakMap that has an
-// entry only for arrays that need one: the plain properties a write at an index that is no array
-// index sets (`a[-1]`, `a[1.5]`), and which of its `undefined` elements the program stored (by
-// spreading an array with gaps, say), which the methods that skip gaps visit. A program that never
-// reads the one or never tells the other apart does without it.
+// `undefined`). What a dense array of these cannot hold is kept beside it (src/gap-extras.mjs), only
+// for arrays that need it: the plain properties a write at an index that is no array index sets
+// (`a[-1]`, `a[1.5]`), and which of its `undefined` elements the program stored (by spreading an
+// array with gaps, say), which the methods that skip gaps visit. A program that never reads the one
+// or never tells the other apart does without it.
 const INDEX = 'Number.isInteger(i) && i >= 0 && i < 4294967295';
 
 // Helpers for any element type (or for numbers).
@@ -29,17 +29,6 @@ export const GENERIC = {
   for (const v of a) made.push(v ?? NaN);
   return made;
 }`,
-  __tsrWidenG: `function __tsrWidenG<T>(a: readonly T[]): (T | __TsrGap)[] {
-  const made: (T | __TsrGap)[] = [];
-  for (const v of a) made.push(v);
-  return made;
-}`,
-  __tsrSetG: `function __tsrSetG<T>(a: (T | __TsrGap)[], i: number, v: T): void {
-  if (${INDEX}) {
-    while (a.length < i) a.push(undefined);
-    a[i] = v;
-  }
-}`,
   __tsrLength: `function __tsrLength<T>(a: (T | __TsrGap)[], n: number): void {
   if (!(Number.isInteger(n) && n >= 0 && n < 4294967296)) throw new RangeError('Invalid array length');
   while (a.length > n) a.pop();
@@ -48,147 +37,239 @@ export const GENERIC = {
 };
 
 // The helpers of one element type `T`: `props` keeps plain properties, `marks` tells the
-// `undefined` elements the program stored from gaps.
-export function kindHelpers(n, T, { props, marks }) {
+// `undefined` elements the program stored from gaps. Elements of a type no module can name (`infers`)
+// have generic helpers.
+export function kindHelpers(n, T, { props, marks, infers }) {
+  const P = infers ? '<T>' : '';
   const V = `${T} | __TsrGap`;
   const A = `(${V})[]`;
-  const extras = props || marks;
-  const own = `__tsrExtra${n}`;
-  const found = `__tsrExtras${n}.get(a)`;
   const helpers = {};
-  helpers[`__tsrWiden${n}`] = `function __tsrWiden${n}(a: readonly (${T})[]): ${A} {
+  // (Every key is an index where nothing writes a plain property that something reads.)
+  const read = key => props ? `__tsrGet${n}(a, ${key})` : `a[${key}]`;
+  helpers[`__tsrWiden${n}`] = `function __tsrWiden${n}${P}(a: readonly (${T})[]): ${A} {
   const made: ${A} = [];
   for (const v of a) made.push(v);
   return made;
 }`;
-  if (extras) {
-    helpers[own] = `class __TsrExtra${n} { readonly props = new Map<number, ${V}>(); readonly stored = new Set<number>(); }
-const __tsrExtras${n} = new WeakMap<readonly ${A}, __TsrExtra${n}>();
-function ${own}(a: readonly ${A}): __TsrExtra${n} {
-  const found = ${found};
-  if (found !== undefined) return found;
-  const made = new __TsrExtra${n}();
-  __tsrExtras${n}.set(a, made);
-  return made;
-}`;
-  }
-  helpers[`__tsrSet${n}`] = `function __tsrSet${n}(a: ${A}, i: number, v: ${V}): void {
+  helpers[`__tsrSet${n}`] = `function __tsrSet${n}${P}(a: ${A}, i: number, v: ${V}): void {
   if (${INDEX}) {
     while (a.length < i) a.push(undefined);
     a[i] = v;${marks ? `
-    if (v === undefined) ${own}(a).stored.add(i);
-    else ${found}?.stored.delete(i);` : ''}
-  }${props ? ` else ${own}(a).props.set(i, v);` : ''}
+    if (v === undefined) __tsrGapMark(a, i);
+    else __tsrGapUnmark(a, i);` : ''}
+  }${props ? ` else __tsrGapPut(a, i, v);` : ''}
 }`;
-  helpers[`__tsrGet${n}`] = `function __tsrGet${n}(a: readonly ${A} | null | undefined, i: number): ${T} | undefined {
+  helpers[`__tsrGet${n}`] = `function __tsrGet${n}${P}(a: readonly ${A} | null | undefined, i: number): ${T} | undefined {
   if (a === undefined || a === null) return undefined;
   if (${INDEX}) {
     const v = a[i];
     return v === undefined ? undefined : v;
   }
-  ${props ? `const p = ${found}?.props.get(i);
-  return p === undefined ? undefined : p;` : 'return undefined;'}
+  ${props ? 'return __tsrGapRead(a, i);' : 'return undefined;'}
 }`;
-  helpers[`__tsrDelete${n}`] = `function __tsrDelete${n}(a: ${A}, i: number): void {
+  helpers[`__tsrDelete${n}`] = `function __tsrDelete${n}${P}(a: ${A}, i: number): void {
   if (${INDEX}) {
     if (i < a.length) a[i] = undefined;${marks ? `
-    ${found}?.stored.delete(i);` : ''}
-  }${props ? ` else ${found}?.props.delete(i);` : ''}
+    __tsrGapUnmark(a, i);` : ''}
+  }${props ? ` else __tsrGapDrop(a, i);` : ''}
 }`;
-  helpers[`__tsrSort${n}`] = `function __tsrSort${n}(a: ${A}, compare: (x: ${T}, y: ${T}) => number): void {
+  helpers[`__tsrSort${n}`] = `function __tsrSort${n}${P}(a: ${A}, compare: (x: ${T}, y: ${T}) => number): void {
   const held: (${T})[] = [];
   for (const v of a) if (v !== undefined) held.push(v);
   held.sort(compare);
   const size = a.length;${marks ? `
-  const stored = ${found}?.stored;
-  const kept = stored?.size ?? 0;` : ''}
+  const kept = __tsrGapMarks(a);
+  for (const i of kept) __tsrGapUnmark(a, i);` : ''}
   while (a.length > 0) a.pop();
   for (const v of held) a.push(v);
   while (a.length < size) a.push(undefined);${marks ? `
-  if (stored !== undefined && kept > 0) {
-    stored.clear();
-    for (let i = 0; i < kept; i++) stored.add(held.length + i);
-  }` : ''}
+  for (let i = 0; i < kept.length; i++) __tsrGapMark(a, held.length + i);` : ''}
 }`;
-  helpers[`__tsrSortOf${n}`] = `function __tsrSortOf${n}(a: ${A}, compare: (x: ${T}, y: ${T}) => number): ${A} {
+  helpers[`__tsrSortOf${n}`] = `function __tsrSortOf${n}${P}(a: ${A}, compare: (x: ${T}, y: ${T}) => number): ${A} {
   __tsrSort${n}(a, compare);
   return a;
 }`;
-  helpers[`__tsrSorted${n}`] = `function __tsrSorted${n}(a: readonly ${A}, compare: (x: ${T}, y: ${T}) => number): ${A} {
+  helpers[`__tsrSorted${n}`] = `function __tsrSorted${n}${P}(a: readonly ${A}, compare: (x: ${T}, y: ${T}) => number): ${A} {
   const held: (${T})[] = [];
   for (const v of a) if (v !== undefined) held.push(v);
   held.sort(compare);
   const made: ${A} = [];
   for (const v of held) made.push(v);
   while (made.length < a.length) made.push(undefined);${marks ? `
-  const kept = ${found}?.stored.size ?? 0;
-  for (let i = 0; i < kept; i++) ${own}(made).stored.add(held.length + i);` : ''}
+  const kept = __tsrGapMarks(a).length;
+  for (let i = 0; i < kept; i++) __tsrGapMark(made, held.length + i);` : ''}
   return made;
 }`;
-  helpers[`__tsrOptional${n}`] = `function __tsrOptional${n}(v: ${V}): ${T} | undefined {
+  helpers[`__tsrOptional${n}`] = `function __tsrOptional${n}${P}(v: ${V}): ${T} | undefined {
   return v === undefined ? undefined : v;
 }`;
-  helpers[`__tsrResize${n}`] = `function __tsrResize${n}(a: ${A}, n: number): void {
+  helpers[`__tsrResize${n}`] = `function __tsrResize${n}${P}(a: ${A}, n: number): void {
   if (!(Number.isInteger(n) && n >= 0 && n < 4294967296)) throw new RangeError('Invalid array length');
   while (a.length > n) ${marks ? `__tsrPop${n}(a)` : 'a.pop()'};
   while (a.length < n) a.push(undefined);
 }`;
-  if (marks) {
-    helpers[`__tsrMark${n}`] = `function __tsrMark${n}(a: ${A}): ${A} {
-  a.forEach((v, i) => { if (v === undefined) ${own}(a).stored.add(i); });
+  // A write used as a value.
+  helpers[`__tsrPut${n}`] = `function __tsrPut${n}${P}(a: ${A}, i: number, v: ${T}): ${T} {
+  __tsrSet${n}(a, i, v);
+  return v;
+}`;
+  // `a[i]++` used as a value.
+  helpers[`__tsrStep${n}`] = `function __tsrStep${n}(a: (number | __TsrGap)[], i: number, by: number): number {
+  const v = ${read('i')} ?? NaN;
+  __tsrSet${n}(a, i, v + by);
+  return v;
+}`;
+  const isGap = at => marks ? `a[${at}] === undefined && !__tsrGapMarked(a, ${at})` : `a[${at}] === undefined`;
+  helpers[`__tsrConcat${n}`] = `function __tsrConcat${n}${P}(a: readonly ${A}, b: readonly ${A}): ${A} {
+  const made: ${A} = [];
+  for (const v of a) made.push(v);
+  for (const v of b) made.push(v);${marks ? `
+  for (const i of __tsrGapMarks(a)) __tsrGapMark(made, i);
+  for (const i of __tsrGapMarks(b)) __tsrGapMark(made, a.length + i);` : ''}
+  return made;
+}`;
+  helpers[`__tsrHas${n}`] = `function __tsrHas${n}${P}(a: readonly ${A}, i: number): boolean {
+  if (${INDEX}) return i < a.length && !(${isGap('i')});
+  ${props ? 'return __tsrGapKeys(a).some(key => key === i || Number.isNaN(key) && Number.isNaN(i));' : 'return false;'}
+}`;
+  helpers[`__tsrKeys${n}`] = `function __tsrKeys${n}${P}(a: readonly ${A}): string[] {
+  const made: string[] = [];
+  for (let i = 0; i < a.length; i++) if (!(${isGap('i')})) made.push(String(i));${props ? `
+  for (const key of __tsrGapKeys(a)) made.push(String(key));` : ''}
+  return made;
+}`;
+  helpers[`__tsrValues${n}`] = `function __tsrValues${n}${P}(a: readonly ${A}): ${marks ? A : `(${T})[]`} {
+  const made: ${marks ? A : `(${T})[]`} = [];
+  for (const key of __tsrKeys${n}(a)) {
+    const v = ${read('Number(key)')};
+    ${marks ? `if (v === undefined) __tsrGapMark(made, made.length);
+    made.push(v);` : 'if (v !== undefined) made.push(v);'}
+  }
+  return made;
+}`;
+  // Its elements, without the gaps and the plain properties.
+  helpers[`__tsrDense${n}`] = `function __tsrDense${n}${P}(a: readonly ${A}): ${marks ? A : `(${T})[]`} {
+  const made: ${marks ? A : `(${T})[]`} = [];
+  for (let i = 0; i < a.length; i++) {
+    const v = a[i];
+    ${marks ? `if (v !== undefined) made.push(v);
+    else if (__tsrGapMarked(a, i)) {
+      __tsrGapMark(made, made.length);
+      made.push(undefined);
+    }` : 'if (v !== undefined) made.push(v);'}
+  }
+  return made;
+}`;
+  helpers[`__tsrEntries${n}`] = `function __tsrEntries${n}${P}(a: readonly ${A}): [string, ${marks ? `${T} | undefined` : T}][] {
+  const made: [string, ${marks ? `${T} | undefined` : T}][] = [];
+  for (const key of __tsrKeys${n}(a)) {
+    const v = ${read('Number(key)')};
+    ${marks ? '' : 'if (v !== undefined) '}made.push([key, v]);
+  }
+  return made;
+}`;
+  helpers[`__tsrReversed${n}`] = `function __tsrReversed${n}${P}(a: readonly ${A}): ${A} {
+  const made: ${A} = [];
+  for (let i = a.length - 1; i >= 0; i--) {${marks ? `
+    if (a[i] === undefined) __tsrGapMark(made, made.length);` : ''}
+    made.push(a[i]);
+  }
+  return made;
+}`;
+  helpers[`__tsrWith${n}`] = `function __tsrWith${n}${P}(a: readonly ${A}, i: number, v: ${T}): ${A} {
+  const from = Number.isNaN(i) ? 0 : Math.trunc(i);
+  const at = from < 0 ? a.length + from : from;
+  if (at < 0 || at >= a.length) throw new RangeError('Invalid index : ' + String(i));
+  const made: ${A} = [];
+  for (const [j, held] of a.entries()) {${marks ? `
+    if (j !== at && held === undefined) __tsrGapMark(made, j);` : ''}
+    made.push(j === at ? v : held);
+  }
+  return made;
+}`;
+  helpers[`__tsrCopyWithin${n}`] = `function __tsrCopyWithin${n}${P}(a: ${A}, target: number, start: number, end: number): ${A} {
+  const size = a.length;
+  const place = (at: number): number => {
+    const whole = Number.isNaN(at) ? 0 : Math.trunc(at);
+    return whole < 0 ? Math.max(size + whole, 0) : Math.min(whole, size);
+  };
+  const to = place(target);
+  const from = place(start);
+  const count = Math.min(place(end) - from, size - to);
+  const moved: ${A} = [];
+  for (let i = 0; i < count; i++) moved.push(a[from + i]);${marks ? `
+  const stored: boolean[] = [];
+  for (let i = 0; i < count; i++) stored.push(__tsrGapMarked(a, from + i));` : ''}
+  for (const [i, v] of moved.entries()) {
+    __tsrSet${n}(a, to + i, v);${marks ? `
+    if (stored[i]) __tsrGapMark(a, to + i);
+    else __tsrGapUnmark(a, to + i);` : ''}
+  }
   return a;
 }`;
-    helpers[`__tsrStored${n}`] = `function __tsrStored${n}(a: readonly ${A}, i: number): boolean {
-  return ${found}?.stored.has(i) ?? false;
+  if (marks) {
+    helpers[`__tsrReverse${n}`] = `function __tsrReverse${n}${P}(a: ${A}): ${A} {
+  const marks = __tsrGapMarks(a);
+  a.reverse();
+  for (const i of marks) __tsrGapUnmark(a, i);
+  for (const i of marks) __tsrGapMark(a, a.length - 1 - i);
+  return a;
 }`;
-    helpers[`__tsrPush${n}`] = `function __tsrPush${n}(a: ${A}, v: ${V}): number {
-  if (v === undefined) ${own}(a).stored.add(a.length);
+    helpers[`__tsrFill${n}`] = `function __tsrFill${n}${P}(a: ${A}, v: ${T}, start: number, end: number): ${A} {
+  const size = a.length;
+  const place = (at: number): number => {
+    const whole = Number.isNaN(at) ? 0 : Math.trunc(at);
+    return whole < 0 ? Math.max(size + whole, 0) : Math.min(whole, size);
+  };
+  for (let i = place(start); i < place(end); i++) __tsrSet${n}(a, i, v);
+  return a;
+}`;
+    helpers[`__tsrMark${n}`] = `function __tsrMark${n}${P}(a: ${A}): ${A} {
+  for (let i = 0; i < a.length; i++) if (a[i] === undefined) __tsrGapMark(a, i);
+  return a;
+}`;
+    helpers[`__tsrStored${n}`] = `function __tsrStored${n}${P}(a: readonly ${A}, i: number): boolean {
+  return __tsrGapMarked(a, i);
+}`;
+    helpers[`__tsrPush${n}`] = `function __tsrPush${n}${P}(a: ${A}, v: ${V}): number {
+  if (v === undefined) __tsrGapMark(a, a.length);
   return a.push(v);
 }`;
     // Which elements are stored ones, moved as a change moves the elements.
-    helpers[`__tsrMoved${n}`] = `function __tsrMoved${n}(a: ${A}, start: number, removed: number, added: number): void {
-  const stored = ${found}?.stored;
-  if (stored === undefined || stored.size === 0) return;
-  const before: number[] = [];
-  for (const i of stored) before.push(i);
-  stored.clear();
+    helpers[`__tsrMoved${n}`] = `function __tsrMoved${n}${P}(a: ${A}, start: number, removed: number, added: number): void {
+  const before = __tsrGapMarks(a);
+  for (const i of before) __tsrGapUnmark(a, i);
   for (const i of before) {
-    if (i < start) stored.add(i);
-    else if (i >= start + removed) stored.add(i - removed + added);
+    if (i < start) __tsrGapMark(a, i);
+    else if (i >= start + removed) __tsrGapMark(a, i - removed + added);
   }
 }`;
-    helpers[`__tsrPop${n}`] = `function __tsrPop${n}(a: ${A}): ${T} | undefined {
+    helpers[`__tsrPop${n}`] = `function __tsrPop${n}${P}(a: ${A}): ${T} | undefined {
   const v = a.pop();
-  ${found}?.stored.delete(a.length);
+  __tsrGapUnmark(a, a.length);
   return v === undefined ? undefined : v;
 }`;
-    helpers[`__tsrShift${n}`] = `function __tsrShift${n}(a: ${A}): ${T} | undefined {
+    helpers[`__tsrShift${n}`] = `function __tsrShift${n}${P}(a: ${A}): ${T} | undefined {
   const v = a.shift();
   __tsrMoved${n}(a, 0, 1, 0);
   return v === undefined ? undefined : v;
 }`;
-    helpers[`__tsrUnshift${n}`] = `function __tsrUnshift${n}(a: ${A}, v: ${T}): number {
+    helpers[`__tsrUnshift${n}`] = `function __tsrUnshift${n}${P}(a: ${A}, v: ${T}): number {
   __tsrMoved${n}(a, 0, 0, 1);
   return a.unshift(v);
 }`;
-    helpers[`__tsrSlice${n}`] = `function __tsrSlice${n}(a: readonly ${A}, start: number, end: number): ${A} {
+    helpers[`__tsrSlice${n}`] = `function __tsrSlice${n}${P}(a: readonly ${A}, start: number, end: number): ${A} {
   const made = a.slice(start, end);
-  const stored = ${found}?.stored;
-  if (stored !== undefined && stored.size > 0) {
-    const from = Number.isNaN(start) ? 0 : start < 0 ? Math.max(0, a.length + Math.trunc(start)) : Math.trunc(start);
-    for (const i of stored) if (i >= from && i - from < made.length) ${own}(made).stored.add(i - from);
-  }
+  const from = Number.isNaN(start) ? 0 : start < 0 ? Math.max(0, a.length + Math.trunc(start)) : Math.trunc(start);
+  for (const i of __tsrGapMarks(a)) if (i >= from && i - from < made.length) __tsrGapMark(made, i - from);
   return made;
 }`;
-    helpers[`__tsrSplice${n}`] = `function __tsrSplice${n}(a: ${A}, start: number, count: number, items: readonly (${T})[]): ${A} {
+    helpers[`__tsrSplice${n}`] = `function __tsrSplice${n}${P}(a: ${A}, start: number, count: number, items: readonly (${T})[]): ${A} {
   const size = a.length;
   const from = Number.isNaN(start) ? 0 : start < 0 ? Math.max(0, size + Math.trunc(start)) : Math.min(size, Math.trunc(start));
   const removed = a.splice(start, count, ...__tsrWiden${n}(items));
-  const stored = ${found}?.stored;
-  if (stored !== undefined && stored.size > 0) {
-    for (const i of stored) if (i >= from && i < from + removed.length) ${own}(removed).stored.add(i - from);
-    __tsrMoved${n}(a, from, removed.length, items.length);
-  }
+  for (const i of __tsrGapMarks(a)) if (i >= from && i < from + removed.length) __tsrGapMark(removed, i - from);
+  __tsrMoved${n}(a, from, removed.length, items.length);
   return removed;
 }`;
   }

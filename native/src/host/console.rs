@@ -98,6 +98,8 @@ pub mod __tsr_host_console {
         Array(Vec<Value>),
         /// A hole of an array (only an element of `Array`), shown in `<n empty items>`.
         Hole,
+        /// A plain property of an array (`a[-1] = x`): only after the elements of `Array`.
+        Keyed(Vec<u16>, ::std::boxed::Box<Value>),
         /// A typed array: its constructor's name, element size in bytes and elements (numbers
         /// or bigints).
         Typed(&'static str, usize, Vec<Value>),
@@ -111,6 +113,12 @@ pub mod __tsr_host_console {
         Class(&'static str),
         /// An Error (see `formatError`).
         Error(::std::boxed::Box<Failure>),
+    }
+
+    /// The elements and the plain properties of an `Array`.
+    fn split_keyed(items: &[Value]) -> (&[Value], &[Value]) {
+        let keyed = items.iter().rev().take_while(|item| matches!(item, Value::Keyed(..))).count();
+        items.split_at(items.len() - keyed)
     }
 
     /// The frame a compiled program shows where Node.js lists the frames of the stack.
@@ -399,7 +407,7 @@ pub mod __tsr_host_console {
         fn format_value(&mut self, value: &Value, recurse: usize, typed_array: bool) -> Vec<u16> {
             let mut out = Vec::new();
             match value {
-                Value::Undefined | Value::Hole => push(&mut out, "undefined"),
+                Value::Undefined | Value::Hole | Value::Keyed(..) => push(&mut out, "undefined"),
                 Value::Null => push(&mut out, "null"),
                 Value::Bool(value) => push(&mut out, if *value { "true" } else { "false" }),
                 Value::Number(value) => number(&mut out, *value),
@@ -634,6 +642,7 @@ pub mod __tsr_host_console {
                 Value::Array(items) => {
                     // `formatArray` and `formatSpecialArray`: a run of holes is one entry, and
                     // holes count toward `maxArrayLength` as entries.
+                    let (items, named) = split_keyed(items);
                     let max = self.array_limit(items.len());
                     let empty = |count: usize| {
                         units(&format!(
@@ -676,6 +685,13 @@ pub mod __tsr_host_console {
                         let length = Value::Number(items.len() as f64);
                         let text = self.format_property(&units("length"), &length, recurse, true);
                         output.push(text);
+                    }
+                    keys += named.len();
+                    for item in named {
+                        if let Value::Keyed(key, item) = item {
+                            let text = self.format_property(key, item, recurse, false);
+                            output.push(text);
+                        }
                     }
                 }
                 Value::Typed(_, size, items) => {
@@ -1144,7 +1160,7 @@ pub mod __tsr_host_console {
     /// nothing), or `Err` for a circular structure.
     fn json_write(value: &Value, out: &mut Vec<u16>) -> Result<bool, ()> {
         match value {
-            Value::Undefined | Value::Hole | Value::Symbol(_) | Value::Class(_) => return Ok(false),
+            Value::Undefined | Value::Hole | Value::Keyed(..) | Value::Symbol(_) | Value::Class(_) => return Ok(false),
             Value::Null => push(out, "null"),
             Value::Bool(value) => push(out, if *value { "true" } else { "false" }),
             Value::Number(n) if n.is_finite() => out.extend(super::__tsr_int_ops::number_text(*n)),
@@ -1156,7 +1172,7 @@ pub mod __tsr_host_console {
             Value::Date(_, None) => push(out, "null"),
             Value::Array(items) => {
                 out.push(91);
-                for (index, item) in items.iter().enumerate() {
+                for (index, item) in split_keyed(items).0.iter().enumerate() {
                     if index > 0 {
                         out.push(44);
                     }
@@ -1208,7 +1224,7 @@ pub mod __tsr_host_console {
     /// by commas); `None` for a date, whose string depends on the time zone.
     fn string_of(value: &Value) -> Option<Vec<u16>> {
         Some(match value {
-            Value::Undefined | Value::Hole => units("undefined"),
+            Value::Undefined | Value::Hole | Value::Keyed(..) => units("undefined"),
             Value::Null => units("null"),
             Value::Bool(value) => units(if *value { "true" } else { "false" }),
             Value::Number(n) => super::__tsr_int_ops::number_text(*n),
@@ -1217,7 +1233,7 @@ pub mod __tsr_host_console {
             Value::Date(..) | Value::Class(_) => return None,
             Value::Array(items) | Value::Typed(_, _, items) => {
                 let mut out = Vec::new();
-                for (index, item) in items.iter().enumerate() {
+                for (index, item) in split_keyed(items).0.iter().enumerate() {
                     if index > 0 {
                         out.push(44);
                     }
@@ -1312,6 +1328,7 @@ pub mod __tsr_host_console {
     fn holds_error(value: &Value) -> bool {
         match value {
             Value::Error(_) => true,
+            Value::Keyed(_, item) => holds_error(item),
             Value::Array(items) | Value::Set(items) => items.iter().any(holds_error),
             Value::Map(entries) => entries
                 .iter()
@@ -1617,7 +1634,7 @@ pub mod __tsr_host_console {
 
     fn table_length(value: &Value) -> usize {
         match value {
-            Value::Array(items) | Value::Typed(_, _, items) => items.len(),
+            Value::Array(items) | Value::Typed(_, _, items) => split_keyed(items).0.len(),
             _ => 0,
         }
     }
@@ -1635,7 +1652,10 @@ pub mod __tsr_host_console {
                 .iter()
                 .enumerate()
                 .filter(|(_, item)| !matches!(item, Value::Hole))
-                .map(|(at, item)| (units(&at.to_string()), item))
+                .map(|(at, item)| match item {
+                    Value::Keyed(key, item) => (key.clone(), &**item),
+                    _ => (units(&at.to_string()), item),
+                })
                 .collect(),
             Value::Object(object) => object.fields.iter().map(|(key, item)| (key.to_vec(), item)).collect(),
             Value::Error(failure) => failure

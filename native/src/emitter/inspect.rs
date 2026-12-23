@@ -310,7 +310,8 @@ impl Emitter<'_> {
                     Self::inspect_view(key)
                 )
             }
-            InspectShape::Shared { v } => {
+            InspectShape::Shared { v, gaps: true } => self.inspect_gaps(v, ty, var, depth)?,
+            InspectShape::Shared { v, gaps: false } => {
                 let Some(root) = ty.class_name() else {
                     return invalid("inspect shared shape over a value that is not a handle");
                 };
@@ -386,7 +387,9 @@ impl Emitter<'_> {
                     self.inspect_scan(member, seen, list, text);
                 }
             }
-            InspectShape::Opt { v, .. } | InspectShape::Set { v } | InspectShape::Shared { v } => {
+            InspectShape::Opt { v, .. }
+            | InspectShape::Set { v }
+            | InspectShape::Shared { v, .. } => {
                 self.inspect_scan(v, seen, list, text);
             }
             InspectShape::Hole { v } | InspectShape::Array { v } => {

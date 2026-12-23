@@ -2,7 +2,7 @@
 // (src/gap-arrays.mjs): what the gaps and properties such writes leave do everywhere the array is
 // used, compared with Node.
 import { test } from 'node:test';
-import { compareAwaited, compareStrings, rejects } from './support/compare.mjs';
+import { compareAwaited, compareStrings } from './support/compare.mjs';
 
 // Application code whose writes stay inside the array when it runs.
 const ALGORITHMS = `
@@ -544,14 +544,17 @@ export function run(): string {
 }
 `, ['run'], {}, false, { noUncheckedIndexedAccess: false }));
 
-// What would show the gaps or the properties, or needs a dense array, stays refused.
-const REFUSED = /an element write whose index may be past the end|a field that may have holes/u;
+// Uses that show the gaps or the properties (more in test/gap-uses.test.mjs).
 const BOARD = 'interface B { v: number[] }\nfunction put(b: B, i: number): void { b.v[i] = 1; }\n';
-test('uses that would show the gaps stay refused', t => rejects(t, [
-  ['printed', BOARD + 'export function f(i: number): void { const b: B = { v: [] }; put(b, i); console.log(b); }', REFUSED],
-  ['listed keys', BOARD + 'export function f(i: number): string { const b: B = { v: [] }; put(b, i); return Object.keys(b.v).join(); }', REFUSED],
-  ['membership', BOARD + 'export function f(i: number): boolean { const b: B = { v: [] }; put(b, i); return i in b.v; }', REFUSED],
-  ['for...in', BOARD + 'export function f(i: number): number { const b: B = { v: [] }; put(b, i); let n = 0; for (const k in b.v) n += k.length; return n; }', REFUSED],
-  ['cloned', BOARD + 'export function f(i: number): number { const b: B = { v: [] }; put(b, i); return structuredClone(b).v.length; }', REFUSED],
-  ['a write used as a value', 'interface B { v: number[] }\nexport function f(b: B, i: number): number { return (b.v[i] = 1); }', REFUSED],
-]));
+test('uses that show the gaps match Node', t => compareStrings(t, BOARD + `
+import { inspect } from 'node:util';
+const board = (i: number): B => { const b: B = { v: [] }; put(b, i); return b; };
+function keys(i: number): string { return Object.keys(board(i).v).join(); }
+function member(i: number): boolean { const b = board(i); return i in b.v; }
+function listed(i: number): number { const b = board(i); let n = 0; for (const k in b.v) n += k.length; return n; }
+function cloned(i: number): number { return structuredClone(board(i)).v.length; }
+function written(b: B, i: number): number { return (b.v[i] = 1); }
+export function run(): string {
+  return [0, 2, 11, -1, 1.5].map(i => [inspect(board(i)), keys(i), member(i), listed(i), cloned(i), written(board(i), i)].join()).join('\\n');
+}
+`, ['run']));

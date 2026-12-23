@@ -98,14 +98,20 @@ export function cache(): string {
 test('public indexes append, leave holes and set properties as in Node', t => compareStrings(t, SETTERS, ['appendAndHoles', 'properties', 'locals']));
 test('arrays of optional elements fill gaps as in Node', t => compareStrings(t, OPTIONAL, ['ring', 'cache']));
 
-const SLOTS = 'export class S { private items: number[] = []; set(i: number, v: number): void { this.items[i] = v; } ';
-const REFUSED = /an element write whose index|a write past the end|a field that may have holes/u;
-test('writes whose properties something else could see still fail', t => rejects(t, [
-  ['the array is printed', SLOTS + 'show(): void { console.log(this.items); } }', REFUSED],
-  ['the object is printed', SLOTS + '}\nexport function f(): void { const s = new S(); s.set(-1, 1); console.log(s); }', REFUSED],
-  ['the keys are listed', SLOTS + 'keys(): string { return Object.keys(this.items).join(); } }', REFUSED],
-  ['membership is tested', SLOTS + 'has(i: number): boolean { return i in this.items; } }', REFUSED],
-]));
+test('writes whose properties something else sees match Node', t => compareStrings(t, `
+import { inspect } from 'node:util';
+class S {
+  private items: number[] = [];
+  set(i: number, v: number): this { this.items[i] = v; return this; }
+  show(): string { return inspect(this.items); }
+  keys(): string { return Object.keys(this.items).join(); }
+  has(i: number): boolean { return i in this.items; }
+}
+export function run(): string {
+  const s = new S().set(-1, 1).set(2, 5);
+  return [s.show(), inspect(s), s.keys(), s.has(-1), s.has(0), s.has(2)].join(' ');
+}
+`, ['run']));
 
 // Writes bounded by the sum a filled array is made with, typed by the fill value where needed.
 const LENGTHS = `
