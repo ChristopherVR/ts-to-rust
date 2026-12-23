@@ -20,6 +20,7 @@ mod load;
 mod locks;
 mod moves;
 mod namespaces;
+mod outside;
 mod promises;
 mod regexp;
 mod spills;
@@ -977,6 +978,10 @@ impl<'m> Emitter<'m> {
             } else {
                 runtime.replacen("    // @object-cycles\n", "", 1)
             };
+            runtime = outside::with_outside_events(
+                runtime,
+                host_runtimes.contains("super::__tsr_async::listen_outside"),
+            );
             emitter.output.borrow_mut().push_str(&runtime);
             if object_cycles {
                 let thrown = emitter.thrown_trace();
