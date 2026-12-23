@@ -6,6 +6,15 @@ import ts from 'typescript';
 
 export const LITERAL_CLASS = '__tsrObject';
 
+// A conversion's message without the names of the classes written for object literals, which
+// are not the program's: what they stand for, instead.
+export function describeLiterals(message) {
+  return message
+    .replace(/\bclass<TsrObject\w*>/gu, 'an object literal written as a class')
+    .replace(/\b(?:__tsrObject|TsrObject)\d+(?:_\d+)?\b/gu, 'the object literal')
+    .replace(/\b__tsrShape\d+\b/gu, 'the inline object type');
+}
+
 export const isLiteralClass = info => Boolean(info?.node?.name?.text.startsWith(LITERAL_CLASS));
 
 // The properties of an object of the literal class `info`, in order.

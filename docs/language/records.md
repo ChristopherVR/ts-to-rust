@@ -61,7 +61,7 @@ A record whose fields hold records of its own type, directly or through other re
 
 ## Object literals with getters and setters
 
-An object literal with a `get` or `set` accessor is one object with identity, in a function or at module level. So is one whose methods use `this` where `JSON.stringify` or a console method is given the object (directly or in an array), or where one of those methods is `toString`, `toJSON` or `valueOf` (other [methods using `this`](./functions.md#owned-function-values) are closures over their object):
+An object literal with a `get` or `set` accessor is one object with identity, in a function or at module level. So is one whose methods use `this` where `JSON.stringify` or a console method is given the object (directly or in an array), where one of those methods is `toString`, `toJSON` or `valueOf`, or in a generic function whose type parameters they name (other [methods using `this`](./functions.md#owned-function-values) are closures over their object):
 
 ```ts
 interface Cart { items: number[]; readonly total: number; add(n: number): void }
@@ -74,24 +74,29 @@ function createCart(): Cart {
 }
 ```
 
-It compiles as a [class](./classes.md) of one object, so `this`, `return this`, captured variables, aliasing, `===`, `Map` keys and `Set` members work as for class instances, and the property values are evaluated in the literal's order. An interface or object type alias that names such objects, where the literal is written or where its value goes, becomes [the union of their classes](./classes.md#unions-of-classes); its other literals become objects of classes too.
+It compiles as a [class](./classes.md) of one object, so `this`, `return this`, captured variables, aliasing, `===`, `Map` keys and `Set` members work as for class instances, and the property values are evaluated in the literal's order. An interface or object type alias that names such objects, where the literal is written or where its value goes, becomes [the union of their classes](./classes.md#unions-of-classes); its other literals become objects of classes too. An interface can extend other interfaces, the literal can be asserted as it (`as Cart`), and an object type written for a parameter, variable or result (`(o: { total: number })`) works as a named one does.
+
+A literal in a generic function whose members name its type parameters is a generic class, and a generic interface naming it (`function createStack<T>(): Stack<T>`) is that class. It can read the factory's locals that never change, and changes a `let` only it uses (`let value = initial;` read and written by its getter and setter).
+
+The literal can spread an object whose keys the program fixes: a constant written as an object literal of data properties (`{ ...defaults, get total() { ... } }`), or a parameter every call gives such objects with the same keys in the same order. Its keys are those Node.js gives (V8 defines the accessors written after a leading spread after the other properties there). A key can be computed from a constant string (`[KEY]: 0`), and `for (const key in object)` visits the keys.
 
 The object stays a plain object: every property is its own, in the literal's order. `Object.keys` lists them all; `Object.values`, `Object.entries` and `JSON.stringify` call the getters (`JSON.stringify` leaves methods out and calls `toJSON`); `console.log` and `util.inspect` show `[Getter]`, `[Setter]`, `[Getter/Setter]` and `[Function: name]`; `in` and `Object.hasOwn` find every property; and `...cart` or `const { total, ...rest } = cart` of a variable holding an object with only data and getters copies the values the getters return.
 
 These fail at conversion:
 
-- a literal that also has a spread or a computed or symbol key, and one in a generic function whose properties name its type parameters;
-- an interface that extends another or is generic, one a value is asserted as (`as Cart`), and passing the object where an object type is written inline (`(o: { total: number })`);
-- copying its methods or a setter without a getter (a spread, `Object.values`), `for...in`, and storing an object with accessors or methods in a dynamic value (`unknown` in an array, say);
+- other spreads (conditional ones, of a parameter some call gives other keys, of an object with methods), and computed keys that are not a constant string, symbol keys among them;
+- a generic literal reading a local that changes and other code uses, and a generic interface naming two literals;
+- copying its methods or a setter without a getter (a spread, `Object.values`), and storing an object with accessors or methods in a dynamic value (`unknown` in an array, say);
 - deep equality (`util.isDeepStrictEqual`, `assert.deepStrictEqual`) and `structuredClone`;
 - `%j` or `console.table` of one with getters, `%o` or `showHidden` of one with methods, and `JSON.stringify` of one whose getter can throw.
 
 ## Tuples
 
 - A tuple of one element type (`readonly [number, number]`, also with element names) is an array of that type. An element is written at a literal index (`pair[0] += 1`), and every name of the tuple sees it.
-- A tuple of different element types (`[string, number]`) is a record with fields `_0`, `_1`, ... (immutable, like other records).
+- A tuple of different element types (`[string, number]`) is a record with fields `_0`, `_1`, ... (immutable, like other records). Where the program writes an element of a tuple with those element types (`entry[1] += 2`, `entry[0]++`), such tuples are [arrays](arrays.md) of the union of their element types instead, and every name of one sees the write.
+- A tuple of required elements can be given where a tuple with optional or rest elements is expected (`[number, number]` as `[number, number?]`); it is then held as that array, so both names see writes.
 - Tuple literals, `as const` tuples, reads by a literal index of a required element (typed exactly, not optional), the `length` of a tuple of fixed length, and destructuring in declarations (also a rest element, `const [head, ...tail] = row`) and `for (const [a, b] of pairs)` are supported.
-- Reads by a computed index of a tuple of mixed required elements, `pop` of such a tuple and `let` destructuring in `for...of` fail at conversion. A `for...of` head assigning existing names (`for ([k, v] of pairs)`) and destructuring assignments (`[a, b] = pair`) are supported (see [Values and control flow](control-flow.md#locals-and-statements)).
+- Reads by a computed index of a tuple of mixed required elements and `pop` of such a tuple fail at conversion. `for (let [a, b] of pairs)` gives each turn bindings of its own. A `for...of` head assigning existing names (`for ([k, v] of pairs)`) and destructuring assignments (`[a, b] = pair`) are supported (see [Values and control flow](control-flow.md#locals-and-statements)).
 
 ### Optional and rest elements
 
@@ -100,10 +105,11 @@ A tuple with optional elements (`[start: number, end?: number]`), a tuple with a
 - Reads by a literal index, destructuring (with defaults, holes, rest and nested patterns, in declarations, parameters, callbacks and `for...of`) and narrowing by a discriminating element take the type TypeScript gives each position.
 - `length`, `for...of`, `includes`, `indexOf`, `map`, `filter`, `find`, `join`, `String`, `JSON.stringify`, `console.log`, spreads into arrays, and spreads into parameters (positions past the end are passed as `undefined`, which defaults take) work as they do on arrays.
 - They can be parameters (also `...args: [name: string, count?: number]`), results, locals, fields, and elements of arrays and `Map` values.
-- An element is written at a literal index no further than the required elements (`p[1] = 2` of `[string, number?]`). A tuple of one element type can also `push` and `unshift`.
+- An element is written at a literal index no further than the required elements (`p[1] = 2` of `[string, number?]`); a compound assignment, `++` or `--` of one works where its value is not used and the tuple is a name or a property (`p[0] += 1;`). A tuple of one element type can also `push` and `unshift`.
+- A tuple with a rest element spreads into parameters before a rest parameter (`emit(...entry)` for `emit(level, message, ...tags)`), when its required elements fill them.
 - Elements are numbers, strings, booleans, `bigint`s and other types a [union](dynamic-values.md) can hold, or all of one type.
 
-Fails at conversion: `pop`, `shift`, `splice`, `sort`, `reverse`, `fill`, `copyWithin`, setting `length` and `delete` (also `push` and `unshift` of mixed elements), which would move elements away from their positions' types; writes at a computed index or further along; compound assignments (`p[0] += 1`) of a tuple with optional elements or mixed types; passing one where an array another function could change is expected (`(string | number)[]`: declare it `readonly`, or pass `[...tuple]`); giving a tuple of required elements where one of these is expected; a default for an element that may be `null`; and a spread of a tuple with a rest element into parameters before a rest parameter.
+Fails at conversion: `pop`, `shift`, `splice`, `sort`, `reverse`, `fill`, `copyWithin`, setting `length` and `delete` (also `push` and `unshift` of mixed elements), which would move elements away from their positions' types; writes at a computed index or further along; a compound assignment of a tuple element whose value is used (`const n = p[0]++`); passing one where an array another function could change is expected (`(string | number)[]`: declare it `readonly`, or pass `[...tuple]`); a default for an element that may be `null`; and a spread of a tuple with a rest element into parameters before a rest parameter when its required elements do not fill them, or when it is not a name or a property.
 
 ## Dictionaries
 

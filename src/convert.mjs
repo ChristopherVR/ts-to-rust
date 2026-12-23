@@ -6,6 +6,7 @@ import { existsSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { analyzeFile } from './transpile.mjs';
+import { describeLiterals } from './literal-properties.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const maximumBytes = 16 * 1024 * 1024;
@@ -44,11 +45,19 @@ export function writeAtomically(output, content) {
 // line prints. Nothing is written when the conversion fails.
 export function convert({ input, output, project, emitter, allowPackages, compilePackages, packageSources,
   interopPackages, builtinPackages, isolatedExports = false, virtualClock = false, target: platform = 'node' }) {
-  const ir = analyzeFile(resolve(input), project && resolve(project), { allowPackages, compilePackages, packageSources,
-    interopPackages, builtinPackages, isolatedExports, target: platform });
-  // Timers on a virtual clock, for deterministic tests (docs/language/async.md#timers).
-  if (virtualClock) ir.virtualclock = true;
-  const rust = emitNative(ir, emitter);
+  let ir;
+  let rust;
+  try {
+    ir = analyzeFile(resolve(input), project && resolve(project), { allowPackages, compilePackages, packageSources,
+      interopPackages, builtinPackages, isolatedExports, target: platform });
+    // Timers on a virtual clock, for deterministic tests (docs/language/async.md#timers).
+    if (virtualClock) ir.virtualclock = true;
+    rust = emitNative(ir, emitter);
+  } catch (error) {
+    // (A stack overflow is retried with a larger stack: its error is passed on as it is.)
+    if (!(error instanceof RangeError)) error.message = describeLiterals(error.message);
+    throw error;
+  }
   const target = resolve(output);
   // The Cargo dependencies the generated module needs (interop mode, host APIs), beside it.
   const dependencies = target.replace(/\.rs$/u, '.deps.toml');
