@@ -1122,6 +1122,12 @@ Host APIs:
 - Fixed: Rust that failed to build with `-D warnings` (unreachable code) where the value of a call that
   never returns was used; and `console.log` of a module constant whose getter replaces a spread
   property, which showed the getter's value, fails at conversion.
+- Fixed: the bytes of `readFileSync(path)` and `readFile(path)`, a Buffer in Node.js, converted to
+  text as a `Uint8Array` once kept in a variable (`data.toString()` gave "104,105"). They convert as
+  the Buffer does, and `Buffer.isBuffer` is true for them. Showing bytes that may be a file's but
+  cannot be traced to the read fails at conversion.
+- Fixed: a function that changes `process.argv` through its parameter changed a copy. It fails at
+  conversion where another read could miss the change.
 
 ## 0.1.0
 

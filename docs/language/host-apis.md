@@ -279,7 +279,7 @@ Named imports of these functions (also from `fs` and `fs/promises`):
 
 | Function | Notes |
 |---|---|
-| `readFileSync(path)`, `readFile(path)` | The file's bytes, a `Uint8Array` (Node.js returns a `Buffer`: decode with `readFileSync(path, encoding)` or `readFileSync(path).toString()` called at once, since the bytes kept in a variable print and convert as a `Uint8Array`'s). |
+| `readFileSync(path)`, `readFile(path)` | The file's bytes, typed `Uint8Array` (Node.js returns a `Buffer`). The bytes of a read, also kept in a `const` or taken with `subarray` or `slice`, convert to a string as the Buffer does: `data.toString()`, `String(data)`, a template, `+`; `Buffer.isBuffer(data)` is `true`. Printing them and `JSON.stringify` fail at conversion, as for every Buffer. So does showing or converting bytes that may be a file's but cannot be traced to the read (a parameter, a field, an array), and `slice` of them in a program that writes bytes, since a Buffer's `slice` shares memory: copy them with `new Uint8Array(data)`. |
 | `readFileSync(0)`, `readFileSync(0, encoding)` | All of standard input, a `Buffer` or a string. The descriptor is the literal `0`, a constant holding it or `process.stdin.fd`; other descriptors fail at conversion. `readFileSync('/dev/stdin')` reads that path, where the system has it. |
 | `readFileSync(path, encoding)`, `readFile(path, encoding)` | `encoding` is the literal `'utf8'`, `'utf-8'` or `'latin1'` (or `{ encoding }`): malformed UTF-8 reads as U+FFFD, and a byte order mark is kept, as in Node.js. |
 | `writeFileSync(path, data)`, `writeFile(path, data)` | A string is written as UTF-8 (a lone surrogate as U+FFFD); a `Uint8Array` as is. |
@@ -401,7 +401,7 @@ Node.js's `process` global (from `@types/node`, or the compiler's own declaratio
 
 | Member | Notes |
 |---|---|
-| `process.argv` | A new `string[]` each read: the executable's path twice (where Node.js has its executable and the script), then the arguments. Changing it in place (`process.argv.push(...)`, assigning an element) fails at conversion; copy it first. |
+| `process.argv` | A new `string[]` each read: the executable's path twice (where Node.js has its executable and the script), then the arguments. Changing it in place (`process.argv.push(...)`, assigning an element) fails at conversion, as does handing it to a function that changes it where another read could miss the change; copy it first. |
 | `process.env.NAME`, `process.env[name]` | `string \| undefined`, read from the environment when the expression runs. `process.env` itself is not a value (but see [names taken off `process`](#names-taken-off-process)), and assigning to it fails at conversion. |
 | `process.cwd()` | |
 | `process.platform` | Node.js's name of the operating system the program runs on (`'win32'`, `'linux'`, `'darwin'`, ...). |

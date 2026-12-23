@@ -19,6 +19,7 @@ import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './ho
 import { preferOwnNodeDeclarations } from './node-declarations.mjs';
 import { forOfBytes } from './buffer-iteration.mjs';
 import { voidListenerPromises } from './listener-promises.mjs';
+import { rewriteHostCopies } from './host-copies.mjs';
 import { rewriteProcessAliases } from './process-aliases.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
@@ -572,6 +573,13 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const aliased = rewriteProcessAliases(program, source, host, errorsOf);
   if (aliased) {
     program = aliased;
+    source = program.getSourceFile(input);
+  }
+  // Bytes of files are written as Buffers where Node.js shows one, and changes of `process.argv`
+  // that another read of it would miss fail (src/host-copies.mjs).
+  const shown = rewriteHostCopies(program, source, host, errorsOf, fail);
+  if (shown) {
+    program = shown;
     source = program.getSourceFile(input);
   }
   // Namespaces with values are written as module-level declarations (src/namespaces.mjs).
