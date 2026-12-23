@@ -7,6 +7,11 @@
 // JavaScript. A read at a position takes the type TypeScript gives that position. (Tuples with
 // only required elements stay records, and tuples of one element type stay arrays.)
 //
+// A tuple with only required elements is held so too when the program writes an element of a
+// tuple with its element types (`e[1] = 2` of `[string, number]`), which a record cannot take,
+// or gives one where a tuple of this kind is expected (`[number, number]` as
+// `[number, number?]`): both names then see one array.
+//
 // The position types hold only while nothing moves elements, so changes that would
 // (`pop`, `splice`, a write far past the end, ...) fail at conversion, as does handing such a
 // tuple on as an array another function could change.
@@ -19,7 +24,8 @@ const MUTATORS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', '
 const ADDING = new Set(['push', 'unshift']);
 
 export function createTupleArrays({ checker, fail, ownedType, toFunc, hasFn, typeAt, optionsAt, mayBeEmpty, stripParens,
-  unionAt, unionNarrowed, elementOf, elementRead, definedOf, nullishOf, optionalOf, arrayOf, valueType, coerce }) {
+  unionAt, unionNarrowed, elementOf, elementRead, definedOf, nullishOf, optionalOf, arrayOf, valueType, coerce,
+  sourceFiles }) {
   const required = flag => Boolean(flag & ts.ElementFlags.Required);
   const open = tuple => tuple.target.elementFlags.some(flag => !required(flag));
   // The tuples whose element types are being compiled: a tuple type that holds itself
@@ -38,6 +44,74 @@ export function createTupleArrays({ checker, fail, ownedType, toFunc, hasFn, typ
   const mixed = tuple => guarded(tuple, () => new Set(checker.getTypeArguments(tuple)
     .map(item => ownedType(checker.getNonNullableType(item)))).size > 1) ?? true;
 
+  // The element types of a tuple, which decide its representation: literal types as their base
+  // types, so that `['a', 1]` and `[string, number]` are one kind.
+  const signature = tuple => checker.getTypeArguments(tuple)
+    .map(item => checker.typeToString(checker.getBaseTypeOfLiteralType(item), undefined, ts.TypeFormatFlags.NoTruncation))
+    .join(', ');
+  const closedTuple = type => type && checker.isTupleType(type) && !open(type);
+  const differing = tuple => new Set(checker.getTypeArguments(tuple).map(item => checker.typeToString(
+    checker.getNonNullableType(checker.getBaseTypeOfLiteralType(item))))).size > 1;
+
+  // The closed tuples held as arrays although they need not be (see above): `written`, the
+  // signatures of the mixed tuples whose elements the program writes, and `widened`, the
+  // signatures of those given where a tuple held here is expected, with that type.
+  let choices;
+  function chosen() {
+    if (choices) return choices;
+    choices = { written: new Set(), widened: new Map() };
+    const flows = [];
+    for (const file of sourceFiles()) {
+      (function visit(node) {
+        const assigned = ts.isBinaryExpression(node) && node.operatorToken.kind >= K.FirstAssignment
+          && node.operatorToken.kind <= K.LastAssignment ? node.left
+          : (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+            && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) ? node.operand : undefined;
+        if (assigned) {
+          const target = stripParens(assigned);
+          if (ts.isElementAccessExpression(target)) {
+            const type = checker.getNonNullableType(checker.getTypeAtLocation(target.expression));
+            if (closedTuple(type) && differing(type)) choices.written.add(signature(type));
+          }
+        }
+        // (A literal is built as what it is given to, and a spread copies.)
+        if (ts.isExpression(node) && !ts.isSpreadElement(node.parent) && !ts.isArrayLiteralExpression(stripParens(node))) {
+          const context = checker.getContextualType(node);
+          if (context) flows.push([context, checker.getTypeAtLocation(node), 0]);
+        }
+        ts.forEachChild(node, visit);
+      })(file);
+    }
+    // A flow into an element of an array or Map is one into its tuples too.
+    while (flows.length) {
+      const [expected, actual, depth] = flows.pop();
+      if (!expected || !actual || depth > 3) continue;
+      const wanted = checker.getNonNullableType(expected);
+      const given = checker.getNonNullableType(actual);
+      if (wanted === given) continue;
+      if (checker.isArrayType(wanted) && checker.isArrayType(given)) {
+        flows.push([checker.getTypeArguments(wanted)[0], checker.getTypeArguments(given)[0], depth + 1]);
+        continue;
+      }
+      if (!closedTuple(given)) continue;
+      const targets = (wanted.isUnion() ? wanted.types : [wanted]).filter(part => checker.isTupleType(part));
+      if (targets.some(part => signature(part) === signature(given) && !open(part))) continue;
+      // (A rest tuple of one element type is a plain array, as such a required one is.)
+      const target = targets.find(part => heldOpen(part) && part.target.minLength <= given.target.fixedLength);
+      if (target && !choices.widened.has(signature(given))) {
+        choices.widened.set(signature(given), wanted.isUnion() ? wanted : target);
+      }
+    }
+    return choices;
+  }
+  const chosenClosed = tuple => chosen().widened.has(signature(tuple))
+    || differing(tuple) && chosen().written.has(signature(tuple));
+
+  // Whether an open tuple is held here: one of one element type with a rest element is a plain
+  // array.
+  const heldOpen = tuple => open(tuple)
+    && (tuple.target.elementFlags.some(flag => flag & ts.ElementFlags.Optional) || mixed(tuple));
+
   // The tuples a type stands for, when it is held as an array here; else undefined.
   function parts(type) {
     if (!type) return undefined;
@@ -47,11 +121,11 @@ export function createTupleArrays({ checker, fail, ownedType, toFunc, hasFn, typ
       // (Tuples of one shape, such as the rows of an `as const` table, stay one record.)
       const shapes = all.some(open) ? undefined : guarded(type,
         () => new Set(all.map(part => checker.getTypeArguments(part).map(item => ownedType(item)).join(';'))));
-      return !shapes || shapes.size > 1 ? all : undefined;
+      return !shapes || shapes.size > 1 || all.some(chosenClosed) ? all : undefined;
     }
-    if (!checker.isTupleType(type) || !open(type)) return undefined;
-    const optional = type.target.elementFlags.some(flag => flag & ts.ElementFlags.Optional);
-    return optional || mixed(type) ? [type] : undefined;
+    if (!checker.isTupleType(type)) return undefined;
+    if (!open(type)) return chosenClosed(type) ? [type] : undefined;
+    return heldOpen(type) ? [type] : undefined;
   }
   const held = type => Boolean(parts(type));
   // The tuple type of an expression or pattern, `undefined` and `null` aside: the narrowed type,
@@ -67,6 +141,11 @@ export function createTupleArrays({ checker, fail, ownedType, toFunc, hasFn, typ
   // The compiled type of a type held here, `null` for one that cannot be held, else undefined.
   function compiled(type) {
     if (!held(type)) return undefined;
+    // (A required tuple given where an optional one is expected is that array.)
+    if (checker.isTupleType(type) && !open(type)) {
+      const wider = chosen().widened.get(signature(type));
+      if (wider && wider !== type) return compiled(wider) ?? null;
+    }
     const element = checker.getIndexTypeOfType(type, ts.IndexKind.Number);
     const item = element && guarded(type, () => toFunc(ownedType(element)));
     return item && item !== 'bytes' && item !== 'dataview' && !hasFn(item) ? arrayOf(item) : null;

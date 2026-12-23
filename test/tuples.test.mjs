@@ -53,11 +53,9 @@ test('tuple element reads by literal index, and destructuring in declarations an
   await compareStrings(t, SOURCE, ['tuples', 'mixed', 'flipped']);
 });
 
-test('tuple pop and mutable tuple destructuring fail closed', async t => {
+test('tuple pop fails closed', async t => {
   await rejects(t, [
     ['pop of a tuple', 'export function f(): number { const p: [number, number] = [1, 2]; p.pop(); return p[1]; }',
       /pop of a tuple is unsupported/u],
-    ['let destructuring in for...of', 'export function f(): number { let t = 0; const pairs: [number, number][] = [[1, 2]]; for (let [a] of pairs) { a += 1; t += a; } return t; }',
-      /must be const/u],
   ]);
 });

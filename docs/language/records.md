@@ -89,9 +89,10 @@ These fail at conversion:
 ## Tuples
 
 - A tuple of one element type (`readonly [number, number]`, also with element names) is an array of that type. An element is written at a literal index (`pair[0] += 1`), and every name of the tuple sees it.
-- A tuple of different element types (`[string, number]`) is a record with fields `_0`, `_1`, ... (immutable, like other records).
+- A tuple of different element types (`[string, number]`) is a record with fields `_0`, `_1`, ... (immutable, like other records). Where the program writes an element of a tuple with those element types (`entry[1] += 2`, `entry[0]++`), such tuples are [arrays](arrays.md) of the union of their element types instead, and every name of one sees the write.
+- A tuple of required elements can be given where a tuple with optional or rest elements is expected (`[number, number]` as `[number, number?]`); it is then held as that array, so both names see writes.
 - Tuple literals, `as const` tuples, reads by a literal index of a required element (typed exactly, not optional), the `length` of a tuple of fixed length, and destructuring in declarations (also a rest element, `const [head, ...tail] = row`) and `for (const [a, b] of pairs)` are supported.
-- Reads by a computed index of a tuple of mixed required elements, `pop` of such a tuple and `let` destructuring in `for...of` fail at conversion. A `for...of` head assigning existing names (`for ([k, v] of pairs)`) and destructuring assignments (`[a, b] = pair`) are supported (see [Values and control flow](control-flow.md#locals-and-statements)).
+- Reads by a computed index of a tuple of mixed required elements and `pop` of such a tuple fail at conversion. `for (let [a, b] of pairs)` gives each turn bindings of its own. A `for...of` head assigning existing names (`for ([k, v] of pairs)`) and destructuring assignments (`[a, b] = pair`) are supported (see [Values and control flow](control-flow.md#locals-and-statements)).
 
 ### Optional and rest elements
 
@@ -100,10 +101,11 @@ A tuple with optional elements (`[start: number, end?: number]`), a tuple with a
 - Reads by a literal index, destructuring (with defaults, holes, rest and nested patterns, in declarations, parameters, callbacks and `for...of`) and narrowing by a discriminating element take the type TypeScript gives each position.
 - `length`, `for...of`, `includes`, `indexOf`, `map`, `filter`, `find`, `join`, `String`, `JSON.stringify`, `console.log`, spreads into arrays, and spreads into parameters (positions past the end are passed as `undefined`, which defaults take) work as they do on arrays.
 - They can be parameters (also `...args: [name: string, count?: number]`), results, locals, fields, and elements of arrays and `Map` values.
-- An element is written at a literal index no further than the required elements (`p[1] = 2` of `[string, number?]`). A tuple of one element type can also `push` and `unshift`.
+- An element is written at a literal index no further than the required elements (`p[1] = 2` of `[string, number?]`); a compound assignment, `++` or `--` of one works where its value is not used and the tuple is a name or a property (`p[0] += 1;`). A tuple of one element type can also `push` and `unshift`.
+- A tuple with a rest element spreads into parameters before a rest parameter (`emit(...entry)` for `emit(level, message, ...tags)`), when its required elements fill them.
 - Elements are numbers, strings, booleans, `bigint`s and other types a [union](dynamic-values.md) can hold, or all of one type.
 
-Fails at conversion: `pop`, `shift`, `splice`, `sort`, `reverse`, `fill`, `copyWithin`, setting `length` and `delete` (also `push` and `unshift` of mixed elements), which would move elements away from their positions' types; writes at a computed index or further along; compound assignments (`p[0] += 1`) of a tuple with optional elements or mixed types; passing one where an array another function could change is expected (`(string | number)[]`: declare it `readonly`, or pass `[...tuple]`); giving a tuple of required elements where one of these is expected; a default for an element that may be `null`; and a spread of a tuple with a rest element into parameters before a rest parameter.
+Fails at conversion: `pop`, `shift`, `splice`, `sort`, `reverse`, `fill`, `copyWithin`, setting `length` and `delete` (also `push` and `unshift` of mixed elements), which would move elements away from their positions' types; writes at a computed index or further along; a compound assignment of a tuple element whose value is used (`const n = p[0]++`); passing one where an array another function could change is expected (`(string | number)[]`: declare it `readonly`, or pass `[...tuple]`); a default for an element that may be `null`; and a spread of a tuple with a rest element into parameters before a rest parameter when its required elements do not fill them, or when it is not a name or a property.
 
 ## Dictionaries
 

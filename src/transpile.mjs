@@ -56,6 +56,7 @@ import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './ge
 import { createDynamic, DYN } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
 import { createTupleArrays } from './tuple-arrays.mjs';
+import { rewriteTupleForms } from './tuple-forms.mjs';
 import { createKeyedUpdates } from './keyed-updates.mjs';
 import { readsBack as readsBackAssigned } from './reads-back.mjs';
 import { unionShape } from './json-shapes.mjs';
@@ -613,6 +614,13 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     program = bound;
     source = program.getSourceFile(input);
   }
+  // Compound writes of tuple elements, `let` patterns in loop heads and rest tuples spread
+  // before a rest parameter (src/tuple-forms.mjs).
+  const tupleForms = rewriteTupleForms(program, source, host, errorsOf);
+  if (tupleForms) {
+    program = tupleForms;
+    source = program.getSourceFile(input);
+  }
   // `obj.m.call(obj, ...)` and `super.m.call(this, ...)` are the calls they make (src/method-applications.mjs).
   const applied = rewriteMethodApplications(program, source, host, errorsOf);
   if (applied) {
@@ -1146,7 +1154,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     ownedType: type => ownedType(type), toFunc: type => toFunc(type), typeAt: node => typeAt(node), valueType: type => valueType(type),
     optionsAt: node => optionsAt(node), mayBeEmpty: type => mayBeEmpty(type), stripParens: node => stripParens(node),
     unionAt: type => unionAt(type), unionNarrowed: (value, target, node) => unionNarrowed(value, target, node),
-    coerce: (value, target, node) => coerce(value, target, node) });
+    coerce: (value, target, node) => coerce(value, target, node),
+    sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) });
   // Local arrays with holes (src/holes.mjs).
   const holes = createHoles({ checker, fail, stripParens: node => stripParens(node), elementOf, definedOf, nullishOf, optionalOf,
     arrayOf, builtin: identifier => builtin(identifier), valueType: type => valueType(type), unshared: type => unshared(type),

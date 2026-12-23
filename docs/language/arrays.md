@@ -22,7 +22,7 @@ JavaScript reference identity must never become observable with copies: where a 
 
 - `const view = items` names a collection local (or parameter) a second time: reads through either name see the same array, as in JavaScript; changing, storing or returning it through the alias fails at conversion.
 - `const row = TABLE[i]!` copies an array out of module data into a local that cannot change.
-- `for...of` binds a name, a tuple pattern (`const [a, b]`) or a record pattern (`const { name, size }`) to each element, or assigns an existing name, field, element or pattern (`for (x of xs)`); a binding the body never reads (`for (const _ of items)`) copies no element; `for (const [index, item] of items.entries())`, `for (const index of items.keys())` and `for (const item of items.values())` also count the index. An array passed where an `Iterable` is expected is iterated through a copy (see [Generators and iteration](generators.md#copies-and-sharing)).
+- `for...of` binds a name, a tuple pattern (`const [a, b]`) or a record pattern (`const { name, size }`), also with `let`, to each element, or assigns an existing name, field, element or pattern (`for (x of xs)`); a binding the body never reads (`for (const _ of items)`) copies no element; `for (const [index, item] of items.entries())`, `for (const index of items.keys())` and `for (const item of items.values())` also count the index. An array passed where an `Iterable` is expected is iterated through a copy (see [Generators and iteration](generators.md#copies-and-sharing)).
 
 Tuples with optional or rest elements are arrays too; see [Tuples](records.md#optional-and-rest-elements).
 
