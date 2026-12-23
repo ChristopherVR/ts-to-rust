@@ -1,5 +1,5 @@
-// Object literals with getters and setters (and, at module level, methods returning `this`) are
-// written as classes of one object each:
+// Object literals with getters and setters (and those with methods using `this` that are
+// printed, serialized or converted) are written as classes of one object each:
 //
 //   const cart: Cart = { items: [], get size() { return this.items.length; }, add(n) { ... } };
 //
@@ -26,6 +26,7 @@ import { rebuild } from './binding-rewrite.mjs';
 import { LITERAL_CLASS } from './literal-properties.mjs';
 
 const K = ts.SyntaxKind;
+const CONVERSIONS = new Set(['toString', 'toJSON', 'valueOf']);
 
 const strip = node => {
   while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)
@@ -65,15 +66,6 @@ function ownThis(fn) {
   return found;
 }
 
-function returnsThis(fn) {
-  let found = false;
-  (function scan(node) {
-    if (ts.isReturnStatement(node) && node.expression && strip(node.expression).kind === K.ThisKeyword) found = true;
-    if (!ts.isFunctionLike(node)) ts.forEachChild(node, scan);
-  })(fn.body);
-  return found;
-}
-
 const propertyName = property => property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
   && ts.isIdentifierText(property.name.text, ts.ScriptTarget.Latest) ? property.name.text : undefined;
 
@@ -105,6 +97,31 @@ function functionOf(property) {
   if (!ts.isPropertyAssignment(property)) return undefined;
   const value = strip(property.initializer);
   return ts.isFunctionExpression(value) && !value.name ? value : undefined;
+}
+
+// The literals, and the interfaces naming them, whose whole shape the program reads: what it
+// gives `JSON.stringify` or a console method, directly or in an array.
+function shownValues(checker, program, files) {
+  const shown = new Set();
+  const note = (type, depth) => {
+    if (depth > 3) return;
+    for (const part of type.isUnion() ? type.types : [type]) {
+      if (checker.isArrayType(part)) note(checker.getTypeArguments(part)[0], depth + 1);
+      else for (const declaration of (part.aliasSymbol ?? part.symbol)?.declarations ?? []) shown.add(declaration);
+    }
+  };
+  for (const file of files) {
+    (function visit(node) {
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)) {
+        const owner = node.expression.expression.text;
+        if (owner === 'console' || owner === 'JSON' && node.expression.name.text === 'stringify') {
+          for (const argument of node.arguments) note(checker.getTypeAtLocation(argument), 0);
+        }
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
+  return shown;
 }
 
 // What the type `type` expects of a literal: an interface or object type alias (`declaration`),
@@ -176,16 +193,19 @@ function rewriteInnermost(program, entry, host, chosen, counter) {
   }
   // The properties of the literals a spread may be rewritten from, by the literal or the
   // interface naming its type.
-  const needed = literal => {
-    if (literal.properties.some(property => ts.isAccessor(property))) return true;
-    // A module-level object whose method returns it has no other way to name it.
-    return !ts.findAncestor(literal, node => ts.isFunctionLike(node))
-      && literal.properties.some(property => {
-        const fn = functionOf(property);
-        return fn && returnsThis(fn);
-      });
-  };
-  if (!chosen.size && !literals.some(item => needed(item.literal))) return undefined;
+  // The closures of src/object-methods.mjs cannot stand for a conversion method using `this`
+  // (the language calls it, not the program by name), nor be printed or serialized as the
+  // methods of an object with data.
+  let shown;
+  const needed = literal => literal.properties.some(property => ts.isAccessor(property)
+    || CONVERSIONS.has(propertyName(property)) && usesThis(property)) || literal.properties.some(usesThis)
+    && (shown ??= shownValues(checker, program, files)) && (shown.has(literal)
+      || Boolean(literalTargets.get(literal)?.some(declaration => shown.has(declaration))));
+  const literalTargets = new Map();
+  const usesThis = property => Boolean(functionOf(property)) && ownThis(functionOf(property)).length > 0;
+  if (!chosen.size && !literals.some(item => item.literal.properties.some(property => ts.isAccessor(property) || usesThis(property)))) {
+    return undefined;
+  }
   const flows = flowTargets(checker, program, files);
   for (const item of literals) {
     const contextual = checker.getContextualType(item.literal);
@@ -193,6 +213,7 @@ function rewriteInnermost(program, entry, host, chosen, counter) {
     item.unsupported = direct.unsupported;
     item.targets = new Map(flows.get(item.literal) ?? []);
     if (direct.declaration) item.targets.set(direct.declaration, direct.type);
+    literalTargets.set(item.literal, [...item.targets.keys()]);
   }
   const key = declaration => declaration.name.text + '\0' + declaration.getSourceFile().fileName;
   const needs = item => !item.unsupported && needed(item.literal) && convertible(item.literal);

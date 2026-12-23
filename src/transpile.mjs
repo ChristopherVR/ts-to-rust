@@ -11951,9 +11951,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       jsonBuilding.push(entry.shape);
       for (const field of recordFields(irType)) {
         if (symbolNames.has(field.name)) continue;
-        // JSON.stringify leaves functions out (and calls a `toJSON` one).
+        // JSON.stringify leaves functions out.
         if (field.hidden && funcOf(definedOf(field.type))) continue;
-        if (field.name !== 'toJSON' && funcOf(definedOf(field.type) ?? field.type)) continue;
         if (hasFn(field.type)) fail(node, `JSON.stringify of a record with the function field ${field.name} is unsupported`);
         const property = checker.getPropertyOfType(defined, field.name) ?? variantProperty(defined, record, field.name);
         if (!property && /^tsrOwn\d/u.test(field.name)) continue;

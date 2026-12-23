@@ -59,6 +59,33 @@ A record whose fields hold records of its own type, directly or through other re
 
 `JSON.stringify`, `console.log` and `util.inspect` write such an object's fields in the order it holds them (a property added later goes last), with the shared arrays, dictionaries, Maps and Sets it holds. `util.inspect` shows an object holding itself as Node.js does (`<ref *1>`, `[Circular *1]`). `JSON.stringify` of a circular structure throws V8's `TypeError`, with its path from the object that starts the circle, as for [a dynamic value](dynamic-values.md); a program without a `try` statement stops there. Converting one to a dynamic value fails at conversion.
 
+## Object literals with getters and setters
+
+An object literal with a `get` or `set` accessor is one object with identity, in a function or at module level. So is one whose methods use `this` where `JSON.stringify` or a console method is given the object (directly or in an array), or where one of those methods is `toString`, `toJSON` or `valueOf` (other [methods using `this`](./functions.md#owned-function-values) are closures over their object):
+
+```ts
+interface Cart { items: number[]; readonly total: number; add(n: number): void }
+function createCart(): Cart {
+  return {
+    items: [],
+    get total() { return this.items.reduce((a, b) => a + b, 0); },
+    add(n) { this.items.push(n); },
+  };
+}
+```
+
+It compiles as a [class](./classes.md) of one object, so `this`, `return this`, captured variables, aliasing, `===`, `Map` keys and `Set` members work as for class instances, and the property values are evaluated in the literal's order. An interface or object type alias that names such objects, where the literal is written or where its value goes, becomes [the union of their classes](./classes.md#unions-of-classes); its other literals become objects of classes too.
+
+The object stays a plain object: every property is its own, in the literal's order. `Object.keys` lists them all; `Object.values`, `Object.entries` and `JSON.stringify` call the getters (`JSON.stringify` leaves methods out and calls `toJSON`); `console.log` and `util.inspect` show `[Getter]`, `[Setter]`, `[Getter/Setter]` and `[Function: name]`; `in` and `Object.hasOwn` find every property; and `...cart` or `const { total, ...rest } = cart` of a variable holding an object with only data and getters copies the values the getters return.
+
+These fail at conversion:
+
+- a literal that also has a spread or a computed or symbol key, and one in a generic function whose properties name its type parameters;
+- an interface that extends another or is generic, one a value is asserted as (`as Cart`), and passing the object where an object type is written inline (`(o: { total: number })`);
+- copying its methods or a setter without a getter (a spread, `Object.values`), `for...in`, and storing an object with accessors or methods in a dynamic value (`unknown` in an array, say);
+- deep equality (`util.isDeepStrictEqual`, `assert.deepStrictEqual`) and `structuredClone`;
+- `%j` or `console.table` of one with getters, `%o` or `showHidden` of one with methods, and `JSON.stringify` of one whose getter can throw.
+
 ## Tuples
 
 - A tuple of one element type (`readonly [number, number]`, also with element names) is an array of that type.
