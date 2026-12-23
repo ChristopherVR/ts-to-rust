@@ -307,6 +307,18 @@ test('module objects, emitters and factories start work when an export calls the
   }
   export function poll(): void { poller.start(); }`, { calls: ['main', 'orders', 'poll'] }));
 
+test('init() runs the module code first, in a run of its own', t => asNode(t, `
+  import { readFileSync } from 'node:fs';
+  const size = readFileSync('entry.ts', 'utf8').length;
+  const settings = await Promise.resolve({ delay: 1 });
+  console.log('loaded', size > 0);
+  const cleanup: Array<() => void> = [];
+  cleanup.push(() => { queueMicrotask(() => console.log('cleaned')); });
+  export function main(): string {
+    setTimeout(() => { console.log('timer', size > 0); for (const run of cleanup) run(); }, settings.delay);
+    return 'sync';
+  }`, { calls: ['main', 'main'] }));
+
 test('module code that starts the work itself is still refused', async t => {
   await rejects(t, Object.entries({
     'a method of a factory object': `function make() { return { start(): void { setTimeout(() => console.log('x'), 1); } }; }

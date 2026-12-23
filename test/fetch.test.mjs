@@ -729,3 +729,25 @@ export async function sizes(): Promise<string> {
 `,
   });
 });
+
+test('a synchronous export starts a fetch that a later export reads', async t => {
+  const base = await fixture(t);
+  await matchesNode(t, program(base, `
+const lines: string[] = [];
+let work: Promise<void> | undefined;
+async function load(path: string): Promise<string> {
+  const response = await fetch(BASE + path);
+  if (!response.ok) throw new Error(path + ' ' + response.status);
+  return response.text();
+}
+export function start(): string {
+  work = Promise.all([load('/text'), load('/missing').catch((error: Error) => error.message)])
+    .then(texts => { lines.push(...texts); });
+  return 'started ' + lines.length;
+}
+export async function result(): Promise<string> {
+  await work;
+  return lines.join('|');
+}
+`));
+});
