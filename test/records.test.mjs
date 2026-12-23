@@ -243,18 +243,17 @@ export function main(): string {
 `, ['main']);
 });
 
-test('records fail closed where object identity or sharing would be observable', t => {
-  const { write, compile } = workspace(t);
-  write('shapes.ts', SHAPES);
-  for (const [source, message] of [
-    ['import type { Point } from "./shapes"; export function f(a: Point, b: Point): boolean { return a === b; }', /identity/u],
-  ]) {
-    write('entry.ts', source);
-    const result = compile();
-    assert.notEqual(result.status, 0, source);
-    assert.match(result.stderr, message, source);
-  }
-});
+test('records compared with === are compared by identity', t => compareStrings(t, `
+interface Point { x: number; y: number }
+export function same(a: Point, b: Point): boolean { return a === b; }
+export function run(): string {
+  const p: Point = { x: 1, y: 2 };
+  const q: Point = { x: 1, y: 2 };
+  const alias = p;
+  const list = [p, q];
+  return \`\${same(p, p)} \${same(p, q)} \${same(alias, p)} \${p !== q} \${list.indexOf(p)} \${list.indexOf(q)} \${list.includes({ x: 1, y: 2 })}\`;
+}
+`, ['run']));
 
 test('Object.keys, values and entries of an inline literal match JavaScript', async t => {
   await compareStrings(t, `

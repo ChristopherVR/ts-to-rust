@@ -800,6 +800,8 @@ impl<'m> Emitter<'m> {
             };
             emitter.output.borrow_mut().push_str(&runtime);
         }
+        // Whether errors are keys of a Map or Set, which needs a method of their own.
+        let error_keys = keys::keyed_by(&emitter.output.borrow(), "self::__tsr_error::Error");
         if emitter.throws
             || uses_agen
             || emitter.interop.is_some()
@@ -845,7 +847,15 @@ impl<'m> Emitter<'m> {
                 &ERROR_MODULE
                     .replace("__TSR_DATA_DISPLAY__\n", display)
                     .replace("__TSR_DATA_REJECTION__\n", rejection)
-                    .replace("__TSR_DATA_UNCAUGHT__\n", uncaught),
+                    .replace("__TSR_DATA_UNCAUGHT__\n", uncaught)
+                    .replace(
+                        "__TSR_KEY_SLOT__\n",
+                        if error_keys {
+                            ERROR_KEY_SLOT.trim_start_matches('\n')
+                        } else {
+                            ""
+                        },
+                    ),
             );
             // Only a fatal decoder fails (the error type exists only then).
             if let Some(decode) = emitter
@@ -1209,7 +1219,9 @@ impl<'m> Emitter<'m> {
         if keyed_functions {
             emitter.output.borrow_mut().push_str(FUNC_KEY);
         }
-        let value_keys = keys::value_keys(&emitter.output.borrow());
+        let error_root = emitter.error_root();
+        let value_keys =
+            keys::value_keys(&emitter.output.borrow(), error_keys, error_root.as_deref());
         emitter.output.borrow_mut().push_str(&value_keys);
         let uncaught_conflict = emitter.uses_global_name("__tsr_uncaught");
         let dict_helper = emitter.dict_helper;
@@ -9516,6 +9528,20 @@ impl<'m> Emitter<'m> {
                         };
                         (value, same_nan)
                     }
+                    // Objects and Dates are found by identity.
+                    _ if element.is_class() || element == Scalar::date() => (
+                        self.owned_value(needle, scope)?
+                            .expect(element, "search value")?,
+                        "|_, _| false".to_owned(),
+                    ),
+                    // An `Error` is found by identity too, which its `PartialEq` (name,
+                    // message and thrown object) is not.
+                    _ if element == Scalar::error() => {
+                        let value = self
+                            .owned_value(needle, scope)?
+                            .expect(element, "search value")?;
+                        return self.search_errors(op, input, value, start.as_deref(), scope);
+                    }
                     // `(number | string)[]`: the member held and its value, `NaN` found by
                     // `includes`.
                     _ if primitive_union(element) => (
@@ -13264,6 +13290,28 @@ fn regex_node(node: &crate::ir::RegexNode, program: &crate::ir::RegexProgram) ->
     })
 }
 
+/// `Error::key_slot`, emitted for a program with `Map`s or `Set`s of errors (see emitter/keys.rs).
+const ERROR_KEY_SLOT: &str = r#"
+        /// The error as a `Map` key: the same for two errors that `same_reason` finds equal.
+        pub fn key_slot(&self) -> (u8, u64, ::std::vec::Vec<u16>) {
+            let none = ::std::vec::Vec::new();
+            match self.reason() {
+                None if self.object_address() != 0 => (0, self.object_address() as u64, none),
+                None => (1, ::std::sync::Arc::as_ptr(&self.identity) as usize as u64, none),
+                Some(Primitive::BigInt) => (2, 0, self.message.clone()),
+                Some(Primitive::String) => (3, 0, self.message.clone()),
+                Some(Primitive::Number(n)) => (4, if n.is_nan() { f64::NAN.to_bits() } else if *n == 0.0 { 0 } else { n.to_bits() }, none),
+                Some(Primitive::Boolean(value)) => (5, u64::from(*value), none),
+                Some(Primitive::Null) => (6, 0, none),
+                Some(Primitive::Undefined) => (7, 0, none),
+                Some(Primitive::Symbol(id)) => (8, *id, none),
+                Some(Primitive::Object(address)) => (9, *address as u64, none),
+                Some(Primitive::Function(identity)) => (10, *identity as u64, none),
+            }
+        }
+
+"#;
+
 /// The error a module that throws reports: the JavaScript error's name and message, and for an
 /// instance of a class extending `Error`, the thrown object (for `catch` and `instanceof`).
 const ERROR_MODULE: &str = r#"
@@ -13457,6 +13505,7 @@ pub mod __tsr_error {
             }.encode_utf16().collect()
         }
 
+__TSR_KEY_SLOT__
         pub fn same_reason(&self, other: &Self) -> bool {
             match (self.reason(), other.reason()) {
                 (Some(Primitive::BigInt), Some(Primitive::BigInt)) | (Some(Primitive::String), Some(Primitive::String)) => self.message == other.message,

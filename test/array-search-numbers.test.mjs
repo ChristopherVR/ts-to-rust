@@ -73,6 +73,6 @@ export function lengths(): string {
 
 test("unsupported searches fail closed", async t => {
   await rejects(t, [
-    ["a search of records", "export function f(): boolean { const xs = [{ a: 1 }]; return xs.includes({ a: 1 }); }", /searches arrays of numbers, strings, booleans, bigints, symbols or functions/u],
+    ["a search of a union of record types", "interface A { kind: 'a' } interface B { kind: 'b' } export function f(xs: (A | B)[], x: A): boolean { return xs.includes(x); }", /searches arrays of numbers, strings, booleans, bigints, symbols, functions or objects/u],
   ]);
 });
