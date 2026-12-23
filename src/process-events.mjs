@@ -10,7 +10,8 @@ const ADD = new Map([['on', { once: false, prepend: false }], ['addListener', { 
   ['prependOnceListener', { once: true, prepend: true }]]);
 const REMOVE = new Set(['off', 'removeListener']);
 const EVENTS = new Set(['exit', 'beforeExit']);
-const SIGNALS = new Set(['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK', 'SIGQUIT', 'SIGUSR2']);
+const SIGNALS = new Set(['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK', 'SIGQUIT', 'SIGUSR1', 'SIGUSR2', 'SIGWINCH', 'SIGPIPE',
+  'SIGABRT', 'SIGALRM', 'SIGCHLD', 'SIGCONT', 'SIGTSTP', 'SIGTTIN', 'SIGTTOU']);
 // The events of errors nothing else handles, with their listener's parameters.
 const ERROR_EVENTS = new Map([['uncaughtException', ['error', 'text']], ['unhandledRejection', ['error']]]);
 
@@ -84,7 +85,7 @@ export function lowerProcessListener(node, method, locals, { ctx, fail, host, st
     return lowerSignalListener(node, method, locals, { ctx, fail, host, strip, lower });
   }
   if (!ts.isStringLiteralLike(event) || !EVENTS.has(event.text) && !ERROR_EVENTS.has(event.text)) {
-    fail(eventNode, "process listeners are supported for the 'exit', 'beforeExit', 'uncaughtException', 'unhandledRejection' and signal (SIGINT, SIGTERM, SIGHUP, SIGBREAK, SIGQUIT, SIGUSR2) events, named by a literal or a union of them");
+    fail(eventNode, "process listeners are supported for the 'exit', 'beforeExit', 'uncaughtException', 'unhandledRejection' and signal (SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGWINCH and the like) events, named by a literal or a union of them");
   }
   if (!ts.isExpressionStatement(node.parent)) fail(node, `the process object process.${method} returns is not supported`);
   const bare = strip(listenerNode);

@@ -668,7 +668,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     function standardInput(node) {
       const parent = node.parent;
       if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
-        if (parent.name.text === 'isTTY') return;
+        if (parent.name.text === 'isTTY' || parent.name.text === 'fd') return;
       }
       if (!streamOf(checker.getTypeAtLocation(node))?.stdin) {
         fail(node, 'process.stdin needs the compiler\'s declarations of Node.js, which do not fit this program with @types/node');

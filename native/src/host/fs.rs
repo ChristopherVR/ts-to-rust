@@ -407,6 +407,32 @@ pub mod __tsr_host_fs {
         Ok(decode(&read(&path_of(path))?, latin1))
     }
 
+    // @helper host_fs_stdin
+    /// `readFileSync(0)`: the rest of standard input.
+    pub fn read_stdin() -> Result<Vec<u8>, Error> {
+        // A `wasm32-unknown-unknown` program would read an empty input.
+        #[cfg(target_arch = "wasm32")]
+        compile_error!("readFileSync(0) is not supported on wasm32");
+        let mut bytes = Vec::new();
+        ::std::io::Read::read_to_end(&mut ::std::io::stdin().lock(), &mut bytes).map_err(
+            |error| {
+                // libuv reads a descriptor without blocking where its owner set it so.
+                if error.kind() == ErrorKind::WouldBlock {
+                    let message = "EAGAIN: resource temporarily unavailable, read";
+                    return Error::system("Error", units(message), "EAGAIN", false, Vec::new());
+                }
+                failure(code(&error), "read", None)
+            },
+        )?;
+        Ok(bytes)
+    }
+
+    /// `readFileSync(0, 'utf8' | 'latin1')`.
+    pub fn read_stdin_text(latin1: bool) -> Result<Vec<u16>, Error> {
+        Ok(decode(&read_stdin()?, latin1))
+    }
+    // @end-helper
+
     /// `writeFileSync(path, text)`: the text as UTF-8.
     pub fn write_file_text(path: &[u16], data: &[u16]) -> Result<(), Error> {
         write(&path_of(path), String::from_utf16_lossy(data).as_bytes())

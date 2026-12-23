@@ -21,6 +21,7 @@ import { isProcessListenerMethod, lowerProcessListener } from './process-events.
 import { stepOf } from './generators.mjs';
 import { lowerStdio } from './stdio.mjs';
 import { STDIN_OPS } from './node-streams-stdin.mjs';
+import { PROCESS_INFO_OPS, PROCESS_LOOP_OPS } from './process-info.mjs';
 
 // Host objects by their standard library interface, and their members (`typeof` results).
 const HOST_TYPES = new Map([
@@ -46,7 +47,9 @@ const HOST_TYPES = new Map([
     members: { name: 'string', entryType: 'string', startTime: 'number', duration: 'number' } }]),
   // Node.js's `process`: its members are read where they are used (see `processExpression`).
   ['Process', { members: { argv: 'object', env: 'object', cwd: 'function', platform: 'string', arch: 'string', pid: 'number', version: 'string',
-    versions: 'object', exit: 'function', getBuiltinModule: 'function' } }],
+    versions: 'object', exit: 'function', getBuiltinModule: 'function', memoryUsage: 'function', cpuUsage: 'function',
+    resourceUsage: 'function', emitWarning: 'function', uptime: 'function', ppid: 'number', title: 'string', execPath: 'string',
+    argv0: 'string' } }],
   // Intl formatters held as values (src/transpile.mjs, `formatterValue`).
   ['NumberFormat', { type: 'host<numberformat>', members: { format: 'function', formatToParts: 'function',
     formatRange: 'function', formatRangeToParts: 'function', resolvedOptions: 'function' } }],
@@ -1475,6 +1478,7 @@ export function createHost(ctx) {
     ['__tsrBrotliEncoderClose', ['zlib.brotliEncoderClose', ['f64'], 'void']],
     // The handles of node:zlib's stream classes (src/node-streams-runtime.ts).
     ...STDIN_OPS,
+    ...PROCESS_INFO_OPS,
     ['__tsrFsOpenStream', ['fs.openStream', ['text', 'text'], 'f64']],
     ['__tsrFsReadStream', ['fs.readStream', ['f64', 'f64', 'f64'], 'typed<u8>']],
     ['__tsrFsWriteStream', ['fs.writeStream', ['f64', 'bytes'], 'bool']],
@@ -1552,6 +1556,8 @@ export function createHost(ctx) {
     if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body
         || !declaration.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword)) return undefined;
     const [op, params, result] = INFLATER_OPS.get(node.expression.text);
+    // A sync export that warns runs the event loop, which writes the warning.
+    if (PROCESS_LOOP_OPS.has(node.expression.text)) processEvents = true;
     if (node.arguments.length !== params.length) fail(node, `${node.expression.text} takes ${params.length} arguments`);
     const args = node.arguments.map((arg, index) => params[index] === 'error' ? ctx.errorValue(arg, locals)
       : lower(arg, locals, params[index], 'the inflater argument'));
@@ -2147,6 +2153,34 @@ export function createHost(ctx) {
     fail(node, `${owner}.${method} is not supported by the host layer`);
   }
 
+  // Whether a path argument is descriptor 0: the number `0`, `process.stdin.fd`, or a constant
+  // whose type is 0. (No other descriptor can be opened.)
+  function standardInputArgument(node) {
+    const type = checker.getTypeAtLocation(node);
+    if (!(type.flags & (ts.TypeFlags.NumberLike))) return false;
+    if (!(type.flags & ts.TypeFlags.NumberLiteral) || type.value !== 0 || !ctx.isPure(node)) {
+      fail(node, 'the only file descriptor compiled code reads is 0, standard input');
+    }
+    return true;
+  }
+
+  // `readFileSync(path).toString()` (and `.toString('utf8')`): the Buffer Node.js reads,
+  // decoded at once, as `readFileSync(path, 'utf8')` decodes it.
+  function fileToString(node, locals) {
+    const callee = node.expression;
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'toString' || callee.questionDotToken
+        || node.questionDotToken || node.arguments.length > 1) return undefined;
+    const read = strip(callee.expression);
+    if (!ts.isCallExpression(read) || read.arguments.length !== 1 || read.questionDotToken) return undefined;
+    const imported = nodeFunction(read.expression);
+    if (imported?.module !== 'fs' || imported.name !== 'readFileSync') return undefined;
+    const latin1 = node.arguments.length ? textEncoding(node.arguments[0]) : { kind: 'literal', type: 'bool', value: 'false' };
+    const whole = nodeCall(read, imported, locals);
+    const [path] = whole.ir.args;
+    return whole.ir.op === 'fs.readStdin' ? host('fs.readStdinText', [latin1], 'text')
+      : host('fs.readFileTextSync', [path, latin1], 'text');
+  }
+
   // `readFileSync(...)` and the other functions of `node:fs` and `node:fs/promises`.
   function nodeCall(node, { module, name }, locals) {
     const args = node.arguments;
@@ -2190,6 +2224,11 @@ export function createHost(ctx) {
     };
     if (base === 'readFile') {
       expect([1, 2], 'a path and an optional encoding');
+      // `readFileSync(0)`, all of standard input.
+      if (!promised && standardInputArgument(args[0])) {
+        if (args.length === 1) return host('fs.readStdin', [], 'typed<u8>');
+        return host('fs.readStdinText', [textEncoding(args[1])], 'text');
+      }
       if (args.length === 1) return host(op('readFile'), [path()], promise('typed<u8>'));
       return host(op('readFileText'), [path(), textEncoding(args[1])], promise('text'));
     }
@@ -3429,6 +3468,8 @@ export function createHost(ctx) {
       if (deprecation) return deprecation;
       const imported = nodeFunction(node.expression);
       if (imported) return nodeCall(node, imported, locals);
+      const decoded = fileToString(node, locals);
+      if (decoded) return decoded;
     }
     const fetched = fetchExpression(node, locals);
     if (fetched) return fetched;

@@ -133,6 +133,16 @@ interface NodeProcess {
   readonly platform: 'aix' | 'android' | 'darwin' | 'freebsd' | 'linux' | 'openbsd' | 'sunos' | 'win32';
   readonly arch: string;
   readonly pid: number;
+  readonly ppid: number;
+  /** See docs/language/host-apis.md#process-information. */
+  title: string;
+  readonly execPath: string;
+  readonly argv0: string;
+  memoryUsage: { (): NodeJS.MemoryUsage; rss(): number };
+  cpuUsage(previousValue?: NodeJS.CpuUsage): NodeJS.CpuUsage;
+  resourceUsage(): NodeJS.ResourceUsage;
+  emitWarning(warning: string | Error, options?: { type?: string; code?: string; detail?: string }): void;
+  emitWarning(warning: string, type?: string, code?: string): void;
   uptime(): number;
   chdir(directory: string): void;
   readonly hrtime: { (time?: [number, number]): [number, number]; bigint(): bigint };
@@ -184,7 +194,8 @@ interface NodeProcess {
 declare var process: NodeProcess;
 
 /** The signals compiled code listens for. */
-type NodeListenedSignal = 'SIGINT' | 'SIGTERM' | 'SIGHUP' | 'SIGBREAK' | 'SIGQUIT' | 'SIGUSR2';
+type NodeListenedSignal = 'SIGINT' | 'SIGTERM' | 'SIGHUP' | 'SIGBREAK' | 'SIGQUIT' | 'SIGUSR1' | 'SIGUSR2' | 'SIGWINCH'
+  | 'SIGPIPE' | 'SIGABRT' | 'SIGALRM' | 'SIGCHLD' | 'SIGCONT' | 'SIGTSTP' | 'SIGTTIN' | 'SIGTTOU';
 
 /** Handles also fit numeric timer slots used by DOM-typed code. */
 type NodeImmediateHandle = number & {
@@ -224,6 +235,35 @@ declare namespace NodeJS {
     | 'SIGUSR2' | 'SIGVTALRM' | 'SIGWINCH' | 'SIGXCPU' | 'SIGXFSZ' | 'SIGBREAK' | 'SIGLOST' | 'SIGINFO';
   /** `setTimeout` and `setInterval`'s handle, and `setImmediate`'s. */
   type Timeout = NodeTimeoutHandle;
+  interface MemoryUsage {
+    rss: number;
+    heapTotal: number;
+    heapUsed: number;
+    external: number;
+    arrayBuffers: number;
+  }
+  interface CpuUsage {
+    user: number;
+    system: number;
+  }
+  interface ResourceUsage {
+    userCPUTime: number;
+    systemCPUTime: number;
+    maxRSS: number;
+    sharedMemorySize: number;
+    unsharedDataSize: number;
+    unsharedStackSize: number;
+    minorPageFault: number;
+    majorPageFault: number;
+    swappedOut: number;
+    fsRead: number;
+    fsWrite: number;
+    ipcSent: number;
+    ipcReceived: number;
+    signalsCount: number;
+    voluntaryContextSwitches: number;
+    involuntaryContextSwitches: number;
+  }
   type Immediate = NodeImmediateHandle;
   /** Node.js's error of a failed system call (`node:fs`): see docs/language/host-apis.md. */
   interface ErrnoException extends Error {
@@ -318,10 +358,10 @@ declare module 'node:fs' {
     readonly birthtimeMs: number;
   }
   /** The file's bytes. */
-  export function readFileSync(path: string | URL): Uint8Array<ArrayBuffer>;
+  export function readFileSync(path: string | URL | 0): Uint8Array<ArrayBuffer>;
   /** The file's text, decoded as UTF-8 (with U+FFFD for malformed bytes) or Latin-1. */
-  export function readFileSync(path: string | URL, encoding: 'utf8' | 'utf-8' | 'latin1'): string;
-  export function readFileSync(path: string | URL, options: { encoding: 'utf8' | 'utf-8' | 'latin1' }): string;
+  export function readFileSync(path: string | URL | 0, encoding: 'utf8' | 'utf-8' | 'latin1'): string;
+  export function readFileSync(path: string | URL | 0, options: { encoding: 'utf8' | 'utf-8' | 'latin1' }): string;
   /** Replaces the file's contents: a string is written as UTF-8. */
   export function writeFileSync(path: string | URL, data: string | Uint8Array): void;
   export function appendFileSync(path: string | URL, data: string | Uint8Array): void;
@@ -396,6 +436,22 @@ declare module 'node:process' {
   export const env: typeof process.env;
   export const cwd: typeof process.cwd;
   export const exit: typeof process.exit;
+  export const platform: typeof process.platform;
+  export const arch: typeof process.arch;
+  export const pid: typeof process.pid;
+  export const ppid: typeof process.ppid;
+  export const version: typeof process.version;
+  export const versions: typeof process.versions;
+  export const execPath: typeof process.execPath;
+  export const argv0: typeof process.argv0;
+  export const chdir: typeof process.chdir;
+  export const uptime: typeof process.uptime;
+  export const hrtime: typeof process.hrtime;
+  export const memoryUsage: typeof process.memoryUsage;
+  export const cpuUsage: typeof process.cpuUsage;
+  export const resourceUsage: typeof process.resourceUsage;
+  export const emitWarning: typeof process.emitWarning;
+  export const nextTick: typeof process.nextTick;
 }
 
 declare module 'process' {
@@ -409,6 +465,22 @@ declare module 'process' {
   export const env: typeof process.env;
   export const cwd: typeof process.cwd;
   export const exit: typeof process.exit;
+  export const platform: typeof process.platform;
+  export const arch: typeof process.arch;
+  export const pid: typeof process.pid;
+  export const ppid: typeof process.ppid;
+  export const version: typeof process.version;
+  export const versions: typeof process.versions;
+  export const execPath: typeof process.execPath;
+  export const argv0: typeof process.argv0;
+  export const chdir: typeof process.chdir;
+  export const uptime: typeof process.uptime;
+  export const hrtime: typeof process.hrtime;
+  export const memoryUsage: typeof process.memoryUsage;
+  export const cpuUsage: typeof process.cpuUsage;
+  export const resourceUsage: typeof process.resourceUsage;
+  export const emitWarning: typeof process.emitWarning;
+  export const nextTick: typeof process.nextTick;
 }
 
 declare module 'node:fs/promises' {
@@ -961,6 +1033,8 @@ declare module 'node:stream' {
   /** `process.stdin` (see docs/language/host-apis.md#standard-input). */
   export interface NodeStdinStream extends Readable<any> {
     readonly isTTY: boolean | undefined;
+    /** Descriptor 0, for `readFileSync(process.stdin.fd)`. */
+    readonly fd: 0;
     setEncoding(encoding: 'utf8' | 'utf-8'): this;
   }
   /** A stream taking chunks of type `T`. */

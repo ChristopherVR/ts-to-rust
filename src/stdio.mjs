@@ -31,6 +31,9 @@ function tested(node) {
 
 export function lowerStdio(node, locals, { isProcess, host, ctx, fail, checker }) {
   const number = value => ({ kind: 'literal', type: 'f64', value: String(value) });
+  // `process.stdin.fd` is descriptor 0.
+  if (ts.isPropertyAccessExpression(node) && node.name.text === 'fd' && ts.isPropertyAccessExpression(node.expression)
+      && node.expression.name.text === 'stdin' && isProcess(node.expression.expression)) return { type: 'f64', ir: number(0) };
   // `process.stdin.isTTY`; the other uses of process.stdin are its stream (src/node-streams.mjs).
   if (ts.isPropertyAccessExpression(node) && node.name.text === 'isTTY' && ts.isPropertyAccessExpression(node.expression)
       && node.expression.name.text === 'stdin' && isProcess(node.expression.expression)) {

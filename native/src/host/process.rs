@@ -87,11 +87,6 @@ pub mod __tsr_host_process {
         *START.get_or_init(::std::time::Instant::now)
     }
 
-    /// `process.uptime()`: seconds since the process started measuring uptime.
-    pub fn uptime() -> f64 {
-        start_instant().elapsed().as_secs_f64()
-    }
-
     /// `process.chdir(directory)`.
     pub fn chdir(directory: &[u16]) -> Result<(), super::__tsr_error::Error> {
         let path = ::std::string::String::from_utf16_lossy(directory);
@@ -114,7 +109,8 @@ pub mod __tsr_host_process {
     // @helper host_process_hrtime
     /// `process.hrtime.bigint()`: monotonic nanoseconds as a `BigInt`.
     pub fn hrtime_bigint() -> super::__tsr_bigint::BigInt {
-        let nanos = start_instant().elapsed().as_nanos();
+        // The origin is arbitrary; Node.js's readings are never 0.
+        let nanos = start_instant().elapsed().as_nanos() + 1;
         super::__tsr_bigint::BigInt::from_u64(nanos as u64)
     }
     // @end-helper

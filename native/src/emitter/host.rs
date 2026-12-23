@@ -479,6 +479,7 @@ const LOCALE_TABLES: &str = "__tsr_host_locale_tables";
 const LOCALE_TEXTS: &str = "__tsr_host_locale_texts";
 pub(super) const ICU: &str = "__tsr_host_icu";
 const PROCESS: &str = "__tsr_host_process";
+const PROCINFO: &str = "__tsr_host_procinfo";
 const STDIO: &str = "__tsr_host_stdio";
 const STDIN: &str = "__tsr_host_stdin";
 const SIGNALS: &str = "__tsr_host_signals";
@@ -538,6 +539,38 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
     (CONSOLE, include_str!("../host/console.rs"), &[]),
     (PATH, include_str!("../host/path.rs"), &[]),
     (PROCESS, include_str!("../host/process.rs"), &[]),
+    // Readings of the process, each with the crates it needs: none needs `unsafe` here.
+    (
+        PROCINFO,
+        include_str!("../host/procinfo.rs"),
+        &[
+            (Some("host_proc_heap"), &[r#"native:cap = { version = "=0.1.2", features = ["stats"] }"#]),
+            (Some("host_proc_rss"), &[r#"native:memory-stats = "=1.2.0""#]),
+            (
+                Some("host_proc_cpu"),
+                &[
+                    r#"windows:winsafe = { version = "=0.0.29", features = ["kernel", "psapi"] }"#,
+                    r#"unix:nix = { version = "=0.31.4", default-features = false, features = ["process", "resource"] }"#,
+                ],
+            ),
+            (
+                Some("host_proc_resources"),
+                &[
+                    r#"windows:winsafe = { version = "=0.0.29", features = ["kernel", "psapi"] }"#,
+                    r#"unix:nix = { version = "=0.31.4", default-features = false, features = ["process", "resource"] }"#,
+                ],
+            ),
+            (Some("host_proc_uptime"), &[r#"windows:winsafe = { version = "=0.0.29", features = ["kernel", "psapi"] }"#]),
+            (Some("host_proc_ppid"), &[r#"windows:winsafe = { version = "=0.0.29", features = ["kernel", "psapi"] }"#]),
+            (
+                Some("host_proc_title"),
+                &[
+                    r#"windows:console = "=0.16.8""#,
+                    r#"unix:nix = { version = "=0.31.4", default-features = false, features = ["process", "resource"] }"#,
+                ],
+            ),
+        ],
+    ),
     (
         STDIO,
         include_str!("../host/stdio.rs"),
@@ -560,6 +593,8 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
             &[
                 r#"unix:signal-hook = "=0.3.18""#,
                 r#"windows:tokio = { version = "=1.55.0", default-features = false, features = ["signal"] }"#,
+                // `SIGWINCH` on Windows is a change of the console window's size.
+                r#"native:terminal_size = "=0.4.4""#,
             ],
         )],
     ),
@@ -1753,11 +1788,110 @@ const OPS: &[Op] = &[
     ),
     op!(
         "process.uptime",
-        PROCESS,
+        PROCINFO,
         "uptime",
-        None,
+        Some("host_proc_uptime"),
         [],
         Returns::Type(number),
+        false
+    ),
+    op!(
+        "process.rss",
+        PROCINFO,
+        "rss",
+        Some("host_proc_rss"),
+        [],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "process.heapUsed",
+        PROCINFO,
+        "heap_used",
+        Some("host_proc_heap"),
+        [],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "process.heapTotal",
+        PROCINFO,
+        "heap_total",
+        Some("host_proc_heap"),
+        [],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "process.cpu",
+        PROCINFO,
+        "cpu",
+        Some("host_proc_cpu"),
+        [],
+        Returns::Type(numbers),
+        false
+    ),
+    op!(
+        "process.resources",
+        PROCINFO,
+        "resources",
+        Some("host_proc_resources"),
+        [],
+        Returns::Type(numbers),
+        false
+    ),
+    op!(
+        "process.ppid",
+        PROCINFO,
+        "ppid",
+        Some("host_proc_ppid"),
+        [],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "process.title",
+        PROCINFO,
+        "title",
+        Some("host_proc_title"),
+        [],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "process.setTitle",
+        PROCINFO,
+        "set_title",
+        Some("host_proc_title"),
+        [Text],
+        Returns::Type(void),
+        false
+    ),
+    op!(
+        "process.argv0",
+        PROCINFO,
+        "argv0",
+        Some("host_proc_paths"),
+        [],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "process.execPath",
+        PROCINFO,
+        "exec_path",
+        Some("host_proc_paths"),
+        [],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "process.warningHint",
+        PROCINFO,
+        "warning_hint",
+        Some("host_proc_warning"),
+        [],
+        Returns::Type(boolean),
         false
     ),
     op!(
@@ -3241,6 +3375,24 @@ const OPS: &[Op] = &[
         [Number],
         Returns::Type(void),
         false
+    ),
+    op!(
+        "fs.readStdin",
+        FS,
+        "read_stdin",
+        Some("host_fs_stdin"),
+        [],
+        Returns::Type(bytes),
+        true
+    ),
+    op!(
+        "fs.readStdinText",
+        FS,
+        "read_stdin_text",
+        Some("host_fs_stdin"),
+        [Bool],
+        Returns::Type(text),
+        true
     ),
     op!(
         "fs.readFileSync",
@@ -7493,6 +7645,11 @@ impl Emitter<'_> {
                     self.require_helpers(&["change_case", "text_vec"]);
                 }
                 "host_zlib_inflater" => self.require_helpers(&["host_zlib_inflate"]),
+                "host_proc_cpu" | "host_proc_resources" => {
+                    self.require_helpers(&["host_proc_usage", "host_proc_ticks"]);
+                }
+                "host_proc_uptime" => self.require_helpers(&["host_proc_ticks"]),
+                "host_proc_title" => self.require_helpers(&["host_proc_paths"]),
                 "host_zlib_compress_callback" => {
                     self.require_helpers(&["host_zlib_deflate", "host_zlib_callback"]);
                 }
