@@ -115,6 +115,8 @@ class Log {
 export async function order(): Promise<string> {
   await Promise.resolve();
   const log = new Log();
+  // (Its own log: Node.js's thread pool finishes operations running at once in any order.)
+  const other = new Log();
   setImmediate(() => log.put('immediate'));
   zstdCompress(Buffer.from('hello hello hello'), { params: { [constants.ZSTD_c_compressionLevel]: 5 } }, (error, result) => {
     if (error) throw error;
@@ -127,13 +129,13 @@ export async function order(): Promise<string> {
     });
   });
   zstdCompress(input(0, 300000), { params: { [constants.ZSTD_c_compressionLevel]: 1 } }, (error, result) => {
-    if (error === null) log.put('random:' + result.length + ':' + crc32(result));
+    if (error === null) other.put('random:' + result.length + ':' + crc32(result));
   });
   Promise.resolve().then(() => log.put('micro'));
   process.nextTick(() => log.put('tick'));
   log.put('sync');
   await new Promise<void>(resolve => setTimeout(resolve, 200));
-  return log.text;
+  return log.text + '| ' + other.text;
 }
 
 export async function bytes(): Promise<string> {
@@ -221,23 +223,26 @@ class Log {
 export async function order(): Promise<string> {
   await Promise.resolve();
   const log = new Log();
+  // (Their own logs: Node.js's thread pool finishes operations running at once in any order.)
+  const failed = new Log();
+  const small = new Log();
   const big = zstdCompressSync(input(1, 200000));
   zstdDecompress(big, (error, result) => {
     log.put(error === null ? 'big:' + result.length : error.message);
     process.nextTick(() => log.put('tick-in'));
   });
   zstdDecompress(Buffer.from('nope nope nope'), (error, result) => {
-    if (error) log.put('error:' + error.message);
-    else log.put('result:' + result.length);
+    if (error) failed.put('error:' + error.message);
+    else failed.put('result:' + result.length);
   });
   zstdDecompress(zstdCompressSync('small'), { params: { [constants.ZSTD_d_windowLogMax]: 12 } }, (error, result) => {
-    if (!error) log.put('small:' + result.toString());
+    if (!error) small.put('small:' + result.toString());
   });
   Promise.resolve().then(() => log.put('micro'));
   process.nextTick(() => log.put('tick'));
   log.put('sync');
   await new Promise<void>(resolve => setTimeout(resolve, 200));
-  return log.text;
+  return log.text + '| ' + failed.text + '| ' + small.text;
 }
 `);
 });

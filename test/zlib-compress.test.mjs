@@ -112,6 +112,8 @@ class Log {
 export async function order(): Promise<string> {
   await Promise.resolve();
   const log = new Log();
+  let finish = (): void => {};
+  const finished = new Promise<void>(resolve => { finish = () => resolve(); });
   setImmediate(() => log.put('immediate'));
   deflate(Buffer.from('hello hello hello'), (error, result) => {
     if (error) throw error;
@@ -121,15 +123,17 @@ export async function order(): Promise<string> {
     gzip('nested', { level: 1 }, (error, result) => {
       if (error) throw error;
       log.put('nested:' + result.toString('hex'));
+      // (Started last: Node.js's thread pool finishes two compressions at once in either order.)
+      deflateRaw(input(0, 70000), { level: 0 }, (error, result) => {
+        if (error === null) log.put('stored:' + result.length + ':' + crc32(result));
+        finish();
+      });
     });
-  });
-  deflateRaw(input(0, 70000), { level: 0 }, (error, result) => {
-    if (error === null) log.put('stored:' + result.length + ':' + crc32(result));
   });
   Promise.resolve().then(() => log.put('micro'));
   process.nextTick(() => log.put('tick'));
   log.put('sync');
-  await new Promise<void>(resolve => setTimeout(resolve, 200));
+  await finished;
   return log.text;
 }
 
@@ -297,6 +301,8 @@ class Log {
 export async function order(): Promise<string> {
   await Promise.resolve();
   const log = new Log();
+  // (Its own log: Node.js's thread pool finishes operations running at once in any order.)
+  const other = new Log();
   setImmediate(() => log.put('immediate'));
   brotliCompress(Buffer.from('hello hello hello'), { params: { [constants.BROTLI_PARAM_QUALITY]: 5 } }, (error, result) => {
     if (error) throw error;
@@ -309,13 +315,13 @@ export async function order(): Promise<string> {
     });
   });
   brotliCompress(input(0, 300000), { params: { [constants.BROTLI_PARAM_QUALITY]: 2 } }, (error, result) => {
-    if (error === null) log.put('random:' + result.length + ':' + crc32(result));
+    if (error === null) other.put('random:' + result.length + ':' + crc32(result));
   });
   Promise.resolve().then(() => log.put('micro'));
   process.nextTick(() => log.put('tick'));
   log.put('sync');
   await new Promise<void>(resolve => setTimeout(resolve, 200));
-  return log.text;
+  return log.text + '| ' + other.text;
 }
 
 export async function bytes(): Promise<string> {
