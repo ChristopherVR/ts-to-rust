@@ -998,6 +998,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     valueType: type => valueType(type), typeAt: node => typeAt(node), stripParens: node => stripParens(node),
     q: node => q(node), checkClosureArguments: (node, args, locals) => checkClosureArguments(node, args, locals),
     recordFields: name => recordList.find(record => record.name === name).fields,
+    heldTuple: type => tupleArrays.held(type),
     looseRecord: type => looseUnionRecords.has(recordOf(type)),
     ownedFunction: (value, type, node) => ownedFunction(value, type, node),
     closure: (node, locals, type) => closureExpression(node, locals, type),
