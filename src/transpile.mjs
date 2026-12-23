@@ -28150,8 +28150,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const type = checker.getNonNullableType(typeAt(node.expression));
     if (!type.isUnion()) return undefined;
     const parts = type.types.map(part => classInstance(part) ?? unionRecordMembers.get(part.symbol));
-    if (parts.length < 2 || !parts.every(Boolean) || new Set(parts.map(info => info.root)).size !== 1
-        || !parts[0].root.unionRoot) return undefined;
+    if (parts.length < 2 || !parts.every(Boolean) || new Set(parts.map(info => info.root)).size !== 1) return undefined;
     const key = node.name?.text ?? symbolAccess(node);
     const members = parts.map(info => {
       for (let current = info; current; current = current.base) {
@@ -28161,6 +28160,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return undefined;
     });
     if (!members.every(Boolean)) return undefined;
+    // Classes of one hierarchy (not merged from several) dispatch only where their base
+    // declares no member to read: siblings declaring it each, or errors (`Invalid | Missing`).
+    const inherited = member => { while (member.base) member = member.base; return member; };
+    const root = parts[0].root;
+    if (!root.unionRoot && root !== errorRoot && new Set(members.map(inherited)).size === 1) return undefined;
     return parts.map((info, index) => ({ info, member: members[index] }));
   }
 
