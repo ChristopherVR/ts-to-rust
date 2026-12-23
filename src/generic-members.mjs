@@ -18,6 +18,7 @@ import { evaluatedTextsOf } from './const-eval.mjs';
 import { projectModules } from './class-rewrite.mjs';
 import { rebuild } from './binding-rewrite.mjs';
 import { applyEdits } from './source-edits.mjs';
+import { genericFunctions } from './generic-aliases.mjs';
 
 const K = ts.SyntaxKind;
 const LIMIT = 16;
@@ -64,6 +65,11 @@ export function rewriteGenericMembers(program, entry, host, errorsOf) {
     }
     return undefined;
   };
+  const { generic, resolve } = genericFunctions(checker);
+  // `{ wrap: wrapOne }` or `{ identity }`: the member is a generic function by name, which each
+  // variant instantiates.
+  const namesGeneric = property => ts.isShorthandPropertyAssignment(property) ? generic(resolve(property.name))
+    : ts.isPropertyAssignment(property) && ts.isIdentifier(property.initializer) && generic(resolve(property.initializer));
   const implement = (family, node, signature, file) => {
     if (byDecl.has(node)) return;
     byDecl.set(node, family);
@@ -91,7 +97,7 @@ export function rewriteGenericMembers(program, entry, host, errorsOf) {
           family.literal = true;
           const value = ts.isMethodDeclaration(property) ? property
             : ts.isPropertyAssignment(property) && (ts.isArrowFunction(property.initializer) || ts.isFunctionExpression(property.initializer))
-              ? property.initializer : undefined;
+              ? property.initializer : namesGeneric(property) ? property : undefined;
           if (value) implement(family, property, value, file);
           else family.broken = true;
         }
@@ -273,6 +279,10 @@ export function rewriteGenericMembers(program, entry, host, errorsOf) {
   // its body.
   function written(family, member, variant) {
     const { node, signature, file } = member;
+    if (ts.isShorthandPropertyAssignment(node)) return `${nameFor(family, variant.list)}: ${node.name.text}`;
+    if (ts.isPropertyAssignment(node) && ts.isIdentifier(signature.initializer ?? signature)) {
+      return `${nameFor(family, variant.list)}: ${node.initializer.text}`;
+    }
     const start = node.getStart(file);
     const edits = [];
     const replace = (from, to, text) => edits.push({ start: from - start, end: to - start, text });

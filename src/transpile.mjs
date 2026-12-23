@@ -37,6 +37,7 @@ import { rewriteGapArrays } from './gap-arrays.mjs';
 import { liftsIndexRefusal, rewriteIndexWrites } from './index-writes.mjs';
 import { rewriteDestructuring } from './destructuring-forms.mjs';
 import { rewriteGenericMembers, writtenMemberNames } from './generic-members.mjs';
+import { rewriteGenericHolders } from './generic-holders.mjs';
 import { rewriteGenericAliases } from './generic-aliases.mjs';
 import { remadeMethodValues, rewriteMethodValues } from './method-values.mjs';
 import { rewriteIntlOptions } from './intl-options-inline.mjs';
@@ -619,6 +620,13 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const applied = rewriteMethodApplications(program, source, host, errorsOf);
   if (applied) {
     program = applied;
+    source = program.getSourceFile(input);
+  }
+  // Generic functions held in plain objects are named where the object's members are read
+  // (src/generic-holders.mjs).
+  const held = rewriteGenericHolders(program, source, host, errorsOf);
+  if (held) {
+    program = held;
     source = program.getSourceFile(input);
   }
   // Constants naming generic functions are written as the functions (src/generic-aliases.mjs).
@@ -11603,6 +11611,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!valueNode || rest.length || node.arguments.some(ts.isSpreadElement)) fail(node, 'JSON.stringify takes a value, a replacer and a space');
     const namespace = namespaceJson(node, valueNode, locals);
     if (namespace) return namespace;
+    // `JSON.stringify(undefined)` written out is `undefined`, and `JSON.stringify(null)` is
+    // `'null'`, with nothing to evaluate. (`isUndefined` takes `null` too.)
+    if (isUndefined(valueNode) && (!replacer || isUndefined(replacer))
+        && (!space || isUndefined(space) || ts.isNumericLiteral(space) || ts.isStringLiteralLike(space))) {
+      const flags = checker.getTypeAtLocation(valueNode).flags;
+      if (flags & ts.TypeFlags.Null) {
+        return { type: 'text', ir: { kind: 'textliteral', units: Array.from('null', char => char.charCodeAt(0)) } };
+      }
+      if (flags & ts.TypeFlags.Undefined) return { type: 'optionaltext', ir: { kind: 'undefined', type: 'optionaltext', annotated: true } };
+    }
     let value = jsonInput(valueNode, locals);
     if (bigTyped(value.type)) {
       // A BigInt64Array or BigUint64Array is an object of its elements, so any element is a

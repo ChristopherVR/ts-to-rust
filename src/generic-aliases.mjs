@@ -10,9 +10,8 @@ import { evaluatedTextsOf } from './const-eval.mjs';
 import { projectModules } from './class-rewrite.mjs';
 import { rebuild } from './binding-rewrite.mjs';
 
-export function rewriteGenericAliases(program, entry, host, errorsOf) {
-  const checker = program.getTypeChecker();
-  const files = [...projectModules(program, checker, program.getSourceFile(entry.fileName))];
+// What both this rewrite and src/generic-holders.mjs ask about generic functions.
+export function genericFunctions(checker) {
   const walk = (node, visit) => { visit(node); ts.forEachChild(node, child => walk(child, visit)); };
   const resolve = node => {
     const symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
@@ -56,6 +55,13 @@ export function rewriteGenericAliases(program, entry, host, errorsOf) {
     return early;
   }
 
+  return { walk, resolve, generic, reachedEarly };
+}
+
+export function rewriteGenericAliases(program, entry, host, errorsOf) {
+  const checker = program.getTypeChecker();
+  const files = [...projectModules(program, checker, program.getSourceFile(entry.fileName))];
+  const { walk, resolve, generic, reachedEarly } = genericFunctions(checker);
   const edits = new Map();
   const push = (file, edit) => {
     if (!edits.has(file)) edits.set(file, []);
