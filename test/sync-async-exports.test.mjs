@@ -288,6 +288,15 @@ test('module objects, emitters and factories start work when an export calls the
     };
   }
   const queue = createQueue('queue');
+  function createTicker(name: string) {
+    let count = 0;
+    const stop = (): void => { count = 0; };
+    function start(): void { count++; setTimeout(() => console.log(name, count), 1); }
+    return { start, stop, again: start };
+  }
+  const ticker = createTicker('ticker');
+  ticker.stop();
+  export function tick(): void { ticker.start(); ticker.again(); }
   class Poller {
     private runs = 0;
     private readonly tick = (): void => { this.runs++; console.log('poll', this.runs); if (this.runs < 3) setTimeout(() => this.tick(), 1); };
@@ -300,12 +309,22 @@ test('module objects, emitters and factories start work when an export calls the
   function audit(id: number): void { void Promise.resolve().then(() => console.log('audit', id)); }
   bus.on('order', audit);
   bus.once('order', (id: number) => { setTimeout(() => console.log('mail', id), 8); });
+  class Store {
+    private readonly listeners = new Set<(n: number) => void>();
+    private n = 0;
+    subscribe(listener: (n: number) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
+    bump(): void { this.n++; for (const listener of this.listeners) listener(this.n); }
+  }
+  const store = new Store();
+  store.subscribe(n => { queueMicrotask(() => console.log('changed', n)); });
+  store.subscribe(audit);
+  export function changes(): void { const off = store.subscribe(n => console.log('now', n)); store.bump(); off(); store.bump(); }
   export function orders(): void { bus.emit('order', 1); bus.emit('order', 2); }
   export function main(): number {
     api.start(); queue.add('a'); queue.add('b'); handlers.get('late')?.(4);
     return queue.size();
   }
-  export function poll(): void { poller.start(); }`, { calls: ['main', 'orders', 'poll'] }));
+  export function poll(): void { poller.start(); }`, { calls: ['main', 'orders', 'poll', 'changes', 'tick'] }));
 
 test('init() runs the module code first, in a run of its own', t => asNode(t, `
   import { readFileSync } from 'node:fs';
@@ -323,6 +342,13 @@ test('module code that starts the work itself is still refused', async t => {
   await rejects(t, Object.entries({
     'a method of a factory object': `function make() { return { start(): void { setTimeout(() => console.log('x'), 1); } }; }
       const api = make(); api.start(); export function main(): void { api.start(); }`,
+    'a function a factory returns by name': `function make() { function start(): void { setTimeout(() => console.log('x'), 1); } return { start, other: start }; }
+      const api = make(); api.other(); export function main(): void { api.start(); }`,
+    'a method assigned later': `const api: { start: () => void } = { start: () => {} };
+      function set(): void { api.start = () => { setTimeout(() => console.log('x'), 1); }; } set(); api.start(); export function main(): void { api.start(); }`,
+    'a made function assigned later': `function later(ms: number): () => void { return () => { setTimeout(() => console.log('x'), ms); }; }
+      const api: { start: () => void } = { start: () => {} };
+      function set(): void { api.start = later(1); } set(); api.start(); export function main(): void { api.start(); }`,
     'a destructured method': `function make() { return { start: (): void => { setTimeout(() => console.log('x'), 1); } }; }
       const { start } = make(); start(); export function main(): void { start(); }`,
     'a returned function': `function later(ms: number): (s: string) => void { return s => { setTimeout(() => console.log(s), ms); }; }
@@ -337,6 +363,11 @@ test('module code that starts the work itself is still refused', async t => {
     'a function handed on': `function on(f: () => void): () => void { return f; }
       const later = on(() => { setTimeout(() => console.log('x'), 1); }); [1].forEach(later);
       export function main(): void { later(); }`,
+    'a subscriber': `class Store { private readonly all: Array<() => void> = []; on(f: () => void): void { this.all.push(f); } fire(): void { for (const f of this.all) f(); } }
+      const store = new Store(); store.on(() => { setTimeout(() => console.log('x'), 1); }); store.fire();
+      export function main(): void { store.fire(); }`,
+    'a function called through another': `function twice(f: () => void): void { [1, 2].forEach(f); }
+      function work(): void { queueMicrotask(() => console.log('x')); } twice(work); export function main(): void { twice(work); }`,
     'a field function': `class Poller { readonly tick = (): void => { setTimeout(() => console.log('x'), 1); }; }
       const poller = new Poller(); poller.tick(); export function main(): void { poller.tick(); }`,
   }).map(([label, source]) => [label, source, /Node\.js runs work the module code leaves pending/u]));

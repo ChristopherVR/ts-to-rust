@@ -164,7 +164,7 @@ export function createLoadEffects({ checker, modules, canonical }) {
     }
     function refer(node, symbol, top) {
       const declarations = symbol?.declarations ?? [];
-      const called = !top || underCall(node, root);
+      const called = (!top || underCall(node, root)) && !made?.sets(node);
       for (const declaration of declarations) {
         if (!modules.has(declaration.getSourceFile())) continue;
         const state = ts.isVariableDeclaration(declaration)
@@ -205,7 +205,7 @@ export function createLoadEffects({ checker, modules, canonical }) {
       }
       made?.call(node);
       ts.forEachChild(node, child => {
-        if (!made || top && !underCall(child, root) || !made.keep(child, rest => visit(rest, top))) visit(child, top);
+        if (!made || top && !underCall(child, root) || !made.keep(child)) visit(child, top);
       });
     }
     if (made?.runs(root)) run(root);
