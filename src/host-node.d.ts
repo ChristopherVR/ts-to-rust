@@ -357,8 +357,10 @@ declare module 'node:fs' {
     readonly ctimeMs: number;
     readonly birthtimeMs: number;
   }
+  /** All of standard input, the descriptor 0. */
+  export function readFileSync(path: 0): Buffer;
   /** The file's bytes. */
-  export function readFileSync(path: string | URL | 0): Uint8Array<ArrayBuffer>;
+  export function readFileSync(path: string | URL): Uint8Array<ArrayBuffer>;
   /** The file's text, decoded as UTF-8 (with U+FFFD for malformed bytes) or Latin-1. */
   export function readFileSync(path: string | URL | 0, encoding: 'utf8' | 'utf-8' | 'latin1'): string;
   export function readFileSync(path: string | URL | 0, options: { encoding: 'utf8' | 'utf-8' | 'latin1' }): string;

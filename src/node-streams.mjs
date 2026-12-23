@@ -43,6 +43,7 @@ import ts from 'typescript';
 import { afterImports } from './rewrite-imports.mjs';
 import { emitNode } from './source-edits.mjs';
 import { checkSetEncoding, isStdin, STDIN_MEMBERS, stdinRuntime, USES_STDIN } from './node-streams-stdin.mjs';
+import { lowerConsumers, mergedFamilies, shareRuntime } from './node-streams-shared.mjs';
 
 const RUNTIME = readFileSync(new URL('./node-streams-runtime.ts', import.meta.url), 'utf8')
   .replace(/^(?:\/\/[^\n]*\n)+/u, '');
@@ -184,7 +185,7 @@ export function nodeZlibRuntime(families, web) {
 const nodeDeclaration = decl => /[\\/]@types[\\/]node[\\/]|[\\/]host-node\.d\.ts$/u.test(decl.getSourceFile().fileName);
 const typesNode = decl => /[\\/]@types[\\/]node[\\/]/u.test(decl.getSourceFile().fileName);
 
-export function lowerNodeStreams({ program, checker, files, fail, edits }) {
+export function lowerNodeStreams({ program, checker, files, entry, fail, edits }) {
   const users = [];
   for (const file of files) {
     if (program.isSourceFileDefaultLibrary(file) || file.isDeclarationFile || !hasNodeStreams(file.text)) continue;
@@ -192,10 +193,15 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     if (result) users.push([file, result]);
   }
   if (!users.length) return false;
-  if (users.length > 1) {
-    fail(users[1][0], 'node:stream and node:zlib streams in more than one module are unsupported; keep the code that makes and uses them in one module');
+  lowerConsumers({ checker, files, users, edits, lowerFile });
+  // A module that sets the encoding of process.stdin makes its chunks strings everywhere.
+  const modes = users.filter(([, families]) => families.stdin);
+  const bytesModule = modes.find(([, families]) => families.stdin === 'bytes');
+  if (bytesModule && modes.some(([, families]) => families.stdin === 'text')) {
+    fail(bytesModule[0], "call process.stdin.setEncoding('utf8') in every module that uses process.stdin, or in none: the compiled chunks are of one type");
   }
-  const [[file, families]] = users;
+  const [[file]] = users;
+  const families = users.length === 1 ? users[0][1] : mergedFamilies(users.map(([, found]) => found));
   // CompressionStream and DecompressionStream (src/streams.mjs) are built on this runtime too:
   // with them, it keeps the zlib and Brotli handles.
   const web = [...files].some(other => !other.isDeclarationFile && !program.isSourceFileDefaultLibrary(other) && WEB_COMPRESSION.test(other.text));
@@ -203,15 +209,21 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     families.zlib = true;
     families.brotli = true;
   }
-  const at = afterImports(file);
   const iterate = (families.iterate ? ITERATE + '\n' : '') + (families.stdio ? STDIO : '')
     + (families.files.size ? fileRuntime(families.files) : '')
     + (families.stdin ? stdinRuntime(families.stdin) : '')
     + (families.readline.size ? readlineRuntime(families.readline) : '') + (families.once ? STREAM_ONCE : '');
-  edits.get(file).push({ start: at, end: at, text: nodeZlibRuntime(families, web) + '\n' + iterate, order: -1 });
+  const runtime = nodeZlibRuntime(families, web) + '\n' + iterate;
+  if (users.length > 1) {
+    shareRuntime({ entry, users: users.map(([user]) => user), runtime, edits });
+  } else {
+    const at = afterImports(file);
+    edits.get(file).push({ start: at, end: at, text: runtime, order: -1 });
+  }
   return true;
 
-  function lowerFile(file) {
+  // `consumer`: lowered though it names no stream module, as it may use another's streams.
+  function lowerFile(file, consumer) {
     // The bindings: a create function's mode, `pipeline` ('callback' or 'promise'), a zlib stream
     // type, a node:stream class, or a module namespace ('zlib', 'stream', 'promises').
     const bindings = new Map();
@@ -304,7 +316,7 @@ export function lowerNodeStreams({ program, checker, files, fail, edits }) {
     }
     const usesFiles = fsImports.length > 0 || /\bcreate(?:Read|Write)Stream\b/u.test(file.text);
     const usesStdin = USES_STDIN.test(file.text);
-    if (!streamImports.length && !usesFiles && !readlineImports.length && !usesStdin
+    if (!consumer && !streamImports.length && !usesFiles && !readlineImports.length && !usesStdin
         && !zlibImports.some(statement => usesStreams(statement))) return undefined;
 
     const overrides = new Map();

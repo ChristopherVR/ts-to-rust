@@ -2175,10 +2175,10 @@ export function createHost(ctx) {
     const imported = nodeFunction(read.expression);
     if (imported?.module !== 'fs' || imported.name !== 'readFileSync') return undefined;
     const latin1 = node.arguments.length ? textEncoding(node.arguments[0]) : { kind: 'literal', type: 'bool', value: 'false' };
+    // Standard input is read as a Buffer, whose `toString` is its own.
     const whole = nodeCall(read, imported, locals);
-    const [path] = whole.ir.args;
-    return whole.ir.op === 'fs.readStdin' ? host('fs.readStdinText', [latin1], 'text')
-      : host('fs.readFileTextSync', [path, latin1], 'text');
+    if (whole.ir.op !== 'fs.readFileSync') return undefined;
+    return host('fs.readFileTextSync', [whole.ir.args[0], latin1], 'text');
   }
 
   // `readFileSync(...)` and the other functions of `node:fs` and `node:fs/promises`.
@@ -2226,7 +2226,11 @@ export function createHost(ctx) {
       expect([1, 2], 'a path and an optional encoding');
       // `readFileSync(0)`, all of standard input.
       if (!promised && standardInputArgument(args[0])) {
-        if (args.length === 1) return host('fs.readStdin', [], 'typed<u8>');
+        // The Buffer Node.js returns, so that it prints and decodes as one.
+        if (args.length === 1) {
+          const bytes = host('fs.readStdin', [], 'typed<u8>').ir;
+          return host('buffer.fromBytes', [{ kind: 'typednew', type: 'typed<u8>', source: bytes }], 'host<buffer>');
+        }
         return host('fs.readStdinText', [textEncoding(args[1])], 'text');
       }
       if (args.length === 1) return host(op('readFile'), [path()], promise('typed<u8>'));

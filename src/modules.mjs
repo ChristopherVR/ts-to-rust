@@ -439,7 +439,8 @@ export function discoverModules(source, program, project, allowPackages, fail, c
           || target.fileName.split(/[\\/]/u).includes('node_modules')) {
         reject('dependency must resolve to local TypeScript source');
       }
-      if (rootPath && !insideDirectory(rootPath, realpathSync(target.fileName))) {
+      // (A module the compiler added, such as the shared stream runtime, is no file.)
+      if (rootPath && existsSync(target.fileName) && !insideDirectory(rootPath, realpathSync(target.fileName))) {
         reject('dependency resolves outside the selected project');
       }
     }
