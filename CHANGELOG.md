@@ -1013,6 +1013,54 @@ Host APIs:
 - Fixed: a local closure that refers to itself and is kept past a call (rescheduling itself with
   `setImmediate`) no longer panics in programs with classes, a `try` block that only returns passes
   Clippy, and a class field declared `unknown` without an initializer is `undefined`.
+- Element writes at any index convert for arrays held by records, objects, parameters, results,
+  copies and grid rows (`state.scores[i] = v`, `const items = s.items.slice(); items[i] = v`,
+  `grid[y]![x] = v`). They replace, append, leave gaps or set a plain property as in JavaScript.
+  Arrays such a write may leave with gaps hold `Option<T>` elements in generated Rust, also in
+  public structs and exported signatures. A program with a use that could not be exact, such as
+  printing the array, still fails at conversion.
+- Length changes that may grow such an array or set an invalid length convert, as do writes past
+  the end inside `try`.
+- Arrays can be `WeakMap`, `WeakSet` and `WeakRef` keys and targets. `filter` with a predicate that
+  proves elements present (`x => x !== null`), element writes to array fields in constructors,
+  `Array.from({ length }, () => [])` typed by its context, `new Array<T | null>(n).fill(null)` and
+  nested functions given a shared collection they also read convert.
+- `process.on`, `once`, `off` and the other listener methods accept `SIGINT`, `SIGTERM`, `SIGHUP`,
+  `SIGBREAK`, `SIGQUIT` and `SIGUSR2`. On Windows Ctrl+C is `SIGINT`, Ctrl+Break is `SIGBREAK` and
+  closing the console is `SIGHUP`.
+- `process.stdin` compiles as a `Readable`: `for await`, its events, `setEncoding('utf8')`, `pipe`,
+  `pipeline`, `isTTY` and imports from `node:process`. `readline` reads from it and supports
+  `output`, `prompt`, `question`, `pause`, `resume`, `events.once(rl, 'close')` and
+  `node:readline/promises`. The `.deps.toml` file lists crates only Unix or only Windows needs in
+  target sections.
+- Classes can extend `TypeError`, `RangeError`, `SyntaxError`, `ReferenceError`, `EvalError` and
+  `URIError`. Classes extending `Error` can override `toString`: `String(e)`, templates and `+` call
+  it, while the stack, console output and uncaught errors keep `name: message` as in Node.js.
+- Fixed: `valueOf` and `[Symbol.toPrimitive]` on a class extending `Error` were ignored; they fail
+  at conversion. Testing `this.cause` in such a class converts, and instances of generic Error
+  classes print.
+- Object literals with getters and setters convert in module constants, factories, class fields and
+  collections, also typed by interfaces and object type aliases. `Object.keys`, `JSON.stringify`,
+  console output, spreads and object rest treat them as Node.js does. Object literals whose methods
+  use `this` convert when printed or serialized, or when the method is `toString`, `toJSON` or
+  `valueOf`.
+- Fixed: a class in a function could not capture a changing variable whose name starts with `m`, or
+  one it fills on first use and returns (`if (v === undefined) v = make(); return v;`), and
+  capturing one whose name starts with `_` failed a Rust naming lint.
+- Tuples with optional elements, with rest elements beside other types, and unions of tuples of
+  different shapes convert: `length`, defaults, spreads, iteration, narrowing by the first element,
+  `JSON.stringify` and `console.log` are as in Node.js. Elements of a tuple of one type can be
+  written at a literal index (`pair[0] += 1`), and nested array patterns read arrays held in
+  records and tuples.
+- Fixed: when module code throws or a top-level `await` rejects, `init()` runs only what Node.js
+  runs before it exits, `'exit'` listeners get status 1 and `process.exitCode` becomes 1. A
+  top-level `await` that nothing settles exits with status 13 and Node.js's warning instead of
+  panicking.
+- Fixed: a synchronous export that used `node:stream` returned without running any stream events;
+  it runs the event loop first.
+- Fixed: numbers and booleans set by module code in `init()` compile when a method is applied to
+  them (`Number.isNaN(port)`), and so does a closure capturing a string element of a `for...of`
+  loop.
 
 ## 0.1.0
 

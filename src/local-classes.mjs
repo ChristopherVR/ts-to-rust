@@ -224,6 +224,12 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       const value = `${cell}.value`;
       if (ts.isBinaryExpression(node)) {
         const right = emit(node.right);
+        // (Assigned as a statement, the property has the value's type after it, as the variable
+        // does: `if (v === undefined) v = f(); return v;`.)
+        if (ts.isExpressionStatement(node.parent)) {
+          if (node.operatorToken.kind === K.EqualsToken) return `${value} = ${right}`;
+          if (node.operatorToken.kind === K.QuestionQuestionEqualsToken) return `${value} = ${value} ?? (${right})`;
+        }
         switch (node.operatorToken.kind) {
           case K.EqualsToken: return `${cell}.set(${right})`;
           case K.QuestionQuestionEqualsToken: return `(${value} ?? ${cell}.set(${right}))`;

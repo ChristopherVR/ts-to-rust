@@ -4,9 +4,11 @@
 // (fixed seeds) drive streams in byte and object mode through writes, reads, pushes, corks,
 // pauses, destroys, pipes and pipelines, with hooks completing synchronously, in a tick, in a
 // microtask or in an immediate, and log every event.
+import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { matchesNode } from './support/host.mjs';
+import { buildSync } from 'esbuild';
+import { dependencies, matchesNode, runRust, success, workspace } from './support/host.mjs';
 import { rejects } from './support/compare.mjs';
 
 // streamScenarios(seed, count): a program of `count` random scenarios (exports `s0`, `s1`, ...).
@@ -931,4 +933,28 @@ test('node:stream forms that are not compiled fail at conversion', async t => {
     ['compose', "import { compose, PassThrough } from 'node:stream'; export function f(): void { compose(new PassThrough(), new PassThrough()); }",
       /has no exported member 'compose'/u],
   ]);
+});
+
+// The caller of a synchronous export in Rust has no event loop: the export runs it to its end, so
+// the result prints where Node.js has nothing left to do.
+test('a synchronous export runs the events of its streams before it returns', t => {
+  const space = workspace(t);
+  const source = `import { Readable, Transform } from 'node:stream';
+let seen = 0;
+export function main(): string {
+  const upper = new Transform({ transform(chunk, _encoding, done) { done(null, String(chunk).toUpperCase()); } });
+  upper.on('data', chunk => { seen++; console.log('data', String(chunk)); });
+  upper.on('end', () => console.log('end', seen));
+  Readable.from(['a', 'b']).pipe(upper);
+  console.log('piped');
+  return 'returned';
+}
+`;
+  space.write('entry.ts', source);
+  success(space.compile());
+  buildSync({ absWorkingDir: space.root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs', bundle: true, platform: 'node', format: 'cjs' });
+  const node = success(space.run(process.execPath,
+    ['-e', "const result = require('./bundle.cjs').main(); process.on('exit', () => console.log('main: ' + result));"]));
+  assert.equal(success(runRust(space.read('generated.rs'), dependencies(space), ['main'])), node);
+  assert.match(node, /end 2\s+main: returned/u);
 });

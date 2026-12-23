@@ -32955,9 +32955,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
   refusePrintedTimers({ modules: modules.keys(), checker, timerHandle, fail });
+  // Streams (src/node-streams-runtime.ts) emit their events from the event loop, which a
+  // synchronous export then runs before it returns to its host.
+  const streams = [...modules.keys()].some(module => module.statements
+    .some(node => ts.isClassDeclaration(node) && node.name?.text === '__TsrNodeCore'));
   const ir = { version: 1, records, regexes: regexPrograms, classes: [...classIr, ...sharedClassIr(), ...disposableStackClassIr()], items: emitted,
     ...(dataReasons ? { datareasons: true } : {}),
-    ...(host.processEvents() ? { processevents: true } : {}),
+    ...(host.processEvents() || streams ? { processevents: true } : {}),
     ...(jsonTable.length ? { json: jsonTable } : {}),
     ...(inspectTable.length ? { inspect: inspectTable } : {}),
     ...(hosts.length ? { hosts } : {}),

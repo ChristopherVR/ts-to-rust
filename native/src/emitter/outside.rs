@@ -48,10 +48,7 @@ const PARTS: [(&str, &str); 7] = [
         "            // @outside-alive\n",
         "            || outside_awaited()\n",
     ),
-    (
-        "        // @outside-halt\n",
-        "        halt_outside();\n",
-    ),
+    ("        // @outside-halt\n", "        halt_outside();\n"),
 ];
 
 pub(super) fn with_outside_events(runtime: String, used: bool) -> String {
