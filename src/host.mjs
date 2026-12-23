@@ -4302,8 +4302,8 @@ export function createHost(ctx) {
     return ['Map', 'ReadonlyMap', 'Set', 'ReadonlySet', 'WeakMap', 'WeakSet'].includes(type.symbol?.name) && ['get', 'has'].includes(name);
   }
 
-  // A value of a built-in Error type: converting it reads its name and message only (a subclass
-  // overriding toString is refused).
+  // A value of a built-in Error type: converting it reads its name and message, and a subclass
+  // overriding toString may only read too (src/error-subclasses.mjs).
   function builtinError(node) {
     const type = checker.getTypeAtLocation(node);
     return /^(?:Type|Range|Syntax|Reference|Eval|URI)?Error$/u.test(type.symbol?.name ?? '')
