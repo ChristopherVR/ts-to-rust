@@ -61,7 +61,7 @@ A record whose fields hold records of its own type, directly or through other re
 
 ## Tuples
 
-- A tuple of one element type (`readonly [number, number]`, also with element names) is an array of that type.
+- A tuple of one element type (`readonly [number, number]`, also with element names) is an array of that type. An element is written at a literal index (`pair[0] += 1`), and every name of the tuple sees it.
 - A tuple of different element types (`[string, number]`) is a record with fields `_0`, `_1`, ... (immutable, like other records).
 - Tuple literals, `as const` tuples, reads by a literal index of a required element (typed exactly, not optional), the `length` of a tuple of fixed length, and destructuring in declarations (also a rest element, `const [head, ...tail] = row`) and `for (const [a, b] of pairs)` are supported.
 - Reads by a computed index of a tuple of mixed required elements, `pop` of such a tuple and `let` destructuring in `for...of` fail at conversion. A `for...of` head assigning existing names (`for ([k, v] of pairs)`) and destructuring assignments (`[a, b] = pair`) are supported (see [Values and control flow](control-flow.md#locals-and-statements)).

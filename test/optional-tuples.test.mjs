@@ -249,6 +249,26 @@ test('unions of tuples narrow by their first element', async t => {
   await matchesNode(t, UNIONS);
 });
 
+test('elements of tuples of one type are written, and every name of the tuple sees it', async t => {
+  await matchesNode(t, `
+export function counts(): string {
+  const table = new Map<string, [hits: number, misses: number]>();
+  for (const key of ['a', 'b', 'a']) { const entry = table.get(key) ?? [0, 0]; entry[0] += 1; table.set(key, entry); }
+  const found = table.get('a');
+  if (found) found[1] = 4;
+  return JSON.stringify([...table]);
+}
+export function cells(): string {
+  const grid: [number, number][] = [[0, 0], [1, 1]];
+  for (const cell of grid) cell[0] += 10;
+  const origin: [number, number] = [0, 0];
+  const moved = origin;
+  moved[1] = 5;
+  return JSON.stringify([grid, origin]);
+}
+`);
+});
+
 test('optional tuples in async functions and closures', async t => {
   await compareAwaited(t, `
 type Step = [name: string, delay?: number];
