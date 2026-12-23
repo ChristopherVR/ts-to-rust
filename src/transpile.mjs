@@ -25381,10 +25381,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   let rewrittenErrors;
   function refuseRewrittenErrors(node, what) {
     if (!errorRoot) return;
+    // A const made with `new Error(...)` of a built-in class is no object of a program's class.
+    const builtinMade = holder => {
+      const declaration = ts.isIdentifier(holder) && checker.getSymbolAtLocation(holder)?.valueDeclaration;
+      const made = declaration && ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const
+        && declaration.initializer && stripParens(declaration.initializer);
+      return Boolean(made && ts.isNewExpression(made) && ts.isIdentifier(made.expression) && builtin(made.expression));
+    };
     rewrittenErrors ??= [...modules.keys()].some(module => !module.isDeclarationFile && (function visit(child) {
       if (ts.isPropertyAccessExpression(child) && ['name', 'message'].includes(child.name.text) && ts.isAssignmentTarget(child)
           && !(child.expression.kind === K.ThisKeyword && ts.isConstructorDeclaration(ts.getThisContainer(child, false, false)))) {
         const type = checker.getTypeAtLocation(child.expression);
+        if (builtinMade(child.expression)) return ts.forEachChild(child, visit) === true;
         if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || ['error', `class<${errorRoot.name}>`].includes(safeValueType(type))) return true;
       }
       return ts.forEachChild(child, visit) === true;

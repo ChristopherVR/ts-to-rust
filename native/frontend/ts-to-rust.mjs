@@ -82684,9 +82684,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   let rewrittenErrors;
   function refuseRewrittenErrors(node, what) {
     if (!errorRoot) return;
+    const builtinMade = (holder) => {
+      const declaration = typescript_default.isIdentifier(holder) && checker.getSymbolAtLocation(holder)?.valueDeclaration;
+      const made = declaration && typescript_default.isVariableDeclaration(declaration) && declaration.parent.flags & typescript_default.NodeFlags.Const && declaration.initializer && stripParens3(declaration.initializer);
+      return Boolean(made && typescript_default.isNewExpression(made) && typescript_default.isIdentifier(made.expression) && builtin(made.expression));
+    };
     rewrittenErrors ??= [...modules.keys()].some((module) => !module.isDeclarationFile && (function visit(child) {
       if (typescript_default.isPropertyAccessExpression(child) && ["name", "message"].includes(child.name.text) && typescript_default.isAssignmentTarget(child) && !(child.expression.kind === K67.ThisKeyword && typescript_default.isConstructorDeclaration(typescript_default.getThisContainer(child, false, false)))) {
         const type = checker.getTypeAtLocation(child.expression);
+        if (builtinMade(child.expression)) return typescript_default.forEachChild(child, visit) === true;
         if (type.flags & (typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown) || ["error", `class<${errorRoot.name}>`].includes(safeValueType(type))) return true;
       }
       return typescript_default.forEachChild(child, visit) === true;
