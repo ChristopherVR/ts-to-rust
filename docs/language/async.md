@@ -185,7 +185,26 @@ Async functions are functions returning a promise whose body is a Rust `async` b
 
 An exported function returning a promise is emitted privately; its public name is a synchronous wrapper, `pub fn f(..) -> Result<T, Error>`, that calls it and runs the event loop until no job or timer is left (as Node.js does before it exits), then returns how the promise settled. Exported async methods are wrapped the same way.
 
-Promise jobs only run inside such a run: an async call from code that no wrapper runs panics when it first needs the loop. Runs are per thread and cannot nest, so a host can run independent programs on separate threads.
+A synchronous export that can start asynchronous work (a promise job, a timer, `process.nextTick`, a host operation, in its own code or in code it calls) is wrapped too, with the signature it would have without the work:
+
+```ts
+export function main(): void {
+  void refresh();
+  setTimeout(() => console.log("timer"), 10);
+  console.log("body");
+}
+```
+
+`generated::main()` runs the body, then the next ticks, jobs, timers and host operations until nothing is left, and returns. That is what a Node.js process does that imports the module and calls the function. The same holds for exported methods, getters, constructors and namespace functions, and for the closures and generators an export returns to the host. Programs that start no asynchronous work are emitted without any of this. The emitter finds the exports conservatively (`native/src/emitter/event_loop.rs`): in a program that starts work, an export that calls function values it cannot see through is wrapped although it may start nothing.
+
+- **Calls inside the program** run the function alone; what it starts belongs to the run in progress.
+- **The result** is the one the body returned. When the body throws, the work it started still runs, then the caller gets the error.
+- **Later errors** (an unhandled rejection, an error thrown in a timer) end the process with status 1, as for an async export.
+- **Several exports called in turn** each run until nothing is left. A timer or immediate that was `unref`ed and has not run stays for the next run, as in a Node.js process that goes on.
+- **A callback of the host** may call exports: a synchronous one runs its body only, and an async one runs the loop until its promise settles. An async export called so whose promise only the interrupted code could settle panics, and so does any async export in a program with interop packages.
+- **An async export whose promise nothing settles** ends the process as Node.js does for a top-level `await`: with its warning and status 13, or with `process.exitCode` when the program set one.
+
+Runs are per thread, so a host can run independent programs on separate threads.
 
 ## Timers
 

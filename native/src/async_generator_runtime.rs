@@ -30,6 +30,9 @@ pub mod __tsr_agen {
     use ::std::task::Wake;
     use ::std::vec::Vec;
 
+    /// How Node.js runs the entry module's code, for requests the host makes.
+    const ENTRY: super::__tsr_async::Entry = super::__tsr_async::Entry::PromiseJob;
+
     type Body<R> = Pin<Box<dyn Future<Output = Result<R, Error>> + Send>>;
 
     fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -342,6 +345,10 @@ pub mod __tsr_agen {
             how: Resume<N, R>,
             map: fn(Step<T, R>) -> U,
         ) -> Result<Promise<U>, Error> {
+            // Called by the host: the loop runs until the request is served.
+            if !super::__tsr_async::running() {
+                return super::__tsr_async::run_sync_in(ENTRY, || self.request(how, map));
+            }
             let promise = Promise::pending();
             let target = promise.clone();
             requesting(&promise);
@@ -367,6 +374,9 @@ pub mod __tsr_agen {
             V: Clone + Send + Into<R> + 'static,
             U: Clone + Send + 'static,
         {
+            if !super::__tsr_async::running() {
+                return super::__tsr_async::run_sync_in(ENTRY, || self.request_return(value, map));
+            }
             let promise = Promise::pending();
             let target = promise.clone();
             requesting(&promise);

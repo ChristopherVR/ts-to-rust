@@ -18,7 +18,7 @@ The compiler's contract is that a converted program behaves as it does in Node.j
 | Functions, closures, owned function values, generics, rest parameters | Supported |
 | Classes, inheritance, accessors, `Error` subclasses | Supported, also generic classes, classes extending `Array`, `Map`, `Set`, `WeakMap` and `WeakSet`, static blocks, class expressions, interfaces with data members or generic methods implemented by classes, classes in functions, decorators (standard and `experimentalDecorators`), `accessor` fields and mixins; reference cycles are collected |
 | `throw`, `try`/`catch`/`finally` | Supported |
-| `async`/`await`, promises, `setTimeout`, `setInterval`, `queueMicrotask` | Supported with Node's job order, including [async generators and `for await`](language/async.md#async-generators-and-for-await) and `process.nextTick` |
+| `async`/`await`, promises, `setTimeout`, `setInterval`, `queueMicrotask` | Supported with Node's job order, also when a [synchronous export](language/async.md#running-a-program) starts the work, including [async generators and `for await`](language/async.md#async-generators-and-for-await) and `process.nextTick` |
 | `Date` | UTC and local time, ISO and legacy parsing, UTC and ISO formatting, locale formats with any locale, `Intl.DateTimeFormat`'s `format`, `formatToParts`, `formatRange` and `resolvedOptions()` |
 | Modules, path aliases, package exports, import cycles, default exports | [Static imports and dynamic imports with finite paths](modules/resolution.md), JSON modules, namespace access, source locations and deterministic top-level `await` |
 | TypeScript packages from source (`--package-source`) | [Package graphs](modules/typescript-packages.md) with explicit package selection |

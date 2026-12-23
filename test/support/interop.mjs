@@ -85,7 +85,7 @@ function next() {
 next();
 `;
 
-function mainRust(names) {
+function mainRust(names, more = '') {
   return [
     '#![deny(warnings)]',
     '#[allow(dead_code, unused_imports)]',
@@ -97,13 +97,15 @@ function mainRust(names) {
     'impl<T: Show> Show for Result<T, generated::__tsr_error::Error> { fn show(self) -> String { match self { Ok(value) => value.show(), Err(error) => format!("<{error}>") } } }',
     'fn main() {',
     ...names.map(name => `    println!("${name}: {}", generated::${name}().show());`),
+    more,
     '}',
     '',
   ].join('\n');
 }
 
-// Builds the generated module with Cargo (warnings are errors, and Clippy must pass) and runs it.
-export function runRust(rust, names) {
+// Builds the generated module with Cargo (warnings are errors, and Clippy must pass) and runs it:
+// each named export, then the Rust statements `more`.
+export function runRust(rust, names, more) {
   mkdirSync(join(crate, 'src'), { recursive: true });
   const manifest = join(crate, 'Cargo.toml');
   const dependency = /^\/\/ Cargo dependency: (.*)$/mu.exec(rust)?.[1];
@@ -111,7 +113,7 @@ export function runRust(rust, names) {
   const toml = `[package]\nname = "${app}"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[dependencies]\n${dependency}\n\n[workspace]\n`;
   if (!existsSync(manifest) || readFileSync(manifest, 'utf8') !== toml) writeFileSync(manifest, toml);
   writeFileSync(join(crate, 'src', 'generated.rs'), rust);
-  writeFileSync(join(crate, 'src', 'main.rs'), mainRust(names));
+  writeFileSync(join(crate, 'src', 'main.rs'), mainRust(names, more));
   const cargo = (command, ...rest) => success(run('cargo', [command, '--quiet', '--manifest-path', manifest,
     '--target-dir', targetDir, ...rest]));
   cargo('clippy', '--', '-D', 'warnings');

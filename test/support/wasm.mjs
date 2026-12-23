@@ -76,7 +76,8 @@ function dependencies(read, root) {
 // output), then compiled to wasm32 in Node.js and in Chromium. A program for the browser
 // (`target: 'browser'`, which `document` and the canvas need) runs only in Chromium, against
 // `expected`. `browser: false` runs it only in Node.js (file I/O needs Node.js's `node:fs`).
-export async function compareWasm(t, source, name, { target = 'node', expected: given, browser = true } = {}) {
+// `sync: true` is for a synchronous export (its result comes first, as it does in Node.js).
+export async function compareWasm(t, source, name, { target = 'node', expected: given, browser = true, sync = false } = {}) {
   if (!requireWasm(t)) return;
   const { root, run, write, read, compile } = workspace(t, 'ts-rust-wasm-');
   write('entry.ts', source);
@@ -85,7 +86,7 @@ export async function compareWasm(t, source, name, { target = 'node', expected: 
   if (!browserOnly) {
     await build({ absWorkingDir: root, entryPoints: ['entry.ts'], outfile: 'bundle.cjs',
       bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
-    write('node.cjs', `${CONSOLE}\nreport(require('./bundle.cjs').${name}());\n`);
+    write('node.cjs', `${CONSOLE}\nreport(${sync ? 'Promise.resolve(' : '('}require('./bundle.cjs').${name}()));\n`);
     expected = success(run(process.execPath, ['node.cjs']));
   }
 
@@ -103,7 +104,7 @@ export async function compareWasm(t, source, name, { target = 'node', expected: 
     '/// The compiled export: its string result, or its error as `name: message`.',
     '#[wasm_bindgen]',
     'pub async fn run() -> Result<String, JsValue> {',
-    `    match generated::${name}().await {`,
+    `    match generated::${name}()${sync ? '' : '.await'} {`,
     '        Ok(text) => Ok(String::from_utf16_lossy(&text)),',
     '        Err(error) => Err(JsValue::from_str(&error.to_string())),',
     '    }',

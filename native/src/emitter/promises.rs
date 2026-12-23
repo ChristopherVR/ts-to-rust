@@ -8,11 +8,12 @@
 //! private copy read through a borrow, so it can never be returned or stored (JavaScript
 //! would share it). The frontend rejects captures of locals that change.
 
+use super::event_loop::LoopUse;
 use super::spills::EMPTY_FRAME;
 use super::{Emitter, Local, Loop, Rendered, Result, Scopes, invalid, returns_in_tail, visibility};
 use crate::ir::{Combinator, Expr, Item, Module, Scalar, Stmt};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 const ERROR: &str = "self::__tsr_error::Error";
@@ -25,6 +26,8 @@ pub(super) struct PromiseState {
     in_async: Cell<bool>,
     /// Exported functions returning promises: their public name, which runs the event loop.
     exports: HashMap<String, String>,
+    /// Synchronous exports that run in the event loop inside their namespace wrapper.
+    looping: HashSet<String>,
     /// The modules `import()` loads: each has a static for its instantiation.
     pub(super) imported: std::cell::RefCell<std::collections::BTreeSet<usize>>,
 }
@@ -39,12 +42,63 @@ impl PromiseState {
     }
 }
 
+/// Whether a program with asynchronous work has a synchronous export that may start some, or
+/// lends the host something that may.
+pub(super) fn runs_loop(module: &Module, loops: &LoopUse) -> bool {
+    loops.lends_functions
+        || loops.lends_generators
+        || module.items.iter().any(|item| {
+            matches!(item, Item::Function { name, exported: true, result, .. }
+                if result.promised().is_none() && loops.functions.contains(name))
+        })
+}
+
+/// Whether a synchronous export runs in the event loop: one of a program whose packages, streams
+/// or `process` listeners may leave work there, or one that may start asynchronous work.
+fn runs_sync(module: &Module, loops: Option<&LoopUse>, name: &str) -> bool {
+    module.interop.is_some()
+        || module.processevents
+        || loops.is_some_and(|loops| loops.functions.contains(name))
+}
+
+/// Whether an export has the wrapper of `namespaces`, which runs the loop itself.
+fn takes_namespaces(module: &Module, name: &str) -> bool {
+    module
+        .namespaces
+        .as_ref()
+        .is_some_and(|namespaces| namespaces.exports.iter().any(|export| export.name == name))
+}
+
+/// The exports with a namespace wrapper that run in the event loop.
+pub(super) fn looping_namespaces(module: &Module, loops: Option<&LoopUse>) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for item in &module.items {
+        if let Item::Function {
+            name,
+            exported: true,
+            result,
+            ..
+        } = item
+            && result.promised().is_none()
+            && takes_namespaces(module, name)
+            && runs_sync(module, loops, name)
+        {
+            names.insert(name.clone());
+        }
+    }
+    names
+}
+
 pub(super) fn exported_promises<'m>(
     module: &'m Module,
+    loops: Option<&LoopUse>,
     emitted: &mut HashMap<&'m str, String>,
     used: &mut std::collections::HashSet<String>,
 ) -> PromiseState {
-    let mut state = PromiseState::default();
+    let mut state = PromiseState {
+        looping: looping_namespaces(module, loops),
+        ..PromiseState::default()
+    };
     for item in &module.items {
         if let Item::Function {
             name,
@@ -53,7 +107,7 @@ pub(super) fn exported_promises<'m>(
             ..
         } = item
             && (result.promised().is_some()
-                || (module.interop.is_some() || module.processevents) && *result != Scalar::never())
+                || runs_sync(module, loops, name) && !takes_namespaces(module, name))
         {
             let public = emitted[name.as_str()].clone();
             let mut internal = format!("__tsr_async_{public}");
@@ -76,6 +130,25 @@ impl Emitter<'_> {
 
     pub(super) fn function_visibility(&self, name: &str, exported: bool) -> &'static str {
         visibility(exported && !self.wrapped_export(name) && !self.namespace_export(name))
+    }
+
+    /// The statement a wrapper runs the program's module code with, before its own call.
+    fn load_first(&self) -> String {
+        match self.load_call() {
+            Some((call, true)) => format!("    {call}?;\n"),
+            Some((call, false)) => format!("    {call};\n"),
+            None => String::new(),
+        }
+    }
+
+    /// How the namespace wrapper of `name` makes its call: what it runs first, and the call
+    /// (in the event loop when the export may start asynchronous work).
+    pub(super) fn namespace_call(&self, name: &str, call: String) -> (String, String) {
+        if self.promises.looping.contains(name) {
+            (self.load_first(), format!("{}|| {call})", self.run_sync()))
+        } else {
+            (String::new(), call)
+        }
     }
 
     /// The public wrapper of an exported function returning a promise: it runs the program
@@ -104,25 +177,33 @@ impl Emitter<'_> {
             ""
         };
         // An ES module's code runs in a promise job; a CommonJS module's as a task.
-        let entry = if self.commonjs { "Task" } else { "PromiseJob" };
+        let entry = self.entry();
         // The program's module code runs first, as importing the module does.
         let load = self.load_call();
         let Some(value) = result.promised() else {
-            // A synchronous export of a program with interop packages: the event loop starts
-            // when the export runs outside one, for the timers and jobs a package queues.
+            // A synchronous export that may leave work for the event loop (or of a program with
+            // interop packages, which may): the loop starts when the host calls the export, and
+            // runs on until the work is done.
             let body = if args.is_empty() {
                 internal.clone()
             } else {
                 format!("|| {internal}({})", args.join(", "))
             };
-            let before = match &load {
-                Some((call, true)) => format!("    {call}?;\n"),
-                Some((call, false)) => format!("    {call};\n"),
-                None => String::new(),
+            let before = self.load_first();
+            let (open, body, close) = if arrow == " -> !" {
+                // A function that never returns has no value to pass on.
+                let call = format!("{internal}({})", args.join(", "));
+                (
+                    "match ",
+                    format!("|| -> ::core::convert::Infallible {{ {call} }}"),
+                    " {}",
+                )
+            } else {
+                ("", body, "")
             };
             writeln!(
                 self.output.borrow_mut(),
-                "\n/// Runs `{name}`, then every job and timer it leads to, as Node.js runs a program\n/// before it exits.\n{allow}pub fn {public}({}){arrow} {{\n{before}    {ASYNC}::run_sync_in({ASYNC}::Entry::{entry}, {body})\n}}",
+                "\n/// Runs `{name}`, then every job and timer it leads to, as Node.js runs a program\n/// before it exits.\n{allow}pub fn {public}({}){arrow} {{\n{before}    {open}{ASYNC}::run_sync_in({ASYNC}::Entry::{entry}, {body}){close}\n}}",
                 signature.join(", ")
             )
             .expect("writing to a String cannot fail");
@@ -356,7 +437,13 @@ impl Emitter<'_> {
                         self.after_void(value, scope, format!("{ASYNC}::Promise::resolved(())"))?,
                     )
                 } else {
-                    let value = self.owned_result(value, scope, ty)?;
+                    let value = match &**value {
+                        // The code after the call may read the string again.
+                        Expr::Variable { .. } if ty == Scalar::Text => {
+                            self.expression(value, scope)?.expect(ty, "promise value")?
+                        }
+                        _ => self.owned_result(value, scope, ty)?,
+                    };
                     (
                         self.promise_of(ty)?,
                         format!("{ASYNC}::Promise::<{ty}>::resolved({value})"),

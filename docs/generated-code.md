@@ -37,6 +37,7 @@ Exported functions get a snake_case Rust name, and a `pub use` re-export under t
 | `Uint8Array` parameter | `&[u8]` (or `&mut Vec<u8>` when the function writes into it) |
 | Function that can throw | returns `Result<T, Error>`; `Error`'s `Display` matches JavaScript's `Error.prototype.toString` |
 | Exported async function | a synchronous `fn f(..) -> Result<T, Error>` that runs the event loop to completion |
+| Synchronous function that starts [asynchronous work](language/async.md#running-a-program) | its usual signature; the call returns once that work is done |
 | Function-typed parameter | `&mut dyn FnMut(..) -> R` |
 | Returned closure | an owned function value: a `Func` newtype over `Arc<dyn Fn(..) -> Result<R, Error> + Send + Sync>`, called as `(f.0)()` |
 | Module namespace (`typeof lib`) | the generated `Namespace` enum (see [Module namespaces](#module-namespaces)); `Option<Namespace>` when it may be `undefined`, and `Vec<Namespace>` for an array result |
@@ -131,7 +132,7 @@ Generated values are `Send + Sync`:
 
 - class instances and `Date`s are `Arc<RwLock<..>>` handles; module state and shared cells are `Arc<Mutex<..>>` or `LazyLock` statics;
 - owned function values are `Send + Sync` closures;
-- promises are `Send + Sync` handles, but each thread has its own event loop: an async run happens on the thread that calls the exported wrapper, and runs cannot nest. Independent programs can run on separate threads;
+- promises are `Send + Sync` handles, but each thread has its own event loop: a run happens on the thread that calls the export. Independent programs can run on separate threads;
 - locks are held only for one field or cell access, never across a call, so re-entrant code cannot deadlock. Concurrent use from several threads is data-race free, but compound JavaScript operations (such as `this.count++`) are not atomic across threads: a read and the following write are separate lock acquisitions.
 
 Reference cycles between class instances are not collected yet (see [Classes](language/classes.md#reference-cycles)).
@@ -142,7 +143,7 @@ The same generated module builds for `wasm32-unknown-unknown`, to run in a brows
 
 - **The clock, `Math.random` and the console** come from the JavaScript host (`performance.now()`, `Date.now()`, `Math.random` for the seed, `console.log` and `console.error`), because `wasm32-unknown-unknown`'s `std` has no clock and discards standard output. Uncaught errors go to `console.error` and stop the instance with a panic; `process.exit` panics.
 - **Async exports return a future.** On other targets an exported async function runs the event loop until no job, timer or host operation is left and returns the result. On `wasm32` the loop cannot block (a browser's main thread never may), so the export returns `__tsr_async::Run<T>`, a future of the same `Result`. Calling it runs the function at once up to its first wait, as the native wrapper does. Waiting yields to the host, and a host timer or host completion resumes the loop. The future is ready as soon as the function's promise settles, as a JavaScript caller sees it. The loop goes on with the timers left, as Node.js's does, and the order of jobs, timers and host tasks is Node.js's.
-- **Synchronous exports** run the work that is ready and panic if a timer or host operation is still pending, since nothing could wait for it.
+- **Synchronous exports** that start asynchronous work run what is ready and return; the host's event loop runs the timers and host operations left, as in JavaScript. A `Run` future of a promise nothing settles is never ready.
 - **Host operations that use a thread elsewhere** run at once on `wasm32`, which has no threads, and still settle in a host task.
 - **Web Crypto's random source** (`crypto.getRandomValues`, `crypto.randomUUID` and the keys `crypto.subtle.generateKey` makes) is the host's `crypto.getRandomValues`, in Node.js, a browser or a worker, instead of `getrandom`, which `wasm32-unknown-unknown` cannot use without extra configuration.
 - **File I/O** (`node:fs` and `node:fs/promises`) calls Node.js's own `node:fs`, which the module finds with `process.getBuiltinModule('node:fs')` (Node.js 22.3 or later) when the instance runs in Node.js. Results and error messages are Node.js's. A browser has no file system: converting with `--target browser` rejects `node:fs`, and a Node.js-target build that calls it in a browser stops the instance with a panic that says the host has no file system.
