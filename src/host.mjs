@@ -4133,6 +4133,10 @@ export function createHost(ctx) {
     if (inputs.length > 2 || inputs.some(ts.isSpreadElement)) fail(node, 'console.table takes data and an array of property names');
     if (!inputs.length) return { kind: 'expr', value: { kind: 'host', op: 'console.log', args: [{ kind: 'textliteral', units: Array.from('undefined', c => c.charCodeAt(0)) }] } };
     const args = consoleArguments(inputs.slice(0, 1), locals, 'console.table', new Set());
+    // (The table reads each value, where a getter is shown unread.)
+    if (args[0]?.kind === 'inspect' && ctx.inspectHazards(args[0].shape).json === 'an object with getters') {
+      fail(node, 'console.table of an object with getters is unsupported');
+    }
     if (inputs[1] && !ctx.isUndefined(strip(inputs[1]))) {
       const names = ctx.expression(strip(inputs[1]), locals);
       if (names.type !== 'array<text>') fail(inputs[1], 'console.table takes the columns as an array of strings');

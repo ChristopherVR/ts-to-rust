@@ -107,23 +107,56 @@ function functionOf(property) {
   return ts.isFunctionExpression(value) && !value.name ? value : undefined;
 }
 
-// The interface or object type alias the literal is expected to be.
-function namedTarget(checker, program, literal) {
-  let type = checker.getContextualType(literal);
-  if (!type || type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return { type: undefined };
-  type = checker.getNonNullableType(type);
+// What the type `type` expects of a literal: an interface or object type alias (`declaration`),
+// nothing named, or a type whose values a class cannot stand for.
+function namedTarget(program, type) {
+  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return {};
   if (type.isUnion()) return { unsupported: true };
-  const symbol = type.aliasSymbol ?? type.symbol;
-  const declarations = symbol?.declarations ?? [];
+  const declarations = (type.aliasSymbol ?? type.symbol)?.declarations ?? [];
   // A literal whose own type is expected (a generic parameter's argument) names nothing.
-  if (declarations.some(declaration => ts.isObjectLiteralExpression(declaration))) return { type: undefined };
+  if (declarations.some(declaration => ts.isObjectLiteralExpression(declaration))) return {};
   if (declarations.some(declaration => declaration.getSourceFile().isDeclarationFile
       || program.isSourceFileDefaultLibrary(declaration.getSourceFile()))) return { unsupported: true };
   const declaration = declarations.length === 1 ? declarations[0] : undefined;
   if (!declaration || declaration.typeParameters || !ts.isSourceFile(declaration.parent)) return { unsupported: true };
-  if (ts.isInterfaceDeclaration(declaration) && !declaration.heritageClauses) return { type, symbol, declaration };
-  if (ts.isTypeAliasDeclaration(declaration) && ts.isTypeLiteralNode(declaration.type)) return { type, symbol, declaration };
+  if (ts.isInterfaceDeclaration(declaration) && !declaration.heritageClauses
+      || ts.isTypeAliasDeclaration(declaration) && ts.isTypeLiteralNode(declaration.type)) return { type, declaration };
   return { unsupported: true };
+}
+
+// The interfaces the values of each literal are given to after they are made (a variable, a
+// call's result or an array of them passed where an interface is expected).
+function flowTargets(checker, program, files) {
+  const targets = new Map();
+  const link = (expected, actual, depth) => {
+    expected = checker.getNonNullableType(expected);
+    actual = checker.getNonNullableType(actual);
+    if (expected === actual || depth > 3) return;
+    if (checker.isArrayType(expected) && checker.isArrayType(actual)) {
+      link(checker.getTypeArguments(expected)[0], checker.getTypeArguments(actual)[0], depth + 1);
+      return;
+    }
+    const wanted = namedTarget(program, expected);
+    if (!wanted.declaration) return;
+    for (const part of actual.isUnion() ? actual.types : [actual]) {
+      for (const literal of part.symbol?.declarations ?? []) {
+        if (!ts.isObjectLiteralExpression(literal)) continue;
+        if (!targets.has(literal)) targets.set(literal, new Map());
+        targets.get(literal).set(wanted.declaration, wanted.type);
+      }
+    }
+  };
+  for (const file of files) {
+    (function visit(node) {
+      if (ts.isIdentifier(node) || ts.isCallExpression(node) || ts.isPropertyAccessExpression(node)
+          || ts.isElementAccessExpression(node)) {
+        const expected = checker.getContextualType(node);
+        if (expected) link(expected, checker.getTypeAtLocation(node), 0);
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
+  return targets;
 }
 
 function rewriteInnermost(program, entry, host, chosen, counter) {
@@ -134,7 +167,7 @@ function rewriteInnermost(program, entry, host, chosen, counter) {
   for (const file of files) {
     (function visit(node) {
       if (ts.isObjectLiteralExpression(node) && !(ts.isBinaryExpression(node.parent) && node.parent.left === node)) {
-        literals.push({ file, literal: node, ...namedTarget(checker, program, node) });
+        literals.push({ file, literal: node });
       }
       if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)
           && ts.isPropertyAccessExpression(node.left)) assigned.add(node.left.name.text);
@@ -143,20 +176,29 @@ function rewriteInnermost(program, entry, host, chosen, counter) {
   }
   // The properties of the literals a spread may be rewritten from, by the literal or the
   // interface naming its type.
-  const key = item => item.declaration.name.text + '\0' + item.declaration.getSourceFile().fileName;
-  const needs = item => {
-    if (item.unsupported || !convertible(item.literal)) return false;
-    if (item.literal.properties.some(property => ts.isAccessor(property))) return true;
+  const needed = literal => {
+    if (literal.properties.some(property => ts.isAccessor(property))) return true;
     // A module-level object whose method returns it has no other way to name it.
-    return !ts.findAncestor(item.literal, node => ts.isFunctionLike(node))
-      && item.literal.properties.some(property => {
+    return !ts.findAncestor(literal, node => ts.isFunctionLike(node))
+      && literal.properties.some(property => {
         const fn = functionOf(property);
         return fn && returnsThis(fn);
       });
   };
-  for (const item of literals) if (item.declaration && needs(item)) chosen.add(key(item));
+  if (!chosen.size && !literals.some(item => needed(item.literal))) return undefined;
+  const flows = flowTargets(checker, program, files);
+  for (const item of literals) {
+    const contextual = checker.getContextualType(item.literal);
+    const direct = contextual ? namedTarget(program, checker.getNonNullableType(contextual)) : {};
+    item.unsupported = direct.unsupported;
+    item.targets = new Map(flows.get(item.literal) ?? []);
+    if (direct.declaration) item.targets.set(direct.declaration, direct.type);
+  }
+  const key = declaration => declaration.name.text + '\0' + declaration.getSourceFile().fileName;
+  const needs = item => !item.unsupported && needed(item.literal) && convertible(item.literal);
+  for (const item of literals) if (needs(item)) for (const declaration of item.targets.keys()) chosen.add(key(declaration));
   const found = literals.filter(item => needs(item)
-    || item.declaration && chosen.has(key(item)) && convertible(item.literal));
+    || !item.unsupported && [...item.targets.keys()].some(declaration => chosen.has(key(declaration))) && convertible(item.literal));
   // A literal holding another to rewrite waits for the next round.
   const ready = found.filter(item => !found.some(other => other !== item && other.file === item.file
     && item.literal.pos <= other.literal.pos && other.literal.end <= item.literal.end));
@@ -179,8 +221,8 @@ function rewriteInnermost(program, entry, host, chosen, counter) {
     edit(file, literal.getStart(file), literal.end, `new ${name}(${written.values.join(', ')})`);
     declareBefore(file, literal, written.text, edit, wrapped);
     // A type alias becomes an interface, which `implements` and the union of classes take.
-    const alias = item.declaration && ts.isTypeAliasDeclaration(item.declaration) ? item.declaration : undefined;
-    if (alias && !aliases.has(alias)) {
+    for (const alias of item.targets.keys()) {
+      if (!ts.isTypeAliasDeclaration(alias) || aliases.has(alias)) continue;
       aliases.add(alias);
       const source = alias.getSourceFile();
       const exported = has(alias, K.ExportKeyword) ? 'export ' : '';
@@ -188,8 +230,9 @@ function rewriteInnermost(program, entry, host, chosen, counter) {
     }
   }
   if (!edits.size) return undefined;
+  // (Modules loading at compile time run the rewritten text, where these are classes.)
   const evaluated = new Map(evaluatedTextsOf(program) ?? []);
-  for (const file of edits.keys()) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
+  for (const file of edits.keys()) evaluated.delete(file.fileName);
   return rebuild(program, host, edits, evaluated);
 }
 
@@ -209,8 +252,7 @@ function spreadCopies(checker, files, found, edit, ready) {
       if (!keys.includes(propertyName(property))) keys.push(propertyName(property));
     }
     const shape = plain && item.literal.properties.some(ts.isAccessor) ? keys : undefined;
-    for (const owner of [item.literal, item.declaration]) {
-      if (!owner) continue;
+    for (const owner of [item.literal, ...item.targets.keys()]) {
       // Objects of one interface copy the same properties only when its literals agree.
       shapes.set(owner, shapes.has(owner) && String(shapes.get(owner)) !== String(shape) ? undefined : shape);
     }
@@ -283,7 +325,10 @@ function declareBefore(file, literal, text, edit, wrapped) {
 
 // The class of one literal and the values its constructor takes, or nothing when a type has no
 // text.
-function classText(checker, { file, literal, type: target, declaration }, name, assigned) {
+function classText(checker, { file, literal, targets }, name, assigned) {
+  const [target] = targets.values();
+  // Names a class can implement from where the literal is.
+  const implemented = [...targets.keys()].map(declaration => declaration.name.text);
   const format = type => {
     const text = checker.typeToString(type, literal, ts.TypeFormatFlags.NoTruncation);
     return /\bany\b|__object|__type|\{\s*\.\.\./u.test(text) ? undefined : text;
@@ -377,7 +422,7 @@ function classText(checker, { file, literal, type: target, declaration }, name, 
   }
   if (failed || namesTypeParameter(literal, [...members, ...parameters].join(' '))) return undefined;
   if (parameters.length) members.push(`constructor(${parameters.join(', ')}) { ${assignments.join(' ')} }`);
-  const heritage = declaration ? ` implements ${declaration.name.text}` : '';
+  const heritage = implemented.length ? ` implements ${implemented.join(', ')}` : '';
   return { values, text: `class ${name}${heritage} { ${members.join(' ')} } ` };
 }
 

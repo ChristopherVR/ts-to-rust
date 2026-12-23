@@ -27,6 +27,7 @@
 // Everything else fails at conversion.
 import ts from 'typescript';
 import { afterImports } from './rewrite-imports.mjs';
+import { LITERAL_CLASS } from './literal-properties.mjs';
 import { emitNode } from './source-edits.mjs';
 
 const K = ts.SyntaxKind;
@@ -204,7 +205,11 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
     };
     // The own fields of a class instance type JavaScript enumerates: its property
     // declarations and parameter properties (not methods, accessors or #private fields).
-    const ownFields = type => type.getProperties().filter(property => {
+    // An object literal's class (src/literal-classes.mjs) compares by every property, its
+    // accessors' values and its methods' identities included, which the helpers do not read.
+    const ownFields = type => (type.symbol?.name.startsWith(LITERAL_CLASS)
+        && type.getProperties().some(property => !property.valueDeclaration || !ts.isPropertyDeclaration(property.valueDeclaration))
+      ? unsupported('they have accessors or methods of their own') : type.getProperties()).filter(property => {
       const declaration = property.valueDeclaration;
       if (!declaration || ts.isPrivateIdentifier(declaration.name ?? declaration)) return false;
       if (declaration.modifiers?.some(modifier => modifier.kind === K.StaticKeyword || modifier.kind === K.DeclareKeyword)) return false;

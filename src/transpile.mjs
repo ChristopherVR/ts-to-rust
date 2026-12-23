@@ -9332,7 +9332,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             continue;
           }
           // (The first property's source runs first either way, so it can be any expression.)
-          if (!isPure(spread) && property !== node.properties[0]) fail(spread, 'spread source must be a side-effect-free read');
+          // (As does one after values written as literals, which nothing it does could change.)
+          const after = node.properties.slice(0, node.properties.indexOf(property)).every(earlier => ts.isPropertyAssignment(earlier)
+            && (ts.isStringLiteral(earlier.initializer) || ts.isNumericLiteral(earlier.initializer)
+              || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(earlier.initializer.kind)));
+          if (!isPure(spread) && !after) fail(spread, 'spread source must be a side-effect-free read');
           let input = expression(spread, locals);
           if (!isPure(spread)) {
             const name = '__tsr_spread' + chainCount++;
@@ -12255,6 +12259,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
       if (table.t === 'class') {
+        // An object literal's class: `%j` would not call its getters, and `%o` shows more of a
+        // function than its name.
+        const computed = table.classes.filter(item => item.literal).flatMap(item => item.fields).map(item => item.text ?? '');
+        if (computed.some(text => text.startsWith('[Getter'))) found.json ??= 'an object with getters';
+        if (computed.some(text => /^\[(?:Async)?Function/u.test(text))) found.hidden ??= 'an object with methods';
         const { conversions, classValue } = [...inspectClasses.values()].find(entry => entry.id === current.id);
         // A class converts to its source text (`%s` of it, `%d` of an array holding it), and
         // `%o` (showHidden) lists its `length`, `name` and `prototype`.
