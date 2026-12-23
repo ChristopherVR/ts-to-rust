@@ -35,12 +35,77 @@ pub mod __tsr_host_fs {
         path.into()
     }
 
+    /// The system errors the standard library's kinds do not tell apart, or have no name for.
+    #[cfg(windows)]
+    fn system_code(number: i32) -> Option<&'static str> {
+        Some(match number {
+            // ERROR_INVALID_NAME, ERROR_TOO_MANY_OPEN_FILES, ERROR_NOT_ENOUGH_MEMORY,
+            // ERROR_NOT_SAME_DEVICE, ERROR_WRITE_PROTECT, ERROR_DISK_FULL and
+            // ERROR_CANT_RESOLVE_FILENAME, as libuv translates them.
+            123 => "ENOENT",
+            4 => "EMFILE",
+            8 => "ENOMEM",
+            17 => "EXDEV",
+            19 => "EROFS",
+            112 => "ENOSPC",
+            1921 => "ELOOP",
+            _ => return None,
+        })
+    }
+
+    #[cfg(unix)]
+    fn system_code(number: i32) -> Option<&'static str> {
+        Some(match number {
+            1 => "EPERM",
+            5 => "EIO",
+            6 => "ENXIO",
+            12 => "ENOMEM",
+            18 => "EXDEV",
+            19 => "ENODEV",
+            22 => "EINVAL",
+            23 => "ENFILE",
+            24 => "EMFILE",
+            26 => "ETXTBSY",
+            27 => "EFBIG",
+            28 => "ENOSPC",
+            30 => "EROFS",
+            40 if !cfg!(target_vendor = "apple") => "ELOOP",
+            62 if cfg!(target_vendor = "apple") => "ELOOP",
+            _ => return None,
+        })
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn system_code(_number: i32) -> Option<&'static str> {
+        None
+    }
+
+    /// libuv's description of a code `system_code` gives.
+    fn description(code: &str) -> &'static str {
+        match code {
+            "ENOENT" => "no such file or directory",
+            "EPERM" => "operation not permitted",
+            "EIO" => "i/o error",
+            "ENXIO" => "no such device or address",
+            "ENOMEM" => "not enough memory",
+            "EXDEV" => "cross-device link not permitted",
+            "ENODEV" => "no such device",
+            "EINVAL" => "invalid argument",
+            "ENFILE" => "file table overflow",
+            "EMFILE" => "too many open files",
+            "ETXTBSY" => "text file is busy",
+            "EFBIG" => "file too large",
+            "ENOSPC" => "no space left on device",
+            "EROFS" => "read-only file system",
+            "ELOOP" => "too many symbolic links encountered",
+            _ => ::std::unreachable!("an error code without a description: {code}"),
+        }
+    }
+
     /// libuv's code and description of an I/O error.
     fn code(error: &::std::io::Error) -> (&'static str, &'static str) {
-        #[cfg(windows)]
-        if error.raw_os_error() == Some(123) {
-            // ERROR_INVALID_NAME, which libuv reports as ENOENT.
-            return ("ENOENT", "no such file or directory");
+        if let Some(code) = error.raw_os_error().and_then(system_code) {
+            return (code, description(code));
         }
         match error.kind() {
             ErrorKind::NotFound => ("ENOENT", "no such file or directory"),
@@ -69,6 +134,19 @@ pub mod __tsr_host_fs {
             "ENAMETOOLONG" => (-4064, -63, -36),
             "EPERM" => (-4048, -1, -1),
             "EACCES" => (-4092, -13, -13),
+            "EIO" => (-4070, -5, -5),
+            "ENXIO" => (-4033, -6, -6),
+            "ENOMEM" => (-4057, -12, -12),
+            "EXDEV" => (-4037, -18, -18),
+            "ENODEV" => (-4059, -19, -19),
+            "EINVAL" => (-4071, -22, -22),
+            "ENFILE" => (-4061, -23, -23),
+            "EMFILE" => (-4066, -24, -24),
+            "ETXTBSY" => (-4038, -26, -26),
+            "EFBIG" => (-4036, -27, -27),
+            "ENOSPC" => (-4055, -28, -28),
+            "EROFS" => (-4043, -30, -30),
+            "ELOOP" => (-4067, -62, -40),
             _ => ::std::unreachable!("an error code without a libuv number: {code}"),
         };
         f64::from(if cfg!(windows) {
@@ -153,7 +231,12 @@ pub mod __tsr_host_fs {
         if ::std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
             return Err(failure(IS_DIRECTORY, "read", None));
         }
-        ::std::fs::read(path).map_err(|error| io_failure(&error, "open", path))
+        let mut file =
+            ::std::fs::File::open(path).map_err(|error| io_failure(&error, "open", path))?;
+        let mut data = Vec::new();
+        ::std::io::Read::read_to_end(&mut file, &mut data)
+            .map_err(|error| failure(code(&error), "read", None))?;
+        Ok(data)
     }
 
     fn decode(bytes: &[u8], latin1: bool) -> Vec<u16> {
@@ -169,7 +252,10 @@ pub mod __tsr_host_fs {
         if ::std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
             return Err(failure(IS_DIRECTORY, "open", Some(path)));
         }
-        ::std::fs::write(path, data).map_err(|error| io_failure(&error, "open", path))
+        let mut file =
+            ::std::fs::File::create(path).map_err(|error| io_failure(&error, "open", path))?;
+        ::std::io::Write::write_all(&mut file, data)
+            .map_err(|error| failure(code(&error), "write", None))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -471,7 +557,7 @@ pub mod __tsr_host_fs {
             .open(path)
             .map_err(|error| io_failure(&error, "open", path))?;
         file.write_all(data)
-            .map_err(|error| io_failure(&error, "write", path))
+            .map_err(|error| failure(code(&error), "write", None))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

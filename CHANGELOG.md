@@ -1128,6 +1128,9 @@ Host APIs:
   cannot be traced to the read fails at conversion.
 - Fixed: a function that changes `process.argv` through its parameter changed a copy. It fails at
   conversion where another read could miss the change.
+- Fixed: file errors such as `ENOSPC`, `EROFS`, `EMFILE`, `ELOOP` and `ENXIO` stopped the program; they
+  are errors it can catch, as in Node.js. On Linux and macOS `EPERM` was reported as `EACCES`, and a
+  failed write or read as a failed `open`.
 
 ## 0.1.0
 
