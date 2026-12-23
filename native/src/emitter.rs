@@ -5449,7 +5449,7 @@ impl<'m> Emitter<'m> {
                         // `ToOwned`; another borrowed string is a `&Vec<u16>`, as an element is.
                         let deref = if matches!(local.ty, Scalar::Bytes | Scalar::DataView)
                             || local.ty.element().is_some()
-                            || scope.text_slices.iter().any(|slice| *slice == emitted)
+                            || scope.text_slices.contains(&emitted)
                         {
                             "*"
                         } else {
