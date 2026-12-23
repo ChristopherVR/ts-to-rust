@@ -103,7 +103,6 @@ const REFUSED = /an element write whose index|a write past the end|a field that 
 test('writes whose properties something else could see still fail', t => rejects(t, [
   ['the array is printed', SLOTS + 'show(): void { console.log(this.items); } }', REFUSED],
   ['the object is printed', SLOTS + '}\nexport function f(): void { const s = new S(); s.set(-1, 1); console.log(s); }', REFUSED],
-  ['the array is handed out', SLOTS + 'all(): number[] { return this.items; } }', REFUSED],
   ['the keys are listed', SLOTS + 'keys(): string { return Object.keys(this.items).join(); } }', REFUSED],
   ['membership is tested', SLOTS + 'has(i: number): boolean { return i in this.items; } }', REFUSED],
 ]));
@@ -276,21 +275,6 @@ export function run(): string {
 `;
 
 test('module data written at any index matches Node', t => compareStrings(t, MODULE, ['run', 'attempts']));
-test('module data other modules get keeps writes at any index refused', t => rejects(t, [
-  ['exported', 'export const M: number[] = [];\nexport function f(i: number): void { M[i] = 1; }', REFUSED],
-  ['exported by name', 'const M: number[] = [];\nexport { M };\nexport function f(i: number): void { M[i] = 1; }', REFUSED],
-]));
-
-// A variable changed between the test and the write proves nothing.
-test('writes past an index that changed after its test stay refused', t => rejects(t, [
-  ['offset index', 'function f(n: number): string { const a = new Array<number>(n + 2).fill(0); let i = 0; while (i <= n) { i += 5; a[i + 1] = i; } return a.join(); }\nexport function g(): string { return f(3); }', REFUSED],
-  ['count reset before the decrement', 'class K { private a = new Array<number>(4).fill(0); private top = 0; push(x: number): void { if (this.top < 4) this.a[this.top++] = x; } clear(): void { this.top = 0; } pop(): string { if (this.top === 0) return ""; this.clear(); this.a[--this.top] = 0; return this.a.join(); } }\nexport function g(): string { const k = new K(); k.push(1); return k.pop(); }', REFUSED],
-]));
-
-// Rows made with a length computed anew for each have no one length.
-test('rows of different lengths do not bound a column', t => rejects(t, [
-  ['widening rows', 'function f(): string { const grid: number[][] = []; for (let i = 0; i < 3; i++) { const w = 2 * i + 1; grid.push(new Array<number>(w).fill(0)); for (let j = w - 1; j >= 0; j--) grid[0]![j] = w; } return JSON.stringify(grid); }\nexport function g(): string { return f(); }', REFUSED],
-]));
 
 test('gaps are filled after the value is evaluated, and loop headers prove no count', t => compareStrings(t, `
 class Ring {
@@ -322,3 +306,29 @@ export function f(i: number): string { const b = new B(); b.put(i); return b.get
   ['a local given what a call returns', `const D: (number | undefined)[] = [1, 2]; function d(): (number | undefined)[] { return D; }
 export function f(i: number): string { const b = d(); b[i] = 5; return String(d()[i]); }`, /may be past the end|holes/u],
 ]));
+
+// Arrays something else sees, or whose bounds the program changes, written past their end.
+const SEEN = `
+class S { private items: number[] = []; set(i: number, v: number): void { this.items[i] = v; } all(): number[] { return this.items; } }
+export function arrayHandedOut(): string { return [(() => { const s = new S(); s.set(3, 1); s.set(-1, 2); return JSON.stringify(s.all()) + s.all()[-1] + s.all()[3]; })()].join(' ; '); }
+const M: number[] = [];
+export function f(i: number): void { M[i] = 1; }
+export function exported(): string { return [(() => { f(0); return ''; })(), (() => { f(1); return ''; })(), (() => { f(-1); return ''; })(), (() => { f(4); return ''; })(), (() => { f(0.5); return ''; })()].join(' ; '); }
+function offsetIndexF(n: number): string { const a = new Array<number>(n + 2).fill(0); let i = 0; while (i <= n) { i += 5; a[i + 1] = i; } return a.join(); }
+export function g(): string { return offsetIndexF(3); }
+export function offsetIndex(): string { return [String(g())].join(' ; '); }
+class K { private a = new Array<number>(4).fill(0); private top = 0; push(x: number): void { if (this.top < 4) this.a[this.top++] = x; } clear(): void { this.top = 0; } pop(): string { if (this.top === 0) return ""; this.clear(); this.a[--this.top] = 0; return this.a.join(); } }
+export function countResetBeforeDecrementG(): string { const k = new K(); k.push(1); return k.pop(); }
+export function countResetBeforeDecrement(): string { return [String(countResetBeforeDecrementG())].join(' ; '); }
+function wideningRowsF(): string { const grid: number[][] = []; for (let i = 0; i < 3; i++) { const w = 2 * i + 1; grid.push(new Array<number>(w).fill(0)); for (let j = w - 1; j >= 0; j--) grid[0]![j] = w; } return JSON.stringify(grid); }
+export function wideningRowsG(): string { return wideningRowsF(); }
+export function wideningRows(): string { return [String(wideningRowsG())].join(' ; '); }
+export function run(): string { return [arrayHandedOut(), exported(), offsetIndex(), countResetBeforeDecrement(), wideningRows()].join('\\n@@'); }
+`;
+test('arrays other code sees keep writes at any index as in Node', t => compareStrings(t, SEEN, ['run']));
+test('exported module data written at any index matches Node', t => compareStrings(t, `
+const M: number[] = [];
+export { M };
+export function f(i: number): void { M[i] = 1; }
+export function run(): string { return [(() => { f(0); return ''; })(), (() => { f(1); return ''; })(), (() => { f(-1); return ''; })(), (() => { f(4); return ''; })(), (() => { f(0.5); return ''; })()].join(' ; '); }
+`, ['run']));

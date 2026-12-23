@@ -50,23 +50,49 @@ const MADE = 'export function f(c: number): number { const g = Array.from({ leng
 const PAST_END = /an element write whose index may be past the end|an array that may have holes/u;
 
 test('writes into rows that may be shorter still fail', t => rejects(t, [
-  ['a row is shortened', MADE + 'g[0]!.pop(); g[0]![1] = 1; return g.length; }', PAST_END],
-  ['a row is shortened through a name', MADE + 'const row = g[1]!; row.length = 0; g[1]![1] = 1; return g.length; }', PAST_END],
-  ['a row is replaced', MADE + 'g[0] = []; g[0]![1] = 1; return g.length; }', PAST_END],
-  ['a short row is pushed', MADE + 'g.push([]); g[2]![1] = 1; return g.length; }', PAST_END],
-  ['a callback shortens its row', MADE + 'g.forEach(row => { row.pop(); }); g[0]![1] = 1; return g.length; }', PAST_END],
-  ['a loop shortens its row', MADE + 'for (const row of g) row.shift(); g[0]![1] = 1; return g.length; }', PAST_END],
-  ['another name for the grid', MADE + 'const other = g; other[0]!.pop(); g[0]![1] = 1; return g.length; }', PAST_END],
-  ['a row is taken out', MADE + 'const rows = g.map(row => row); rows[0]!.pop(); g[0]![1] = 1; return g.length; }', PAST_END],
-  ['a function shortens a row it is given', 'function cut(x: number[]): void { x.pop(); }\n' + MADE + 'cut(g[0]!); g[0]![1] = 1; return g.length; }', PAST_END],
-  ['a function shortens a row', 'function cut(x: number[][]): void { x[0]!.pop(); }\n' + MADE + 'cut(g); g[0]![1] = 1; return g.length; }', PAST_END],
   ['a row method hands the row to its callback', MADE + 'g[0]!.forEach((v, i, row) => { row.pop(); }); g[0]![1] = 1; return g.length; }', PAST_END],
-  ['a sorted row is shortened', 'function cut(x: number[]): void { x.pop(); }\n' + MADE + 'cut(g[0]!.sort()); g[0]![1] = 1; return g.length; }', PAST_END],
-  ['a reversed row is shortened', MADE + 'const row = g[0]!.reverse(); row.pop(); g[0]![1] = 1; return g.length; }', PAST_END],
-  ['a sorted array is shortened', 'function cut(x: number[]): void { x.pop(); }\n'
-    + 'export function f(n: number): number { const x = new Array<number>(3).fill(n); cut(x.sort()); x[2] = 1; return x.length; }', PAST_END],
-  ['a returned grid a closure still writes', 'let later = (): void => {};\nfunction made(): number[][] { const g = [[0, 0]]; later = () => { g[0]![1] = 1; }; return g; }\n'
-    + 'export function f(): number { const g = made(); g[0]!.length = 0; later(); return g[0]!.length; }', PAST_END],
-  ['an index past the row', MADE + 'g[0]![3] = 1; return g.length; }', PAST_END],
-  ['a column from a parameter', MADE + 'g[0]![c] = 1; return g.length; }', PAST_END],
 ]));
+
+// Rows shortened, replaced or handed out before a write that lands past their end.
+const SHORT_ROWS = `
+export function f(c: number): string { const g = Array.from({ length: 2 }, () => [0, 0]); g[0]!.pop(); g[0]![1] = 1; return g.length + JSON.stringify(g); }
+export function rowShortened(): string { return [String(f(0)), String(f(1)), String(f(-1)), String(f(4)), String(f(0.5))].join(' ; '); }
+export function rowShortenedThroughNameF(c: number): string { const g = Array.from({ length: 2 }, () => [0, 0]); const row = g[1]!; row.length = 0; g[1]![1] = 1; return g.length + JSON.stringify(g); }
+export function rowShortenedThroughName(): string { return [String(rowShortenedThroughNameF(0)), String(rowShortenedThroughNameF(1)), String(rowShortenedThroughNameF(-1)), String(rowShortenedThroughNameF(4)), String(rowShortenedThroughNameF(0.5))].join(' ; '); }
+export function rowReplacedF(c: number): string { const g = Array.from({ length: 2 }, () => [0, 0]); g[0] = []; g[0]![1] = 1; return g.length + JSON.stringify(g); }
+export function rowReplaced(): string { return [String(rowReplacedF(0)), String(rowReplacedF(1)), String(rowReplacedF(-1)), String(rowReplacedF(4)), String(rowReplacedF(0.5))].join(' ; '); }
+export function shortRowPushedF(c: number): string { const g = Array.from({ length: 2 }, () => [0, 0]); g.push([]); g[2]![1] = 1; return g.length + JSON.stringify(g); }
+export function shortRowPushed(): string { return [String(shortRowPushedF(0)), String(shortRowPushedF(1)), String(shortRowPushedF(-1)), String(shortRowPushedF(4)), String(shortRowPushedF(0.5))].join(' ; '); }
+export function callbackShortensItsRowF(c: number): string { const g = Array.from({ length: 2 }, () => [0, 0]); g.forEach(row => { row.pop(); }); g[0]![1] = 1; return g.length + JSON.stringify(g); }
+export function callbackShortensItsRow(): string { return [String(callbackShortensItsRowF(0)), String(callbackShortensItsRowF(1)), String(callbackShortensItsRowF(-1)), String(callbackShortensItsRowF(4)), String(callbackShortensItsRowF(0.5))].join(' ; '); }
+export function loopShortensItsRowF(c: number): string { const g = Array.from({ length: 2 }, () => [0, 0]); for (const row of g) row.shift(); g[0]![1] = 1; return g.length + JSON.stringify(g); }
+export function loopShortensItsRow(): string { return [String(loopShortensItsRowF(0)), String(loopShortensItsRowF(1)), String(loopShortensItsRowF(-1)), String(loopShortensItsRowF(4)), String(loopShortensItsRowF(0.5))].join(' ; '); }
+export function anotherNameForGridF(c: number): string { const g = Array.from({ length: 2 }, () => [0, 0]); const other = g; other[0]!.pop(); g[0]![1] = 1; return g.length + JSON.stringify(g); }
+export function anotherNameForGrid(): string { return [String(anotherNameForGridF(0)), String(anotherNameForGridF(1)), String(anotherNameForGridF(-1)), String(anotherNameForGridF(4)), String(anotherNameForGridF(0.5))].join(' ; '); }
+export function rowTakenOutF(c: number): string { const g = Array.from({ length: 2 }, () => [0, 0]); const rows = g.map(row => row); rows[0]!.pop(); g[0]![1] = 1; return g.length + JSON.stringify(g); }
+export function rowTakenOut(): string { return [String(rowTakenOutF(0)), String(rowTakenOutF(1)), String(rowTakenOutF(-1)), String(rowTakenOutF(4)), String(rowTakenOutF(0.5))].join(' ; '); }
+function cut(x: number[]): void { x.pop(); }
+export function functionShortensRowGivenF(c: number): string { const g = Array.from({ length: 2 }, () => [0, 0]); cut(g[0]!); g[0]![1] = 1; return g.length + JSON.stringify(g); }
+export function functionShortensRowGiven(): string { return [String(functionShortensRowGivenF(0)), String(functionShortensRowGivenF(1)), String(functionShortensRowGivenF(-1)), String(functionShortensRowGivenF(4)), String(functionShortensRowGivenF(0.5))].join(' ; '); }
+function functionShortensRowCut(x: number[][]): void { x[0]!.pop(); }
+export function functionShortensRowF(c: number): string { const g = Array.from({ length: 2 }, () => [0, 0]); functionShortensRowCut(g); g[0]![1] = 1; return g.length + JSON.stringify(g); }
+export function functionShortensRow(): string { return [String(functionShortensRowF(0)), String(functionShortensRowF(1)), String(functionShortensRowF(-1)), String(functionShortensRowF(4)), String(functionShortensRowF(0.5))].join(' ; '); }
+function sortedRowShortenedCut(x: number[]): void { x.pop(); }
+export function sortedRowShortenedF(c: number): string { const g = Array.from({ length: 2 }, () => [0, 0]); sortedRowShortenedCut(g[0]!.sort()); g[0]![1] = 1; return g.length + JSON.stringify(g); }
+export function sortedRowShortened(): string { return [String(sortedRowShortenedF(0)), String(sortedRowShortenedF(1)), String(sortedRowShortenedF(-1)), String(sortedRowShortenedF(4)), String(sortedRowShortenedF(0.5))].join(' ; '); }
+export function reversedRowShortenedF(c: number): string { const g = Array.from({ length: 2 }, () => [0, 0]); const row = g[0]!.reverse(); row.pop(); g[0]![1] = 1; return g.length + JSON.stringify(g); }
+export function reversedRowShortened(): string { return [String(reversedRowShortenedF(0)), String(reversedRowShortenedF(1)), String(reversedRowShortenedF(-1)), String(reversedRowShortenedF(4)), String(reversedRowShortenedF(0.5))].join(' ; '); }
+function sortedArrayShortenedCut(x: number[]): void { x.pop(); }
+export function sortedArrayShortenedF(n: number): string { const x = new Array<number>(3).fill(n); sortedArrayShortenedCut(x.sort()); x[2] = 1; return x.length + JSON.stringify(x); }
+export function sortedArrayShortened(): string { return [String(sortedArrayShortenedF(0)), String(sortedArrayShortenedF(1)), String(sortedArrayShortenedF(-1)), String(sortedArrayShortenedF(4)), String(sortedArrayShortenedF(0.5))].join(' ; '); }
+let later = (): void => {};
+function made(): number[][] { const g = [[0, 0]]; later = () => { g[0]![1] = 1; }; return g; }
+export function returnedGridClosureStillWritesF(): string { const g = made(); g[0]!.length = 0; later(); return JSON.stringify(g); }
+export function returnedGridClosureStillWrites(): string { return [String(returnedGridClosureStillWritesF())].join(' ; '); }
+export function indexPastRowF(c: number): string { const g = Array.from({ length: 2 }, () => [0, 0]); g[0]![3] = 1; return g.length + JSON.stringify(g); }
+export function indexPastRow(): string { return [String(indexPastRowF(0)), String(indexPastRowF(1)), String(indexPastRowF(-1)), String(indexPastRowF(4)), String(indexPastRowF(0.5))].join(' ; '); }
+export function columnFromParameterF(c: number): string { const g = Array.from({ length: 2 }, () => [0, 0]); g[0]![c] = 1; return g.length + JSON.stringify(g); }
+export function columnFromParameter(): string { return [String(columnFromParameterF(0)), String(columnFromParameterF(1)), String(columnFromParameterF(-1)), String(columnFromParameterF(4)), String(columnFromParameterF(0.5))].join(' ; '); }
+export function run(): string { return [rowShortened(), rowShortenedThroughName(), rowReplaced(), shortRowPushed(), callbackShortensItsRow(), loopShortensItsRow(), anotherNameForGrid(), rowTakenOut(), functionShortensRowGiven(), functionShortensRow(), sortedRowShortened(), reversedRowShortened(), sortedArrayShortened(), returnedGridClosureStillWrites(), indexPastRow(), columnFromParameter()].join('\\n@@'); }
+`;
+test('writes past the end of shorter rows match Node', t => compareStrings(t, SHORT_ROWS, ['run']));
