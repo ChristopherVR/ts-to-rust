@@ -175,6 +175,42 @@ export function direct(): string {
 `, ['extended', 'asserted', 'inline', 'direct']);
 });
 
+test('written object types, and methods without this passed as callbacks', async t => {
+  await compareStrings(t, `
+export function written(): string {
+  const a = { n: 1, get d(): number { return this.n * 2; } };
+  const b: { n: number } = a;
+  a.n = 5;
+  return \`\${b.n}\${a.d}\${a === b}\${JSON.stringify(b)}\`;
+}
+function make(): { n: number; readonly d: number; inc(): void } {
+  return { n: 1, get d() { return this.n * 2; }, inc() { this.n++; } };
+}
+export function result(): string {
+  const a: { n: number; readonly d: number; inc(): void } = make();
+  a.inc();
+  return \`\${a.d}\${JSON.stringify(a)}\`;
+}
+export function callbacks(): string {
+  const handler = { seen: 0, pure(x: number) { return x * 2; }, track(x: number) { this.seen += x; return x; } };
+  const doubled = [1, 2].map(handler.pure);
+  handler.track(3);
+  return doubled.join() + handler.seen;
+}
+`, ['written', 'result', 'callbacks']);
+});
+
+test('messages name what the program wrote, not the classes written for literals', async t => {
+  await rejects(t, [
+    ['a plain object beside an accessor object', `export function f(): string {
+  const a = { n: 1, get d(): number { return this.n; } };
+  return JSON.stringify([a, { n: 2, d: 3 }]); }`, /^(?!.*(?:__tsr|TsrObject)).*an object literal written as a class/u],
+    ['deep equality', `import { isDeepStrictEqual } from 'node:util';
+export function f(): string { const make = () => ({ n: 1, get d(): number { return this.n; } }); return String(isDeepStrictEqual(make(), make())); }`,
+      /^(?!.*(?:__tsr|TsrObject)).*accessors or methods of their own/u],
+  ]);
+});
+
 test('generic accessor objects in async functions and closures', async t => {
   await compareAwaited(t, `
 function createLog<T>() {

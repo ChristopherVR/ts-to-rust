@@ -19,7 +19,7 @@
 // literal, in order, is an own enumerable property (src/literal-properties.mjs). An interface
 // whose literals are written this way becomes the union of their classes
 // (src/interface-classes.mjs); a type alias of an object type, and an object type written for a
-// parameter, is declared as an interface first. A literal in a generic function whose class
+// parameter, variable or result, is declared as an interface first. A literal in a generic function whose class
 // names its type parameters is a generic class outside the function, given the locals it reads,
 // and a generic interface naming it is that class (src/literal-shapes.mjs).
 import ts from 'typescript';
@@ -84,8 +84,8 @@ function keyLoops(program, entry, host, chosen) {
   return rebuild(program, host, edits, evaluated);
 }
 
-// An interface or type alias by its name and module; an object type written for a parameter by
-// where it is.
+// An interface or type alias by its name and module; an object type written in place by where
+// it is.
 const keyOf = declaration => (declaration.name?.text ?? `@${declaration.pos}`) + '\0' + declaration.getSourceFile().fileName;
 
 // The nodes of `fn` (a method, accessor or function expression) whose `this` is its own.
@@ -169,7 +169,7 @@ function shownValues(checker, program, files) {
 }
 
 // What the type `type` expects of a literal: an interface, object type alias or object type
-// written for a parameter (`declaration`), nothing named, or a type whose values a class cannot
+// written in place (`declaration`), nothing named, or a type whose values a class cannot
 // stand for.
 function namedTarget(program, type) {
   if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return {};
@@ -180,8 +180,12 @@ function namedTarget(program, type) {
   if (declarations.some(declaration => declaration.getSourceFile().isDeclarationFile
       || program.isSourceFileDefaultLibrary(declaration.getSourceFile()))) return { unsupported: true };
   const declaration = declarations.length === 1 ? declarations[0] : undefined;
-  if (declaration && ts.isTypeLiteralNode(declaration) && ts.isParameter(declaration.parent)
-      && declaration.parent.type === declaration) return { type, declaration };
+  // An object type written for a parameter, variable or result.
+  const owner = declaration && ts.isTypeLiteralNode(declaration) && declaration.parent;
+  if (owner && owner.type === declaration && (ts.isParameter(owner) || ts.isVariableDeclaration(owner)
+      || ts.isFunctionDeclaration(owner) || ts.isArrowFunction(owner) || ts.isMethodDeclaration(owner))) {
+    return { type, declaration };
+  }
   if (!declaration || !ts.isSourceFile(declaration.parent)) return { unsupported: true };
   if (ts.isInterfaceDeclaration(declaration) && extendsInterfaces(program, declaration)
       || ts.isTypeAliasDeclaration(declaration) && !declaration.typeParameters && ts.isTypeLiteralNode(declaration.type)) {
@@ -325,11 +329,11 @@ function rewriteInnermost(program, entry, host, chosen, counter) {
     const written = classText(checker, files, item, name, assigned, interfaceName);
     if (!written) continue;
     edit(file, literal.getStart(file), literal.end, `new ${name}${written.arguments}(${written.values.join(', ')})`);
-    // (A generic class cannot be declared in a function.)
+    // (A generic class cannot be declared in a function. It goes first, where nothing can make
+    // one before it is declared.)
     if (written.arguments) {
-      let top = literal;
-      while (!ts.isSourceFile(top.parent)) top = top.parent;
-      edit(file, top.getStart(file), top.getStart(file), written.text, -1);
+      const first = file.statements.find(statement => !ts.isImportDeclaration(statement));
+      edit(file, first.getStart(file), first.getStart(file), written.text, -3);
     } else declareBefore(file, literal, written.text, edit, wrapped);
     if (written.generic) {
       const { declaration, parameters } = written.generic;

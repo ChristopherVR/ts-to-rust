@@ -74,15 +74,19 @@ function createCart(): Cart {
 }
 ```
 
-It compiles as a [class](./classes.md) of one object, so `this`, `return this`, captured variables, aliasing, `===`, `Map` keys and `Set` members work as for class instances, and the property values are evaluated in the literal's order. An interface or object type alias that names such objects, where the literal is written or where its value goes, becomes [the union of their classes](./classes.md#unions-of-classes); its other literals become objects of classes too.
+It compiles as a [class](./classes.md) of one object, so `this`, `return this`, captured variables, aliasing, `===`, `Map` keys and `Set` members work as for class instances, and the property values are evaluated in the literal's order. An interface or object type alias that names such objects, where the literal is written or where its value goes, becomes [the union of their classes](./classes.md#unions-of-classes); its other literals become objects of classes too. An interface can extend other interfaces, the literal can be asserted as it (`as Cart`), and an object type written for a parameter, variable or result (`(o: { total: number })`) works as a named one does.
+
+A literal in a generic function whose members name its type parameters is a generic class, and a generic interface naming it (`function createStack<T>(): Stack<T>`) is that class. It can read the factory's locals that never change, and changes a `let` only it uses (`let value = initial;` read and written by its getter and setter).
+
+The literal can spread an object whose keys the program fixes: a constant written as an object literal of data properties (`{ ...defaults, get total() { ... } }`), or a parameter every call gives such objects with the same keys in the same order. Its keys are those Node.js gives (V8 defines the accessors written after a leading spread after the other properties there). A key can be computed from a constant string (`[KEY]: 0`), and `for (const key in object)` visits the keys.
 
 The object stays a plain object: every property is its own, in the literal's order. `Object.keys` lists them all; `Object.values`, `Object.entries` and `JSON.stringify` call the getters (`JSON.stringify` leaves methods out and calls `toJSON`); `console.log` and `util.inspect` show `[Getter]`, `[Setter]`, `[Getter/Setter]` and `[Function: name]`; `in` and `Object.hasOwn` find every property; and `...cart` or `const { total, ...rest } = cart` of a variable holding an object with only data and getters copies the values the getters return.
 
 These fail at conversion:
 
-- a literal that also has a spread or a computed or symbol key, and one in a generic function whose properties name its type parameters;
-- an interface that extends another or is generic, one a value is asserted as (`as Cart`), and passing the object where an object type is written inline (`(o: { total: number })`);
-- copying its methods or a setter without a getter (a spread, `Object.values`), `for...in`, and storing an object with accessors or methods in a dynamic value (`unknown` in an array, say);
+- other spreads (conditional ones, of a parameter some call gives other keys, of an object with methods), and computed keys that are not a constant string, symbol keys among them;
+- a generic literal reading a local that changes and other code uses, and a generic interface naming two literals;
+- copying its methods or a setter without a getter (a spread, `Object.values`), and storing an object with accessors or methods in a dynamic value (`unknown` in an array, say);
 - deep equality (`util.isDeepStrictEqual`, `assert.deepStrictEqual`) and `structuredClone`;
 - `%j` or `console.table` of one with getters, `%o` or `showHidden` of one with methods, and `JSON.stringify` of one whose getter can throw.
 

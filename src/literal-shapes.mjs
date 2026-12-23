@@ -147,8 +147,9 @@ function parameterKeys(checker, files, symbol) {
   for (const file of files) {
     (function visit(node) {
       if (fails) return;
+      // (An export list gives the function to the host.)
       if (ts.isIdentifier(node) && node !== name && node.text === name.text && symbolOf(checker, node) === called
-          && !ts.isImportSpecifier(node.parent) && !ts.isExportSpecifier(node.parent)) {
+          && !ts.isImportSpecifier(node.parent)) {
         const call = node.parent;
         const argument = ts.isCallExpression(call) && call.expression === node && !call.arguments.some(ts.isSpreadElement)
           && call.arguments[index];

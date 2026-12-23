@@ -320,6 +320,24 @@ function passedAsIs(checker, node) {
     && own.parameters.every((item, index) => parameter(item) === parameter(wanted.parameters[index]));
 }
 
+// The method `name` as written in the literal of `const object = ...`, where the literal's
+// methods using `this` were made closures over their object (src/object-methods.mjs): the
+// object's type then only declares the others.
+function heldMethod(context, receiver, name) {
+  const symbol = ts.isIdentifier(receiver) && context.checker.getSymbolAtLocation(receiver);
+  const declaration = symbol?.valueDeclaration;
+  if (!declaration || !ts.isVariableDeclaration(declaration) || !(declaration.parent.flags & ts.NodeFlags.Const)) return undefined;
+  const call = declaration.initializer && strip(declaration.initializer);
+  if (!call || !ts.isCallExpression(call) || call.arguments.length) return undefined;
+  const made = strip(call.expression);
+  const first = ts.isArrowFunction(made) && ts.isBlock(made.body) && made.body.statements[0];
+  const held = first && ts.isVariableStatement(first) && first.declarationList.declarations[0];
+  if (!held || !ts.isIdentifier(held.name) || !held.name.text.startsWith('__tsrSelf')) return undefined;
+  const literal = held.initializer && strip(held.initializer);
+  if (!literal || !ts.isObjectLiteralExpression(literal)) return undefined;
+  return literal.properties.find(property => ts.isMethodDeclaration(property) && property.name.getText(context.file) === name);
+}
+
 // `recv.method` (or a built-in function name) as a callback argument.
 function methodArgument(context, node) {
   const { checker, fail } = context;
@@ -394,7 +412,7 @@ function methodArgument(context, node) {
         parameters = Math.max(...methods.map(item => ownParameters(item).length));
       }
     } else {
-      const implementation = methods.find(item => item.body) ?? methods[0];
+      const implementation = methods.find(item => item.body) ?? heldMethod(context, receiver, node.name.text) ?? methods[0];
       if (!implementation.body) return false;
       if (usesThis(implementation) || overrides(context, implementation).some(member => !member.parameters || usesThis(member))) {
         if (throwingReference(context, node, place, implementation, implementation, symbol)) return true;
