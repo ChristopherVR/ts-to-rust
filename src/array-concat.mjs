@@ -6,7 +6,7 @@ import ts from 'typescript';
 
 export function createArrayConcat(ctx) {
   const { checker, fail, isPure, stripParens, elementOf, unshared, valueType, safeValueType, expression, readShared,
-    owned, coerce } = ctx;
+    owned, coerce, consumeShared } = ctx;
   const F = ts.TypeFlags;
   let count = 0;
 
@@ -66,22 +66,32 @@ export function createArrayConcat(ctx) {
     const bindings = [];
     inputs.forEach((input, index) => {
       const later = inputs.slice(index + 1).filter(other => !quiet(other.node));
+      // (What runs code is evaluated before the arrays above are read.)
+      const early = later.length > 0 || !quiet(input.node);
       const literal = stripParens(input.node);
       if (input.spread && ts.isArrayLiteralExpression(literal) && !literal.elements.length) return;
       if (input.spread && index && ts.isArrayLiteralExpression(literal) && !literal.elements.some(ts.isOmittedExpression)) {
         const ir = ctx.arrayElements(literal.elements, type, locals);
-        return void parts.push(later.length ? bound(ir) : ir);
+        return void parts.push(early ? bound(ir) : ir);
       }
       let value = expression(input.node, locals);
       if (!input.spread) {
         let ir = coerce(owned(value, input.node), elementOf(type), input.node);
-        if (later.length) ir = bound(ir);
+        if (early) ir = bound(ir);
         return void parts.push({ kind: 'arrayliteral', type, items: [ir] });
       }
-      if (later.some(other => changes(other.node, input.node))) {
-        fail(input.node, 'concat with an argument that may change the array is unsupported; evaluate the argument first');
+      // The code of a later argument may change a shared array through any other name: its
+      // handle is taken now, and its elements are read when every argument has run.
+      const held = later.length ? consumeShared(value) : value;
+      if (held !== value) {
+        const handle = value.ir.kind === 'variable' ? { kind: 'copy', name: value.ir.name } : value.ir;
+        value = consumeShared({ type: value.type, ir: bound(handle) });
+      } else {
+        if (later.some(other => changes(other.node, input.node))) {
+          fail(input.node, 'concat with an argument that may change the array is unsupported; evaluate the argument first');
+        }
+        value = readShared(value, input.node);
       }
-      value = readShared(value, input.node);
       const element = elementOf(value.type);
       if (!element) fail(input.node, `concat of ${value.type} is unsupported`);
       if (value.type !== type) {

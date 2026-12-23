@@ -27721,7 +27721,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     files: program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) };
   const arrayConcat = createArrayConcat({ arrayElements: (elements, type, locals) => arrayElements(elements, type, locals), checker, fail, isPure: node => isPure(node), stripParens, elementOf, unshared, valueType, safeValueType,
     expression: (node, locals) => expression(node, locals), readShared: (value, node) => readShared(value, node),
-    owned: (value, node) => owned(value, node), coerce: (value, type, node) => coerce(value, type, node) });
+    consumeShared: value => consumeShared(value), owned: (value, node) => owned(value, node), coerce: (value, type, node) => coerce(value, type, node) });
   const dictLogical = createDictLogical({ checker, fail, stripParens, q, isPure: node => isPure(node), dictOf, definedOf, optionalOf,
     expression: (node, locals) => expression(node, locals), coerce: (value, target, node) => coerce(value, target, node),
     owned: (value, node) => owned(value, node), valueType: type => valueType(type), chainValues,

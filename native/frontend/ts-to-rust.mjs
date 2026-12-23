@@ -55792,7 +55792,8 @@ function createArrayConcat(ctx) {
     expression,
     readShared,
     owned,
-    coerce
+    coerce,
+    consumeShared
   } = ctx;
   const F6 = typescript_default.TypeFlags;
   let count = 0;
@@ -55842,22 +55843,29 @@ function createArrayConcat(ctx) {
     const bindings = [];
     inputs.forEach((input, index) => {
       const later = inputs.slice(index + 1).filter((other) => !quiet2(other.node));
+      const early = later.length > 0 || !quiet2(input.node);
       const literal = stripParens3(input.node);
       if (input.spread && typescript_default.isArrayLiteralExpression(literal) && !literal.elements.length) return;
       if (input.spread && index && typescript_default.isArrayLiteralExpression(literal) && !literal.elements.some(typescript_default.isOmittedExpression)) {
         const ir = ctx.arrayElements(literal.elements, type, locals);
-        return void parts2.push(later.length ? bound(ir) : ir);
+        return void parts2.push(early ? bound(ir) : ir);
       }
       let value = expression(input.node, locals);
       if (!input.spread) {
         let ir = coerce(owned(value, input.node), elementOf2(type), input.node);
-        if (later.length) ir = bound(ir);
+        if (early) ir = bound(ir);
         return void parts2.push({ kind: "arrayliteral", type, items: [ir] });
       }
-      if (later.some((other) => changes(other.node, input.node))) {
-        fail3(input.node, "concat with an argument that may change the array is unsupported; evaluate the argument first");
+      const held = later.length ? consumeShared(value) : value;
+      if (held !== value) {
+        const handle = value.ir.kind === "variable" ? { kind: "copy", name: value.ir.name } : value.ir;
+        value = consumeShared({ type: value.type, ir: bound(handle) });
+      } else {
+        if (later.some((other) => changes(other.node, input.node))) {
+          fail3(input.node, "concat with an argument that may change the array is unsupported; evaluate the argument first");
+        }
+        value = readShared(value, input.node);
       }
-      value = readShared(value, input.node);
       const element = elementOf2(value.type);
       if (!element) fail3(input.node, `concat of ${value.type} is unsupported`);
       if (value.type !== type) {
@@ -90379,6 +90387,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     safeValueType,
     expression: (node, locals) => expression(node, locals),
     readShared: (value, node) => readShared(value, node),
+    consumeShared: (value) => consumeShared(value),
     owned: (value, node) => owned(value, node),
     coerce: (value, type, node) => coerce(value, type, node)
   });

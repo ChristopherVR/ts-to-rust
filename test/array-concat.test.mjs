@@ -30,6 +30,16 @@ let n = 0; const next = () => ++n;
 export function run(): string { n = 0; const a = [5]; return a.concat(next(), [next()], next()).join(); }
 `, ['run']));
 
+test('an array changed through another name by a later argument is read after it', t => compareStrings(t, `
+const add = (xs: number[]): number => { xs.push(7); return 1; };
+const cut = (xs: string[]): string => { xs.length = 0; return 'e'; };
+export function run(): string {
+  const xs = [1]; const h = { xs }; const r = xs.concat(add(h.xs)); const again = xs.concat([add(h.xs)], 5);
+  const names = ['a', 'b']; const held = { names }; const more = ['q'].concat(names, cut(held.names));
+  return [r.join(), again.join(), xs.join(), more.join(), names.length].join(';');
+}
+`, ['run']));
+
 test('structuredClone of shared arrays copies each once', t => compareStrings(t, `
 interface State { cells: number[]; tag: string }
 export function run(): string {
