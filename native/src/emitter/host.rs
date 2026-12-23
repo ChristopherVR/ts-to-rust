@@ -544,8 +544,14 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
         PROCINFO,
         include_str!("../host/procinfo.rs"),
         &[
-            (Some("host_proc_heap"), &[r#"native:cap = { version = "=0.1.2", features = ["stats"] }"#]),
-            (Some("host_proc_rss"), &[r#"native:memory-stats = "=1.2.0""#]),
+            (
+                Some("host_proc_heap"),
+                &[r#"native:cap = { version = "=0.1.2", features = ["stats"] }"#],
+            ),
+            (
+                Some("host_proc_rss"),
+                &[r#"native:memory-stats = "=1.2.0""#],
+            ),
             (
                 Some("host_proc_cpu"),
                 &[
@@ -560,8 +566,14 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
                     r#"unix:nix = { version = "=0.31.4", default-features = false, features = ["process", "resource"] }"#,
                 ],
             ),
-            (Some("host_proc_uptime"), &[r#"windows:winsafe = { version = "=0.0.29", features = ["kernel", "psapi"] }"#]),
-            (Some("host_proc_ppid"), &[r#"windows:winsafe = { version = "=0.0.29", features = ["kernel", "psapi"] }"#]),
+            (
+                Some("host_proc_uptime"),
+                &[r#"windows:winsafe = { version = "=0.0.29", features = ["kernel", "psapi"] }"#],
+            ),
+            (
+                Some("host_proc_ppid"),
+                &[r#"windows:winsafe = { version = "=0.0.29", features = ["kernel", "psapi"] }"#],
+            ),
             (
                 Some("host_proc_title"),
                 &[
