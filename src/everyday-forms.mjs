@@ -38,7 +38,10 @@ export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FOR
   for (const form of forms) {
     const base = current ?? program;
     const checker = base.getTypeChecker();
-    const context = { checker, isLibrary: file => base.isSourceFileDefaultLibrary(file) };
+    // Whether the program has code that runs with an error it caught.
+    const catches = () => base.getSourceFiles().some(file => !file.isDeclarationFile
+      && /\bcatch\b|\ballSettled\b|\.then\s*\(|\bPromise\.any\b|\buncaughtException\b|\bunhandledRejection\b/u.test(file.text));
+    const context = { checker, catches, isLibrary: file => base.isSourceFileDefaultLibrary(file) };
     // The edits of each expression.
     const places = [];
     for (const file of projectModules(base, checker, base.getSourceFile(entry.fileName))) {

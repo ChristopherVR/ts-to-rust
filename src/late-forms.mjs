@@ -11,8 +11,10 @@
 //   function ro<T>(s: Signal<T>): { readonly value: T } { return s; }
 //                                       function ro<T>(s: Signal<T>): Signal<T> { return s; }
 //
-// JavaScript throws a ReferenceError for the first read of a `const` that has no value yet, and
-// goes on with the `undefined` of the second; both stop the compiled program (`!`).
+// JavaScript throws a ReferenceError where a `const` is read that has no value yet, which stops
+// the compiled program (`!`); in one that catches errors the read is `late ?? early('sub')`, a
+// function that throws the same. JavaScript goes on with the `undefined` of the second form,
+// where the compiled program stops.
 import ts from 'typescript';
 import { rewriteEverydayForms } from './everyday-forms.mjs';
 
@@ -43,7 +45,7 @@ const read = (checker, node) => ts.isShorthandPropertyAssignment(node.parent)
   ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
 
 // A `const` of a function that closures made before it has its value mention.
-function lateLocals(node, list, { checker }) {
+function lateLocals(node, list, { checker, catches }) {
   if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name) || !node.initializer || isFunctionValue(strip(node.initializer))) return;
   const statement = node.parent.parent;
   if (!ts.isVariableStatement(statement) || !(node.parent.flags & ts.NodeFlags.Const) || node.parent.declarations.length !== 1
@@ -62,6 +64,9 @@ function lateLocals(node, list, { checker }) {
     ts.forEachChild(at, child => visit(child, inside || ts.isFunctionLike(at) || ts.isPropertyDeclaration(at)));
   })(block, false);
   if (broken || !early.length) return;
+  const held = checker.getTypeAtLocation(node.name);
+  if (held.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || (held.isUnion() ? held.types : [held])
+    .some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void))) return;
   const type = node.type ? node.type.getText(file)
     : checker.typeToString(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(node.name)), node, FORMAT);
   const name = fresh(file, `__tsr_late_${node.name.text}`);
@@ -69,8 +74,15 @@ function lateLocals(node, list, { checker }) {
   list.push({ start, end: start, text: ` let ${name}: (${type}) | undefined;` },
     { start: statement.getStart(file), end: node.initializer.getStart(file), text: `${name} = ` },
     { start: statement.end, end: statement.end, text: `${file.text[statement.end - 1] === ';' ? '' : ';'} const ${node.name.text}: ${type} = ${name};` });
+  // (One function for each constant: a declaration no other rewrite has to know.)
+  const thrown = catches() && fresh(file, `__tsr_early_${node.name.text}${node.getStart(file)}`);
+  if (thrown) {
+    list.push({ start: file.end, end: file.end, text: `\nfunction ${thrown}(): never { throw new ReferenceError(`
+      + `"Cannot access '${node.name.text}' before initialization"); }` });
+  }
   for (const use of early) {
-    const text = ts.isShorthandPropertyAssignment(use.parent) ? `${use.text}: ${name}!` : `${name}!`;
+    const value = thrown ? `(${name} ?? ${thrown}())` : `${name}!`;
+    const text = ts.isShorthandPropertyAssignment(use.parent) ? `${use.text}: ${value}` : value;
     list.push({ start: use.getStart(file), end: use.end, text });
   }
 }

@@ -15684,8 +15684,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (node === fnNode) return;
           const during = node.pos >= fnNode.end && node.pos <= end || loops.some(loop => inside(loop, node));
           if (ts.isIdentifier(node) && referenced(node) === symbol && node !== symbol.valueDeclaration.name) {
-            if (during) usedOutside = true;
-            if (during && isChange(node)) changedOutside = true;
+            // (`x = { run: () => x }` assigns once the closure is made.)
+            const assigns = during || Boolean(ts.findAncestor(node, part => ts.isBinaryExpression(part)
+              && ts.isAssignmentOperator(part.operatorToken.kind) && inside(part.left, node) && inside(part.right, fnNode)));
+            if (assigns) usedOutside = true;
+            if (assigns && isChange(node)) changedOutside = true;
           }
           const viaCall = during && !inside(node, fnNode) && calledCapture(node, symbol);
           if (viaCall && node !== referenced(node).valueDeclaration.name) {
@@ -23050,7 +23053,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return [{ kind: 'let', name: local.name, type, mutable: true, value: placeholder, placeholder: true }];
         }
         if (isCell(checker.getSymbolAtLocation(decl.name))) {
-          if (!(definedOf(type) || nullishOf(type)) || !cellable(type)) fail(decl, 'a local shared with a closure needs an initial value and a plain type');
+          if (!(definedOf(type) || nullishOf(type)) || !cellable(type)) {
+            failShared(decl, shareableKind(type), 'a local shared with a closure needs an initial value and a plain type');
+          }
           const local = bindLocal(decl.name, { type, mutable: false, cell: true }, locals);
           return [{ kind: 'let', name: local.name, type: `cell<${type}>`, mutable: false,
             value: { kind: 'cellnew', value: { kind: 'undefined', type } } }];
