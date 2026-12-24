@@ -43,6 +43,7 @@ import { liftsIndexRefusal, rewriteIndexWrites } from './index-writes.mjs';
 import { rewriteEverydayForms } from './everyday-forms.mjs';
 import { rewriteAssertedForms, rewriteLateLocals } from './late-forms.mjs';
 import { specializeGenerics } from './specialize.mjs';
+import { instantiateType } from './instantiate.mjs';
 import { rewriteDestructuring } from './destructuring-forms.mjs';
 import { rewriteGenericMembers, writtenMemberNames } from './generic-members.mjs';
 import { rewriteGenericHolders } from './generic-holders.mjs';
@@ -1013,6 +1014,15 @@ function failShared(node, kind, message) {
 // unions come from the checker of the operands' types: a package unit has a checker of its own
 // (src/package-units.mjs).
 const rememberingCheckers = new WeakMap();
+// A checker whose types of expressions go through `resolve` where they name a type parameter.
+function nullableReads(checker, resolve) {
+  const parameter = type => type && (type.flags & ts.TypeFlags.TypeParameter || type.isUnion?.() && type.types.some(part => part.flags & ts.TypeFlags.TypeParameter));
+  const getTypeAtLocation = node => {
+    const type = checker.getTypeAtLocation(node);
+    return parameter(type) && !type.isThisType && ts.isExpression(node) && !ts.isTypeNode(node) ? resolve(type) : type;
+  };
+  return new Proxy(checker, { get: (target, property) => property === 'getTypeAtLocation' ? getTypeAtLocation : target[property] });
+}
 //
 // It also reads `void` in a union as `undefined`: `load().catch(() => {})` is a promise of
 // `T | void`, and a function falling off its end returns `undefined`. The one value typed `void`
@@ -1126,8 +1136,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     primitiveSeen = true;
     if (claimedTextRead && !primitiveReasons) throw PRIMITIVE_REASONS;
   };
-  const checker = rememberTypes(units ? units.checker : program.getTypeChecker(),
-    units ? undefined : staleNarrowing(program.getTypeChecker(), program));
+  // What generic code reads as `T` is, in an instance for a type with `null`, that type: which of
+  // `null` and `undefined` an empty value is shows where it is printed or compared.
+  let nullableInstance;
+  const checker = nullableReads(rememberTypes(units ? units.checker : program.getTypeChecker(),
+    units ? undefined : staleNarrowing(program.getTypeChecker(), program)), type => nullableInstance?.(type) ?? type);
   const isDefaultLibrary = file => isDateDeclarationFile(file)
     || isNodeTypesDeclaration(file)
     || (units ? units.isDefaultLibrary(file) : program.isSourceFileDefaultLibrary(file));
@@ -2260,7 +2273,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (type.flags & ts.TypeFlags.TypeParameter) return true;
     if (type.isUnionOrIntersection()) return type.types.some(part => openType(part, depth + 1));
     const args = [...type.aliasTypeArguments ?? [], ...type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : []];
-    return args.some(arg => openType(arg, depth + 1));
+    if (args.some(arg => openType(arg, depth + 1))) return true;
+    // An object literal's own type, over values of generic code (`{ value: this.v }`).
+    return Boolean(type.objectFlags & ts.ObjectFlags.Anonymous && type.symbol?.flags & ts.SymbolFlags.ObjectLiteral) && !args.length
+      && checker.getPropertiesOfType(type).some(property => openType(checker.getTypeOfSymbol(property), depth + 1));
   }
   // A generic interface or alias instantiated with a Uint8Array (`Source<Uint8Array>`): its
   // fields are the template's with the parameter as owned bytes, as generic code holds it (so
@@ -2609,7 +2625,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const generic = Boolean(union.aliasTypeArguments?.length);
     // An alias instantiated with type parameters (`Result<T>` inside generic code) resolves
     // them per instance: no cache by the type itself.
-    const open = generic && union.aliasTypeArguments.some(arg => arg.flags & ts.TypeFlags.TypeParameter);
+    const open = generic && union.aliasTypeArguments.some(arg => openType(arg));
     const key = generic ? union : union.aliasSymbol ?? union;
     // `T | undefined` lists the same object members as `T`: one record serves both.
     const memberKey = members.map(member => member.id).sort((a, b) => a - b).join(',');
@@ -3392,6 +3408,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!only || !empty) return only;
       // An optional Uint8Array is owned (an optional collection parameter is passed by value).
       if (only === 'bytes') return optionalOf('typed<u8>');
+      // `T | undefined` where `T` stands for a type that has `undefined` already is that type (one
+      // with the other empty value would need both).
+      if (definedOf(only) && defined.length === 1 && defined[0].flags & F.TypeParameter) {
+        const added = type.types.find(part => part !== defined[0]).flags & F.Null ? F.Null : F.Undefined;
+        const held = closedType(defined[0]);
+        const empties = held?.isUnion() ? held.types.filter(part => part.flags & (F.Undefined | F.Null | F.Void)) : [];
+        return empties.length && empties.every(part => part.flags & added) ? only : undefined;
+      }
       return definedOf(only) || only === 'dataview' ? undefined : optionalOf(only);
     }
     const indexes = checker.getIndexInfosOfType(type);
@@ -6146,6 +6170,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return type;
   }
+  // A checked type with the type parameters of the instance being lowered replaced throughout, or
+  // undefined where the instance does not know what one of them stands for.
+  function closedType(type) {
+    for (let depth = 0; depth < 4 && type && containsTypeParameter(type); depth++) {
+      type = instantiateType(checker, type, typeSources.get(typeSubst) ?? new Map());
+    }
+    return containsTypeParameter(type) ? undefined : type;
+  }
+  nullableInstance = type => {
+    const sources = typeSubst.size && typeSources.get(typeSubst);
+    if (!sources || ![...sources.values()].some(source => source.flags & ts.TypeFlags.Null
+      || source.isUnion() && source.types.some(part => part.flags & ts.TypeFlags.Null))) return undefined;
+    return closedType(type);
+  };
   // The property names a key type names, when it is a string literal or a union of them.
   function literalNames(type) {
     const parts = type.isUnion() ? type.types : [type];
@@ -27735,7 +27773,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // field in each instance. Names of other parameters (`K extends string`) are left out: the
     // instance stands for all of them.
     // (An argument written inside generic code stands for what the instance around it has.)
-    sources = sources.map(source => source && substituted(source));
+    sources = sources.map(source => source && (closedType(source) ?? substituted(source)));
     const names = template.typeParams.map((parameter, index) => sources[index] && literalNames(sources[index]));
     const keyed = names.map((list, index) => {
       if (!list) return undefined;
@@ -28975,7 +29013,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         ts.forEachChild(node, scan);
       })(module);
     }
+    instantiateWithin();
     shareUnionRecords();
+  }
+
+  // The classes of a hierarchy that the members of a generic class's instances name with their own
+  // type parameters (`new OptionalSchema<T>(this)` in `Schema<T>`): instantiated for each instance,
+  // and so on for theirs. (One that would go on for ever stops at the limit of instances; what is
+  // not made here fails where it is used.)
+  function instantiateWithin() {
+    const saved = typeSubst;
+    try {
+      for (let index = 0; index < classList.length; index++) {
+        const info = classList[index];
+        if (!info.template) continue;
+        typeSubst = info.subst;
+        (function scan(node) {
+          if (ts.isNewExpression(node) || ts.isTypeReferenceNode(node)) {
+            const type = ts.isTypeReferenceNode(node) ? checker.getTypeFromTypeNode(node) : checker.getTypeAtLocation(node);
+            const template = type?.symbol && classBySymbol.get(type.symbol);
+            if (template?.generic && (template.baseUnit || template.extended) && template.instances.size < 31
+                && containsTypeParameter(type) && closedType(type)) classOfType(type, node);
+          }
+          ts.forEachChild(node, scan);
+        })(info.node);
+      }
+    } finally {
+      typeSubst = saved;
+    }
   }
 
   function containsTypeParameter(type, seen = new Set()) {
