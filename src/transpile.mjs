@@ -74,6 +74,7 @@ import { unionShape } from './json-shapes.mjs';
 import { collectionKeyType } from './collection-keys.mjs';
 import { createIdentityRequests } from './identity-keys.mjs';
 import { claimsKeys } from './key-claims.mjs';
+import { claimsClasses } from './class-claims.mjs';
 import { recordCycle } from './json-records.mjs';
 import { alwaysCaptured, compileRegex, RegexError } from './regex.mjs';
 import { createAliases } from './aliases.mjs';
@@ -29666,7 +29667,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (member.base) fail(member.decl, 'a generic method cannot override a method');
         member.binding = { name: memberFnName(joinName(`${prefix}${member.static ? '_static' : ''}`, snake(member.key))),
           module: info.node.getSourceFile(), declaration: member.decl, subst: info.subst, generic: true, instances: new Map(),
-          thisType: member.static ? undefined : thisType };
+          thisType: member.static ? undefined : thisType, ofClass: info.base && info.name };
         continue;
       }
       if (member.kind === 'method') {
@@ -29678,7 +29679,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           : snake(member.key);
         member.binding = { name: memberFnName(joinName(`${prefix}${member.static ? '_static' : ''}`, key)),
           module: info.node.getSourceFile(), declaration: member.decl, ...signature, subst: info.subst,
-          thisType: member.static ? undefined : thisType };
+          thisType: member.static ? undefined : thisType, ofClass: info.base && info.name };
         if (member.base?.binding?.generic) fail(member.decl, 'overriding a generic method is unsupported');
         if (member.base?.binding && JSON.stringify([member.base.binding.params, member.base.binding.defaults, member.base.binding.result])
             !== JSON.stringify([signature.params, signature.defaults, signature.result])) {
@@ -29698,7 +29699,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           fail(decl, 'unsupported field type: ' + unsupportedType(checker.getTypeAtLocation(decl)));
         }
         member[which + 'Binding'] = { name: memberFnName(joinName(`${prefix}${member.static ? '_static' : ''}_${which}`, snake(member.key))),
-          module: info.node.getSourceFile(), declaration: decl, ...signature, thisType: member.static ? undefined : thisType,
+          module: info.node.getSourceFile(), declaration: decl, ...signature, thisType: member.static ? undefined : thisType, ofClass: info.base && info.name,
           subst: info.subst };
         const inherited = member.base?.[which + 'Binding'];
         // A getter may narrow the optional result of the getter it overrides (the dispatcher
@@ -29811,6 +29812,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         || !owner.body || parameterAssigned(owner.body, symbol)) return undefined;
     const names = literalNames(substituted(checker.getTypeAtLocation(parameter.name)));
     return names?.length === 1 ? names[0] : undefined;
+  }
+  // The test a method or accessor of a class that extends another starts with, where the program
+  // claims classes (see src/class-claims.mjs).
+  let classesClaimed;
+  function ownClassTest(owner, fn) {
+    if (!(ts.isMethodDeclaration(owner) || ts.isAccessor(owner)) || !ts.isClassLike(owner.parent)) return [];
+    const name = fn.thisType && fn.ofClass;
+    if (!name) return [];
+    classesClaimed ??= claimsClasses(program.getSourceFiles().filter(file => !file.isDeclarationFile), checker);
+    return classesClaimed ? [{ kind: 'if', test: { kind: 'unary', op: '!', value: { kind: 'instanceof', value: { kind: 'variable', name: 'this' }, class: name } },
+      yes: [{ kind: 'unreachable', message: `${owner.name.getText()} of the class ${owner.parent.name?.text ?? name} was used on an object of another class` }] }] : [];
   }
   function keyTests(owner, locals) {
     const read = new Set();
@@ -33321,7 +33333,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (recordOf(type) && !sharedRecordOf(type)) comparedRecords.set(type, implementation);
       }
     }
-    rebound.unshift(...keyTests(implementation, locals));
+    rebound.unshift(...ownClassTest(implementation, fn), ...keyTests(implementation, locals));
     const body = implementation.body;
     if (implementation.asteriskToken) {
       emitFunction(fn.name, params, fn.result, [{ kind: 'return', value: generators.body(implementation, locals, fn.result, rebound) }],

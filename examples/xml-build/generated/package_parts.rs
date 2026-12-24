@@ -2347,6 +2347,9 @@ fn document_new(symbol: self::__tsr_symbol::Symbol, options: ::core::option::Opt
 #[allow(clippy::unnecessary_unwrap)]
 #[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::never_loop)]
 fn document_insert_before(this: &Node, new_child: &Node, ref_child: ::core::option::Option<Node>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. })) {
+        ::core::unreachable!("insertBefore of the class Document was used on an object of another class")
+    }
     if new_child.with(|o| (*o.ref_node_type() == ::core::option::Option::Some(11_f64)) && ::core::matches!(o, NodeTsrObject::DocumentFragment { .. })) {
         let mut child: ::core::option::Option<Node> = new_child.with(|o| o.ref_first_child().clone());
         while child.is_some() {
@@ -2366,6 +2369,9 @@ fn document_insert_before(this: &Node, new_child: &Node, ref_child: ::core::opti
 
 #[allow(clippy::unnecessary_unwrap)]
 fn document_remove_child(this: &Node, old_child: &Node) -> ::core::result::Result<Node, self::__tsr_error::Error> {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. })) {
+        ::core::unreachable!("removeChild of the class Document was used on an object of another class")
+    }
     let removed: Node = __tsr_m2_u_remove_child(this, old_child)?;
     if ::core::cmp::PartialEq::eq(&::core::option::Option::Some(removed.clone()).as_ref(), &this.with(|o| o.ref_document_element().clone()).expect("value is not undefined").as_ref()) {
         { let __tsr_value = ::core::option::Option::Some(::core::option::Option::None); this.with_mut(|o| *o.mut_document_element() = __tsr_value); }
@@ -2374,6 +2380,9 @@ fn document_remove_child(this: &Node, old_child: &Node) -> ::core::result::Resul
 }
 
 fn document_create_text_node(this: &Node, data: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. })) {
+        ::core::unreachable!("createTextNode of the class Document was used on an object of another class")
+    }
     let node: Node = text_new(::core::option::Option::Some(*__TSR_M2_PDC), ::core::option::Option::None)?;
     { let __tsr_value = ::core::option::Option::Some(this.clone()); node.with_mut(|o| *o.mut_owner_document() = __tsr_value); }
     { let __tsr_value = ::core::option::Option::Some(node_list_new()); node.with_mut(|o| *o.mut_child_nodes() = __tsr_value); }
@@ -2383,6 +2392,9 @@ fn document_create_text_node(this: &Node, data: &::core::option::Option<::std::v
 
 #[allow(clippy::ptr_arg)]
 fn document_create_comment(this: &Node, data: &::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. })) {
+        ::core::unreachable!("createComment of the class Document was used on an object of another class")
+    }
     let node: Node = comment_new(*__TSR_M2_PDC)?;
     { let __tsr_value = ::core::option::Option::Some(this.clone()); node.with_mut(|o| *o.mut_owner_document() = __tsr_value); }
     { let __tsr_value = ::core::option::Option::Some(node_list_new()); node.with_mut(|o| *o.mut_child_nodes() = __tsr_value); }
@@ -2392,6 +2404,9 @@ fn document_create_comment(this: &Node, data: &::std::vec::Vec<::core::primitive
 
 #[allow(clippy::ptr_arg)]
 fn document_u_create_attribute(this: &Node, name: &::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. })) {
+        ::core::unreachable!("_createAttribute of the class Document was used on an object of another class")
+    }
     let node: Node = attr_new(*__TSR_M2_PDC)?;
     { let __tsr_value = ::core::option::Option::Some(this.clone()); node.with_mut(|o| *o.mut_owner_document() = __tsr_value); }
     { let __tsr_value = ::core::option::Option::Some(node_list_new()); node.with_mut(|o| *o.mut_child_nodes() = __tsr_value); }
@@ -2406,6 +2421,9 @@ fn document_u_create_attribute(this: &Node, name: &::std::vec::Vec<::core::primi
 
 #[allow(clippy::ptr_arg)]
 fn document_create_element_ns(this: &Node, namespace_uri: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>, qualified_name: &::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. })) {
+        ::core::unreachable!("createElementNS of the class Document was used on an object of another class")
+    }
     let validated: Tuple3 = __tsr_m2_validate_and_extract(namespace_uri.clone(), qualified_name)?;
     let node: Node = element_new(*__TSR_M2_PDC)?;
     let __tsr_assigned_1: NamedNodeMap = named_node_map_new();
@@ -2726,12 +2744,18 @@ fn element_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
 
 #[allow(clippy::unnecessary_unwrap)]
 fn element_u_is_in_html_document_and_namespace(this: &Node) -> bool {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::Element { .. })) {
+        ::core::unreachable!("_isInHTMLDocumentAndNamespace of the class Element was used on an object of another class")
+    }
     (({ let __tsr_object = this.with(|o| o.ref_owner_document().clone()).expect("value is not undefined"); __tsr_object.with(|o| o.ref_field_type().clone()) }.expect("value is not undefined")).as_slice() == [104, 116, 109, 108].as_slice()) && (this.with(|o| (*o.ref_namespace_uri()).as_deref() == ::core::option::Option::Some(__TSR_M3_NAMESPACE.html.as_slice())))
 }
 
 #[allow(clippy::unnecessary_unwrap)]
 #[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
 fn element_get_attribute_node(this: &Node, __tsr_in_name: ::std::vec::Vec<::core::primitive::u16>) -> ::core::option::Option<::core::option::Option<Node>> {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::Element { .. })) {
+        ::core::unreachable!("getAttributeNode of the class Element was used on an object of another class")
+    }
     let mut name: ::std::vec::Vec<::core::primitive::u16> = __tsr_in_name;
     if element_u_is_in_html_document_and_namespace(this) {
         name = self::__tsr_text_ops::change_case(name.as_slice(), false);
@@ -2743,6 +2767,9 @@ fn element_get_attribute_node(this: &Node, __tsr_in_name: ::std::vec::Vec<::core
 #[allow(clippy::unnecessary_unwrap)]
 #[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
 fn element_set_attribute(this: &Node, __tsr_in_name: ::std::vec::Vec<::core::primitive::u16>, value: &::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<(), self::__tsr_error::Error> {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::Element { .. })) {
+        ::core::unreachable!("setAttribute of the class Element was used on an object of another class")
+    }
     let mut name: ::std::vec::Vec<::core::primitive::u16> = __tsr_in_name;
     if element_u_is_in_html_document_and_namespace(this) {
         name = self::__tsr_text_ops::change_case(name.as_slice(), false);
@@ -2764,6 +2791,9 @@ fn element_set_attribute(this: &Node, __tsr_in_name: ::std::vec::Vec<::core::pri
 
 #[allow(clippy::unnecessary_unwrap)]
 fn element_set_attribute_node(this: &Node, new_attr: ::core::option::Option<Node>) -> ::core::result::Result<::core::option::Option<Node>, self::__tsr_error::Error> {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::Element { .. })) {
+        ::core::unreachable!("setAttributeNode of the class Element was used on an object of another class")
+    }
     named_node_map_set_named_item(&this.with(|o| o.ref_attributes().clone()).expect("value is not undefined").expect("value is not undefined"), new_attr)
 }
 
@@ -2947,11 +2977,17 @@ fn character_data_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>
 
 #[allow(clippy::unnecessary_unwrap)]
 fn character_data_get_data(this: &Node) -> ::std::vec::Vec<::core::primitive::u16> {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::CharacterData { .. } | NodeTsrObject::Text { .. } | NodeTsrObject::Comment { .. } | NodeTsrObject::CDATASection { .. } | NodeTsrObject::ProcessingInstruction { .. })) {
+        ::core::unreachable!("data of the class CharacterData was used on an object of another class")
+    }
     if !!::core::matches!(this.with(|o| o.ref_data().clone()), ::core::option::Option::Some(::core::option::Option::Some(_))) { this.with(|o| o.ref_data().clone()).expect("value is not undefined").expect("value is not undefined") } else { ::std::vec![] }
 }
 
 #[allow(clippy::unnecessary_unwrap)]
 fn character_data_set_data(this: &Node, v: &::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>) {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::CharacterData { .. } | NodeTsrObject::Text { .. } | NodeTsrObject::Comment { .. } | NodeTsrObject::CDATASection { .. } | NodeTsrObject::ProcessingInstruction { .. })) {
+        ::core::unreachable!("data of the class CharacterData was used on an object of another class")
+    }
     this.with_mut(|o| *o.mut_data() = v.clone());
     { let __tsr_value = ::core::option::Option::Some(if ((v.as_ref()).map(|__tsr_chain21| __tsr_chain21.is_some())).unwrap_or(false) { v.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").as_slice().len() as f64 } else { 0_f64 }); this.with_mut(|o| *o.mut_length() = __tsr_value); }
 }
@@ -2959,6 +2995,9 @@ fn character_data_set_data(this: &Node, v: &::core::option::Option<::core::optio
 #[allow(clippy::unnecessary_unwrap)]
 #[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
 fn character_data_append_data(this: &Node, __tsr_in_text: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::CharacterData { .. } | NodeTsrObject::Text { .. } | NodeTsrObject::Comment { .. } | NodeTsrObject::CDATASection { .. } | NodeTsrObject::ProcessingInstruction { .. })) {
+        ::core::unreachable!("appendData of the class CharacterData was used on an object of another class")
+    }
     let mut text: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = __tsr_in_text;
     text = ::core::option::Option::Some(self::__tsr_text_ops::concat(character_data_get_data(this), text.as_deref().unwrap_or([110, 117, 108, 108].as_slice())));
     let __tsr_assigned_6: ::std::vec::Vec<::core::primitive::u16> = text.clone().expect("value is not undefined");
@@ -2968,10 +3007,16 @@ fn character_data_append_data(this: &Node, __tsr_in_text: ::core::option::Option
 }
 
 fn character_data_get_node_value(this: &Node) -> ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::CharacterData { .. } | NodeTsrObject::Text { .. } | NodeTsrObject::Comment { .. } | NodeTsrObject::CDATASection { .. } | NodeTsrObject::ProcessingInstruction { .. })) {
+        ::core::unreachable!("nodeValue of the class CharacterData was used on an object of another class")
+    }
     ::core::option::Option::Some(character_data_get_data(this))
 }
 
 fn character_data_set_node_value(this: &Node, v: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) {
+    if !this.with(|o| ::core::matches!(o, NodeTsrObject::CharacterData { .. } | NodeTsrObject::Text { .. } | NodeTsrObject::Comment { .. } | NodeTsrObject::CDATASection { .. } | NodeTsrObject::ProcessingInstruction { .. })) {
+        ::core::unreachable!("nodeValue of the class CharacterData was used on an object of another class")
+    }
     character_data_set_data(this, &(::core::option::Option::Some(v.clone())));
 }
 
