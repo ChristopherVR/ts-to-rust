@@ -1,0 +1,3 @@
+interface M { a: { n: number }; b: string }
+class St { d: { [K in keyof M]: Map<number, M[K]> } = { a: new Map(), b: new Map([[1, 'w']]) }; up: St | null = null; get<K extends keyof M>(k: K, i: number): M[K] | undefined { const v = this.d[k].get(i); if (v !== undefined) return v; return this.up ? this.up.get(k, i) : undefined; } tag(i: number): string { return this.get('b', i) ?? '-'; } }
+export function main(): string { const p = new St(); const c = new St(); c.up = p; p.d.a.set(3, { n: 4 }); p.d.b.set(2, 'up'); const v = c.get('a', 3)!; v.n++; return c.tag(1) + c.tag(2) + c.tag(9) + JSON.stringify(p.get('a', 3)); }

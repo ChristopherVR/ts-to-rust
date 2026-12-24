@@ -1972,6 +1972,12 @@ impl<'m> Emitter<'m> {
                         .borrow_mut()
                         .insert_str(header + 1, "#[allow(clippy::unnecessary_unwrap)]\n");
                 }
+                // A method's copy for one key may only pass the key on to itself.
+                if name.contains("_tsrv") {
+                    self.output
+                        .borrow_mut()
+                        .insert_str(header + 1, "#[allow(clippy::only_used_in_recursion)]\n");
+                }
                 // `if (x === undefined) return null;` keeps its form.
                 let returns_missing = self.output.borrow()[header..]
                     .lines()

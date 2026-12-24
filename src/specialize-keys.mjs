@@ -518,7 +518,7 @@ function* mappedPlans({ checker, files, closed }) {
 
 // Rest parameters of a fixed tuple type, in function types and functions: its elements as
 // parameters. Refused where a function with one is used as a function of more parameters, which
-// could pass it more arguments than the tuple has.
+// could pass it more arguments than the tuple has, or a function's `length` is read.
 function* tuplePlans({ checker, files, closed, textOf }) {
   const tupleOf = node => {
     const rest = node.parameters?.at(-1);
@@ -541,6 +541,9 @@ function* tuplePlans({ checker, files, closed, textOf }) {
           if (signature.parameters.length && parameterCount(signature, checker) > restCount(given[0], checker)) widened = true;
         }
       }
+      // (A function's `length` leaves its rest parameter out.)
+      if (ts.isPropertyAccessExpression(node) && node.name.text === 'length'
+          && checker.getNonNullableType(checker.getTypeAtLocation(node.expression)).getCallSignatures().length) widened = true;
       if (!ts.isFunctionLike(node)) return;
       const found = tupleOf(node);
       if (!found) return;
