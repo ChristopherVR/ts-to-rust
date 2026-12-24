@@ -161,6 +161,8 @@ export function createWidening(ctx) {
     if (node && parsed(node)) return undefined;
     const want = [];
     const owned = ctx.toFunc(target);
+    const served = implemented(value, owned, node, checked(owned, declared));
+    if (served) return served;
     if (!claimable(owned, want)) {
       for (const type of want) ctx.identityRequests.want(type);
       return undefined;
@@ -174,6 +176,39 @@ export function createWidening(ctx) {
     const input = value.moved ? { kind: 'move', name: value.ir.name } : given(value, node).ir;
     const read = { type: owned, ir: { kind: 'dyn', op: 'unbox', args: [input], type: owned, ...empty ? { null: true } : {}, ...classes.length ? { classes } : {} } };
     return owned === target ? read : { type: target, ir: ctx.coerce(read, target, node) };
+  }
+
+  // A dynamic value read as an interface with methods that classes of the program implement
+  // (`container.resolve<Service>('db')`): the object of one of them, seen as the interface.
+  function implemented(value, type, node, declared) {
+    if (!recordOf(type) || ctx.hosts.kindOf(type) || ctx.tupleOf(type) || !declared || !node) return undefined;
+    const from = ctx.substituted(declared);
+    if (!checker.getPropertiesOfType(from).some(property => property.flags & ts.SymbolFlags.Method)) return undefined;
+    const roots = new Map();
+    for (const info of ctx.classList()) {
+      if (info.synthetic || info.abstract || !info.node || ctx.hosts.kindOf(`class<${info.root?.name}>`) !== 'class') continue;
+      const fits = !info.template && checker.isTypeAssignableTo(checker.getTypeAtLocation(info.node), from);
+      roots.set(info.root, (roots.get(info.root) ?? true) && fits ? true : roots.get(info.root) || fits ? undefined : false);
+    }
+    const fitting = [...roots].filter(([, fits]) => fits).map(([root]) => root);
+    // (A hierarchy of which only some classes implement it would need each object tested.)
+    if (!fitting.length || [...roots.values()].includes(undefined)
+        || fitting.some(root => !root.node || !checker.isTypeAssignableTo(checker.getTypeAtLocation(root.node), from))) return undefined;
+    if (declared !== from) {
+      const parameter = declared.flags & F.TypeParameter && declared.symbol;
+      if (parameter) apart(new Set([parameter]));
+    }
+    const name = ctx.next('__tsr_wide');
+    const arm = root => {
+      const held = `class<${root.name}>`;
+      note(held);
+      const object = ctx.next('__tsr_wide');
+      return { kind: 'bind', name: object, value: { kind: 'dyn', op: 'unbox', args: [variable(name)], type: held },
+        then: ctx.methodRecordOf(root, { type: held, ir: variable(object) }, type, node) };
+    };
+    const read = fitting.slice(0, -1).reduceRight((no, root) => ({ kind: 'conditional',
+      test: { kind: 'dyn', op: 'ishost', args: [variable(name)], type: `class<${root.name}>` }, yes: arm(root), no }), arm(fitting.at(-1)));
+    return { type, ir: { kind: 'bind', name, value: value.ir, then: read } };
   }
 
   function apart(parameters) {
@@ -453,23 +488,35 @@ export function createWidening(ctx) {
   const constructed = new Set();
   const made = info => { if (info.template) constructed.add(info); };
   function passes(type, node) {
-    const root = /^(?:optional<)?class<([\w$]+)>>?$/u.exec(type)?.[1];
-    if (!root || !ctx.unionRoot(root) || !ts.isExpression(node)) return;
-    const instances = given => {
+    const roots = [...type.matchAll(CLASS)].map(match => match[1]);
+    if (!roots.some(ctx.unionRoot) || !ts.isExpression(node)) return;
+    // The generic classes named in a type, also those of an array's elements or a Map's values.
+    const instances = (given, depth = 0) => {
       if (given?.isThisType) given = checker.getBaseConstraintOfType(given);
       const of = given && checker.getNonNullableType(ctx.substituted(given));
-      return of ? (of.isUnion() ? of.types : [of]).map(part => ctx.classInstance(part)).filter(info => info?.template) : [];
+      if (!of || depth > 3) return [];
+      return (of.isUnion() ? of.types : [of]).flatMap(part => {
+        const info = ctx.classInstance(part);
+        if (info) return info.template ? [info] : [];
+        return part.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(part).flatMap(inner => instances(inner, depth + 1)) : [];
+      });
     };
     // (Through assertions too: `this as unknown as Err<U, E>`.)
     const inner = ctx.stripAssertions(node);
     const taken = instances(checker.getContextualType(node) ?? checker.getTypeAtLocation(node));
     for (const info of instances(checker.getTypeAtLocation(inner))) {
       const same = taken.filter(other => other.template === info.template);
-      if (same.length && !same.includes(info)) widened.push([info, same[0]]);
+      if (same.length && !same.includes(info)) widened.push([info, taken]);
     }
   }
+  // (The other classes of the union too: a `Tree<number>` narrowed to a branch has leaves.)
   function settle() {
-    for (const [info, other] of widened) if (constructed.has(info)) eraseBetween(info, other);
+    for (const [info, taken] of widened) {
+      if (!constructed.has(info)) continue;
+      for (const other of taken) {
+        for (const one of constructed) if (one !== other && one.template === other.template) eraseBetween(one, other);
+      }
+    }
   }
 
   // The arguments a generic class is compiled for.

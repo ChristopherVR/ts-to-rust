@@ -1301,6 +1301,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     classList: () => classList, unionRoot: name => unionRoots.some(root => root.name === name), valueType: type => valueType(type),
     stripAssertions: node => stripAssertions(node),
     sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)),
+    methodRecordOf: (info, value, target, node) => methodRecordOf(info, value, target, node),
     referenced: node => referenced(node), next: prefix => prefix + chainCount++ });
   // Methods of strings beyond the text operations (src/string-methods.mjs).
   const strings = createStringMethods({ ts, fail, textLiteral, expression: (node, locals) => expression(node, locals),
