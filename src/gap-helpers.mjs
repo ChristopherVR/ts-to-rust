@@ -29,6 +29,12 @@ export const GENERIC = {
   for (const v of a) made.push(v ?? NaN);
   return made;
 }`,
+  __tsrMade: `function __tsrMade<T>(n: number): (T | __TsrGap)[] {
+  if (!(Number.isInteger(n) && n >= 0 && n < 4294967296)) throw new RangeError('Invalid array length');
+  const made: (T | __TsrGap)[] = [];
+  while (made.length < n) made.push(undefined);
+  return made;
+}`,
   __tsrLength: `function __tsrLength<T>(a: (T | __TsrGap)[], n: number): void {
   if (!(Number.isInteger(n) && n >= 0 && n < 4294967296)) throw new RangeError('Invalid array length');
   while (a.length > n) a.pop();

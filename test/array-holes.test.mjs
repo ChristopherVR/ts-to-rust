@@ -831,12 +831,9 @@ test('element writes shown to stay inside the array keep it dense, and other wri
   await compareStrings(t, INSIDE, ['inside', 'sparse']);
 });
 
-// A write that may land past the end of an array that cannot hold holes fails at conversion
-// (the dense array would otherwise panic where JavaScript leaves holes or sets a property).
-test('writes that may land past the end of arrays that cannot hold holes fail at conversion', async t => {
-  const message = /an element write whose index may be past the end of the array is unsupported/u;
+// (Element writes that nothing shows in bounds are tested when they run: see unproven-writes.test.mjs.)
+test('length changes that may grow arrays that cannot hold holes fail at conversion', async t => {
   await rejects(t, [
-    ['a value read from another collection', 'export function g(rows: number[][]): string { const row = rows[0]; if (row) row[2] = 1; return rows.join(); }', message],
     ['a length that may grow a value read from another collection', 'export function g(rows: number[][], n: number): string { const row = rows[0]; if (row) row.length = n; return rows.join(); }',
       /a length change that may grow the array or set an invalid length is unsupported/u],
   ]);
@@ -979,14 +976,6 @@ test('a pop in the test around a write undoes the length counted before it', asy
   if (a.pop()! > 0 && a.pop()! > 0) a[1] = 2;
   return JSON.stringify(a) + ' ' + a.length;
 }`, ['poppedInTest']);
-});
-
-test('writes from the end, remainders and decrements not shown in bounds fail at conversion', async t => {
-  const message = /an element write whose index may be past the end of the array is unsupported/u;
-  await rejects(t, [
-    ['a value that may be NaN past an early exit', 'export function g(a: number[], o: { length: number }): string { const i = o.length; if (i >= a.length || i < 0) return \'\'; a[i] = 1; return a.join(); }', message],
-    ['a row replaced after the test', 'export function g(grid: number[][], y: number): string { if (Number.isInteger(y) && y >= 0 && y < grid.length && grid[y]!.length > 0) { grid[y] = []; grid[y]![grid[y]!.length - 1] = 1; } return String(grid.length); }', message],
-  ]);
 });
 
 // Writes at an index not shown to be an array index set an element or a plain property, as

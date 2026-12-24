@@ -1,0 +1,2 @@
+function sum(n: number[]): number { return n.reduce((a, b) => a + b); }
+export function main(): string { const xs = [3, 1, 2]; const m = xs.reduce((a, b) => a > b ? a : b); const ws = ['a', 'bbb', 'cc'].reduceRight((a, b) => a + '-' + b); const big = [{ n: 1 }, { n: 9 }, { n: 4 }].reduce((a, b) => b.n > a.n ? b : a); let e = ''; try { sum([]); } catch (x) { e = String(x); } return m + ws + e + big.n + sum([5]) + xs.map(x => x * 2).reduce((a, b) => a - b); }

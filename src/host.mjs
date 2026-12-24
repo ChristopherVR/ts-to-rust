@@ -3632,7 +3632,7 @@ export function createHost(ctx) {
     const callee = globalName(node.expression);
     if (TEXT_FUNCTIONS.has(callee)) {
       if (node.arguments.length !== 1) fail(node, `${callee} takes one string`);
-      return host(callee, [lower(node.arguments[0], locals, 'text', `the ${callee} argument`)], 'text');
+      return host(callee, [ctx.toText(ctx.expression(node.arguments[0], locals), node.arguments[0])], 'text');
     }
     if (callee === 'structuredClone') {
       if (node.arguments.length === 2 && !noTransfer(node.arguments[1])) return ctx.transferClone(node, locals);

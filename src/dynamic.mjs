@@ -37,6 +37,25 @@ const NUMERIC_COMPOUND_OPS = new Map([
   [K.GreaterThanGreaterThanGreaterThanEqualsToken, '>>>'],
 ]);
 
+// Parameters TypeScript types as a string that may hold `undefined` all the same (a capture that
+// took no part, in a `replace` callback): where JavaScript accepts any value, they are read as
+// `any`, the value they hold; elsewhere as the string, which stops the program without one.
+const missing = new WeakSet();
+export const readsMissing = (symbol, node) => missing.has(symbol) && readsAny(node);
+function readsAny(node) {
+  let parent = node.parent;
+  while (ts.isParenthesizedExpression(parent)) [node, parent] = [parent, parent.parent];
+  if (ts.isTemplateSpan(parent) || ts.isTypeOfExpression(parent)) return true;
+  if (ts.isIfStatement(parent) || ts.isWhileStatement(parent)) return parent.expression === node;
+  if (ts.isConditionalExpression(parent)) return parent.condition === node || readsAny(parent);
+  if (ts.isPrefixUnaryExpression(parent)) return parent.operator === K.ExclamationToken;
+  if (ts.isArrowFunction(parent)) return parent.body === node && ts.isCallExpression(parent.parent);
+  if (ts.isCallExpression(parent)) return ts.isIdentifier(parent.expression) && ['String', 'Boolean'].includes(parent.expression.text);
+  return ts.isBinaryExpression(parent) && ([K.PlusToken, K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken,
+    K.ExclamationEqualsToken].includes(parent.operatorToken.kind)
+    || parent.left === node && [K.AmpersandAmpersandToken, K.BarBarToken, K.QuestionQuestionToken].includes(parent.operatorToken.kind));
+}
+
 export function createDynamic(ctx) {
   const { checker, fail } = ctx;
   const F = ts.TypeFlags;
@@ -74,12 +93,35 @@ export function createDynamic(ctx) {
     },
   });
 
+  // Plain data that holds itself through arrays and string indexes (`type Json = null | string |
+  // Json[] | { [key: string]: Json }`): no struct describes it, so its values are dynamic.
+  const holding = new Map();
+  function selfHolding(type) {
+    if (holding.has(type)) return holding.get(type);
+    const path = new Set();
+    const reaches = part => {
+      if (part === type && path.size) return true;
+      if (path.has(part) || path.size > 40) return false;
+      path.add(part);
+      if (part.isUnion()) return part.types.some(reaches);
+      if (!(part.flags & F.Object)) return false;
+      if (checker.isArrayType(part)) return reaches(checker.getTypeArguments(part)[0]);
+      if (checker.isTupleType(part) || checker.getPropertiesOfType(part).length || part.getCallSignatures().length
+          || part.getConstructSignatures().length) return false;
+      return checker.getIndexInfosOfType(part).some(index => reaches(index.type));
+    };
+    const found = (type.isUnion() || Boolean(type.flags & F.Object)) && reaches(type);
+    holding.set(type, found);
+    return found;
+  }
+
   // Whether a checked type is dynamic: `unknown`, `object`, an object type that is only a string
   // (or number) index of dynamic values, an array of dynamic values, or a union with such a
   // member (a dynamic value holds `undefined`, `null` and primitives itself).
   function isDynamic(type, depth = 0) {
     if (!type || depth > 8) return false;
     if (type.flags & (F.Unknown | F.NonPrimitive)) return true;
+    if (selfHolding(type)) return true;
     if (type.isUnion()) {
       return type.types.some(part => !(part.flags & (F.Undefined | F.Null | F.Void)) && isDynamic(part, depth + 1));
     }
@@ -1148,7 +1190,7 @@ export function createDynamic(ctx) {
       ] }];
   }
 
-  return { boxable, viewable: target => target !== DYN && !unboxable(target) && !/^fn</u.test(target), snapshot, anyArray, compoundAssign, checkedReceiver, elements, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
+  return { boxable, viewable: target => target !== DYN && !unboxable(target) && !/^fn</u.test(target), snapshot, anyArray, compoundAssign, checkedReceiver, elements, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), markMissing: symbol => missing.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
     dataReason, calleeText,
     fromOptional: ir => dyn('fromoptional', [ir]), truthy: value => ({ type: 'bool', ir: dyn('truthy', [value.ir]) }),
     text: value => dyn('text', [value.ir]), parse: (text, reviver) => ({ type: DYN, ir: dyn('parse', reviver ? [text.ir, reviver] : [text.ir]) }) };

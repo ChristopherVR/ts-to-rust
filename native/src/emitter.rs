@@ -1860,7 +1860,13 @@ impl<'m> Emitter<'m> {
                                     "let {emitted}: {} = {emitted}.unwrap_or_default();",
                                     parameter.ty
                                 )
-                            } else if matches!(default, Expr::Literal { .. }) || number {
+                            } else if matches!(default, Expr::Literal { .. })
+                                || number
+                                || matches!(
+                                    value.as_str(),
+                                    "f64::INFINITY" | "f64::NEG_INFINITY" | "f64::NAN"
+                                )
+                            {
                                 format!(
                                     "let {emitted}: {} = {emitted}.unwrap_or({value});",
                                     parameter.ty
@@ -10286,8 +10292,14 @@ impl<'m> Emitter<'m> {
                         .iter()
                         .map(|value| format!("{value},"))
                         .collect::<String>();
+                    // (Matched together, so the temporaries an argument borrows live through the call.)
+                    let bound = if args.is_empty() {
+                        "_"
+                    } else {
+                        inputs.as_str()
+                    };
                     format!(
-                        "{{ let {inputs} = ({tuple}); match {held} {{ ::core::option::Option::Some({handler}) => ({handler}.0)({names}), ::core::option::Option::None => ::core::result::Result::Err(self::__tsr_error::Error::new(\"TypeError\", {message:?}.encode_utf16().collect())) }} }}"
+                        "match ({held}, ({tuple})) {{ (::core::option::Option::Some({handler}), {bound}) => ({handler}.0)({names}), (::core::option::Option::None, _) => ::core::result::Result::Err(self::__tsr_error::Error::new(\"TypeError\", {message:?}.encode_utf16().collect())) }}"
                     )
                 } else {
                     format!("({held}.0)({})", args.join(", "))

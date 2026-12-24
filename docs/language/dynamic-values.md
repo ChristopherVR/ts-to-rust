@@ -176,7 +176,7 @@ Converting circular structure to JSON
     --- property 'z' closes the circle
 ```
 
-A replacer works on dynamic values (a static value becomes one first, as above). A function `(key, value) => ...` receives each key (`""` for the root) and value before serialization. Its return value replaces the original. Returning `undefined` skips a property and makes the whole result `undefined` at the root. An array of strings and numbers lists the properties objects write, in its order. A space works with either.
+A replacer works on dynamic values (a static value becomes one first, as above). One that only rewrites bigints (``(key, value) => typeof value === 'bigint' ? `${value}n` : value``, with fixed text around the digits, `value.toString()`, `String(value)` or `Number(value)`) works on the static value, whose fields can be bigints. A function `(key, value) => ...` receives each key (`""` for the root) and value before serialization. Its return value replaces the original. Returning `undefined` skips a property and makes the whole result `undefined` at the root. An array of strings and numbers lists the properties objects write, in its order. A space works with either.
 
 ## Fails at conversion or panics
 

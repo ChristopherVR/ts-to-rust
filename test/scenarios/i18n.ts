@@ -1,0 +1,6 @@
+const en = { greeting: 'Hello, {name}!', items: { one: '{count} item', other: '{count} items' }, nav: { home: 'Home', about: 'About' } };
+type Messages = typeof en; const de: Messages = { greeting: 'Hallo, {name}!', items: { one: '{count} Artikel', other: '{count} Artikel' }, nav: { home: 'Start', about: 'Über' } };
+type Leaves<T, P extends string = ''> = { [K in keyof T & string]: T[K] extends string ? `${P}${K}` : Leaves<T[K], `${P}${K}.`> }[keyof T & string];
+type Key = Leaves<Messages>; const catalogs: Record<string, Messages> = { en, de };
+class I18n { constructor(private locale: string) {} t(key: Key | 'items', params: Record<string, string | number> = {}): string { const cat = catalogs[this.locale] ?? en; let node: unknown = cat; for (const part of key.split('.')) node = (node as Record<string, unknown>)[part]; if (typeof node === 'object') node = (node as Record<string, string>)[new Intl.PluralRules('en').select(Number(params['count']))]; return String(node).replace(/\{(\w+)\}/g, (_, k: string) => String(params[k] ?? `{${k}}`)); } }
+export function main(): string { return ['en', 'de', 'fr'].map(l => { const i = new I18n(l); return [i.t('greeting', { name: 'Ann' }), i.t('items', { count: 1 }), i.t('items', { count: 3 }), i.t('nav.about')].join('; '); }).join('\n'); }

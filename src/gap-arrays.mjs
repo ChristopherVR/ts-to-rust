@@ -550,7 +550,7 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
     if (!ts.isCallExpression(node)) return false;
     const callee = strip(node.expression);
     if (ts.isPropertyAccessExpression(callee) && ['sort', 'reverse', 'fill'].includes(callee.name.text) && types.gapped(typeAt(callee.expression))) return fresh(callee.expression);
-    if (ts.isIdentifier(callee)) return /^__tsr(Slice|Splice|Mark|Sorted|Widen|Concat|Reversed|With\d|WithG|Values|Dense)/u.test(callee.text);
+    if (ts.isIdentifier(callee)) return /^__tsr(Made|Slice|Splice|Mark|Sorted|Widen|Concat|Reversed|With\d|WithG|Values|Dense)/u.test(callee.text);
     return ts.isPropertyAccessExpression(callee) && Boolean(types.gapped(typeAt(node)))
       && ['slice', 'map', 'concat', 'filter', 'toSorted', 'toReversed', 'from', 'splice', 'with', 'toSpliced'].includes(callee.name.text);
   }
@@ -561,7 +561,7 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
     if (ts.isArrayLiteralExpression(node)) return !node.elements.some(ts.isOmittedExpression);
     if (!ts.isCallExpression(node)) return false;
     const callee = strip(node.expression);
-    if (ts.isIdentifier(callee)) return /^__tsrMark/u.test(callee.text) || /^__tsr(Slice|Sorted|SortOf)/u.test(callee.text) && solid(node.arguments[0]);
+    if (ts.isIdentifier(callee)) return /^__tsrMark/u.test(callee.text) || /^__tsr(Made|Slice|Sorted|SortOf)/u.test(callee.text) && solid(node.arguments[0]);
     return ts.isPropertyAccessExpression(callee) && (callee.name.text === 'from' && libraryName(callee.expression, 'Array')
       || ['slice', 'map', 'filter', 'sort', 'toSorted'].includes(callee.name.text) && types.members(typeAt(callee.expression)).every(types.isArray) && solid(callee.expression));
   }
@@ -597,6 +597,11 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
         return;
       }
       if (!ts.isExpressionNode(node) || ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isSpreadElement(node)) return;
+      // `new Array(n)` where an array that may have gaps goes: all gaps. (`new Array(n).fill(0)` has none.)
+      if (makes(node) && libraryName(node.expression, 'Array') && node.arguments?.length === 1 && typeAt(node.arguments[0]).flags & F.NumberLike
+          && !ts.isPropertyAccessExpression(ts.walkUpParenthesizedExpressions(node.parent)) && pure(node.arguments[0]) && types.gapped(checker.getContextualType(node) ?? typeAt(node))) {
+        return replace(node, generic('__tsrMade', node, node.arguments[0].getText()));
+      }
       const type = typeAt(node);
       const element = types.gapped(type);
       if (ts.isCallExpression(node)) {

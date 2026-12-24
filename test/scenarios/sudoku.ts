@@ -1,0 +1,5 @@
+type Board = number[][];
+const range = (n: number, from = 0) => Array.from({ length: n }, (_, i) => i + from);
+function candidates(b: Board, r: number, c: number): Set<number> { const s = new Set(range(9, 1)); for (const i of range(9)) { s.delete(b[r]![i]!); s.delete(b[i]![c]!); s.delete(b[3 * Math.floor(r / 3) + Math.floor(i / 3)]![3 * Math.floor(c / 3) + i % 3]!); } return s; }
+function solve(b: Board): Board | null { let best: { r: number; c: number; opts: Set<number> } | undefined; for (const r of range(9)) for (const c of range(9)) if (b[r]![c] === 0) { const opts = candidates(b, r, c); if (!best || opts.size < best.opts.size) best = { r, c, opts }; } if (!best) return b; for (const v of best.opts) { const copy = b.map(row => [...row]); copy[best.r]![best.c] = v; const s = solve(copy); if (s) return s; } return null; }
+export function main(): string { const b = '530070000600195000098000060800060003400803001700020006060000280000419005000080079'.match(/.{9}/g)!.map(l => l.split('').map(Number)); return solve(b)?.map(r => r.join('')).join('\n') ?? 'none'; }

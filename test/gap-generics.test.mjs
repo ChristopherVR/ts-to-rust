@@ -1,7 +1,7 @@
 // Generic functions and classes whose arrays are written at any index (src/gap-arrays.mjs), and
 // programs mixing such arrays with accessor literals, tuples and cast actions.
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 test('generic functions and classes leave gaps', t => compareStrings(t, `
 function put<T>(xs: T[], i: number, v: T): void { xs[i] = v; }
@@ -265,9 +265,18 @@ export function run(): string { const acts = [{ type: 'add', v: 1 }, { type: 'su
 `, ['run']));
 
 
-test('generic code given a type that may be undefined stays refused', t => rejects(t, [
-  ['a function', 'function put<T>(xs: T[], i: number, v: T): void { xs[i] = v; }\nexport function f(i: number): number { const s: (number | undefined)[] = []; put(s, i, undefined); return s.length; }',
-    /an element write whose index/u],
-  ['a class', 'class Sparse<T> { items: T[] = []; put(i: number, v: T): void { this.items[i] = v; } }\nexport function f(i: number): number { const s = new Sparse<number | undefined>(); s.put(i, 1); return s.items.length; }',
-    /an element write whose index/u],
-]));
+// Such arrays stay dense: a write inside the array or at its end is exact, and any other stops the program.
+test('generic code given a type that may be undefined writes inside its arrays', t => compareStrings(t, `
+function put<T>(xs: T[], i: number, v: T): void { xs[i] = v; }
+class Sparse<T> { items: T[] = []; put(i: number, v: T): void { this.items[i] = v; } }
+export function run(): string {
+  const xs: (number | undefined)[] = [];
+  put(xs, 0, undefined); put(xs, 1, 2); put(xs, 0, 1); put(xs, 2, undefined);
+  const s = new Sparse<number | undefined>();
+  s.put(0, 1); s.put(1, undefined);
+  let seen = 0;
+  xs.forEach(() => { seen++; }); s.items.forEach(() => { seen++; });
+  return JSON.stringify([xs, s.items]) + seen;
+}
+`, ['run']));
+

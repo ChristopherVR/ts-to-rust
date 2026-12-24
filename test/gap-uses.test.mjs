@@ -363,10 +363,8 @@ export function run(): string {
 `, ['run']));
 
 
-const REFUSED = /an element write whose index|a write at an index that may be past the end|a length change that may grow/u;
 const BOARD = 'interface B { v: number[] }\nfunction put(b: B, i: number): void { b.v[i] = i; }\n';
 test('uses that are not written out stay refused', t => rejects(t, [
-  ['a dynamic value', BOARD + 'export function f(i: number): unknown { const b: B = { v: [] }; put(b, i); const held: unknown = b.v; return held; }', REFUSED],
-  ['spread arguments of concat', BOARD + 'export function f(i: number): number { const b: B = { v: [] }; put(b, i); return b.v.concat(...[[1], [2]]).length; }', REFUSED],
-  ['a default that runs code in a parameter pattern', BOARD + 'let n = 0;\nconst next = (): number => ++n;\nfunction g({ v: [a, b = next()] }: B): number { return a! + b; }\nexport function f(i: number): number { const b: B = { v: [] }; put(b, i); return g(b); }', REFUSED],
+  ['a dynamic value', BOARD + 'export function f(i: number): unknown { const b: B = { v: [] }; put(b, i); const held: unknown = b.v; return held; }', /cannot become a dynamically typed value/u],
+  ['spread arguments of concat', BOARD + 'export function f(i: number): number { const b: B = { v: [] }; put(b, i); return b.v.concat(...[[1], [2]]).length; }', /concat of spread arguments is unsupported/u],
 ]));

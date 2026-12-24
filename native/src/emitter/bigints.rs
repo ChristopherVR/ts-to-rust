@@ -53,7 +53,13 @@ impl Emitter<'_> {
         {
             // A borrowed local (a callback's element) is a reference already.
             let borrowed = matches!(value, Expr::Variable { name } if scope.get(name).is_some_and(|local| local.borrowed));
-            return Ok(if borrowed { place } else { format!("&{place}") });
+            // So is the value of an optional one read in place.
+            let read = place.contains(".as_ref().expect(") && place.ends_with("\")");
+            return Ok(if borrowed || read {
+                place
+            } else {
+                format!("&{place}")
+            });
         }
         let rendered = self
             .render_expression(value, scope, true)?

@@ -5,6 +5,27 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Forty programs written the way applications are (`test/scenarios`: stores, routers, parsers, a
+  cron scheduler, a state machine, an event log, ...) are converted and compared with Node.js. Those
+  still refused are listed in the limitations. Made to work for them:
+  - Generic functions and classes over literal keys (`Record<K, V>`, `Partial<T>`,
+    `keyof T & string`, `T[keyof T]`) are written out for the types they are used with.
+  - Recursive discriminated unions, variants giving one field different types, narrower unions, and
+    recursive JSON-like types.
+  - Classes implementing an interface's data properties with getters or fields.
+  - `reduce` and `reduceRight` without an initial value.
+  - `JSON.stringify` with a replacer that writes bigints as text or numbers, and its result used
+    where a string is needed.
+  - `for...of`, spreads, `Array.from` and `Promise.race` over `set ?? []` and other iterables,
+    `const [a, ...rest] = iterable`, patterns in loops over `map.values()`, `x as [A, B]` taken apart.
+  - `replace` callbacks with untyped, optional or defaulted parameters; parameter defaults that may
+    be `undefined`; `Date.now` as a default or an argument; calls of `(await f)()` and `(a ?? b)()`.
+  - Promises of functions (`Promise<() => void>`), and `declare` fields that only carry a type.
+  - `Object.entries` of objects with optional properties, and of string dictionaries whose arrays
+    are shared.
+- Changed: a program with an element write that is not shown to be in bounds, whose arrays cannot
+  hold holes, is no longer refused. The write is tested as it runs: it is exact inside the array and
+  at its end, and stops the program where it would leave a hole.
 - Everyday forms that failed at conversion work: `sort`, `reverse` and `fill` on an array field
   (`this.items.sort(compare)`), `return (cache[key] = value)` on a dictionary, `JSON.stringify` and
   `Object.keys` of objects made with `{ ...item, ...patch }`, `Object.entries` and `Object.values` of

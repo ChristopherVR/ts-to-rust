@@ -1,0 +1,8 @@
+type Task = { id: number; name: string; priority: 'low' | 'normal' | 'high'; deps: number[]; run: () => Promise<string> };
+const weight: Record<Task['priority'], number> = { low: 0, normal: 1, high: 2 };
+class Scheduler { private tasks = new Map<number, Task>(); private nextId = 1; readonly log: string[] = [];
+  add(name: string, run: () => Promise<string>, opts: Partial<Pick<Task, 'priority' | 'deps'>> = {}): number { const id = this.nextId++; this.tasks.set(id, { id, name, run, priority: 'normal', deps: [], ...opts }); return id; }
+  async start(concurrency: number): Promise<Map<number, string>> { const done = new Map<number, string>(); const running = new Map<number, Promise<void>>();
+    const ready = () => [...this.tasks.values()].filter(t => !done.has(t.id) && !running.has(t.id) && t.deps.every(d => done.has(d))).sort((a, b) => weight[b.priority] - weight[a.priority] || a.id - b.id);
+    while (done.size < this.tasks.size) { for (const t of ready().slice(0, concurrency - running.size)) { this.log.push(`start ${t.name}`); running.set(t.id, t.run().then(r => { done.set(t.id, r); this.log.push(`done ${t.name}`); }).finally(() => { running.delete(t.id); })); } if (!running.size) throw new Error('deadlock'); await Promise.race(running.values()); } return done; } }
+export async function main(): Promise<string> { const s = new Scheduler(); const work = (ms: number, r: string) => () => new Promise<string>(res => setTimeout(() => res(r), ms)); const a = s.add('a', work(5, 'A')); const b = s.add('b', work(20, 'B'), { priority: 'high' }); s.add('c', work(5, 'C'), { deps: [a, b] }); s.add('d', work(5, 'D'), { priority: 'low' }); const r = await s.start(2); return s.log.join('\n') + '\n' + [...r].map(x => x.join(':')).join(); }

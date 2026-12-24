@@ -575,8 +575,10 @@ impl Emitter<'_> {
                 let mut entries = args.iter();
                 while let Some(key) = entries.next() {
                     if let Some(source) = Self::dyn_spread(key)? {
+                        let borrowed = matches!(source, Expr::Variable { name } if scope.get(name).is_some_and(|local| local.borrowed));
                         let source = self.dyn_receiver(source, scope)?;
-                        body.push_str(&format!("__tsr_obj.spread(&{source}); "));
+                        let lend = if borrowed { "" } else { "&" };
+                        body.push_str(&format!("__tsr_obj.spread({lend}{source}); "));
                         continue;
                     }
                     let Some(item) = entries.next() else {

@@ -64,11 +64,13 @@ test('replace with a function matches JavaScript', async t => {
   await compareStrings(t, SOURCE, ['run']);
 });
 
+// A group that takes no part is `undefined` whatever its parameter's type says.
+test('captures typed string that take no part match JavaScript', t => compareStrings(t, `
+export function run(): string { return 'xaxb'.replace(/(a)|b/g, (m: string, g: string) => g) + 'b'.replace(/(a)|b/g, (m: string, g: string) => g + '!') + 'b'.replace(/(a)|b/, (m: string, g: string) => g ? 'y' : 'n'); }
+`, ['run']));
+
 test('replace with a function fails closed', async t => {
   await rejects(t, [
-    ['a capture that may not take part typed string',
-      'export function f(s: string): string { return s.replace(/(a)|b/g, (m: string, g: string) => g); }',
-      /may not take part/u],
     ['named groups argument',
       'export function f(s: string): string { return s.replace(/a/g, (m: string, at: number, all: string, groups: unknown) => m); }',
       /replacement function|unsupported/u],

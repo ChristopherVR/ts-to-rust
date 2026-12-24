@@ -1,7 +1,7 @@
 // Element writes at an index not shown to be an array index (src/index-writes.mjs): appends,
 // holes, negative, fractional and NaN indexes, compared with Node.
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const SETTERS = `
 class Inventory {
@@ -304,14 +304,6 @@ function drop(k: number): string {
 }
 export function headers(): string { return drop(1) + ' ' + drop(2) + ' ' + drop(4); }
 `, ['gaps', 'headers']));
-
-test('an array another name holds is not written at any index', t => rejects(t, [
-  ['a local naming another local', `export function f(i: number): string { const a: (number | undefined)[] = [1]; const b = a; b[i] = 5; return String(a[i]); }`, /may be past the end|holes/u],
-  ['a local naming a field', `class B { items: (number | undefined)[] = [1, 2]; put(i: number): void { const xs = this.items; xs[i] = 5; } get(i: number): string { return String(this.items[i]); } }
-export function f(i: number): string { const b = new B(); b.put(i); return b.get(i); }`, /may be past the end|holes/u],
-  ['a local given what a call returns', `const D: (number | undefined)[] = [1, 2]; function d(): (number | undefined)[] { return D; }
-export function f(i: number): string { const b = d(); b[i] = 5; return String(d()[i]); }`, /may be past the end|holes/u],
-]));
 
 // Arrays something else sees, or whose bounds the program changes, written past their end.
 const SEEN = `

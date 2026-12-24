@@ -1,0 +1,5 @@
+interface TreeNode<K, V> { key: K; value: V; left?: TreeNode<K, V> | undefined; right?: TreeNode<K, V> | undefined }
+class SM<K, V> { private root?: TreeNode<K, V> | undefined; constructor(private readonly cmp: (a: K, b: K) => number) {}
+  set(key: K, value: V): void { const node: TreeNode<K, V> = { key, value }; if (!this.root) { this.root = node; return; } let cur = this.root; for (;;) { const c = this.cmp(key, cur.key); if (c === 0) { cur.value = value; return; } if (c < 0) { if (!cur.left) { cur.left = node; break; } cur = cur.left; } else { if (!cur.right) { cur.right = node; break; } cur = cur.right; } } }
+  get(key: K): V | undefined { let cur = this.root; while (cur) { const c = this.cmp(key, cur.key); if (c === 0) return cur.value; cur = c < 0 ? cur.left : cur.right; } return undefined; } }
+export function main(): string { const m = new SM<string, number>((a, b) => a < b ? -1 : a > b ? 1 : 0); for (const w of 'the quick brown the'.split(' ')) m.set(w, (m.get(w) ?? 0) + 1); return String(m.get('the')) + m.get('zz'); }

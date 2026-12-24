@@ -241,7 +241,7 @@ impl NodeListTsrObject {
 impl self::__tsr_object::Object for NodeListTsrObject {
     const CYCLIC: bool = true;
 
-    #[allow(clippy::single_match)]
+    #[allow(clippy::single_match, clippy::collapsible_match, clippy::collapsible_if)]
     fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {
         match self {
             Self::NodeList { tsr_index: __tsr_f0, .. } => {
@@ -328,7 +328,7 @@ impl NamedNodeMapTsrObject {
 impl self::__tsr_object::Object for NamedNodeMapTsrObject {
     const CYCLIC: bool = true;
 
-    #[allow(clippy::single_match)]
+    #[allow(clippy::single_match, clippy::collapsible_match, clippy::collapsible_if)]
     fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {
         match self {
             Self::NamedNodeMap { tsr_index: __tsr_f0, ns_index: __tsr_f1, no_ns_index: __tsr_f2, owner_element: __tsr_f3, .. } => {
@@ -1255,7 +1255,7 @@ impl NodeTsrObject {
 impl self::__tsr_object::Object for NodeTsrObject {
     const CYCLIC: bool = true;
 
-    #[allow(clippy::single_match)]
+    #[allow(clippy::single_match, clippy::collapsible_match, clippy::collapsible_if)]
     fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {
         match self {
             Self::Node { attributes: __tsr_f3, document_element: __tsr_f11, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
@@ -1742,7 +1742,7 @@ impl SharedDict1TsrObject {
 impl self::__tsr_object::Object for SharedDict1TsrObject {
     const CYCLIC: bool = true;
 
-    #[allow(clippy::single_match)]
+    #[allow(clippy::single_match, clippy::collapsible_match, clippy::collapsible_if)]
     fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {
         match self {
             Self::SharedDict1 { items: __tsr_f0, .. } => {
@@ -2585,7 +2585,7 @@ fn __tsr_m2_u_insert_before(parent: &Node, node: &Node, child: ::core::option::O
     __tsr_m2_assert_pre_insertion_validity1to5(parent, node, child.clone())?;
     if parent.with(|o| (*o.ref_node_type() == ::core::option::Option::Some(NODE_DOCUMENT_NODE)) && ::core::matches!(o, NodeTsrObject::Document { .. })) {
         if (_in_document_assertion.clone()).is_some() {
-            { let __tsr_callee = _in_document_assertion.clone(); { let __tsr_inputs = (parent,node,::core::option::Option::Some(child.clone()),); match __tsr_callee { ::core::option::Option::Some(__tsr_handler) => (__tsr_handler.0)(__tsr_inputs.0, __tsr_inputs.1, __tsr_inputs.2), ::core::option::Option::None => ::core::result::Result::Err(self::__tsr_error::Error::new("TypeError", "(_inDocumentAssertion || assertPreInsertionValidityInDocument) is not a function".encode_utf16().collect())) } }? };
+            { let __tsr_callee = _in_document_assertion.clone(); match (__tsr_callee, (parent,node,::core::option::Option::Some(child.clone()),)) { (::core::option::Option::Some(__tsr_handler), __tsr_inputs) => (__tsr_handler.0)(__tsr_inputs.0, __tsr_inputs.1, __tsr_inputs.2), (::core::option::Option::None, _) => ::core::result::Result::Err(self::__tsr_error::Error::new("TypeError", "(_inDocumentAssertion || assertPreInsertionValidityInDocument) is not a function".encode_utf16().collect())) }? };
         } else {
             __tsr_m2_assert_pre_insertion_validity_in_document(parent, node, ::core::option::Option::Some(child.clone()))?;
         }

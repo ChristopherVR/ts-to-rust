@@ -117,24 +117,6 @@ export function tested(): string {
 
 test('writes after tested reads match Node', t => compareStrings(t, TESTED, ['tested', 'grid']));
 
-const DENSE = 'class C { items: number[] = [1, 2, 3]; ';
-const PAST_END = /an element write whose index may be past the end|a write past the end of an array|a field that may have holes/u;
-
-test('writes an assertion does not prove fail', t => rejects(t, [
-  ['two past the read', DENSE + 'f(i: number): void { const x = this.items[i]!; this.items[i + 2] = x; } }', PAST_END],
-  ['before the read', DENSE + 'f(i: number): void { const x = this.items[i]!; this.items[i - 1] = x; } }', PAST_END],
-  ['the index changed', DENSE + 'f(i: number): void { const x = this.items[i]!; i = i + 5; this.items[i] = x; } }', PAST_END],
-  ['the array shortened', DENSE + 'f(i: number): void { const x = this.items[i]!; this.items.pop(); this.items[i] = x; } }', PAST_END],
-  ['a read in one branch', DENSE + 'f(i: number, on: boolean): void { let x = 0; if (on) x = this.items[i]!; this.items[i] = x; } }', PAST_END],
-  ['a read after a short circuit', DENSE + 'f(i: number, on: boolean): void { const x = on && this.items[i]! > 0; this.items[i] = x ? 1 : 0; } }', PAST_END],
-  ['a read without an assertion', DENSE + 'f(i: number): void { const x = this.items[i] ?? 0; this.items[i] = x; } }', PAST_END],
-  ['a read in a try block', DENSE + 'f(i: number): void { let x = 0; try { x = this.items[i]! - 1; } catch {} this.items[i] = x; } }', PAST_END],
-  ['a test that it may be undefined', DENSE + 'f(i: number): void { if (this.items[i] === undefined) { this.items[i] = 1; } } }', PAST_END],
-  ['a test against null only', DENSE + 'f(i: number): void { if (this.items[i] !== null) { this.items[i] = 1; } } }', PAST_END],
-  ['a test of another index', DENSE + 'f(i: number, j: number): void { if (this.items[j] !== undefined) { this.items[i] = 1; } } }', PAST_END],
-  ['a read of another array', DENSE + 'other: number[] = [1]; f(i: number): void { const x = this.other[i]!; this.items[i] = x; } }', PAST_END],
-]));
-
 // Writes of field array elements of any element type, with values that run code where the
 // program never gives the field another array.
 const FIELDS = `

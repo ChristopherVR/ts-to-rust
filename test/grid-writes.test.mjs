@@ -47,10 +47,9 @@ export function table(): string {
 test('writes into rows of a fixed length match Node', t => compareStrings(t, GRIDS, ['filled', 'pushed', 'board', 'table']));
 
 const MADE = 'export function f(c: number): number { const g = Array.from({ length: 2 }, () => [0, 0]); ';
-const PAST_END = /an element write whose index may be past the end|an array that may have holes/u;
 
 test('writes into rows that may be shorter still fail', t => rejects(t, [
-  ['a row method hands the row to its callback', MADE + 'g[0]!.forEach((v, i, row) => { row.pop(); }); g[0]![1] = 1; return g.length; }', PAST_END],
+  ['a row method hands the row to its callback', MADE + 'g[0]!.forEach((v, i, row) => { row.pop(); }); g[0]![1] = 1; return g.length; }', /only when a const local names it/u],
 ]));
 
 // Rows shortened, replaced or handed out before a write that lands past their end.

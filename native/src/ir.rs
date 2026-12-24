@@ -243,6 +243,13 @@ pub(crate) enum JsonShape {
     Text,
     /// A `Date`: its ISO string, or `null` for an invalid date (`toJSON`).
     Date,
+    /// A bigint, as the replacer writes it: its digits with text around them as a string, or
+    /// `Number(value)`.
+    Bigint {
+        before: Vec<u16>,
+        after: Vec<u16>,
+        number: bool,
+    },
     /// A union of primitives, and possibly a module namespace: `namespace` names the generated
     /// function that writes a namespace's JSON from its module's number. A union holding
     /// objects has each member's own shape in `members`, in the union type's order.

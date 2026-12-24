@@ -25,7 +25,33 @@ export function createArrayConcat(ctx) {
   function quiet(node) {
     node = stripParens(node);
     if (ts.isArrayLiteralExpression(node)) return node.elements.every(item => quiet(ts.isSpreadElement(item) ? item.expression : item));
+    // `String(pure)`, `names.join(', ')` and `JSON.stringify(data)` run no code of the program.
+    if (ts.isCallExpression(node) && !node.questionDotToken && node.arguments.every(quiet)) {
+      const callee = node.expression;
+      const type = at => checker.getTypeAtLocation(at);
+      if (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken) {
+        if (callee.name.text === 'join') return isPure(callee.expression) && checker.isArrayType(type(callee.expression)) && plain(type(callee.expression));
+        return callee.getText() === 'JSON.stringify' && node.arguments.length === 1 && plain(type(node.arguments[0]));
+      }
+      return ts.isIdentifier(callee) && callee.text === 'String' && node.arguments.length === 1 && !(type(node.arguments[0]).flags & ts.TypeFlags.Object)
+        && plain(type(node.arguments[0]));
+    }
     return isPure(node);
+  }
+
+  // Whether a value of `type` is data alone: strings, numbers, booleans, and arrays and objects of
+  // the program's interfaces holding those, without a function or an accessor among them.
+  function plain(type, seen = new Set()) {
+    if (seen.has(type)) return true;
+    seen.add(type);
+    const F = ts.TypeFlags;
+    if (type.flags & (F.StringLike | F.NumberLike | F.BooleanLike | F.Undefined | F.Null)) return true;
+    if (type.isUnion()) return type.types.every(part => plain(part, seen));
+    if (checker.isArrayType(type) || checker.isTupleType(type)) return checker.getTypeArguments(type).every(part => plain(part, seen));
+    return Boolean(type.flags & F.Object) && !type.getCallSignatures().length && !(type.symbol?.flags & ts.SymbolFlags.Class)
+      && !checker.getIndexInfosOfType(type).length
+      && checker.getPropertiesOfType(type).every(property => !(property.flags & (ts.SymbolFlags.Accessor | ts.SymbolFlags.Method))
+        && plain(checker.getTypeOfSymbol(property), seen));
   }
 
   // Whether running `later` may change the array `node` names: it names the same variable, or

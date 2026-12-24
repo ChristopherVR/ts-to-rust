@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 // Match results: optional chains, computed indexes, named groups objects (also as the
 // replacement function's last argument), match.indices with the d flag, global matches of
@@ -82,12 +82,9 @@ export function chained(): string {
 }
 `, ['kept', 'chained']));
 
-test('assignments of function locals kept as values fail at conversion', t => {
-  rejects(t, [
-    ['a function local', 'export function f(): number { let g = (x: number) => x; const h = (x: number) => x + 1; return (g = h)(1); }',
-      /function/u],
-  ]);
-});
+test('an assignment of a function local called at once matches JavaScript', t => compareStrings(t, `
+export function run(): string { let g = (x: number) => x; const h = (x: number) => x + 1; return String((g = h)(1) + g(5)); }
+`, ['run']));
 
 // The v flag needs ES2024 (TypeScript rejects it for older targets).
 const ES2024 = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,

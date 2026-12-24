@@ -69,6 +69,14 @@ export function createHoles(ctx) {
   const { checker, fail, stripParens, elementOf, definedOf, nullishOf, optionalOf, arrayOf } = ctx;
   // Which element writes stay inside their array or at its end.
   const bounds = createBounds({ checker, isLibrary: ctx.isLibrary, sourceFiles: ctx.sourceFiles });
+  // Whether an element write is shown to land inside the array or at its end; or, in a program that
+  // no form of arrays with holes can hold (`ctx.testedWrites`), is left to the test the compiled
+  // write makes, which stops the program where it does not.
+  const within = access => {
+    if (bounds.within(access)) return true;
+    ctx.unproven();
+    return ctx.testedWrites;
+  };
   // Per declaration: `undefined` (not holey) or { type, element, base, mutated, reason }.
   const decided = new Map();
   let tempId = 0;
@@ -181,7 +189,7 @@ export function createHoles(ctx) {
           else if (literalLength !== undefined && ts.isNumericLiteral(index) && Number(index.text) > literalLength) reason ??= 'a write past the end';
           // A write that may land past the end (src/array-bounds.mjs). (Packages compiled from
           // JavaScript keep their own forms.)
-          else if (!fromPackage(decl) && !bounds.within(parent)) reason ??= 'a write at an index that may be past the end';
+          else if (!fromPackage(decl) && !within(parent)) reason ??= 'a write at an index that may be past the end';
         }
       } else if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'length') {
         const access = outermost(parent);
@@ -609,7 +617,7 @@ export function createHoles(ctx) {
         const write = access.parent;
         if (ts.isDeleteExpression(write)) reason ??= 'delete of an element';
         else if ((ts.isBinaryExpression(write) && write.left === access && ts.isAssignmentOperator(write.operatorToken.kind) || isIncrement(write))
-            && (lengthPlus(parent.argumentExpression, site) || !bounds.within(parent) && !bounds.assertedElement(parent))) reason ??= 'a write at an index that may be past the end';
+            && (lengthPlus(parent.argumentExpression, site) || !within(parent) && !bounds.assertedElement(parent))) reason ??= 'a write at an index that may be past the end';
       } else if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'length') {
         const access = outermost(parent);
         const change = access.parent;
@@ -859,7 +867,7 @@ export function createHoles(ctx) {
       const above = outermost(parent).parent;
       if (ts.isDeleteExpression(above)) return true;
       return (ts.isBinaryExpression(above) && above.left === outermost(parent) && ts.isAssignmentOperator(above.operatorToken.kind) || isIncrement(above))
-        && (plusLength(parent.argumentExpression, symbol) || !fromPackage(use) && !bounds.within(parent));
+        && (plusLength(parent.argumentExpression, symbol) || !fromPackage(use) && !within(parent));
     }
     if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'length') {
       const access = outermost(parent);
@@ -968,7 +976,7 @@ export function createHoles(ctx) {
     let what;
     if (target && ts.isElementAccessExpression(target)) {
       // (`a[i]! += v` of an array that cannot hold holes: a missing element is a failed assertion.)
-      if (bounds.within(target) || bounds.selfAsserted(target)) return;
+      if (within(target) || bounds.selfAsserted(target)) return;
       array = target.expression;
       what = 'an element write whose index may be past the end of the array';
     } else if (target && ts.isPropertyAccessExpression(target) && target.name.text === 'length') {
@@ -982,7 +990,7 @@ export function createHoles(ctx) {
         part = stripParens(part);
         if (ts.isNonNullExpression(part)) part = stripParens(part.expression);
         if (ts.isElementAccessExpression(part)) {
-          if (!bounds.within(part) && denseArray(part.expression, node)) failBounds(part, part.expression, 'an element write whose index may be past the end of the array');
+          if (!within(part) && denseArray(part.expression, node)) failBounds(part, part.expression, 'an element write whose index may be past the end of the array');
         } else if (ts.isArrayLiteralExpression(part)) part.elements.forEach(scan);
         else if (ts.isSpreadElement(part)) scan(part.expression);
         else if (ts.isObjectLiteralExpression(part)) part.properties.forEach(property => ts.isPropertyAssignment(property) && scan(property.initializer));

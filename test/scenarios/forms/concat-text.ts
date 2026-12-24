@@ -1,0 +1,1 @@
+export function main(): string { const log: string[] = []; const add = () => { log.push('a'); }; add(); const o = { retries: 1, list: ['x', 'y'] }; return log.concat(o.list.join('>'), JSON.stringify(o), String(o.retries)).join('|'); }

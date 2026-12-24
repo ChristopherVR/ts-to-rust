@@ -232,7 +232,9 @@ export function createPromiseLowering(ctx) {
     // A promise that never fulfills (`Promise<never>`, from `Promise.reject`) holds no value.
     if (argument.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Never)) return 'promise<void>';
     // A promise keeps its fulfillment after the resolving call has returned.
-    const inner = ctx.ownedType(argument);
+    // (A function is held as an owned function value.)
+    const owned = ctx.ownedType(argument);
+    const inner = ctx.fnOf(owned) ? ctx.toFunc(owned) : owned;
     // A type parameter instantiated with `undefined` or `void` (`X<undefined>` of a generic class).
     if (inner === 'unit' || inner === 'void') return 'promise<void>';
     return inner && holdable(inner) ? `promise<${inner}>` : '';
@@ -240,6 +242,7 @@ export function createPromiseLowering(ctx) {
 
   // Whether a promise can hold a value of the compiler type.
   function holdable(inner) {
+    if (ctx.funcOf(inner)) return true;
     return !(['bytes', 'dataview', 'unit'].includes(inner) || ctx.hasFn(inner) || inner.startsWith('mut<')
       || inner.includes('promise<') || inner.includes('resolver<'));
   }

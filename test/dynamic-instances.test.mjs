@@ -156,8 +156,6 @@ export function f(): string { const x: unknown = new A(); return (x as any).go()
   ['a symbol-keyed field', `const key = Symbol('key');
 class A { [key] = 1; }
 export function f(): string { const x: unknown = new A(); return typeof x; }`, /symbol/u],
-  ['instanceof a generic class', `class A<T> { constructor(public v: T) {} }
-export function f(): string { const x: unknown = new A(1); return String(x instanceof A); }`, /instanceof/u],
 ]));
 
 test('array literals and arrays given where unknown goes match Node', t => compareStrings(t, `

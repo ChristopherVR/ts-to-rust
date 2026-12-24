@@ -367,6 +367,44 @@ impl Emitter<'_> {
                     "if let ::core::option::Option::Some(iso) = {var}.to_json() {{ self::{text}::json_quote(out, &iso); }} else {{ {NULL} }} "
                 ));
             }
+            JsonShape::Bigint {
+                before,
+                after,
+                number,
+            } => {
+                if ty != Scalar::bigint() {
+                    return invalid("JSON bigint shape over a non-bigint");
+                }
+                if *number {
+                    self.require_helpers(&["number_text"]);
+                    let int = self.int_module();
+                    code.push_str(&format!(
+                        "let {next} = self::__tsr_bigint::to_number({var}); if {next}.is_finite() {{ out.extend(self::{int}::number_text({next})); }} else {{ {NULL} }} "
+                    ));
+                } else {
+                    self.require_helpers(&["json_quote"]);
+                    let parts: Vec<String> = [
+                        (!before.is_empty()).then(|| format!("&{before:?}[..]")),
+                        Some(format!(
+                            "&self::__tsr_bigint::to_text({var}, 10.0)[..]"
+                        )),
+                        (!after.is_empty()).then(|| format!("&{after:?}[..]")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    let text_value = if parts.len() == 1 {
+                        parts[0]
+                            .trim_end_matches("[..]")
+                            .to_string()
+                    } else {
+                        format!("&[{}].concat()", parts.join(", "))
+                    };
+                    code.push_str(&format!(
+                        "self::{text}::json_quote(out, {text_value}); "
+                    ));
+                }
+            }
             JsonShape::Module { helper } => {
                 if ty != Scalar::F64 && !ty.is_module() {
                     return invalid("JSON namespace shape over a non-number");
