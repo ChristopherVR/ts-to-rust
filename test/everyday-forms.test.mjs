@@ -164,6 +164,11 @@ test('flat flattens arrays the program shares', t => programs(t, {
   `,
 }));
 
+test('flat takes elements that are only sometimes arrays', t => programs(t, {
+  flat_over_optional_rows: `export function run(): string { const a: (number[] | undefined)[] = [[1, 2], undefined]; return String(a.flat().length); }`,
+  flat_over_a_union: `export function run(): string { const a: (number | number[])[] = [1, [2, 3]]; return String(a.flat().length); }`,
+}));
+
 test('an awaited value and a promise are stored in an entry and given', t => compareAwaited(t, `
   class A { c: Record<string, number> = {}; async load(k: string): Promise<number> { await null; return k.length; } async get(k: string): Promise<number> { return this.c[k] ?? (this.c[k] = await this.load(k)); } }
   const p: Record<string, Promise<number>> = {}; const once = (k: string): Promise<number> => p[k] ?? (p[k] = new A().load(k));
@@ -176,7 +181,5 @@ export function run(): string { const x = new C(); const old = x.c; const v = x.
   ['a spread that brings a key the type leaves out', `interface U { a: number; b: number } interface X extends U { z: number }
 const up = (u: U, p: Partial<U>): U => ({ ...u, ...p });
 export function run(): string { const x: X = { z: 9, a: 5, b: 6 }; return JSON.stringify(up({ a: 1, b: 2 }, x)); }`, /property order/u],
-  ['flat over optional rows', `export function run(): string { const a: (number[] | undefined)[] = [[1, 2], undefined]; return String(a.flat().length); }`, /only sometimes arrays/u],
   ['flat over tuples', `export function run(): string { const a: [string, number][] = [['a', 1], ['b', 2]]; return String(a.flat().length); }`, /only sometimes arrays/u],
-  ['flat over a union', `export function run(): string { const a: (number | number[])[] = [1, [2, 3]]; return String(a.flat().length); }`, /only sometimes arrays/u],
 ]));

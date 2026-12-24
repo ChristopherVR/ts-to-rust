@@ -2024,7 +2024,9 @@ impl<'m> Emitter<'m> {
                         .split("::core::option::Option<::core::option::Option<self::__tsr_union::")
                         .skip(1)
                         .any(|union| {
-                            union.trim_start_matches(char::is_alphanumeric).starts_with('<')
+                            union
+                                .trim_start_matches(char::is_alphanumeric)
+                                .starts_with('<')
                         })
                 {
                     self.output
@@ -7638,9 +7640,10 @@ impl<'m> Emitter<'m> {
                 )
             }
             UnionOp::Text => {
-                if members.iter().any(|member| {
-                    member.union_object_element().is_some()
-                }) || members.last().is_some_and(|member| member.is_class())
+                if members
+                    .iter()
+                    .any(|member| member.union_object_element().is_some())
+                    || members.last().is_some_and(|member| member.is_class())
                     || members.contains(&Scalar::host(crate::types::Host::Buffer))
                     || members.contains(&Scalar::date())
                     || members.iter().any(|member| member.is_module())
