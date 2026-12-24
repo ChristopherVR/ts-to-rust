@@ -155,6 +155,31 @@ export function kept(): string {
 }`, ['kept']);
 });
 
+test('a thrown module record is the module object', async t => {
+  await compareStrings(t, `
+const data = { code: 7, msg: 'bad' };
+function fail(): void { throw data; }
+export function run(): string { try { fail(); return 'no'; } catch (e) { return JSON.stringify(e); } }`, ['run']);
+  await compareStrings(t, `
+const data = { codes: [7], msg: 'bad' };
+function fail(): void { throw { ...data }; }
+export function run(): string { try { fail(); return 'no'; } catch (e) { return JSON.stringify(e); } }`, ['run']);
+  await compareStrings(t, `
+const data = { codes: [7], msg: 'bad' };
+function fail(copy: boolean): void { if (copy) throw { ...data }; throw data; }
+function get(copy: boolean): unknown {
+  try { fail(copy); return null; } catch (e) {
+    (e as { codes: number[] }).codes.push(8);
+    (e as { msg: string }).msg += '!';
+    return e;
+  }
+}
+export function run(): string {
+  const x = get(true); const y = get(false);
+  return JSON.stringify([x, y, data]) + (x === data) + (y === data) + data.codes.length + data.msg.length;
+}`, ['run']);
+});
+
 test('a copy of a module record can be thrown', async t => {
   await compareStrings(t, `
 const data = { code: 7, msg: 'bad' };

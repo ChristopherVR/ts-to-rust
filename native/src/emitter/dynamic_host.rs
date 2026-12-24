@@ -416,7 +416,6 @@ impl Emitter<'_> {
             readable: Some(readable.to_string()),
             keys,
             property,
-            assign: Some(format!("{assign}::core::option::Option::Some(item)")),
             inherits: "false".to_owned(),
             text: text("[object Object]"),
             ..Parts::default()

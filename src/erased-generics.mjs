@@ -41,7 +41,8 @@ export function createErasedGenerics({ checker, erased, instantiate, isLibrary }
 
   // The generic interface or alias a type is an instance of.
   function genericOf(type) {
-    if (!type || !(type.flags & ts.TypeFlags.Object) || checker.isArrayType(type) || checker.isTupleType(type)) return undefined;
+    // (A mapped type has the properties its argument names.)
+    if (!type || !(type.flags & ts.TypeFlags.Object) || type.objectFlags & ts.ObjectFlags.Mapped || checker.isArrayType(type) || checker.isTupleType(type)) return undefined;
     if (type.aliasSymbol && type.aliasTypeArguments?.length && !isLibrary(type.aliasSymbol)) return type.aliasSymbol;
     return type.objectFlags & ts.ObjectFlags.Reference && type.target?.typeParameters?.length
       && type.symbol?.flags & ts.SymbolFlags.Interface && !(type.symbol.flags & ts.SymbolFlags.Class) && !isLibrary(type.symbol)
