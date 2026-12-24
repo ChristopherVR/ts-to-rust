@@ -1975,8 +1975,13 @@ impl<'m> Emitter<'m> {
                         .borrow_mut()
                         .insert_str(header + 1, "#[allow(clippy::unnecessary_unwrap)]\n");
                 }
-                // A method's copy for one key may only pass the key on to itself.
-                if name.contains("_tsrv") {
+                // A method's copy or instance for one key may only pass the key on to itself.
+                let recursive_instance = name.contains("_of_")
+                    && self.output.borrow()[header..]
+                        .matches(&format!("{name}("))
+                        .count()
+                        > 1;
+                if name.contains("_tsrv") || recursive_instance {
                     self.output
                         .borrow_mut()
                         .insert_str(header + 1, "#[allow(clippy::only_used_in_recursion)]\n");

@@ -13,6 +13,8 @@ export function claimsKeys(files, checker) {
     if (type.flags & (ts.TypeFlags.TypeParameter | ts.TypeFlags.Index | ts.TypeFlags.IndexedAccess)) {
       if (type.flags & ts.TypeFlags.Index) return true;
       const constraint = checker.getBaseConstraintOfType(type);
+      // (`N extends string` stands for the names an instance gives it.)
+      if (constraint?.flags & ts.TypeFlags.String) return true;
       return constraint !== type && names(constraint, seen);
     }
     if (type.isUnionOrIntersection()) return type.types.some(part => names(part, seen));

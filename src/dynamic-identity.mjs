@@ -63,6 +63,17 @@ export function tellsCopies(items, primitive) {
   return items.some(item => !seen.has(item) && seen.add(item) && visit(item, ownContainers(item)));
 }
 
+// Whether the lowered program reads one of the named properties of a dynamic value.
+export function readsKeys(items, names) {
+  const texts = new Set([...names].map(name => JSON.stringify(Array.from({ length: name.length }, (_, index) => name.charCodeAt(index)))));
+  let found = false;
+  JSON.stringify(items, (_, node) => {
+    if (node?.kind === 'dyn' && node.op === 'get' && texts.has(JSON.stringify(node.args[1]?.units))) found = true;
+    return found ? undefined : node;
+  });
+  return found;
+}
+
 export function createMadeHere({ checker, stripParens, holds, flat, currentFunction }) {
   // (`holds`: whether an expression's value holds records; `flat`: whether it is a record none of
   // whose fields does, so that a spread of it copies none.)
@@ -101,6 +112,7 @@ export function createMadeHere({ checker, stripParens, holds, flat, currentFunct
   // hold one of them.
   function made(node, seen) {
     node = stripParens(node);
+    if (ts.isPropertyAssignment(node)) return made(node.initializer, seen);
     if (ts.isSatisfiesExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node) || ts.isAwaitExpression(node)) {
       return made(node.expression, seen);
     }

@@ -163,6 +163,11 @@ export function createWidening(ctx) {
     const owned = ctx.toFunc(target);
     const served = implemented(value, owned, node, checked(owned, declared));
     if (served) return served;
+    if (ctx.recordOf(owned) || ctx.elementOf(owned) || ctx.dictOf(owned)) {
+      // (See src/held-types.mjs: the value may stay dynamic instead.)
+      if (ctx.holdAll) return undefined;
+      ctx.claimed();
+    }
     if (!claimable(owned, want)) {
       for (const type of want) ctx.identityRequests.want(type);
       return undefined;

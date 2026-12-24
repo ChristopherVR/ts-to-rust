@@ -65,12 +65,18 @@ export function main(): string { return String(f(8)(n => n * 2)); }
 `, ['main']);
 });
 
+test('an exported arrow with a rest parameter of a tuple type takes its elements', async t => {
+  await compareStrings(t, `
+export const f = (...ns: [number, string]): string => ns[1] + ns[0] + ns.length;
+export function main(): string { return f(3, 'n'); }
+`, ['main']);
+});
+
 test('unsupported async, generic and rest arrow shapes cannot replace existing output', async t => {
   for (const [source, error] of [
     ['export const f = async (ns: number[]): Promise<number> => { for await (const n of ns) ns.push(n); return 0; };',
       /reading a shared collection copies it, but the surrounding statement may change it in place/u],
     ['export const f = <T>(n: T): T => n;', /non-generic|at least one supported export/u],
-    ['export const f = (...ns: [number, string]): number => ns[0];', /a rest parameter must be an array/u],
     ['export const singular = 1 / 0;', /must produce a finite number/u],
   ]) {
     await t.test(source, child => {
