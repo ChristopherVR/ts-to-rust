@@ -41,6 +41,7 @@ These are known, documented differences. Each is either unobservable to a well-t
 | A value outside its type at the end of an exhaustive `switch` (a number no member of a [numeric enum](language/enums.md) has, a string a cast let in) | The function returns `undefined` | Panics, where every case returns, nothing follows the `switch` and the result cannot be `undefined`; elsewhere the value takes no case, as in Node.js | [Enums](language/enums.md) |
 | An element write that leaves a hole (`a[a.length + 3] = x`) or sets a plain property (`a[-1] = x`), of an array the program uses in a way that cannot hold them | The array has a hole or a property | The program stops with a panic at that write. Most arrays can hold them, and writes shown to be in bounds never stop | [Writes past the end](language/arrays.md#writes-past-the-end) |
 | An overload its implementation contradicts | The call goes on with the value the implementation returned | A call typed by an overload returning a member of the implementation's union panics on a value of another member | [Classes](language/classes.md) |
+| A cast or type predicate that names the wrong type (`animal as Dog` for a `Cat`, `name as keyof T` for no such key, `value as number` of an `unknown` string) | The program goes on with the object as it is | Reading through the claimed type stops the program: a method, accessor or field of another class, a key its type does not name, a dynamic value of another kind | [Classes](language/classes.md#casts-between-classes), [Dynamic values](language/dynamic-values.md#fails-at-conversion-or-panics) |
 | Trusted narrowing | A call may reset a narrowed field or variable, or an entry whose type includes `null`, and a use that needs the narrowed type continues with `undefined` | That use panics. Comparisons, tests, `typeof`, `??`, `?.` and string conversions of a reset field or variable see the stored value; a comparison of a reset record entry (`m['a'] === null`) still fails at conversion or goes by the narrowed type | [Classes](language/classes.md#narrowing-of-fields) |
 | Built-in RangeErrors uncaught in a synchronous program | Print the throw site, the stack and the Node.js version; exit code 1 | Print the error's first line; exit code 1 | [Errors](language/errors.md#built-in-rangeerrors) |
 | `Math.random` | V8's xorshift128+ with a random seed | The same generator with its own random seed; sequences differ, as between Node runs | [Numbers](language/numbers.md#math) |
@@ -86,13 +87,12 @@ Unsupported TypeScript fails at conversion; an unsupported type names the part t
 
 Each language page ends with the cases in its area that fail at conversion.
 
-Common application code that is still refused, each shown by a program in [`test/scenarios`](https://github.com/ChristopherVR/ts-to-rust/tree/main/test/scenarios):
+The 40 application-style programs in [`test/scenarios`](https://github.com/ChristopherVR/ts-to-rust/tree/main/test/scenarios) all convert and match Node.js. Close relatives of them that are still refused:
 
-- Generic classes that instantiate themselves with another type (`optional(): Schema<T | undefined>`), validators inferring an object type from a shape of schemas (`{ [K in keyof S]: Infer<S[K]> }`), recursive mapped types (`DeepPartial<T>`), conditional mapped results (`Parsed<T>`), and one class used with several type lists whose types need [writing out](language/functions.md) (`Query<T, keyof T & string>`).
-- A `Map` or field holding a generic class with its type argument widened (`Map<Token<unknown>, Factory<unknown>>` given a `Token<T>`), as in dependency injection containers.
-- Members chosen by a key type parameter whose types differ: stores per component (`Map<Entity, Components[K]>`) and event emitters whose listeners take a tuple of arguments (`(...args: M[K]) => void`; one payload argument works).
-- Function types over `any` (`Fn<any, any>[]`, a variadic `pipe`) or taking `never` (`map(f: (t: never) => unknown)`).
-- An object read from a collection stored in an `unknown` field that stays shared (`ctx.body = users.get(id)`), an intersection of a dictionary and an object type (`Props & { key?: string }`), and a type holding sets of sets of itself.
+- An abstract generic base whose methods wrap it in a subclass at another type (`abstract class Schema<T> { array(): Schema<T[]> { return new ArraySchema(this); } }`); [one class doing so](language/classes.md#generic-classes) works.
+- `any` as a parameter or result of a function or method the program writes (function types over `any` work), `String`, `Number` or `parseInt` passed as such a function, and async functions passed as one and awaited.
+- `[...value, 9]` of a dynamic value into a typed array, `Math.max(...value)` and `value.flat()` of one.
+- Mutually recursive `const` arrow functions, and the rest of a dictionary taken in a parameter or a `for...of` head.
 
 ## Trust
 

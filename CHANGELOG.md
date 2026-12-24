@@ -6,10 +6,21 @@ release workflow uses it as the GitHub release notes.
 ## Unreleased
 
 - Forty programs written the way applications are (`test/scenarios`: stores, routers, parsers, a
-  cron scheduler, a state machine, an event log, ...) are converted and compared with Node.js. Those
-  still refused are listed in the limitations. Made to work for them:
+  cron scheduler, a state machine, an event log, ...) are converted and match Node.js. Made to work
+  for them:
   - Generic functions and classes over literal keys (`Record<K, V>`, `Partial<T>`,
     `keyof T & string`, `T[keyof T]`) are written out for the types they are used with.
+  - Classes and methods over key parameters: stores per component, event emitters whose listeners take
+    a tuple of arguments, query builders, and one class used with several lists of types.
+  - Generic classes that make themselves at another type (`optional(): Schema<T | undefined>`), and
+    conditional and recursive mapped types (`Infer<S[K]>`, `DeepPartial<T>`), as in validators.
+  - Generic classes seen at other type arguments (`Token<T>` as `Token<unknown>`), function types over
+    `any` and `never`, and class instances, Maps, functions and interfaces read back from `unknown`,
+    as in dependency injection containers and `Result` types.
+  - Records shared with `unknown` values, which stay the same objects; types holding Sets of
+    themselves; `Record<string, X> & { key?: Y }`; the rest of a dictionary; `flat()` of rows that are
+    only sometimes arrays.
+  - A `const` that closures mention before its declaration or in its own initializer.
   - Recursive discriminated unions, variants giving one field different types, narrower unions, and
     recursive JSON-like types.
   - Classes implementing an interface's data properties with getters or fields.
@@ -26,6 +37,14 @@ release workflow uses it as the GitHub release notes.
 - Changed: a program with an element write that is not shown to be in bounds, whose arrays cannot
   hold holes, is no longer refused. The write is tested as it runs: it is exact inside the array and
   at its end, and stops the program where it would leave a hole.
+- Changed: records a program passes on after `JSON.parse(text) as Config` or makes dynamic values of may
+  be compiled as dynamic values, also in exported functions, which then take and return `Value`.
+- Fixed: a key claimed with a cast (`name as keyof T`, `Object.keys(o) as (keyof T)[]`) that names no
+  property of the type read another property, and such a write was lost. The program stops instead.
+- Fixed: a method called on an object cast to a sibling class (`(cat as Dog).bark()`) ran. The program
+  stops instead, as JavaScript finds no such method.
+- Fixed: `null` given to a type parameter or held in an array that became dynamic turned into
+  `undefined`, and changes made through a dynamic value to a record held elsewhere were lost.
 - Everyday forms that failed at conversion work: `sort`, `reverse` and `fill` on an array field
   (`this.items.sort(compare)`), `return (cache[key] = value)` on a dictionary, `JSON.stringify` and
   `Object.keys` of objects made with `{ ...item, ...patch }`, `Object.entries` and `Object.values` of
