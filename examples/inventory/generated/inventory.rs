@@ -359,7 +359,7 @@ pub fn inventory_add(this: &Inventory, item: &Item, at: self::__tsr_date::Date) 
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
+#[allow(clippy::question_mark, clippy::neg_cmp_op_on_partial_ord)]
 pub fn inventory_take(this: &Inventory, sku: ::std::vec::Vec<::core::primitive::u16>, count: f64, at: self::__tsr_date::Date) -> ::core::result::Result<(), self::__tsr_error::Error> {
     let item: ::core::option::Option<Item> = this.with(|o| o.ref_items().get(sku.as_slice()));
     if item.is_none() {

@@ -1868,7 +1868,7 @@ fn __tsr_m2_validate_qualified_name(qualified_name: &::std::vec::Vec<::core::pri
 }
 
 #[allow(clippy::ptr_arg)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::neg_cmp_op_on_partial_ord)]
+#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::question_mark, clippy::neg_cmp_op_on_partial_ord)]
 fn __tsr_m2_validate_and_extract(__tsr_in_namespace: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>, qualified_name: &::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<Tuple3, self::__tsr_error::Error> {
     let mut namespace: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = __tsr_in_namespace;
     __tsr_m2_validate_qualified_name(qualified_name)?;
@@ -3641,7 +3641,7 @@ fn __tsr_m2_add_serialized_attribute(buf: &SharedArray1, qualified_name: &::core
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::neg_cmp_op_on_partial_ord, clippy::never_loop)]
+#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::question_mark, clippy::neg_cmp_op_on_partial_ord, clippy::never_loop)]
 fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &SharedArray1, __tsr_in_visible_namespaces: ::core::option::Option<::core::option::Option<SharedArray3>>, opts: ::core::option::Option<Record5>) -> ::core::result::Result<(), self::__tsr_error::Error> {
     let mut visible_namespaces: ::core::option::Option<::core::option::Option<SharedArray3>> = __tsr_in_visible_namespaces;
     if !((visible_namespaces.as_ref()).map(|__tsr_chain25| __tsr_chain25.is_some())).unwrap_or(false) {

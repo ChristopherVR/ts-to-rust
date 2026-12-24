@@ -898,6 +898,7 @@ function lowerToFixpoint(source, program, project, options) {
   // The failure of a program that lowered but for the identity of records it holds as dynamic
   // values (see `checkCopiedBoxes`): what it reports when giving them identity does not help.
   let lowered = null;
+  let held;
   // A view is a handle already: its kind needs no sharing.
   const addViews = kinds => {
     for (const kind of kinds) viewKinds.add(kind);
@@ -917,6 +918,8 @@ function lowerToFixpoint(source, program, project, options) {
         new Set(shared.keys()), reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds);
     } catch (error) {
       if (error?.lowered) lowered ??= error;
+      // (Identity may only move the refusal on: the types it began with are still what to hold.)
+      if (error?.heldTypes) held ??= error.heldTypes;
       if (options.hold && error?.erasedTypes?.some(symbol => !erasedTypes.has(symbol))) {
         if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`erased ${error.erasedTypes.map(symbol => symbol.name)}: ${error.message}`);
         for (const symbol of error.erasedTypes) erasedTypes.add(symbol);
@@ -990,7 +993,9 @@ function lowerToFixpoint(source, program, project, options) {
           continue;
         }
         if (owned && process.env.TS_TO_RUST_TRACE_SHARING) console.error(`with views: ${error.message}`);
-        throw owned ?? (lowered && error !== lowered ? lowered : explain(error));
+        const refusal = owned ?? (lowered && error !== lowered ? lowered : explain(error));
+        if (held && refusal instanceof Error) refusal.heldTypes ??= held;
+        throw refusal;
       }
       if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`sharing ${kind}: ${error.message}`);
       shared.set(kind, error.message);

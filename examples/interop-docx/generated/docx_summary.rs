@@ -42046,6 +42046,62 @@ pub mod __tsr_dyn {
             }
         }
 
+        /// The elements of an array, without its holes.
+        pub fn present(&self) -> Vec<Value> {
+            read(self.elements()).iter().flatten().cloned().collect()
+        }
+
+        /// The array with `items` first, then holes up to the `length` it had.
+        pub fn reorder(&self, items: Vec<Value>, length: f64) -> Value {
+            let mut slots = write(self.elements());
+            let count = items.len();
+            if slots.len() < count {
+                slots.resize(count, None);
+            }
+            for (slot, item) in slots.iter_mut().zip(items) {
+                *slot = Some(item);
+            }
+            for slot in slots.iter_mut().take(length as usize).skip(count) {
+                *slot = None;
+            }
+            self.clone()
+        }
+
+        /// The object of an object pattern whose first property is `property`, read of `source` (as
+        /// V8 prints it; empty for an argument).
+        pub fn destructure(&self, property: &str, source: Option<&str>) -> Result<Value, Thrown> {
+            if !self.is_nullish() {
+                return Ok(self.clone());
+            }
+            let source = match source {
+                Some("") if matches!(self, Self::Null) => "object null",
+                Some("") => "undefined",
+                Some(source) => source,
+                None => panic!(
+                    "destructuring {} of an expression V8 names in its TypeError, which is not modelled",
+                    empty_name(self)
+                ),
+            };
+            Err(type_error(units(&::std::format!(
+                "Cannot destructure property '{property}' of '{source}' as it is {}.",
+                empty_name(self)
+            ))))
+        }
+
+        /// The elements an array pattern reads, of the variable `source` or another expression.
+        pub fn pattern_elements(&self, source: Option<&str>) -> Result<Vec<Value>, Thrown> {
+            let given = match self {
+                Self::Array(_) | Self::Text(_) => return self.spread_elements(""),
+                Self::Undefined => "undefined",
+                Self::Null => "object null",
+                _ => panic!("destructuring a dynamically typed {} as an array is unsupported", self.type_of()),
+            };
+            Err(type_error(units(&match source {
+                Some(source) => ::std::format!("{source} is not iterable"),
+                None => ::std::format!("{given} is not iterable (cannot read property Symbol(Symbol.iterator))"),
+            })))
+        }
+
         /// The length of an array an array method walks, read once before it starts.
         pub fn walk_length(&self) -> usize {
             read(self.elements()).len()
