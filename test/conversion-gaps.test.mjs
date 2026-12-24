@@ -2,7 +2,7 @@
 // unclear error: compared with Node, or rejected with a message that says why.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compareAwaited, compareStrings, rejects, workspace } from './support/compare.mjs';
+import { compareAwaited, compareStrings, workspace } from './support/compare.mjs';
 
 const UNCHECKED_OFF = JSON.stringify({ compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext',
   moduleResolution: 'Bundler' }, include: ['*.ts'] });
