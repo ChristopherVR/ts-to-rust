@@ -1250,20 +1250,18 @@ export function shorthand(): string {
 `, ['nested', 'inline', 'children', 'shorthand']);
 });
 
-test('dynamic boxing rejects escaping parameters and nested collection-valued symbol tables', async t => {
-  await rejects(t, [
-    ['parameter', `function size(row: Row): number {
-      const data: object = row;
-      return row.n + Object.keys(data).length;
-    }
-    export function f(): number { return size({ n: 1 }); }`, /only a record local/u],
-    ['nested collection table', `export function f(): number {
-      const row: { n: number; [key: symbol]: number[] } = { n: 1 };
-      const holder = { row };
-      const data: object = holder;
-      return Object.keys(data).length;
-    }`, /a dynamic symbol index needs primitive values/u],
-  ], 'type Row = { n: number; [k: symbol]: string };\n');
+// (The record is a dynamic value from the start, so nothing is copied.)
+test('escaping parameters and nested collection-valued symbol tables become dynamic values', async t => {
+  await compareStrings(t, `
+type Row = { n: number; [k: symbol]: string };
+const S = Symbol('s');
+function size(row: Row): number { const data: object = row; return row.n + Object.keys(data).length; }
+export function a(): string { return String(size({ n: 1 })); }
+export function b(): string { const r: Row = { n: 2, [S]: 'x' }; const d: object = r; return Object.keys(d).join() + JSON.stringify(d) + String(r[S]) + Object.getOwnPropertySymbols(r).length; }
+export function c(): string { const r: Row = { n: 2 }; r[S] = 'later'; return size(r) + String(r[S]) + r.n; }`, ['a', 'b', 'c']);
+  await compareStrings(t, `
+export function a(): string { const s = Symbol('q'); const row: { n: number; [key: symbol]: number[] } = { n: 1 }; const holder = { row }; const data: object = holder; row[s] = [1, 2]; row[s]!.push(3); return Object.keys(data).length + String(holder.row[s]?.length) + JSON.stringify(data) + (holder.row === row); }
+export function b(): string { const row: { n: number; [key: symbol]: number[] } = { n: 1 }; const holder = { row }; const data: object = holder; return String(Object.keys(data).length); }`, ['a', 'b']);
 });
 
 test('dynamic symbol dictionaries match JavaScript', async t => {

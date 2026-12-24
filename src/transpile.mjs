@@ -1274,9 +1274,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     randomFillTarget: node => host.randomFillTarget(node),
     plainLink: node => plainLinks.has(node), bigintOperation: (op, left, right) => bigintOperation(op, left, right),
     sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) });
-  const erased = createErasedGenerics({ checker, erased: erasedTypes, isLibrary: symbol => isLibrary(symbol),
+  const generics = createErasedGenerics({ checker, erased: erasedTypes, isLibrary: symbol => isLibrary(symbol),
     instantiate: (type, map) => instantiateType(checker, type, map) });
-  const held = createHeldTypes({ types: heldTypes, erased, closed: type => typeSubst.size ? instanceType(type) : undefined });
+  const held = createHeldTypes({ types: heldTypes, erased: generics, closed: type => typeSubst.size ? instanceType(type) : undefined });
   // Dynamically typed values (src/dynamic.mjs).
   const dynamic = createDynamic({ checker, held, fail, expression: (node, locals) => expression(node, locals),
     reasonView, reasonTest: (right, reason, locals) => reasonTest(right, reason, locals),
@@ -3092,7 +3092,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The compiler type of a checked TypeScript type, or undefined when it has none. A collection
   // of a kind the program shares is a handle to it.
   function valueType(type) {
-    if (erasedTypes.size) type = erased.of(type);
+    if (erasedTypes.size) type = generics.of(type);
     const plain = (constraintIndexed(type) ? unresolvedType(() => plainValueType(type)) : plainValueType(type)) ?? resolvedType(type);
     // A Uint8Array parameter (borrowed bytes) of a program that shares them is a handle too.
     const kind = plain === 'bytes' ? 'typed<u8>' : plain === 'dataview' ? 'typed<view>' : plain;
@@ -16352,7 +16352,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (parameters === fnNode.parameters) rejectThis(fnNode);
     let type = expected ?? bytesTemplateField(fnNode);
     if (!type) {
-      const contextual = erased.propertyOf(fnNode) ?? checker.getContextualType(fnNode);
+      const contextual = generics.propertyOf(fnNode) ?? checker.getContextualType(fnNode);
       type = contextual && valueType(contextual);
       if (definedOf(type)) type = definedOf(type);
       if (!fnOf(type)) type = valueType(checker.getTypeAtLocation(fnNode));

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 import { dependencies, runRust, workspace } from './support/host.mjs';
 
 // `record[key]` with a key typed as a union of the record's field names reads the field the key
@@ -44,10 +44,11 @@ export function member(): string { return String(new Store().has(String('z') as 
   }
 });
 
-test('record reads by other keys fail at conversion', async t => {
-  const R = 'interface R { readonly a: number; readonly b: number }\n';
-  await rejects(t, [
-    ['an impure key', R + 'function k(): "a" | "b" { return "a"; }\nexport function f(r: R): number { return r[k()]; }',
-      /expected a Uint8Array and a numeric index/u],
-  ]);
+test('record reads by the key a call returns match JavaScript', async t => {
+  await compareStrings(t, `
+interface R { readonly a: number; readonly b: number }
+let calls = 0;
+function k(): "a" | "b" { calls++; return calls % 2 ? "a" : "b"; }
+function f(r: R): number { return r[k()]; }
+export function a(): string { const r: R = { a: 4, b: 7 }; return [f(r), f(r), f(r) + 1, calls].join(); }`, ['a']);
 });
