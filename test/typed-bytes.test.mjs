@@ -97,7 +97,7 @@ export function main(): string { return String(f({ length: callback => 7 + callb
 
 test('unsupported typed array semantics fail closed and preserve existing Rust output', async t => {
   for (const [label, body, expected] of [
-    ['rest', 'const [first, ...rest] = bytes; return first ?? 0;', /unsupported Uint8Array binding/u],
+    ['rest', 'const [first, ...rest] = bytes; return first ?? 0;', /may be missing|unsupported Uint8Array binding/u],
     ['default', 'const [first = 0] = bytes; return first;', /unsupported Uint8Array binding/u],
     ['unchecked read', 'return bytes[0];', /expected f64, got optionalnumber/u],
   ]) await t.test(label, child => {

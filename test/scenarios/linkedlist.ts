@@ -1,5 +1,5 @@
 class ListNode<T> { next: ListNode<T> | null = null; prev: ListNode<T> | null = null; constructor(public value: T) {} }
-export class LinkedList<T> implements Iterable<T> { private head: ListNode<T> | null = null; private tail: ListNode<T> | null = null; length = 0;
+class LinkedList<T> implements Iterable<T> { private head: ListNode<T> | null = null; private tail: ListNode<T> | null = null; length = 0;
   static from<U>(xs: Iterable<U>): LinkedList<U> { const l = new LinkedList<U>(); for (const x of xs) l.push(x); return l; }
   push(v: T): this { const n = new ListNode(v); if (this.tail) { this.tail.next = n; n.prev = this.tail; this.tail = n; } else this.head = this.tail = n; this.length++; return this; }
   remove(pred: (v: T) => boolean): number { let c = 0; for (let n = this.head; n; n = n.next) if (pred(n.value)) { if (n.prev) n.prev.next = n.next; else this.head = n.next; if (n.next) n.next.prev = n.prev; else this.tail = n.prev; this.length--; c++; } return c; }

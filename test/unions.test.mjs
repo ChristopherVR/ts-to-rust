@@ -157,17 +157,11 @@ export function run(): string {
 }
 `, ['run']));
 
-test('unrepresentable discriminated union fails closed', t => {
-  const { write, compile } = workspace(t);
-  for (const [source, message] of [
-    ['export type U = { kind: "a"; v: number } | { kind: "b"; v: string };\nexport function f(u: U): number { return u.kind.length; }', /unsupported parameter type/u],
-  ]) {
-    write('entry.ts', source);
-    const result = compile();
-    assert.notEqual(result.status, 0, source);
-    assert.match(result.stderr, message, source);
-  }
-});
+test('variants giving one field different types match Node.js', t => compareStrings(t, `
+type U = { kind: 'a'; v: number } | { kind: 'b'; v: string };
+function f(u: U): string { return u.kind.length + ':' + (u.kind === 'a' ? u.v + 1 : u.v + 1) + ':' + typeof u.v + ':' + JSON.stringify(u); }
+export function run(): string { return f({ kind: 'a', v: 1 }) + f({ kind: 'b', v: 'x' }); }
+`, ['run']));
 
 const PRIMITIVE_UNIONS = `
 export type Code = number | string;
