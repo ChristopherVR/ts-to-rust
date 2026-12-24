@@ -3093,7 +3093,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // of a kind the program shares is a handle to it.
   function valueType(type) {
     if (erasedTypes.size) type = erased.of(type);
-    const plain = plainValueType(type) ?? resolvedType(type);
+    const plain = (constraintIndexed(type) ? unresolvedType(() => plainValueType(type)) : plainValueType(type)) ?? resolvedType(type);
     // A Uint8Array parameter (borrowed bytes) of a program that shares them is a handle too.
     const kind = plain === 'bytes' ? 'typed<u8>' : plain === 'dataview' ? 'typed<view>' : plain;
     if (/^(?:array|dict)</u.test(plain)) held.note(plain, type);
@@ -3103,8 +3103,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The compiler type of a type that is computed from a type parameter (a mapped or conditional type,
   // a property of one): of what it is in the instance being lowered.
   const resolving = new Set();
+  let unresolved = 0;
   function resolvedType(type) {
-    if (!typeSubst.size || resolving.has(type)) return undefined;
+    if (!typeSubst.size || unresolved || resolving.has(type)) return undefined;
     const closed = instanceType(type);
     if (!closed || closed === type || closed.flags & (ts.TypeFlags.TypeVariable | ts.TypeFlags.Conditional | ts.TypeFlags.Index
       | ts.TypeFlags.Substitution)) return undefined;
@@ -3115,6 +3116,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       resolving.delete(type);
     }
   }
+
+  // What `work` gives when only types that need no resolving have one.
+  function unresolvedType(work) {
+    unresolved++;
+    try {
+      return work();
+    } finally {
+      unresolved--;
+    }
+  }
+  // Whether `type` is a mapped type over `keyof T` whose index signature is that of the parameter's
+  // constraint (`T extends Record<string, unknown>`): its values are `T[string]`, which an instance
+  // with named properties does not have (TypeScript resolves it to `unknown`).
+  const constraintIndexed = type => Boolean(typeSubst.size && type.objectFlags & ts.ObjectFlags.Mapped
+    && checker.getIndexInfosOfType(type).length && containsTypeParameter(type));
 
   // `ErrorOptions`: an object literal `{ cause }` or `{}`, held as its cause, so it can only be
   // passed on to `Error` (`errorOptions` refuses other uses).
@@ -29715,7 +29731,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (member.questionToken && member.exclamationToken) fail(member, 'unsupported field declaration');
         const symbol = ts.isComputedPropertyName(name) ? member.symbol : checker.getSymbolAtLocation(name);
         const declared = checker.getTypeOfSymbol(symbol);
-        let type = ownedType(declared);
+        let type = unresolvedType(() => ownedType(declared));
         // A generic class's field over its parameters that has no type on its own
         // (`{ [K in keyof T]?: Listener<T[K]> }`): the type this instance gives it, which the
         // members read by it too.
@@ -29731,6 +29747,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             if (recordOf(type) && writesInto(info.node, symbol.name)) shareRecord(recordOf(type));
           }
         }
+        type ??= ownedType(declared);
         if (type && member.questionToken && !definedOf(type)) type = optionalOf(type);
         if (!type) fail(member, 'unsupported field type: ' + unsupportedType(declared));
         type = toFunc(type);
