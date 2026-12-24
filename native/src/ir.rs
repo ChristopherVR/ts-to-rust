@@ -898,6 +898,15 @@ pub(crate) enum DynOp {
     Snapshot,
     /// Array or string iteration for a spread, as an array of dynamic values.
     Iterate,
+    /// The object an object pattern takes apart, not `undefined` or `null` (`name`: the first
+    /// property it names and, on a second line, the source as V8 prints it, empty for an
+    /// argument), and the elements an array pattern takes (`name`: the variable it reads).
+    Destructure,
+    Elements,
+    /// What `sort` compares: the elements of an array, without its holes; and the array with
+    /// them written back in order (`[array, items, length]`), its holes last.
+    Present,
+    Reorder,
     /// Array mutations. The variadic methods take an array of evaluated arguments.
     Pop,
     Shift,

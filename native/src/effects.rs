@@ -1270,6 +1270,8 @@ impl<'a> Effects<'a> {
                             | D::Values
                             | D::Entries
                             | D::Iterate
+                            | D::Destructure
+                            | D::Elements
                             | D::LooseEquals
                             | D::Fill
                             | D::CopyWithin

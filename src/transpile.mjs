@@ -44,6 +44,7 @@ import { rewriteEverydayForms } from './everyday-forms.mjs';
 import { rewriteAssertedForms, rewriteLateLocals } from './late-forms.mjs';
 import { specializeGenerics } from './specialize.mjs';
 import { instantiateType } from './instantiate.mjs';
+import { createHeldTypes } from './held-types.mjs';
 import { rewriteDestructuring } from './destructuring-forms.mjs';
 import { rewriteGenericMembers, writtenMemberNames } from './generic-members.mjs';
 import { rewriteGenericHolders } from './generic-holders.mjs';
@@ -732,7 +733,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
 
   // Whether the program has an element write not shown to land inside its array or at its end.
   let unproven = false;
-  const analyze = (source, program, testedWrites = false) => analyzeSource(source, program, project, { testedWrites,
+  const analyze = (source, program, testedWrites = false, hold = false) => analyzeSource(source, program, project, { testedWrites, hold,
     unproven: () => { unproven = true; }, allowPackages, compilePackages, interopPackages,
     units: units && unitContext(program, units), environment: lowered?.environment ?? [], browser: target === 'browser', classNames });
   const convert = (source, program) => {
@@ -770,6 +771,14 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
           return analyze(source, program, true);
         } catch {
           // The program is refused for something else.
+        }
+      }
+      // Records that meet dynamic values are kept as dynamic values (src/held-types.mjs).
+      if (error?.heldTypes) {
+        try {
+          return analyze(source, program, unproven, true);
+        } catch (failure) {
+          if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('held: ' + failure.message);
         }
       }
       throw error;
@@ -873,6 +882,8 @@ function lowerToFixpoint(source, program, project, options) {
   // shared ArrayBuffers (src/buffer-views.mjs), asked for by earlier lowerings. The streams
   // runtime's BYOB part transfers buffers, so a program with it asks for views from the start.
   const viewKinds = new Set(streamViewKinds(program));
+  // Object types whose values are dynamic (src/held-types.mjs), in a lowering that may hold them.
+  const heldTypes = new Set();
   // Properties records keep beyond their declared types (see `keepHiddenFields`), by the
   // record's declared structure: each restart adds some the last lowering found dropped.
   const hiddenFields = new Map();
@@ -897,10 +908,15 @@ function lowerToFixpoint(source, program, project, options) {
   for (;;) {
     const wanted = new Set();
     try {
-      return analyzeSharing(source, program, project, { ...options, hiddenFields, erased, distinct, identityRequest: { known: identities, wanted } },
+      return analyzeSharing(source, program, project, { ...options, hiddenFields, erased, distinct, heldTypes, identityRequest: { known: identities, wanted } },
         new Set(shared.keys()), reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds);
     } catch (error) {
       if (error?.lowered) lowered ??= error;
+      if (options.hold && error?.heldTypes?.some(type => !heldTypes.has(type)) && heldTypes.size < MAX_SHARED_KINDS) {
+        if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`held: ${error.message}`);
+        for (const type of error.heldTypes) heldTypes.add(type);
+        continue;
+      }
       const views = error?.viewKinds?.filter(kind => !viewKinds.has(kind));
       if (views?.length) {
         if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`views ${views.join(', ')}: ${error.message}`);
@@ -1126,7 +1142,7 @@ function rememberTypes(checker, stale) {
   return remembering;
 }
 
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, unproven, state: loadState, identityRequest } = {},
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, unproven, state: loadState, identityRequest, heldTypes = new Set() } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // A primitive (or undefined) thrown or rejected with in this lowering, and whether a claimed
   // Error read was lowered as a plain string before one was (see `claimedErrorRead`).
@@ -1248,8 +1264,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     randomFillTarget: node => host.randomFillTarget(node),
     plainLink: node => plainLinks.has(node), bigintOperation: (op, left, right) => bigintOperation(op, left, right),
     sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) });
+  const held = createHeldTypes({ types: heldTypes, closed: type => typeSubst.size ? instanceType(type) : undefined });
   // Dynamically typed values (src/dynamic.mjs).
-  const dynamic = createDynamic({ checker, fail, expression: (node, locals) => expression(node, locals),
+  const dynamic = createDynamic({ checker, held, fail, expression: (node, locals) => expression(node, locals),
     reasonView, reasonTest: (right, reason, locals) => reasonTest(right, reason, locals),
     narrowedReason: (value, node) => narrowedReason(value, node),
     boxedError: (value, node) => boxedError(value, node),
@@ -1271,6 +1288,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       || sharedCollectionOf(type) && !elementOf(unshared(type))),
     iterableArray: (node, locals) => iterableArray(node, locals),
     boxRecords: (value, node, declared) => boxRecords(value, node, declared), wantIdentity: (type, declared) => wantObjects(type, declared), get hosts() { return dynamicHosts(); },
+    comparator: (node, locals, element) => lowerCallback(node, locals, { element, result: 'f64', owner: 'sort' }),
     coerce: (value, target, node) => ({ type: target, ir: coerce(value, target, node) }) });
   const instanceViews = createInstanceViews({ checker, fail, textUnits: text => textUnits(text), classList: () => classList,
     errorRoot: () => errorRoot, classInstance: type => classInstance(type), extendsClass: (info, other) => extendsClass(info, other),
@@ -2229,7 +2247,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // An anonymous member of a discriminated union (the result of a narrowing predicate,
     // `effects.find(e => e.kind === 'alpha')`) is a value of the union's record.
     const variantOf = unionOfMember.get(type.id);
-    if (variantOf) return variantOf;
+    if (variantOf) {
+      held.note(recordOf(variantOf), type);
+      return variantOf;
+    }
     const F = ts.TypeFlags;
     // An intersection of plain object types (`Entry & { readonly category: Id }`) is one record.
     const index = symbolSignature(type);
@@ -2254,6 +2275,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     pendingRecords.set(type, pending);
     try {
       const record = buildRecord(type, pending, properties, index);
+      if (record) held.note(recordOf(record), type);
       if (!record && !typeSubst.size) rejectedRecords.add(type);
       if (open) recordsByType.delete(type);
       return record;
@@ -2637,9 +2659,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       recursiveRecords.add(pending.name);
       return 'record<' + pending.name + '>';
     }
-    if (!open && recordsByType.has(key) && (recordsByType.get(key) || !loose)) return recordsByType.get(key);
+    if (!open && recordsByType.has(key) && (recordsByType.get(key) || !loose)) {
+      if (recordsByType.get(key)) held.note(recordOf(recordsByType.get(key)), union);
+      return recordsByType.get(key);
+    }
     if (!open && unionRecordsByMembers.has(memberKey)) {
       const known = unionRecordsByMembers.get(memberKey);
+      held.note(recordOf(known), union);
       recordsByType.set(key, known);
       return known;
     }
@@ -2647,7 +2673,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const pending = { name: undefined };
     openUnions.set(memberKey, pending);
     try {
-      return unionRecordFields(union, members, generic, open, key, memberKey, loose, pending);
+      const record = unionRecordFields(union, members, generic, open, key, memberKey, loose, pending);
+      if (record) held.note(recordOf(record), union);
+      return record;
     } finally {
       openUnions.delete(memberKey);
     }
@@ -3049,10 +3077,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The compiler type of a checked TypeScript type, or undefined when it has none. A collection
   // of a kind the program shares is a handle to it.
   function valueType(type) {
-    const plain = plainValueType(type);
+    const plain = plainValueType(type) ?? resolvedType(type);
     // A Uint8Array parameter (borrowed bytes) of a program that shares them is a handle too.
     const kind = plain === 'bytes' ? 'typed<u8>' : plain === 'dataview' ? 'typed<view>' : plain;
     return kind && sharedCollections.has(kind) ? classType(sharedCollections.get(kind)) : plain;
+  }
+
+  // The compiler type of a type that is computed from a type parameter (a mapped or conditional type,
+  // a property of one): of what it is in the instance being lowered.
+  const resolving = new Set();
+  function resolvedType(type) {
+    if (!typeSubst.size || resolving.has(type)) return undefined;
+    const closed = instanceType(type);
+    if (!closed || closed === type || closed.flags & (ts.TypeFlags.TypeVariable | ts.TypeFlags.Conditional | ts.TypeFlags.Index
+      | ts.TypeFlags.Substitution)) return undefined;
+    resolving.add(type);
+    try {
+      return plainValueType(closed);
+    } finally {
+      resolving.delete(type);
+    }
   }
 
   // `ErrorOptions`: an object literal `{ cause }` or `{}`, held as its cause, so it can only be
@@ -6173,10 +6217,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // A checked type with the type parameters of the instance being lowered replaced throughout, or
   // undefined where the instance does not know what one of them stands for.
   function closedType(type) {
-    for (let depth = 0; depth < 4 && type && containsTypeParameter(type); depth++) {
-      type = instantiateType(checker, type, typeSources.get(typeSubst) ?? new Map());
+    const closed = instanceType(type);
+    return containsTypeParameter(closed) ? undefined : closed;
+  }
+  // The same, with the type parameters the instance does not know left as they are.
+  function instanceType(type) {
+    const sources = typeSources.get(typeSubst);
+    if (!sources) return type;
+    // (What a parameter stands for can name those of the code around.)
+    for (let depth = 0; depth < 4 && type; depth++) {
+      const next = instantiateType(checker, type, sources);
+      if (next === type) break;
+      type = next;
     }
-    return containsTypeParameter(type) ? undefined : type;
+    return type;
   }
   nullableInstance = type => {
     const sources = typeSubst.size && typeSources.get(typeSubst);
@@ -14880,6 +14934,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const dynamicMap = op === 'map' && input.ir.kind === 'dyn' && input.ir.op === 'snapshot'
       && dynamic.isDynamicNode(node);
     if (dynamicMap) callType = arrayOf(DYN);
+    // A callback giving records or arrays of a dynamic value (`rows.map(row => row.tags)`) gives views.
+    const mapper = op === 'map' && node.arguments.length && stripParens(node.arguments[0]);
+    if (mapper && ts.isArrowFunction(mapper) && !ts.isBlock(mapper.body) && elementOf(callType) && elementOf(callType) !== DYN
+        && dynamic.viewable(elementOf(callType)) && !promises.isAsync(mapper) && dynamic.isDynamicNode(mapper.body)) callType = arrayOf(DYN);
     if (element === DYN && (op === 'map' ? !elementOf(callType) : !callType)) callType = { map: arrayOf(DYN), reduce: DYN, reduceright: DYN }[op];
     // (TypeScript types the results over an `any` receiver `any` too.)
     if (element === DYN) callType ??= { some: 'bool', every: 'bool', findindex: 'f64', findlastindex: 'f64' }[op];
@@ -15227,6 +15285,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         scope.set(Symbol(name), { name, type, mutable: false, parameter: true });
         const entry = { type, ir: { kind: 'variable', name } };
         if (ts.isObjectBindingPattern(pattern)) {
+          if (type === DYN) {
+            unpacked.push(...dynamicPattern(pattern, entry, false, scope, ''));
+            callback[role] = name;
+            return;
+          }
           if (!recordFields(type)) fail(pattern, 'object destructuring of a callback parameter requires a record element');
           unpacked.push(...objectPattern(pattern, entry, false, scope));
         } else if (tupleOf(type)) unpacked.push(...tuplePattern(pattern, entry, false, scope));
@@ -15282,6 +15345,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // as an array of its elements.
       const holey = role === 'other' && ownerHoles && elementOf(declared)
         && (definedOf(elementOf(declared)) ?? elementOf(declared)) === holes.baseOf(type);
+      // An element TypeScript types as a primitive is read out of the dynamic array's.
+      if (type === DYN && declared && dynamic.unboxable(declared) && !promises.isAsync(fnNode) && !(skipElement && role === 'element')) {
+        const name = '__tsr_param' + forOfEntries++;
+        scope.set(Symbol(name), { name, type, mutable: false, parameter: true });
+        unpacked.push(...bindTarget(param.name, { type, ir: { kind: 'variable', name } }, undefined, scope));
+        callback[role] = name;
+        return;
+      }
       if (declared !== type && !borrows && !holey) fail(param, `callback parameter has type ${declared ?? 'unsupported'}, expected ${type}`);
       const binding = bindLocal(param.name, role === 'accumulator' ? { type, mutable: true }
         : { type, mutable: false, parameter: true, loopBorrow: role === 'other' && isCollection(type), ...(holey ? { holes: ownerHoles } : {}) }, scope);
@@ -16448,7 +16519,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const prologue = unpacked.flatMap(({ param, entry }) => {
         const value = elementDefault(param, entry, scope);
         return ts.isIdentifier(param.name) || value !== entry ? bindTarget(param.name, value, undefined, scope)
-          : destructure(param.name, entry, undefined, scope);
+          : destructure(param.name, entry, undefined, scope, '');
       });
       if (fnNode.asteriskToken) {
         // A generator function: each call makes a generator owning copies of what it captures.
@@ -16778,6 +16849,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const result = kind(left) === kind(right) ? TRUE : FALSE;
         const effects = values.map(value => value.ir).filter(Boolean);
         return { type: 'bool', ir: effects.length ? constantAfter(result, ...effects) : result };
+      }
+      if (left.type === DYN || right.type === DYN) {
+        return { type: 'bool', ir: dynamic.sameValue(...values.map((value, index) => dynamic.box(value, node.arguments[index]).ir)) };
       }
       // A value that may be `undefined` or `null` and one that is neither.
       const [some, other] = definedOf(left.type) === right.type ? [left, right] : [right, left];
@@ -22707,7 +22781,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // A destructuring pattern (object or array, nested) bound to a value: one local per name. A
   // non-local value is held in a hidden local first, so it is evaluated once.
-  function destructure(pattern, expr, mutable, locals) {
+  function destructure(pattern, expr, mutable, locals, source = undefined) {
+    if (expr.type === DYN) return dynamicPattern(pattern, expr, mutable, locals, source);
     if (ts.isObjectBindingPattern(pattern)) {
       if (recordOf(expr.type) && !tupleOf(expr.type)) return objectPattern(pattern, expr, mutable, locals);
       if (stepOf(expr.type)) return generators.stepPattern(pattern, expr, locals, (name, value) => bindTarget(name, value, mutable, locals));
@@ -22725,6 +22800,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (generatorParts(expr.type)?.async === false) return arrayPattern({ name: pattern }, generators.takeValues(pattern, expr), mutable, locals);
     fail(pattern, 'array destructuring requires an array or tuple value');
   }
+  // A pattern of a dynamic value (see `dynamic.objectPattern` for `source`).
+  function dynamicPattern(pattern, expr, mutable, locals, source) {
+    const steps = {
+      bind: (target, value) => bindTarget(target, value, mutable, locals),
+      hold: (ir, kept, type = DYN) => {
+        if (kept) return { statements: [], ir };
+        const name = '__tsr_part' + forOfEntries++;
+        locals.set(Symbol(name), { name, type, mutable: false });
+        return { statements: [{ kind: 'let', name, type, mutable: false, value: ir }], ir: { kind: 'variable', name } };
+      },
+    };
+    return ts.isObjectBindingPattern(pattern) ? dynamic.objectPattern(pattern, expr, source, locals, steps)
+      : dynamic.arrayPattern(pattern, expr, source, locals, steps);
+  }
   // One target of a pattern: a name (a local of its checked type) or a nested pattern.
   function bindTarget(target, value, mutable, locals) {
     if (!ts.isIdentifier(target)) {
@@ -22740,6 +22829,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     let declared = valueType(checker.getTypeAtLocation(target));
     // TypeScript's `any` (`Object.entries` of an object): the value's own type.
     if (!declared && checker.getTypeAtLocation(target).flags & ts.TypeFlags.Any && value.type) declared = value.type;
+    // A record or array of a dynamic value stays a view of it.
+    if (value.type === DYN && (!declared || dynamic.viewable(declared))) declared = DYN;
     if (!declared) fail(target, 'unsupported destructured binding type: ' + typeName(checker.getTypeAtLocation(target)));
     // A defaulted parameter of a function type whose parameter is optional is declared
     // `T | undefined`, yet the default leaves it a `T`, as the body reads it.
@@ -23501,6 +23592,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return arrayPattern({ name: decl.name }, source, mutable, locals);
         }
         return arrayPattern(decl, expr, mutable, locals);
+      }
+      if (expr.type === DYN && !ts.isIdentifier(decl.name)) {
+        const from = stripAssertions(decl.initializer);
+        return dynamicPattern(decl.name, expr, mutable ? undefined : false, locals,
+          ts.isArrayBindingPattern(decl.name) ? ts.isIdentifier(from) ? from.text : undefined : dynamic.patternSource(from));
       }
       if (ts.isArrayBindingPattern(decl.name) && tupleOf(expr.type)) return tuplePattern(decl.name, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name) && generatorParts(expr.type)?.async === false) return destructure(decl.name, expr, mutable, locals);
@@ -27054,7 +27150,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           const call = stripParens(node.expression);
           if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) && !q(call) && !q(call.expression)
               && !call.arguments.length && ['entries', 'keys', 'values'].includes(call.expression.name.text)
-              && elementOf(unshared(valueType(typeAt(call.expression.expression))))) {
+              && (elementOf(unshared(valueType(typeAt(call.expression.expression))))
+                || checker.isArrayType(typeAt(call.expression.expression)) && dynamic.isDynamicNode(call.expression.expression))) {
             arrayMethod = call.expression.name.text;
             iteratedNode = call.expression.expression;
           }
@@ -27090,13 +27187,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (node.awaitModifier && !methods) input = generators.asyncIterable(input, node.expression);
         const statements = ts.isBlock(node.statement) ? node.statement.statements : [node.statement];
         if (input.type === DYN && !node.awaitModifier) {
-          if (fields || arrayMethod || pattern?.elements.some(item => !ts.isOmittedExpression(item)
-              && (!ts.isIdentifier(item.name) || item.dotDotDotToken || item.initializer))) {
-            fail(list, 'for...of over a dynamically typed array binds one name or [names]');
+          if (arrayMethod === 'keys' || arrayMethod === 'entries' && (!pattern || pattern.elements.length !== 2
+              || scope !== ts.NodeFlags.Const || !ts.isBindingElement(pattern.elements[0]) || !ts.isIdentifier(pattern.elements[0].name)
+              || !ts.isBindingElement(pattern.elements[1]) || pattern.elements.some(item => item.dotDotDotToken || item.initializer))) {
+            fail(list, `for...of over ${arrayMethod}() of a dynamically typed array binds [index, element]`);
           }
           const bodyScope = new Map(locals);
           const mutable = scope === ts.NodeFlags.Let;
           const counter = { array: '__tsr_dyn_array' + forOfEntries++, index: '__tsr_dyn_index' + forOfEntries++ };
+          const declared = fields ?? pattern ?? list.declarations[0].name;
+          if (arrayMethod === 'entries') {
+            const [index, element] = pattern.elements;
+            const counted = bindLocal(index.name, { type: 'f64', mutable: false }, bodyScope).name;
+            const name = '__tsr_entry' + forOfEntries++;
+            bodyScope.set(Symbol(name), { name, type: DYN, mutable: false, parameter: true });
+            const unpacked = bindTarget(element.name, { type: DYN, ir: { kind: 'variable', name } }, false, bodyScope);
+            return dynamic.forOf(input, { name, mutable: false }, [...unpacked, ...lowerList(statements, bodyScope, result, true)], counter, counted);
+          }
+          if (fields || pattern?.elements.some(item => !ts.isOmittedExpression(item)
+              && (!ts.isIdentifier(item.name) || item.dotDotDotToken || item.initializer))
+              || !pattern && dynamic.unboxable(valueType(checker.getTypeAtLocation(declared)) ?? DYN)) {
+            // Each element is taken apart (or read out as the primitive TypeScript types it as) first.
+            const name = '__tsr_entry' + forOfEntries++;
+            bodyScope.set(Symbol(name), { name, type: DYN, mutable: false, parameter: true });
+            const entry = { type: DYN, ir: { kind: 'variable', name } };
+            const unpacked = pattern || fields ? dynamicPattern(declared, entry, mutable ? undefined : false, bodyScope, fields ? '.for' : undefined)
+              : bindTarget(declared, entry, mutable ? undefined : false, bodyScope);
+            return dynamic.forOf(input, { name, mutable: false }, [...unpacked, ...lowerList(statements, bodyScope, result, true)], counter);
+          }
           const name = pattern ? '__tsr_entry' + forOfEntries++
             : bindLocal(list.declarations[0].name, { type: DYN, mutable }, bodyScope).name;
           const parts = pattern?.elements.map(item => ts.isOmittedExpression(item) ? undefined
@@ -32268,7 +32386,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           params[index].name = `__tsr_in_${local.name}`;
           body.push({ kind: 'let', name: local.name, type: local.type, mutable: true, value: { kind: 'variable', name: params[index].name } });
         });
-        for (const { pattern, entry } of unpackedCtor) body.push(...destructure(pattern, entry, undefined, locals));
+        for (const { pattern, entry } of unpackedCtor) body.push(...destructure(pattern, entry, undefined, locals, ''));
       }
       constructLevel(info, args, [], info.node, body, locals);
       if (ctorState.prototype && ctorState.prototype.target !== info) {
@@ -32360,7 +32478,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             const name = '__tsr_param' + forOfEntries++;
             scope.set(Symbol(name), { name, type, mutable: false });
             body.push({ kind: 'let', name, type, mutable: false, value });
-            body.push(...destructure(param.name, { type, ir: { kind: 'variable', name } }, undefined, scope));
+            body.push(...destructure(param.name, { type, ir: { kind: 'variable', name } }, undefined, scope, ''));
             return;
           }
           const symbol = checker.getSymbolAtLocation(param.name);
@@ -33391,7 +33509,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         value: ownedBytes ? { kind: 'typednew', type: 'typed<u8>', source: { kind: 'variable', name: entry.name } }
           : { kind: 'variable', name: entry.name } });
     });
-    for (const { pattern, entry } of unpacked) rebound.push(...destructure(pattern, entry, undefined, locals));
+    for (const { pattern, entry } of unpacked) rebound.push(...destructure(pattern, entry, undefined, locals, ''));
     if (implementation.name?.text?.startsWith('__tsr_deep_equal_')) {
       for (const param of params) {
         const type = definedOf(param.type) ?? nullishOf(param.type) ?? param.type;

@@ -25,6 +25,8 @@ pub(super) fn throws(op: DynOp) -> bool {
             | D::CallMissing
             | D::Keys
             | D::Iterate
+            | D::Destructure
+            | D::Elements
             | D::ExpectArray
             | D::ExpectText
             | D::ExpectNumber
@@ -196,7 +198,7 @@ impl Emitter<'_> {
             | D::Done
             | D::CallMissing
             | D::Item => 2..=2,
-            D::Set | D::SetAt => 3..=3,
+            D::Set | D::SetAt | D::Reorder => 3..=3,
             _ => 1..=1,
         };
         if !arity.contains(&args.len()) {
@@ -483,6 +485,44 @@ impl Emitter<'_> {
             D::Numeric => {
                 let call = format!("{}.numeric()", receiver()?);
                 (Scalar::F64, self.dyn_throwing(call, propagate))
+            }
+            D::Destructure => {
+                let Some(name) = name else {
+                    return invalid("an object pattern needs the property it reads");
+                };
+                let (property, source) = match name.split_once('\n') {
+                    Some((property, source)) => (property, Some(source)),
+                    None => (name, None),
+                };
+                let call = format!(
+                    "{}.destructure({property:?}, {})",
+                    receiver()?,
+                    Self::callee_text(source)
+                );
+                (value, self.dyn_throwing(call, propagate))
+            }
+            D::Elements => {
+                let Some(array) = Scalar::array(value) else {
+                    return invalid("no array of dynamic values");
+                };
+                let call = format!(
+                    "{}.pattern_elements({})",
+                    receiver()?,
+                    Self::callee_text(name)
+                );
+                (array, self.dyn_throwing(call, propagate))
+            }
+            D::Present => {
+                let Some(array) = Scalar::array(value) else {
+                    return invalid("no array of dynamic values");
+                };
+                (array, format!("{}.present()", receiver()?))
+            }
+            D::Reorder => {
+                let target = self.dyn_value(&args[0], scope)?;
+                let items = self.dyn_elements(&args[1], scope)?;
+                let length = number(2)?;
+                (value, format!("({target}).reorder({items}, {length})"))
             }
             D::Snapshot | D::Iterate => {
                 let target = receiver()?;

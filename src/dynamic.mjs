@@ -121,7 +121,7 @@ export function createDynamic(ctx) {
   function isDynamic(type, depth = 0) {
     if (!type || depth > 8) return false;
     if (type.flags & (F.Unknown | F.NonPrimitive)) return true;
-    if (selfHolding(type)) return true;
+    if (selfHolding(type) || ctx.held.holds(type)) return true;
     if (type.isUnion()) {
       return type.types.some(part => !(part.flags & (F.Undefined | F.Null | F.Void)) && isDynamic(part, depth + 1));
     }
@@ -144,6 +144,7 @@ export function createDynamic(ctx) {
   // `any` (or `any[]`, what `Array.isArray` narrows `unknown` to) of a value that was dynamic.
   const anyLike = type => Boolean(type.flags & F.Any) || checker.isArrayType(type) && anyLike(checker.getTypeArguments(type)[0])
     || type.isIntersection() && type.types.some(anyLike);
+  const VIEW_RESULTS = new Set(['at', 'concat', 'copyWithin', 'fill', 'pop', 'reverse', 'shift', 'slice', 'sort', 'splice', 'toSorted']);
   const ANY_RESULTS = new Set(['at', 'concat', 'copyWithin', 'every', 'fill', 'filter', 'find', 'findIndex', 'findLast', 'findLastIndex',
     'flatMap', 'map', 'pop', 'reduce', 'reverse', 'shift', 'slice', 'some', 'splice']);
   function declaredDynamic(node) {
@@ -224,6 +225,11 @@ export function createDynamic(ctx) {
       const member = ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
       return isDynamicNode(node.expression) && !primitive(node) && !(member && primitive(node.expression));
     }
+    // What a method gives of a dynamic array's own elements.
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && VIEW_RESULTS.has(node.expression.name.text)
+        && isArrayLikeType(checker.getTypeAtLocation(node.expression.expression))) {
+      return isDynamicNode(node.expression.expression) && !primitive(node);
+    }
     return false;
   }
   // Whether a node's checked type is one a dynamic value is read out as (a primitive, or an
@@ -285,7 +291,7 @@ export function createDynamic(ctx) {
     if (ctx.hosts.sharedType(value.type)) value = ctx.coerce(value, ctx.hosts.sharedType(value.type), node);
     if (node) ctx.hosts.register(value.type, declared ?? checker.getTypeAtLocation(node), node);
     if (!boxable(value.type)) {
-      const boxed = node && ctx.boxRecords(value, node, declared);
+      const boxed = node && ctx.held.needing(value.type, () => ctx.boxRecords(value, node, declared));
       if (boxed) return boxed;
       fail(node, `a ${value.type} value cannot become a dynamically typed value`);
     }
@@ -314,9 +320,9 @@ export function createDynamic(ctx) {
     if (!unboxable(target) && !narrowed) {
       const claimed = ctx.claim(value, target, node, declared && !(declared.flags & (F.Any | F.Unknown | F.Never)) ? declared : undefined);
       if (claimed) return claimed;
-      fail(node, `a dynamically typed value cannot be used as ${target}: only primitives (and optionals and unions of them) `
+      ctx.held.needing(target, () => fail(node, `a dynamically typed value cannot be used as ${target}: only primitives (and optionals and unions of them) `
         + 'are read out of a dynamic value; a record or array type keeps it dynamic only in locals, property reads and callbacks '
-        + '(keep it unknown or Record<string, unknown> where it is passed or returned)');
+        + '(keep it unknown or Record<string, unknown> where it is passed or returned)'));
     }
     const extra = { type: target };
     if (ctx.definedOf(target) && !ctx.nullishOf(target) && declared
@@ -695,6 +701,9 @@ export function createDynamic(ctx) {
             ir: dyn(name.toLowerCase(), [recvIr, argsToDynArray(args, locals)]) };
         });
       }
+      if ((name === 'sort' || name === 'toSorted') && !isAny(callee.expression) && isArrayLikeType(checker.getTypeAtLocation(callee.expression))) {
+        return invoke(received => sorted(name === 'sort' ? received : dyn('box', [dyn('snapshot', [received])]), node, locals));
+      }
       if (name === 'hasOwnProperty' || name === 'toString') {
         // V8 names the callee in the TypeError of an own property that is not a function.
         const printed = calleeText(callee);
@@ -756,6 +765,32 @@ export function createDynamic(ctx) {
       fail(node, 'calling this method of a dynamically typed value is unsupported (narrow it to a static type first)');
     }
     return undefined;
+  }
+
+  // `array.sort(compare)`: the elements but holes and `undefined`, sorted, then the `undefined`s and
+  // the holes, written back into the array.
+  function sorted(receiver, node, locals) {
+    const [compare] = node.arguments;
+    if (node.arguments.length > 1 || compare && ts.isSpreadElement(compare)) fail(node, 'sort takes one comparator');
+    const [array, items, length] = [fresh('array'), fresh('items'), fresh('length')];
+    const type = ctx.arrayOf(DYN);
+    const only = negate => {
+      const element = fresh('el');
+      const test = dyn('typeis', [varIr(element)], { name: 'undefined' });
+      return { kind: 'arraycallback', op: 'filter', input: varIr(items),
+        callback: { element, type: 'bool', body: [{ kind: 'return', value: negate ? { kind: 'unary', op: '!', value: test } : test }] } };
+    };
+    let callback;
+    if (compare && !(ts.isIdentifier(compare) && compare.text === 'undefined')) callback = ctx.comparator(compare, locals, DYN);
+    else {
+      // Without one, by their strings.
+      const [element, other] = [fresh('el'), fresh('other')];
+      const less = (left, right) => ({ kind: 'binary', op: '<', left: dyn('text', [varIr(left)]), right: dyn('text', [varIr(right)]) });
+      callback = { element, other, type: 'f64', body: [{ kind: 'return', value: condIr(less(element, other), numLit(-1), condIr(less(other, element), numLit(1), numLit(0))) }] };
+    }
+    const written = { kind: 'arrayconcat', type, parts: [{ kind: 'arraysort', input: only(true), callback }, only(false)] };
+    return { type: DYN, ir: bindIr(array, receiver, bindIr(length, { kind: 'arraylength', input: dyn('snapshot', [varIr(array)]) },
+      bindIr(items, dyn('present', [varIr(array)]), dyn('reorder', [varIr(array), written, varIr(length)])))) };
   }
 
   const isAny = node => Boolean(checker.getTypeAtLocation(node).flags & F.Any);
@@ -1147,7 +1182,7 @@ export function createDynamic(ctx) {
   function update(node, locals) {
     // Handle mutations before the static array statement paths (especially reverse).
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-        && (ARRAY_CHANGES.has(node.expression.name.text) || node.expression.name.text === 'push')
+        && (ARRAY_CHANGES.has(node.expression.name.text) || node.expression.name.text === 'push' || node.expression.name.text === 'sort' && !isAny(node.expression.expression))
         && dynamicIn(node.expression.expression, locals)) {
       const mutation = call(node, locals);
       if (mutation) return [{ kind: 'expr', value: mutation.ir }];
@@ -1196,7 +1231,8 @@ export function createDynamic(ctx) {
 
   // `for (const item of value)` over a dynamic array: the length is read again before every
   // step, so items pushed by the body are visited, as in JavaScript.
-  function forOf(input, binding, body, counter) {
+  // `counted`: the name each step's index is bound to (`array.entries()`).
+  function forOf(input, binding, body, counter, counted) {
     const variable = name => ({ kind: 'variable', name });
     // `[key, value]` destructuring: the elements of each item, by index.
     const unpacked = (binding.parts ?? []).map((part, index) => part && { kind: 'let', name: part.name, type: DYN,
@@ -1210,13 +1246,85 @@ export function createDynamic(ctx) {
         { kind: 'if', test: dyn('done', [variable(counter.array), variable(counter.index)]), yes: [{ kind: 'break' }] },
         { kind: 'let', name: binding.name, type: DYN, mutable: binding.mutable,
           value: dyn('item', [variable(counter.array), variable(counter.index)]) },
+        ...counted ? [{ kind: 'let', name: counted, type: 'f64', mutable: false, value: variable(counter.index) }] : [],
         { kind: 'assign', name: counter.index, op: '+=', value: { kind: 'literal', type: 'f64', value: '1' } },
         ...unpacked,
         ...body,
       ] }];
   }
 
-  return { boxable, boxedPrimitive, viewable: target => target !== DYN && !unboxable(target) && !/^fn</u.test(target), snapshot, anyArray, compoundAssign, checkedReceiver, elements, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), markMissing: symbol => missing.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
+  // The statements of `const { a, b: { c }, d = 1, ...rest } = value` (and of parameters, callback
+  // parameters and loop variables so written) for a dynamic value: each name reads its property,
+  // in order. `source`: the expression V8 names in its TypeError when the value is `undefined` or
+  // `null` ('' for an argument). A pattern inside a pattern reads as a property read does.
+  function objectPattern(pattern, value, source, locals, { bind, hold }) {
+    const [first] = pattern.elements;
+    if (!first) fail(pattern, 'an empty pattern of a dynamically typed value is unsupported');
+    const keyName = item => {
+      const key = item.propertyName ?? item.name;
+      return ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : ts.isNumericLiteral(key) ? String(Number(key.text)) : undefined;
+    };
+    const plain = !first.dotDotDotToken && !first.initializer && ts.isIdentifier(first.name) && keyName(first) !== undefined;
+    if (!plain && source !== undefined && (first.dotDotDotToken || keyName(first) === undefined)) {
+      fail(first, 'the first element of a pattern of a dynamically typed value must name a property');
+    }
+    const { statements, ir } = hold(plain && source !== undefined ? dyn('destructure', [value.ir], { name: keyName(first)
+      + (source === null ? '' : '\n' + source) }) : value.ir, value.ir.kind === 'variable' && !(plain && source !== undefined));
+    const taken = [];
+    for (const item of pattern.elements) {
+      if (item.dotDotDotToken) {
+        // The other properties, in a new object.
+        const copy = hold(dyn('object', [dyn('spread', [ir])]), false);
+        statements.push(...copy.statements, ...taken.map(key => ({ kind: 'expr', value: dyn('delete', [copy.ir, key]) })),
+          ...bind(item.name, { type: DYN, ir: copy.ir }));
+        continue;
+      }
+      const name = keyName(item);
+      if (name === undefined) fail(item, 'a computed key in a pattern of a dynamically typed value is unsupported');
+      taken.push(textIr(name));
+      const read = dyn('get', [ir, textIr(name)]);
+      statements.push(...bind(item.name, patternDefault(item, read, locals)));
+    }
+    return statements;
+  }
+  // A property or element with a default, which applies when it is `undefined`.
+  function patternDefault(item, read, locals) {
+    if (!item.initializer) return { type: DYN, ir: read };
+    const name = fresh('part');
+    const fallback = ctx.stripParens(item.initializer);
+    const given = ts.isArrayLiteralExpression(fallback) || ts.isObjectLiteralExpression(fallback) ? dataReason(fallback, locals) : lower(fallback, locals);
+    return { type: DYN, ir: bindIr(name, read, condIr(dyn('typeis', [varIr(name)], { name: 'undefined' }), box(given, item.initializer).ir, varIr(name))) };
+  }
+  // `const [a, , b = 1, ...rest] = value`.
+  function arrayPattern(pattern, value, source, locals, { bind, hold }) {
+    const items = hold(dyn('elements', [value.ir], source ? { name: source } : {}), false, ctx.arrayOf(DYN));
+    const statements = items.statements;
+    pattern.elements.forEach((item, position) => {
+      if (ts.isOmittedExpression(item)) return;
+      if (item.dotDotDotToken) {
+        statements.push(...bind(item.name, { type: DYN,
+          ir: dyn('box', [{ kind: 'arrayslice', input: items.ir, start: numLit(position) }]) }));
+        return;
+      }
+      const read = dyn('fromoptional', [{ kind: 'arrayat', input: items.ir, index: numLit(position) }]);
+      statements.push(...bind(item.name, patternDefault(item, read, locals)));
+    });
+    return statements;
+  }
+  // How V8 names what a pattern takes apart: the text of a name, property reads or a call; null
+  // where that is not modelled.
+  const patternSource = node => calleeText(node) ?? null;
+
+  // `Object.is(a, b)` of dynamic values.
+  function sameValue(left, right) {
+    const [a, b] = [fresh('is'), fresh('is')];
+    const number = name => dyn('typeis', [varIr(name)], { name: 'number' });
+    const read = name => dyn('unbox', [varIr(name)], { type: 'f64' });
+    return bindIr(a, left, bindIr(b, right, condIr({ kind: 'binary', op: '&&', left: number(a), right: number(b) },
+      { kind: 'samevalue', left: read(a), right: read(b) }, dyn('equals', [varIr(a), varIr(b)]))));
+  }
+
+  return { objectPattern, arrayPattern, patternSource, sameValue, boxable, boxedPrimitive, viewable: target => target !== DYN && !unboxable(target) && !/^fn</u.test(target), snapshot, anyArray, compoundAssign, checkedReceiver, elements, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), markMissing: symbol => missing.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
     dataReason, calleeText,
     fromOptional: ir => dyn('fromoptional', [ir]), truthy: value => ({ type: 'bool', ir: dyn('truthy', [value.ir]) }),
     text: value => dyn('text', [value.ir]), parse: (text, reviver) => ({ type: DYN, ir: dyn('parse', reviver ? [text.ir, reviver] : [text.ir]) }) };
