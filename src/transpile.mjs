@@ -46,6 +46,7 @@ import { specializeGenerics } from './specialize.mjs';
 import { inferredType, instantiateType } from './instantiate.mjs';
 import { createComputedTypes } from './computed-types.mjs';
 import { anyInstances, createErasedGenerics } from './erased-generics.mjs';
+import { createGrowingClasses } from './growing-classes.mjs';
 import { createHeldTypes } from './held-types.mjs';
 import { rewriteDestructuring } from './destructuring-forms.mjs';
 import { rewriteGenericMembers, writtenMemberNames } from './generic-members.mjs';
@@ -1549,6 +1550,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const genericTemplates = [];
   const genericDecls = keyed();
   const pendingClasses = [];
+  const growing = createGrowingClasses({ checker, mentions: type => openType(type), classOf: symbol => classBySymbol.get(canonical(symbol)) });
   let membersReady = false;
   // While roots are first placed, a class whose generic base takes a class argument not yet
   // placed waits (`extends Factory<Animal>`); it is placed once the other classes are.
@@ -2308,8 +2310,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (type.isUnionOrIntersection()) return type.types.some(part => openType(part, depth + 1));
     const args = [...type.aliasTypeArguments ?? [], ...type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : []];
     if (args.some(arg => openType(arg, depth + 1))) return true;
-    // An object literal's own type, over values of generic code (`{ value: this.v }`).
-    return Boolean(type.objectFlags & ts.ObjectFlags.Anonymous && type.symbol?.flags & ts.SymbolFlags.ObjectLiteral) && !args.length
+    // An object literal's own type, over values of generic code (`{ value: this.v }`), or a type written
+    // as one (`{ value: T }`).
+    return Boolean(type.objectFlags & ts.ObjectFlags.Anonymous && type.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral)) && !args.length
       && checker.getPropertiesOfType(type).some(property => openType(checker.getTypeOfSymbol(property), depth + 1));
   }
   // A generic interface or alias instantiated with a Uint8Array (`Source<Uint8Array>`): its
@@ -29893,7 +29896,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const thisType = classType(info);
     for (const member of info.methods) {
-      if (member.kind === 'method' && member.decl.typeParameters?.length) {
+      if (member.kind === 'method' && (member.decl.typeParameters?.length
+          || info.template && !info.base && !info.template.extended && !member.base && member.decl.body && growing(info.template, member.decl))) {
         if (member.base) fail(member.decl, 'a generic method cannot override a method');
         member.binding = { name: memberFnName(joinName(`${prefix}${member.static ? '_static' : ''}`, snake(member.key))),
           module: info.node.getSourceFile(), declaration: member.decl, subst: info.subst, generic: true, instances: new Map(),

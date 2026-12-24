@@ -33,3 +33,20 @@ for (const name of programs('.')) {
 for (const name of programs('forms')) {
   test(`form ${name} matches Node.js`, t => matchesNode(t, readFileSync(join(directory, 'forms', name + '.ts'), 'utf8')));
 }
+
+// A method making its class at a larger type is compiled where it is called; calls that would need
+// ever larger ones are not.
+test('a class instantiated without end is refused', t => {
+  const space = workspace(t);
+  space.write('entry.ts', `
+class Deep<T> {
+  constructor(readonly v: T) {}
+  dig(n: number): number { return n === 0 ? 0 : 1 + this.up().dig(n - 1); }
+  up(): Deep<T[]> { return new Deep<T[]>([this.v]); }
+}
+export function a(): string { return String(new Deep(1).dig(3)); }
+`);
+  const result = space.compile();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /too many instantiations of a generic class/u);
+});
