@@ -1972,6 +1972,19 @@ impl<'m> Emitter<'m> {
                         .borrow_mut()
                         .insert_str(header + 1, "#[allow(clippy::unnecessary_unwrap)]\n");
                 }
+                // `if (x === undefined) return null;` keeps its form.
+                let returns_missing = self.output.borrow()[header..]
+                    .lines()
+                    .zip(self.output.borrow()[header..].lines().skip(1))
+                    .any(|(test, then)| {
+                        test.ends_with(".is_none() {")
+                            && then.trim_start() == "return ::core::option::Option::None;"
+                    });
+                if returns_missing {
+                    self.output
+                        .borrow_mut()
+                        .insert_str(header + 1, "#[allow(clippy::question_mark)]\n");
+                }
                 // An optional function parameter is reborrowed at each use, even its last one;
                 // `dyn FnMut` parameter types count as complex to Clippy.
                 if self.output.borrow()[header..].contains(".as_deref_mut()") {
@@ -2940,6 +2953,13 @@ impl<'m> Emitter<'m> {
                 let rust = self.expression(value, scope)?.rust;
                 let emitted = self.emitted_name(name, scope);
                 self.line(depth, &format!("{emitted} = {rust};"));
+            }
+            // A write by a key none of those its type names (see `Expr::Unwrap`).
+            Stmt::Expr {
+                value: value @ Expr::Unwrap { value: missing },
+            } if matches!(&**missing, Expr::Undefined { .. }) => {
+                let stop = self.expression(value, scope)?;
+                self.line(depth, &format!("{};", stop.rust));
             }
             Stmt::Expr { value } => {
                 if !matches!(
@@ -11169,7 +11189,15 @@ impl<'m> Emitter<'m> {
                 let Some(defined) = value.ty.defined() else {
                     return invalid("only optional values can be unwrapped");
                 };
-                if defined == Scalar::unit() && read_only(value_ir) {
+                if matches!(value_ir, Expr::Undefined { .. }) {
+                    // A value known to be missing: the read of a property by a key that is none
+                    // of those its type names.
+                    (
+                        defined,
+                        "::core::panic!(\"a key outside those its type names is unsupported\")"
+                            .to_owned(),
+                    )
+                } else if defined == Scalar::unit() && read_only(value_ir) {
                     // `undefined` is the only value of an optional `undefined`.
                     (defined, String::from("()"))
                 } else {

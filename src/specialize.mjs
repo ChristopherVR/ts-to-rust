@@ -11,6 +11,10 @@
 // class must have one list, as its objects print and compare by their class. The lists of code
 // inside generic code are known once that code is written out, so the rewrite repeats.
 //
+// Where that is not enough, code over the keys of an object type is written out too
+// (`keys`; src/specialize-keys.mjs). A call's list names all the keys its arguments have, also
+// where TypeScript infers fewer.
+//
 // The compiler edits the sources, builds the program again from the edited text (TypeScript
 // checks it) and compiles that program; diagnostics point at the source as written.
 import ts from 'typescript';
@@ -18,41 +22,64 @@ import { evaluatedTextsOf } from './const-eval.mjs';
 import { projectModules } from './class-rewrite.mjs';
 import { rebuild } from './binding-rewrite.mjs';
 import { applyEdits } from './source-edits.mjs';
+import { keyPlans, widerKeys } from './specialize-keys.mjs';
 
 const ROUNDS = 12;
 const COPIES = 8;
+const KEY_ROUNDS = 40;
 
-export function specializeGenerics(program, entry, host, errorsOf) {
+export function specializeGenerics(program, entry, host, errorsOf, keys = false, classNames = undefined) {
   let current;
   // Declarations whose rewrite does not check, by name and file.
   const refused = new Set();
-  for (let round = 0; round < ROUNDS; round++) {
+  // A plan marked `tentative` that does not check on its own may once others follow (a class whose
+  // methods need a copy per key): `{ id, from, errors, refused }`, given up when none is left.
+  let trial;
+  for (let round = 0; round < (keys ? KEY_ROUNDS : ROUNDS); round++) {
     const base = current ?? program;
-    const plans = plansOf(base, base.getSourceFile(entry.fileName)).filter(plan => !refused.has(plan.id));
-    if (!plans.length) break;
+    const plans = plansOf(base, base.getSourceFile(entry.fileName), keys, refused, classNames)
+      .filter(plan => !refused.has(plan.id) && !trial?.refused.has(plan.id));
+    if (!plans.length) {
+      if (!trial) break;
+      current = trial.from;
+      refused.add(trial.id);
+      trial = undefined;
+      continue;
+    }
     const written = chosen => {
       const edits = new Map();
       for (const plan of chosen) for (const { file, ...edit } of plan.edits) edits.set(file, [...edits.get(file) ?? [], edit]);
       const evaluated = new Map(evaluatedTextsOf(base) ?? []);
       for (const file of edits.keys()) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
       const next = rebuild(base, host, edits, evaluated);
-      return errorsOf(next).length ? undefined : next;
+      const errors = errorsOf(next);
+      if (errors.length && process.env.TS_TO_RUST_TRACE_GAPS) {
+        console.error(`specialized (${chosen.map(plan => plan.id.split('\0').slice(1).join(' ')).join(', ')}): ${ts.flattenDiagnosticMessageText(errors[0].messageText, ' ')}`);
+      }
+      return { next, errors: errors.length };
     };
     // Those whose edits stand apart, together.
     const chosen = [];
     for (const plan of plans) if (!chosen.some(other => overlap(plan, other))) chosen.push(plan);
-    let next = written(chosen);
-    if (!next && chosen.length > 1) next = written(chosen.slice(0, 1));
-    if (next) current = next;
-    else refused.add(chosen[0].id);
+    const allowed = trial?.errors ?? 0;
+    let result = written(chosen);
+    if (result.errors > allowed && chosen.length > 1) result = written(chosen.slice(0, 1));
+    if (result.errors <= allowed) {
+      current = result.next;
+      if (trial) trial = result.errors ? { ...trial, errors: result.errors } : undefined;
+    } else if (trial) trial.refused.add(chosen[0].id);
+    else if (chosen[0].tentative) {
+      trial = { id: chosen[0].id, from: current, errors: result.errors, refused: new Set() };
+      current = result.next;
+    } else refused.add(chosen[0].id);
   }
-  return current;
+  return trial ? trial.from : current;
 }
 
 const overlap = (a, b) => a.edits.some(x => b.edits.some(y => x.file === y.file && x.start < y.end && y.start < x.end
   || x.file === y.file && x.start === y.start));
 
-function plansOf(program, entry) {
+function plansOf(program, entry, keys, refused, classNames) {
   const checker = program.getTypeChecker();
   const files = [...projectModules(program, checker, entry)];
   const symbolOf = node => {
@@ -78,7 +105,8 @@ function plansOf(program, entry) {
         parameters: holder.typeParameters.map(parameter => checker.getTypeAtLocation(parameter)) });
     });
   }
-  if (!found.size) return [];
+  const plans = keys ? keyPlans(program, files, entry, type => !holdsParameter(type, checker), classNames) : [];
+  if (!found.size) return plans;
   for (const file of files) {
     walk(file, node => {
       if (!ts.isIdentifier(node)) return;
@@ -119,9 +147,11 @@ function plansOf(program, entry) {
     return types && { types: [...types], written: parent.typeArguments, at: parent };
   }
 
-  const plans = [];
   for (const item of found.values()) {
     if (item.broken || !item.uses.length) continue;
+    const id = `${item.file.fileName}\0${item.name}`;
+    const wide = !ts.isClassDeclaration(item.node) && !refused.has(`${id}\0wider`)
+      ? widerKeys(item.uses.map(use => use.at), item.holder, checker) : undefined;
     const own = types => types.length >= item.parameters.length && item.parameters.every((parameter, index) => types[index] === parameter);
     const lists = new Map();
     let open = false;
@@ -129,13 +159,13 @@ function plansOf(program, entry) {
       use.types = use.types.slice(0, item.parameters.length);
       if (own(use.types)) { use.own = true; continue; }
       if (use.types.length !== item.parameters.length || use.types.some(type => holdsParameter(type, checker))) { open = true; break; }
-      const texts = use.types.map(type => checker.typeToString(type, item.node,
+      const texts = use.types.map((type, index) => wide?.get(use.at)?.[index] ?? checker.typeToString(type, item.node,
         ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseSingleQuotesForStringLiteralType));
       use.key = texts.join('\0');
       lists.set(use.key, texts);
     }
     if (open || !lists.size) continue;
-    const id = `${item.file.fileName}\0${item.name}`;
+    const planId = wide ? `${id}\0wider` : id;
     const symbols = new Map(item.holder.typeParameters.map((parameter, index) => [checker.getSymbolAtLocation(parameter.name), index]));
     const text = item.file.text;
     const angle = list => ({ start: list.pos - 1, end: text.indexOf('>', list.end) + 1, text: '' });
@@ -174,7 +204,7 @@ function plansOf(program, entry) {
       end: use.file.text.indexOf('>', use.written.end) + 1, text: '' }] : [];
     if (lists.size === 1) {
       const [texts] = lists.values();
-      plans.push({ id, edits: [...inside(texts).map(edit => ({ file: item.file, ...edit })), ...outside.flatMap(unwritten)] });
+      plans.push({ id: planId, edits: [...inside(texts).map(edit => ({ file: item.file, ...edit })), ...outside.flatMap(unwritten)] });
       continue;
     }
     // One copy per list, of a function every caller of which is in its module.
@@ -184,7 +214,7 @@ function plansOf(program, entry) {
     const names = new Map([...lists.keys()].map((key, index) => [key, `${item.name}_tsrv${index}`]));
     const copies = [...lists].map(([key, texts]) => applyEdits(text.slice(start, end),
       inside(texts, names.get(key)).map(edit => ({ ...edit, start: edit.start - start, end: edit.end - start }))).text);
-    plans.push({ id, edits: [{ file: item.file, start, end, text: copies.join('\n') }, ...outside.flatMap(use => [
+    plans.push({ id: planId, edits: [{ file: item.file, start, end, text: copies.join('\n') }, ...outside.flatMap(use => [
       { file: use.file, start: use.node.getStart(), end: use.node.end, text: names.get(use.key) }, ...unwritten(use)])] });
   }
   return plans;

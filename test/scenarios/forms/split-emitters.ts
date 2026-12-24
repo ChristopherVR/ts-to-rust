@@ -1,0 +1,3 @@
+type A = { hi: [n: number, s: string]; bye: [] }; type B = { x: [ok: boolean] };
+class Em<M extends Record<string, unknown[]>> { hs: { [K in keyof M]?: ((...args: M[K]) => void)[] } = {}; count = 0; on<K extends keyof M>(k: K, f: (...args: M[K]) => void): this { (this.hs[k] ??= []).push(f); this.count++; return this; } emit<K extends keyof M>(k: K, ...args: M[K]): void { this.hs[k]?.forEach(h => h(...args)); } }
+export function main(): string { const out: string[] = []; const a = new Em<A>(), b = new Em<B>(); a.on('hi', (n, s) => out.push(n + s)).on('bye', () => out.push('bye')); b.on('x', ok => out.push(String(ok))); a.emit('hi', 1, 'q'); a.emit('bye'); b.emit('x', true); return out.join() + a.constructor.name + b.constructor.name + a.count + b.count; }

@@ -1,0 +1,2 @@
+type C = { kind: 'a'; value: unknown } | { kind: 'b' | 'c'; items: C[] };
+export function main(): string { const go = (c: C): string => { if (c.kind === 'a') { if (Array.isArray(c.value)) { return `(${c.value.map(() => '?').join(', ')})`; } return `?`; } return `(${c.items.map(go).join(` ${c.kind.toUpperCase()} `)})`; }; return [{ kind: 'a', value: [1, 'b'] } as C, { kind: 'a', value: 2 } as C].map(go).join(); }

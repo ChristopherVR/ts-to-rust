@@ -1,0 +1,3 @@
+type G<N extends string> = Record<N, Partial<Record<N, number>>>;
+function reach<N extends string>(g: G<N>, from: N): N[] { const seen = new Set<N>([from]); const todo: N[] = [from]; while (todo.length) { const at = todo.pop()!; for (const n of Object.keys(g[at]) as N[]) if (!seen.has(n)) { seen.add(n); todo.push(n); } } return [...seen]; }
+export function main(): string { const g: G<'a' | 'b' | 'c'> = { c: { a: 1 }, a: { b: 2, c: 1 }, b: {} }; const h: G<'x' | 'y'> = { x: { y: 1 }, y: { x: 1 } }; return [reach(g, 'a'), reach(g, 'c'), reach(g, 'b'), reach(h, 'x')].map(l => l.join('')).join(); }
