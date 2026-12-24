@@ -2020,6 +2020,12 @@ impl<'m> Emitter<'m> {
                 if params.iter().any(|param| param.ty.has_function())
                     || self.output.borrow()[header..].contains("OrObjectOrObject2<")
                     || self.output.borrow()[header..].contains("OrArray2")
+                    || self.output.borrow()[header..]
+                        .split("::core::option::Option<::core::option::Option<self::__tsr_union::")
+                        .skip(1)
+                        .any(|union| {
+                            union.trim_start_matches(char::is_alphanumeric).starts_with('<')
+                        })
                 {
                     self.output
                         .borrow_mut()
@@ -7633,7 +7639,7 @@ impl<'m> Emitter<'m> {
             }
             UnionOp::Text => {
                 if members.iter().any(|member| {
-                    member.union_object_element().is_some() || member.func_signature().is_some()
+                    member.union_object_element().is_some()
                 }) || members.last().is_some_and(|member| member.is_class())
                     || members.contains(&Scalar::host(crate::types::Host::Buffer))
                     || members.contains(&Scalar::date())
@@ -7659,6 +7665,11 @@ impl<'m> Emitter<'m> {
                         format!("self::__tsr_bigint::to_text({borrow}{name}, 10.0)")
                     }
                     _ if member == Scalar::symbol() => format!("{name}.text()"),
+                    // (Its source text, which the compiled program does not have.)
+                    _ if member.func_signature().is_some() => {
+                        "::core::panic!(\"converting a function to a string is unsupported\")"
+                            .to_owned()
+                    }
                     _ => take(name, member),
                 });
                 (Scalar::Text, match_arms(arms))

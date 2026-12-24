@@ -19,7 +19,6 @@ const REFUSED = {
   'option-pipe': /unsupported parameter type: Fn<any, any>\[\]/u,
   result: /unsupported parameter type: \(t: never\) => unknown/u,
   validator: /unsupported result type: Schema<T \| undefined>/u,
-  vdom: /unsupported parameter type: \(Props & \{ key\?: string; \}\) \| null/u,
   zodlike: /cannot infer a supported type for T/u,
 };
 

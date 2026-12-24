@@ -449,7 +449,7 @@ impl Emitter<'_> {
                 }
                 code.push_str("} ");
             }
-            JsonShape::Null => code.push_str(&format!("let _ = {var}; {NULL} ")),
+            JsonShape::Null | JsonShape::Function => code.push_str(&format!("let _ = {var}; {NULL} ")),
             JsonShape::Empty => {
                 code.push_str(&format!(
                     "let _ = {var}; out.extend_from_slice(&[123, 125]); "
@@ -629,6 +629,48 @@ impl Emitter<'_> {
         key: &str,
         code: &mut String,
     ) -> Result<()> {
+        // (An optional member is tested once it is known to be there.)
+        if !matches!(shape, JsonShape::Opt { null: false, .. })
+            && let Some(function) = Self::json_function(shape, ty)
+        {
+            let mut member = String::new();
+            self.json_defined(shape, ty, var, depth, key, &mut member)?;
+            code.push_str(&format!(
+                "if !::core::matches!({var}, {function}) {{ {member}}} "
+            ));
+            return Ok(());
+        }
+        self.json_defined(shape, ty, var, depth, key, code)
+    }
+
+    /// The pattern of the function a union value may hold.
+    fn json_function(shape: &JsonShape, ty: Scalar) -> Option<String> {
+        match shape {
+            JsonShape::Opt { v, .. } => Some(format!(
+                "::core::option::Option::Some({})",
+                Self::json_function(v, ty.defined()?)?
+            )),
+            JsonShape::Union { members, .. } => {
+                let index = members
+                    .iter()
+                    .position(|member| matches!(member, JsonShape::Function))?;
+                let variant = ty.union_variant(*ty.union_members()?.get(index)?)?;
+                Some(format!("{}::{variant}(_)", super::union_path(ty)))
+            }
+            _ => None,
+        }
+    }
+
+    /// An object member that is no function.
+    fn json_defined(
+        &self,
+        shape: &JsonShape,
+        ty: Scalar,
+        var: &str,
+        depth: usize,
+        key: &str,
+        code: &mut String,
+    ) -> Result<()> {
         if matches!(shape, JsonShape::Dyn) {
             // A member writing nothing (`undefined`, a function) is taken back.
             code.push_str(&format!(
@@ -652,9 +694,15 @@ impl Emitter<'_> {
             };
             let next = format!("__tsr_json_{}", depth + 1);
             code.push_str(&format!(
-                "if let ::core::option::Option::Some({next}) = {var} {{ let {next}: &{} = {next}; {COMMA} {key}",
+                "if let ::core::option::Option::Some({next}) = {var} {{ let {next}: &{} = {next}; ",
                 Self::json_view(inner)
             ));
+            if Self::json_function(v, inner).is_some() {
+                self.json_member(v, inner, &next, depth + 1, key, code)?;
+                code.push_str("} ");
+                return Ok(());
+            }
+            code.push_str(&format!("{COMMA} {key}"));
             self.json_write(v, inner, &next, depth + 1, code)?;
             code.push_str("} ");
             return Ok(());

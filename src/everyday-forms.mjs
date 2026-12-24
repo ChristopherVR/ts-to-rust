@@ -10,6 +10,8 @@
 //   constructor(now = Date.now) {}        constructor(now = () => Date.now()) {}
 //   const [a, b] = this.f as [T, T];      const a = this.f[0]!, b = this.f[1]!;
 //   interface P { a: X; [k: string]: unknown }  interface P { a: X }, where nothing uses the rest
+//   type P = Record<string, X | Y> & { a?: X }  type P = Record<string, X | Y>, reading `p.a as X`
+//   const { a, ...rest } = dictionary;    const d = dictionary, a = d['a'], rest = { ...d }; delete rest['a'];
 //
 // The program written must check as TypeScript; a form that does not is left as it was.
 import ts from 'typescript';
@@ -31,7 +33,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, clockValues, openShapes, tupleViews];
+const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, clockValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests];
 
 export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
@@ -230,4 +232,118 @@ function tupleViews(node, list, { checker }) {
     parts.push(`${element.name.text} = ${source.getText()}[${index}]!`);
   }
   if (parts.length) list.push({ start: node.getStart(), end: node.end, text: parts.join(', ') });
+}
+
+// Whether a type is a dictionary: a string index signature and nothing else.
+const isDictionary = (checker, type) => Boolean(type.flags & ts.TypeFlags.Object && !checker.getPropertiesOfType(type).length
+  && !type.getCallSignatures().length && !type.getConstructSignatures().length
+  && checker.getIndexInfosOfType(type).length === 1 && checker.getIndexTypeOfType(type, ts.IndexKind.String));
+
+// The dictionary of an intersection of one with optional members it could hold anyway
+// (`Record<string, string | number> & { key?: string }`), or undefined.
+function dictionaryOf(checker, type) {
+  if (!type.isIntersection()) return undefined;
+  const [dictionary, ...others] = type.types.filter(part => isDictionary(checker, part));
+  if (!dictionary || others.length) return undefined;
+  const held = checker.getIndexTypeOfType(dictionary, ts.IndexKind.String);
+  const members = type.types.filter(part => part !== dictionary);
+  return members.every(part => part.flags & ts.TypeFlags.Object && checker.getPropertiesOfType(part).length
+    && !part.getCallSignatures().length && !part.getConstructSignatures().length && !checker.getIndexInfosOfType(part).length
+    && checker.getPropertiesOfType(part).every(member => member.flags & ts.SymbolFlags.Optional && !(member.flags & ts.SymbolFlags.Method)
+      && checker.isTypeAssignableTo(checker.getNonNullableType(checker.getTypeOfSymbol(member)), held))) ? dictionary : undefined;
+}
+const printed = (checker, type, node) => checker.typeToString(type, node, ts.TypeFormatFlags.NoTruncation);
+
+// The members only say which of the dictionary's values some keys have: the type is the
+// dictionary, and reading such a key asserts it (a value of another type stops the program).
+function dictionaryMembers(file, list, { checker }) {
+  if (!ts.isSourceFile(file)) return;
+  const edits = [];
+  let known = true, typed = false;
+  const shaped = node => {
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
+    return (type.isUnion() ? type.types : [type]).some(part => dictionaryOf(checker, part));
+  };
+  (function visit(node) {
+    if (ts.isIntersectionTypeNode(node)) {
+      const type = checker.getTypeFromTypeNode(node);
+      const dictionary = dictionaryOf(checker, type);
+      const written = dictionary && node.types.find(part => checker.getTypeFromTypeNode(part) === dictionary);
+      if (written) {
+        edits.push({ start: node.getStart(), end: node.end, text: written.getText() });
+        typed = true;
+        return;
+      }
+    }
+    if (ts.isPropertyAccessExpression(node) && shaped(node.expression)) {
+      const type = checker.getNonNullableType(checker.getTypeAtLocation(node.expression));
+      if (checker.getPropertyOfType(type, node.name.text)) {
+        const parent = node.parent;
+        const target = ts.isAssignmentTarget(node) || ts.isDeleteExpression(parent)
+          || (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) && [K.PlusPlusToken, K.MinusMinusToken].includes(parent.operator);
+        if (node.flags & ts.NodeFlags.OptionalChain && (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)
+            || ts.isCallExpression(parent)) && parent.expression === node) known = false;
+        // (An index names a dictionary's key wherever a property could.)
+        edits.push({ start: node.expression.end, end: node.end,
+          text: `${node.questionDotToken ? '?.' : ''}[${JSON.stringify(node.name.text)}]` });
+        if (!target) {
+          // (After `delete` it reads as `undefined`, which the compiled dictionary finds out.)
+          const seen = checker.getTypeAtLocation(node);
+          const read = seen.flags & ts.TypeFlags.Undefined ? checker.getTypeOfSymbol(checker.getPropertyOfType(type, node.name.text)) : seen;
+          const text = printed(checker, read, node) + (read === seen ? '' : ' | undefined');
+          edits.push({ start: node.getStart(), end: node.getStart(), text: '(' },
+            { start: node.end, end: node.end, text: ` as ${text})` });
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+    // (A pattern that names such a member and takes the rest: see `dictionaryRests`.)
+    if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer && !node.type && shaped(node.initializer)) {
+      const parts = restParts(node, checker);
+      if (parts) edits.push(...parts);
+      else known = false;
+    }
+  })(file);
+  if (known && typed) list.push(...edits);
+}
+
+// The edits that take a dictionary apart one read at a time.
+function restParts(node, checker) {
+  const statement = node.parent.parent;
+  if (!ts.isVariableStatement(statement) || statement.modifiers?.length || node.parent.declarations.length !== 1
+      || !(ts.isBlock(statement.parent) || ts.isSourceFile(statement.parent) || ts.isCaseOrDefaultClause(statement.parent))) return undefined;
+  const type = checker.getNonNullableType(checker.getTypeAtLocation(node.initializer));
+  const shapes = (type.isUnion() ? type.types : [type]).filter(part => checker.getPropertiesOfType(part).length
+    || checker.getIndexInfosOfType(part).length);
+  const [dictionary, ...others] = new Set(shapes.map(part => isDictionary(checker, part) ? part : dictionaryOf(checker, part)));
+  if (!dictionary || others.length) return undefined;
+  const text = printed(checker, dictionary, node);
+  const name = `__tsr_dict${node.getStart()}`;
+  const reads = [], keys = [];
+  let rest = '';
+  for (const element of node.name.elements) {
+    if (!ts.isIdentifier(element.name) || element.initializer || element.propertyName && !ts.isIdentifier(element.propertyName) && !ts.isStringLiteral(element.propertyName)) return undefined;
+    if (element.dotDotDotToken) {
+      reads.push(`${element.name.text}: ${text} = { ...${name} }`);
+      rest = element.name.text;
+      continue;
+    }
+    const key = JSON.stringify((element.propertyName ?? element.name).text);
+    const read = checker.getTypeAtLocation(element.name);
+    const named = shapes.some(part => checker.getPropertyOfType(part, JSON.parse(key)));
+    reads.push(`${element.name.text} = ${name}[${key}]${named ? ` as ${printed(checker, read, node)}` : ''}`);
+    keys.push(key);
+  }
+  const list = statement.declarationList;
+  const keyword = list.getText().slice(0, node.getStart() - list.getStart());
+  return [{ start: list.getStart(), end: node.initializer.getStart(), text: `const ${name}: ${text} = ` },
+    { start: statement.end, end: statement.end, text: `${statement.getText().endsWith(';') ? '' : ';'} ${keyword}${reads.join(', ')};`
+      + (rest ? keys.map(key => ` delete ${rest}[${key}];`).join('') : '') }];
+}
+
+// A dictionary's other entries: a copy of it without the keys the pattern names.
+function dictionaryRests(node, list, { checker }) {
+  if (!ts.isVariableDeclaration(node) || !ts.isObjectBindingPattern(node.name) || !node.initializer || node.type
+      || !node.name.elements.at(-1)?.dotDotDotToken) return;
+  list.push(...restParts(node, checker) ?? []);
 }

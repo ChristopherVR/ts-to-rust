@@ -180,6 +180,10 @@ impl Emitter<'_> {
         if let Some(frame) = self.callbacks.borrow().last() {
             let label = frame.label;
             return match value {
+                // (Clippy asks for parentheses around a block that loops.)
+                Some(value) if value.starts_with('{') || value.starts_with("'__tsr") => {
+                    format!("break '__tsr_cb_{label} ({value});")
+                }
                 Some(value) => format!("break '__tsr_cb_{label} {value};"),
                 None => format!("break '__tsr_cb_{label};"),
             };

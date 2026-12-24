@@ -267,6 +267,8 @@ pub(crate) enum JsonShape {
     Empty,
     /// A value that can only be `null`.
     Null,
+    /// The function member of a union: left out of an object, `null` in an array.
+    Function,
     /// A typed array: an object of its indexes.
     Typed,
     /// An `Option`: `None` is `null`, or `undefined` (skipped as an object property, `null`

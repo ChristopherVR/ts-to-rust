@@ -2359,7 +2359,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (table) indexedRecords.set(record.name, table);
     // (A recursive record is an object only for its Rust type: whether code changes it is found by
     // findSharedRecords.)
-    if (recursiveRecords.has(record.name)) shareRecord(record.name, undefined, { mutated: false });
+    if (recursiveRecords.has(record.name)) shareRecord(record.name, undefined, { mutated: Boolean(pending.mutated) });
     pending.name = record.name;
     const result = 'record<' + record.name + '>';
     recordsByType.set(type, result);
@@ -3339,9 +3339,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // must keep its identity across copies and subsequent narrowing.
         const record = recordOf(unionObject(union));
         if (record) {
-          // (A record still being built, one that holds itself in such a union, cannot be shared.)
-          if (tupleRecords.has(record) || unionRecordNames.has(record) || !recordList.some(known => known.name === record)) return undefined;
-          shareRecord(record);
+          if (tupleRecords.has(record) || unionRecordNames.has(record)) return undefined;
+          // (A record still being built, one that holds itself in such a union, is shared once it
+          // is: see `buildRecord`.)
+          if (recordList.some(known => known.name === record)) shareRecord(record);
+          else {
+            const itself = [...pendingRecords.values()].find(pending => pending.name === record);
+            if (!itself) return undefined;
+            itself.mutated = true;
+          }
         }
         return defined.length === type.types.length ? union : optionalOf(union);
       }
@@ -3850,6 +3856,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const type = toFunc(value.type);
       value = { type, ir: coerce(value, type, node) };
     }
+    if (union && elementOf(value.type) && !union.members.includes(value.type)) {
+      // The union's one array type, where it holds more than this new array's items.
+      const [list, ...others] = union.members.filter(member => elementOf(unshared(member) ?? ''));
+      const widened = list && !others.length && widenedArray(value, unshared(list), node);
+      if (widened) value = { type: unshared(list), ir: widened };
+      if (widened && unshared(list) !== list) value = { type: list, ir: { kind: 'objnew', class: sharedCollectionOf(list).name, fields: [widened] } };
+    }
     if (value.type === 'bytes' && union?.members.includes('typed<u8>')) {
       // The union owns its byte member. Apply the same sharing check as
       // storing the borrowed window directly in an owned Uint8Array.
@@ -4112,8 +4125,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const wanted = elementOf(target);
     const optionalElement = Boolean(element && wanted && definedOf(wanted) === element);
     const widerRecord = Boolean(element && wanted && canWidenRecord(element, wanted));
-    if (!optionalElement && !widerRecord || tupleOf(value.type) || !node) return undefined;
+    // (`number[]` given as `(number | string)[]`.)
+    const union = element && wanted && element !== wanted && unionAt(wanted);
+    const widerUnion = Boolean(union && !nullishOf(element) && !definedOf(element) && (unionOf(element) ?? [element]).every(member => union.members.includes(member)));
+    if (!optionalElement && !widerRecord && !widerUnion || tupleOf(value.type) || !node) return undefined;
     const bare = stripAssertions(node);
+    if (widerUnion && !optionalElement && !widerRecord) {
+      if (sharedInput || !(ts.isArrayLiteralExpression(bare)
+          || value.ir?.kind === 'arraycallback' && ['map', 'filter', 'flatmap'].includes(value.ir.op))) return undefined;
+      const item = '__tsr_widened' + chainCount++;
+      return { kind: 'arraycallback', op: 'map', input: value.ir, callback: { type: wanted, element: item,
+        body: [{ kind: 'return', value: coerce({ type: element, ir: { kind: 'variable', name: item } }, wanted) }] } };
+    }
     const fresh = ts.isArrayLiteralExpression(bare)
       || value.ir?.kind === 'arraycallback' && value.ir.op === 'map'
       || ts.isCallExpression(bare) && ts.isIdentifier(stripParens(bare.expression)) && funcs.has(targetSymbol(stripParens(bare.expression)));
@@ -4306,6 +4329,67 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     fail(node, `expected ${target}, got ${value.type}`);
   }
+  // The checked type of the items of the arrays a list holds `levels` deep, by their compiled type
+  // (an empty item is `null` or `undefined` as its own array says).
+  function flattenedItems(node, levels) {
+    let parts = [checker.getTypeAtLocation(node.expression.expression)];
+    const open = list => list.flatMap(type => type.isUnion() ? type.types : [type]);
+    for (let level = 0; level <= levels; level++) {
+      const lists = open(parts).filter(type => checker.isArrayType(type));
+      if (level === levels) {
+        return row => {
+          const items = lists.filter(type => unshared(valueType(type)) === row).map(type => checker.getTypeArguments(type)[0]);
+          const empty = type => open([type]).reduce((flags, part) => flags | part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined), 0);
+          if (!items.length || items.some(type => empty(type) !== empty(items[0]))) {
+            fail(node, 'flat over elements that are tuples, or only sometimes arrays, is unsupported');
+          }
+          return items[0];
+        };
+      }
+      parts = lists.map(type => checker.getTypeArguments(type)[0]);
+    }
+  }
+  // The `flatMap` callback that gives what `flat()` puts in the place of an element that is only
+  // sometimes an array (`T | T[] | null`): the items of an array, else the element itself.
+  function flattenedMixed(type, result, node, itemType) {
+    const inner = nullishOf(type) ?? definedOf(type) ?? type;
+    const members = unionOf(inner) ?? [inner];
+    const rowOf = member => elementOf(unshared(member) ?? '') && unshared(member);
+    if (!result || members.some(member => tupleOf(member) || typedOf(unshared(member) ?? member)) || !members.some(rowOf)) return undefined;
+    // (The result tells `null` and `undefined` apart where the elements do.)
+    if (nullishOf(type) && !nullishOf(result) || definedOf(type) && !definedOf(result)) return undefined;
+    const name = '__tsr_flat' + chainCount++;
+    const element = { kind: 'variable', name };
+    const give = value => ({ kind: 'return', value });
+    const only = value => give({ kind: 'arrayliteral', type: arrayOf(result), items: [value] });
+    const body = [];
+    let held = element;
+    if (nullishOf(type)) {
+      body.push({ kind: 'if', test: { kind: 'isundefined', value: held, negate: false }, yes: [only({ kind: 'undefined', type: result })] });
+      body.push({ kind: 'if', test: { kind: 'nullish', op: 'isnull', value: held },
+        yes: [only({ kind: 'some', value: { kind: 'undefined', type: optionalOf(nullishOf(result)) } })] });
+      held = { kind: 'unwrap', value: { kind: 'unwrap', value: held } };
+    } else if (definedOf(type)) {
+      body.push({ kind: 'if', test: { kind: 'isundefined', value: held, negate: false }, yes: [only({ kind: 'undefined', type: result })] });
+      held = { kind: 'unwrap', value: held };
+    }
+    const given = member => {
+      const value = unionOf(inner) ? { kind: 'union', op: 'get', value: held, type: member } : held;
+      const row = rowOf(member);
+      if (!row) return only(coerce({ type: member, ir: value }, result, node));
+      const items = row === member ? value : { kind: 'load', target: { kind: 'field', object: value, field: 'items' } };
+      if (elementOf(row) === result) return give({ kind: 'arrayslice', input: items, start: numberIr('f64', '0') });
+      const item = '__tsr_flat' + chainCount++;
+      return give({ kind: 'arraycallback', op: 'map', input: items, callback: { element: item, type: result,
+        body: [give(coerce({ type: elementOf(row), checked: itemType(row), ir: { kind: 'variable', name: item } }, result, node))] } });
+    };
+    for (const member of members.slice(0, -1)) {
+      body.push({ kind: 'if', test: { kind: 'union', op: 'is', value: held, type: member }, yes: [given(member)] });
+    }
+    body.push(given(members.at(-1)));
+    return { element: name, type: arrayOf(result), body };
+  }
+
   // The primitive union of a union, optional union or nullable union type.
   function unionAt(type) {
     const core = nullishOf(type) ?? definedOf(type) ?? type;
@@ -4330,7 +4414,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const smaller = unionAt(definedOf(target) ?? target);
     if (smaller && smaller.type === (definedOf(target) ?? target) && !nullishOf(target)
         && smaller.members.every(member => union.members.includes(member))
-        && (unionOf(value.type) ? !definedOf(target) : definedOf(value.type) && definedOf(target))) {
+        && (unionOf(value.type) ? !definedOf(target) : definedOf(value.type))) {
       const name = '__tsr_chain' + chainCount++;
       const held = { kind: 'variable', name };
       const wrap = member => ({ kind: 'union', op: unionWrapOp(member), type: smaller.type,
@@ -8286,6 +8370,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return ts.isForOfStatement(at.parent) && at.parent.expression === at && !at.parent.awaitModifier ? at.parent : undefined;
     };
     if (ts.isForOfStatement(parent) && parent.expression === read && !parent.awaitModifier && (array || keyed)) return parent;
+    // (`for...in` lists the keys once and asks the dictionary for each when its turn comes.)
+    if (ts.isForInStatement(parent) && parent.expression === read && dictOf(member.type)) return parent;
     if (!ts.isPropertyAccessExpression(parent) || parent.expression !== read || q(parent)
         || !ts.isCallExpression(parent.parent) || parent.parent.expression !== parent || q(parent.parent)) return undefined;
     const method = parent.name.text;
@@ -12364,6 +12450,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { t: 'bigint', before: units(written.slice(0, at)), after: units(written.slice(at + 1)), number: false };
   }
 
+  // How many arrays and dictionaries hold the value `jsonShape` looks at.
+  let jsonInside = 0;
+  function jsonItemShape(type, irType, node) {
+    jsonInside++;
+    try {
+      return jsonShape(type, irType, node);
+    } finally {
+      jsonInside--;
+    }
+  }
   // Records are entries of `jsonTable` (named by `ref`), so recursive types terminate.
   function jsonShape(type, irType, node) {
     type = substituted(type);
@@ -12382,7 +12478,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return { t: 'union', namespace: namespaceJsonHelper(type, node) };
     }
-    if (unionOf(irType)) return unionShape({ ts, checker, unionOf, valueType, heldMember, jsonShape, unsupported }, type, irType, node);
+    if (unionOf(irType)) return unionShape({ ts, checker, unionOf, valueType, heldMember, jsonShape, inside: jsonInside > 0, unsupported }, type, irType, node);
     const parts = type.isUnion() ? type.types : [type];
     const defined = checker.getNonNullableType(type);
     const nullish = nullishOf(irType);
@@ -12405,7 +12501,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (elementOf(irType)) {
       const element = checker.getIndexTypeOfType(defined, ts.IndexKind.Number);
       if (!element) unsupported('this array');
-      return { t: 'array', v: jsonShape(element, elementOf(irType), node) };
+      return { t: 'array', v: jsonItemShape(element, elementOf(irType), node) };
     }
     if (dictOf(irType)) {
       // (`Record<number, T>` has a numeric index: its keys are the same property names.)
@@ -12413,7 +12509,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // An enum object's values are numbers and strings (src/enums.mjs).
       if (!element && isEnumSymbol(defined.symbol)) return { t: 'dict', v: { t: unionOf(dictOf(irType)) ? 'union' : 'text' } };
       if (!element) unsupported('this dictionary');
-      return { t: 'dict', v: jsonShape(element, dictOf(irType), node) };
+      return { t: 'dict', v: jsonItemShape(element, dictOf(irType), node) };
     }
     if (mapOf(irType) || setOf(irType)) return { t: 'empty' };
     if (numericTyped(irType) || irType === 'bytes') return { t: 'typed' };
@@ -14778,7 +14874,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const read = { kind: 'variable', name };
       const base = nullishOf(element) ?? definedOf(element);
       const value = nullishOf(element) ? { kind: 'nullish', op: 'flatten', value: read } : read;
-      const kept = callType === arrayOf(base) ? { kind: 'unwrap', value } : nullishOf(element) && callType === arrayOf(optionalOf(base)) ? value : undefined;
+      const narrowed = elementOf(callType) ?? '';
+      const kept = callType === arrayOf(base) ? { kind: 'unwrap', value } : nullishOf(element) && callType === arrayOf(optionalOf(base)) ? value
+        // (Also of fewer of a union's members: `x => x !== null && x !== false`.)
+        : unionOf(base) && !nullishOf(narrowed) && (definedOf(narrowed) ?? narrowed) !== base
+          && [definedOf(narrowed) ?? narrowed].flatMap(type => unionOf(type) ?? [type]).every(member => unionOf(base).includes(member))
+          ? unionNarrowed({ type: optionalOf(base), ir: value }, narrowed, node) : undefined;
       if (kept) {
         return { type: callType, ir: { kind: 'arraycallback', op: 'map', input: ir,
           callback: { element: name, type: elementOf(callType), body: [{ kind: 'return', value: kept }] } } };
@@ -16878,14 +16979,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // An element only some of which are arrays, or a tuple, has no one element type to give.
       const listed = type => tupleOf(type) || elementOf(unshared(type) ?? '')
         || [definedOf(type), nullishOf(type)].some(inner => inner && listed(inner)) || unionOf(type)?.some(listed);
-      if ((levels < depth || runtimeDepth) && !elementOf(elementOf(current)) && listed(elementOf(current))) {
+      const mixed = levels < depth && !runtimeDepth && (levels + 1 === depth || !listed(elementOf(outType) ?? ''))
+        && flattenedMixed(elementOf(current), elementOf(outType), node, flattenedItems(node, levels + 1));
+      if (!mixed && (levels < depth || runtimeDepth) && !elementOf(elementOf(current)) && listed(elementOf(current))) {
         fail(node, 'flat over elements that are tuples, or only sometimes arrays, is unsupported');
       }
       if (runtimeDepth && nested(input.type)) {
         fail(node.arguments[0], 'flat over nested arrays requires a numeric literal depth or Infinity');
       }
       let ir = input.ir;
-      if (levels === 0) {
+      if (levels === 0 && !mixed) {
         ir = { kind: 'arrayslice', input: ir, start: { kind: 'literal', type: 'f64', value: '0' } };
         if (runtimeDepth) ir = { kind: 'bind', name: '__tsr_depth' + chainCount++, value: runtimeDepth.ir, then: ir };
       } else {
@@ -16899,6 +17002,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           ir = { kind: 'arrayflat', input: ir };
         }
       }
+      if (mixed) return { type: outType, ir: { kind: 'arraycallback', op: 'flatmap', input: ir, callback: mixed } };
       return { type: current, ir };
     }
     if (elementOf(readType) && name === 'slice' && node.arguments.length <= 2) {
@@ -26706,6 +26810,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           : { kind: 'assign', name: target.name, op: '=', value });
       }
       generators.checkSuspendedLoop(node, input);
+      const live = liveLoops.get(node);
+      liveLoops.delete(node);
+      if (live) {
+        // The dictionary the loop started with, whatever the body then assigns.
+        const handle = '__tsr_live' + forOfEntries++;
+        const items = { kind: 'load', target: { kind: 'field', object: { kind: 'variable', name: handle }, field: 'items' } };
+        return [{ kind: 'let', name: handle, type: live.type, mutable: false, value: live.ir },
+          { kind: 'forof', name: local.name, mutable, input: { kind: 'dictkeys', input: items }, body: [{ kind: 'if',
+            test: { kind: 'dicthas', input: items, key: { kind: 'variable', name: local.name }, inherited: false }, yes: body }] }];
+      }
       const present = { kind: 'dicthas', input: input.ir, key: { kind: 'variable', name: local.name }, inherited: false };
       return [{ kind: 'forof', name: local.name, mutable, input: { kind: 'dictkeys', input: input.ir }, body: [{ kind: 'if', test: present, yes: body }] }];
     }
