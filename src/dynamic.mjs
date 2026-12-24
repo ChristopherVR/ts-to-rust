@@ -290,8 +290,13 @@ export function createDynamic(ctx) {
       value = ctx.owned(value, node);
     }
     const nullish = value.type === 'nullunit' || (node && ctx.definedOf(value.type) && nullEmpty(checker.getTypeAtLocation(node)));
-    return { type: DYN, ir: dyn('box', [value.ir], nullish ? { null: true } : {}) };
+    const ir = dyn('box', [value.ir], nullish ? { null: true } : {});
+    if (unboxable(value.type)) primitives.add(ir);
+    return { type: DYN, ir };
   }
+  // Whether an operand is a primitive made dynamic, `undefined` or `null`.
+  const primitives = new WeakSet();
+  const boxedPrimitive = ir => ir?.kind === 'dyn' && (['undefined', 'null'].includes(ir.op) || primitives.has(ir));
 
   // A dynamic value read as the static `target` TypeScript gives it.
   function unbox(value, target, node, declared = node && checker.getTypeAtLocation(node), narrowed = false) {
@@ -1190,7 +1195,7 @@ export function createDynamic(ctx) {
       ] }];
   }
 
-  return { boxable, viewable: target => target !== DYN && !unboxable(target) && !/^fn</u.test(target), snapshot, anyArray, compoundAssign, checkedReceiver, elements, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), markMissing: symbol => missing.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
+  return { boxable, boxedPrimitive, viewable: target => target !== DYN && !unboxable(target) && !/^fn</u.test(target), snapshot, anyArray, compoundAssign, checkedReceiver, elements, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), markMissing: symbol => missing.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
     dataReason, calleeText,
     fromOptional: ir => dyn('fromoptional', [ir]), truthy: value => ({ type: 'bool', ir: dyn('truthy', [value.ir]) }),
     text: value => dyn('text', [value.ir]), parse: (text, reviver) => ({ type: DYN, ir: dyn('parse', reviver ? [text.ir, reviver] : [text.ir]) }) };

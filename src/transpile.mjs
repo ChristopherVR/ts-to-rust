@@ -92,6 +92,7 @@ import { createStringMethods } from './string-methods.mjs';
 import { createMixedLogical } from './mixed-logical.mjs';
 import { createHeldCallbacks } from './held-callbacks.mjs';
 import { createReadOnlyUnknown } from './readonly-unknown.mjs';
+import { createMadeHere, tellsCopies } from './dynamic-identity.mjs';
 import { createDynamicHosts } from './instance-dynamic.mjs';
 import { createInstanceProperties } from './instance-properties.mjs';
 import { IntlUnsupported, collatorSpec, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
@@ -12057,10 +12058,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (elementOf(value.type)) value = owned(value, node);
     else if (value.ir.kind === 'variable') {
-      if (!value.moved) movedRecord(bare, node, table);
+      if (!value.moved) copiedRecord(value.type, node, table, () => movedRecord(bare, node, table));
     }
     else if (!ts.isObjectLiteralExpression(bare) && !ts.isCallExpression(bare) && !ts.isNewExpression(bare)) {
-      fail(node, 'a record read from another value cannot become a dynamically typed value (JavaScript would share the object); copy it into a new object literal');
+      copiedRecord(value.type, node, table, () => fail(node, 'a record read from another value cannot become a dynamically typed value'
+        + ' (JavaScript would share the object); copy it into a new object literal'));
+    }
+    if (!table && !copiedBoxes.some(box => box.node === node) && !madeHere(bare)) {
+      copiedBoxes.push({ node, type: value.type, refusal: () => fail(node, 'a record that something else may hold cannot become a dynamically typed'
+        + ' value here (JavaScript would share the object, and the program changes or compares dynamic values); copy it into a new object literal') });
     }
     if (table) {
       // The static record carries a shared symbol table. A surviving typed
@@ -12136,6 +12142,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         fail(node, 'a record declared outside a loop or closure cannot become a dynamically typed value inside it');
       }
     }
+  }
+  // Records copied into dynamic values while something else may hold them, and what to refuse
+  // the program with if it could tell (see src/dynamic-identity.mjs).
+  const copiedBoxes = [];
+  const mentionsRecords = type => type === undefined || /\brecord</u.test(type);
+  const madeHere = createMadeHere({ checker, stripParens, currentFunction: () => currentFunction,
+    holds: node => mentionsRecords(safeValueType(typeAt(node))),
+    flat: node => recordFields(safeValueType(checker.getNonNullableType(typeAt(node))))?.every(field => !mentionsRecords(field.type)) });
+  function copiedRecord(type, node, table, refuse) {
+    if (table) return refuse();
+    try {
+      refuse();
+    } catch (error) {
+      copiedBoxes.push({ node, type, refusal: () => { throw error; } });
+    }
+  }
+  function checkCopiedBoxes() {
+    if (!copiedBoxes.length || !interop.ir() && !tellsCopies(emitted, dynamic.boxedPrimitive)) return;
+    const seen = new Set();
+    const want = type => {
+      if (!type || seen.has(type)) return;
+      seen.add(type);
+      identityRequests.want(type);
+      for (const held of recordFields(type) ?? []) want(held.type);
+      want(definedOf(type) ?? nullishOf(type) ?? elementOf(type) ?? dictOf(type));
+    };
+    for (const box of copiedBoxes) want(box.type);
+    copiedBoxes[0].refusal();
   }
   // Each optional field of a boxed record: an unset one is a missing property when no record
   // the program creates holds an explicit `undefined` there, a property holding `undefined`
@@ -33518,6 +33552,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
   }
   keepHiddenFields();
+  checkCopiedBoxes();
   const hosts = hostObjects?.finish({ inspect: dynamicInspected,
     json: program.getSourceFiles().some(file => !file.isDeclarationFile && file.text.includes('stringify')) }) ?? [];
   decideSpreads();
