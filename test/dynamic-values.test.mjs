@@ -1052,3 +1052,11 @@ test('dynamic values outside the exact forms fail at conversion', async t => {
     ['view passed as a record', "interface P { a: number }\nfunction g(p: P): number { return p.a; }\nexport function f(): number { const x = JSON.parse('{\"a\":1}') as P; return g(x); }\n", /cannot be used as/u],
   ]);
 });
+
+test('records and Sets become dynamic values and stay in use', async t => {
+  await compareStrings(t, 'export function f(): string { const a: unknown[] = [...new Set([1])]; return JSON.stringify(a); }\n', ['f']);
+  await compareStrings(t, 'interface P { a: number }\nfunction f(p: P): string { const x: Record<string, unknown> = { p }; return JSON.stringify(x); }\nexport function g(): string { return f({ a: 1 }); }\n', ['g']);
+  await compareStrings(t, 'interface P { a: number }\nexport function f(): string { const p: P = { a: 1 }; const x: unknown = p; return String(JSON.stringify(x)) + p.a; }\n', ['f']);
+  // (`JSON.stringify` of an unknown value may give undefined, which `+` does not take.)
+  await rejects(t, [['the JSON of an unknown value added to', 'interface P { a: number }\nexport function f(): string { const p: P = { a: 1 }; const x: unknown = p; return JSON.stringify(x) + p.a; }\n', /unsupported operand types for \+/u]]);
+});
