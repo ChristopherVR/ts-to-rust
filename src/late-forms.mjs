@@ -5,6 +5,9 @@
 //   const sub: Sub = { n: 1 };          const stop = () => late!.n;
 //                                       late = { n: 1 }; const sub: Sub = late;
 //
+//   const off = on(() => off());        const late: { value?: () => void } = {};
+//                                       const off = on(() => late.value!()); late.value = off;
+//
 //   signal<T>(undefined as T)           signal<T>(undefined), where the function takes
 //   function signal<T>(initial: T)      (initial: T | undefined) and reads it as `initial!`
 //
@@ -71,9 +74,17 @@ function lateLocals(node, list, { checker, catches }) {
     : checker.typeToString(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(node.name)), node, FORMAT);
   const name = fresh(file, `__tsr_late_${node.name.text}`);
   const start = block.getStart(file) + 1;
-  list.push({ start, end: start, text: ` let ${name}: (${type}) | undefined;` },
-    { start: statement.getStart(file), end: node.initializer.getStart(file), text: `${name} = ` },
-    { start: statement.end, end: statement.end, text: `${file.text[statement.end - 1] === ';' ? '' : ';'} const ${node.name.text}: ${type} = ${name};` });
+  // (A function is held in an object, whose field may lack it: a local cannot.)
+  const callable = (held.isUnion() ? held.types : [held]).some(part => part.getCallSignatures().length);
+  const end = file.text[statement.end - 1] === ';' ? '' : ';';
+  if (callable) {
+    list.push({ start, end: start, text: ` const ${name}: { value?: ${type} } = {};` },
+      { start: statement.end, end: statement.end, text: `${end} ${name}.value = ${node.name.text};` });
+  } else {
+    list.push({ start, end: start, text: ` let ${name}: (${type}) | undefined;` },
+      { start: statement.getStart(file), end: node.initializer.getStart(file), text: `${name} = ` },
+      { start: statement.end, end: statement.end, text: `${end} const ${node.name.text}: ${type} = ${name};` });
+  }
   // (One function for each constant: a declaration no other rewrite has to know.)
   const thrown = catches() && fresh(file, `__tsr_early_${node.name.text}${node.getStart(file)}`);
   if (thrown) {
@@ -81,7 +92,8 @@ function lateLocals(node, list, { checker, catches }) {
       + `"Cannot access '${node.name.text}' before initialization"); }` });
   }
   for (const use of early) {
-    const value = thrown ? `(${name} ?? ${thrown}())` : `${name}!`;
+    const early = callable ? `${name}.value` : name;
+    const value = thrown ? `(${early} ?? ${thrown}())` : `${early}!`;
     const text = ts.isShorthandPropertyAssignment(use.parent) ? `${use.text}: ${value}` : value;
     list.push({ start: use.getStart(file), end: use.end, text });
   }

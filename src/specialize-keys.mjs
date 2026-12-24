@@ -17,10 +17,6 @@
 //   { [K in keyof M]: (...args: M[K]) => void }   { a: (...args: M['a']) => void; b: ... }
 //
 //   (...args: [a: string, b: number]) => void     (a: string, b: number) => void
-//
-//   const off = on(() => off());                  const held: { off?: () => void } = {};
-//                                                 const off = on(() => (held.off ?? early())());
-//                                                 held.off = off;
 import ts from 'typescript';
 import { claimsKeys } from './key-claims.mjs';
 import { applyEdits } from './source-edits.mjs';
@@ -51,7 +47,7 @@ const named = values => values.map(quoted).join(' | ');
 export function keyPlans(program, files, entry, closed, classNames) {
   const checker = program.getTypeChecker();
   const context = { program, checker, files, entry, closed, classNames, textOf: (type, at) => checker.typeToString(type, at, FORMAT) };
-  return [...classPlans(context), ...casePlans(context), ...mappedPlans(context), ...tuplePlans(context), ...selfReads(context), ...methodPlans(context)];
+  return [...classPlans(context), ...casePlans(context), ...mappedPlans(context), ...tuplePlans(context), ...methodPlans(context)];
 }
 
 function symbolOf(node, checker) {
@@ -619,47 +615,6 @@ function parameterCount(signature, checker) {
   const last = signature.parameters.at(-1)?.valueDeclaration;
   if (last && ts.isParameter(last) && last.dotDotDotToken) return restCount(signature, checker) ?? Infinity;
   return signature.parameters.length;
-}
-
-// A constant that functions within its own initializer read (`const off = on(() => off())`): they
-// read it from an object given the value once it is there, and throw as JavaScript does before.
-function* selfReads({ checker, files, closed, textOf }) {
-  for (const file of files) {
-    const plans = [];
-    walk(file, node => {
-      if (!ts.isVariableStatement(node) || !(node.declarationList.flags & ts.NodeFlags.Const) || node.declarationList.flags & ts.NodeFlags.Using
-          || node.declarationList.declarations.length !== 1 || !ts.isBlock(node.parent)) return;
-      const [declaration] = node.declarationList.declarations;
-      const { name, initializer } = declaration;
-      if (!ts.isIdentifier(name) || !initializer || ts.isFunctionLike(strip(initializer))) return;
-      const symbol = checker.getSymbolAtLocation(name);
-      const type = checker.getTypeOfSymbol(symbol);
-      const reads = [];
-      let direct = false;
-      walk(initializer, child => {
-        if (ts.isTypeNode(child)) return false;
-        if (!ts.isIdentifier(child) || checker.getSymbolAtLocation(child) !== symbol && !(ts.isShorthandPropertyAssignment(child.parent) && child.text === name.text)) return undefined;
-        let at = child.parent;
-        while (at !== initializer.parent && !ts.isFunctionLike(at)) at = at.parent;
-        if (at === initializer.parent || ts.isShorthandPropertyAssignment(child.parent)) direct = true;
-        reads.push(child);
-        return undefined;
-      });
-      if (!reads.length || direct || !closed(type) || checker.getNonNullableType(type) !== type || type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Void)) return;
-      const fresh = base => {
-        while (file.identifiers?.has(base)) base += '_';
-        return base;
-      };
-      const held = fresh(`${name.text}_held`), early = fresh(`${name.text}_early`);
-      const text = declaration.type ? declaration.type.getText() : textOf(type, node);
-      plans.push({ id: `${file.fileName}\0self ${name.text} ${node.getStart()}`, edits: [
-        { file, start: node.getStart(), end: node.getStart(), text: `const ${held}: { value?: ${text} } = {}; ` },
-        ...reads.map(read => ({ file, start: read.getStart(), end: read.end, text: `(${held}.value ?? ${early}())` })),
-        { file, start: node.end, end: node.end, text: ` ${held}.value = ${name.text};` },
-        { file, start: file.end, end: file.end, text: `\nfunction ${early}(): never { throw new ReferenceError("Cannot access '${name.text}' before initialization"); }\n` }] });
-    });
-    yield* plans;
-  }
 }
 
 // The lists of a function's calls in which an argument has more keys than the list names:
