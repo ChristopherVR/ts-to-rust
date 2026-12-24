@@ -3,6 +3,13 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.140
+
+- Update the tests for union variants, typed array patterns and the linked list scenario (9ad5b05a)
+- Convert everyday application code: 40 scenario programs, 26 of them now matching Node.js (d0e7ce44)
+
+Built from main commit 9ad5b05a01accee36dc7beb4cac6d1b6042eec50.
+
 ## Unreleased
 
 - Forty programs written the way applications are (`test/scenarios`: stores, routers, parsers, a
