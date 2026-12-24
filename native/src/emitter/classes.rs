@@ -1728,7 +1728,32 @@ impl<'m> Emitter<'m> {
         })
     }
 
-    pub(super) fn instance_of(&self, value: &Expr, class: &str, scope: &Scopes) -> Result<String> {
+    /// The test for `class` of an object that is otherwise of the class `or`.
+    fn instance_choice(&self, root: &str, class: &str, or: Option<&str>) -> Result<String> {
+        let test = self.instance_predicate(root, class)?;
+        let Some(or) = or else {
+            return Ok(test);
+        };
+        let other = self.instance_predicate(root, or)?;
+        let covered = self
+            .variants(root)
+            .iter()
+            .all(|variant| self.extends(variant, class) || self.extends(variant, or));
+        if covered || test == "true" || other == "true" {
+            return Ok(test);
+        }
+        Ok(format!(
+            "{{ let first = {test}; ::core::assert!(first || {other}, \"an object of a generic class was made with other type arguments than it is used with, which is unsupported\"); first }}"
+        ))
+    }
+
+    pub(super) fn instance_of(
+        &self,
+        value: &Expr,
+        class: &str,
+        or: Option<&str>,
+        scope: &Scopes,
+    ) -> Result<String> {
         let ty = self.expression_type(value, scope)?;
         let (handle, optional) = match ty.defined() {
             Some(inner) => (inner, true),
@@ -1741,9 +1766,12 @@ impl<'m> Emitter<'m> {
             && let Expr::Variable { name } = value
             && self.held.borrow().as_deref() == Some(self.emitted_name(name, scope))
         {
-            return self.instance_predicate(&root, class);
+            return self.instance_choice(&root, class, or);
         }
-        let test = self.instance_test(&root, class)?;
+        let test = match (self.instance_choice(&root, class, or)?, or) {
+            (choice, Some(_)) if choice != "true" && choice != "false" => format!("|o| {choice}"),
+            _ => self.instance_test(&root, class)?,
+        };
         if optional {
             let input = match self.place(value, scope)? {
                 Some((place, _)) => format!("{place}.as_ref()"),

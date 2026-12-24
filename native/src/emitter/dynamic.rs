@@ -158,6 +158,7 @@ impl Emitter<'_> {
         ty: Option<Scalar>,
         name: Option<&str>,
         shape: Option<&JsonShape>,
+        classes: &[String],
         scope: &Scopes,
         propagate: bool,
     ) -> Result<(Scalar, String)> {
@@ -248,7 +249,7 @@ impl Emitter<'_> {
                     return invalid("unbox needs a type");
                 };
                 let rendered = self.dyn_value(&args[0], scope)?;
-                (target, self.unboxed(&rendered, target, null)?)
+                (target, self.unboxed(&rendered, target, null, classes)?)
             }
             // `value instanceof Date`, `Map`, `Set` or a class of the hierarchy `type`.
             D::IsHost => {
@@ -874,10 +875,16 @@ impl Emitter<'_> {
                     }
                     format!("match {value} {{ {} }}", arms.join(", "))
                 } else if let Some(element) = ty.element() {
+                    // (A copy of a borrowed array: of its elements.)
+                    let items = match value.strip_suffix(".to_vec()") {
+                        Some(place) if matches!(element, Scalar::F64 | Scalar::Bool) => {
+                            format!("{place}.iter().copied()")
+                        }
+                        Some(place) => format!("{place}.iter().cloned()"),
+                        None => format!("::std::iter::IntoIterator::into_iter({value})"),
+                    };
                     if element == Scalar::dynamic() {
-                        return Ok(format!(
-                            "{module}::Value::array(::std::iter::IntoIterator::into_iter({value}).collect())"
-                        ));
+                        return Ok(format!("{module}::Value::array({items}.collect())"));
                     }
                     let map = match element {
                         Scalar::F64 => format!("{module}::Value::Number"),
@@ -896,9 +903,7 @@ impl Emitter<'_> {
                             }
                         }
                     };
-                    format!(
-                        "{module}::Value::array(::std::iter::IntoIterator::into_iter({value}).map({map}).collect())"
-                    )
+                    format!("{module}::Value::array({items}.map({map}).collect())")
                 } else {
                     return invalid(format!("a {ty} value cannot become a dynamic value"));
                 }
@@ -1000,7 +1005,7 @@ impl Emitter<'_> {
 
     /// The static value of type `ty` a `dyn` value holds (TypeScript proved its kind; another
     /// kind panics). `null`: an optional target's `None` is `null`.
-    fn unboxed(&self, value: &str, ty: Scalar, null: bool) -> Result<String> {
+    fn unboxed(&self, value: &str, ty: Scalar, null: bool, classes: &[String]) -> Result<String> {
         let held = "__tsr_unbox";
         Ok(match ty {
             Scalar::F64 => format!("{value}.as_number()"),
@@ -1010,13 +1015,31 @@ impl Emitter<'_> {
                 || ty.class_name().is_some()
                 || ty.func_signature().is_some() =>
             {
-                format!("{value}.as_host::<{ty}>()")
+                // (Another class of the hierarchy is not what the program says it reads.)
+                let mut tests = Vec::new();
+                if let Some(root) = ty.class_name() {
+                    for class in classes {
+                        tests.push(format!(
+                            "__tsr_object.with({})",
+                            self.instance_test(&root, class)?
+                        ));
+                    }
+                }
+                if tests.is_empty() {
+                    format!("{value}.as_host::<{ty}>()")
+                } else {
+                    let expected = classes.join(" or ");
+                    format!(
+                        "{{ let __tsr_object = {value}.as_host::<{ty}>(); ::core::assert!({}, \"expected an object of the class {expected}, got one of another class\"); __tsr_object }}",
+                        tests.join(" || ")
+                    )
+                }
             }
             _ if ty == Scalar::dynamic() => value.to_owned(),
             // The elements move into the static array (see `into_items`).
             _ if ty.element().is_some() => {
                 let element = ty.element().expect("an array type");
-                let item = self.unboxed("item", element, false)?;
+                let item = self.unboxed("item", element, false, classes)?;
                 format!("{value}.into_items(None).into_iter().map(|item| {item}).collect::<{ty}>()")
             }
             _ if ty.record_name().is_some() => {
@@ -1024,26 +1047,41 @@ impl Emitter<'_> {
                 let Some(fields) = self.records.get(record.as_str()) else {
                     return invalid(format!("unknown record {record}"));
                 };
-                if fields.iter().enumerate().any(|(index, (field, _))| field.name != format!("_{index}")) {
+                if fields
+                    .iter()
+                    .enumerate()
+                    .any(|(index, (field, _))| field.name != format!("_{index}"))
+                {
                     return invalid(format!("a dynamic value cannot become {ty}"));
                 }
                 let mut items = Vec::new();
                 for (field, rust) in fields {
-                    let item = self.unboxed("items.next().expect(\"a tuple element\")", field.ty, false)?;
+                    let item = self.unboxed(
+                        "items.next().expect(\"a tuple element\")",
+                        field.ty,
+                        false,
+                        classes,
+                    )?;
                     items.push(format!("{rust}: {item}"));
                 }
-                format!("{{ let mut items = {value}.into_items(Some({})).into_iter(); {ty} {{ {} }} }}", fields.len(), items.join(", "))
+                format!(
+                    "{{ let mut items = {value}.into_items(Some({})).into_iter(); {ty} {{ {} }} }}",
+                    fields.len(),
+                    items.join(", ")
+                )
             }
-            _ if ty == Scalar::unit() => format!("{{ let _ = {value}; }}"),
+            _ if ty == Scalar::unit() => format!(
+                "{{ let {held} = {value}; ::core::assert!({held}.is_undefined(), \"expected undefined\"); }}"
+            ),
             _ => {
                 if let Some(inner) = ty.defined() {
                     if let Some(innermost) = inner.defined() {
-                        let defined = self.unboxed(held, innermost, false)?;
+                        let defined = self.unboxed(held, innermost, false, classes)?;
                         format!(
                             "{{ let {held} = {value}; if {held}.is_undefined() {{ ::core::option::Option::None }} else if {held}.is_null() {{ ::core::option::Option::Some(::core::option::Option::None) }} else {{ ::core::option::Option::Some(::core::option::Option::Some({defined})) }} }}"
                         )
                     } else {
-                        let defined = self.unboxed(held, inner, false)?;
+                        let defined = self.unboxed(held, inner, false, classes)?;
                         let test = if null { "is_null" } else { "is_undefined" };
                         format!(
                             "{{ let {held} = {value}; if {held}.{test}() {{ ::core::option::Option::None }} else {{ ::core::option::Option::Some({defined}) }} }}"
@@ -1058,7 +1096,7 @@ impl Emitter<'_> {
                             Scalar::Text => ("string", "String"),
                             _ => return invalid(format!("a dynamic value cannot become {ty}")),
                         };
-                        let inner = self.unboxed(held, member, false)?;
+                        let inner = self.unboxed(held, member, false, classes)?;
                         arms.push(format!("{word:?} => {ty}::{variant}({inner})"));
                     }
                     format!(

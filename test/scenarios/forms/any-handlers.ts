@@ -1,0 +1,3 @@
+type Handler = (e: any) => void;
+class Bus { private hs = new Map<string, Handler[]>(); on(k: string, h: Handler): () => void { const l = this.hs.get(k) ?? []; l.push(h); this.hs.set(k, l); return () => { const i = l.indexOf(h); if (i >= 0) l.splice(i, 1); }; } emit(k: string, e: unknown): void { for (const h of this.hs.get(k) ?? []) h(e); } }
+export function a(): string { const out: string[] = []; const b = new Bus(); const off = b.on('x', (n: number) => { out.push('n' + n); }); b.on('x', (n: number) => { out.push('m' + n * 2); }); b.on('y', (e: { id: string }) => { out.push(e.id); }); b.emit('x', 2); off(); b.emit('x', 3); b.emit('y', { id: 'q' }); return out.join(); }

@@ -32,6 +32,11 @@ export function createDynamicHosts(ctx) {
     if (ctx.sharedRecordOf(type) && !ctx.definedOf(type) && !ctx.nullishOf(type)) {
       return ctx.symbolRecord(type) ? undefined : 'record';
     }
+    // (Classes a union joins are held under one handle, as those of a hierarchy are.)
+    if (type?.startsWith('class<') && ctx.unionRoot(ctx.classOf(type))) {
+      return ctx.classList().some(info => info.root?.name === ctx.classOf(type) && (info.synthetic || isErrorHierarchy(info, ctx.errorRoot())))
+        ? undefined : 'class';
+    }
     const info = type?.startsWith('class<') ? classInfo(type) : undefined;
     return info && !info.synthetic && !isErrorHierarchy(info, ctx.errorRoot()) ? 'class' : undefined;
   }
@@ -65,6 +70,7 @@ export function createDynamicHosts(ctx) {
       return;
     }
     if (kind) {
+      ctx.keep(type, tsType, node);
       if (!hosts.has(type)) hosts.set(type, { kind, tsType: tsType ?? (kind === 'record' ? ctx.recordSource(type) : undefined), node });
       return;
     }
@@ -215,13 +221,13 @@ export function createDynamicHosts(ctx) {
     for (const [type, host] of hosts) {
       const entry = { type, kind: host.kind };
       const tsType = host.tsType && checker.getNonNullableType(host.tsType)
-        || (host.kind === 'class' ? checker.getTypeAtLocation(classInfo(type).node) : undefined);
+        || (host.kind === 'class' && classInfo(type) ? checker.getTypeAtLocation(classInfo(type).node) : undefined);
       if (host.kind === 'class') entry.classes = describeClass(type, host, uses);
       if (host.kind === 'function') {
         described.push(entry);
         continue;
       }
-      if (!['date', 'map', 'set'].includes(host.kind) && !tsType) fail(host.node, `a ${type} value cannot become a dynamically typed value here`);
+      if (host.kind === 'record' && !tsType) fail(host.node, `a ${type} value cannot become a dynamically typed value here`);
       if (host.kind === 'record') {
         const shape = ctx.jsonShape(tsType, type, host.node, uses.json ? 'json' : 'order');
         entry.record = shape.id;

@@ -2068,6 +2068,9 @@ pub(crate) enum Expr {
         /// writes them).
         #[serde(default)]
         shape: Option<JsonShape>,
+        /// `unbox` of objects of a class hierarchy: the classes one of them may be of.
+        #[serde(default)]
+        classes: Vec<String>,
     },
     /// A `WeakMap`, `WeakSet`, `WeakRef` or `FinalizationRegistry` operation (see `WeakOp`); a
     /// method's receiver is the first argument, and a constructor names the type it makes.
@@ -2221,6 +2224,9 @@ pub(crate) enum Expr {
     InstanceOf {
         value: Box<Expr>,
         class: String,
+        /// The only other class the object may be of: one of neither stops the program.
+        #[serde(default)]
+        or: Option<String>,
     },
     /// An in-place change of a collection held in a field.
     Mutate {

@@ -10485,9 +10485,10 @@ impl<'m> Emitter<'m> {
                 };
                 (ty, rust)
             }
-            Expr::InstanceOf { value, class } => {
-                (Scalar::Bool, self.instance_of(value, class, scope)?)
-            }
+            Expr::InstanceOf { value, class, or } => (
+                Scalar::Bool,
+                self.instance_of(value, class, or.as_deref(), scope)?,
+            ),
             Expr::ArrayFill { ty, length, value } => {
                 let Some(element) = ty.element() else {
                     return invalid("Array.fill requires an array type");
@@ -10799,6 +10800,14 @@ impl<'m> Emitter<'m> {
                     "clone"
                 };
                 (local.ty, format!("{emitted}.{method}()"))
+            }
+            // (A dynamic value lent to this function is a handle: another one is given away.)
+            Expr::Move { name }
+                if scope
+                    .get(name)
+                    .is_some_and(|local| local.borrowed && local.ty == Scalar::dynamic()) =>
+            {
+                return self.expression(&Expr::Variable { name: name.clone() }, scope);
             }
             Expr::Move { name } => {
                 let Some(local) = scope.get(name).filter(|local| !local.borrowed) else {
@@ -12223,6 +12232,7 @@ impl<'m> Emitter<'m> {
                 ty,
                 name,
                 shape,
+                classes,
             } => {
                 let (ty, rust) = self.dyn_expression(
                     *op,
@@ -12231,6 +12241,7 @@ impl<'m> Emitter<'m> {
                     *ty,
                     name.as_deref(),
                     shape.as_ref(),
+                    classes,
                     scope,
                     propagate,
                 )?;

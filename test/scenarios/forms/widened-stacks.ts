@@ -1,0 +1,3 @@
+class Stack<T> { private xs: T[] = []; push(x: T): this { this.xs.push(x); return this; } pop(): T | undefined { return this.xs.pop(); } peek(): T | undefined { return this.xs[this.xs.length - 1]; } size(): number { return this.xs.length; } each(f: (x: T) => void): void { this.xs.forEach(f); } }
+function depth(s: Stack<unknown>): number { return s.size(); }
+export function a(): string { const s = new Stack<number>().push(1).push(2); const t = new Stack<string>().push('a'); let sum = 0; s.each(x => { sum += x; }); return [depth(s), depth(t), (s.pop() ?? 0) + 1, t.peek()?.toUpperCase(), s.size(), sum].join(); }

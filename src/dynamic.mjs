@@ -210,6 +210,8 @@ export function createDynamic(ctx) {
   // Reads TypeScript types as primitives are read out of it (`unbox`).
   function view(node) {
     node = ctx.stripParens(node);
+    // (An object whose method is called is read out, and must be one of its class.)
+    if (ctx.calledObject(node)) return false;
     if (ts.isIdentifier(node)) {
       const symbol = checker.getSymbolAtLocation(node);
       // Narrowed to a primitive (a type guard), it is read out as one; `instanceof` reads
@@ -276,6 +278,8 @@ export function createDynamic(ctx) {
     if (value.type === 'undefined') return { type: DYN, ir: dyn(value.null ? 'null' : 'undefined') };
     const error = ctx.boxedError(value, node);
     if (error) return error;
+    // A function is held as an owned value.
+    if (value.type?.startsWith('fn<')) value = ctx.ownedFunction(value, node);
     // A Map or Set becomes a shared one (the lowering restarts); other objects are noted. (A
     // new one is still a plain value here: it becomes the handle first.)
     if (ctx.hosts.sharedType(value.type)) value = ctx.coerce(value, ctx.hosts.sharedType(value.type), node);
@@ -289,8 +293,14 @@ export function createDynamic(ctx) {
     if (node && (ctx.elementOf(value.type) || ctx.unionOf(value.type) || ctx.unionOf(ctx.definedOf(value.type)))) {
       value = ctx.owned(value, node);
     }
-    const nullish = value.type === 'nullunit' || (node && ctx.definedOf(value.type) && nullEmpty(checker.getTypeAtLocation(node)));
-    const ir = dyn('box', [value.ir], nullish ? { null: true } : {});
+    const nullish = value.type === 'nullunit' || (node && ctx.definedOf(value.type)
+      && (checker.getTypeAtLocation(node).flags & F.TypeParameter ? !ctx.nullishOf(value.type) && ctx.nullEmpty(value.type, checker.getTypeAtLocation(node))
+        : nullEmpty(checker.getTypeAtLocation(node))));
+    // (Which empty value the elements of an array have is told by their checked type.)
+    let inner = ctx.elementOf(value.type);
+    while (ctx.elementOf(inner)) inner = ctx.elementOf(inner);
+    const shape = node && ctx.definedOf(inner) && !ctx.nullishOf(inner) ? { shape: ctx.shapeOf(checker.getTypeAtLocation(node), value.type, node) } : {};
+    const ir = dyn('box', [value.ir], { ...nullish ? { null: true } : {}, ...shape });
     if (unboxable(value.type)) primitives.add(ir);
     return { type: DYN, ir };
   }
@@ -302,14 +312,15 @@ export function createDynamic(ctx) {
   function unbox(value, target, node, declared = node && checker.getTypeAtLocation(node), narrowed = false) {
     if (target === DYN) return value;
     if (!unboxable(target) && !narrowed) {
-      const claimed = ctx.claim(value, target, node);
+      const claimed = ctx.claim(value, target, node, declared && !(declared.flags & (F.Any | F.Unknown | F.Never)) ? declared : undefined);
       if (claimed) return claimed;
       fail(node, `a dynamically typed value cannot be used as ${target}: only primitives (and optionals and unions of them) `
         + 'are read out of a dynamic value; a record or array type keeps it dynamic only in locals, property reads and callbacks '
         + '(keep it unknown or Record<string, unknown> where it is passed or returned)');
     }
     const extra = { type: target };
-    if (ctx.definedOf(target) && !ctx.nullishOf(target) && declared && nullEmpty(declared)) extra.null = true;
+    if (ctx.definedOf(target) && !ctx.nullishOf(target) && declared
+        && (declared.flags & F.TypeParameter ? ctx.nullEmpty(target, declared) : nullEmpty(declared))) extra.null = true;
     return { type: target, ir: dyn('unbox', [value.ir], extra) };
   }
 
