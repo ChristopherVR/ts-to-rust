@@ -876,7 +876,7 @@ pub mod __tsr_dyn {
         pub fn type_of(&self) -> &'static str {
             match self {
                 Self::Undefined => "undefined",
-                Self::Host(object) if object.constructor() == "Function" => "function",
+                Self::Host(object) if object.constructor() == "function" => "function",
                 Self::Null | Self::Array(_) | Self::Object(_) | Self::Host(_) => "object",
                 Self::Bool(_) => "boolean",
                 Self::Number(_) => "number",
@@ -2204,7 +2204,7 @@ pub mod __tsr_dyn {
             };
             match &value {
                 Value::Undefined | Value::Function(_) => return Ok(false),
-                Value::Host(object) if object.constructor() == "Function" => return Ok(false),
+                Value::Host(object) if object.constructor() == "function" => return Ok(false),
                 Value::Reason(reason) => match reason.reason() {
                     // A function serializes as undefined, like a symbol.
                     Some(super::__tsr_error::Primitive::Symbol(_) | super::__tsr_error::Primitive::Function(_)) => return Ok(false),

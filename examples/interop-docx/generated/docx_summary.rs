@@ -41247,6 +41247,7 @@ pub mod __tsr_dyn {
         pub fn type_of(&self) -> &'static str {
             match self {
                 Self::Undefined => "undefined",
+                Self::Host(object) if object.constructor() == "function" => "function",
                 Self::Null | Self::Array(_) | Self::Object(_) | Self::Host(_) => "object",
                 Self::Bool(_) => "boolean",
                 Self::Number(_) => "number",
@@ -41295,6 +41296,29 @@ pub mod __tsr_dyn {
                 Some(object) => object,
                 None => panic!("expected an object of the program's type, got {}", self.type_of()),
             }
+        }
+
+        /// The elements of an array a static array takes over: the static one is another
+        /// object, so nothing else may refer to this one. `tuple` is the length a tuple has.
+        pub fn into_items(self, tuple: Option<usize>) -> Vec<Value> {
+            let Self::Array(items) = self else {
+                panic!("expected an array, got {}", self.type_of());
+            };
+            let Ok(array) = Arc::try_unwrap(items) else {
+                panic!("reading an array held by a dynamic value as a static array is unsupported while something else refers to it (it would be a copy)");
+            };
+            let properties = array.properties.into_inner().unwrap_or_else(PoisonError::into_inner);
+            assert!(
+                properties.keys.is_empty() && properties.symbols.is_empty(),
+                "reading an array with other properties held by a dynamic value as a static array is unsupported"
+            );
+            let items: Vec<Value> = array.slots.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter()
+                .map(|item| item.expect("reading an array with holes held by a dynamic value as a static array is unsupported"))
+                .collect();
+            if let Some(length) = tuple {
+                assert!(items.len() == length, "expected a tuple of {length} elements, got {}", items.len());
+            }
+            items
         }
 
         /// `value instanceof Map` or `Set`.
@@ -42551,6 +42575,7 @@ pub mod __tsr_dyn {
             };
             match &value {
                 Value::Undefined | Value::Function(_) => return Ok(false),
+                Value::Host(object) if object.constructor() == "function" => return Ok(false),
                 Value::Reason(reason) => match reason.reason() {
                     // A function serializes as undefined, like a symbol.
                     Some(super::__tsr_error::Primitive::Symbol(_) | super::__tsr_error::Primitive::Function(_)) => return Ok(false),

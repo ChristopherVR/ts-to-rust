@@ -426,7 +426,8 @@ impl Emitter<'_> {
     /// a property or converting it to a string stops the program.
     fn host_function() -> Parts {
         Parts {
-            constructor: "\"Function\"".to_owned(),
+            // (No class can be called this.)
+            constructor: "\"function\"".to_owned(),
             keys: "::std::vec::Vec::new()".to_owned(),
             property: "::core::panic!(\"reading the property {} of a function held by a dynamic value is unsupported\", ::std::string::String::from_utf16_lossy(key))".to_owned(),
             inherits: "let _ = key; false".to_owned(),
