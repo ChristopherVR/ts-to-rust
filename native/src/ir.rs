@@ -177,6 +177,8 @@ pub(crate) enum HostKind {
     Date,
     Map,
     Set,
+    /// A function value of the program.
+    Function,
 }
 
 #[derive(Debug, Deserialize)]

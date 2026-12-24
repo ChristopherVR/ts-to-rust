@@ -24,6 +24,7 @@ export function createDynamicHosts(ctx) {
 
   function kindOf(type) {
     if (type === 'date') return 'date';
+    if (ctx.funcOf(type)) return 'function';
     const held = ctx.sharedCollectionOf(type);
     if (held) return ctx.mapOf(held.items.type) ? 'map' : ctx.setOf(held.items.type) ? 'set' : undefined;
     if (ctx.mapOf(type) || ctx.setOf(type)) return 'collection';
@@ -64,7 +65,7 @@ export function createDynamicHosts(ctx) {
       return;
     }
     if (kind) {
-      if (!hosts.has(type)) hosts.set(type, { kind, tsType, node });
+      if (!hosts.has(type)) hosts.set(type, { kind, tsType: tsType ?? (kind === 'record' ? ctx.recordSource(type) : undefined), node });
       return;
     }
     const fields = ctx.recordFields(type);
@@ -216,9 +217,13 @@ export function createDynamicHosts(ctx) {
       const tsType = host.tsType && checker.getNonNullableType(host.tsType)
         || (host.kind === 'class' ? checker.getTypeAtLocation(classInfo(type).node) : undefined);
       if (host.kind === 'class') entry.classes = describeClass(type, host, uses);
-      if (host.kind !== 'date' && !tsType) fail(host.node, `a ${type} value cannot become a dynamically typed value here`);
+      if (host.kind === 'function') {
+        described.push(entry);
+        continue;
+      }
+      if (!['date', 'map', 'set'].includes(host.kind) && !tsType) fail(host.node, `a ${type} value cannot become a dynamically typed value here`);
       if (host.kind === 'record') {
-        const shape = ctx.jsonShape(tsType, type, host.node);
+        const shape = ctx.jsonShape(tsType, type, host.node, uses.json ? 'json' : 'order');
         entry.record = shape.id;
         ctx.boxedRecord(shape.id);
         for (const field of ctx.recordFields(type)) {
@@ -228,7 +233,7 @@ export function createDynamicHosts(ctx) {
         }
       }
       if (uses.json && host.kind !== 'map' && host.kind !== 'set') {
-        entry.json = host.kind === 'date' ? { t: 'date' } : ctx.jsonShape(tsType, type, host.node);
+        entry.json = host.kind === 'date' ? { t: 'date' } : ctx.jsonShape(tsType, type, host.node, 'json');
       }
       if (uses.inspect) {
         entry.inspect = host.kind === 'date' ? { t: 'date' } : ctx.inspectShape(tsType, type, host.node);

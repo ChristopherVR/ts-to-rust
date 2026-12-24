@@ -93,7 +93,20 @@ export function bindNested(checker, declared, actual, unbound, bind, depth = 0) 
   const next = (from, to) => bindNested(checker, from, to, unbound, bind, depth + 1);
   const defined = type => type.isUnion() ? type.types.filter(part => !(part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null))) : [type];
   const [d, a] = [defined(declared), defined(actual)];
-  if (d.length !== 1 || a.length !== 1) return;
+  if (d.length > 1 || a.length > 1) {
+    // `Ok<U> | Err<F>` given `Ok<string> | Err<never> | Ok<never> | Err<number>`: the arguments of
+    // each class, but `never`, which stands for no value.
+    const argumentsOf = type => type.symbol?.flags & ts.SymbolFlags.Class && type.objectFlags & ts.ObjectFlags.Reference
+      ? checker.getTypeArguments(type) : [];
+    for (const part of d) {
+      argumentsOf(part).forEach((parameter, index) => {
+        const given = a.filter(other => other.symbol === part.symbol).map(other => argumentsOf(other)[index]).filter(Boolean);
+        const present = given.filter(type => !(type.flags & ts.TypeFlags.Never));
+        for (const type of present.length ? present : given) next(parameter, type);
+      });
+    }
+    return;
+  }
   const signature = type => {
     const found = type.getCallSignatures();
     return found.length === 1 ? found[0] : undefined;

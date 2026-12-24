@@ -678,6 +678,12 @@ impl Emitter<'_> {
             ));
             return Ok(());
         }
+        if matches!(shape, JsonShape::Function)
+            || matches!(shape, JsonShape::Opt { null: false, v } if matches!(**v, JsonShape::Function))
+        {
+            code.push_str(&format!("let _ = {var}; "));
+            return Ok(());
+        }
         if let JsonShape::Opt { null: false, v } = shape
             && matches!(**v, JsonShape::Dyn)
         {

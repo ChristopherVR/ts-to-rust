@@ -825,7 +825,10 @@ impl Emitter<'_> {
                 format!("{{ let _: () = {value}; {module}::Value::{empty} }}")
             }
             // The object itself (see `host_objects`).
-            _ if ty == Scalar::date() || ty.class_name().is_some() => {
+            _ if ty == Scalar::date()
+                || ty.class_name().is_some()
+                || ty.func_signature().is_some() =>
+            {
                 if !self.host_types.contains(&ty.to_string()) {
                     return invalid(format!("a {ty} value cannot become a dynamic value"));
                 }
@@ -1003,8 +1006,33 @@ impl Emitter<'_> {
             Scalar::F64 => format!("{value}.as_number()"),
             Scalar::Bool => format!("{value}.as_bool()"),
             Scalar::Text => format!("{value}.as_text()"),
-            _ if ty == Scalar::date() || ty.class_name().is_some() => {
+            _ if ty == Scalar::date()
+                || ty.class_name().is_some()
+                || ty.func_signature().is_some() =>
+            {
                 format!("{value}.as_host::<{ty}>()")
+            }
+            _ if ty == Scalar::dynamic() => value.to_owned(),
+            // The elements move into the static array (see `into_items`).
+            _ if ty.element().is_some() => {
+                let element = ty.element().expect("an array type");
+                let item = self.unboxed("item", element, false)?;
+                format!("{value}.into_items(None).into_iter().map(|item| {item}).collect::<{ty}>()")
+            }
+            _ if ty.record_name().is_some() => {
+                let record = ty.record_name().expect("a record type");
+                let Some(fields) = self.records.get(record.as_str()) else {
+                    return invalid(format!("unknown record {record}"));
+                };
+                if fields.iter().enumerate().any(|(index, (field, _))| field.name != format!("_{index}")) {
+                    return invalid(format!("a dynamic value cannot become {ty}"));
+                }
+                let mut items = Vec::new();
+                for (field, rust) in fields {
+                    let item = self.unboxed("items.next().expect(\"a tuple element\")", field.ty, false)?;
+                    items.push(format!("{rust}: {item}"));
+                }
+                format!("{{ let mut items = {value}.into_items(Some({})).into_iter(); {ty} {{ {} }} }}", fields.len(), items.join(", "))
             }
             _ if ty == Scalar::unit() => format!("{{ let _ = {value}; }}"),
             _ => {

@@ -31,6 +31,8 @@ export function createIdentityRequests({ known, wanted, recordOf, definedOf, nul
       if (kind) wanted.add(kind);
       return Boolean(kind);
     },
+    // The TypeScript type the record type `type` was made from.
+    source: type => source(recordOf(defined(type))),
     // Whether `type` is a record that has no identity yet.
     needed: type => Boolean(unshared(type)),
     // Gives the records asked for by earlier lowerings their identity, before any code is

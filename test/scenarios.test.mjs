@@ -15,9 +15,6 @@ const directory = fileURLToPath(new URL('./scenarios/', import.meta.url));
 const REFUSED = {
   argparse: /unsupported result type: Parsed<T>/u,
   deep: /unsupported parameter type: DeepPartial<T>/u,
-  di: /expected class<TokenOfDyn>, got class</u,
-  'option-pipe': /unsupported parameter type: Fn<any, any>\[\]/u,
-  result: /unsupported parameter type: \(t: never\) => unknown/u,
   validator: /unsupported result type: Schema<T \| undefined>/u,
   zodlike: /cannot infer a supported type for T/u,
 };

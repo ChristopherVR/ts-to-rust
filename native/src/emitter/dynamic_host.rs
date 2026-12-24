@@ -61,6 +61,7 @@ impl Emitter<'_> {
             HostKind::Record => self.host_record(host)?,
             HostKind::Date => self.host_date()?,
             HostKind::Map | HostKind::Set => self.host_collection(host)?,
+            HostKind::Function => Self::host_function(),
         };
         if let Some(shape) = &host.json {
             let mut body = format!("let __tsr_json_0: &{} = self; ", Self::json_view(ty));
@@ -83,7 +84,7 @@ impl Emitter<'_> {
         if let Some(shape) = &host.inspect {
             parts.shown = Some(self.inspect_build(shape, ty, "self", 0)?);
         }
-        let address = if ty == Scalar::date() {
+        let address = if ty == Scalar::date() || matches!(host.kind, HostKind::Function) {
             "self.identity()"
         } else {
             "self.address()"
@@ -419,6 +420,19 @@ impl Emitter<'_> {
             text: text("[object Object]"),
             ..Parts::default()
         })
+    }
+
+    /// A function value of the program. Its `name`, `length` and source text are not kept: reading
+    /// a property or converting it to a string stops the program.
+    fn host_function() -> Parts {
+        Parts {
+            constructor: "\"Function\"".to_owned(),
+            keys: "::std::vec::Vec::new()".to_owned(),
+            property: "::core::panic!(\"reading the property {} of a function held by a dynamic value is unsupported\", ::std::string::String::from_utf16_lossy(key))".to_owned(),
+            inherits: "let _ = key; false".to_owned(),
+            text: "::core::panic!(\"converting a function held by a dynamic value to a string is unsupported\")".to_owned(),
+            ..Parts::default()
+        }
     }
 
     fn host_date(&self) -> Result<Parts> {

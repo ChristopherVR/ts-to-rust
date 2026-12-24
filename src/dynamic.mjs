@@ -302,6 +302,8 @@ export function createDynamic(ctx) {
   function unbox(value, target, node, declared = node && checker.getTypeAtLocation(node), narrowed = false) {
     if (target === DYN) return value;
     if (!unboxable(target) && !narrowed) {
+      const claimed = ctx.claim(value, target, node);
+      if (claimed) return claimed;
       fail(node, `a dynamically typed value cannot be used as ${target}: only primitives (and optionals and unions of them) `
         + 'are read out of a dynamic value; a record or array type keeps it dynamic only in locals, property reads and callbacks '
         + '(keep it unknown or Record<string, unknown> where it is passed or returned)');
