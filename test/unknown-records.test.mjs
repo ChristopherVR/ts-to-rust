@@ -63,10 +63,34 @@ test('tuples and dictionaries of a record become arrays and objects', t => compa
 
 test('a record a function only gives back stays usable', t => compareStrings(t, 'function f(x: unknown): unknown { return x; }' + AFTER, ['a']));
 
-test('a record a function could keep, change or compare is still refused', t => rejects(t, [
-  ['kept', `const kept: unknown[] = []; function f(x: unknown): void { kept.push(x); }`, SHARED],
+// The record then has identity: the kept value is the object itself.
+const KEPT = `
+const kept: unknown[] = [];
+function f(x: unknown): void { kept.push(x); }
+function via(x: unknown): void { f(x); }
+function same(x: unknown): boolean { return kept[kept.length - 1] === x; }
+export function a(): string {
+  const user = { id: 1, inner: { n: 2 }, tags: ['a'] };
+  f(user); user.id = 5; user.inner.n = 7; user.tags.push('b'); via(user);
+  const back = kept[0] as { id: number };
+  back.id++;
+  return String(user.id) + JSON.stringify(kept) + (kept[0] === kept[1]) + same(user);
+}
+export function b(): string {
+  const user = { id: 1, name: 'x' };
+  const out: boolean[] = [];
+  for (const value of [user, user]) { out.push(same(value)); f(value); }
+  out.push(same({ id: 1, name: 'x' }));
+  f({ id: 3, name: 'z' });
+  out.push(same({ ...user }));
+  f({ ...user, id: 4 });
+  user.name = 'y';
+  return out.join() + JSON.stringify(kept.slice(-4));
+}
+`;
+test('a record a function keeps or compares is the same object', t => compareStrings(t, KEPT, ['a', 'b']));
+
+test('a record a function keeps a part of or changes is still refused', t => rejects(t, [
   ['part kept', `const kept: unknown[] = []; function f(x: unknown): void { kept.push((x as { inner: unknown }).inner); }`, SHARED],
   ['changed', `function f(x: unknown): void { (x as { id: number }).id = 2; }`, SHARED],
-  ['compared', `const seen: unknown = {}; function f(x: unknown): boolean { return x === seen; }`, SHARED],
-  ['passed to one that keeps it', `const kept: unknown[] = []; function g(x: unknown): void { kept.push(x); } function f(x: unknown): void { g(x); }`, SHARED],
 ].map(([label, source, expected]) => [label, source + AFTER, expected])));

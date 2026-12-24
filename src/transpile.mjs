@@ -6273,6 +6273,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // (A `never` parameter keeps the record: nothing reads it as another type.)
         if (holdsRecords(unknownTypes[index]) && !(declared.flags & ts.TypeFlags.Never) && !(recordOf(unknownTypes[index]) && !ts.isObjectLiteralExpression(stripParens(argument))
             && readOnlyUnknown.staticParameter(parameter))) unknownTypes[index] = DYN;
+        // (Nor a literal of a record with identity: it is no object of that type.)
+        if (!(declared.flags & ts.TypeFlags.Never) && ts.isObjectLiteralExpression(stripParens(argument))
+            && sharedRecordOf(unknownTypes[index])) unknownTypes[index] = DYN;
         // (The function would not tell `null` from `undefined`, which are compiled alike.)
         let emptied = unknownTypes[index];
         while (elementOf(emptied)) emptied = elementOf(emptied);
