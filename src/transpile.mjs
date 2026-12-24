@@ -41,6 +41,7 @@ import { rewriteGapArrays } from './gap-arrays.mjs';
 import { createGapExtras, readsGaps } from './gap-extras.mjs';
 import { liftsIndexRefusal, rewriteIndexWrites } from './index-writes.mjs';
 import { rewriteEverydayForms } from './everyday-forms.mjs';
+import { rewriteAssertedForms, rewriteLateLocals } from './late-forms.mjs';
 import { specializeGenerics } from './specialize.mjs';
 import { rewriteDestructuring } from './destructuring-forms.mjs';
 import { rewriteGenericMembers, writtenMemberNames } from './generic-members.mjs';
@@ -595,6 +596,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     program = unwrapped;
     source = program.getSourceFile(input);
   }
+  // `undefined as T` arguments, and results typed as less than the object they are (src/late-forms.mjs).
+  const asserted = rewriteAssertedForms(program, source, host, errorsOf);
+  if (asserted) {
+    program = asserted;
+    source = program.getSourceFile(input);
+  }
   // Object literals with getters and setters are written as classes (src/literal-classes.mjs).
   const literals = rewriteLiteralClasses(program, source, host, errorsOf);
   if (literals) {
@@ -768,6 +775,18 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   try {
     return convert(source, program);
   } catch (error) {
+    // Locals that closures mention before they have a value (src/late-forms.mjs).
+    const late = rewriteLateLocals(program, source, host, errorsOf);
+    if (late) {
+      unproven = false;
+      try {
+        return convert(late.getSourceFile(input), late);
+      } catch (failure) {
+        if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('late locals: ' + failure.message);
+      }
+      program = late;
+      source = program.getSourceFile(input);
+    }
     // Generic functions and classes written out for the types they are used with (src/specialize.mjs).
     for (const keys of [false, true]) {
       const specialized = specializeGenerics(program, source, host, errorsOf, keys, classNames);
@@ -853,6 +872,9 @@ function lowerToFixpoint(source, program, project, options) {
   // The failure the owned model reported where the program was tried with views instead
   // (`views.otherwise`): it is what a program the view model cannot follow either reports.
   let owned = null;
+  // The failure of a program that lowered but for the identity of records it holds as dynamic
+  // values (see `checkCopiedBoxes`): what it reports when giving them identity does not help.
+  let lowered = null;
   // A view is a handle already: its kind needs no sharing.
   const addViews = kinds => {
     for (const kind of kinds) viewKinds.add(kind);
@@ -871,6 +893,7 @@ function lowerToFixpoint(source, program, project, options) {
       return analyzeSharing(source, program, project, { ...options, hiddenFields, identityRequest: { known: identities, wanted } },
         new Set(shared.keys()), reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds);
     } catch (error) {
+      if (error?.lowered) lowered ??= error;
       const views = error?.viewKinds?.filter(kind => !viewKinds.has(kind));
       if (views?.length) {
         if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`views ${views.join(', ')}: ${error.message}`);
@@ -925,7 +948,7 @@ function lowerToFixpoint(source, program, project, options) {
           continue;
         }
         if (owned && process.env.TS_TO_RUST_TRACE_SHARING) console.error(`with views: ${error.message}`);
-        throw owned ?? explain(error);
+        throw owned ?? (lowered && error !== lowered ? lowered : explain(error));
       }
       if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`sharing ${kind}: ${error.message}`);
       shared.set(kind, error.message);
@@ -1213,7 +1236,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: local.type, ir: localRead(local) };
     },
     nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf,
-    boxRecords: (value, node) => boxRecords(value, node), get hosts() { return dynamicHosts(); },
+    iterable: type => Boolean(yieldedOf(type) || setOf(type) || mapOf(type) || type === 'host<urlsearchparams>'
+      || sharedCollectionOf(type) && !elementOf(unshared(type))),
+    iterableArray: (node, locals) => iterableArray(node, locals),
+    boxRecords: (value, node, declared) => boxRecords(value, node, declared), wantIdentity: (type, declared) => wantObjects(type, declared), get hosts() { return dynamicHosts(); },
     coerce: (value, target, node) => ({ type: target, ir: coerce(value, target, node) }) });
   const instanceViews = createInstanceViews({ checker, fail, textUnits: text => textUnits(text), classList: () => classList,
     errorRoot: () => errorRoot, classInstance: type => classInstance(type), extendsClass: (info, other) => extendsClass(info, other),
@@ -1231,7 +1257,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Whether a dynamic value is written as JSON or printed.
   let dynamicInspected = false;
   const dynamicHosts = () => hostObjects ??= createDynamicHosts({ checker, fail, classList: () => classList,
-    errorRoot: () => errorRoot, classOf: type => classOf(type), definedOf, nullishOf, unionOf, elementOf,
+    errorRoot: () => errorRoot, classOf: type => classOf(type), definedOf, nullishOf, unionOf, elementOf, dictOf,
     mapOf: type => mapOf(type), setOf: type => setOf(type), heldMember, valueType: type => valueType(type),
     sharedCollectionOf: type => sharedCollectionOf(type), sharedRecordOf: type => sharedRecordOf(type),
     symbolRecord: type => indexedRecords.has(recordOf(type)) || recordFields(type).some(field => symbolNames.has(field.name)),
@@ -2132,12 +2158,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (libraryMappedRecord(argument)) return true;
     return !fromLibrary(argument.aliasSymbol ?? argument.symbol);
   }
+  const recursiveNames = new Map();
   function recordType(type) {
     if (pendingRecords.has(type)) {
       // A namespace that holds itself (`path.posix` of `node:path`) is no record.
       if (type.symbol && type.symbol.flags & ts.SymbolFlags.ValueModule) return undefined;
       // A field holding a record of the type being built: it refers to the record by name.
       const pending = pendingRecords.get(type);
+      // (By one name however often it is tried: a request to share `set<record<Node>>` names it.)
+      if (!pending.name && !(typeSubst.size && openType(type))) {
+        if (!recursiveNames.has(type)) recursiveNames.set(type, recordName(type));
+        pending.name = recursiveNames.get(type);
+      }
       pending.name ??= recordName(type);
       recursiveRecords.add(pending.name);
       return 'record<' + pending.name + '>';
@@ -3183,7 +3215,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const [keyType, valueTypeArgument] = checker.getTypeArguments(type);
       const key = keyType && toFunc(valueType(keyType));
       // A record used as a key is an object with identity (see findSharedRecords).
-      if (!isCollectionKey(key) && !(recordOf(key) && sharedRecords.has(recordOf(key)))) {
+      // (One that holds itself through the collection, `deps: Set<Subscriber>` of a `Subscriber`,
+      // will be shared: see `buildRecord`.)
+      const itself = recordOf(key) && [...pendingRecords.values()].some(pending => pending.name === recordOf(key));
+      if (itself) identityRecords.add(recordOf(key));
+      if (!isCollectionKey(key) && !itself && !(recordOf(key) && sharedRecords.has(recordOf(key)))) {
         identityRequests.want(key, keyType);
         return undefined;
       }
@@ -8758,6 +8794,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           // A module function used as a value makes a new owned value at each use.
           fail(node, 'comparing two caught values is unsupported in a program that throws or rejects with functions');
         }
+        if (left && right) reasonsCompared = true;
         if (left && right) return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(node.operatorToken.kind), left, right } };
         const other = left ? node.right : node.left;
         const otherType = valueType(typeAt(other));
@@ -8768,6 +8805,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             && !['text', 'f64', 'bool', 'bigint', 'symbol', DYN].includes(otherType)) {
           fail(other, 'a rejection reason can be compared with a primitive, a compiled Error instance or a dynamic value');
         }
+        if (otherType === DYN) reasonsCompared = true;
         const primitive = promises.errorValue(other, locals);
         return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(node.operatorToken.kind),
           left: left ?? primitive, right: right ?? primitive } };
@@ -12041,14 +12079,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const shape = boxedShape(value.type, type, node);
     return { kind: 'dyn', op: 'box', args: [value.ir], shape, ...(shape.null ? { null: true } : {}) };
   }
-  function boxRecords(value, node) {
+  function boxRecords(value, node, declared = checker.getTypeAtLocation(node)) {
     const table = indexedRecords.get(recordOf(value.type));
     const bare = stripAssertions(node);
     if (nestedSymbolIndex(value.type, node)) shareIndexedLiteral(bare, true);
     if (table && sharedRecordOf(value.type)) shareIndexedLiteral(bare);
     if (!holdsRecords(value.type)) return undefined;
-    dynamicHosts().register(value.type, checker.getTypeAtLocation(node), node);
-    const shape = boxedShape(value.type, checker.getTypeAtLocation(node), node, table);
+    dynamicHosts().register(value.type, declared, node);
+    const shape = boxedShape(value.type, declared, node, table);
     // A function that only reads what it is given gets a copy while the record stays in use.
     if (!table && readOnlyUnknown.readOnlyArgumentOf(bare)) {
       // (A copy of an array, which the dynamic array takes.)
@@ -12146,6 +12184,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Records copied into dynamic values while something else may hold them, and what to refuse
   // the program with if it could tell (see src/dynamic-identity.mjs).
   const copiedBoxes = [];
+  // Whether the program compares caught values, which hold what was thrown as dynamic values do.
+  let reasonsCompared = false;
   const mentionsRecords = type => type === undefined || /\brecord</u.test(type);
   const madeHere = createMadeHere({ checker, stripParens, currentFunction: () => currentFunction,
     holds: node => mentionsRecords(safeValueType(typeAt(node))),
@@ -12158,18 +12198,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       copiedBoxes.push({ node, type, refusal: () => { throw error; } });
     }
   }
+  // Asks for the identity of every record a value of the type holds: read through a dynamic
+  // value, each is the object itself.
+  function wantObjects(type, declared, seen = new Set()) {
+    if (!type || seen.has(type)) return;
+    seen.add(type);
+    if (recordOf(type)) identityRequests.want(type, declared);
+    for (const held of recordFields(type) ?? []) wantObjects(held.type, undefined, seen);
+    wantObjects(definedOf(type) ?? nullishOf(type), declared && checker.getNonNullableType(declared), seen);
+    wantObjects(elementOf(type) ?? dictOf(type), undefined, seen);
+  }
   function checkCopiedBoxes() {
-    if (!copiedBoxes.length || !interop.ir() && !tellsCopies(emitted, dynamic.boxedPrimitive)) return;
-    const seen = new Set();
-    const want = type => {
-      if (!type || seen.has(type)) return;
-      seen.add(type);
-      identityRequests.want(type);
-      for (const held of recordFields(type) ?? []) want(held.type);
-      want(definedOf(type) ?? nullishOf(type) ?? elementOf(type) ?? dictOf(type));
-    };
-    for (const box of copiedBoxes) want(box.type);
-    copiedBoxes[0].refusal();
+    if (!copiedBoxes.length || !interop.ir() && !reasonsCompared && !tellsCopies(emitted, dynamic.boxedPrimitive)) return;
+    for (const box of copiedBoxes) wantObjects(box.type);
+    try {
+      copiedBoxes[0].refusal();
+    } catch (error) {
+      // Everything else converted: this is what to report if those objects cannot have identity.
+      error.lowered = true;
+      throw error;
+    }
   }
   // Each optional field of a boxed record: an unset one is a missing property when no record
   // the program creates holds an explicit `undefined` there, a property holding `undefined`
@@ -16425,6 +16473,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const effects = values.map(value => value.ir).filter(Boolean);
         return { type: 'bool', ir: effects.length ? constantAfter(result, ...effects) : result };
       }
+      // A value that may be `undefined` or `null` and one that is neither.
+      const [some, other] = definedOf(left.type) === right.type ? [left, right] : [right, left];
+      if (left.type !== right.type && definedOf(some.type) === other.type && (primitive(other) || handleOf(other.type))
+          && node.arguments.every(argument => isPure(argument))) {
+        const name = '__tsr_same' + chainCount++;
+        const held = { kind: 'variable', name };
+        return { type: 'bool', ir: { kind: 'bytefallback', left: { kind: 'optionalchain', input: some.ir, name,
+          then: other.type === 'f64' ? { kind: 'samevalue', left: held, right: other.ir } : { kind: 'binary', op: '===', left: held, right: other.ir } },
+        right: FALSE } };
+      }
       if (left.type !== right.type) fail(node, 'Object.is requires compatible types');
       if (left.type === 'f64') return { type: 'bool', ir: { kind: 'samevalue', left: left.ir, right: right.ir } };
       if (primitive(left) || handleOf(left.type) || sharedCollectionOf(left.type)) {
@@ -16683,6 +16741,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // shared. (An `Error` in an `(Error | undefined)[]` has no comparison that way yet.)
       const object = held ?? element;
       const handle = Boolean(classOf(object) || sharedRecordOf(object)) || element === 'error';
+      if (element === 'error' || element === DYN) reasonsCompared = true;
       if (!handle && identityRequests.needed(object)) {
         identityRequests.want(object, checker.getIndexTypeOfType(checker.getNonNullableType(checker.getTypeAtLocation(target.expression)), ts.IndexKind.Number));
         fail(node, name + ' of an array of objects compares them by identity, which these records do not have');
@@ -33555,6 +33614,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   checkCopiedBoxes();
   const hosts = hostObjects?.finish({ inspect: dynamicInspected,
     json: program.getSourceFiles().some(file => !file.isDeclarationFile && file.text.includes('stringify')) }) ?? [];
+  // (A write through a dynamic value may change any record one holds.)
+  if (hostObjects && /"op":"set(?:at)?"/u.test(JSON.stringify(emitted))) {
+    for (const [name, info] of sharedRecords) if (hostObjects.holds(`record<${name}>`)) info.mutated = true;
+  }
   decideSpreads();
   decideRecordOrders();
   decideBoxedFields();

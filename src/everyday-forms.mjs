@@ -31,9 +31,11 @@ const outermost = node => {
   return node;
 };
 
-export function rewriteEverydayForms(program, entry, host, errorsOf) {
+const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, clockValues, openShapes, tupleViews];
+
+export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
-  for (const form of [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, clockValues, openShapes, tupleViews]) {
+  for (const form of forms) {
     const base = current ?? program;
     const checker = base.getTypeChecker();
     const context = { checker, isLibrary: file => base.isSourceFileDefaultLibrary(file) };

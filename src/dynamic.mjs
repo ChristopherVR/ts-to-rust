@@ -270,7 +270,7 @@ export function createDynamic(ctx) {
   }
 
   // A static value where a dynamic one is expected.
-  function box(value, node) {
+  function box(value, node, declared) {
     if (value.type === DYN) return value;
     if (value.type === 'error') return { type: DYN, ir: { kind: 'errorpart', value: value.ir, part: 'data' } };
     if (value.type === 'undefined') return { type: DYN, ir: dyn(value.null ? 'null' : 'undefined') };
@@ -279,9 +279,9 @@ export function createDynamic(ctx) {
     // A Map or Set becomes a shared one (the lowering restarts); other objects are noted. (A
     // new one is still a plain value here: it becomes the handle first.)
     if (ctx.hosts.sharedType(value.type)) value = ctx.coerce(value, ctx.hosts.sharedType(value.type), node);
-    if (node) ctx.hosts.register(value.type, checker.getTypeAtLocation(node), node);
+    if (node) ctx.hosts.register(value.type, declared ?? checker.getTypeAtLocation(node), node);
     if (!boxable(value.type)) {
-      const boxed = node && ctx.boxRecords(value, node);
+      const boxed = node && ctx.boxRecords(value, node, declared);
       if (boxed) return boxed;
       fail(node, `a ${value.type} value cannot become a dynamically typed value`);
     }
@@ -427,7 +427,13 @@ export function createDynamic(ctx) {
   // Lower a spread element `...expr` into an `array<dyn>` IR expression.
   function spreadToDynArray(arg, locals) {
     const source = ctx.stripParens(arg.expression);
-    const value = ts.isArrayLiteralExpression(source) ? arrayLiteral(source, locals, true) : lower(arg.expression, locals);
+    // (A Map, a Set, an iterator: its values, as a static spread takes them.)
+    const held = !ts.isArrayLiteralExpression(source) && !isDynamicNode(source) ? ctx.valueType(ctx.typeAt(source)) : undefined;
+    const iterated = held && held !== DYN && held !== 'text' && !ctx.elementOf(held) && ctx.iterable(held);
+    const value = ts.isArrayLiteralExpression(source) ? arrayLiteral(source, locals, true)
+      : iterated ? ctx.iterableArray(source, locals) : lower(arg.expression, locals);
+    const item = iterated ? checker.getTypeArguments(ctx.typeAt(source))[0] : undefined;
+    const listed = item ? checker.createArrayType(item) : undefined;
     if (value.type === DYN) {
       const message = ts.isCallExpression(source)
         ? (calleeText(source.expression) ?? 'value') + ' is not a function or its return value is not iterable'
@@ -439,11 +445,11 @@ export function createDynamic(ctx) {
     // Boxing a nested collection makes a copy. Apply the same ownership
     // checks as a direct conversion so no later use can observe the copy.
     if (element && !unboxable(element) && element !== 'nullunit') {
-      return dyn('snapshot', [box(value, arg.expression).ir]);
+      return dyn('snapshot', [box(value, arg.expression, listed).ir]);
     }
     if (element && boxable(element)) {
       const elName = fresh('el');
-      const declared = checker.getTypeAtLocation(arg.expression);
+      const declared = listed ?? checker.getTypeAtLocation(arg.expression);
       const elemType = checker.isArrayType(declared) ? checker.getTypeArguments(declared)[0] : undefined;
       ctx.hosts.register(element, elemType, arg.expression);
       const nullish = element === 'nullunit' || (ctx.definedOf(element) && elemType && nullEmpty(elemType));
@@ -887,7 +893,9 @@ export function createDynamic(ctx) {
         for (const [side, sideNode] of [[left, node.left], [right, node.right]]) {
           // (An object a dynamic value holds as it is compares by identity.)
           if (side.type !== DYN && side.type !== 'undefined' && side.type !== 'error' && !unboxable(side.type) && !ctx.boxedError({ type: side.type })
-              && !['class', 'record', 'date', 'map', 'set', 'collection'].includes(ctx.hosts.kindOf(side.type))) {
+              && !['class', 'record', 'date', 'map', 'set', 'collection'].includes(ctx.hosts.kindOf(ctx.definedOf(side.type) ?? ctx.nullishOf(side.type) ?? side.type))) {
+            // (A record without identity: the program is lowered again with one.)
+            ctx.wantIdentity(side.type, checker.getTypeAtLocation(sideNode));
             fail(sideNode, `comparing a dynamically typed value with ${side.type} is unsupported`);
           }
         }

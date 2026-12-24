@@ -18,7 +18,6 @@ const REFUSED = {
   di: /expected class<TokenOfDyn>, got class</u,
   'option-pipe': /unsupported parameter type: Fn<any, any>\[\]/u,
   result: /unsupported parameter type: \(t: never\) => unknown/u,
-  router: /a record read from another value cannot become a dynamically typed value/u,
   signals: /unsupported module state type: Subscriber \| null/u,
   validator: /unsupported result type: Schema<T \| undefined>/u,
   vdom: /unsupported parameter type: \(Props & \{ key\?: string; \}\) \| null/u,

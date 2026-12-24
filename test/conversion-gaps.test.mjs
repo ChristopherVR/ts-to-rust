@@ -134,19 +134,25 @@ export function d(): string {
   assert.match(result.stderr, /the array may have no element 0, which JavaScript then assigns as undefined, but this target's type number excludes undefined/);
 });
 
-test('conversions that cannot match Node say why', async t => {
-  await rejects(t, [
-    ['throwing a module record', `
+test('a module record can be thrown', async t => {
+  await compareStrings(t, `
+const data = { code: 7, msg: 'bad' };
+const listed = { codes: [7], msg: 'bad' };
+function fail(): void { throw data; }
+function failCopy(): void { throw { ...listed }; }
+export function run(): string { try { fail(); return 'no'; } catch (e) { return JSON.stringify(e); } }
+export function copied(): string { try { failCopy(); return 'no'; } catch (e) { return JSON.stringify(e); } }
+`, ['run', 'copied']);
+  // The same object each time, where the program can tell.
+  await compareStrings(t, `
 const data = { code: 7, msg: 'bad' };
 function fail(): void { throw data; }
-export function run(): string { try { fail(); return 'no'; } catch (e) { return JSON.stringify(e); } }`,
-    /the module's record data cannot become a dynamically typed value .*a change made through the dynamic value would also change the module's record/],
-    ['throwing a copy of a module record holding an array', `
-const data = { codes: [7], msg: 'bad' };
-function fail(): void { throw { ...data }; }
-export function run(): string { try { fail(); return 'no'; } catch (e) { return JSON.stringify(e); } }`,
-    /the module's record data cannot become a dynamically typed value/],
-  ]);
+export function kept(): string {
+  let first: unknown, second: unknown;
+  try { fail(); } catch (e) { first = e; }
+  try { fail(); } catch (e) { second = e; }
+  return String(first === second);
+}`, ['kept']);
 });
 
 test('a copy of a module record can be thrown', async t => {

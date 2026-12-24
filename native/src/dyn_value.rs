@@ -43,6 +43,11 @@ pub mod __tsr_dyn {
         fn keys(&self) -> Vec<Vec<u16>>;
         /// An own property, or an inherited one the dynamic value can read.
         fn property(&self, key: &[u16]) -> Option<Value>;
+        /// `object[key] = item` of a property that holds such a value; false where the object
+        /// cannot take it.
+        fn assign(&self, _key: &[u16], _item: &Value) -> bool {
+            false
+        }
         /// `key in value` beyond its own keys: a prototype member.
         fn inherits(&self, key: &[u16]) -> bool;
         /// Whether every own property can be read, so `JSON.stringify` can write the object
@@ -1175,7 +1180,8 @@ pub mod __tsr_dyn {
                         &units("'"),
                     ])));
                 }
-                Self::Function(_) | Self::Reason(_) => unsupported("setting the property", key),
+                Self::Host(object) if object.assign(key, &item) => {}
+                Self::Function(_) | Self::Reason(_) | Self::Host(_) => unsupported("setting the property", key),
                 Self::Undefined | Self::Null => {
                     return Err(type_error(joined(&[
                         &units("Cannot set properties of "),

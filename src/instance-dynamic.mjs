@@ -56,6 +56,8 @@ export function createDynamicHosts(ctx) {
     if (element) {
       return register(element, tsType && checker.getIndexTypeOfType(tsType, ts.IndexKind.Number), node, options);
     }
+    const entry = ctx.dictOf(type);
+    if (entry) return register(entry, tsType && checker.getIndexTypeOfType(tsType, ts.IndexKind.String), node, options);
     const kind = kindOf(type);
     if (kind === 'collection') {
       if (share) ctx.failShared(node, ctx.shareableKind(type), COLLECTION_REASON);
@@ -236,5 +238,5 @@ export function createDynamicHosts(ctx) {
     return described;
   }
 
-  return { isHost, kindOf, sharedType, register, narrowable, instanceTest, finish };
+  return { isHost, holds: type => hosts.has(type), kindOf, sharedType, register, narrowable, instanceTest, finish };
 }

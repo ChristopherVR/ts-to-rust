@@ -18,7 +18,7 @@ const READS = new Set(['box', 'unbox', 'ishost', 'undefined', 'null', 'typeof', 
   'join', 'slice', 'at', 'concat', 'text', 'number', 'isfinite', 'isinteger', 'issafeinteger', 'isnan', 'array', 'object', 'hole',
   'spread', 'parse', 'coalesce', 'or', 'and', 'fromoptional', 'done', 'item']);
 // Collections keyed by dynamic values, which look an object up by its identity.
-const KEYED = /\b(?:map|set|weak\w*)<(?:optional<|nullish<)?dyn\b/u;
+const KEYED = /\b(?:map|set|weak\w*)<(?:optional<|nullish<)?(?:dyn|error)\b/u;
 
 const children = node => Object.values(node).filter(value => value && typeof value === 'object');
 
@@ -58,8 +58,6 @@ export function tellsCopies(items, primitive) {
         if (!sides.some(primitive)) return true;
       } else if (!READS.has(node.op)) return true;
     }
-    // (A search of the elements of a dynamic array.)
-    if (node.kind === 'arraysearch' && /"dyn"/u.test(JSON.stringify([node.input, node.needle]))) return true;
     return (Array.isArray(node) ? node : Object.values(node)).some(value => visit(value, own));
   };
   return items.some(item => !seen.has(item) && seen.add(item) && visit(item, ownContainers(item)));

@@ -32,6 +32,7 @@ struct Parts {
     readable: Option<String>,
     keys: String,
     property: String,
+    assign: Option<String>,
     inherits: String,
     json: String,
     to_json: Option<String>,
@@ -92,6 +93,7 @@ impl Emitter<'_> {
             readable,
             keys,
             property,
+            assign,
             inherits,
             json,
             to_json,
@@ -109,6 +111,11 @@ impl Emitter<'_> {
         );
         if let Some(body) = readable {
             methods.push_str(&format!("    fn readable(&self) -> bool {{ {body} }}\n"));
+        }
+        if let Some(body) = assign {
+            methods.push_str(&format!(
+                "    fn assign(&self, key: &[u16], item: &{DYN}::Value) -> bool {{ {body} }}\n"
+            ));
         }
         if let Some(body) = to_json {
             methods.push_str(&format!(
@@ -148,6 +155,26 @@ impl Emitter<'_> {
             return Ok(None);
         }
         self.boxed(place, ty, false, 1, None).map(Some)
+    }
+
+    /// The dynamic value a field of type `ty` can take, as a pattern, and what the field then
+    /// holds: a primitive of the field's type (one of another type has no place there).
+    fn host_assigned(ty: Scalar) -> Option<(String, String)> {
+        let (kind, stored) = match ty.defined().unwrap_or(ty) {
+            Scalar::F64 => ("Number", "*held"),
+            Scalar::Bool => ("Bool", "*held"),
+            Scalar::Text => ("Text", "held.clone()"),
+            inner if inner == Scalar::dynamic() && ty.defined().is_none() => {
+                return Some(("held".to_owned(), "held.clone()".to_owned()));
+            }
+            _ => return None,
+        };
+        let stored = if ty.defined().is_some() {
+            format!("::core::option::Option::Some({stored})")
+        } else {
+            stored.to_owned()
+        };
+        Some((format!("{DYN}::Value::{kind}(held)"), stored))
     }
 
     fn unreadable(key: &str) -> String {
@@ -315,6 +342,7 @@ impl Emitter<'_> {
         let mut readable = true;
         let mut keys = String::from("let mut keys = ::std::vec::Vec::new(); ");
         let mut property = String::new();
+        let mut assign = String::new();
         for item in order {
             let (ty, rust, _) = self.class_field(&root, &item.field)?;
             // The test for the property being present.
@@ -363,6 +391,12 @@ impl Emitter<'_> {
                     Self::unreadable(&item.field)
                 }
             };
+            if let Some((pattern, stored)) = Self::host_assigned(ty) {
+                assign.push_str(&format!(
+                    "if key == {}.as_slice() && let {pattern} = item {{ let item = {stored}; self.with_mut(|o| *o.mut_{rust}() = item); return true; }} ",
+                    units(&item.field)
+                ));
+            }
             let test = present.map_or_else(String::new, |test| format!(" && {test}"));
             property.push_str(&format!(
                 "if key == {}.as_slice(){test} {{ {value}; }} ",
@@ -376,6 +410,7 @@ impl Emitter<'_> {
         }
         property.push_str("::core::option::Option::None");
         Ok(Parts {
+            assign: (!assign.is_empty()).then(|| format!("{assign}false")),
             constructor: "\"Object\"".to_owned(),
             readable: Some(readable.to_string()),
             keys,

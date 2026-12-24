@@ -61,11 +61,12 @@ test('a record stays usable after a function that only reads it', t => compareSt
 
 test('tuples and dictionaries of a record become arrays and objects', t => compareStrings(t, TUPLES, ['a', 'b']));
 
+test('a record a function only gives back stays usable', t => compareStrings(t, 'function f(x: unknown): unknown { return x; }' + AFTER, ['a']));
+
 test('a record a function could keep, change or compare is still refused', t => rejects(t, [
   ['kept', `const kept: unknown[] = []; function f(x: unknown): void { kept.push(x); }`, SHARED],
   ['part kept', `const kept: unknown[] = []; function f(x: unknown): void { kept.push((x as { inner: unknown }).inner); }`, SHARED],
   ['changed', `function f(x: unknown): void { (x as { id: number }).id = 2; }`, SHARED],
-  ['returned', `function f(x: unknown): unknown { return x; }`, SHARED],
   ['compared', `const seen: unknown = {}; function f(x: unknown): boolean { return x === seen; }`, SHARED],
   ['passed to one that keeps it', `const kept: unknown[] = []; function g(x: unknown): void { kept.push(x); } function f(x: unknown): void { g(x); }`, SHARED],
 ].map(([label, source, expected]) => [label, source + AFTER, expected])));

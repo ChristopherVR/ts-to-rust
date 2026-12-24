@@ -1,0 +1,158 @@
+// Forms of everyday-forms' kind (src/everyday-forms.mjs) for values a closure or a call has before
+// the program gives them their own:
+//
+//   const stop = () => sub.n;           let late: Sub | undefined;
+//   const sub: Sub = { n: 1 };          const stop = () => late!.n;
+//                                       late = { n: 1 }; const sub: Sub = late;
+//
+//   signal<T>(undefined as T)           signal<T>(undefined), where the function takes
+//   function signal<T>(initial: T)      (initial: T | undefined) and reads it as `initial!`
+//
+//   function ro<T>(s: Signal<T>): { readonly value: T } { return s; }
+//                                       function ro<T>(s: Signal<T>): Signal<T> { return s; }
+//
+// JavaScript throws a ReferenceError for the first read of a `const` that has no value yet, and
+// goes on with the `undefined` of the second; both stop the compiled program (`!`).
+import ts from 'typescript';
+import { rewriteEverydayForms } from './everyday-forms.mjs';
+
+const K = ts.SyntaxKind;
+const FORMAT = ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseSingleQuotesForStringLiteralType;
+const strip = node => {
+  while (ts.isParenthesizedExpression(node)) node = node.expression;
+  return node;
+};
+const outermost = node => {
+  while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+  return node;
+};
+const isFunctionValue = node => ts.isArrowFunction(node) || ts.isFunctionExpression(node);
+
+// Before object literals are written as classes (src/literal-classes.mjs), which follow the types.
+export const rewriteAssertedForms = (program, entry, host, errorsOf) =>
+  rewriteEverydayForms(program, entry, host, errorsOf, [assertedUndefined, returnedInterfaces]);
+// Of a program refused as written.
+export const rewriteLateLocals = (program, entry, host, errorsOf) => rewriteEverydayForms(program, entry, host, errorsOf, [lateLocals]);
+
+const fresh = (file, name) => {
+  while (file.identifiers?.has(name)) name += '_';
+  return name;
+};
+// The symbol an identifier reads, the one of the local for `{ name }`.
+const read = (checker, node) => ts.isShorthandPropertyAssignment(node.parent)
+  ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+
+// A `const` of a function that closures made before it has its value mention.
+function lateLocals(node, list, { checker }) {
+  if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name) || !node.initializer || isFunctionValue(strip(node.initializer))) return;
+  const statement = node.parent.parent;
+  if (!ts.isVariableStatement(statement) || !(node.parent.flags & ts.NodeFlags.Const) || node.parent.declarations.length !== 1
+      || !ts.isBlock(statement.parent)) return;
+  const block = statement.parent, file = node.getSourceFile();
+  const symbol = checker.getSymbolAtLocation(node.name);
+  const early = [];
+  let broken = false;
+  (function visit(at, inside) {
+    if (at.pos >= node.end) return;
+    if (ts.isIdentifier(at) && at !== node.name && at.text === node.name.text && read(checker, at) === symbol) {
+      // (Read by the code that runs before the declaration, or only named for its type.)
+      if (!inside || ts.isTypeQueryNode(at.parent) || ts.isExportSpecifier(at.parent)) broken = true;
+      early.push(at);
+    }
+    ts.forEachChild(at, child => visit(child, inside || ts.isFunctionLike(at) || ts.isPropertyDeclaration(at)));
+  })(block, false);
+  if (broken || !early.length) return;
+  const type = node.type ? node.type.getText(file)
+    : checker.typeToString(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(node.name)), node, FORMAT);
+  const name = fresh(file, `__tsr_late_${node.name.text}`);
+  const start = block.getStart(file) + 1;
+  list.push({ start, end: start, text: ` let ${name}: (${type}) | undefined;` },
+    { start: statement.getStart(file), end: node.initializer.getStart(file), text: `${name} = ` },
+    { start: statement.end, end: statement.end, text: `${file.text[statement.end - 1] === ';' ? '' : ';'} const ${node.name.text}: ${type} = ${name};` });
+  for (const use of early) {
+    const text = ts.isShorthandPropertyAssignment(use.parent) ? `${use.text}: ${name}!` : `${name}!`;
+    list.push({ start: use.getStart(file), end: use.end, text });
+  }
+}
+
+// `undefined as T` given to a parameter typed `T` of a function of the program: the parameter
+// may be `undefined`, and so may the locals that start with it.
+function assertedUndefined(file, list, { checker }) {
+  if (!ts.isSourceFile(file) || !/\bundefined\s+as\b/u.test(file.text)) return;
+  const symbol = checker.getSymbolAtLocation(file);
+  // (What a module exports keeps its type.)
+  const exported = new Set((symbol ? checker.getExportsOfModule(symbol) : []).flatMap(item => (item.flags & ts.SymbolFlags.Alias
+    ? checker.getAliasedSymbol(item) : item).declarations ?? []));
+  const taken = new Map();
+  (function visit(node) {
+    if (ts.isCallExpression(node)) for (const [index, argument] of node.arguments.entries()) {
+      let value = strip(argument);
+      if (!ts.isAsExpression(value)) continue;
+      const type = checker.getTypeAtLocation(value);
+      while (ts.isAsExpression(value)) value = strip(value.expression);
+      if (!ts.isIdentifier(value) || value.text !== 'undefined' || type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Undefined)
+          || type.isUnion() && type.types.some(part => part.flags & ts.TypeFlags.Undefined)) continue;
+      const fn = checker.getResolvedSignature(node)?.declaration;
+      const parameter = fn?.parameters[index];
+      if (!fn?.body || fn.getSourceFile() !== file || exported.has(fn) || exported.has(fn.parent) || node.arguments.some(ts.isSpreadElement)
+          || !parameter?.type || !ts.isIdentifier(parameter.name) || parameter.initializer || parameter.questionToken || parameter.dotDotDotToken) continue;
+      if (!taken.has(parameter)) taken.set(parameter, maybeUndefined(checker, fn, parameter, file));
+      if (taken.get(parameter)) list.push({ start: argument.getStart(file), end: argument.end, text: 'undefined' });
+    }
+    ts.forEachChild(node, visit);
+  })(file);
+  for (const edits of taken.values()) list.push(...edits ?? []);
+}
+
+function maybeUndefined(checker, fn, parameter, file) {
+  const holders = new Set([checker.getSymbolAtLocation(parameter.name)]);
+  const edits = [{ start: parameter.type.getStart(file), end: parameter.type.end, text: `(${parameter.type.getText(file)}) | undefined` }];
+  const reads = [];
+  // Locals without a type of their own that start with the value take its type.
+  let broken = false;
+  (function visit(node) {
+    if (ts.isIdentifier(node) && node !== parameter.name && holders.has(read(checker, node)) && !(ts.isVariableDeclaration(node.parent)
+        && node.parent.name === node)) {
+      const at = outermost(node), parent = at.parent;
+      if (ts.isVariableDeclaration(parent) && parent.initializer === at && ts.isIdentifier(parent.name) && !parent.type) {
+        holders.add(checker.getSymbolAtLocation(parent.name));
+        return;
+      }
+      if (ts.isShorthandPropertyAssignment(parent)) broken = true;
+      const operator = ts.isBinaryExpression(parent) && parent.operatorToken.kind;
+      const tested = [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken, K.ExclamationEqualsToken].includes(operator)
+        || parent.left === at && [K.EqualsToken, K.QuestionQuestionToken, K.BarBarToken].includes(operator)
+        || ts.isTypeOfExpression(parent) || ts.isCallExpression(parent) && parent.expression.getText(file) === 'Object.is';
+      if (!tested) reads.push(node);
+      return;
+    }
+    ts.forEachChild(node, visit);
+  })(fn.body);
+  if (broken) return undefined;
+  return [...edits, ...reads.map(node => ({ start: node.end, end: node.end, text: '!' }))];
+}
+
+// A generic function whose result is typed as less than the object it returns, one with accessors
+// maybe: typed as that object is.
+function returnedInterfaces(node, list, { checker }) {
+  if (!(ts.isFunctionDeclaration(node) || isFunctionValue(node)) || !node.typeParameters?.length || !node.type || !node.body
+      || node.asteriskToken || node.modifiers?.some(modifier => [K.AsyncKeyword, K.ExportKeyword].includes(modifier.kind))
+      || !(ts.isTypeLiteralNode(node.type) || ts.isTypeReferenceNode(node.type))) return;
+  const file = node.getSourceFile();
+  if (!/\b[gs]et\s+[\w$'"[]/u.test(file.text)) return;
+  const returned = [];
+  if (!ts.isBlock(node.body)) returned.push(node.body);
+  else (function visit(at) {
+    if (ts.isReturnStatement(at)) returned.push(at.expression);
+    else if (!ts.isFunctionLike(at)) ts.forEachChild(at, visit);
+  })(node.body);
+  if (!returned.length || !returned.every(Boolean) || returned.some(value => ts.isObjectLiteralExpression(strip(value)))) return;
+  const [type, ...others] = returned.map(value => checker.getTypeAtLocation(value));
+  const declared = checker.getTypeFromTypeNode(node.type);
+  if (others.some(other => other !== type) || type === declared || declared.isUnion()) return;
+  // (An interface of the program, naming its type arguments.)
+  const [declaration] = type.symbol?.declarations ?? [];
+  if (!declaration || !ts.isInterfaceDeclaration(declaration) || !declaration.typeParameters
+      || declaration.getSourceFile().isDeclarationFile) return;
+  list.push({ start: node.type.getStart(file), end: node.type.end, text: checker.typeToString(type, node, FORMAT) });
+}
