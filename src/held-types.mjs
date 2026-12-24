@@ -11,7 +11,7 @@
 // types are found one failure at a time (`heldTypes` of the error).
 import ts from 'typescript';
 
-export function createHeldTypes({ types, closed }) {
+export function createHeldTypes({ types, closed, erased }) {
   // The checked types compiled to each record, array and dictionary.
   const named = new Map();
   const known = kind => [...named.get(kind) ?? []].flatMap(type => type.isUnion() ? [type, ...type.types] : [type]);
@@ -35,6 +35,9 @@ export function createHeldTypes({ types, closed }) {
             return records.length ? records : known(/^optional<(.*)>$/u.exec(kind)?.[1] ?? kind);
           });
           if (found.length) error.heldTypes = found;
+          // (Tried first; see src/erased-generics.mjs.)
+          const generics = erased.meeting(found);
+          if (generics.length) error.erasedTypes = generics;
         }
         throw error;
       }

@@ -229,8 +229,12 @@ export function createDynamic(ctx) {
         || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
       // A member of a value narrowed to a primitive (`item.toUpperCase` after a guard) is static.
       const member = ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
+      if (ts.isPropertyAccessExpression(node) && ctx.erasedField(node) === DYN) return !primitive(node);
       return isDynamicNode(node.expression) && !primitive(node) && !(member && primitive(node.expression));
     }
+    // What a method of an interface compiled as one type for all its instances gives.
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+        && ctx.funcOf(ctx.erasedField(node.expression) ?? '')?.result === DYN) return !primitive(node);
     // What a method gives of a dynamic array's own elements.
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && VIEW_RESULTS.has(node.expression.name.text)
         && isArrayLikeType(checker.getTypeAtLocation(node.expression.expression))) {

@@ -13,7 +13,6 @@ import { matchesNode, workspace } from './support/host.mjs';
 const directory = fileURLToPath(new URL('./scenarios/', import.meta.url));
 
 const REFUSED = {
-  zodlike: /cannot infer a supported type for T/u,
 };
 
 const programs = path => readdirSync(join(directory, path)).filter(name => name.endsWith('.ts')).map(name => name.slice(0, -3)).sort();

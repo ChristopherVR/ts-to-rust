@@ -1,4 +1,4 @@
-import * as ts from 'typescript';
+import ts from 'typescript';
 
 // What the types of generic code are computed to in one instance of it.
 //

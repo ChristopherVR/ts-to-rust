@@ -43,8 +43,9 @@ import { liftsIndexRefusal, rewriteIndexWrites } from './index-writes.mjs';
 import { rewriteEverydayForms } from './everyday-forms.mjs';
 import { rewriteAssertedForms, rewriteLateLocals } from './late-forms.mjs';
 import { specializeGenerics } from './specialize.mjs';
-import { instantiateType } from './instantiate.mjs';
+import { inferredType, instantiateType } from './instantiate.mjs';
 import { createComputedTypes } from './computed-types.mjs';
+import { anyInstances, createErasedGenerics } from './erased-generics.mjs';
 import { createHeldTypes } from './held-types.mjs';
 import { rewriteDestructuring } from './destructuring-forms.mjs';
 import { rewriteGenericMembers, writtenMemberNames } from './generic-members.mjs';
@@ -775,7 +776,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
         }
       }
       // Records that meet dynamic values are kept as dynamic values (src/held-types.mjs).
-      if (error?.heldTypes) {
+      if (error?.heldTypes || anyInstances(program).size) {
         try {
           return analyze(source, program, unproven, true);
         } catch (failure) {
@@ -885,6 +886,8 @@ function lowerToFixpoint(source, program, project, options) {
   const viewKinds = new Set(streamViewKinds(program));
   // Object types whose values are dynamic (src/held-types.mjs), in a lowering that may hold them.
   const heldTypes = new Set();
+  // Generic interfaces whose instances are one compiled type (src/erased-generics.mjs), likewise.
+  const erasedTypes = options.hold ? anyInstances(program) : new Set();
   // Properties records keep beyond their declared types (see `keepHiddenFields`), by the
   // record's declared structure: each restart adds some the last lowering found dropped.
   const hiddenFields = new Map();
@@ -909,10 +912,15 @@ function lowerToFixpoint(source, program, project, options) {
   for (;;) {
     const wanted = new Set();
     try {
-      return analyzeSharing(source, program, project, { ...options, hiddenFields, erased, distinct, heldTypes, identityRequest: { known: identities, wanted } },
+      return analyzeSharing(source, program, project, { ...options, hiddenFields, erased, distinct, heldTypes, erasedTypes, identityRequest: { known: identities, wanted } },
         new Set(shared.keys()), reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds);
     } catch (error) {
       if (error?.lowered) lowered ??= error;
+      if (options.hold && error?.erasedTypes?.some(symbol => !erasedTypes.has(symbol))) {
+        if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`erased ${error.erasedTypes.map(symbol => symbol.name)}: ${error.message}`);
+        for (const symbol of error.erasedTypes) erasedTypes.add(symbol);
+        continue;
+      }
       if (options.hold && error?.heldTypes?.some(type => !heldTypes.has(type)) && heldTypes.size < MAX_SHARED_KINDS) {
         if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`held: ${error.message}`);
         for (const type of error.heldTypes) heldTypes.add(type);
@@ -1143,7 +1151,7 @@ function rememberTypes(checker, stale) {
   return remembering;
 }
 
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, unproven, state: loadState, identityRequest, heldTypes = new Set() } = {},
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, unproven, state: loadState, identityRequest, heldTypes = new Set(), erasedTypes = new Set() } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // A primitive (or undefined) thrown or rejected with in this lowering, and whether a claimed
   // Error read was lowered as a plain string before one was (see `claimedErrorRead`).
@@ -1265,7 +1273,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     randomFillTarget: node => host.randomFillTarget(node),
     plainLink: node => plainLinks.has(node), bigintOperation: (op, left, right) => bigintOperation(op, left, right),
     sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)) });
-  const held = createHeldTypes({ types: heldTypes, closed: type => typeSubst.size ? instanceType(type) : undefined });
+  const erased = createErasedGenerics({ checker, erased: erasedTypes, isLibrary: symbol => isLibrary(symbol),
+    instantiate: (type, map) => instantiateType(checker, type, map) });
+  const held = createHeldTypes({ types: heldTypes, erased, closed: type => typeSubst.size ? instanceType(type) : undefined });
   // Dynamically typed values (src/dynamic.mjs).
   const dynamic = createDynamic({ checker, held, fail, expression: (node, locals) => expression(node, locals),
     reasonView, reasonTest: (right, reason, locals) => reasonTest(right, reason, locals),
@@ -1289,6 +1299,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       || sharedCollectionOf(type) && !elementOf(unshared(type))),
     iterableArray: (node, locals) => iterableArray(node, locals),
     boxRecords: (value, node, declared) => boxRecords(value, node, declared), wantIdentity: (type, declared) => wantObjects(type, declared), get hosts() { return dynamicHosts(); },
+      erasedField: node => erasedField(node),
     comparator: (node, locals, element) => lowerCallback(node, locals, { element, result: 'f64', owner: 'sort' }),
     coerce: (value, target, node) => ({ type: target, ir: coerce(value, target, node) }) });
   const instanceViews = createInstanceViews({ checker, fail, textUnits: text => textUnits(text), classList: () => classList,
@@ -3078,6 +3089,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The compiler type of a checked TypeScript type, or undefined when it has none. A collection
   // of a kind the program shares is a handle to it.
   function valueType(type) {
+    if (erasedTypes.size) type = erased.of(type);
     const plain = plainValueType(type) ?? resolvedType(type);
     // A Uint8Array parameter (borrowed bytes) of a program that shares them is a handle too.
     const kind = plain === 'bytes' ? 'typed<u8>' : plain === 'dataview' ? 'typed<view>' : plain;
@@ -6286,7 +6298,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       subst.set(declared, type);
       // A union of keys the call site infers stays when one argument gives one of them.
       const known = typeSources.get(subst)?.get(declared);
-      if (!(known?.isUnion() && known.types.includes(actual))) typeSource(subst, declared, actual);
+      // (Of a call in generic code, as the instance it is lowered in has it: it can name the same
+      // parameters, in a function that calls itself.)
+      if (!(known?.isUnion() && known.types.includes(actual))) typeSource(subst, declared, typeSubst.size ? closedType(actual) ?? actual : actual);
       return;
     }
     const strip = type => type.isUnion() ? type.types.filter(part => !(part.flags & (F.Undefined | F.Null))) : [type];
@@ -6334,6 +6348,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const implementation = fn.declaration;
     const resolved = checker.getResolvedSignature(node);
     const subst = inheritedSubst(typeSubst, fn.subst);
+    // (A function calling itself: with other types than its own, where the call says so.)
+    for (const parameter of implementation.typeParameters ?? []) subst.delete(checker.getTypeAtLocation(parameter));
     const unknownTypes = [];
     // Explicit type arguments (`route<Item>(...)`) bind their parameters first.
     (node.typeArguments ?? []).forEach((argument, index) => {
@@ -6433,6 +6449,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     for (const parameter of implementation.typeParameters ?? []) {
       const type = checker.getTypeAtLocation(parameter);
+      if (!subst.has(type)) bindTypes(type, inferredType(checker, resolved, type), subst);
       // `T` given only as `never` (`retry(async () => { throw ... })`) is compiled as `void`:
       // the code after a value of it never runs.
       if (!subst.has(type) && neverBound.has(type)) subst.set(type, 'void');
@@ -11306,7 +11323,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const calleeNode = stripParens(target);
       const selected = hasImportChoices && ts.isIdentifier(calleeNode) && locals.get(targetSymbol(calleeNode));
-      const callable = fnOf(selected?.selectedExport ? selected.type : valueType(typeAt(target)) ?? '');
+      // (A method of one of several instances of an interface compiled as one: the record's own field.)
+      const callable = fnOf(selected?.selectedExport ? selected.type : valueType(typeAt(target)) ?? '')
+        ?? (ts.isPropertyAccessExpression(calleeNode) ? funcOf(erasedField(calleeNode) ?? '') : undefined);
       if (!fn && callable && ts.isPropertyAccessExpression(calleeNode) && !q(calleeNode) && !q(node)) {
         // A function value held by a field of an object or a record: an owned function value.
         const member = memberAt(calleeNode);
@@ -11931,7 +11950,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!elementOf(type)) {
       const types = [...new Set(fields.map(field => field.type))];
       const fieldType = types.length > 1 ? unionType(types) : types[0] ?? 'text';
-      if (types.length > 1 && !unionOf(fieldType)) held.needing([input.type], () => fail(node, operation + ' needs a supported union of field types'));
+      if (types.length > 1 && !unionOf(fieldType)) held.needing([input.type, ...types], () => fail(node, operation + ' needs a supported union of field types'));
       if (types.length > 1 && types.some(t => recordOf(t) && !sharedRecords.has(recordOf(t)))) {
         fail(node, operation + ' needs a shared record for an object in a union');
       }
@@ -14955,6 +14974,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const mapper = op === 'map' && node.arguments.length && stripParens(node.arguments[0]);
     if (mapper && ts.isArrowFunction(mapper) && !ts.isBlock(mapper.body) && elementOf(callType) && elementOf(callType) !== DYN
         && dynamic.viewable(elementOf(callType)) && !promises.isAsync(mapper) && dynamic.isDynamicNode(mapper.body)) callType = arrayOf(DYN);
+    // (`T[]` of dynamic elements is typed as one dynamic value; the new array is one of them.)
+    if (op === 'map' && callType === DYN) callType = arrayOf(DYN);
     if (element === DYN && (op === 'map' ? !elementOf(callType) : !callType)) callType = { map: arrayOf(DYN), reduce: DYN, reduceright: DYN }[op];
     // (TypeScript types the results over an `any` receiver `any` too.)
     if (element === DYN) callType ??= { some: 'bool', every: 'bool', findindex: 'f64', findlastindex: 'f64' }[op];
@@ -16312,7 +16333,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (parameters === fnNode.parameters) rejectThis(fnNode);
     let type = expected ?? bytesTemplateField(fnNode);
     if (!type) {
-      const contextual = checker.getContextualType(fnNode);
+      const contextual = erased.propertyOf(fnNode) ?? checker.getContextualType(fnNode);
       type = contextual && valueType(contextual);
       if (definedOf(type)) type = definedOf(type);
       if (!fnOf(type)) type = valueType(checker.getTypeAtLocation(fnNode));
@@ -16427,6 +16448,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && (unionOf(callback.params[0]) ?? callback.params).every(type => accepts.includes(type));
       // A Uint8Array parameter of a function generic code calls with owned bytes takes them.
       const ownedBytesParam = declared === 'bytes' && paramType === 'typed<u8>';
+      // (One the function reads as a primitive, of a function type that says less, is read as it is given.)
+      if (paramType === DYN && declared && declared !== DYN && (dynamic.unboxable(declared) || dynamic.viewable(declared)) && !async) {
+        const name = '__tsr_param' + forOfEntries++;
+        scope.set(Symbol(name), { name, type: paramType, mutable: false, parameter: true });
+        unpacked.push({ param, entry: { type: paramType, ir: { kind: 'variable', name } } });
+        return { name };
+      }
       if (declared !== paramType && toFunc(declared) !== paramType && !compatible && !ownedBytesParam) {
         fail(param, `closure parameter has type ${declared ?? 'unsupported'}, expected ${paramType}`);
       }
@@ -31439,12 +31467,42 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { kind: 'field', object: object.ir, field: member.ir };
   }
 
+  // The compiled type of the property a node reads, in a program whose generic interfaces are
+  // compiled as one type for all their instances: TypeScript's type of the read says more.
+  const erasedReads = new Set();
+  function erasedField(node) {
+    if (!erasedTypes.size || erasedReads.has(node)) return undefined;
+    erasedReads.add(node);
+    try {
+      const holder = valueType(checker.getNonNullableType(typeAt(node.expression)));
+      return holder && recordOf(holder) ? recordFields(holder)?.find(field => field.name === node.name.text)?.type : undefined;
+    } finally {
+      erasedReads.delete(node);
+    }
+  }
+
+  // What the compound assignment or update `node` is in (or is) changes.
+  function compoundTarget(node) {
+    for (let at = node; at && !ts.isStatement(at); at = at.parent) {
+      if (ts.isBinaryExpression(at) && ts.isAssignmentOperator(at.operatorToken.kind)) return at.left;
+      if (ts.isPrefixUnaryExpression(at) || ts.isPostfixUnaryExpression(at)) return at.operand;
+    }
+    return undefined;
+  }
+
   function compoundValue(type, op, read, value, valueNode, asserted = false) {
     if (asserted && type === 'optionalnumber' && value.type === 'f64') {
       return coerce({ type: 'f64', ir: compoundValue('f64', op, { kind: 'unwrap', value: read }, value, valueNode) }, type, valueNode);
     }
     if (op === '+=' && type === 'text') return { kind: 'textconcat', left: read, right: toText(value, valueNode) };
     if (type === 'bigint' && value.type === 'bigint' && op !== '>>>=') return bigintOperation(op.slice(0, -1), read, value.ir);
+    // A property holding a dynamic value (of an erased generic) that is a number or a string.
+    const target = type === DYN && compoundTarget(valueNode);
+    const known = target && valueType(checker.getTypeAtLocation(target));
+    if (['f64', 'text', 'bigint'].includes(known)) {
+      const held = { type: known, ir: { kind: 'dyn', op: 'unbox', args: [read], type: known } };
+      return dynamic.box({ type: known, ir: compoundValue(known, op, held.ir, value, valueNode) }).ir;
+    }
     if (type !== 'f64' || value.type !== 'f64') fail(valueNode, 'arithmetic assignment requires numbers (or += on a string)');
     if (op === '**=') return { kind: 'pow', left: read, right: value.ir };
     return { kind: 'binary', op: op.slice(0, -1), left: read, right: value.ir };
