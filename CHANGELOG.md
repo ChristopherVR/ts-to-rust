@@ -3,6 +3,41 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.141
+
+- Refuse functions as performance entry details, and compare the tuples and rest arrays that convert now (fd5cb751)
+- Make the new generic, key and dynamic value forms work together (bcf058d9)
+- Document the application code that converts now, and what stops at run time (fd03eb9a)
+- Hold values as dynamic also where identity moved the refusal on (7ab0be6a)
+- Compare symbol records and called keys that convert now with Node.js (6382ccd2)
+- Give a mapped field over a constrained parameter the properties of its instance (e9c7ac47)
+- Say that a callback parameter's type is unsupported (80a98bf1)
+- Drop an unused import (108e32ba)
+- Leave mapped aliases out of the generics compiled as one type (bc8a60ce)
+- Compile a method that makes its class at a larger type where it is called (c2b7c3ec)
+- Compile the instances of a generic interface as one type where they meet (56cdbeb6)
+- Resolve types computed from type arguments per instance (827e5e3b)
+- Keep records that meet dynamic values as dynamic values (7f1be621)
+- Instantiate generic classes that make themselves with another type (6988c8b7)
+- Stop methods of a class the program only claims an object to have (b0b8b4db)
+- Pass a literal given to an unknown parameter as a dynamic value (40bf70ea)
+- Name functions held by dynamic values as no class can be, and refresh the docx example (88b07850)
+- Read objects held as unknown as the interfaces their classes implement (915a88db)
+- Tell apart types compiled alike when dynamic values are read back (5072364c)
+- Convert generic code widened to unknown: dependency injection, Result types and variadic pipes (5cf752eb)
+- Hold late function constants in an object, in one rewrite (62ad7df5)
+- Compare the programs that dynamic values used to refuse with Node.js (b0bec40b)
+- Regenerate the docx example with the current dynamic value runtime (0bffc271)
+- Compare flat over lists that hold lists with Node.js (0eb59f9d)
+- Compile dictionaries whose type names some keys, object rest of a dictionary, and lists that hold lists (8b881e63)
+- Compile constants read by closures before their declaration, and reject their early reads as Node.js does (e0831aab)
+- Give closures the constants declared after them, and hold sets of sets of a type in itself (00ba2cbb)
+- Hold records other code may see as dynamic values without losing their identity (4fb5de97)
+- Keep a key method's copies free of Clippy's recursion lint and leave functions whose length is read (c2b55788)
+- Convert code over literal keys: typed stores, event emitters, query builders and graphs (14c5db4a)
+
+Built from main commit fd5cb751f59606c52e2c2d134c2a26e76c96347a.
+
 ## Unreleased
 
 - Forty programs written the way applications are (`test/scenarios`: stores, routers, parsers, a
