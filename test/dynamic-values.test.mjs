@@ -1039,6 +1039,15 @@ export function root(): string {
 `, ['tokens', 'changed', 'root']);
 });
 
+test('a record passed on as a dynamic value, or read from one, is that value', t => compareStrings(t, `
+interface P { a: number }
+interface Q { a: number }
+function wrapped(p: P): string { const x: Record<string, unknown> = { p }; return JSON.stringify(x); }
+function g(q: Q): number { return q.a; }
+export function parameter(): string { return wrapped({ a: 1 }); }
+export function view(): string { const x = JSON.parse('{"a":1}') as Q; return String(g(x)); }
+`, ['parameter', 'view']));
+
 test('dynamic values outside the exact forms fail at conversion', async t => {
   await rejects(t, [
     ['method call', "export function f(x: unknown): string { return String((x as Record<string, unknown>).valueOf()); }\nexport function g(): string { return f(1); }\n", /unsupported/u],
@@ -1049,7 +1058,6 @@ test('dynamic values outside the exact forms fail at conversion', async t => {
     ['invalid reviver context', "export function f(): string { return JSON.parse('1', (k, v, context?: number) => context); }\n", /reviver context/u],
     ['extra replacer argument', "export function f(): string { return JSON.stringify({}, (k, v, extra?: unknown) => extra); }\n", /third argument/u],
     ['type guard to a record', "interface P { a: number }\nexport function f(): number { const x: unknown = JSON.parse('[1]'); if (Array.isArray(x)) return x.filter((v): v is P => typeof v === 'object').length; return 0; }\n", /type guard/u],
-    ['view passed as a record', "interface P { a: number }\nfunction g(p: P): number { return p.a; }\nexport function f(): number { const x = JSON.parse('{\"a\":1}') as P; return g(x); }\n", /cannot be used as/u],
   ]);
 });
 

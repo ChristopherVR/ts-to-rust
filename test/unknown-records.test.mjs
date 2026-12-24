@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 // A record passed to an `unknown` parameter that only reads it stays usable.
 const READS = `
@@ -47,7 +47,6 @@ export function b(): string {
 }
 `;
 
-const SHARED = /a record that becomes a dynamically typed value cannot be used afterwards|cannot become a dynamically typed value/;
 const AFTER = `
 const record = { id: 1, inner: { n: 2 } };
 export function a(): string {
@@ -90,7 +89,14 @@ export function b(): string {
 `;
 test('a record a function keeps or compares is the same object', t => compareStrings(t, KEPT, ['a', 'b']));
 
-test('a record a function keeps a part of or changes is still refused', t => rejects(t, [
-  ['part kept', `const kept: unknown[] = []; function f(x: unknown): void { kept.push((x as { inner: unknown }).inner); }`, SHARED],
-  ['changed', `function f(x: unknown): void { (x as { id: number }).id = 2; }`, SHARED],
-].map(([label, source, expected]) => [label, source + AFTER, expected])));
+// The record is a dynamic value from the start, so both names are one object.
+test('a record a function keeps, changes or compares is the same object afterwards', async t => {
+  for (const [label, source] of [
+    ['kept', `const kept: unknown[] = []; function f(x: unknown): void { kept.push(x); }`],
+    ['part kept', `const kept: unknown[] = []; function f(x: unknown): void { kept.push((x as { inner: unknown }).inner); }`],
+    ['changed', `function f(x: unknown): void { (x as { id: number }).id = 2; }`],
+    ['returned', `function f(x: unknown): unknown { return x; }`],
+    ['compared', `const seen: unknown = {}; function f(x: unknown): boolean { return x === seen; }`],
+    ['passed to one that keeps it', `const kept: unknown[] = []; function g(x: unknown): void { kept.push(x); } function f(x: unknown): void { g(x); }`],
+  ]) await t.test(label, child => compareStrings(child, source + AFTER, ['a']));
+});

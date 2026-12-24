@@ -248,6 +248,8 @@ pub(crate) struct Emitter<'m> {
     stack_remaining: std::cell::Cell<usize>,
     /// Function-valued locals in scope, by emitted name.
     function_locals: RefCell<HashMap<String, FunctionLocal>>,
+    /// By emitted name of a closure local: the locals it borrows (also through closures it calls).
+    closure_borrows: RefCell<HashMap<String, HashSet<String>>>,
     /// Per enclosing closure, innermost last: the locals it captures (it cannot move them).
     captured: RefCell<Vec<HashSet<String>>>,
     /// Classes by name.
@@ -642,6 +644,7 @@ impl<'m> Emitter<'m> {
             reexported_constants,
             fallible_closures: failing.closures,
             function_locals: RefCell::default(),
+            closure_borrows: RefCell::default(),
             captured: RefCell::default(),
             classes,
             class_order,
@@ -5018,6 +5021,19 @@ impl<'m> Emitter<'m> {
         depth: usize,
     ) -> Result<()> {
         self.check_type(ty, &mut Vec::new())?;
+        let lent: HashSet<String> = {
+            let borrows = self.closure_borrows.borrow();
+            let mut lent = HashSet::new();
+            for captured in crate::effects::expression_nested(value) {
+                if scope.get(captured).is_none() {
+                    continue;
+                }
+                let captured = self.emitted_name(captured, scope);
+                lent.extend(borrows.get(captured).into_iter().flatten().cloned());
+                lent.insert(captured.to_owned());
+            }
+            lent
+        };
         let (rust, local) = match value {
             Expr::Closure { ty: own, .. } => {
                 if *own != ty {
@@ -5069,6 +5085,9 @@ impl<'m> Emitter<'m> {
         self.function_locals
             .borrow_mut()
             .insert(emitted.clone(), local);
+        self.closure_borrows
+            .borrow_mut()
+            .insert(emitted.clone(), lent);
         let qualifier = if mutable { "mut " } else { "" };
         let annotation = if local.kind == FunctionKind::Pointer {
             format!(": fn{}", self.callable(ty)?)
@@ -6914,6 +6933,17 @@ impl<'m> Emitter<'m> {
             return render();
         }
         let nested = crate::effects::expression_nested(value);
+        // A closure the value calls still borrows what it captured.
+        let lent: HashSet<String> = {
+            let borrows = self.closure_borrows.borrow();
+            crate::effects::expression_names(value)
+                .iter()
+                .filter(|name| scope.get(name).is_some())
+                .filter_map(|name| borrows.get(self.emitted_name(name, scope)))
+                .flatten()
+                .cloned()
+                .collect()
+        };
         let moved: Vec<String> = crate::effects::expression_reads(value)
             .into_iter()
             .filter(|(name, count)| *count == 1 && !nested.contains(name))
@@ -6923,6 +6953,7 @@ impl<'m> Emitter<'m> {
                     .is_some_and(|local| !local.borrowed && local.ty.is_owned())
             })
             .map(|(name, _)| self.emitted_name(name, scope).to_owned())
+            .filter(|name| !lent.contains(name))
             .collect();
         if moved.is_empty() {
             return render();

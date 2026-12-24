@@ -9,6 +9,7 @@
 //   for (const { a } of map.values()) f(a);  for (const v of map.values()) { const { a } = v; f(a); }
 //   constructor(now = Date.now) {}        constructor(now = () => Date.now()) {}
 //   const [a, b] = this.f as [T, T];      const a = this.f[0]!, b = this.f[1]!;
+//   const [a, b] = s.split('=') as [T, U];  const t = s.split('='), a: T = t[0]!, b: U = t[1]!;
 //   interface P { a: X; [k: string]: unknown }  interface P { a: X }, where nothing uses the rest
 //   type P = Record<string, X | Y> & { a?: X }  type P = Record<string, X | Y>, reading `p.a as X`
 //   const { a, ...rest } = dictionary;    const d = dictionary, a = d['a'], rest = { ...d }; delete rest['a'];
@@ -216,6 +217,26 @@ function openShapes(node, list) {
   list.push({ start: index.getStart(), end: index.end, text: '' });
 }
 
+// `let [name, value] = text.split('=') as [string, string | undefined]`: the array in a name of its
+// own, whose elements are read as the types given (one said to be there stops the program if it is
+// not). A tuple of one type is an array already.
+function madeTuple(node, cast, source, list, checker) {
+  const types = cast.type.elements;
+  const compiled = types.map(type => checker.getTypeFromTypeNode(type));
+  if (compiled.every(type => type === compiled[0]) || types.some(type => ts.isRestTypeNode(type) || ts.isOptionalTypeNode(type)
+      || ts.isNamedTupleMember(type)) || !ts.isVariableStatement(node.parent.parent)) return;
+  let name = '__tsr_tuple' + node.getStart();
+  while (node.getSourceFile().identifiers?.has(name)) name += '_';
+  const parts = [`${name} = ${source.getText()}`];
+  for (const [index, element] of node.name.elements.entries()) {
+    if (ts.isOmittedExpression(element)) continue;
+    if (!ts.isIdentifier(element.name) || element.initializer || element.dotDotDotToken || !types[index]) return;
+    const absent = compiled[index].flags & ts.TypeFlags.Undefined || compiled[index].isUnion() && compiled[index].types.some(part => part.flags & ts.TypeFlags.Undefined);
+    parts.push(`${element.name.text}: ${types[index].getText()} = ${name}[${index}]${absent ? '' : '!'}`);
+  }
+  list.push({ start: node.getStart(), end: node.end, text: parts.join(', ') });
+}
+
 // An array taken apart as the tuple TypeScript is told it is.
 function tupleViews(node, list, { checker }) {
   if (!ts.isVariableDeclaration(node) || !ts.isArrayBindingPattern(node.name) || node.type || !node.initializer) return;
@@ -224,7 +245,8 @@ function tupleViews(node, list, { checker }) {
   const source = bare(cast.expression);
   let root = source;
   while (ts.isPropertyAccessExpression(root) && !root.questionDotToken) root = root.expression;
-  if (!ts.isIdentifier(root) && root.kind !== K.ThisKeyword || !checker.isArrayType(checker.getTypeAtLocation(source))) return;
+  if (!checker.isArrayType(checker.getTypeAtLocation(source))) return;
+  if (!ts.isIdentifier(root) && root.kind !== K.ThisKeyword) return madeTuple(node, cast, source, list, checker);
   const parts = [];
   for (const [index, element] of node.name.elements.entries()) {
     if (ts.isOmittedExpression(element)) continue;

@@ -44,6 +44,7 @@ import { rewriteEverydayForms } from './everyday-forms.mjs';
 import { rewriteAssertedForms, rewriteLateLocals } from './late-forms.mjs';
 import { specializeGenerics } from './specialize.mjs';
 import { instantiateType } from './instantiate.mjs';
+import { createComputedTypes } from './computed-types.mjs';
 import { createHeldTypes } from './held-types.mjs';
 import { rewriteDestructuring } from './destructuring-forms.mjs';
 import { rewriteGenericMembers, writtenMemberNames } from './generic-members.mjs';
@@ -3080,6 +3081,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const plain = plainValueType(type) ?? resolvedType(type);
     // A Uint8Array parameter (borrowed bytes) of a program that shares them is a handle too.
     const kind = plain === 'bytes' ? 'typed<u8>' : plain === 'dataview' ? 'typed<view>' : plain;
+    if (/^(?:array|dict)</u.test(plain)) held.note(plain, type);
     return kind && sharedCollections.has(kind) ? classType(sharedCollections.get(kind)) : plain;
   }
 
@@ -4138,8 +4140,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         + ' make the promise hold the wider type (an async function, or Promise.resolve<T>(...) with the wider T)');
     }
     widening.erase(value.type, target);
-    fail(node, `expected ${target}, got ${value.type === 'undefined' ? 'undefined' : value.type}`
-      + uncheckedHint(node, definedOf(value.type) === target));
+    held.needing([value.type, target], () => fail(node, `expected ${target}, got ${value.type === 'undefined' ? 'undefined' : value.type}`
+      + uncheckedHint(node, definedOf(value.type) === target)));
   }
 
   function canWidenRecord(from, to, seen = new Set()) {
@@ -5755,7 +5757,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         : declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Never) ? unknownTypes[index] ?? DYN
         : objectParameter(declared) ? unknownTypes[index] ?? valueType(declared) : valueType(declared);
       if (!type) fail(parameter, 'unsupported parameter type: ' + unsupportedType(declared));
-      if (parameter.dotDotDotToken && (!elementOf(unshared(type)) || tupleOf(type))) fail(parameter, 'a rest parameter must be an array');
+      if (parameter.dotDotDotToken && type !== DYN && (!elementOf(unshared(type)) || tupleOf(type))) fail(parameter, 'a rest parameter must be an array');
       if (hasFn(type) && !fnOf(definedOf(type) ?? type)) fail(parameter, 'function values inside parameter types are unsupported');
       if (fnOf(definedOf(type) ?? type) && parameterEscapes(parameter, implementation)) {
         // A function parameter the body stores, returns or captures in a value: owned.
@@ -6238,6 +6240,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       || source.isUnion() && source.types.some(part => part.flags & ts.TypeFlags.Null))) return undefined;
     return closedType(type);
   };
+  const computedTypes = createComputedTypes({ checker, valueType: type => safeValueType(type) });
+  const underSubst = subst => work => {
+    const saved = typeSubst;
+    typeSubst = subst;
+    try {
+      return work();
+    } finally {
+      typeSubst = saved;
+    }
+  };
   // The property names a key type names, when it is a string literal or a union of them.
   function literalNames(type) {
     const parts = type.isUnion() ? type.types : [type];
@@ -6476,7 +6488,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const meant = distinct.has(parameter.name && checker.getSymbolAtLocation(parameter.name)) && widening.meaning(type, source);
       return (meant ? meant + ':' : '') + (typeof type === 'string' ? type : JSON.stringify(type ?? null)) + (names ? ':' + names.join() : '');
     });
-    const key = JSON.stringify([signature.params, signature.result, typeArguments]);
+    const computed = computedTypes.of(implementation, (implementation.typeParameters ?? [])
+      .map(parameter => typeSources.get(subst)?.get(checker.getTypeAtLocation(parameter))), underSubst(subst));
+    const key = JSON.stringify([signature.params, signature.result, typeArguments, computed]);
     let instance = fn.instances.get(key);
     if (!instance) {
       if (fn.instances.size >= 32) fail(node, 'too many instantiations of a generic function');
@@ -9416,7 +9430,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const keyed = recordOf(input.type) && ['text', 'symbol', 'f64'].includes(index.type) && recordKeyRead(node, input, index, locals);
       if (keyed) return keyed;
-      if (input.type !== 'bytes' || index.type !== 'f64') fail(node, 'expected a Uint8Array and a numeric index');
+      if (input.type !== 'bytes' || index.type !== 'f64') held.needing([input.type], () => fail(node, 'expected a Uint8Array and a numeric index'));
       return { type: 'optionalnumber', ir: { kind: 'byteat', input: input.ir, index: index.ir } };
     }
     if (ts.isArrayLiteralExpression(node)) {
@@ -9500,7 +9514,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (hosted) return { type: 'text', ir: word(hosted) };
       // `typeof value` as a string: decided by the Rust type, and for an optional by which
       // value (if any) it holds.
-      const value = expression(node.expression, locals);
+      let value = expression(node.expression, locals);
+      if (definedOf(value.type) === DYN) value = dynamic.box(value, node);
+      if (value.type === DYN) return { type: 'text', ir: { kind: 'dyn', op: 'typeof', args: [value.ir] } };
       if (value.thenTags) return { type: 'text', ir: promises.getterTypeof(value, node.expression, word) };
       if ((definedOf(value.type) ?? value.type) === 'weakkey') {
         return { type: 'text', ir: { kind: 'weakcall', op: 'keytype', args: [value.ir] } };
@@ -10017,7 +10033,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           : { kind: 'bind', name: '__tsr_tuple' + chainCount++, value: input.ir, then: length } };
       }
       const field = recordFields(input.type)?.find(candidate => candidate.name === node.name.text);
-      if (!field) fail(node, 'unknown record field ' + node.name.text);
+      if (!field) held.needing([input.type], () => fail(node, 'unknown record field ' + node.name.text));
       const read = recordRead(field, input.ir);
       if (field.name === 'reason' && settledTypes.has(input.type)) {
         return readReason(node, locals, { kind: 'unwrap', value: read });
@@ -11915,7 +11931,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!elementOf(type)) {
       const types = [...new Set(fields.map(field => field.type))];
       const fieldType = types.length > 1 ? unionType(types) : types[0] ?? 'text';
-      if (types.length > 1 && !unionOf(fieldType)) fail(node, operation + ' needs a supported union of field types');
+      if (types.length > 1 && !unionOf(fieldType)) held.needing([input.type], () => fail(node, operation + ' needs a supported union of field types'));
       if (types.length > 1 && types.some(t => recordOf(t) && !sharedRecords.has(recordOf(t)))) {
         fail(node, operation + ' needs a shared record for an object in a union');
       }
@@ -13634,6 +13650,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     // (A handle to a fresh array, where the program shares the kind.)
     const type = fn.params[fixed];
+    if (type === DYN) return [...values, dynamic.gather(argNodes.slice(fixed), locals)];
     const gathered = unshared(type);
     const ir = arrayElements(argNodes.slice(fixed), gathered, locals);
     values.push({ type, ir: gathered === type ? ir : coerce({ type: gathered, ir }, type, node) });
@@ -21516,9 +21533,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (host) return { type: 'bool', ir: (host === literal.text) === equality.get(node.operatorToken.kind) ? TRUE : FALSE };
     const symbol = ts.isIdentifier(subject) && checker.getSymbolAtLocation(subject);
     const local = symbol && locals.get(symbol);
-    const value = local ? { type: local.type, ir: localRead(local) } : expression(subject, locals);
+    let value = local ? { type: local.type, ir: localRead(local) } : expression(subject, locals);
     if (value.thenTags) return { type: 'bool', ir: promises.getterTypeof(value, subject,
       kind => (kind === literal.text) === equality.get(node.operatorToken.kind) ? TRUE : FALSE) };
+    if (definedOf(value.type) === DYN) value = dynamic.box(value, node);
     if (value.type === DYN) return dynamic.typeofTest(value, literal.text, equality.get(node.operatorToken.kind));
     if ((definedOf(value.type) ?? value.type) === 'weakkey') {
       return { type: 'bool', ir: { kind: 'binary', op: equality.get(node.operatorToken.kind) ? '===' : '!==',
@@ -27897,12 +27915,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!list) return undefined;
       const constraint = template.node.typeParameters?.[index]?.constraint;
       const byKey = node => ts.isTypeOperatorNode(node) && node.operator === K.KeyOfKeyword || Boolean(ts.forEachChild(node, byKey));
-      if (constraint && byKey(constraint)) return list;
+      if (constraint && byKey(constraint) || computedTypes.within(template.node)) return list;
       sources = sources.map((source, at) => at === index ? undefined : source);
       return undefined;
     });
     const meant = template.typeParams.map((parameter, index) => distinct.has(parameter.symbol) ? widening.meaning(args[index], sources[index]) : '');
-    const key = JSON.stringify(keyed.some(Boolean) || meant.some(Boolean) ? [args, keyed, meant] : args);
+    const own = new Map(template.typeParams.map((parameter, index) => [parameter, args[index]]));
+    // The TypeScript types too: `T[K]` of a member reads a property of the argument.
+    template.typeParams.forEach((parameter, index) => { if (sources[index]) typeSource(own, parameter, sources[index]); });
+    const computed = computedTypes.of(template.node, sources, underSubst(own));
+    const key = JSON.stringify([args, keyed, computed, ...meant.some(Boolean) ? [meant] : []]);
     const known = template.instances.get(key);
     if (known) return known;
     if (template.instances.size >= 32) fail(node ?? template.node, 'too many instantiations of a generic class');
@@ -27914,9 +27936,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const suffix = args.map(type => type.split(/[^A-Za-z0-9]+/u).filter(Boolean)
       .map(part => part[0].toUpperCase() + part.slice(1)).join('')).join('');
-    const own = new Map(template.typeParams.map((parameter, index) => [parameter, args[index]]));
-    // The TypeScript types too: `T[K]` of a member reads a property of the argument.
-    template.typeParams.forEach((parameter, index) => { if (sources[index]) typeSource(own, parameter, sources[index]); });
     const info = { node: template.node, symbol: template.symbol, tsName: template.tsName,
       name: className(template.tsName + 'Of' + suffix), moduleIndex: template.moduleIndex, exported: false,
       abstract: template.abstract, fields: [], members: new Map(), statics: new Map(), redeclared: [], methods: [],

@@ -125,6 +125,12 @@ export function createDynamic(ctx) {
     if (type.isUnion()) {
       return type.types.some(part => !(part.flags & (F.Undefined | F.Null | F.Void)) && isDynamic(part, depth + 1));
     }
+    // `Record<string, unknown> & { _: string[] }`: an open object, some of whose properties are typed.
+    if (type.isIntersection()) {
+      return type.types.every(part => part.flags & F.Object && !checker.isArrayType(part) && !checker.isTupleType(part)
+        && !part.getCallSignatures().length && !part.getConstructSignatures().length && !(part.symbol?.flags & ts.SymbolFlags.Class))
+        && type.types.some(part => checker.getIndexInfosOfType(part).length && isDynamic(part, depth + 1));
+    }
     if (!(type.flags & F.Object)) return false;
     if (checker.isArrayType(type)) return isDynamic(checker.getTypeArguments(type)[0], depth + 1);
     // `{}` without a declaration: what TypeScript narrows `unknown` to once it is neither
@@ -291,7 +297,7 @@ export function createDynamic(ctx) {
     if (ctx.hosts.sharedType(value.type)) value = ctx.coerce(value, ctx.hosts.sharedType(value.type), node);
     if (node) ctx.hosts.register(value.type, declared ?? checker.getTypeAtLocation(node), node);
     if (!boxable(value.type)) {
-      const boxed = node && ctx.held.needing(value.type, () => ctx.boxRecords(value, node, declared));
+      const boxed = node && ctx.held.needing([value.type], () => ctx.boxRecords(value, node, declared));
       if (boxed) return boxed;
       fail(node, `a ${value.type} value cannot become a dynamically typed value`);
     }
@@ -320,7 +326,7 @@ export function createDynamic(ctx) {
     if (!unboxable(target) && !narrowed) {
       const claimed = ctx.claim(value, target, node, declared && !(declared.flags & (F.Any | F.Unknown | F.Never)) ? declared : undefined);
       if (claimed) return claimed;
-      ctx.held.needing(target, () => fail(node, `a dynamically typed value cannot be used as ${target}: only primitives (and optionals and unions of them) `
+      ctx.held.needing([target], () => fail(node, `a dynamically typed value cannot be used as ${target}: only primitives (and optionals and unions of them) `
         + 'are read out of a dynamic value; a record or array type keeps it dynamic only in locals, property reads and callbacks '
         + '(keep it unknown or Record<string, unknown> where it is passed or returned)'));
     }
@@ -510,7 +516,7 @@ export function createDynamic(ctx) {
         flush();
         parts.push(spreadToDynArray(arg, locals));
       } else {
-        chunk.push(dynamicOf(arg, locals).ir);
+        chunk.push(dataReason(arg, locals).ir);
       }
     }
     flush();
@@ -518,6 +524,9 @@ export function createDynamic(ctx) {
     if (parts.length === 1) return parts[0];
     return { kind: 'arrayconcat', type: dynArrayType, parts };
   }
+
+  // The arguments of a rest parameter that is dynamic, in a new array.
+  const gather = (args, locals) => ({ type: DYN, ir: dyn('box', [argsToDynArray(args, locals)]) });
 
   // Optional property and optional call tests share one evaluation of the receiver.
   function guard(receiverIr, optionalProp, optionalMethod, evaluate, deleting) {
@@ -1324,7 +1333,7 @@ export function createDynamic(ctx) {
       { kind: 'samevalue', left: read(a), right: read(b) }, dyn('equals', [varIr(a), varIr(b)]))));
   }
 
-  return { objectPattern, arrayPattern, patternSource, sameValue, boxable, boxedPrimitive, viewable: target => target !== DYN && !unboxable(target) && !/^fn</u.test(target), snapshot, anyArray, compoundAssign, checkedReceiver, elements, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), markMissing: symbol => missing.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
+  return { gather, objectPattern, arrayPattern, patternSource, sameValue, boxable, boxedPrimitive, viewable: target => target !== DYN && !unboxable(target) && !/^fn</u.test(target), snapshot, anyArray, compoundAssign, checkedReceiver, elements, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), markMissing: symbol => missing.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
     dataReason, calleeText,
     fromOptional: ir => dyn('fromoptional', [ir]), truthy: value => ({ type: 'bool', ir: dyn('truthy', [value.ir]) }),
     text: value => dyn('text', [value.ir]), parse: (text, reviver) => ({ type: DYN, ir: dyn('parse', reviver ? [text.ir, reviver] : [text.ir]) }) };

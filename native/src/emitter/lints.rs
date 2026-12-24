@@ -119,6 +119,15 @@ fn shapes(item: &str) -> Vec<&'static str> {
         "{ false }",
     ];
     let lines: Vec<&str> = item.lines().map(str::trim).collect();
+    // `if (cost === undefined) return undefined;`
+    if lines.windows(2).any(|pair| {
+        pair[0].starts_with("if ")
+            && pair[0].ends_with(".is_none() {")
+            && pair[1].starts_with("return ")
+            && pair[1].contains("::core::option::Option::None")
+    }) {
+        lints.push("clippy::question_mark");
+    }
     let tail = lines.iter().any(|line| matches!(*line, "true" | "false"));
     if item.contains("if ") && (tail || boolean.iter().any(|shape| item.contains(shape))) {
         lints.extend(["clippy::needless_bool", "clippy::needless_bool_assign"]);

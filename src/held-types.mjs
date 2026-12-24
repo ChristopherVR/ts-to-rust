@@ -12,24 +12,29 @@
 import ts from 'typescript';
 
 export function createHeldTypes({ types, closed }) {
-  // The checked types compiled to each record.
+  // The checked types compiled to each record, array and dictionary.
   const named = new Map();
+  const known = kind => [...named.get(kind) ?? []].flatMap(type => type.isUnion() ? [type, ...type.types] : [type]);
   return {
     holds: type => types.size > 0 && Boolean(type?.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection | ts.TypeFlags.UnionOrIntersection
       | ts.TypeFlags.TypeVariable)) && (types.has(type) || types.has(closed(type))),
-    note(record, type) {
-      const known = closed(type) ?? type;
-      if (named.has(record)) named.get(record).add(known);
-      else named.set(record, new Set([known]));
+    note(kind, type) {
+      const given = closed(type) ?? type;
+      if (named.has(kind)) named.get(kind).add(given);
+      else named.set(kind, new Set([given]));
     },
-    // Runs `work`; a failure in it names the types of the records in the compiled type `held`.
-    needing(held, work) {
+    // Runs `work`; a failure in it names the types of the records in the compiled types `kinds`, or
+    // the types of arrays and dictionaries without records.
+    needing(kinds, work) {
       try {
         return work();
       } catch (error) {
         if (error instanceof Error && !error.shareKind && !error.heldTypes) {
-          const found = [...held?.matchAll(/record<([A-Za-z0-9_]+)>/gu) ?? []].flatMap(([, name]) => [...named.get(name) ?? []]);
-          if (found.length) error.heldTypes = found.flatMap(type => type.isUnion() ? [type, ...type.types] : [type]);
+          const found = kinds.flatMap(kind => {
+            const records = [...kind?.matchAll(/record<([A-Za-z0-9_]+)>/gu) ?? []].flatMap(([, name]) => known(name));
+            return records.length ? records : known(/^optional<(.*)>$/u.exec(kind)?.[1] ?? kind);
+          });
+          if (found.length) error.heldTypes = found;
         }
         throw error;
       }

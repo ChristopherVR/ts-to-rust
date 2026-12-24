@@ -13,7 +13,6 @@ import { matchesNode, workspace } from './support/host.mjs';
 const directory = fileURLToPath(new URL('./scenarios/', import.meta.url));
 
 const REFUSED = {
-  argparse: /unsupported result type: Parsed<T>/u,
   zodlike: /cannot infer a supported type for T/u,
 };
 

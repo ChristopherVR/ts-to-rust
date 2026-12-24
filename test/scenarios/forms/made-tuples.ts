@@ -1,0 +1,1 @@
+export function a(): string { let [k, v] = 'a=b'.split('=', 2) as [string, string | undefined]; const [x, y] = 'q'.split('=') as [string, string | undefined]; v ??= 'z'; k += '1'; return k + v + x + String(y) + (y === undefined); }
