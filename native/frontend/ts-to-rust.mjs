@@ -13597,6 +13597,7 @@ function createHost(ctx) {
       detail() {
         const got = value("detail");
         if (!got || got.node.kind === typescript_default.SyntaxKind.NullKeyword) return ctx.coerce({ type: "undefined", ir: null, null: true }, "dyn", arg ?? void 0);
+        if (/^(?:fn<|func<)/u.test(got.value.type)) fail3(got.node, "a function as the detail of a performance entry is unsupported");
         if (/^(?:class<|date$|map<|set<)/u.test(got.value.type)) fail3(got.node, "a class instance, Date, Map or Set as the detail of a performance entry is unsupported");
         return ctx.coerce(got.value, "dyn", typescript_default.isShorthandPropertyAssignment(got.node) ? got.node.name : strip22(got.node));
       }

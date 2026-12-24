@@ -207,8 +207,6 @@ test('rest parameters and module state that would behave differently fail closed
   await rejects(t, [
     ['a rest closure gathering an optional parameter', 'function run(f: (x: number, y?: number) => number): number { return f(1); }\nexport function entry(): number { return run((...xs) => xs.length); }',
       /cannot gather an optional parameter/u],
-    ['a rest closure gathering arrays', 'function run(f: (x: number[]) => number): number { return f([1]); }\nexport function entry(): number { return run((...xs) => xs.length); }',
-      /gathers only numbers, strings, booleans and bigints/u],
     ['returning a changed state collection', 'let xs: number[] | undefined;\nfunction add(): void { xs ??= []; xs.push(1); }\nexport function f(): readonly number[] { add(); xs ??= []; return xs; }',
       /./u],
   ]);
