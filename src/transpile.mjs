@@ -15394,7 +15394,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         callback[role] = name;
         return;
       }
-      if (declared !== type && !borrows && !holey) fail(param, `callback parameter has type ${declared ?? 'unsupported'}, expected ${type}`);
+      if (declared !== type && !borrows && !holey) fail(param, `a callback parameter of type ${declared ?? typeName(paramType)} where ${type} is passed is unsupported`);
       const binding = bindLocal(param.name, role === 'accumulator' ? { type, mutable: true }
         : { type, mutable: false, parameter: true, loopBorrow: role === 'other' && isCollection(type), ...(holey ? { holes: ownerHoles } : {}) }, scope);
       if (owner !== 'array' && owner !== 'sort' && owner !== 'URLSearchParams' && owner !== 'Headers' && role !== 'accumulator') loopBorrowed.add(checker.getSymbolAtLocation(param.name));
