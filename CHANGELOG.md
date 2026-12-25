@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.142
+
+- Remove malware lures from issue comments automatically (ca5fb608)
+
+Built from main commit ca5fb6080645aab91a82fd9450be29b8db95688c.
+
 ## Unreleased
 
 - Forty programs written the way applications are (`test/scenarios`: stores, routers, parsers, a
