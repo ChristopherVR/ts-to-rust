@@ -337,6 +337,7 @@ pub(crate) enum InspectShape {
     Dyn {
         v: Box<InspectShape>,
     },
+    Undefined,
     Number,
     Bool,
     Text,
@@ -453,6 +454,10 @@ pub(crate) struct InspectEntry {
     /// Boolean or nonnegative insertion position tracking presence.
     #[serde(default)]
     pub presence: Option<String>,
+    /// Show this field only when another text field of the record equals this text
+    /// (for `Promise.allSettled` results, whose `status` distinguishes fulfilled from rejected).
+    #[serde(default)]
+    pub when: Option<(String, String)>,
 }
 
 /// A concrete class `util.inspect` shows: its name, own fields in order and the accessors

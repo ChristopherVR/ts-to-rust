@@ -501,15 +501,54 @@ pub mod __tsr_host_encoding {
     }
     // @end-helper
 
+    // @helper host_legacy_table_text
+    /// `new TextDecoder(label, { fatal, ignoreBOM })` when `label` is chosen at run time and
+    /// may name both GBK/gb18030 and a table encoding.
+    pub fn text_decoder_legacy_table(
+        label: &[u16],
+        fatal: bool,
+        ignore_bom: bool,
+        table: &[u16],
+    ) -> Result<TextDecoder, Error> {
+        if let Some(encoding) = lookup(label)
+            && matches!(NAMES[usize::from(encoding)], "gbk" | "gb18030")
+        {
+            return text_decoder_legacy(label, fatal, ignore_bom);
+        }
+        text_decoder_table(label, fatal, ignore_bom, table)
+    }
+    // @end-helper
+
     // @helper host_table_text
-    /// `new TextDecoder(label, { fatal, ignoreBOM })` with a literal label naming Shift_JIS,
-    /// EUC-JP, Big5 or EUC-KR, and the table src/legacy-text.mjs derived from Node.js's decoder.
+    /// `new TextDecoder(label, { fatal, ignoreBOM })` for Shift_JIS, EUC-JP, Big5, EUC-KR or
+    /// ISO-2022-JP, with either one table (literal label) or a packed multi-table (`'M'`, for a
+    /// label whose checked type is a union of literals).
     pub fn text_decoder_table(
         label: &[u16],
         fatal: bool,
         ignore_bom: bool,
         table: &[u16],
     ) -> Result<TextDecoder, Error> {
+        if table.first() == Some(&u16::from(b'M')) {
+            let Some(encoding) = lookup(label) else {
+                let mut message = units("The \"");
+                message.extend_from_slice(label);
+                message.extend(units("\" encoding is not supported"));
+                return Err(Error::new("RangeError", message));
+            };
+            let count = usize::from(table.get(1).copied().unwrap_or(0));
+            let mut pos = 2;
+            for _ in 0..count {
+                let enc = table[pos];
+                let len = (usize::from(table[pos + 1]) << 16) | usize::from(table[pos + 2]);
+                let slice = &table[pos + 3..pos + 3 + len];
+                pos += 3 + len;
+                if enc == u16::from(encoding) {
+                    return text_decoder_table(label, fatal, ignore_bom, slice);
+                }
+            }
+            return text_decoder(label, fatal, ignore_bom);
+        }
         let chunk: LegacyChunk = if table.first() == Some(&u16::from(b'J')) {
             iso2022jp_chunk
         } else {

@@ -462,6 +462,7 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
     if (ambient.has('format')) head.push('declare function __tsrUtilFormat(...args: any[]): string;');
     if (ambient.has('inspect')) head.push('declare function __tsrUtilInspect(value: any, options?: any): string;');
     if (ambient.has('unsupported')) head.push('declare function __tsrUnsupported(message: string): void;');
+    if (ambient.has('callbackifyReason')) head.push('declare function __tsrCallbackifyReason(reason: unknown): NodeJS.ErrnoException;');
     if (ambient.has('deepCycles')) {
       head.push('declare function __tsrDeepCycles(on: boolean): boolean;', 'declare function __tsrSameObject(a: object, b: object): boolean;');
     }
@@ -765,17 +766,13 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
       const lines = [`function ${name}(${params.join(', ')}): void {`,
         `  ${target.text}(${args.join(', ')}).then((${voidResult ? '' : '__tsr_value'}) => { process.nextTick(() => { __tsr_callback(${success.join(', ')}); }); }, (__tsr_reason: unknown) => {`];
       if (errorParameter) {
-        ambient.add('unsupported');
+        ambient.add('callbackifyReason');
         const errorType = checker.getNonNullableType(typeOf(errorParameter));
         const errorName = errorType.symbol?.name;
         if (!(errorName === 'Error' && library(errorType) || errorName === 'ErrnoException' && errorType.symbol.parent?.name === 'NodeJS')) {
           fail(callbackNode, 'the error parameter of a callbackified function\'s callback must be an Error or NodeJS.ErrnoException (or null)');
         }
-        const falsy = ['undefined', 'null', 'false', "''", '0'].map(value => `__tsr_reason === ${value}`);
-        falsy.push("typeof __tsr_reason === 'number' && __tsr_reason !== __tsr_reason",
-          "typeof __tsr_reason === 'bigint' && String(__tsr_reason) === '0'");
-        lines.push(`    if (${falsy.join(' || ')}) { __tsrUnsupported('util.callbackify: a promise rejected with a falsy value (which Node.js wraps in an ERR_FALSY_VALUE_REJECTION error) is not supported by compiled code'); return; }`,
-          '    const __tsr_error = __tsr_reason as NodeJS.ErrnoException;',
+        lines.push('    const __tsr_error = __tsrCallbackifyReason(__tsr_reason);',
           `    process.nextTick(() => { __tsr_callback(__tsr_error${resultParameter ? ', undefined' : ''}); });`);
       } else {
         lines.push('    process.nextTick(() => { __tsr_callback(); });');

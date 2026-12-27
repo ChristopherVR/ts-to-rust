@@ -339,11 +339,38 @@ export function randomized(): string {
 `);
 });
 
-test('decoders chosen at run time still fail at conversion', async t => {
-  await rejects(t, [
-    ['computed label', "export function f(b: Uint8Array, l: 'big5' | 'utf-8'): string { return new TextDecoder(l).decode(b); }",
-      /a Shift_JIS, EUC-JP, Big5, EUC-KR or ISO-2022-JP decoder needs a literal label/u],
-    ['computed ISO-2022-JP label', "export function f(b: Uint8Array, l: 'iso-2022-jp' | 'utf-8'): string { return new TextDecoder(l).decode(b); }",
-      /a Shift_JIS, EUC-JP, Big5, EUC-KR or ISO-2022-JP decoder needs a literal label/u],
-  ]);
+test('decoders chosen at run time from finite label unions match Node.js', async t => {
+  await matchesNode(t, `
+function decodePair(bytes: Uint8Array, label: 'big5' | 'utf-8'): string {
+  const decoder = new TextDecoder(label);
+  return decoder.encoding + ':' + decoder.decode(bytes);
+}
+function decodeJis(bytes: Uint8Array, label: 'iso-2022-jp' | 'shift_jis' | 'utf-8'): string {
+  const decoder = new TextDecoder(label);
+  return decoder.encoding + ':' + decoder.decode(bytes);
+}
+function decodeMixed(bytes: Uint8Array, label: 'big5' | 'gbk' | 'euc-kr' | 'utf-8'): string {
+  const decoder = new TextDecoder(label);
+  return decoder.encoding + ':' + decoder.decode(bytes);
+}
+export function run(): string {
+  const big5 = Uint8Array.of(0xa4, 0xa4, 0xa4, 0xe5);
+  const utf8 = Uint8Array.of(0x68, 0x69);
+  const jis = Uint8Array.of(0x1b, 0x24, 0x42, 0x24, 0x22, 0x1b, 0x28, 0x42);
+  const sjis = Uint8Array.of(0x82, 0xa0);
+  const gbk = Uint8Array.of(0xc4, 0xe3, 0xba, 0xc3);
+  const euckr = Uint8Array.of(0xb0, 0xa1);
+  return [
+    decodePair(big5, 'big5'),
+    decodePair(utf8, 'utf-8'),
+    decodeJis(jis, 'iso-2022-jp'),
+    decodeJis(sjis, 'shift_jis'),
+    decodeJis(utf8, 'utf-8'),
+    decodeMixed(big5, 'big5'),
+    decodeMixed(gbk, 'gbk'),
+    decodeMixed(euckr, 'euc-kr'),
+    decodeMixed(utf8, 'utf-8'),
+  ].join(' | ');
+}
+`);
 });

@@ -1086,9 +1086,7 @@ export function createHost(ctx) {
     // A literal label Node.js rejects, or that names an encoding the layer lacks, fails here.
     const literal = given && ts.isStringLiteralLike(given) && literalEncoding(given, given.text);
     const legacy = literal ? literal.legacy : given && legacyLabelType(given);
-    if (!literal && given && tableLabelType(given)) {
-      fail(given, 'TextDecoder: a Shift_JIS, EUC-JP, Big5, EUC-KR or ISO-2022-JP decoder needs a literal label');
-    }
+    const tables = !literal && given ? tableLabelEncodings(given) : [];
     const label = given ? lower(given, locals, 'text', 'the TextDecoder label') : { kind: 'textliteral', units: Array.from('utf-8', char => char.charCodeAt(0)) };
     const flags = { fatal: { kind: 'literal', type: 'bool', value: 'false' }, ignoreBOM: { kind: 'literal', type: 'bool', value: 'false' } };
     if (args[1]) {
@@ -1105,6 +1103,20 @@ export function createHost(ctx) {
       }
       return host('textDecoderTable', [label, flags.fatal, flags.ignoreBOM, { kind: 'textliteral', units: table }], 'host<textdecoder>');
     }
+    if (tables.length) {
+      const packed = ['M'.charCodeAt(0), tables.length];
+      for (const encoding of tables) {
+        let table;
+        try {
+          table = decodingTable(encoding);
+        } catch (error) {
+          fail(given, error.message);
+        }
+        packed.push(ENCODINGS.indexOf(encoding), (table.length >>> 16) & 0xffff, table.length & 0xffff, ...table);
+      }
+      return host(legacy ? 'textDecoderLegacyTable' : 'textDecoderTable',
+        [label, flags.fatal, flags.ignoreBOM, { kind: 'textliteral', units: packed }], 'host<textdecoder>');
+    }
     return host(legacy ? 'textDecoderLegacy' : 'textDecoder', [label, flags.fatal, flags.ignoreBOM], 'host<textdecoder>');
   }
 
@@ -1116,11 +1128,16 @@ export function createHost(ctx) {
       .some(part => part.isStringLiteral?.() && LEGACY_ENCODINGS.has(encodingOfLabel(part.value)));
   }
 
-  // Whether a label computed at run time can name an encoding decoded with a derived table.
-  function tableLabelType(node) {
+  // The canonical table encodings a label computed at run time can name by its checked type.
+  function tableLabelEncodings(node) {
     const type = checker.getTypeAtLocation(node);
-    return (type.isUnion?.() ? type.types : [type])
-      .some(part => part.isStringLiteral?.() && TABLE_ENCODINGS.has(encodingOfLabel(part.value)));
+    const found = new Set();
+    for (const part of type.isUnion?.() ? type.types : [type]) {
+      if (!part.isStringLiteral?.()) continue;
+      const encoding = encodingOfLabel(part.value);
+      if (TABLE_ENCODINGS.has(encoding)) found.add(encoding);
+    }
+    return [...found];
   }
 
   function omittedDecoderArgument(arg) {
@@ -4514,10 +4531,18 @@ export function createHost(ctx) {
   // Also `__tsrUnsupported(message)`, which node-util writes where Node.js would do what
   // compiled code cannot reproduce: a panic with the message.
   function deprecationCall(node, locals) {
-    if (!ts.isIdentifier(node.expression) || !['__tsrDeprecationWarning', '__tsrUnsupported', '__tsrDeepCycles', '__tsrSameObject'].includes(node.expression.text)) return undefined;
+    if (!ts.isIdentifier(node.expression) || !['__tsrDeprecationWarning', '__tsrUnsupported', '__tsrCallbackifyReason', '__tsrDeepCycles', '__tsrSameObject'].includes(node.expression.text)) return undefined;
     const declaration = checker.getResolvedSignature(node)?.declaration;
     if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body
         || !declaration.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword)) return undefined;
+    if (node.expression.text === '__tsrCallbackifyReason') {
+      const arg = strip(node.arguments[0]);
+      const local = ts.isIdentifier(arg) && locals.get(checker.getSymbolAtLocation(arg));
+      const reason = local?.caught
+        ? { kind: 'caughterror', name: local.name }
+        : lower(arg, locals, 'error', 'the rejection reason');
+      return host('util.callbackifyReason', [reason], 'error');
+    }
     // `__tsrSameObject(a, b)` (src/node-util.mjs): `a === b` of two objects. Class instances
     // (and records compiled code shares) have identity; other objects are values in compiled
     // code, never the same object as one reached another way.

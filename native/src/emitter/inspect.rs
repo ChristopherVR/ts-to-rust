@@ -103,6 +103,7 @@ impl Emitter<'_> {
         let next = format!("__tsr_inspect_{}", depth + 1);
         let console = "self::__tsr_host_console";
         Ok(match shape {
+            InspectShape::Undefined => format!("{VALUE}::Undefined"),
             InspectShape::Number => {
                 if ty != Scalar::F64 {
                     return invalid("inspect number shape over a non-number");
@@ -373,7 +374,8 @@ impl Emitter<'_> {
             }
         };
         match shape {
-            InspectShape::Number
+            InspectShape::Undefined
+            | InspectShape::Number
             | InspectShape::Bool
             | InspectShape::Bigint
             | InspectShape::Date
@@ -625,6 +627,7 @@ impl Emitter<'_> {
                         Some((item.field.as_str(), ir)),
                         item.rank.as_deref().map(|rank| (rank, rank)),
                         item.presence.as_deref().map(|bit| (bit, bit)),
+                        item.when.as_ref().map(|(tag, _)| (tag.as_str(), tag.as_str())),
                     ];
                     for (name, member) in names.into_iter().flatten() {
                         if fields.iter().any(|(known, _, _)| known == name) {
@@ -681,6 +684,38 @@ impl Emitter<'_> {
                 }
             };
             let view = Self::inspect_view(*field_ty);
+            if let Some((tag_field, expected)) = &item.when {
+                let Some((_, tag_rust, tag_ty)) = fields.iter().find(|(name, _, _)| name == tag_field)
+                else {
+                    return invalid(format!("missing tag field {tag_field}"));
+                };
+                if *tag_ty != Scalar::Text {
+                    return invalid(format!("invalid tag field {tag_field}"));
+                }
+                let units: Vec<u16> = expected.encode_utf16().collect();
+                let test = format!("{prefix}{tag_rust}.as_slice() == {units:?}");
+                match &item.v {
+                    InspectShape::Opt { null: false, v } if item.optional && !item.present => {
+                        let Some(inner) = field_ty.defined() else {
+                            return invalid("an optional field shape over a defined field");
+                        };
+                        let built = self.inspect_build(v, inner, "__tsr_field", 1)?;
+                        body.push_str(&format!(
+                            "    if {test} && let ::core::option::Option::Some(__tsr_field) = &{prefix}{rust} {{ let __tsr_field: &{} = __tsr_field; {} }}\n",
+                            Self::inspect_view(inner),
+                            push(built)
+                        ));
+                    }
+                    shape => {
+                        let built = self.inspect_build(shape, *field_ty, "__tsr_field", 1)?;
+                        body.push_str(&format!(
+                            "    if {test} {{ let __tsr_field: &{view} = &{prefix}{rust}; {} }}\n",
+                            push(built)
+                        ));
+                    }
+                }
+                continue;
+            }
             if let Some(bit) = &item.presence {
                 let Some((_, flag, flag_ty)) = fields.iter().find(|(name, _, _)| name == bit)
                 else {

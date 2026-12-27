@@ -562,6 +562,13 @@ pub mod __tsr_dyn {
         match property {
             Property::Text(text) => Value::Text(text.clone()),
             Property::Number(number) => Value::Number(*number),
+            Property::Bool(value) => Value::Bool(*value),
+            Property::Null => Value::Null,
+            Property::Undefined => Value::Undefined,
+            Property::BigInt(digits) => Value::Reason(Arc::new(super::__tsr_error::Error::primitive(
+                super::__tsr_error::Primitive::BigInt,
+                digits.clone(),
+            ))),
             Property::Object(entries) => {
                 Value::object(entries.iter().map(|(key, value)| (units(key), reason_property(value))).collect())
             }

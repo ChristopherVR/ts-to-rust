@@ -184,7 +184,33 @@ test('enum forms that would not behave as in Node.js are refused', async t => {
     ['a change in a function', "enum E { A = 'a' }\nfunction set(r: Record<string, string>): void { r['A'] = 'z'; }\nexport function f(): string { set(E); return E.A; }", /changing the object of enum E/u],
     ['code between merged declarations', 'enum E { A }\nconst n = E.A + 1;\nenum E { B = 1 }\nexport function f(): string { return String(n + E.B); }', /between the declarations of the merged enum E/u],
     ['a local enum read before its declaration', 'export function f(): string { const g = (): string => String(E.A); enum E { A } return g(); }', /used before its declaration/u],
+    ['spreading a numeric enum without a dictionary type', 'enum E { A, B }\nexport function f(): string { const r = { ...E }; return String(r.A); }', /object literal does not have a supported record type/u],
   ]);
+});
+
+test('spreading enum objects into dictionaries and records matches Node.js', async t => {
+  await compareStrings(t, `
+enum Color { Red, Green = 3 }
+enum Word { Red = 'r', Green = 'g' }
+export function dicts(): string {
+  const a: Record<string, string | number> = { ...Color, Blue: 5 };
+  const b: Record<string, string | number> = { Extra: 99, ...Color };
+  const c: Record<string, string | number> = { ...Word, Extra: 1 };
+  const d: Record<string, string> = { ...Word, Blue: 'b', Red: 'override' };
+  return [a, b, c].map(x => JSON.stringify(x) + ':' + Object.keys(x).join(',')).join(' | ')
+    + ' | ' + JSON.stringify(d) + ':' + Object.keys(d).join(',');
+}
+export function records(): string {
+  const a = { ...Word };
+  const b = { ...Word, Blue: 'b' };
+  const c = { Blue: 'b', ...Word };
+  const d = { ...Word, Red: 'override' };
+  return [JSON.stringify(a) + ':' + Object.keys(a).join(','),
+    JSON.stringify(b) + ':' + Object.keys(b).join(','),
+    JSON.stringify(c) + ':' + Object.keys(c).join(','),
+    JSON.stringify(d) + ':' + Object.keys(d).join(',')].join(' | ');
+}
+`, ['dicts', 'records']);
 });
 
 // The value a `never` check receives at run time: a number no member has, or a string a cast let in.

@@ -5,6 +5,16 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- `console.log` and `util.inspect` now format `Promise.allSettled` results whose fulfilled value
+  may be `undefined`, `null` or `void`, as well as narrowed rejected results.
+- Enum objects can be spread into dictionary literals (`Record<string, string | number>`) and
+  string enum objects into record literals in exact JavaScript property order.
+- `new TextDecoder(label)` supports non-literal labels whose type is a union of literals naming
+  `shift_jis`, `euc-jp`, `big5`, `euc-kr` or `iso-2022-jp` (including unions mixed with `gbk`,
+  `gb18030` or UTF-8).
+- `util.callbackify` now wraps falsy rejections (`undefined`, `null`, `false`, `0`, `-0`, `NaN`,
+  `""`, `0n`) in an `Error` with `code: 'ERR_FALSY_VALUE_REJECTION'` and `reason` matching Node.js,
+  instead of panicking.
 - Forty programs written the way applications are (`test/scenarios`: stores, routers, parsers, a
   cron scheduler, a state machine, an event log, ...) are converted and match Node.js. Made to work
   for them:

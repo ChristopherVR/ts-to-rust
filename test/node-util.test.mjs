@@ -660,22 +660,43 @@ export function logged(): string {
 `);
 });
 
-test('util.callbackify panics on a falsy rejection, which Node.js wraps in an error compiled code does not make', async t => {
-  for (const [label, reason] of [['zero', '0'], ['a bigint zero', '0n'], ['undefined', 'undefined']]) {
-    await t.test(label, () => {
-      const space = workspace(t);
-      space.write('entry.ts', `import { callbackify } from 'node:util';
-async function fails(): Promise<number> { throw ${reason}; }
-export async function run(): Promise<string> {
-  callbackify(fails)((err: Error | null, result?: number) => { console.log(err === null, result); });
-  await new Promise<void>(resolve => setTimeout(resolve, 5));
-  return 'done';
+test('util.callbackify wraps falsy rejections in ERR_FALSY_VALUE_REJECTION as Node.js does', async t => {
+  await matchesNode(t, `import { callbackify, inspect } from 'node:util';
+async function failWith(which: number): Promise<number> {
+  if (which === 0) throw undefined;
+  if (which === 1) throw null;
+  if (which === 2) throw false;
+  if (which === 3) throw 0;
+  if (which === 4) throw -0;
+  if (which === 5) throw NaN;
+  if (which === 6) throw '';
+  throw 0n;
 }
-`);
-      success(space.compile());
-      const result = runRust(space.read('generated.rs'), dependencies(space), ['run'], space.root);
-      assert.notEqual(result.status, 0);
-      assert.match(result.stderr, /util\.callbackify: a promise rejected with a falsy value/u);
+const failCb = callbackify(failWith);
+export async function run(): Promise<string> {
+  const out: string[] = [];
+  for (let i = 0; i < 8; i++) {
+    await new Promise<void>(resolve => {
+      failCb(i, (err: Error | null, result?: number) => {
+        if (err === null) {
+          out.push('unexpected-null');
+        } else {
+          const shown = inspect(err).split('\\n').filter(line => !line.startsWith('    at ')).join('\\n');
+          out.push([
+            err instanceof Error,
+            err.name,
+            (err as NodeJS.ErrnoException).code,
+            err.message,
+            String(err),
+            result,
+            shown,
+          ].join('|'));
+        }
+        resolve();
+      });
     });
   }
+  return out.join('\\n');
+}
+`);
 });

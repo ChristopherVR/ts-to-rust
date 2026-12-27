@@ -12788,9 +12788,7 @@ function createHost(ctx) {
     const given = args[0] && !(typescript_default.isIdentifier(strip22(args[0])) && strip22(args[0]).text === "undefined") ? strip22(args[0]) : void 0;
     const literal = given && typescript_default.isStringLiteralLike(given) && literalEncoding(given, given.text);
     const legacy = literal ? literal.legacy : given && legacyLabelType(given);
-    if (!literal && given && tableLabelType(given)) {
-      fail3(given, "TextDecoder: a Shift_JIS, EUC-JP, Big5, EUC-KR or ISO-2022-JP decoder needs a literal label");
-    }
+    const tables = !literal && given ? tableLabelEncodings(given) : [];
     const label = given ? lower(given, locals, "text", "the TextDecoder label") : { kind: "textliteral", units: Array.from("utf-8", (char) => char.charCodeAt(0)) };
     const flags = { fatal: { kind: "literal", type: "bool", value: "false" }, ignoreBOM: { kind: "literal", type: "bool", value: "false" } };
     if (args[1]) {
@@ -12807,15 +12805,38 @@ function createHost(ctx) {
       }
       return host("textDecoderTable", [label, flags.fatal, flags.ignoreBOM, { kind: "textliteral", units: table }], "host<textdecoder>");
     }
+    if (tables.length) {
+      const packed = ["M".charCodeAt(0), tables.length];
+      for (const encoding of tables) {
+        let table;
+        try {
+          table = decodingTable(encoding);
+        } catch (error) {
+          fail3(given, error.message);
+        }
+        packed.push(ENCODINGS.indexOf(encoding), table.length >>> 16 & 65535, table.length & 65535, ...table);
+      }
+      return host(
+        legacy ? "textDecoderLegacyTable" : "textDecoderTable",
+        [label, flags.fatal, flags.ignoreBOM, { kind: "textliteral", units: packed }],
+        "host<textdecoder>"
+      );
+    }
     return host(legacy ? "textDecoderLegacy" : "textDecoder", [label, flags.fatal, flags.ignoreBOM], "host<textdecoder>");
   }
   function legacyLabelType(node) {
     const type = checker.getTypeAtLocation(node);
     return (type.isUnion?.() ? type.types : [type]).some((part) => part.isStringLiteral?.() && LEGACY_ENCODINGS.has(encodingOfLabel(part.value)));
   }
-  function tableLabelType(node) {
+  function tableLabelEncodings(node) {
     const type = checker.getTypeAtLocation(node);
-    return (type.isUnion?.() ? type.types : [type]).some((part) => part.isStringLiteral?.() && TABLE_ENCODINGS.has(encodingOfLabel(part.value)));
+    const found = /* @__PURE__ */ new Set();
+    for (const part of type.isUnion?.() ? type.types : [type]) {
+      if (!part.isStringLiteral?.()) continue;
+      const encoding = encodingOfLabel(part.value);
+      if (TABLE_ENCODINGS.has(encoding)) found.add(encoding);
+    }
+    return [...found];
   }
   function omittedDecoderArgument(arg) {
     if (!arg) return true;
@@ -15990,9 +16011,15 @@ function createHost(ctx) {
     }
   }
   function deprecationCall(node, locals) {
-    if (!typescript_default.isIdentifier(node.expression) || !["__tsrDeprecationWarning", "__tsrUnsupported", "__tsrDeepCycles", "__tsrSameObject"].includes(node.expression.text)) return void 0;
+    if (!typescript_default.isIdentifier(node.expression) || !["__tsrDeprecationWarning", "__tsrUnsupported", "__tsrCallbackifyReason", "__tsrDeepCycles", "__tsrSameObject"].includes(node.expression.text)) return void 0;
     const declaration = checker.getResolvedSignature(node)?.declaration;
     if (!declaration || !typescript_default.isFunctionDeclaration(declaration) || declaration.body || !declaration.modifiers?.some((modifier2) => modifier2.kind === typescript_default.SyntaxKind.DeclareKeyword)) return void 0;
+    if (node.expression.text === "__tsrCallbackifyReason") {
+      const arg = strip22(node.arguments[0]);
+      const local = typescript_default.isIdentifier(arg) && locals.get(checker.getSymbolAtLocation(arg));
+      const reason = local?.caught ? { kind: "caughterror", name: local.name } : lower(arg, locals, "error", "the rejection reason");
+      return host("util.callbackifyReason", [reason], "error");
+    }
     if (node.expression.text === "__tsrSameObject") {
       const [left, right] = node.arguments.map((arg) => ctx.expression(arg, locals));
       const shared = (type) => /^class</u.test(type) || ctx.sharedRecord(type);
@@ -37100,6 +37127,7 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
     if (ambient.has("format")) head.push("declare function __tsrUtilFormat(...args: any[]): string;");
     if (ambient.has("inspect")) head.push("declare function __tsrUtilInspect(value: any, options?: any): string;");
     if (ambient.has("unsupported")) head.push("declare function __tsrUnsupported(message: string): void;");
+    if (ambient.has("callbackifyReason")) head.push("declare function __tsrCallbackifyReason(reason: unknown): NodeJS.ErrnoException;");
     if (ambient.has("deepCycles")) {
       head.push("declare function __tsrDeepCycles(on: boolean): boolean;", "declare function __tsrSameObject(a: object, b: object): boolean;");
     }
@@ -37357,20 +37385,14 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
         `  ${target.text}(${args.join(", ")}).then((${voidResult ? "" : "__tsr_value"}) => { process.nextTick(() => { __tsr_callback(${success.join(", ")}); }); }, (__tsr_reason: unknown) => {`
       ];
       if (errorParameter) {
-        ambient.add("unsupported");
+        ambient.add("callbackifyReason");
         const errorType = checker.getNonNullableType(typeOf(errorParameter));
         const errorName = errorType.symbol?.name;
         if (!(errorName === "Error" && library(errorType) || errorName === "ErrnoException" && errorType.symbol.parent?.name === "NodeJS")) {
           fail3(callbackNode, "the error parameter of a callbackified function's callback must be an Error or NodeJS.ErrnoException (or null)");
         }
-        const falsy = ["undefined", "null", "false", "''", "0"].map((value) => `__tsr_reason === ${value}`);
-        falsy.push(
-          "typeof __tsr_reason === 'number' && __tsr_reason !== __tsr_reason",
-          "typeof __tsr_reason === 'bigint' && String(__tsr_reason) === '0'"
-        );
         lines.push(
-          `    if (${falsy.join(" || ")}) { __tsrUnsupported('util.callbackify: a promise rejected with a falsy value (which Node.js wraps in an ERR_FALSY_VALUE_REJECTION error) is not supported by compiled code'); return; }`,
-          "    const __tsr_error = __tsr_reason as NodeJS.ErrnoException;",
+          "    const __tsr_error = __tsrCallbackifyReason(__tsr_reason);",
           `    process.nextTick(() => { __tsr_callback(__tsr_error${resultParameter ? ", undefined" : ""}); });`
         );
       } else {
@@ -76866,6 +76888,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               if (test.type !== "bool") fail2(inner2.left, "conditional spread requires a boolean test");
               return { kind: "conditional", test: test.ir, yes: dictPart(inner2.right), no: { kind: "dictliteral", type: targetType, entries: [] } };
             }
+            const enumSymbol = enums.objectOf(inner2);
+            if (enumSymbol && !enums.info(enumSymbol, inner2).constant && !enums.info(enumSymbol, inner2).ambient) {
+              return {
+                kind: "dictliteral",
+                type: targetType,
+                entries: enums.entries(enumSymbol, inner2).map(([key, value]) => ({
+                  key: Array.from({ length: key.length }, (_, i) => key.charCodeAt(i)),
+                  value: coerce(typeof value === "string" ? { type: "text", ir: textUnits(value) } : { type: "f64", ir: numberIr("f64", Object.is(value, -0) ? "-0" : String(value)) }, valType, inner2)
+                }))
+              };
+            }
             const input = readShared(expression(inner2, locals), inner2);
             if (dictOf(input.type) === valType) {
               if (!sharedRead(input)) return owned(input, inner2).ir;
@@ -77051,6 +77084,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               current.set(name2, { ir: ir4, pure: false, origin: joinOrigins(...origins2), own });
             }
             continue;
+          }
+          const enumSymbol = enums.objectOf(spread);
+          if (enumSymbol && !table) {
+            const found = enums.info(enumSymbol, spread);
+            if (found.ambient) enums.absent(found, spread);
+            if (!found.constant) {
+              const later2 = node.properties.slice(node.properties.indexOf(property2) + 1);
+              const overwritten2 = (name2) => later2.some((next) => (typescript_default.isPropertyAssignment(next) || typescript_default.isShorthandPropertyAssignment(next)) && !typescript_default.isComputedPropertyName(next.name) && plainName3(next) === name2);
+              for (const [key, value2] of enums.entries(enumSymbol, spread)) {
+                if (overwritten2(key)) continue;
+                const field2 = fieldOf(key);
+                if (!field2 || field2.hidden) {
+                  fail2(spread, `this spread copies the reverse-mapping property ${key} of enum ${found.name}, which the resulting record type leaves out; type the object as Record<string, string | number> instead`);
+                }
+                const read3 = typeof value2 === "string" ? { type: "text", ir: textUnits(value2) } : { type: "f64", ir: numberIr("f64", Object.is(value2, -0) ? "-0" : String(value2)) };
+                assign(field2.name, { ir: coerce(read3, field2.type, spread), pure: true, origin: written4(read3) }, property2);
+              }
+              continue;
+            }
           }
           if (!isPure(spread) && property2 !== node.properties[0]) fail2(spread, "spread source must be a side-effect-free read");
           let input = expression(spread, locals);
@@ -78771,6 +78823,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
           return;
         }
+        const enumSymbol = enums.objectOf(spread);
+        if (enumSymbol) {
+          for (const [key2] of enums.entries(enumSymbol, spread)) {
+            if (!keys.includes(key2)) keys.push(key2);
+            if (!conditional.size) settled.add(key2);
+          }
+          return;
+        }
         const sourceType = valueType(typeAt(spread));
         if (classOf(sourceType) && !sharedCollectionOf(sourceType)) {
           for (const own of instanceProperties().spreadFields(spread, sourceType)) if (!keys.includes(own.key)) keys.push(own.key);
@@ -79849,23 +79909,27 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function settledShape(type, irType, node) {
     const record = recordOf(irType);
-    const key = "inspect|" + record + "|settled";
-    if (inspectRecords.has(key)) return { t: "ref", id: inspectRecords.get(key).id };
     const value = settledTypes.get(irType);
     const fulfilled = (type.isUnion() ? type.types : [type]).find((part) => libraryResult(part, "PromiseFulfilledResult"));
-    const field = recordFields(irType).find((item) => item.name === "value").type;
-    if (!fulfilled || value === "void" || field === value) {
-      fail2(node, "console output and util.inspect of this settled result are unsupported");
-    }
+    const key = "inspect|" + record + (fulfilled ? "|settled" : "|rejected");
+    if (inspectRecords.has(key)) return { t: "ref", id: inspectRecords.get(key).id };
     const entry = { id: inspectTable.length, shape: { t: "record", name: record, fields: [] }, node, operation: "util.inspect" };
     inspectTable.push(entry.shape);
     inspectRecords.set(key, entry);
-    const shape = inspectShape(checker.getTypeArguments(fulfilled)[0], value, node);
-    entry.shape.fields.push(
-      { field: "status", v: { t: "text" } },
-      { field: "value", v: { t: "opt", null: false, v: shape }, optional: true },
-      { field: "reason", v: { t: "opt", null: false, v: errorShaping().errorShape(node) }, optional: true }
-    );
+    entry.shape.fields.push({ field: "status", v: { t: "text" } });
+    if (fulfilled) {
+      const field = recordFields(irType).find((item) => item.name === "value").type;
+      if (value === "void") {
+        entry.shape.fields.push({ field: "value", v: { t: "undefined" }, when: ["status", "fulfilled"] });
+      } else if (field === value) {
+        const shape = inspectShape(checker.getTypeArguments(fulfilled)[0], value, node);
+        entry.shape.fields.push({ field: "value", v: shape, when: ["status", "fulfilled"] });
+      } else {
+        const shape = inspectShape(checker.getTypeArguments(fulfilled)[0], value, node);
+        entry.shape.fields.push({ field: "value", v: { t: "opt", null: false, v: shape }, optional: true, when: ["status", "fulfilled"] });
+      }
+    }
+    entry.shape.fields.push({ field: "reason", v: { t: "opt", null: false, v: errorShaping().errorShape(node) }, optional: true, when: ["status", "rejected"] });
     return { t: "ref", id: entry.id };
   }
   function inspectHazards(shape) {

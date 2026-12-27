@@ -4857,6 +4857,15 @@ const OPS: &[Op] = &[
         true
     ),
     op!(
+        "textDecoderLegacyTable",
+        ENCODING,
+        "text_decoder_legacy_table",
+        Some("host_legacy_table_text"),
+        [Text, Bool, Bool, Text],
+        Returns::Type(decoder),
+        true
+    ),
+    op!(
         "textDecoderKnown",
         ENCODING,
         "known_decoder",
@@ -7611,6 +7620,18 @@ impl Emitter<'_> {
         if name == "structuredClone" {
             return self.structured_clone(args, scope);
         }
+        if name == "util.callbackifyReason" {
+            let [arg] = args else {
+                return invalid("host operation util.callbackifyReason takes 1 argument");
+            };
+            let reason = self
+                .expression(arg, scope)?
+                .expect(Scalar::error(), "callbackify rejection reason")?;
+            return Ok((
+                Scalar::error(),
+                format!("self::__tsr_error::Error::callbackify_reason({reason})"),
+            ));
+        }
         if let Some(function) = name.strip_prefix("console.") {
             return self.console(function, args, scope);
         }
@@ -7639,6 +7660,9 @@ impl Emitter<'_> {
                         .any(|spec| spec.starts_with("word|")) =>
                 {
                     self.require_helpers(&["host_word_segmenter"]);
+                }
+                "host_legacy_table_text" => {
+                    self.require_helpers(&["host_legacy_text", "host_table_text"]);
                 }
                 "host_subtle_gen" | "host_subtle_asym" => self.require_helpers(&["host_subtle"]),
                 // A JSON Web Key of an EC, Ed25519, X25519 or RSA key uses their runtime.

@@ -18,3 +18,40 @@ export function kept(): string {
   return String(printed) + String(result);
 }
 `));
+
+test('console output and util.inspect of Promise.allSettled with undefined, null and void values match Node.js', t => matchesNode(t, `
+import { inspect } from 'node:util';
+async function maybeUndef(mode: number): Promise<number | undefined> {
+  if (mode === 0) return undefined;
+  if (mode === 1) return 42;
+  throw 'boom-u';
+}
+async function maybeNull(mode: number): Promise<number | null> {
+  if (mode === 0) return null;
+  if (mode === 1) return 7;
+  throw 'boom-n';
+}
+async function maybeNullish(mode: number): Promise<string | null | undefined> {
+  if (mode === 0) return undefined;
+  if (mode === 1) return null;
+  if (mode === 2) return 'ok';
+  throw 'boom-nu';
+}
+async function nothing(fail: boolean): Promise<void> {
+  if (fail) throw 'boom-v';
+}
+export async function settled(): Promise<string> {
+  const u = await Promise.allSettled([maybeUndef(0), maybeUndef(1), maybeUndef(2)]);
+  const n = await Promise.allSettled([maybeNull(0), maybeNull(1), maybeNull(2)]);
+  const nu = await Promise.allSettled([maybeNullish(0), maybeNullish(1), maybeNullish(2), maybeNullish(3)]);
+  const v = await Promise.allSettled([nothing(false), nothing(true)]);
+  console.log(u);
+  console.log(n);
+  console.log(nu);
+  console.log(v);
+  for (const item of u) {
+    if (item.status === 'rejected') console.log(item);
+  }
+  return [inspect(u[0]), inspect(n[0]), inspect(nu[0]), inspect(nu[1]), inspect(v[0])].join(' | ');
+}
+`));

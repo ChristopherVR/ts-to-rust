@@ -1109,6 +1109,10 @@ pub mod __tsr_host_console {
             match value {
                 Property::Text(text) => Value::Text(text.clone()),
                 Property::Number(number) => Value::Number(*number),
+                Property::Bool(value) => Value::Bool(*value),
+                Property::Null => Value::Null,
+                Property::Undefined => Value::Undefined,
+                Property::BigInt(digits) => Value::BigInt(digits.clone()),
                 Property::Object(entries) => Value::Object(Object {
                     id: 0,
                     class: None,

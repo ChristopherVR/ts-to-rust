@@ -9753,6 +9753,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               if (test.type !== 'bool') fail(inner.left, 'conditional spread requires a boolean test');
               return { kind: 'conditional', test: test.ir, yes: dictPart(inner.right), no: { kind: 'dictliteral', type: targetType, entries: [] } };
             }
+            const enumSymbol = enums.objectOf(inner);
+            if (enumSymbol && !enums.info(enumSymbol, inner).constant && !enums.info(enumSymbol, inner).ambient) {
+              return {
+                kind: 'dictliteral',
+                type: targetType,
+                entries: enums.entries(enumSymbol, inner).map(([key, value]) => ({
+                  key: Array.from({ length: key.length }, (_, i) => key.charCodeAt(i)),
+                  value: coerce(typeof value === 'string' ? { type: 'text', ir: textUnits(value) }
+                    : { type: 'f64', ir: numberIr('f64', Object.is(value, -0) ? '-0' : String(value)) }, valType, inner),
+                })),
+              };
+            }
             const input = readShared(expression(inner, locals), inner);
             if (dictOf(input.type) === valType) {
               if (!sharedRead(input)) return owned(input, inner).ir;
@@ -9961,6 +9973,27 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               current.set(name, { ir, pure: false, origin: joinOrigins(...origins), own });
             }
             continue;
+          }
+          const enumSymbol = enums.objectOf(spread);
+          if (enumSymbol && !table) {
+            const found = enums.info(enumSymbol, spread);
+            if (found.ambient) enums.absent(found, spread);
+            if (!found.constant) {
+              const later = node.properties.slice(node.properties.indexOf(property) + 1);
+              const overwritten = name => later.some(next => (ts.isPropertyAssignment(next) || ts.isShorthandPropertyAssignment(next))
+                && !ts.isComputedPropertyName(next.name) && plainName(next) === name);
+              for (const [key, value] of enums.entries(enumSymbol, spread)) {
+                if (overwritten(key)) continue;
+                const field = fieldOf(key);
+                if (!field || field.hidden) {
+                  fail(spread, `this spread copies the reverse-mapping property ${key} of enum ${found.name}, which the resulting record type leaves out; type the object as Record<string, string | number> instead`);
+                }
+                const read = typeof value === 'string' ? { type: 'text', ir: textUnits(value) }
+                  : { type: 'f64', ir: numberIr('f64', Object.is(value, -0) ? '-0' : String(value)) };
+                assign(field.name, { ir: coerce(read, field.type, spread), pure: true, origin: written(read) }, property);
+              }
+              continue;
+            }
           }
           // (The first property's source runs first either way, so it can be any expression.)
           if (!isPure(spread) && property !== node.properties[0]) fail(spread, 'spread source must be a side-effect-free read');
@@ -11892,6 +11925,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
           return;
         }
+        const enumSymbol = enums.objectOf(spread);
+        if (enumSymbol) {
+          for (const [key] of enums.entries(enumSymbol, spread)) {
+            if (!keys.includes(key)) keys.push(key);
+            if (!conditional.size) settled.add(key);
+          }
+          return;
+        }
         const sourceType = valueType(typeAt(spread));
         if (classOf(sourceType) && !sharedCollectionOf(sourceType)) {
           // A class instance's own properties are all present, in their definition order.
@@ -13108,25 +13149,30 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // A `Promise.allSettled` result: `status`, then `value` when fulfilled or `reason` when
-  // rejected, each of which is missing in the other.
+  // rejected, distinguished by `status` so fulfilled `undefined`, `null` and `void` values show.
   function settledShape(type, irType, node) {
     const record = recordOf(irType);
-    const key = 'inspect|' + record + '|settled';
-    if (inspectRecords.has(key)) return { t: 'ref', id: inspectRecords.get(key).id };
     const value = settledTypes.get(irType);
     const fulfilled = (type.isUnion() ? type.types : [type]).find(part => libraryResult(part, 'PromiseFulfilledResult'));
-    const field = recordFields(irType).find(item => item.name === 'value').type;
-    // A value that may itself be `undefined` or `null` leaves the field empty either way.
-    if (!fulfilled || value === 'void' || field === value) {
-      fail(node, 'console output and util.inspect of this settled result are unsupported');
-    }
+    const key = 'inspect|' + record + (fulfilled ? '|settled' : '|rejected');
+    if (inspectRecords.has(key)) return { t: 'ref', id: inspectRecords.get(key).id };
     const entry = { id: inspectTable.length, shape: { t: 'record', name: record, fields: [] }, node, operation: 'util.inspect' };
     inspectTable.push(entry.shape);
     inspectRecords.set(key, entry);
-    const shape = inspectShape(checker.getTypeArguments(fulfilled)[0], value, node);
-    entry.shape.fields.push({ field: 'status', v: { t: 'text' } },
-      { field: 'value', v: { t: 'opt', null: false, v: shape }, optional: true },
-      { field: 'reason', v: { t: 'opt', null: false, v: errorShaping().errorShape(node) }, optional: true });
+    entry.shape.fields.push({ field: 'status', v: { t: 'text' } });
+    if (fulfilled) {
+      const field = recordFields(irType).find(item => item.name === 'value').type;
+      if (value === 'void') {
+        entry.shape.fields.push({ field: 'value', v: { t: 'undefined' }, when: ['status', 'fulfilled'] });
+      } else if (field === value) {
+        const shape = inspectShape(checker.getTypeArguments(fulfilled)[0], value, node);
+        entry.shape.fields.push({ field: 'value', v: shape, when: ['status', 'fulfilled'] });
+      } else {
+        const shape = inspectShape(checker.getTypeArguments(fulfilled)[0], value, node);
+        entry.shape.fields.push({ field: 'value', v: { t: 'opt', null: false, v: shape }, optional: true, when: ['status', 'fulfilled'] });
+      }
+    }
+    entry.shape.fields.push({ field: 'reason', v: { t: 'opt', null: false, v: errorShaping().errorShape(node) }, optional: true, when: ['status', 'rejected'] });
     return { t: 'ref', id: entry.id };
   }
 
