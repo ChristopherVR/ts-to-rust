@@ -5,6 +5,10 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Types-only namespaces nested inside a namespace with values now compile (including cross-module
+  imports and nested type namespaces).
+- Dynamic values now support `value.flat(depth?)`, spreading into `Math.max`/`Math.min`/`Math.hypot`
+  (`Math.max(...value)`), and spreading into typed or untyped array literals (`[...value, 9]`).
 - `console.log` and `util.inspect` now format `Promise.allSettled` results whose fulfilled value
   may be `undefined`, `null` or `void`, as well as narrowed rejected results.
 - Enum objects can be spread into dictionary literals (`Record<string, string | number>`) and

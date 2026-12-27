@@ -1276,6 +1276,7 @@ impl<'a> Effects<'a> {
                             | D::Fill
                             | D::CopyWithin
                             | D::Splice
+                            | D::Flat
                             | D::Text
                             | D::Number
                             | D::Join

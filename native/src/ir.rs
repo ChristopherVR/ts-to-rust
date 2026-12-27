@@ -930,6 +930,7 @@ pub(crate) enum DynOp {
     Slice,
     At,
     Concat,
+    Flat,
     /// `String(value)` and `Number(value)`.
     Text,
     Number,

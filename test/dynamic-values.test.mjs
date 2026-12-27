@@ -1068,3 +1068,70 @@ test('records and Sets become dynamic values and stay in use', async t => {
   // (`JSON.stringify` of an unknown value may give undefined, which `+` does not take.)
   await rejects(t, [['the JSON of an unknown value added to', 'interface P { a: number }\nexport function f(): string { const p: P = { a: 1 }; const x: unknown = p; return JSON.stringify(x) + p.a; }\n', /unsupported operand types for \+/u]]);
 });
+
+test('flat(), Math.max/min/hypot spreads and typed array spreads of dynamic values match Node.js', async t => {
+  await compareStrings(t, `
+export function flat(): string {
+  const nested: any = JSON.parse('[1, [2, [3, [4]]], 5]');
+  const shallow: unknown[] = [1, [2, 3], [4, [5]]];
+  const depthUndef: unknown = undefined;
+  let bad = '';
+  try {
+    const x: any = JSON.parse('"abc"');
+    bad = String(x.flat());
+  } catch (e) {
+    bad = e instanceof TypeError ? 'TypeError' : 'other';
+  }
+  return [
+    JSON.stringify(nested.flat()),
+    JSON.stringify(nested.flat(0)),
+    JSON.stringify(nested.flat(-1)),
+    JSON.stringify(nested.flat(NaN)),
+    JSON.stringify(nested.flat(2)),
+    JSON.stringify(nested.flat(Infinity)),
+    JSON.stringify(nested.flat(depthUndef)),
+    JSON.stringify(shallow.flat()),
+    JSON.stringify(shallow.flat(2)),
+    bad,
+  ].join('|');
+}
+export function mathSpread(): string {
+  const nums: any = JSON.parse('[3, 1, 9, 2]');
+  const empty: any = JSON.parse('[]');
+  const mixed: any = JSON.parse('["3", 10, true, false]');
+  const legs: any = JSON.parse('[3, 4]');
+  let bad = '';
+  try {
+    const missing: any = JSON.parse('null');
+    bad = String(Math.max(...missing));
+  } catch (e) {
+    bad = e instanceof TypeError && e.message.includes('is not iterable') ? 'TypeError' : 'other';
+  }
+  return [
+    Math.max(...nums),
+    Math.min(...nums),
+    Math.max(0, ...nums, 12),
+    Math.min(...nums, -5),
+    Math.max(...empty),
+    Math.min(...empty),
+    Math.max(...mixed),
+    Math.hypot(...legs),
+    bad,
+  ].join('|');
+}
+export function typedSpread(): string {
+  const nums: any = JSON.parse('[1, 2, 3]');
+  const strs: any = JSON.parse('["a", "b"]');
+  const typedNums: number[] = [...nums, 9];
+  const typedStrs: string[] = ['z', ...strs];
+  const bytes = new Uint8Array([...nums, 9]);
+  const copy = [...nums, 9];
+  return [
+    typedNums.join(','),
+    typedStrs.join(','),
+    Array.from(bytes).join(','),
+    JSON.stringify(copy),
+  ].join('|');
+}
+`, ['flat', 'mathSpread', 'typedSpread']);
+});

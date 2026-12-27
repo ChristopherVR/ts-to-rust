@@ -136,3 +136,35 @@ export function aliased(): string {
 test('constants naming a namespace or its members', async t => {
   await compareStrings(t, ALIASED, ['listed', 'destructured', 'aliased']);
 });
+
+test('types-only namespaces nested inside a namespace with values', async t => {
+  await compareStrings(t, `
+import { Geo } from './geo';
+namespace Local {
+  export namespace Kinds {
+    export type Pair = { a: number; b: number };
+  }
+  export const base: Kinds.Pair = { a: 2, b: 5 };
+  export function sum(p: Kinds.Pair): number { return p.a + p.b; }
+}
+export function run(): string {
+  const p: Geo.Types.Point = { x: 3, y: 4 };
+  const s: Geo.Types.Nested.Scale = 2;
+  const q: Local.Kinds.Pair = { a: Local.base.a + 1, b: Local.base.b };
+  return [Geo.scaled(p, s), Local.sum(q), Object.keys(Geo).join(','), Object.keys(Local).join(',')].join('|');
+}
+`, ['run'], {
+    'geo.ts': `
+export namespace Geo {
+  export namespace Types {
+    export interface Point { x: number; y: number }
+    export namespace Nested {
+      export type Scale = number;
+    }
+  }
+  export const origin: Types.Point = { x: 0, y: 0 };
+  export function scaled(p: Types.Point, s: Types.Nested.Scale): number { return (p.x + p.y) * s; }
+}
+`,
+  });
+});

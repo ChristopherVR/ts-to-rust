@@ -1940,6 +1940,41 @@ pub mod __tsr_dyn {
             Value::slots(items)
         }
 
+        /// `array.flat(depth?)`: recursively flattens nested arrays up to `depth` (default 1),
+        /// skipping holes.
+        pub fn flat(&self, depth: &Value) -> Result<Value, Thrown> {
+            let limit = match depth {
+                Value::Undefined => 1usize,
+                _ => {
+                    let n = depth.to_number()?;
+                    if n.is_nan() || n <= 0.0 {
+                        0
+                    } else if n.is_infinite() {
+                        usize::MAX
+                    } else {
+                        n.trunc().min(usize::MAX as f64) as usize
+                    }
+                }
+            };
+            fn flatten(items: &[Option<Value>], depth: usize, out: &mut Vec<Value>) {
+                for slot in items {
+                    let Some(item) = slot else { continue };
+                    if depth > 0
+                        && let Value::Array(nested) = item
+                    {
+                        let nested_items = read(&nested.slots).clone();
+                        flatten(&nested_items, depth - 1, out);
+                    } else {
+                        out.push(item.clone());
+                    }
+                }
+            }
+            let items = read(self.elements()).clone();
+            let mut out = Vec::new();
+            flatten(&items, limit, &mut out);
+            Ok(Value::array(out))
+        }
+
         /// The element at `index` of an array a `for...of` loop walks, or `None` past its
         /// current end (the loop reads the length again before every step, as JavaScript does;
         /// a hole is `undefined`).

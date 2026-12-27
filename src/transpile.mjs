@@ -9531,11 +9531,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const lowered = node.elements.map(item => ts.isSpreadElement(item)
           ? { spread: true, node: item, value: readShared(expression(item.expression, locals), item.expression) }
           : { spread: false, node: item, value: owned(expression(item, locals), item) });
-        const elemTypes = new Set(lowered.map(item => item.spread ? elementOf(item.value.type) : item.value.type));
-        // `[data.name, 1]` of `any` values is an array of them.
-        if (elemTypes.has(DYN) && elemTypes.size > 1 && !lowered.some(item => item.spread)) {
+        const elemTypes = new Set(lowered.map(item => item.spread ? (item.value.type === DYN ? DYN : elementOf(item.value.type)) : item.value.type));
+        // `[data.name, 1]` or `[...data, 1]` of `any` values is an array of them.
+        if (elemTypes.has(DYN)) {
           type = arrayOf(DYN);
-          return { type, ir: { kind: 'arrayliteral', type, items: lowered.map(item => coerce(item.value, DYN, item.node)) } };
+          return { type, ir: arrayElements(node.elements, type, locals) };
         }
         const [elem] = elemTypes;
         if (elemTypes.size === 1 && elem) {
@@ -13811,7 +13811,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               && !exactCopy(part, item.expression)) {
             failShared(item, shareableKind(source), 'inserting elements of a collection array would share them in JavaScript');
           }
-          if (source && part.type !== type && definedOf(element) === source) {
+          if (source && part.type !== type && (definedOf(element) === source || source === DYN)) {
             const name = '__tsr_item' + chainCount++;
             const value = coerce({ type: source, ir: { kind: 'variable', name } }, element, item);
             parts.push({ kind: 'arraycallback', op: 'map', input: part.ir,
@@ -13971,6 +13971,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     // A string iterates its code points, each a string.
     if (type === 'text') return { type: arrayOf('text'), ir: { kind: 'textop', op: 'codepoints', input: expression(node, locals).ir, args: [] } };
+    if (type === DYN || !type) {
+      const lowered = expression(node, locals);
+      if (lowered.type === DYN) {
+        return { type: arrayOf(DYN), ir: { kind: 'dyn', op: 'elements', args: [lowered.ir], name: node.getText() } };
+      }
+    }
     fail(node, 'only arrays, Sets and Map keys or values can be spread');
   }
 

@@ -177,7 +177,7 @@ impl Emitter<'_> {
             D::IndexOf | D::LastIndexOf | D::Includes => 2..=3,
             D::Slice => 1..=3,
             D::Parse => 1..=2,
-            D::At => 2..=2,
+            D::At | D::Flat => 2..=2,
             D::Get
             | D::GetAt
             | D::Delete
@@ -441,6 +441,14 @@ impl Emitter<'_> {
                 (
                     value,
                     format!("{target}.concat(::std::vec![{}])", items.join(", ")),
+                )
+            }
+            D::Flat => {
+                let target = receiver()?;
+                let depth = self.dyn_value(&args[1], scope)?;
+                (
+                    value,
+                    self.dyn_throwing(format!("{target}.flat(&{depth})"), propagate),
                 )
             }
             D::ExpectArray | D::ExpectText | D::ExpectNumber | D::ExpectSequence => {

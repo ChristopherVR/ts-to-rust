@@ -87,11 +87,23 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
       if (has(statement, K.DeclareKeyword)) fail(statement, 'a declare inside a namespace with values is unsupported');
       if (has(statement, K.DefaultKeyword)) fail(statement, 'export default inside a namespace is unsupported');
       // Exported from the module only when the whole chain is.
-      // (A nested namespace's modifiers go with its opening brace.)
-      if (modifier && !exported && !namespaceDeclaration(statement)) replace(file, modifier.getStart(file), modifier.end, '');
+      // (A nested value namespace's modifiers go with its opening brace.)
+      if (modifier && !exported && (!namespaceDeclaration(statement) || !instantiated(statement))) {
+        replace(file, modifier.getStart(file), modifier.end, '');
+      }
       if (namespaceDeclaration(statement)) {
-        if (instantiated(statement)) declare(statement, own, exported && visible);
-        else fail(statement, 'a namespace of types inside a namespace with values is unsupported; declare it outside');
+        if (instantiated(statement)) {
+          declare(statement, own, exported && visible);
+          continue;
+        }
+        // Types-only nested namespace: keep its block as a renamed top-level namespace.
+        const name = nameNode(statement);
+        if (!name) fail(statement, 'a declaration without a name in a namespace is unsupported');
+        const held = checker.getSymbolAtLocation(name);
+        let next = held?.declarations?.map(other => renamed.get(other)).find(Boolean);
+        next ??= unused([...own, name.text].join('_'));
+        renamed.set(statement, next);
+        if (visible) members.push({ name: name.text, declaration: statement });
         continue;
       }
       let declared = [];

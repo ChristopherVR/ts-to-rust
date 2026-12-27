@@ -600,6 +600,12 @@ export function createDynamic(ctx) {
               dyn('join', [recvRef, dyn('text', [varIr(a0)])])))),
         };
       }
+      if (name === 'flat') {
+        return {
+          type: DYN,
+          ir: bindIr(argsName, argsIr, dyn('flat', [recvRef, argAt(0)])),
+        };
+      }
       if (name === 'at') {
         return {
           type: DYN,
@@ -735,8 +741,8 @@ export function createDynamic(ctx) {
       // Array methods without callbacks, on the array itself.
       if (name && ARRAY_READS.has(name) && (unknown || isArrayLikeType(checker.getTypeAtLocation(callee.expression)))) {
         return invoke(received => {
-          // (Strings have these methods too, but `join`.)
-          const recvIr = unknown ? expectMethod(name === 'join' ? 'expectarray' : 'expectsequence', received, callee) : received;
+          // (Strings have these methods too, but `join` and `flat`.)
+          const recvIr = unknown ? expectMethod(name === 'join' || name === 'flat' ? 'expectarray' : 'expectsequence', received, callee) : received;
           if (args.some(arg => ts.isSpreadElement(arg))) return spreadArrayRead(name, recvIr, args, locals);
           const omitted = dyn('undefined');
           // A number argument; an omitted one is `undefined`, and `undefined` passed is 0 (NaN).
@@ -747,8 +753,11 @@ export function createDynamic(ctx) {
             if (value.type !== 'f64') fail(arg, `the index argument of ${name} must be a number`);
             return value.ir;
           };
-          const most = { join: 1, indexOf: 2, lastIndexOf: 2, includes: 2, slice: 2, at: 1 }[name];
+          const most = { join: 1, indexOf: 2, lastIndexOf: 2, includes: 2, slice: 2, at: 1, flat: 1 }[name];
           if (most !== undefined && args.length > most) fail(node, `too many arguments for ${name}`);
+          if (name === 'flat') {
+            return { type: DYN, ir: dyn('flat', [recvIr, args[0] ? dynamicOf(args[0], locals).ir : omitted]) };
+          }
           if (name === 'join') {
             let separator = omitted;
             if (args[0]) {
@@ -836,7 +845,7 @@ export function createDynamic(ctx) {
   const ARRAY_CHANGES = new Set(['pop', 'shift', 'unshift', 'reverse', 'fill', 'copyWithin', 'splice']);
   // Array methods that read the array without changing it: without callbacks (run by the
   // runtime), and with callbacks (run by the static array lane over the array in place).
-  const ARRAY_READS = new Set(['at', 'concat', 'includes', 'indexOf', 'join', 'lastIndexOf', 'slice']);
+  const ARRAY_READS = new Set(['at', 'concat', 'flat', 'includes', 'indexOf', 'join', 'lastIndexOf', 'slice']);
   const READING_METHODS = new Set([...ARRAY_READS, 'every', 'filter', 'find', 'findIndex', 'findLast', 'findLastIndex',
     'flatMap', 'forEach', 'map', 'reduce', 'some']);
   // Whether `node` is the dynamic array receiver of an array method taking a callback, which

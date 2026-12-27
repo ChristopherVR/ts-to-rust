@@ -6674,6 +6674,12 @@ function createDynamic(ctx) {
           ))
         };
       }
+      if (name === "flat") {
+        return {
+          type: DYN,
+          ir: bindIr(argsName, argsIr, dyn("flat", [recvRef, argAt(0)]))
+        };
+      }
       if (name === "at") {
         return {
           type: DYN,
@@ -6818,7 +6824,7 @@ function createDynamic(ctx) {
       }
       if (name && ARRAY_READS2.has(name) && (unknown || isArrayLikeType(checker.getTypeAtLocation(callee.expression)))) {
         return invoke((received) => {
-          const recvIr = unknown ? expectMethod(name === "join" ? "expectarray" : "expectsequence", received, callee) : received;
+          const recvIr = unknown ? expectMethod(name === "join" || name === "flat" ? "expectarray" : "expectsequence", received, callee) : received;
           if (args.some((arg) => typescript_default.isSpreadElement(arg))) return spreadArrayRead(name, recvIr, args, locals);
           const omitted = dyn("undefined");
           const position = (arg) => {
@@ -6828,8 +6834,11 @@ function createDynamic(ctx) {
             if (value.type !== "f64") fail3(arg, `the index argument of ${name} must be a number`);
             return value.ir;
           };
-          const most = { join: 1, indexOf: 2, lastIndexOf: 2, includes: 2, slice: 2, at: 1 }[name];
+          const most = { join: 1, indexOf: 2, lastIndexOf: 2, includes: 2, slice: 2, at: 1, flat: 1 }[name];
           if (most !== void 0 && args.length > most) fail3(node, `too many arguments for ${name}`);
+          if (name === "flat") {
+            return { type: DYN, ir: dyn("flat", [recvIr, args[0] ? dynamicOf(args[0], locals).ir : omitted]) };
+          }
           if (name === "join") {
             let separator = omitted;
             if (args[0]) {
@@ -6935,7 +6944,7 @@ function createDynamic(ctx) {
     return dyn("snapshot", [isAny(node) ? expectMethod("expectarray", value, node.parent) : value]);
   }
   const ARRAY_CHANGES = /* @__PURE__ */ new Set(["pop", "shift", "unshift", "reverse", "fill", "copyWithin", "splice"]);
-  const ARRAY_READS2 = /* @__PURE__ */ new Set(["at", "concat", "includes", "indexOf", "join", "lastIndexOf", "slice"]);
+  const ARRAY_READS2 = /* @__PURE__ */ new Set(["at", "concat", "flat", "includes", "indexOf", "join", "lastIndexOf", "slice"]);
   const READING_METHODS2 = /* @__PURE__ */ new Set([
     ...ARRAY_READS2,
     "every",
@@ -43306,10 +43315,21 @@ function rewriteNamespaces(program, entry, host, errorsOf, fail3, names2 = /* @_
       const modifier2 = statement.modifiers?.find((item) => item.kind === K30.ExportKeyword);
       if (has2(statement, K30.DeclareKeyword)) fail3(statement, "a declare inside a namespace with values is unsupported");
       if (has2(statement, K30.DefaultKeyword)) fail3(statement, "export default inside a namespace is unsupported");
-      if (modifier2 && !exported2 && !namespaceDeclaration(statement)) replace(file, modifier2.getStart(file), modifier2.end, "");
+      if (modifier2 && !exported2 && (!namespaceDeclaration(statement) || !instantiated(statement))) {
+        replace(file, modifier2.getStart(file), modifier2.end, "");
+      }
       if (namespaceDeclaration(statement)) {
-        if (instantiated(statement)) declare(statement, own, exported2 && visible);
-        else fail3(statement, "a namespace of types inside a namespace with values is unsupported; declare it outside");
+        if (instantiated(statement)) {
+          declare(statement, own, exported2 && visible);
+          continue;
+        }
+        const name = nameNode(statement);
+        if (!name) fail3(statement, "a declaration without a name in a namespace is unsupported");
+        const held = checker.getSymbolAtLocation(name);
+        let next2 = held?.declarations?.map((other) => renamed.get(other)).find(Boolean);
+        next2 ??= unused([...own, name.text].join("_"));
+        renamed.set(statement, next2);
+        if (visible) members.push({ name: name.text, declaration: statement });
         continue;
       }
       let declared3 = [];
@@ -76690,10 +76710,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!elementOf(type)) type = unshared(valueType(checker.getTypeAtLocation(node)));
       if (!elementOf(type) && node.elements.length > 0 && !node.elements.some(typescript_default.isOmittedExpression)) {
         const lowered = node.elements.map((item) => typescript_default.isSpreadElement(item) ? { spread: true, node: item, value: readShared(expression(item.expression, locals), item.expression) } : { spread: false, node: item, value: owned(expression(item, locals), item) });
-        const elemTypes = new Set(lowered.map((item) => item.spread ? elementOf(item.value.type) : item.value.type));
-        if (elemTypes.has(DYN) && elemTypes.size > 1 && !lowered.some((item) => item.spread)) {
+        const elemTypes = new Set(lowered.map((item) => item.spread ? item.value.type === DYN ? DYN : elementOf(item.value.type) : item.value.type));
+        if (elemTypes.has(DYN)) {
           type = arrayOf(DYN);
-          return { type, ir: { kind: "arrayliteral", type, items: lowered.map((item) => coerce(item.value, DYN, item.node)) } };
+          return { type, ir: arrayElements(node.elements, type, locals) };
         }
         const [elem] = elemTypes;
         if (elemTypes.size === 1 && elem) {
@@ -80497,7 +80517,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (source2 && isCollection(source2) && typescript_default.isCallExpression(item.parent) && typescript_default.isPropertyAccessExpression(item.parent.expression) && ["push", "unshift", "splice"].includes(item.parent.expression.name.text) && !exactCopy(part, item.expression)) {
             failShared(item, shareableKind(source2), "inserting elements of a collection array would share them in JavaScript");
           }
-          if (source2 && part.type !== type && definedOf(element) === source2) {
+          if (source2 && part.type !== type && (definedOf(element) === source2 || source2 === DYN)) {
             const name = "__tsr_item" + chainCount++;
             const value = coerce({ type: source2, ir: { kind: "variable", name } }, element, item);
             parts2.push({
@@ -80643,6 +80663,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: arrayOf("f64"), ir: { kind: "typedtoarray", input: expression(node, locals).ir } };
     }
     if (type === "text") return { type: arrayOf("text"), ir: { kind: "textop", op: "codepoints", input: expression(node, locals).ir, args: [] } };
+    if (type === DYN || !type) {
+      const lowered = expression(node, locals);
+      if (lowered.type === DYN) {
+        return { type: arrayOf(DYN), ir: { kind: "dyn", op: "elements", args: [lowered.ir], name: node.getText() } };
+      }
+    }
     fail2(node, "only arrays, Sets and Map keys or values can be spread");
   }
   function mapCall(node, locals) {
