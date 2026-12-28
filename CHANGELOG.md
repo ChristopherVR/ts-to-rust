@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.149
+
+- Fix TimerOptions without DOM lib and ref option rejection message (7edb2dc9)
+
+Built from main commit 7edb2dc9752b7491cf038f9cb03d23c636858b44.
+
 ## Unreleased
 
 - `process.env` now supports `Object.keys`, `Object.values`, `Object.entries`, `'NAME' in process.env`,
