@@ -56,6 +56,21 @@ function isEventTargetType(checker, type, seen = new Set()) {
   return false;
 }
 
+// Whether `node` is a parameter of a function given to an AbortSignal (`signal.onabort = (e: Event) => ...`,
+// `signal.addEventListener('abort', (e: Event) => ...)`). An AbortSignal is not one of the
+// classes written here, so its events keep their library type.
+function abortListenerParameter(checker, node) {
+  if (!ts.isParameter(node) || !(ts.isArrowFunction(node.parent) || ts.isFunctionExpression(node.parent))) return false;
+  let listener = node.parent;
+  while (ts.isParenthesizedExpression(listener.parent)) listener = listener.parent;
+  const host = listener.parent;
+  const member = ts.isBinaryExpression(host) && host.operatorToken.kind === K.EqualsToken && host.right === listener ? host.left
+    : ts.isCallExpression(host) && host.arguments.includes(listener) ? host.expression : undefined;
+  if (!member || !ts.isPropertyAccessExpression(member)) return false;
+  const type = checker.getNonNullableType(checker.getTypeAtLocation(member.expression));
+  return isLibrarySymbol(type.symbol, 'AbortSignal');
+}
+
 function isListenerObjectType(checker, type) {
   if (!type) return false;
   if (type.getCallSignatures?.().length) return false;
@@ -278,6 +293,7 @@ export function lowerEventTarget({ checker, files, context }) {
     if (!EVENT_TARGET_RE.test(file.text)) continue;
     const fileRewrites = [];
     const visit = node => {
+      if (abortListenerParameter(checker, node)) return;
       if (ts.isCallExpression(node) && !node.questionDotToken && node.arguments.length >= 2
           && ts.isPropertyAccessExpression(node.expression) && !node.expression.questionDotToken
           && (node.expression.name.text === 'addEventListener' || node.expression.name.text === 'removeEventListener')) {

@@ -29319,7 +29319,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (ts.isCallExpression(node) && !q(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression)) {
         const recvType = checker.getTypeAtLocation(node.expression.expression);
-        if (recvType && (!containsTypeParameter(recvType) || closedType(recvType))) {
+        // As above, only the generic classes of a hierarchy are instantiated here; others are
+        // where they are used.
+        const template = recvType?.symbol && classBySymbol.get(recvType.symbol);
+        if (template && (!template.generic || template.baseUnit || template.extended)
+            && (!containsTypeParameter(recvType) || closedType(recvType))) {
           const recvClass = classOfType(recvType, node.expression.expression);
           if (recvClass) {
             const key = node.expression.name.text;

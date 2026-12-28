@@ -1,5 +1,6 @@
+import assert from 'node:assert/strict';
 import test from 'node:test';
-import { matchesNode } from './support/host.mjs';
+import { matchesNode, workspace } from './support/host.mjs';
 
 test('Event and EventTarget listeners, deduplication, once, cancelable and stopImmediatePropagation match Node.js', async t => {
   await matchesNode(t, `
@@ -175,4 +176,16 @@ export function run(): string {
   return out.join('|');
 }
 `);
+});
+
+test('a module that only names the event types converts', t => {
+  const space = workspace(t);
+  space.write('entry.ts', `
+export function describe(event: Event): string { return event.type + String(event.cancelable); }
+export function listen(target: EventTarget): void {
+  target.addEventListener('ping', (event: Event) => { console.log(event.type); });
+}
+`);
+  const result = space.compile();
+  assert.equal(result.status, 0, result.stderr);
 });

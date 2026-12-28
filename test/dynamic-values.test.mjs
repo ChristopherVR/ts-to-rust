@@ -1181,3 +1181,26 @@ export function anySort(): string {
 }
 `, ['anyFunctions', 'anySort']);
 });
+
+test('literals given to any are dynamic where the program wrote the any, and typed where a library did', async t => {
+  await compareStrings(t, `
+class Point { constructor(public x: number) {} }
+function take(x: any): string { x.n = 5; return JSON.stringify(x); }
+function made(): any { return { a: 1, b: [1, 'x'] }; }
+export function written(): string {
+  const r = made();
+  r.b.push(3);
+  return take({ n: 1, inner: { q: [1, 'a'] } }) + take(r.a === 1 ? { n: 1 } : { n: 2, m: 2 }) + JSON.stringify(r);
+}
+export function library(): string {
+  const p = new Point(1);
+  const nested = JSON.stringify([p, [p], { p, deep: { list: [p, new Point(2)] } }]);
+  return nested + JSON.stringify({ rows: [[1, 2], [3]] }) + JSON.stringify(p.x === 1 ? { p } : [p]);
+}
+export function inferred(): string {
+  const apply = (f: (n: number) => any): unknown => f(2);
+  const o = apply(n => ({ n, s: 'v' })) as { n: number; s: string };
+  return o.s + o.n;
+}
+`, ['written', 'library', 'inferred']);
+});

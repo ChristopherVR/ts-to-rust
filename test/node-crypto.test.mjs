@@ -156,7 +156,7 @@ test('node:crypto forms the host layer cannot reproduce fail at conversion', asy
       /must be a literal encoding/u],
     ['random callback', "import { randomBytes } from 'node:crypto'; export function f(): void { randomBytes(4, () => {}); }",
       /randomBytes takes a size/u],
-    ['other function', "import { pbkdf2Sync } from 'node:crypto'; export function f(): number { return pbkdf2Sync('a', 'b', 1, 8, 'sha1').length; }",
-      /pbkdf2Sync/u],
+    ['other function', "import { scryptSync } from 'node:crypto'; export function f(): number { return scryptSync('a', 'b', 8).length; }",
+      /scryptSync/u],
   ]);
 });

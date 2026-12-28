@@ -7141,7 +7141,7 @@ function createDynamic(ctx) {
     const call2 = node.parent;
     if (typescript_default.isObjectLiteralExpression(node) && typescript_default.isCallExpression(call2) && call2.arguments[0] === node && typescript_default.isPropertyAccessExpression(call2.expression) && call2.expression.name.text === "keys" && typescript_default.isIdentifier(call2.expression.expression) && call2.expression.expression.text === "Object") return false;
     const contextual = checker.getContextualType(node);
-    if (contextual && contextual.flags & F6.Any) return true;
+    if (contextual && contextual.flags & F6.Any) return writtenAny(node);
     const expected = contextual ? ctx.valueType(contextual) : ctx.valueType(checker.getTypeAtLocation(node));
     if (expected === DYN) return true;
     if (contextual) return false;
@@ -7150,6 +7150,22 @@ function createDynamic(ctx) {
     if (parent && typescript_default.isPropertyAssignment(parent) && typescript_default.isObjectLiteralExpression(parent.parent)) return dynamicLiteral(parent.parent);
     if (parent && typescript_default.isArrayLiteralExpression(parent)) return dynamicLiteral(parent);
     return false;
+  }
+  function writtenAny(node) {
+    let outer3 = node;
+    let host = node.parent;
+    while (typescript_default.isParenthesizedExpression(host) || typescript_default.isPropertyAssignment(host) || typescript_default.isObjectLiteralExpression(host) || typescript_default.isArrayLiteralExpression(host) || typescript_default.isConditionalExpression(host) && host.condition !== outer3) {
+      outer3 = host;
+      host = host.parent;
+    }
+    if ((typescript_default.isCallExpression(host) || typescript_default.isNewExpression(host)) && host.arguments?.includes(outer3)) {
+      if (checker.getTypeAtLocation(host.expression).flags & F6.Any) return true;
+      const declaration = checker.getResolvedSignature(host)?.declaration;
+      return Boolean(declaration) && !(declaration.flags & typescript_default.NodeFlags.Ambient);
+    }
+    if (typescript_default.isArrowFunction(host) && host.body === outer3) return Boolean(host.type);
+    if (typescript_default.isReturnStatement(host)) return Boolean(typescript_default.findAncestor(host, typescript_default.isFunctionLike)?.type);
+    return true;
   }
   function typeofTest(value, word, equal) {
     const ir = dyn("typeis", [value.ir], { name: word });
@@ -39160,6 +39176,16 @@ function isEventTargetType(checker, type, seen = /* @__PURE__ */ new Set()) {
   }
   return false;
 }
+function abortListenerParameter(checker, node) {
+  if (!typescript_default.isParameter(node) || !(typescript_default.isArrowFunction(node.parent) || typescript_default.isFunctionExpression(node.parent))) return false;
+  let listener = node.parent;
+  while (typescript_default.isParenthesizedExpression(listener.parent)) listener = listener.parent;
+  const host = listener.parent;
+  const member = typescript_default.isBinaryExpression(host) && host.operatorToken.kind === K26.EqualsToken && host.right === listener ? host.left : typescript_default.isCallExpression(host) && host.arguments.includes(listener) ? host.expression : void 0;
+  if (!member || !typescript_default.isPropertyAccessExpression(member)) return false;
+  const type = checker.getNonNullableType(checker.getTypeAtLocation(member.expression));
+  return isLibrarySymbol(type.symbol, "AbortSignal");
+}
 function isListenerObjectType(checker, type) {
   if (!type) return false;
   if (type.getCallSignatures?.().length) return false;
@@ -39378,6 +39404,7 @@ function lowerEventTarget({ checker, files, context }) {
     if (!EVENT_TARGET_RE.test(file.text)) continue;
     const fileRewrites = [];
     const visit = (node) => {
+      if (abortListenerParameter(checker, node)) return;
       if (typescript_default.isCallExpression(node) && !node.questionDotToken && node.arguments.length >= 2 && typescript_default.isPropertyAccessExpression(node.expression) && !node.expression.questionDotToken && (node.expression.name.text === "addEventListener" || node.expression.name.text === "removeEventListener")) {
         const recvType = checker.getTypeAtLocation(node.expression.expression);
         if (isEventTargetType(checker, recvType)) {
@@ -95820,7 +95847,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (typescript_default.isCallExpression(node) && !q(node) && typescript_default.isPropertyAccessExpression(node.expression) && !q(node.expression)) {
         const recvType = checker.getTypeAtLocation(node.expression.expression);
-        if (recvType && (!containsTypeParameter(recvType) || closedType(recvType))) {
+        const template = recvType?.symbol && classBySymbol.get(recvType.symbol);
+        if (template && (!template.generic || template.baseUnit || template.extended) && (!containsTypeParameter(recvType) || closedType(recvType))) {
           const recvClass = classOfType(recvType, node.expression.expression);
           if (recvClass) {
             const key = node.expression.name.text;

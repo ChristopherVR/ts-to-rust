@@ -1057,7 +1057,7 @@ export function createDynamic(ctx) {
         && ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === 'keys'
         && ts.isIdentifier(call.expression.expression) && call.expression.expression.text === 'Object') return false;
     const contextual = checker.getContextualType(node);
-    if (contextual && (contextual.flags & F.Any)) return true;
+    if (contextual && contextual.flags & F.Any) return writtenAny(node);
     const expected = contextual ? ctx.valueType(contextual) : ctx.valueType(checker.getTypeAtLocation(node));
     if (expected === DYN) return true;
     if (contextual) return false;
@@ -1066,6 +1066,30 @@ export function createDynamic(ctx) {
     if (parent && ts.isPropertyAssignment(parent) && ts.isObjectLiteralExpression(parent.parent)) return dynamicLiteral(parent.parent);
     if (parent && ts.isArrayLiteralExpression(parent)) return dynamicLiteral(parent);
     return false;
+  }
+
+  // Whether the `any` a literal meets is one the program wrote, so that the literal is a dynamic
+  // value. An `any` parameter of an ambient function (`JSON.stringify`, `console.table`, the one
+  // src/node-util.mjs declares for `util.inspect`) takes a value of any compiled type, and a
+  // function without a return type returns the type of its literal: there the literal keeps its
+  // own type, as do those inside it.
+  function writtenAny(node) {
+    let outer = node;
+    let host = node.parent;
+    while (ts.isParenthesizedExpression(host) || ts.isPropertyAssignment(host) || ts.isObjectLiteralExpression(host)
+        || ts.isArrayLiteralExpression(host) || ts.isConditionalExpression(host) && host.condition !== outer) {
+      outer = host;
+      host = host.parent;
+    }
+    if ((ts.isCallExpression(host) || ts.isNewExpression(host)) && host.arguments?.includes(outer)) {
+      // A call of an `any` value has no declaration; its arguments are dynamic.
+      if (checker.getTypeAtLocation(host.expression).flags & F.Any) return true;
+      const declaration = checker.getResolvedSignature(host)?.declaration;
+      return Boolean(declaration) && !(declaration.flags & ts.NodeFlags.Ambient);
+    }
+    if (ts.isArrowFunction(host) && host.body === outer) return Boolean(host.type);
+    if (ts.isReturnStatement(host)) return Boolean(ts.findAncestor(host, ts.isFunctionLike)?.type);
+    return true;
   }
 
   // `typeof value === 'word'` of a dynamic value.
