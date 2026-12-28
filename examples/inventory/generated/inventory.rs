@@ -236,7 +236,7 @@ impl self::__tsr_object::Object for InventoryTsrObject {}
 const DAY_MS: f64 = 86400000_f64;
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
 pub fn inventory_error_new(message: ::std::vec::Vec<::core::primitive::u16>) -> JsError {
     let mut __tsr_field_name: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_message: ::std::vec::Vec<::core::primitive::u16>;
@@ -254,7 +254,7 @@ pub fn inventory_error_new(message: ::std::vec::Vec<::core::primitive::u16>) -> 
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
 pub fn out_of_stock_error_new(sku: ::std::vec::Vec<::core::primitive::u16>, requested: f64, available: f64) -> JsError {
     let mut __tsr_field_name: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_message: ::std::vec::Vec<::core::primitive::u16>;
@@ -278,7 +278,7 @@ pub fn item_price_on(this: &Item, __day: self::__tsr_date::Date) -> f64 {
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
 pub fn book_new(sku: ::std::vec::Vec<::core::primitive::u16>, name: ::std::vec::Vec<::core::primitive::u16>, unit_cents: f64, quantity: f64, author: ::std::vec::Vec<::core::primitive::u16>) -> Item {
     let mut __tsr_field_sku: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_name: ::std::vec::Vec<::core::primitive::u16>;
@@ -303,7 +303,7 @@ pub fn book_get_category(_this: &Item) -> ::std::vec::Vec<::core::primitive::u16
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
 pub fn perishable_new(sku: ::std::vec::Vec<::core::primitive::u16>, name: ::std::vec::Vec<::core::primitive::u16>, unit_cents: f64, quantity: f64, best_before: self::__tsr_date::Date) -> Item {
     let mut __tsr_field_sku: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_name: ::std::vec::Vec<::core::primitive::u16>;
@@ -327,6 +327,7 @@ pub fn perishable_get_category(_this: &Item) -> ::std::vec::Vec<::core::primitiv
     ::std::vec![112, 101, 114, 105, 115, 104, 97, 98, 108, 101]
 }
 
+#[allow(clippy::manual_clamp, clippy::branches_sharing_code, clippy::manual_midpoint, clippy::manual_div_ceil)]
 pub fn perishable_price_on(this: &Item, day: self::__tsr_date::Date) -> f64 {
     let days_left: f64 = ((this.with(|o| o.ref_best_before().clone()).time() - day.time()) / DAY_MS).floor();
     if days_left < 0_f64 {
@@ -339,7 +340,7 @@ pub fn perishable_price_on(this: &Item, day: self::__tsr_date::Date) -> f64 {
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
 pub fn inventory_new() -> Inventory {
     let mut __tsr_field_items: self::__tsr_map::Map<::std::vec::Vec<::core::primitive::u16>, Item>;
     let mut __tsr_field_movements: ::std::vec::Vec<Movement>;
@@ -349,6 +350,7 @@ pub fn inventory_new() -> Inventory {
     this
 }
 
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call)]
 pub fn inventory_add(this: &Inventory, item: &Item, at: self::__tsr_date::Date) -> ::core::result::Result<(), self::__tsr_error::Error> {
     if self::__tsr_object::operand((item.with(|o| o.ref_sku().clone())).as_slice(), |__tsr_key| this.with(|o| o.ref_items().has(__tsr_key))) {
         return ::core::result::Result::Err({ let __tsr_thrown = inventory_error_new(self::__tsr_text_ops::concat(::std::vec![100, 117, 112, 108, 105, 99, 97, 116, 101, 32, 83, 75, 85, 32], (item.with(|o| o.ref_sku().clone())).as_slice())); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
@@ -359,7 +361,7 @@ pub fn inventory_add(this: &Inventory, item: &Item, at: self::__tsr_date::Date) 
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(clippy::question_mark, clippy::neg_cmp_op_on_partial_ord)]
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::question_mark, clippy::neg_cmp_op_on_partial_ord)]
 pub fn inventory_take(this: &Inventory, sku: ::std::vec::Vec<::core::primitive::u16>, count: f64, at: self::__tsr_date::Date) -> ::core::result::Result<(), self::__tsr_error::Error> {
     let item: ::core::option::Option<Item> = this.with(|o| o.ref_items().get(sku.as_slice()));
     if item.is_none() {
@@ -384,7 +386,7 @@ pub fn inventory_value_on(this: &Inventory, day: self::__tsr_date::Date) -> f64 
     cents
 }
 
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
+#[allow(clippy::same_item_push, path_statements, clippy::no_effect, clippy::unnecessary_operation, clippy::neg_cmp_op_on_partial_ord, clippy::needless_range_loop)]
 pub fn inventory_report(this: &Inventory, day: self::__tsr_date::Date) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u16>, self::__tsr_error::Error> {
     let mut lines: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = ::std::vec::Vec::<::std::vec::Vec<::core::primitive::u16>>::new();
     for item in this.with(|o| o.ref_items().clone()).values() {
@@ -417,6 +419,7 @@ pub fn utc(year: f64, month: f64, day: f64, hour: ::core::option::Option<f64>) -
 }
 
 #[allow(clippy::needless_return, clippy::collapsible_if, clippy::diverging_sub_expression)]
+#[allow(clippy::same_item_push, unused_labels, path_statements, clippy::no_effect, clippy::unnecessary_operation)]
 pub fn simulate() -> ::core::result::Result<::std::vec::Vec<::core::primitive::u16>, self::__tsr_error::Error> {
     let inventory: Inventory = inventory_new();
     let opened: self::__tsr_date::Date = utc(2026_f64, 3_f64, 2_f64, ::core::option::Option::Some(8_f64));

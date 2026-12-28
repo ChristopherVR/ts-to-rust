@@ -49,7 +49,7 @@ impl EventLogTsrObject {
 impl self::__tsr_object::Object for EventLogTsrObject {}
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
 fn event_log_new() -> EventLog {
     let mut __tsr_field_events: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>>;
     __tsr_field_events = ::std::vec::Vec::<::std::vec::Vec<::core::primitive::u16>>::new();
@@ -62,6 +62,7 @@ fn event_log_add(this: &EventLog, event: &::std::vec::Vec<::core::primitive::u16
     { let __tsr_arg0 = event.clone(); this.with_mut(|o| o.mut_events().push(__tsr_arg0)) };
 }
 
+#[allow(path_statements, clippy::no_effect, clippy::unnecessary_operation)]
 fn event_log_format(this: &EventLog) -> ::std::vec::Vec<::core::primitive::u16> {
     {
     let mut __tsr_out_1: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = ::std::vec::Vec::new();
@@ -77,6 +78,7 @@ fn event_log_format(this: &EventLog) -> ::std::vec::Vec<::core::primitive::u16> 
 }.as_slice().join([10].as_slice())
 }
 
+#[allow(clippy::redundant_closure, clippy::redundant_closure_call)]
 fn sleep(ms: f64) -> self::__tsr_async::Promise<()> {
     {
 let (__tsr_promise, __tsr_resolver) = self::__tsr_async::Promise::<()>::with_resolvers();
@@ -97,6 +99,7 @@ __tsr_promise
 }
 }
 
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp)]
 fn download(log: &EventLog, source: &Source) -> self::__tsr_async::Promise<::std::vec::Vec<::core::primitive::u16>> {
     {
 let __tsr_own_log = log.to_owned();
@@ -142,6 +145,7 @@ self::__tsr_async::spawn_promise(async move {
 }
 
 #[allow(clippy::needless_return, clippy::collapsible_if, clippy::diverging_sub_expression)]
+#[allow(clippy::redundant_closure, clippy::redundant_closure_call)]
 fn __tsr_async_run_pipeline() -> self::__tsr_async::Promise<::std::vec::Vec<::core::primitive::u16>> {
     self::__tsr_async::spawn(async move {
     let log: EventLog = event_log_new();

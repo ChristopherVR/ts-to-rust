@@ -5,6 +5,10 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Expanded generated-Rust Clippy/rustc lint detection in `native/src/emitter/lints.rs` across
+  arithmetic/bitwise/boolean/float-constant/branch/loop/match/closure/unit/push/no-effect source
+  shapes (including top-level `const` float literals) so arbitrary valid TypeScript shapes pass
+  `clippy -D warnings` while keeping clean functions free of `#[allow(...)]` attributes.
 - Added support for `any` parameters and return types on user-written functions and methods
   (including `Promise<any>`), `sort()` / `toSorted()` on `any`-typed dynamic arrays, and abstract
   generic base classes whose non-overridden methods wrap `this` in a subclass at a larger type

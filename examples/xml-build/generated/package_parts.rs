@@ -1821,6 +1821,7 @@ pub use self::word_package as wordPackage;
 const WORDPROCESSING_NS: &[u16] = &[104, 116, 116, 112, 58, 47, 47, 115, 99, 104, 101, 109, 97, 115, 46, 111, 112, 101, 110, 120, 109, 108, 102, 111, 114, 109, 97, 116, 115, 46, 111, 114, 103, 47, 119, 111, 114, 100, 112, 114, 111, 99, 101, 115, 115, 105, 110, 103, 109, 108, 47, 50, 48, 48, 54, 47, 109, 97, 105, 110];
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::while_immutable_condition)]
 pub fn document_part(paragraphs: f64) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u16>, self::__tsr_error::Error> {
     let doc: Node = dom_implementation_create_document(&dom_implementation_new(), &(::core::option::Option::Some(WORDPROCESSING_NS.to_vec())), &(::core::option::Option::Some(::std::vec![119, 58, 100, 111, 99, 117, 109, 101, 110, 116])), ::core::option::Option::Some(::core::option::Option::None))?;
     let body: Node = document_create_element_ns(&doc, &(::core::option::Option::Some(WORDPROCESSING_NS.to_vec())), &(::std::vec![119, 58, 98, 111, 100, 121]))?;
@@ -1860,6 +1861,7 @@ fn __tsr_m2_check_symbol(symbol: ::core::option::Option<self::__tsr_symbol::Symb
 }
 
 #[allow(clippy::ptr_arg)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_m2_validate_qualified_name(qualified_name: &::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<(), self::__tsr_error::Error> {
     if !self::__tsr_regex::test(&__TSR_REGEX_0, qualified_name.as_slice()) {
         return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_INVALID_CHARACTER_ERR)), &(::core::option::Option::Some(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![105, 110, 118, 97, 108, 105, 100, 32, 99, 104, 97, 114, 97, 99, 116, 101, 114, 32, 105, 110, 32, 113, 117, 97, 108, 105, 102, 105, 101, 100, 32, 110, 97, 109, 101, 32, 34], qualified_name.as_slice()), [34].as_slice())))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
@@ -1868,7 +1870,7 @@ fn __tsr_m2_validate_qualified_name(qualified_name: &::std::vec::Vec<::core::pri
 }
 
 #[allow(clippy::ptr_arg)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::question_mark, clippy::neg_cmp_op_on_partial_ord)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::useless_let_if_seq, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::question_mark, clippy::neg_cmp_op_on_partial_ord)]
 fn __tsr_m2_validate_and_extract(__tsr_in_namespace: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>, qualified_name: &::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<Tuple3, self::__tsr_error::Error> {
     let mut namespace: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = __tsr_in_namespace;
     __tsr_m2_validate_qualified_name(qualified_name)?;
@@ -1896,7 +1898,7 @@ fn __tsr_m2_validate_and_extract(__tsr_in_namespace: ::core::option::Option<::st
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
 fn node_list_new() -> NodeList {
     let mut __tsr_field_u_u_tsru_index: self::__tsr_dict::Dict<::core::option::Option<Node>>;
     let mut __tsr_field_u_u_tsru_length: i32;
@@ -1914,6 +1916,7 @@ fn node_list_set_length(this: &NodeList, value: f64) {
     this.with_mut(|o| *o.mut_tsr_length() = value);
 }
 
+#[allow(clippy::manual_range_contains, clippy::redundant_closure, clippy::redundant_closure_call)]
 fn node_list_item(this: &NodeList, index: f64) -> ::core::option::Option<::core::option::Option<Node>> {
     if (index >= 0_f64) && (index < node_list_get_length(this)) { self::__tsr_object::operand(index, |__tsr_key| this.with(|o| o.ref_tsr_index().get_number(__tsr_key, self::__tsr_int_ops::number_text))).flatten().map(::core::option::Option::Some) } else { ::core::option::Option::Some(::core::option::Option::None) }
 }
@@ -1928,7 +1931,7 @@ fn node_list_index_of(this: &NodeList, item: ::core::option::Option<Node>) -> f6
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
 fn named_node_map_new() -> NamedNodeMap {
     let mut __tsr_field_u_u_tsru_index: self::__tsr_dict::Dict<::core::option::Option<Node>>;
     let mut __tsr_field_u_ns_index: self::__tsr_dict::Dict<::core::option::Option<SharedDict1>>;
@@ -1944,12 +1947,13 @@ fn named_node_map_new() -> NamedNodeMap {
     this
 }
 
+#[allow(clippy::manual_range_contains, clippy::redundant_closure, clippy::redundant_closure_call)]
 fn named_node_map_item(this: &NamedNodeMap, index: f64) -> ::core::option::Option<::core::option::Option<Node>> {
     if (index >= 0_f64) && (index < this.with(|o| *o.ref_length())) { self::__tsr_object::operand(index, |__tsr_key| this.with(|o| o.ref_tsr_index().get_number(__tsr_key, self::__tsr_int_ops::number_text))).flatten().map(::core::option::Option::Some) } else { ::core::option::Option::Some(::core::option::Option::None) }
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::never_loop)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::useless_let_if_seq, clippy::redundant_closure, clippy::redundant_closure_call, clippy::never_loop, clippy::while_immutable_condition)]
 fn named_node_map_get_named_item(this: &NamedNodeMap, __tsr_in_local_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) -> ::core::option::Option<::core::option::Option<Node>> {
     let mut local_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = __tsr_in_local_name;
     if (this.with(|o| o.ref_owner_element().clone())).is_some() && element_u_is_in_html_document_and_namespace(&this.with(|o| o.ref_owner_element().clone()).expect("value is not undefined")) {
@@ -1967,6 +1971,7 @@ fn named_node_map_get_named_item(this: &NamedNodeMap, __tsr_in_local_name: ::cor
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call)]
 fn named_node_map_set_named_item(this: &NamedNodeMap, attr: ::core::option::Option<Node>) -> ::core::result::Result<::core::option::Option<Node>, self::__tsr_error::Error> {
     let el: ::core::option::Option<::core::option::Option<Node>> = attr.as_ref().expect("value is not undefined").with(|o| o.ref_owner_element().clone());
     if ((el.as_ref()).map(|__tsr_chain0| __tsr_chain0.is_some())).unwrap_or(false) && !::core::cmp::PartialEq::eq(&::core::option::Option::Some(el.clone().expect("value is not undefined").expect("value is not undefined")).as_ref(), &this.with(|o| o.ref_owner_element().clone()).as_ref()) {
@@ -1980,7 +1985,7 @@ fn named_node_map_set_named_item(this: &NamedNodeMap, attr: ::core::option::Opti
     ::core::result::Result::Ok(old_attr)
 }
 
-#[allow(clippy::never_loop)]
+#[allow(clippy::redundant_closure, clippy::redundant_closure_call, clippy::never_loop, clippy::while_immutable_condition)]
 fn __tsr_m2_u_find_node_index(list: &NamedNodeMap, node: &Node) -> ::core::option::Option<f64> {
     let mut i: f64 = 0_f64;
     while i < list.with(|o| *o.ref_length()) {
@@ -1993,7 +1998,7 @@ fn __tsr_m2_u_find_node_index(list: &NamedNodeMap, node: &Node) -> ::core::optio
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq, clippy::redundant_closure, clippy::redundant_closure_call)]
 fn __tsr_m2_u_nnm_bucket(map: &NamedNodeMap, namespace_uri: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>, create: bool) -> ::core::option::Option<SharedDict1> {
     if !namespace_uri.as_deref().is_some_and(|text| !text.is_empty()) {
         return ::core::option::Option::Some(map.with(|o| o.ref_no_ns_index().clone()));
@@ -2007,6 +2012,7 @@ fn __tsr_m2_u_nnm_bucket(map: &NamedNodeMap, namespace_uri: &::core::option::Opt
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call)]
 fn __tsr_m2_u_nnm_index_find(map: &NamedNodeMap, namespace_uri: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>, local_name: &::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>) -> ::core::option::Option<Node> {
     let bucket: ::core::option::Option<SharedDict1> = __tsr_m2_u_nnm_bucket(map, namespace_uri, false);
     let found: ::core::option::Option<Node> = if bucket.is_some() { self::__tsr_object::operand(({ let __tsr_byte_optional = (local_name.as_ref()).map(|__tsr_chain1| { let __tsr_byte_optional = __tsr_chain1.clone(); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice(), |__tsr_key| bucket.as_ref().expect("value is not undefined").with(|o| o.ref_items().get(__tsr_key))).flatten() } else { ::core::option::Option::None };
@@ -2014,11 +2020,13 @@ fn __tsr_m2_u_nnm_index_find(map: &NamedNodeMap, namespace_uri: &::core::option:
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call)]
 fn __tsr_m2_u_nnm_index_add(map: &NamedNodeMap, attr: &Node) {
     { let __tsr_object = __tsr_m2_u_nnm_bucket(map, &(attr.with(|o| o.ref_namespace_uri().clone())), true).expect("value is not undefined"); let __tsr_arg0 = { let __tsr_byte_optional = (attr.with(|o| o.ref_local_name().clone())).map(|__tsr_chain2| { let __tsr_byte_optional = __tsr_chain2; match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![110, 117, 108, 108] } }); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }; let __tsr_arg1 = ::core::option::Option::Some(attr.clone()); __tsr_object.with_mut(|o| o.mut_items().set(__tsr_arg0, __tsr_arg1)) };
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::collapsible_if, clippy::collapsible_else_if, path_statements, clippy::no_effect, clippy::unnecessary_operation)]
 fn __tsr_m2_u_add_named_node(el: ::core::option::Option<Node>, list: &NamedNodeMap, new_attr: &Node, old_attr: ::core::option::Option<Node>) {
     if old_attr.is_some() {
         { let __tsr_arg0 = __tsr_m2_u_find_node_index(list, old_attr.as_ref().expect("value is not undefined")).expect("value is not undefined"); let __tsr_arg1 = ::core::option::Option::Some(new_attr.clone()); list.with_mut(|o| o.mut_tsr_index().set_number(__tsr_arg0, __tsr_arg1, self::__tsr_int_ops::number_text)) };
@@ -2041,13 +2049,14 @@ fn __tsr_m2_u_add_named_node(el: ::core::option::Option<Node>, list: &NamedNodeM
     }
 }
 
+#[allow(clippy::let_and_return)]
 fn dom_implementation_new() -> DOMImplementation {
     let this: DOMImplementation = self::__tsr_object::Handle::new(DOMImplementationTsrObject::DOMImplementation {});
     this
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::collapsible_if, clippy::collapsible_else_if, clippy::useless_let_if_seq, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::redundant_closure, clippy::redundant_closure_call)]
 fn dom_implementation_create_document(this: &DOMImplementation, namespace_uri: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>, qualified_name: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>, doctype: ::core::option::Option<::core::option::Option<Node>>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     let mut content_type: ::std::vec::Vec<::core::primitive::u16> = __TSR_M3_MIME_TYPE.xml_application.clone();
     if namespace_uri.as_deref() == ::core::option::Option::Some(__TSR_M3_NAMESPACE.html.as_slice()) {
@@ -2072,7 +2081,7 @@ fn dom_implementation_create_document(this: &DOMImplementation, namespace_uri: &
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq)]
 fn node_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_skip_body: ::core::option::Option<bool>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     let mut __tsr_field_u_u_tsru_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_value: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
@@ -2180,7 +2189,7 @@ fn node_append_child(this: &Node, new_child: &Node) -> ::core::result::Result<No
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::never_loop)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::never_loop, clippy::while_immutable_condition, clippy::needless_range_loop)]
 fn node_lookup_prefix(this: &Node, namespace_uri: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) -> ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
     let mut el: ::core::option::Option<Node> = ::core::option::Option::Some(this.clone());
     while el.is_some() {
@@ -2214,13 +2223,14 @@ const NODE_DOCUMENT_TYPE_NODE: f64 = 10_f64;
 const NODE_DOCUMENT_FRAGMENT_NODE: f64 = 11_f64;
 
 #[allow(clippy::ptr_arg)]
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp)]
 fn __tsr_m2_u_xml_encoder(c: &::std::vec::Vec<::core::primitive::u16>) -> ::std::vec::Vec<::core::primitive::u16> {
     if c.as_slice() == [60].as_slice() { ::std::vec![38, 108, 116, 59] } else { if c.as_slice() == [62].as_slice() { ::std::vec![38, 103, 116, 59] } else { if c.as_slice() == [38].as_slice() { ::std::vec![38, 97, 109, 112, 59] } else { if c.as_slice() == [34].as_slice() { ::std::vec![38, 113, 117, 111, 116, 59] } else { self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![38, 35], (self::__tsr_int_ops::number_text(self::__tsr_text_ops::char_code_at(c.as_slice(), 0_f64))).as_slice()), [59].as_slice()) } } } }
 }
 
 #[allow(clippy::type_complexity)]
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::same_item_push, clippy::while_immutable_condition, clippy::needless_continue)]
 fn __tsr_m2_walk_dom(node: &Node, context: &Record4, callbacks_enter: &mut dyn FnMut(&Node, ::core::option::Option<Record4>) -> ::core::result::Result<::core::option::Option<Record4>, self::__tsr_error::Error>, callbacks_exit: &mut dyn FnMut(&Node, ::core::option::Option<Record4>)) -> ::core::result::Result<::core::option::Option<self::__tsr_symbol::Symbol>, self::__tsr_error::Error> {
     let mut stack: ::std::vec::Vec<Record10> = ::std::vec![Record10 { node: node.clone(), context: ::core::option::Option::Some(context.clone()), phase: 0_f64 }];
     while (stack.as_slice().len() as f64) > 0_f64 {
@@ -2244,7 +2254,7 @@ fn __tsr_m2_walk_dom(node: &Node, context: &Record4, callbacks_enter: &mut dyn F
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, path_statements, clippy::no_effect, clippy::unnecessary_operation)]
 fn document_new(symbol: self::__tsr_symbol::Symbol, options: ::core::option::Option<Record3>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     let mut __tsr_field_u_u_tsru_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_value: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
@@ -2345,7 +2355,7 @@ fn document_new(symbol: self::__tsr_symbol::Symbol, options: ::core::option::Opt
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::never_loop)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::useless_let_if_seq, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::never_loop, clippy::while_immutable_condition)]
 fn document_insert_before(this: &Node, new_child: &Node, ref_child: ::core::option::Option<Node>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     if !this.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. })) {
         ::core::unreachable!("insertBefore of the class Document was used on an object of another class")
@@ -2403,6 +2413,7 @@ fn document_create_comment(this: &Node, data: &::std::vec::Vec<::core::primitive
 }
 
 #[allow(clippy::ptr_arg)]
+#[allow(path_statements, clippy::no_effect, clippy::unnecessary_operation)]
 fn document_u_create_attribute(this: &Node, name: &::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     if !this.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. })) {
         ::core::unreachable!("_createAttribute of the class Document was used on an object of another class")
@@ -2420,6 +2431,7 @@ fn document_u_create_attribute(this: &Node, name: &::std::vec::Vec<::core::primi
 }
 
 #[allow(clippy::ptr_arg)]
+#[allow(path_statements, clippy::no_effect, clippy::unnecessary_operation)]
 fn document_create_element_ns(this: &Node, namespace_uri: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>, qualified_name: &::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     if !this.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. })) {
         ::core::unreachable!("createElementNS of the class Document was used on an object of another class")
@@ -2443,6 +2455,7 @@ fn document_create_element_ns(this: &Node, namespace_uri: &::core::option::Optio
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call, path_statements, clippy::no_effect, clippy::unnecessary_operation)]
 fn __tsr_m2_u_on_add_attribute(doc: &Node, el: &Node, new_attr: &Node) {
     doc.with_mut(|o| {
         { let __tsr_value = ::core::option::Option::Some((*o.ref_inc()).expect("value is not undefined") + 1_f64); *o.mut_inc() = __tsr_value; }
@@ -2454,6 +2467,7 @@ fn __tsr_m2_u_on_add_attribute(doc: &Node, el: &Node, new_attr: &Node) {
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call, path_statements, clippy::no_effect, clippy::unnecessary_operation)]
 fn __tsr_m2_u_on_remove_attribute(doc: &Node, el: &Node, new_attr: &Node, _remove: ()) {
     doc.with_mut(|o| {
         { let __tsr_value = ::core::option::Option::Some((*o.ref_inc()).expect("value is not undefined") + 1_f64); *o.mut_inc() = __tsr_value; }
@@ -2465,7 +2479,7 @@ fn __tsr_m2_u_on_remove_attribute(doc: &Node, el: &Node, new_attr: &Node, _remov
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq, clippy::while_immutable_condition)]
 fn __tsr_m2_u_on_update_child(doc: ::core::option::Option<Node>, parent: &Node, new_child: ::core::option::Option<Node>) {
     if doc.is_some() && (doc.as_ref().expect("value is not undefined").with(|o| *o.ref_inc())).is_some_and(self::__tsr_int_ops::truthy) {
         { let __tsr_value = ::core::option::Option::Some(doc.as_ref().expect("value is not undefined").with(|o| *o.ref_inc()).expect("value is not undefined") + 1_f64); doc.as_ref().expect("value is not undefined").with_mut(|o| *o.mut_inc() = __tsr_value); }
@@ -2488,6 +2502,7 @@ fn __tsr_m2_u_on_update_child(doc: ::core::option::Option<Node>, parent: &Node, 
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, path_statements, clippy::no_effect, clippy::unnecessary_operation)]
 fn __tsr_m2_u_remove_child(parent_node: &Node, child: &Node) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     if !::core::cmp::PartialEq::eq(&::core::option::Option::Some(parent_node.clone()).as_ref(), &child.with(|o| o.ref_parent_node().clone()).as_ref()) {
         return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NOT_FOUND_ERR)), &(::core::option::Option::Some(::std::vec![99, 104, 105, 108, 100, 39, 115, 32, 112, 97, 114, 101, 110, 116, 32, 105, 115, 32, 110, 111, 116, 32, 112, 97, 114, 101, 110, 116]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
@@ -2513,33 +2528,39 @@ fn __tsr_m2_u_remove_child(parent_node: &Node, child: &Node) -> ::core::result::
     ::core::result::Result::Ok(child.clone())
 }
 
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::nonminimal_bool, clippy::overly_complex_bool_expr)]
 fn __tsr_m2_has_valid_parent_node_type(node: &Node) -> bool {
     node.with(|o| (((*o.ref_node_type() == ::core::option::Option::Some(NODE_DOCUMENT_NODE)) && ::core::matches!(o, NodeTsrObject::Document { .. })) || ((*o.ref_node_type() == ::core::option::Option::Some(NODE_DOCUMENT_FRAGMENT_NODE)) && ::core::matches!(o, NodeTsrObject::DocumentFragment { .. }))) || ((*o.ref_node_type() == ::core::option::Option::Some(NODE_ELEMENT_NODE)) && ::core::matches!(o, NodeTsrObject::Element { .. })))
 }
 
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::bad_bit_mask, clippy::ineffective_bit_mask)]
 fn __tsr_m2_has_insertable_node_type(node: &Node) -> bool {
     node.with(|o| (((((((*o.ref_node_type() == ::core::option::Option::Some(NODE_CDATA_SECTION_NODE)) && ::core::matches!(o, NodeTsrObject::CDATASection { .. })) || ((*o.ref_node_type() == ::core::option::Option::Some(NODE_COMMENT_NODE)) && ::core::matches!(o, NodeTsrObject::Comment { .. }))) || ((*o.ref_node_type() == ::core::option::Option::Some(NODE_DOCUMENT_FRAGMENT_NODE)) && ::core::matches!(o, NodeTsrObject::DocumentFragment { .. }))) || ((*o.ref_node_type() == ::core::option::Option::Some(NODE_DOCUMENT_TYPE_NODE)) && ::core::matches!(o, NodeTsrObject::DocumentType { .. }))) || ((*o.ref_node_type() == ::core::option::Option::Some(NODE_ELEMENT_NODE)) && ::core::matches!(o, NodeTsrObject::Element { .. }))) || ((*o.ref_node_type() == ::core::option::Option::Some(NODE_PROCESSING_INSTRUCTION_NODE)) && ::core::matches!(o, NodeTsrObject::ProcessingInstruction { .. }))) || ((*o.ref_node_type() == ::core::option::Option::Some(NODE_TEXT_NODE)) && ::core::matches!(o, NodeTsrObject::Text { .. } | NodeTsrObject::CDATASection { .. })))
 }
 
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::nonminimal_bool, clippy::overly_complex_bool_expr)]
 fn __tsr_m2_is_doc_type_node(node: &Node) -> bool {
     node.with(|o| (*o.ref_node_type() == ::core::option::Option::Some(NODE_DOCUMENT_TYPE_NODE)) && ::core::matches!(o, NodeTsrObject::DocumentType { .. }))
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::redundant_closure, clippy::redundant_closure_call)]
 fn __tsr_m2_is_doc_type_node_2(node: ::core::option::Option<::core::option::Option<Node>>) -> ::core::option::Option<::core::option::Option<bool>> {
     if ((node.as_ref()).map(|__tsr_chain9| __tsr_chain9.is_some())).unwrap_or(false) { ::core::option::Option::Some(::core::option::Option::Some((node.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| *o.ref_node_type()) == ::core::option::Option::Some(NODE_DOCUMENT_TYPE_NODE)) && node.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| ::core::matches!(o, NodeTsrObject::DocumentType { .. })))) } else { if ::core::matches!(node, ::core::option::Option::Some(::core::option::Option::None)) { ::core::option::Option::Some(::core::option::Option::None) } else { ::core::option::Option::None } }
 }
 
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::nonminimal_bool, clippy::overly_complex_bool_expr)]
 fn __tsr_m2_is_element_node(node: &Node) -> bool {
     node.with(|o| (*o.ref_node_type() == ::core::option::Option::Some(NODE_ELEMENT_NODE)) && ::core::matches!(o, NodeTsrObject::Element { .. }))
 }
 
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::bad_bit_mask, clippy::ineffective_bit_mask)]
 fn __tsr_m2_is_text_node(node: &Node) -> bool {
     node.with(|o| (*o.ref_node_type() == ::core::option::Option::Some(NODE_TEXT_NODE)) && ::core::matches!(o, NodeTsrObject::Text { .. } | NodeTsrObject::CDATASection { .. }))
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(clippy::needless_bool, clippy::needless_bool_assign, clippy::neg_cmp_op_on_partial_ord)]
+#[allow(clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::redundant_closure, clippy::redundant_closure_call, clippy::needless_bool, clippy::needless_bool_assign, clippy::neg_cmp_op_on_partial_ord)]
 fn __tsr_m2_is_element_insertion_possible(doc: &Node, child: ::core::option::Option<::core::option::Option<Node>>) -> bool {
     let parent_child_nodes: NodeList = if (doc.with(|o| o.ref_child_nodes().clone())).is_some() { doc.with(|o| o.ref_child_nodes().clone()).expect("value is not undefined") } else { node_list_new() };
     if (__tsr_m3_find(&parent_child_nodes, &mut __tsr_m2_is_element_node, ())).is_some() || ((__tsr_m2_is_doc_type_node_2(child.clone())).map(|__tsr_chain10| (__tsr_chain10) == ::core::option::Option::Some(true))).unwrap_or(false) {
@@ -2550,6 +2571,7 @@ fn __tsr_m2_is_element_insertion_possible(doc: &Node, child: ::core::option::Opt
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::nonminimal_bool, clippy::overly_complex_bool_expr, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call)]
 fn __tsr_m2_assert_pre_insertion_validity1to5(parent: &Node, node: &Node, child: ::core::option::Option<Node>) -> ::core::result::Result<(), self::__tsr_error::Error> {
     if !__tsr_m2_has_valid_parent_node_type(parent) {
         return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(self::__tsr_text_ops::concat(::std::vec![85, 110, 101, 120, 112, 101, 99, 116, 101, 100, 32, 112, 97, 114, 101, 110, 116, 32, 110, 111, 100, 101, 32, 116, 121, 112, 101, 32], ({ let __tsr_byte_optional = (parent.with(|o| *o.ref_node_type())).map(self::__tsr_int_ops::number_text); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => ::std::vec![117, 110, 100, 101, 102, 105, 110, 101, 100] } }).as_slice())))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
@@ -2564,7 +2586,7 @@ fn __tsr_m2_assert_pre_insertion_validity1to5(parent: &Node, node: &Node, child:
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::collapsible_if, clippy::collapsible_else_if, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call, clippy::neg_cmp_op_on_partial_ord)]
 fn __tsr_m2_assert_pre_insertion_validity_in_document(parent: &Node, node: &Node, child: ::core::option::Option<::core::option::Option<Node>>) -> ::core::result::Result<::core::option::Option<Node>, self::__tsr_error::Error> {
     let parent_child_nodes: NodeList = if (parent.with(|o| o.ref_child_nodes().clone())).is_some() { parent.with(|o| o.ref_child_nodes().clone()).expect("value is not undefined") } else { node_list_new() };
     let node_child_nodes: NodeList = if (node.with(|o| o.ref_child_nodes().clone())).is_some() { node.with(|o| o.ref_child_nodes().clone()).expect("value is not undefined") } else { node_list_new() };
@@ -2596,7 +2618,7 @@ fn __tsr_m2_assert_pre_insertion_validity_in_document(parent: &Node, node: &Node
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::needless_bool, clippy::needless_bool_assign, clippy::never_loop)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::collapsible_if, clippy::collapsible_else_if, clippy::useless_let_if_seq, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, path_statements, clippy::no_effect, clippy::unnecessary_operation, clippy::needless_bool, clippy::needless_bool_assign, clippy::never_loop, clippy::while_immutable_condition)]
 fn __tsr_m2_u_insert_before(parent: &Node, node: &Node, child: ::core::option::Option<Node>, _in_document_assertion: ::core::option::Option<self::__TsrFn57>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     #[allow(unused_assignments)] let mut new_first: ::core::option::Option<Node> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut new_last: ::core::option::Option<Node> = ::core::option::Option::None;
@@ -2657,7 +2679,7 @@ fn __tsr_m2_u_insert_before(parent: &Node, node: &Node, child: ::core::option::O
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq)]
 fn element_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     let mut __tsr_field_u_u_tsru_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_value: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
@@ -2743,6 +2765,7 @@ fn element_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::nonminimal_bool, clippy::overly_complex_bool_expr)]
 fn element_u_is_in_html_document_and_namespace(this: &Node) -> bool {
     if !this.with(|o| ::core::matches!(o, NodeTsrObject::Element { .. })) {
         ::core::unreachable!("_isInHTMLDocumentAndNamespace of the class Element was used on an object of another class")
@@ -2751,7 +2774,7 @@ fn element_u_is_in_html_document_and_namespace(this: &Node) -> bool {
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq)]
 fn element_get_attribute_node(this: &Node, __tsr_in_name: ::std::vec::Vec<::core::primitive::u16>) -> ::core::option::Option<::core::option::Option<Node>> {
     if !this.with(|o| ::core::matches!(o, NodeTsrObject::Element { .. })) {
         ::core::unreachable!("getAttributeNode of the class Element was used on an object of another class")
@@ -2765,7 +2788,7 @@ fn element_get_attribute_node(this: &Node, __tsr_in_name: ::std::vec::Vec<::core
 
 #[allow(clippy::ptr_arg)]
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq, clippy::redundant_closure, clippy::redundant_closure_call)]
 fn element_set_attribute(this: &Node, __tsr_in_name: ::std::vec::Vec<::core::primitive::u16>, value: &::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<(), self::__tsr_error::Error> {
     if !this.with(|o| ::core::matches!(o, NodeTsrObject::Element { .. })) {
         ::core::unreachable!("setAttribute of the class Element was used on an object of another class")
@@ -2798,7 +2821,7 @@ fn element_set_attribute_node(this: &Node, new_attr: ::core::option::Option<Node
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq)]
 fn attr_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     let mut __tsr_field_u_u_tsru_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_value: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
@@ -2887,7 +2910,7 @@ fn attr_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, 
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq)]
 fn character_data_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_skip_body: ::core::option::Option<bool>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     let mut __tsr_field_u_u_tsru_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_value: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
@@ -2976,6 +2999,7 @@ fn character_data_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::nonminimal_bool, clippy::overly_complex_bool_expr)]
 fn character_data_get_data(this: &Node) -> ::std::vec::Vec<::core::primitive::u16> {
     if !this.with(|o| ::core::matches!(o, NodeTsrObject::CharacterData { .. } | NodeTsrObject::Text { .. } | NodeTsrObject::Comment { .. } | NodeTsrObject::CDATASection { .. } | NodeTsrObject::ProcessingInstruction { .. })) {
         ::core::unreachable!("data of the class CharacterData was used on an object of another class")
@@ -2984,6 +3008,7 @@ fn character_data_get_data(this: &Node) -> ::std::vec::Vec<::core::primitive::u1
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::redundant_closure, clippy::redundant_closure_call)]
 fn character_data_set_data(this: &Node, v: &::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>) {
     if !this.with(|o| ::core::matches!(o, NodeTsrObject::CharacterData { .. } | NodeTsrObject::Text { .. } | NodeTsrObject::Comment { .. } | NodeTsrObject::CDATASection { .. } | NodeTsrObject::ProcessingInstruction { .. })) {
         ::core::unreachable!("data of the class CharacterData was used on an object of another class")
@@ -2993,7 +3018,7 @@ fn character_data_set_data(this: &Node, v: &::core::option::Option<::core::optio
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq)]
 fn character_data_append_data(this: &Node, __tsr_in_text: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) {
     if !this.with(|o| ::core::matches!(o, NodeTsrObject::CharacterData { .. } | NodeTsrObject::Text { .. } | NodeTsrObject::Comment { .. } | NodeTsrObject::CDATASection { .. } | NodeTsrObject::ProcessingInstruction { .. })) {
         ::core::unreachable!("appendData of the class CharacterData was used on an object of another class")
@@ -3021,7 +3046,7 @@ fn character_data_set_node_value(this: &Node, v: &::core::option::Option<::std::
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq)]
 fn text_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_skip_body: ::core::option::Option<bool>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     let mut __tsr_field_u_u_tsru_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_value: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
@@ -3117,7 +3142,7 @@ fn text_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_sk
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq)]
 fn comment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     let mut __tsr_field_u_u_tsru_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_value: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
@@ -3211,7 +3236,7 @@ fn comment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq)]
 fn cdata_section_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     let mut __tsr_field_u_u_tsru_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_value: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
@@ -3312,7 +3337,7 @@ fn cdata_section_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq)]
 fn document_type_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     let mut __tsr_field_u_u_tsru_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_value: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
@@ -3396,7 +3421,7 @@ fn document_type_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq)]
 fn document_fragment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     let mut __tsr_field_u_u_tsru_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_value: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
@@ -3481,7 +3506,7 @@ fn document_fragment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq)]
 fn processing_instruction_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     let mut __tsr_field_u_u_tsru_data: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
     let mut __tsr_field_value: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>;
@@ -3573,6 +3598,7 @@ fn processing_instruction_new(symbol: self::__tsr_symbol::Symbol) -> ::core::res
     ::core::result::Result::Ok(this)
 }
 
+#[allow(clippy::let_and_return)]
 fn xml_serializer_new() -> XMLSerializer {
     let this: XMLSerializer = self::__tsr_object::Handle::new(XMLSerializerTsrObject::XMLSerializer {});
     this
@@ -3583,7 +3609,7 @@ fn xml_serializer_serialize_to_string(_this: &XMLSerializer, node: &Node, option
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::redundant_closure, clippy::redundant_closure_call)]
 fn __tsr_m2_node_serialize_to_string(__this: &Node, options: ::core::option::Option<Record2>) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u16>, self::__tsr_error::Error> {
     #[allow(unused_assignments)] let mut prefix: ::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut visible_namespaces: ::core::option::Option<SharedArray3> = ::core::option::Option::None;
@@ -3608,7 +3634,7 @@ fn __tsr_m2_node_serialize_to_string(__this: &Node, options: ::core::option::Opt
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(clippy::needless_bool, clippy::needless_bool_assign, clippy::never_loop)]
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::redundant_closure, clippy::redundant_closure_call, clippy::needless_bool, clippy::needless_bool_assign, clippy::never_loop, clippy::while_immutable_condition)]
 fn __tsr_m2_need_namespace_define(node: ::core::option::Option<::core::option::Option<Node>>, _is_html: bool, visible_namespaces: &SharedArray3) -> bool {
     let prefix: ::std::vec::Vec<::core::primitive::u16> = if (node.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| (o.ref_prefix().as_ref()).map(|__tsr_chain24| __tsr_chain24.as_deref().is_some_and(|text| !text.is_empty())))).unwrap_or(false) { node.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| o.ref_prefix().clone()).expect("value is not undefined").expect("value is not undefined") } else { ::std::vec![] };
     let uri: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = node.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| o.ref_namespace_uri().clone());
@@ -3629,7 +3655,7 @@ fn __tsr_m2_need_namespace_define(node: ::core::option::Option<::core::option::O
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::never_loop)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::useless_let_if_seq, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call, clippy::never_loop, clippy::needless_range_loop)]
 fn __tsr_m2_add_serialized_attribute(buf: &SharedArray1, qualified_name: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>, value: &::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>, require_well_formed: bool) -> ::core::result::Result<(), self::__tsr_error::Error> {
     if require_well_formed && (!self::__tsr_regex::test(&__TSR_REGEX_0, qualified_name.as_deref().unwrap_or([117, 110, 100, 101, 102, 105, 110, 101, 100].as_slice()))) {
         return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 97, 116, 116, 114, 105, 98, 117, 116, 101, 32, 110, 97, 109, 101, 32, 34], qualified_name.as_deref().unwrap_or([117, 110, 100, 101, 102, 105, 110, 101, 100].as_slice())), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 81, 78, 97, 109, 101].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
@@ -3641,7 +3667,7 @@ fn __tsr_m2_add_serialized_attribute(buf: &SharedArray1, qualified_name: &::core
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::question_mark, clippy::neg_cmp_op_on_partial_ord, clippy::never_loop)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::collapsible_if, clippy::collapsible_else_if, clippy::useless_let_if_seq, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::same_item_push, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call, path_statements, clippy::no_effect, clippy::unnecessary_operation, clippy::question_mark, clippy::neg_cmp_op_on_partial_ord, clippy::never_loop, clippy::while_immutable_condition, clippy::needless_range_loop)]
 fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &SharedArray1, __tsr_in_visible_namespaces: ::core::option::Option<::core::option::Option<SharedArray3>>, opts: ::core::option::Option<Record5>) -> ::core::result::Result<(), self::__tsr_error::Error> {
     let mut visible_namespaces: ::core::option::Option<::core::option::Option<SharedArray3>> = __tsr_in_visible_namespaces;
     if !((visible_namespaces.as_ref()).map(|__tsr_chain25| __tsr_chain25.is_some())).unwrap_or(false) {
@@ -3885,7 +3911,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
 fn shared_array3_new(items: &[Record]) -> SharedArray3 {
     let mut __tsr_field_items: ::std::vec::Vec<Record>;
     __tsr_field_items = items.to_vec();
@@ -3894,7 +3920,7 @@ fn shared_array3_new(items: &[Record]) -> SharedArray3 {
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
 fn shared_array1_new(items: &[::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>]) -> SharedArray1 {
     let mut __tsr_field_items: ::std::vec::Vec<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>;
     __tsr_field_items = items.to_vec();
@@ -3903,7 +3929,7 @@ fn shared_array1_new(items: &[::core::option::Option<::core::option::Option<::st
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
 fn shared_dict2_new(items: &self::__tsr_dict::Dict<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>) -> SharedDict2 {
     let mut __tsr_field_items: self::__tsr_dict::Dict<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>;
     __tsr_field_items = items.clone();
@@ -3912,7 +3938,7 @@ fn shared_dict2_new(items: &self::__tsr_dict::Dict<::core::option::Option<::core
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
 fn shared_dict1_new(items: &self::__tsr_dict::Dict<::core::option::Option<Node>>) -> SharedDict1 {
     let mut __tsr_field_items: self::__tsr_dict::Dict<::core::option::Option<Node>>;
     __tsr_field_items = items.clone();
@@ -3922,6 +3948,7 @@ fn shared_dict1_new(items: &self::__tsr_dict::Dict<::core::option::Option<Node>>
 
 #[allow(clippy::type_complexity)]
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::redundant_closure, clippy::redundant_closure_call, clippy::while_immutable_condition)]
 fn __tsr_m2_filter_node_list_builtin1(list: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool) -> ::std::vec::Vec<Node> {
     let mut found: ::std::vec::Vec<Node> = ::std::vec::Vec::<Node>::new();
     let length: f64 = node_list_get_length(list);
@@ -3940,7 +3967,7 @@ fn __tsr_m2_filter_node_list_builtin1(list: &NodeList, predicate: &mut dyn FnMut
     found
 }
 
-#[allow(clippy::never_loop)]
+#[allow(clippy::redundant_closure, clippy::redundant_closure_call, clippy::never_loop, clippy::while_immutable_condition)]
 fn __tsr_m2_index_of_node_list_builtin2(list: &NodeList, item: ::core::option::Option<Node>) -> f64 {
     let length: f64 = node_list_get_length(list);
     {
@@ -3976,6 +4003,7 @@ fn __tsr_m3_find(list: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool, _ac:
 }
 
 #[allow(clippy::ptr_arg)]
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp)]
 fn __tsr_m3_has_own(object: &Record6, key: &::std::vec::Vec<::core::primitive::u16>) -> bool {
     { let __tsr_own39 = object.clone(); { let __tsr_own39_key = key.clone(); (((((((((((((__tsr_own39_key.as_slice() == [97, 114, 101, 97].as_slice()) || (__tsr_own39_key.as_slice() == [98, 97, 115, 101].as_slice())) || (__tsr_own39_key.as_slice() == [98, 114].as_slice())) || (__tsr_own39_key.as_slice() == [99, 111, 108].as_slice())) || (__tsr_own39_key.as_slice() == [101, 109, 98, 101, 100].as_slice())) || (__tsr_own39_key.as_slice() == [104, 114].as_slice())) || (__tsr_own39_key.as_slice() == [105, 109, 103].as_slice())) || (__tsr_own39_key.as_slice() == [105, 110, 112, 117, 116].as_slice())) || (__tsr_own39_key.as_slice() == [108, 105, 110, 107].as_slice())) || (__tsr_own39_key.as_slice() == [109, 101, 116, 97].as_slice())) || (__tsr_own39_key.as_slice() == [112, 97, 114, 97, 109].as_slice())) || (__tsr_own39_key.as_slice() == [115, 111, 117, 114, 99, 101].as_slice())) || (__tsr_own39_key.as_slice() == [116, 114, 97, 99, 107].as_slice())) || (__tsr_own39_key.as_slice() == [119, 98, 114].as_slice()) } }
 }
@@ -3985,6 +4013,7 @@ fn __tsr_m3_has_own_2(object: &self::__tsr_dict::Dict<::core::option::Option<boo
     object.has(key.as_slice(), false)
 }
 
+#[allow(clippy::redundant_closure, clippy::redundant_closure_call)]
 fn __tsr_m3_has_own_3(object: &SharedDict2, key: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) -> bool {
     self::__tsr_object::operand(key.as_deref().unwrap_or([110, 117, 108, 108].as_slice()), |__tsr_key| object.with(|o| o.ref_items().has(__tsr_key, false)))
 }
@@ -3995,19 +4024,21 @@ fn __tsr_m3_is_html_void_element(tag_name: &::core::option::Option<::std::vec::V
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::nonminimal_bool, clippy::overly_complex_bool_expr)]
 fn __tsr_m3_is_html_raw_text_element(tag_name: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) -> bool {
     let key: ::std::vec::Vec<::core::primitive::u16> = self::__tsr_text_ops::change_case(tag_name.as_ref().expect("value is not undefined").as_slice(), false);
     __tsr_m3_has_own_2(&__TSR_M3_HTML_RAW_TEXT_ELEMENTS, &key) && (!((__TSR_M3_HTML_RAW_TEXT_ELEMENTS.get(key.as_slice()).flatten()) == ::core::option::Option::Some(true)))
 }
 
 #[allow(clippy::ptr_arg)]
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp)]
 fn __tsr_m3_is_html_mime_type(mime_type: &::std::vec::Vec<::core::primitive::u16>) -> bool {
     mime_type.as_slice() == __TSR_M3_MIME_TYPE.html.as_slice()
 }
 
 #[allow(clippy::type_complexity)]
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(clippy::never_loop)]
+#[allow(clippy::redundant_closure, clippy::redundant_closure_call, clippy::never_loop, clippy::while_immutable_condition)]
 fn __tsr_m3_find_node_list_builtin0(list: &NodeList, predicate: &mut dyn FnMut(&Node) -> bool) -> ::core::option::Option<Node> {
     let length: f64 = node_list_get_length(list);
     {
@@ -4024,19 +4055,20 @@ fn __tsr_m3_find_node_list_builtin0(list: &NodeList, predicate: &mut dyn FnMut(&
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(clippy::needless_bool, clippy::needless_bool_assign, clippy::neg_cmp_op_on_partial_ord)]
+#[allow(clippy::manual_range_contains, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::needless_bool, clippy::needless_bool_assign, clippy::neg_cmp_op_on_partial_ord)]
 fn __tsr_m5_is_valid_dom_exception_code(value: ::core::option::Option<self::__tsr_union::NumberOrString>) -> bool {
     ((if value.is_none() { false } else { ::core::matches!(&value.as_ref().expect("value is not undefined"), self::__tsr_union::NumberOrString::Number(_)) }) && (match &value.as_ref().expect("value is not undefined") { self::__tsr_union::NumberOrString::Number(value) => *value, _ => ::core::panic!("value is not a number") } >= 1_f64)) && (match &value.as_ref().expect("value is not undefined") { self::__tsr_union::NumberOrString::Number(value) => *value, _ => ::core::panic!("value is not a number") } <= 25_f64)
 }
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp)]
 fn __tsr_m5_ends_with_error(value: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) -> bool {
     value.is_some() && ((self::__tsr_text_ops::substring(value.as_ref().expect("value is not undefined").as_slice(), (value.as_ref().expect("value is not undefined").as_slice().len() as f64) - (__TSR_M5_DOM_EXCEPTION_NAME.error.as_slice().len() as f64), ::core::primitive::f64::INFINITY)).as_slice() == __TSR_M5_DOM_EXCEPTION_NAME.error.as_slice())
 }
 
 #[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::needless_bool, clippy::needless_bool_assign)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return, clippy::useless_let_if_seq, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::needless_bool, clippy::needless_bool_assign)]
 fn dom_exception_new(message_or_code: ::core::option::Option<self::__tsr_union::NumberOrString>, name_or_message: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) -> JsError {
     let mut __tsr_field_name: ::std::vec::Vec<::core::primitive::u16>;
     let mut __tsr_field_message: ::std::vec::Vec<::core::primitive::u16>;

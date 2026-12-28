@@ -15,6 +15,7 @@ const DRAWING: &[u16] = &[104, 116, 116, 112, 58, 47, 47, 115, 99, 104, 101, 109
 
 #[allow(clippy::ptr_arg)]
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::while_immutable_condition)]
 fn texts(parent: self::__tsr_js::Object, ns: &::std::vec::Vec<::core::primitive::u16>, local: &::std::vec::Vec<::core::primitive::u16>) -> ::core::result::Result<::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>>, self::__tsr_error::Error> {
     let found: self::__tsr_js::Object = __tsr_js_op0_method_get_elements_by_tag_name_ns(parent.clone(), ns.clone(), local.clone())?;
     let mut out: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = ::std::vec::Vec::<::std::vec::Vec<::core::primitive::u16>>::new();
@@ -29,7 +30,7 @@ fn texts(parent: self::__tsr_js::Object, ns: &::std::vec::Vec<::core::primitive:
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap, clippy::neg_cmp_op_on_partial_ord)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::useless_let_if_seq, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::same_item_push, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call, path_statements, clippy::no_effect, clippy::unnecessary_operation, clippy::neg_cmp_op_on_partial_ord, clippy::while_immutable_condition)]
 fn __tsr_async_summarize(path: ::std::vec::Vec<::core::primitive::u16>) -> self::__tsr_async::Promise<::std::vec::Vec<::core::primitive::u16>> {
     self::__tsr_async::spawn(async move {
     let zip: self::__tsr_js::Object = self::__tsr_async::wait(__tsr_js_op4_method_default_load_async(self::__tsr_host_fs::read_file(path.as_slice())?.as_slice())?).await?;
@@ -37461,6 +37462,7 @@ fn __tsr_js_to_0(value: &[::core::primitive::u16]) -> self::__tsr_js::Value {
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_0(value: self::__tsr_js::Value) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u16>, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::String(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37473,6 +37475,7 @@ fn __tsr_js_to_1(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_1(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37485,6 +37488,7 @@ fn __tsr_js_to_2(value: &f64) -> self::__tsr_js::Value {
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_2(value: self::__tsr_js::Value) -> ::core::result::Result<f64, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Number(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37497,6 +37501,7 @@ fn __tsr_js_to_3(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_3(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37504,11 +37509,13 @@ fn __tsr_js_from_3(value: self::__tsr_js::Value) -> ::core::result::Result<self:
 static __TSR_JS_TY_4: self::__tsr_js::Ty = self::__tsr_js::Ty::Optional(&__TSR_JS_TY_3, true);
 
 #[allow(dead_code, clippy::redundant_closure)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_to_4(value: &::core::option::Option<self::__tsr_js::Object>) -> self::__tsr_js::Value {
     match value { ::core::option::Option::Some(value) => __tsr_js_to_3(value), ::core::option::Option::None => self::__tsr_js::Value::Null }
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_4(value: self::__tsr_js::Value) -> ::core::result::Result<::core::option::Option<self::__tsr_js::Object>, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Undefined | self::__tsr_js::Value::Null | self::__tsr_js::Value::Absent => ::core::result::Result::Ok(::core::option::Option::None), value => __tsr_js_from_3(value).map(::core::option::Option::Some) }
 }
@@ -37516,11 +37523,13 @@ fn __tsr_js_from_4(value: self::__tsr_js::Value) -> ::core::result::Result<::cor
 static __TSR_JS_TY_5: self::__tsr_js::Ty = self::__tsr_js::Ty::Optional(&__TSR_JS_TY_0, true);
 
 #[allow(dead_code, clippy::redundant_closure)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_to_5(value: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) -> self::__tsr_js::Value {
     match value { ::core::option::Option::Some(value) => __tsr_js_to_0(value), ::core::option::Option::None => self::__tsr_js::Value::Null }
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_5(value: self::__tsr_js::Value) -> ::core::result::Result<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Undefined | self::__tsr_js::Value::Null | self::__tsr_js::Value::Absent => ::core::result::Result::Ok(::core::option::Option::None), value => __tsr_js_from_0(value).map(::core::option::Option::Some) }
 }
@@ -37533,6 +37542,7 @@ fn __tsr_js_to_6(value: &[u8]) -> self::__tsr_js::Value {
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_6(value: self::__tsr_js::Value) -> ::core::result::Result<::std::vec::Vec<u8>, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Bytes(bytes) => ::core::result::Result::Ok(bytes), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37545,6 +37555,7 @@ fn __tsr_js_to_7(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_7(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37552,6 +37563,7 @@ fn __tsr_js_from_7(value: self::__tsr_js::Value) -> ::core::result::Result<self:
 static __TSR_JS_TY_8: self::__tsr_js::Ty = self::__tsr_js::Ty::Promise(&__TSR_JS_TY_7, false);
 
 #[allow(dead_code, clippy::redundant_closure)]
+#[allow(clippy::redundant_closure_call)]
 fn __tsr_js_to_8(value: &self::__tsr_async::Promise<self::__tsr_js::Object>) -> self::__tsr_js::Value {
     let id = self::__tsr_js::promise_id();
     value.observe(move |outcome| self::__tsr_js::resolve(id, outcome.map(|value| { let _ = &value; __tsr_js_to_7(&value) })));
@@ -37559,6 +37571,7 @@ fn __tsr_js_to_8(value: &self::__tsr_async::Promise<self::__tsr_js::Object>) -> 
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call)]
 fn __tsr_js_from_8(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_async::Promise<self::__tsr_js::Object>, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome { ::core::result::Result::Ok(value) => __tsr_js_from_7(value), ::core::result::Result::Err(thrown) => ::core::result::Result::Err(thrown) }))); ::core::result::Result::Ok(promise) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37571,6 +37584,7 @@ fn __tsr_js_to_9(value: &bool) -> self::__tsr_js::Value {
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_9(value: self::__tsr_js::Value) -> ::core::result::Result<bool, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Bool(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37583,6 +37597,7 @@ fn __tsr_js_to_10(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_10(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37612,11 +37627,13 @@ fn __tsr_js_cbe_12(values: ::std::vec::Vec<self::__tsr_js::Value>, function: &mu
 static __TSR_JS_TY_13: self::__tsr_js::Ty = self::__tsr_js::Ty::Optional(&__TSR_JS_TY_10, true);
 
 #[allow(dead_code, clippy::redundant_closure)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_to_13(value: &::core::option::Option<self::__tsr_js::Object>) -> self::__tsr_js::Value {
     match value { ::core::option::Option::Some(value) => __tsr_js_to_10(value), ::core::option::Option::None => self::__tsr_js::Value::Null }
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_13(value: self::__tsr_js::Value) -> ::core::result::Result<::core::option::Option<self::__tsr_js::Object>, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Undefined | self::__tsr_js::Value::Null | self::__tsr_js::Value::Absent => ::core::result::Result::Ok(::core::option::Option::None), value => __tsr_js_from_10(value).map(::core::option::Option::Some) }
 }
@@ -37624,6 +37641,7 @@ fn __tsr_js_from_13(value: self::__tsr_js::Value) -> ::core::result::Result<::co
 static __TSR_JS_TY_14: self::__tsr_js::Ty = self::__tsr_js::Ty::Promise(&__TSR_JS_TY_0, false);
 
 #[allow(dead_code, clippy::redundant_closure)]
+#[allow(clippy::redundant_closure_call)]
 fn __tsr_js_to_14(value: &self::__tsr_async::Promise<::std::vec::Vec<::core::primitive::u16>>) -> self::__tsr_js::Value {
     let id = self::__tsr_js::promise_id();
     value.observe(move |outcome| self::__tsr_js::resolve(id, outcome.map(|value| { let _ = &value; __tsr_js_to_0(&value) })));
@@ -37631,6 +37649,7 @@ fn __tsr_js_to_14(value: &self::__tsr_async::Promise<::std::vec::Vec<::core::pri
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call)]
 fn __tsr_js_from_14(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_async::Promise<::std::vec::Vec<::core::primitive::u16>>, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome { ::core::result::Result::Ok(value) => __tsr_js_from_0(value), ::core::result::Result::Err(thrown) => ::core::result::Result::Err(thrown) }))); ::core::result::Result::Ok(promise) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37643,6 +37662,7 @@ fn __tsr_js_to_15(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_15(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37655,6 +37675,7 @@ fn __tsr_js_to_16(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_16(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37662,11 +37683,13 @@ fn __tsr_js_from_16(value: self::__tsr_js::Value) -> ::core::result::Result<self
 static __TSR_JS_TY_17: self::__tsr_js::Ty = self::__tsr_js::Ty::Nullish(&__TSR_JS_TY_0);
 
 #[allow(dead_code, clippy::redundant_closure)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_to_17(value: &::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>) -> self::__tsr_js::Value {
     match value { ::core::option::Option::Some(::core::option::Option::Some(value)) => __tsr_js_to_0(value), ::core::option::Option::Some(::core::option::Option::None) => self::__tsr_js::Value::Null, ::core::option::Option::None => self::__tsr_js::Value::Undefined }
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_17(value: self::__tsr_js::Value) -> ::core::result::Result<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Undefined | self::__tsr_js::Value::Absent => ::core::result::Result::Ok(::core::option::Option::None), self::__tsr_js::Value::Null => ::core::result::Result::Ok(::core::option::Option::Some(::core::option::Option::None)), value => __tsr_js_from_0(value).map(|value| ::core::option::Option::Some(::core::option::Option::Some(value))) }
 }
@@ -37679,6 +37702,7 @@ fn __tsr_js_to_18(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_18(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37691,6 +37715,7 @@ fn __tsr_js_to_19(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_19(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37703,6 +37728,7 @@ fn __tsr_js_to_20(value: &self::__tsr_js::Object) -> self::__tsr_js::Value {
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_20(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_js::Object, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Object(value) => ::core::result::Result::Ok(value), _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37715,6 +37741,7 @@ fn __tsr_js_to_21(value: &Record) -> self::__tsr_js::Value {
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching)]
 fn __tsr_js_from_21(value: self::__tsr_js::Value) -> ::core::result::Result<Record, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Record(items) => { let mut items = items.into_iter(); let v0 = items.next().map_or(self::__tsr_js::Value::Absent, |(_, value)| value); let v1 = items.next().map_or(self::__tsr_js::Value::Absent, |(_, value)| value); ::core::result::Result::Ok(Record { type_: __tsr_js_from_0(v0)?, compression: __tsr_js_from_0(v1)? }) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37722,6 +37749,7 @@ fn __tsr_js_from_21(value: self::__tsr_js::Value) -> ::core::result::Result<Reco
 static __TSR_JS_TY_22: self::__tsr_js::Ty = self::__tsr_js::Ty::Promise(&__TSR_JS_TY_6, false);
 
 #[allow(dead_code, clippy::redundant_closure)]
+#[allow(clippy::redundant_closure_call)]
 fn __tsr_js_to_22(value: &self::__tsr_async::Promise<::std::vec::Vec<u8>>) -> self::__tsr_js::Value {
     let id = self::__tsr_js::promise_id();
     value.observe(move |outcome| self::__tsr_js::resolve(id, outcome.map(|value| { let _ = &value; __tsr_js_to_6(&value) })));
@@ -37729,6 +37757,7 @@ fn __tsr_js_to_22(value: &self::__tsr_async::Promise<::std::vec::Vec<u8>>) -> se
 }
 
 #[allow(dead_code, unused_mut)]
+#[allow(unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, clippy::redundant_closure, clippy::redundant_closure_call)]
 fn __tsr_js_from_22(value: self::__tsr_js::Value) -> ::core::result::Result<self::__tsr_async::Promise<::std::vec::Vec<u8>>, self::__tsr_js::Thrown> {
     match value { self::__tsr_js::Value::Promise(id) => { let (promise, resolver) = self::__tsr_async::Promise::with_resolvers(); self::__tsr_js::on_settle(id, ::std::boxed::Box::new(move |outcome| resolver.settle_inline(match outcome { ::core::result::Result::Ok(value) => __tsr_js_from_6(value), ::core::result::Result::Err(thrown) => ::core::result::Result::Err(thrown) }))); ::core::result::Result::Ok(promise) } _ => ::core::result::Result::Err(self::__tsr_js::unexpected()) }
 }
@@ -37745,6 +37774,7 @@ fn __tsr_js_fc_23(values: ::std::vec::Vec<self::__tsr_js::Value>, function: &sel
 }
 
 #[allow(dead_code)]
+#[allow(clippy::redundant_closure, clippy::redundant_closure_call)]
 fn __tsr_js_to_23(value: &self::__TsrFn17) -> self::__tsr_js::Value {
     let function = value.clone();
     self::__tsr_js::Value::Function(self::__tsr_js::register(::std::sync::Arc::new(move |values| __tsr_js_fc_23(values, &function))), &__TSR_JS_TY_23)

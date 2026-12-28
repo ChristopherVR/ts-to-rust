@@ -10,7 +10,7 @@ pub struct View {
     pub max_iterations: f64,
 }
 
-#[allow(unused_assignments, unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::manual_swap)]
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::manual_range_contains, clippy::while_immutable_condition)]
 pub fn escape_time(cx: f64, cy: f64, max_iterations: f64) -> f64 {
     let mut x: f64 = 0_f64;
     let mut y: f64 = 0_f64;
@@ -25,6 +25,7 @@ pub fn escape_time(cx: f64, cy: f64, max_iterations: f64) -> f64 {
 }
 pub use self::escape_time as escapeTime;
 
+#[allow(clippy::manual_midpoint, clippy::manual_div_ceil, clippy::while_immutable_condition)]
 pub fn render_row(view: &View, row: f64) -> ::std::vec::Vec<u8> {
     let mut pixels: ::std::vec::Vec<u8> = self::__tsr_typed_ops::zeroed_or_panic::<u8>(view.width, false);
     let step: f64 = view.span / view.width;
@@ -45,6 +46,7 @@ pub use self::render_row as renderRow;
 const SHADES: &[u16] = &[32, 46, 58, 45, 61, 43, 42, 35, 37, 64];
 
 #[allow(clippy::unnecessary_unwrap)]
+#[allow(clippy::manual_midpoint, clippy::manual_div_ceil, clippy::while_immutable_condition)]
 pub fn ascii_art(view: &View) -> ::std::vec::Vec<::core::primitive::u16> {
     let cells: View = { let __tsr_property4 = view.center_x; { let __tsr_property3 = view.center_y; { let __tsr_property2 = view.span; { let __tsr_property1 = view.width; { let __tsr_property0 = view.max_iterations; View { center_x: __tsr_property4, center_y: __tsr_property3, span: __tsr_property2, width: __tsr_property1, height: view.height * 2_f64, max_iterations: __tsr_property0 } } } } } };
     let mut lines: ::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>> = ::std::vec::Vec::<::std::vec::Vec<::core::primitive::u16>>::new();
