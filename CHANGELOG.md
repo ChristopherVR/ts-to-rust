@@ -5,6 +5,8 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Added `fs.linkSync`/`fs.promises.link`, `fs.symlinkSync`/`fs.promises.symlink`, and
+  `fs.readlinkSync`/`fs.promises.readlink` (`node:fs`, `node:fs/promises`).
 - Added `crypto.pbkdf2Sync` (RFC 2898) and `crypto.hkdfSync` (RFC 5869) key derivation to
   `node:crypto`.
 - Added `fs.cpSync` and `fs.promises.cp` (`{ recursive, force, errorOnExist }`) and

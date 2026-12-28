@@ -2278,10 +2278,11 @@ export function createHost(ctx) {
     const base = promised
       ? { readFile: 'readFile', writeFile: 'writeFile', appendFile: 'appendFile', readdir: 'readdir', mkdir: 'mkdir',
         unlink: 'unlink', rm: 'rm', rename: 'rename', copyFile: 'copyFile', cp: 'cp', stat: 'stat', lstat: 'lstat',
-        realpath: 'realpath', mkdtemp: 'mkdtemp', rmdir: 'rmdir', truncate: 'truncate', access: 'access' }[name]
+        realpath: 'realpath', link: 'link', symlink: 'symlink', readlink: 'readlink', mkdtemp: 'mkdtemp', rmdir: 'rmdir', truncate: 'truncate', access: 'access' }[name]
       : { readFileSync: 'readFile', writeFileSync: 'writeFile', appendFileSync: 'appendFile', existsSync: 'exists',
         readdirSync: 'readdir', mkdirSync: 'mkdir', unlinkSync: 'unlink', rmSync: 'rm', renameSync: 'rename',
         copyFileSync: 'copyFile', cpSync: 'cp', statSync: 'stat', lstatSync: 'lstat', realpathSync: 'realpath',
+        linkSync: 'link', symlinkSync: 'symlink', readlinkSync: 'readlink',
         mkdtempSync: 'mkdtemp', rmdirSync: 'rmdir', truncateSync: 'truncate', accessSync: 'access' }[name];
     if (!base) fail(node, `${name} of ${module} is not supported by the host layer`);
     const op = suffix => `fs.${suffix}${promised ? '' : 'Sync'}`;
@@ -2355,9 +2356,15 @@ export function createHost(ctx) {
       expect([1], 'a path');
       return host(op('unlink'), [path()], promise('void'));
     }
-    if (base === 'rename' || base === 'copyFile') {
+    if (base === 'rename' || base === 'copyFile' || base === 'link') {
       expect([2], 'a source path and a destination path');
       return host(op(base), [path(0), path(1)], promise('void'));
+    }
+    if (base === 'symlink') {
+      expect([2, 3], 'a target, path and optional type');
+      const kind = args[2] && !ctx.isUndefined(args[2]) ? lower(args[2], locals, 'text', 'symlink type')
+        : textLiteral('');
+      return host(op('symlink'), [path(0), path(1), kind], promise('void'));
     }
     if (base === 'cp') {
       expect([2, 3], 'a source path, destination path and optional { recursive, force, errorOnExist }');
@@ -2386,7 +2393,7 @@ export function createHost(ctx) {
       if (strip(flag).kind === K.FalseKeyword) return host(`fs.${base}OptionalSync`, [path()], 'optional<host<stats>>');
       fail(flag, `${name}: throwIfNoEntry must be a boolean literal`);
     }
-    if (base === 'realpath' || base === 'mkdtemp') {
+    if (base === 'realpath' || base === 'mkdtemp' || base === 'readlink') {
       expect([1], 'a path');
       return host(op(base), [path()], promise('text'));
     }

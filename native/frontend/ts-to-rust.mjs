@@ -13921,6 +13921,9 @@ function createHost(ctx) {
       stat: "stat",
       lstat: "lstat",
       realpath: "realpath",
+      link: "link",
+      symlink: "symlink",
+      readlink: "readlink",
       mkdtemp: "mkdtemp",
       rmdir: "rmdir",
       truncate: "truncate",
@@ -13940,6 +13943,9 @@ function createHost(ctx) {
       statSync: "stat",
       lstatSync: "lstat",
       realpathSync: "realpath",
+      linkSync: "link",
+      symlinkSync: "symlink",
+      readlinkSync: "readlink",
       mkdtempSync: "mkdtemp",
       rmdirSync: "rmdir",
       truncateSync: "truncate",
@@ -14013,9 +14019,14 @@ function createHost(ctx) {
       expect([1], "a path");
       return host(op("unlink"), [path()], promise("void"));
     }
-    if (base === "rename" || base === "copyFile") {
+    if (base === "rename" || base === "copyFile" || base === "link") {
       expect([2], "a source path and a destination path");
       return host(op(base), [path(0), path(1)], promise("void"));
+    }
+    if (base === "symlink") {
+      expect([2, 3], "a target, path and optional type");
+      const kind = args[2] && !ctx.isUndefined(args[2]) ? lower(args[2], locals, "text", "symlink type") : textLiteral("");
+      return host(op("symlink"), [path(0), path(1), kind], promise("void"));
     }
     if (base === "cp") {
       expect([2, 3], "a source path, destination path and optional { recursive, force, errorOnExist }");
@@ -14044,7 +14055,7 @@ function createHost(ctx) {
       if (strip22(flag).kind === K11.FalseKeyword) return host(`fs.${base}OptionalSync`, [path()], "optional<host<stats>>");
       fail3(flag, `${name}: throwIfNoEntry must be a boolean literal`);
     }
-    if (base === "realpath" || base === "mkdtemp") {
+    if (base === "realpath" || base === "mkdtemp" || base === "readlink") {
       expect([1], "a path");
       return host(op(base), [path()], promise("text"));
     }

@@ -422,3 +422,49 @@ export function run(): string {
 }
 `);
 });
+
+test('fs link, symlink and readlink (sync and promises) match Node.js', async t => {
+  await matchesNode(t, `
+import { linkSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { link, readlink, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+export async function run(): Promise<string> {
+  const base = mkdtempSync(join(tmpdir(), 'tsr-link-test-'));
+  try {
+    const src = join(base, 'src.txt');
+    const hard1 = join(base, 'hard1.txt');
+    const hard2 = join(base, 'hard2.txt');
+    const sym1 = join(base, 'sym1.txt');
+    const sym2 = join(base, 'sym2.txt');
+    writeFileSync(src, 'hello-links');
+
+    linkSync(src, hard1);
+    await link(src, hard2);
+
+    let symResult = '';
+    try {
+      symlinkSync(src, sym1, 'file');
+      await symlink(src, sym2, 'file');
+      symResult = [
+        readlinkSync(sym1) === src,
+        (await readlink(sym2)) === src,
+        lstatSync(sym1).isSymbolicLink(),
+        readFileSync(sym1, 'utf8'),
+      ].join(':');
+    } catch (e) {
+      symResult = e instanceof Error ? e.name : 'err';
+    }
+
+    return [
+      readFileSync(hard1, 'utf8'),
+      readFileSync(hard2, 'utf8'),
+      symResult,
+    ].join('|');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+`);
+});

@@ -394,6 +394,9 @@ declare module 'node:fs' {
   export function lstatSync(path: string | URL, options?: { throwIfNoEntry?: true }): Stats;
   export function lstatSync(path: string | URL, options: { throwIfNoEntry: false }): Stats | undefined;
   export function realpathSync(path: string | URL): string;
+  export function linkSync(existingPath: string | URL, newPath: string | URL): void;
+  export function symlinkSync(target: string | URL, path: string | URL, type?: 'dir' | 'file' | 'junction'): void;
+  export function readlinkSync(path: string | URL): string;
   export function mkdtempSync(prefix: string): string;
   export function rmdirSync(path: string | URL): void;
   export function truncateSync(path: string | URL, len?: number): void;
@@ -518,6 +521,9 @@ declare module 'node:fs/promises' {
   export function stat(path: string | URL): Promise<import('node:fs').Stats>;
   export function lstat(path: string | URL): Promise<import('node:fs').Stats>;
   export function realpath(path: string | URL): Promise<string>;
+  export function link(existingPath: string | URL, newPath: string | URL): Promise<void>;
+  export function symlink(target: string | URL, path: string | URL, type?: 'dir' | 'file' | 'junction'): Promise<void>;
+  export function readlink(path: string | URL): Promise<string>;
   export function mkdtemp(prefix: string): Promise<string>;
   export function rmdir(path: string | URL): Promise<void>;
   export function truncate(path: string | URL, len?: number): Promise<void>;

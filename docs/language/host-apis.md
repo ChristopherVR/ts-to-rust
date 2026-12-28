@@ -294,6 +294,9 @@ Named imports of these functions (also from `fs` and `fs/promises`):
 | `cpSync(src, dest, options?)`, `cp(src, dest, options?)` | Copies a file or directory, with `{ recursive?, force?, errorOnExist? }`. |
 | `statSync(path, options?)`, `stat(path)`, `lstatSync(path, options?)`, `lstat(path)` | Returns `Stats` (`isFile()`, `isDirectory()`, `isSymbolicLink()`, `size`, `mtimeMs`, `atimeMs`, `ctimeMs`, `birthtimeMs`, `mtime`, `atime`, `ctime`, `birthtime`). `statSync` and `lstatSync` accept `{ throwIfNoEntry?: boolean }`, returning `undefined` when `throwIfNoEntry: false` and the entry does not exist. |
 | `realpathSync(path)`, `realpath(path)` | Resolves canonical path. |
+| `linkSync(existingPath, newPath)`, `link(existingPath, newPath)` | Creates a hard link. |
+| `symlinkSync(target, path, type?)`, `symlink(target, path, type?)` | Creates a symbolic link (`type`: `'file'`, `'dir'`, or `'junction'`). |
+| `readlinkSync(path)`, `readlink(path)` | Reads the target path of a symbolic link. |
 | `mkdtempSync(prefix)`, `mkdtemp(prefix)` | Creates a unique temporary directory with 6 random characters appended. |
 | `rmdirSync(path)`, `rmdir(path)` | Removes an empty directory. |
 | `truncateSync(path, len?)`, `truncate(path, len?)` | Truncates a file to `len` bytes (default 0). |

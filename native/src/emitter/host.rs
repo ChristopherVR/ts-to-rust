@@ -3635,6 +3635,33 @@ const OPS: &[Op] = &[
         true
     ),
     op!(
+        "fs.linkSync",
+        FS,
+        "link",
+        None,
+        [Text, Text],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "fs.symlinkSync",
+        FS,
+        "symlink",
+        None,
+        [Text, Text, Text],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "fs.readlinkSync",
+        FS,
+        "readlink",
+        None,
+        [Text],
+        Returns::Type(text),
+        true
+    ),
+    op!(
         "fs.mkdtempSync",
         FS,
         "mkdtemp",
@@ -3944,6 +3971,33 @@ const OPS: &[Op] = &[
         "fs.realpath",
         FS,
         "realpath_async",
+        Some("host_fs_promises"),
+        [Text],
+        Returns::Type(promised_text),
+        false
+    ),
+    op!(
+        "fs.link",
+        FS,
+        "link_async",
+        Some("host_fs_promises"),
+        [Text, Text],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
+        "fs.symlink",
+        FS,
+        "symlink_async",
+        Some("host_fs_promises"),
+        [Text, Text, Text],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
+        "fs.readlink",
+        FS,
+        "readlink_async",
         Some("host_fs_promises"),
         [Text],
         Returns::Type(promised_text),

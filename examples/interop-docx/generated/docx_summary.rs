@@ -38311,9 +38311,10 @@ pub mod __tsr_host_fs {
     // file system, and a call there stops the instance with a panic that says so.
     #[cfg(target_arch = "wasm32")]
     use self::node::{
-        access_entry, append, copy_entry, cp_entry, exists_at, list, list_dirents, list_recursive,
-        make, mkdtemp_entry, read, realpath_entry, remove_entry, remove_file, rename_entry,
-        rmdir_entry, stat_entry, stat_entry_optional, truncate_entry, write,
+        access_entry, append, copy_entry, cp_entry, exists_at, link_entry, list, list_dirents,
+        list_recursive, make, mkdtemp_entry, read, readlink_entry, realpath_entry, remove_entry,
+        remove_file, rename_entry, rmdir_entry, stat_entry, stat_entry_optional, symlink_entry,
+        truncate_entry, write,
     };
 
     #[cfg(target_arch = "wasm32")]
@@ -38545,6 +38546,22 @@ pub mod __tsr_host_fs {
             call("realpathSync", &[text(path)]).map(string)
         }
 
+        pub(super) fn link_entry(existing: &str, new_path: &str) -> Result<(), Error> {
+            call("linkSync", &[text(existing), text(new_path)]).map(drop)
+        }
+
+        pub(super) fn symlink_entry(target: &str, path: &str, kind: &str) -> Result<(), Error> {
+            if kind.is_empty() {
+                call("symlinkSync", &[text(target), text(path)]).map(drop)
+            } else {
+                call("symlinkSync", &[text(target), text(path), text(kind)]).map(drop)
+            }
+        }
+
+        pub(super) fn readlink_entry(path: &str) -> Result<Vec<u16>, Error> {
+            call("readlinkSync", &[text(path)]).map(string)
+        }
+
         pub(super) fn mkdtemp_entry(prefix: &str) -> Result<Vec<u16>, Error> {
             call("mkdtempSync", &[text(prefix)]).map(string)
         }
@@ -38675,6 +38692,48 @@ pub mod __tsr_host_fs {
         ::std::fs::copy(src, dest)
             .map(|_| ())
             .map_err(|error| system_failure(code(&error), "copyfile", Some(src), Some(dest)))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn link_entry(existing: &str, new_path: &str) -> Result<(), Error> {
+        ::std::fs::hard_link(existing, new_path)
+            .map_err(|error| system_failure(code(&error), "link", Some(existing), Some(new_path)))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn symlink_entry(target: &str, path: &str, kind: &str) -> Result<(), Error> {
+        #[cfg(unix)]
+        let res = {
+            let _ = kind;
+            ::std::os::unix::fs::symlink(target, path)
+        };
+        #[cfg(windows)]
+        let res = {
+            let is_dir = match kind {
+                "dir" | "junction" => true,
+                "file" => false,
+                _ => ::std::fs::metadata(target).is_ok_and(|m| m.is_dir()),
+            };
+            if is_dir {
+                ::std::os::windows::fs::symlink_dir(target, path)
+            } else {
+                ::std::os::windows::fs::symlink_file(target, path)
+            }
+        };
+        res.map_err(|error| system_failure(code(&error), "symlink", Some(target), Some(path)))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn readlink_entry(path: &str) -> Result<Vec<u16>, Error> {
+        let target =
+            ::std::fs::read_link(path).map_err(|error| io_failure(&error, "readlink", path))?;
+        let s = target.to_string_lossy();
+        let trimmed = if cfg!(windows) {
+            s.strip_prefix(r"\\?\").unwrap_or(&s)
+        } else {
+            &s
+        };
+        Ok(units(trimmed))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -38922,6 +38981,21 @@ pub mod __tsr_host_fs {
     /// `realpathSync(path)`.
     pub fn realpath(path: &[u16]) -> Result<Vec<u16>, Error> {
         realpath_entry(&path_of(path))
+    }
+
+    /// `linkSync(existingPath, newPath)`.
+    pub fn link(existing: &[u16], new_path: &[u16]) -> Result<(), Error> {
+        link_entry(&path_of(existing), &path_of(new_path))
+    }
+
+    /// `symlinkSync(target, path, type?)`.
+    pub fn symlink(target: &[u16], path: &[u16], kind: &[u16]) -> Result<(), Error> {
+        symlink_entry(&path_of(target), &path_of(path), &path_of(kind))
+    }
+
+    /// `readlinkSync(path)`.
+    pub fn readlink(path: &[u16]) -> Result<Vec<u16>, Error> {
+        readlink_entry(&path_of(path))
     }
 
     /// `mkdtempSync(prefix)`.
