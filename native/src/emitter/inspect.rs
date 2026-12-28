@@ -627,7 +627,9 @@ impl Emitter<'_> {
                         Some((item.field.as_str(), ir)),
                         item.rank.as_deref().map(|rank| (rank, rank)),
                         item.presence.as_deref().map(|bit| (bit, bit)),
-                        item.when.as_ref().map(|(tag, _)| (tag.as_str(), tag.as_str())),
+                        item.when
+                            .as_ref()
+                            .map(|(tag, _)| (tag.as_str(), tag.as_str())),
                     ];
                     for (name, member) in names.into_iter().flatten() {
                         if fields.iter().any(|(known, _, _)| known == name) {
@@ -685,7 +687,8 @@ impl Emitter<'_> {
             };
             let view = Self::inspect_view(*field_ty);
             if let Some((tag_field, expected)) = &item.when {
-                let Some((_, tag_rust, tag_ty)) = fields.iter().find(|(name, _, _)| name == tag_field)
+                let Some((_, tag_rust, tag_ty)) =
+                    fields.iter().find(|(name, _, _)| name == tag_field)
                 else {
                     return invalid(format!("missing tag field {tag_field}"));
                 };

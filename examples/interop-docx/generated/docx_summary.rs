@@ -40933,6 +40933,13 @@ pub mod __tsr_dyn {
         match property {
             Property::Text(text) => Value::Text(text.clone()),
             Property::Number(number) => Value::Number(*number),
+            Property::Bool(value) => Value::Bool(*value),
+            Property::Null => Value::Null,
+            Property::Undefined => Value::Undefined,
+            Property::BigInt(digits) => Value::Reason(Arc::new(super::__tsr_error::Error::primitive(
+                super::__tsr_error::Primitive::BigInt,
+                digits.clone(),
+            ))),
             Property::Object(entries) => {
                 Value::object(entries.iter().map(|(key, value)| (units(key), reason_property(value))).collect())
             }
@@ -42304,6 +42311,41 @@ pub mod __tsr_dyn {
             Value::slots(items)
         }
 
+        /// `array.flat(depth?)`: recursively flattens nested arrays up to `depth` (default 1),
+        /// skipping holes.
+        pub fn flat(&self, depth: &Value) -> Result<Value, Thrown> {
+            let limit = match depth {
+                Value::Undefined => 1usize,
+                _ => {
+                    let n = depth.to_number()?;
+                    if n.is_nan() || n <= 0.0 {
+                        0
+                    } else if n.is_infinite() {
+                        usize::MAX
+                    } else {
+                        n.trunc().min(usize::MAX as f64) as usize
+                    }
+                }
+            };
+            fn flatten(items: &[Option<Value>], depth: usize, out: &mut Vec<Value>) {
+                for slot in items {
+                    let Some(item) = slot else { continue };
+                    if depth > 0
+                        && let Value::Array(nested) = item
+                    {
+                        let nested_items = read(&nested.slots).clone();
+                        flatten(&nested_items, depth - 1, out);
+                    } else {
+                        out.push(item.clone());
+                    }
+                }
+            }
+            let items = read(self.elements()).clone();
+            let mut out = Vec::new();
+            flatten(&items, limit, &mut out);
+            Ok(Value::array(out))
+        }
+
         /// The element at `index` of an array a `for...of` loop walks, or `None` past its
         /// current end (the loop reads the length again before every step, as JavaScript does;
         /// a hole is `undefined`).
@@ -43257,6 +43299,10 @@ pub mod __tsr_error {
     pub enum Property {
         Text(::std::vec::Vec<u16>),
         Number(f64),
+        Bool(bool),
+        Null,
+        Undefined,
+        BigInt(::std::vec::Vec<u16>),
         Object(::std::vec::Vec<(&'static str, Property)>),
     }
 
@@ -43566,6 +43612,31 @@ pub mod __tsr_error {
             properties: ::std::vec::Vec<(&'static str, Property)>,
         ) -> Self {
             Self::object(name.encode_utf16().collect(), message, NodeCode { code: code.into(), tagged, properties })
+        }
+
+        /// Node.js's `util.callbackify` rejection wrapper: wraps a falsy primitive rejection in an
+        /// `Error` with `code: 'ERR_FALSY_VALUE_REJECTION'` and `reason: <the falsy value>`.
+        pub fn callbackify_reason(reason: Self) -> Self {
+            let falsy = match reason.reason() {
+                ::core::option::Option::Some(Primitive::Undefined) => ::core::option::Option::Some(Property::Undefined),
+                ::core::option::Option::Some(Primitive::Null) => ::core::option::Option::Some(Property::Null),
+                ::core::option::Option::Some(Primitive::Boolean(false)) => ::core::option::Option::Some(Property::Bool(false)),
+                ::core::option::Option::Some(Primitive::Number(n)) if *n == 0.0 || n.is_nan() => ::core::option::Option::Some(Property::Number(*n)),
+                ::core::option::Option::Some(Primitive::String) if reason.message.is_empty() => ::core::option::Option::Some(Property::Text(::std::vec::Vec::new())),
+                ::core::option::Option::Some(Primitive::BigInt) if reason.message.as_slice() == [b'0' as u16] => ::core::option::Option::Some(Property::BigInt(reason.message.clone())),
+                _ => ::core::option::Option::None,
+            };
+            let ::core::option::Option::Some(prop) = falsy else { return reason; };
+            Self::system(
+                "Error",
+                "Promise was rejected with falsy value".encode_utf16().collect(),
+                "ERR_FALSY_VALUE_REJECTION",
+                true,
+                ::std::vec![
+                    ("code", Property::Text("ERR_FALSY_VALUE_REJECTION".encode_utf16().collect())),
+                    ("reason", prop),
+                ],
+            )
         }
 
         /// The own enumerable properties of one of Node.js's errors (`code`, `errno`, ...).

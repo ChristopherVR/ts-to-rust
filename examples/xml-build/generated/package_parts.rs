@@ -4203,6 +4203,10 @@ pub mod __tsr_error {
     pub enum Property {
         Text(::std::vec::Vec<u16>),
         Number(f64),
+        Bool(bool),
+        Null,
+        Undefined,
+        BigInt(::std::vec::Vec<u16>),
         Object(::std::vec::Vec<(&'static str, Property)>),
     }
 
@@ -4512,6 +4516,31 @@ pub mod __tsr_error {
             properties: ::std::vec::Vec<(&'static str, Property)>,
         ) -> Self {
             Self::object(name.encode_utf16().collect(), message, NodeCode { code: code.into(), tagged, properties })
+        }
+
+        /// Node.js's `util.callbackify` rejection wrapper: wraps a falsy primitive rejection in an
+        /// `Error` with `code: 'ERR_FALSY_VALUE_REJECTION'` and `reason: <the falsy value>`.
+        pub fn callbackify_reason(reason: Self) -> Self {
+            let falsy = match reason.reason() {
+                ::core::option::Option::Some(Primitive::Undefined) => ::core::option::Option::Some(Property::Undefined),
+                ::core::option::Option::Some(Primitive::Null) => ::core::option::Option::Some(Property::Null),
+                ::core::option::Option::Some(Primitive::Boolean(false)) => ::core::option::Option::Some(Property::Bool(false)),
+                ::core::option::Option::Some(Primitive::Number(n)) if *n == 0.0 || n.is_nan() => ::core::option::Option::Some(Property::Number(*n)),
+                ::core::option::Option::Some(Primitive::String) if reason.message.is_empty() => ::core::option::Option::Some(Property::Text(::std::vec::Vec::new())),
+                ::core::option::Option::Some(Primitive::BigInt) if reason.message.as_slice() == [b'0' as u16] => ::core::option::Option::Some(Property::BigInt(reason.message.clone())),
+                _ => ::core::option::Option::None,
+            };
+            let ::core::option::Option::Some(prop) = falsy else { return reason; };
+            Self::system(
+                "Error",
+                "Promise was rejected with falsy value".encode_utf16().collect(),
+                "ERR_FALSY_VALUE_REJECTION",
+                true,
+                ::std::vec![
+                    ("code", Property::Text("ERR_FALSY_VALUE_REJECTION".encode_utf16().collect())),
+                    ("reason", prop),
+                ],
+            )
         }
 
         /// The own enumerable properties of one of Node.js's errors (`code`, `errno`, ...).
