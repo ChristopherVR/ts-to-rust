@@ -47,9 +47,13 @@ const fresh = (file, name) => {
 const read = (checker, node) => ts.isShorthandPropertyAssignment(node.parent)
   ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
 
-// A `const` of a function that closures made before it has its value mention.
+// A `const` of a function that closures made before it has its value mention (including mutually
+// recursive `const` arrow functions).
 function lateLocals(node, list, { checker, catches }) {
-  if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name) || !node.initializer || isFunctionValue(strip(node.initializer))) return;
+  if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name) || !node.initializer) return;
+  const init = strip(node.initializer);
+  const fnInit = isFunctionValue(init);
+  if (fnInit && init.typeParameters?.length) return;
   const statement = node.parent.parent;
   if (!ts.isVariableStatement(statement) || !(node.parent.flags & ts.NodeFlags.Const) || node.parent.declarations.length !== 1
       || !ts.isBlock(statement.parent)) return;
@@ -57,8 +61,9 @@ function lateLocals(node, list, { checker, catches }) {
   const symbol = checker.getSymbolAtLocation(node.name);
   const early = [];
   let broken = false;
+  const limit = fnInit ? node.pos : node.end;
   (function visit(at, inside) {
-    if (at.pos >= node.end) return;
+    if (at.pos >= limit) return;
     if (ts.isIdentifier(at) && at !== node.name && at.text === node.name.text && read(checker, at) === symbol) {
       // (Read by the code that runs before the declaration, or only named for its type.)
       if (!inside || ts.isTypeQueryNode(at.parent) || ts.isExportSpecifier(at.parent)) broken = true;

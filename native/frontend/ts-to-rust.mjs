@@ -43294,6 +43294,7 @@ function rewriteNamespaces(program, entry, host, errorsOf, fail3, names2 = /* @_
   const edits = new Map(files.map((file) => [file, []]));
   const replace = (file, start, end, text2) => edits.get(file).push({ start, end, text: text2 });
   const renamed = /* @__PURE__ */ new Map();
+  const exportedByDecl = /* @__PURE__ */ new Set();
   const namespaces = /* @__PURE__ */ new Map();
   const nameNode = (node) => node.name && typescript_default.isIdentifier(node.name) ? node.name : void 0;
   function declare(declaration, path, exported2) {
@@ -43330,6 +43331,7 @@ function rewriteNamespaces(program, entry, host, errorsOf, fail3, names2 = /* @_
         next2 ??= unused([...own, name.text].join("_"));
         renamed.set(statement, next2);
         if (visible) members.push({ name: name.text, declaration: statement });
+        if (exported2 && visible) exportedByDecl.add(`${file.fileName}\0${next2}`);
         continue;
       }
       let declared3 = [];
@@ -43353,6 +43355,7 @@ function rewriteNamespaces(program, entry, host, errorsOf, fail3, names2 = /* @_
         const assigned6 = typescript_default.isVariableDeclaration(item) && has2(item.parent.parent, K30.ExportKeyword);
         names2.set(`${item.getSourceFile().fileName}\0${next2}`, assigned6 ? "" : name.text);
         if (visible) members.push({ name: name.text, declaration: item });
+        if (exported2 && visible) exportedByDecl.add(`${file.fileName}\0${next2}`);
       }
     }
   }
@@ -43425,7 +43428,7 @@ function rewriteNamespaces(program, entry, host, errorsOf, fail3, names2 = /* @_
         }
       }
       if (typescript_default.isExportAssignment(node) && namespaceAt(resolved2(checker.getSymbolAtLocation(node.expression)))) {
-        fail3(node, "exporting a namespace as the default is unsupported");
+        return;
       }
       const access = typescript_default.isPropertyAccessExpression(node) ? { object: node.expression, name: node.name } : typescript_default.isQualifiedName(node) ? { object: node.left, name: node.right } : void 0;
       if (access) {
@@ -43497,12 +43500,74 @@ function rewriteNamespaces(program, entry, host, errorsOf, fail3, names2 = /* @_
   };
   for (const file of files) {
     const imported = /* @__PURE__ */ new Set();
-    const passedOn2 = new Set(file.statements.flatMap((statement) => typescript_default.isExportDeclaration(statement) && !statement.moduleSpecifier && statement.exportClause && typescript_default.isNamedExports(statement.exportClause) ? statement.exportClause.elements.map((element) => checker.getExportSpecifierLocalTargetSymbol(element)) : []));
-    for (const statement of file.statements) {
-      const clause = typescript_default.isImportDeclaration(statement) ? statement.importClause?.namedBindings : typescript_default.isExportDeclaration(statement) ? statement.exportClause : void 0;
-      if (typescript_default.isImportDeclaration(statement) && statement.importClause?.name && namespaceAt(resolved2(checker.getSymbolAtLocation(statement.importClause.name)))) {
-        fail3(statement, "a default import of a namespace is unsupported");
+    const passedOn2 = new Set(file.statements.flatMap((statement) => {
+      if (typescript_default.isExportDeclaration(statement) && !statement.moduleSpecifier && statement.exportClause && typescript_default.isNamedExports(statement.exportClause)) {
+        return statement.exportClause.elements.map((element) => checker.getExportSpecifierLocalTargetSymbol(element));
       }
+      if (typescript_default.isExportAssignment(statement) && !statement.isExportEquals && typescript_default.isIdentifier(statement.expression)) {
+        return [checker.getSymbolAtLocation(statement.expression)];
+      }
+      return [];
+    }));
+    const exportedHere = /* @__PURE__ */ new Set();
+    for (const statement of file.statements) {
+      if (typescript_default.isExportAssignment(statement) && !statement.isExportEquals) {
+        const symbol = namespaceAt(resolved2(checker.getSymbolAtLocation(statement.expression)));
+        if (!symbol) continue;
+        const needed = all(symbol).filter((name) => !exportedByDecl.has(`${file.fileName}\0${name}`) && !exportedHere.has(name));
+        for (const name of needed) exportedHere.add(name);
+        const listText = needed.length ? `export { ${needed.join(", ")} };` : ";";
+        if (symbol.declarations.every(typescript_default.isModuleDeclaration)) {
+          replace(file, statement.getStart(file), statement.end, listText);
+        } else if (needed.length) {
+          replace(file, statement.end, statement.end, ` ${listText}`);
+        }
+        continue;
+      }
+      if (typescript_default.isImportDeclaration(statement) && statement.importClause?.name) {
+        const defaultName = statement.importClause.name;
+        const defaultSymbol = namespaceAt(resolved2(checker.getSymbolAtLocation(defaultName)));
+        if (defaultSymbol) {
+          const local = checker.getSymbolAtLocation(defaultName);
+          const names3 = passedOn2.has(local) ? all(defaultSymbol) : [...readThrough.get(local) ?? []];
+          const elements2 = [];
+          const existing = statement.importClause.namedBindings;
+          if (existing && typescript_default.isNamedImports(existing)) {
+            for (const element of existing.elements) {
+              const symbol = resolved2(checker.getSymbolAtLocation(element.name));
+              const next2 = memberName3(symbol);
+              if (next2 && !namespaceAt(symbol)) fail3(element, "importing a namespace member by another name is unsupported");
+              if (!namespaceAt(symbol)) {
+                elements2.push(element.getText(file));
+                continue;
+              }
+              if (!symbol.declarations.every(typescript_default.isModuleDeclaration)) elements2.push(element.getText(file));
+              const localNamed = checker.getSymbolAtLocation(element.name);
+              const namedList = passedOn2.has(localNamed) ? all(symbol) : [...readThrough.get(localNamed) ?? []];
+              for (const name of namedList) {
+                if (imported.has(name)) continue;
+                imported.add(name);
+                elements2.push(name);
+              }
+            }
+          }
+          for (const name of names3) {
+            if (imported.has(name)) continue;
+            imported.add(name);
+            elements2.push(name);
+          }
+          const pure = defaultSymbol.declarations.every(typescript_default.isModuleDeclaration);
+          const namedText = elements2.length ? `{ ${[...new Set(elements2)].join(", ")} }` : "";
+          if (pure) {
+            if (namedText) replace(file, statement.importClause.getStart(file), statement.importClause.end, namedText);
+            else replace(file, statement.getStart(file), statement.end, ";");
+          } else if (namedText) {
+            replace(file, statement.importClause.getStart(file), statement.importClause.end, `${defaultName.text}, ${namedText}`);
+          }
+          continue;
+        }
+      }
+      const clause = typescript_default.isImportDeclaration(statement) ? statement.importClause?.namedBindings : typescript_default.isExportDeclaration(statement) ? statement.exportClause : void 0;
       if (!clause || !(typescript_default.isNamedImports(clause) || typescript_default.isNamedExports(clause))) continue;
       const elements = [];
       let changed2 = false;
@@ -43516,20 +43581,23 @@ function rewriteNamespaces(program, entry, host, errorsOf, fail3, names2 = /* @_
         }
         changed2 = true;
         if (!symbol.declarations.every(typescript_default.isModuleDeclaration)) elements.push(element.getText(file));
-        else if ((element.propertyName ?? element.name).text !== element.name.text) {
-          if (typescript_default.isExportSpecifier(element)) fail3(element, "exporting a namespace under another name is unsupported");
-        }
         const local = typescript_default.isImportSpecifier(element) && checker.getSymbolAtLocation(element.name);
         const names3 = local && !passedOn2.has(local) ? [...readThrough.get(local) ?? []] : all(symbol);
         for (const name of names3) {
           if (typescript_default.isImportSpecifier(element)) {
             if (imported.has(name)) continue;
             imported.add(name);
+          } else if (typescript_default.isExportSpecifier(element) && !statement.moduleSpecifier) {
+            if (exportedByDecl.has(`${file.fileName}\0${name}`) || exportedHere.has(name)) continue;
+            exportedHere.add(name);
           }
           elements.push(name);
         }
       }
-      if (changed2) replace(file, clause.getStart(file), clause.end, `{ ${[...new Set(elements)].join(", ")} }`);
+      if (changed2) {
+        if (elements.length) replace(file, clause.getStart(file), clause.end, `{ ${[...new Set(elements)].join(", ")} }`);
+        else replace(file, statement.getStart(file), statement.end, ";");
+      }
     }
   }
   checkOrder(checker, files, namespaces, renamed, fail3, keyReads);
@@ -53330,7 +53398,7 @@ var outermost4 = (node) => {
   while (typescript_default.isParenthesizedExpression(node.parent)) node = node.parent;
   return node;
 };
-var FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, clockValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests];
+var FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests];
 function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
   for (const form of forms) {
@@ -53466,6 +53534,28 @@ function clockValues(node, list, { checker, isLibrary }) {
   if (!given || !checker.getSymbolAtLocation(node.expression)?.declarations?.some((declaration) => isLibrary(declaration.getSourceFile()))) return;
   list.push({ start: at.getStart(), end: at.end, text: `(() => ${node.getText()}())` });
 }
+var BUILTIN_FUNCTIONS = /* @__PURE__ */ new Set(["String", "Number", "Boolean", "parseInt", "parseFloat", "isNaN", "isFinite"]);
+function builtinFunctionValues(node, list, { checker, isLibrary }) {
+  if (!typescript_default.isIdentifier(node) || !BUILTIN_FUNCTIONS.has(node.text)) return;
+  const at = outermost4(node), parent = at.parent;
+  const given = (typescript_default.isParameter(parent) || typescript_default.isVariableDeclaration(parent) || typescript_default.isPropertyAssignment(parent) || typescript_default.isPropertyDeclaration(parent)) && parent.initializer === at || (typescript_default.isCallExpression(parent) || typescript_default.isNewExpression(parent)) && Boolean(parent.arguments?.includes(at)) || typescript_default.isArrayLiteralExpression(parent) || typescript_default.isReturnStatement(parent) && parent.expression === at || typescript_default.isBinaryExpression(parent) && parent.right === at && [K49.QuestionQuestionToken, K49.BarBarToken, K49.EqualsToken].includes(parent.operatorToken.kind);
+  if (!given || typescript_default.isTypeNode(parent) || typescript_default.isPropertyAccessExpression(parent) && parent.name === at) return;
+  const symbol = checker.getSymbolAtLocation(node);
+  if (!symbol?.declarations?.length || !symbol.declarations.every((declaration) => isLibrary(declaration.getSourceFile()))) return;
+  const contextual = checker.getContextualType(at);
+  const signatures = contextual?.getCallSignatures();
+  if (!signatures || signatures.length !== 1) return;
+  const params = signatures[0].getParameters();
+  const arity = node.text === "parseInt" ? Math.min(params.length, 2) : Math.min(params.length, 1);
+  const firstType = params[0] && checker.getTypeOfSymbolAtLocation(params[0], at);
+  const needsString = (node.text === "parseInt" || node.text === "parseFloat") && Boolean(firstType && firstType.flags & (typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown));
+  const firstArg = needsString ? "String(__tsr_v)" : "__tsr_v";
+  const secondType = params[1] && checker.getTypeOfSymbolAtLocation(params[1], at);
+  const needsNumber = node.text === "parseInt" && Boolean(secondType && secondType.flags & (typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown));
+  const secondArg = needsNumber ? "(__tsr_r === undefined ? undefined : Number(__tsr_r))" : "__tsr_r";
+  const wrapped2 = arity === 0 ? `(() => ${node.text}())` : arity === 1 ? `((__tsr_v) => ${node.text}(${firstArg}))` : `((__tsr_v, __tsr_r) => ${node.text}(${firstArg}, ${secondArg}))`;
+  list.push({ start: at.getStart(), end: at.end, text: wrapped2 });
+}
 function openShapes(node, list) {
   if (!typescript_default.isInterfaceDeclaration(node) && !typescript_default.isTypeLiteralNode(node)) return;
   const [index, ...others] = node.members.filter(typescript_default.isIndexSignatureDeclaration);
@@ -53564,40 +53654,85 @@ function dictionaryMembers(file, list, { checker }) {
   })(file);
   if (known && typed) list.push(...edits);
 }
-function restParts(node, checker) {
-  const statement = node.parent.parent;
-  if (!typescript_default.isVariableStatement(statement) || statement.modifiers?.length || node.parent.declarations.length !== 1 || !(typescript_default.isBlock(statement.parent) || typescript_default.isSourceFile(statement.parent) || typescript_default.isCaseOrDefaultClause(statement.parent))) return void 0;
-  const type = checker.getNonNullableType(checker.getTypeAtLocation(node.initializer));
+function dictPatternParts(pattern, type, sourceName, checker, node) {
   const shapes2 = (type.isUnion() ? type.types : [type]).filter((part) => checker.getPropertiesOfType(part).length || checker.getIndexInfosOfType(part).length);
   const [dictionary, ...others] = new Set(shapes2.map((part) => isDictionary(checker, part) ? part : dictionaryOf(checker, part)));
   if (!dictionary || others.length) return void 0;
   const text2 = printed(checker, dictionary, node);
-  const name = `__tsr_dict${node.getStart()}`;
   const reads2 = [], keys = [];
   let rest = "";
-  for (const element of node.name.elements) {
+  for (const element of pattern.elements) {
     if (!typescript_default.isIdentifier(element.name) || element.initializer || element.propertyName && !typescript_default.isIdentifier(element.propertyName) && !typescript_default.isStringLiteral(element.propertyName)) return void 0;
     if (element.dotDotDotToken) {
-      reads2.push(`${element.name.text}: ${text2} = { ...${name} }`);
+      reads2.push(`${element.name.text}: ${text2} = { ...${sourceName} }`);
       rest = element.name.text;
       continue;
     }
     const key = JSON.stringify((element.propertyName ?? element.name).text);
     const read3 = checker.getTypeAtLocation(element.name);
     const named2 = shapes2.some((part) => checker.getPropertyOfType(part, JSON.parse(key)));
-    reads2.push(`${element.name.text} = ${name}[${key}]${named2 ? ` as ${printed(checker, read3, node)}` : ""}`);
+    reads2.push(`${element.name.text} = ${sourceName}[${key}]${named2 ? ` as ${printed(checker, read3, node)}` : ""}`);
     keys.push(key);
   }
+  const deletes = rest ? keys.map((key) => ` delete ${rest}[${key}];`).join("") : "";
+  return { text: text2, reads: reads2, deletes };
+}
+function restParts(node, checker) {
+  const statement = node.parent.parent;
+  if (!typescript_default.isVariableStatement(statement) || statement.modifiers?.length || node.parent.declarations.length !== 1 || !(typescript_default.isBlock(statement.parent) || typescript_default.isSourceFile(statement.parent) || typescript_default.isCaseOrDefaultClause(statement.parent))) return void 0;
+  const type = checker.getNonNullableType(checker.getTypeAtLocation(node.initializer));
+  const name = `__tsr_dict${node.getStart()}`;
+  const parts2 = dictPatternParts(node.name, type, name, checker, node);
+  if (!parts2) return void 0;
   const list = statement.declarationList;
   const keyword = list.getText().slice(0, node.getStart() - list.getStart());
   return [
-    { start: list.getStart(), end: node.initializer.getStart(), text: `const ${name}: ${text2} = ` },
-    { start: statement.end, end: statement.end, text: `${statement.getText().endsWith(";") ? "" : ";"} ${keyword}${reads2.join(", ")};` + (rest ? keys.map((key) => ` delete ${rest}[${key}];`).join("") : "") }
+    { start: list.getStart(), end: node.initializer.getStart(), text: `const ${name}: ${parts2.text} = ` },
+    { start: statement.end, end: statement.end, text: `${statement.getText().endsWith(";") ? "" : ";"} ${keyword}${parts2.reads.join(", ")};${parts2.deletes}` }
   ];
 }
 function dictionaryRests(node, list, { checker }) {
-  if (!typescript_default.isVariableDeclaration(node) || !typescript_default.isObjectBindingPattern(node.name) || !node.initializer || node.type || !node.name.elements.at(-1)?.dotDotDotToken) return;
-  list.push(...restParts(node, checker) ?? []);
+  if (typescript_default.isVariableDeclaration(node) && typescript_default.isObjectBindingPattern(node.name) && node.initializer && !node.type && node.name.elements.at(-1)?.dotDotDotToken) {
+    list.push(...restParts(node, checker) ?? []);
+    return;
+  }
+  if (typescript_default.isParameter(node) && typescript_default.isObjectBindingPattern(node.name) && !node.initializer && node.name.elements.at(-1)?.dotDotDotToken) {
+    const fn = node.parent;
+    if (!typescript_default.isFunctionLike(fn) || !fn.body) return;
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
+    const name = `__tsr_dict${node.getStart()}`;
+    const parts2 = dictPatternParts(node.name, type, name, checker, node);
+    if (!parts2) return;
+    const setup = `const ${parts2.reads.join(", ")};${parts2.deletes}`;
+    if (typescript_default.isBlock(fn.body)) {
+      list.push(
+        { start: node.name.getStart(), end: node.name.end, text: name },
+        { start: fn.body.getStart() + 1, end: fn.body.getStart() + 1, text: ` ${setup} ` }
+      );
+    } else if (typescript_default.isArrowFunction(fn)) {
+      list.push(
+        { start: node.name.getStart(), end: node.name.end, text: name },
+        { start: fn.body.getStart(), end: fn.body.getStart(), text: `{ ${setup} return (` },
+        { start: fn.body.end, end: fn.body.end, text: "); }" }
+      );
+    }
+    return;
+  }
+  if (typescript_default.isForOfStatement(node) && typescript_default.isVariableDeclarationList(node.initializer) && node.initializer.declarations.length === 1) {
+    const [decl] = node.initializer.declarations;
+    if (!typescript_default.isObjectBindingPattern(decl.name) || !decl.name.elements.at(-1)?.dotDotDotToken) return;
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(decl.name));
+    const name = `__tsr_dict${decl.getStart()}`;
+    const parts2 = dictPatternParts(decl.name, type, name, checker, decl);
+    if (!parts2) return;
+    const keyword = node.initializer.getText().slice(0, decl.getStart() - node.initializer.getStart());
+    const setup = `${keyword}${parts2.reads.join(", ")};${parts2.deletes}`;
+    list.push(
+      { start: decl.name.getStart(), end: decl.name.end, text: name },
+      { start: node.statement.getStart(), end: node.statement.getStart(), text: `{ ${setup} ` },
+      { start: node.statement.end, end: node.statement.end, text: " }" }
+    );
+  }
 }
 
 // src/late-forms.mjs
@@ -53620,15 +53755,19 @@ var fresh = (file, name) => {
 };
 var read = (checker, node) => typescript_default.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
 function lateLocals(node, list, { checker, catches }) {
-  if (!typescript_default.isVariableDeclaration(node) || !typescript_default.isIdentifier(node.name) || !node.initializer || isFunctionValue2(strip8(node.initializer))) return;
+  if (!typescript_default.isVariableDeclaration(node) || !typescript_default.isIdentifier(node.name) || !node.initializer) return;
+  const init = strip8(node.initializer);
+  const fnInit = isFunctionValue2(init);
+  if (fnInit && init.typeParameters?.length) return;
   const statement = node.parent.parent;
   if (!typescript_default.isVariableStatement(statement) || !(node.parent.flags & typescript_default.NodeFlags.Const) || node.parent.declarations.length !== 1 || !typescript_default.isBlock(statement.parent)) return;
   const block = statement.parent, file = node.getSourceFile();
   const symbol = checker.getSymbolAtLocation(node.name);
   const early = [];
   let broken = false;
+  const limit = fnInit ? node.pos : node.end;
   (function visit(at, inside4) {
-    if (at.pos >= node.end) return;
+    if (at.pos >= limit) return;
     if (typescript_default.isIdentifier(at) && at !== node.name && at.text === node.name.text && read(checker, at) === symbol) {
       if (!inside4 || typescript_default.isTypeQueryNode(at.parent) || typescript_default.isExportSpecifier(at.parent)) broken = true;
       early.push(at);

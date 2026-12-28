@@ -183,3 +183,64 @@ const up = (u: U, p: Partial<U>): U => ({ ...u, ...p });
 export function run(): string { const x: X = { z: 9, a: 5, b: 6 }; return JSON.stringify(up({ a: 1, b: 2 }, x)); }`, /property order/u],
   ['flat over tuples', `export function run(): string { const a: [string, number][] = [['a', 1], ['b', 2]]; return String(a.flat().length); }`, /only sometimes arrays/u],
 ]));
+
+test('dictionary rest in parameters and for-of heads matches Node.js', t => programs(t, {
+  dict_rest_param: `
+    function take({ a, ...rest }: Record<string, number>): string {
+      return String(a) + ':' + JSON.stringify(rest);
+    }
+    const arrowExpr = ({ x, ...more }: Record<string, string>): string => String(x) + ':' + Object.keys(more).join(',');
+    export function run(): string {
+      return take({ a: 1, b: 2, c: 3 }) + '|' + take({ b: 4 }) + '|' + arrowExpr({ x: 'hi', y: 'yo', z: 'zz' });
+    }
+  `,
+  dict_rest_for_of: `
+    export function run(): string {
+      const items: Record<string, number>[] = [{ id: 1, a: 10, b: 20 }, { id: 2, c: 30 }];
+      const out: string[] = [];
+      for (const { id, ...rest } of items) {
+        out.push(String(id) + ':' + JSON.stringify(rest));
+      }
+      return out.join('|');
+    }
+  `,
+}));
+
+test('mutually recursive const arrow functions match Node.js', t => programs(t, {
+  mutual_arrows_local: `
+    export function run(): string {
+      const isEven = (n: number): boolean => n === 0 ? true : isOdd(n - 1);
+      const isOdd = (n: number): boolean => n === 0 ? false : isEven(n - 1);
+      return [0, 1, 2, 5, 6].map(n => \`\${n}:\${isEven(n)},\${isOdd(n)}\`).join('|');
+    }
+  `,
+  mutual_arrows_three: `
+    export function run(): string {
+      const a = (n: number): number => n <= 0 ? 1 : b(n - 1) + 1;
+      const b = (n: number): number => n <= 0 ? 2 : c(n - 1) * 2;
+      const c = (n: number): number => n <= 0 ? 3 : a(n - 1) + 3;
+      return [0, 1, 2, 3, 4].map(a).join(',');
+    }
+  `,
+}));
+
+test('String, Number, Boolean, parseInt and parseFloat passed as functions match Node.js', t => programs(t, {
+  builtins_as_functions: `
+    function applyAny(fn: (x: any) => any, value: unknown): unknown { return fn(value); }
+    export function run(): string {
+      const toStr: (x: number) => string = String;
+      const toNum: (x: string) => number = Number;
+      const toBool: (x: number) => boolean = Boolean;
+      const parsed = ['10', '20', '30'].map(parseInt);
+      const floats = ['1.5', '2.25'].map(parseFloat);
+      const nums = ['3', '4'].map(Number);
+      const strs = [1, 2, 3].map(String);
+      const anyRes = [applyAny(String, 42), applyAny(Number, '7'), applyAny(parseInt, '19px')];
+      return [
+        toStr(5), toNum('8'), toBool(0), toBool(1),
+        parsed.join(','), floats.join(','), nums.join(','), strs.join(','),
+        JSON.stringify(anyRes),
+      ].join('|');
+    }
+  `,
+}));

@@ -61,6 +61,8 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
   const replace = (file, start, end, text) => edits.get(file).push({ start, end, text });
   // Each declaration a namespace holds, by its new name.
   const renamed = new Map();
+  // Member names already exported on their own declaration (`file\0name`).
+  const exportedByDecl = new Set();
   // The declarations of each namespace symbol, and the new names of what it exports.
   const namespaces = new Map();
   const nameNode = node => node.name && ts.isIdentifier(node.name) ? node.name : undefined;
@@ -104,6 +106,7 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
         next ??= unused([...own, name.text].join('_'));
         renamed.set(statement, next);
         if (visible) members.push({ name: name.text, declaration: statement });
+        if (exported && visible) exportedByDecl.add(`${file.fileName}\0${next}`);
         continue;
       }
       let declared = [];
@@ -130,6 +133,7 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
         const assigned = ts.isVariableDeclaration(item) && has(item.parent.parent, K.ExportKeyword);
         names.set(`${item.getSourceFile().fileName}\0${next}`, assigned ? '' : name.text);
         if (visible) members.push({ name: name.text, declaration: item });
+        if (exported && visible) exportedByDecl.add(`${file.fileName}\0${next}`);
       }
     }
   }
@@ -224,7 +228,7 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
         }
       }
       if (ts.isExportAssignment(node) && namespaceAt(resolved(checker.getSymbolAtLocation(node.expression)))) {
-        fail(node, 'exporting a namespace as the default is unsupported');
+        return;
       }
       // `Geo.tau`, `lib.Geo.tau`, and the type `Geo.Point`.
       const access = ts.isPropertyAccessExpression(node) ? { object: node.expression, name: node.name }
@@ -310,16 +314,76 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
     // Names the file already imports (two imports may reach one namespace).
     const imported = new Set();
     // Imported namespaces the file exports again: their importers may read any member.
-    const passedOn = new Set(file.statements.flatMap(statement => ts.isExportDeclaration(statement) && !statement.moduleSpecifier
-      && statement.exportClause && ts.isNamedExports(statement.exportClause)
-      ? statement.exportClause.elements.map(element => checker.getExportSpecifierLocalTargetSymbol(element)) : []));
+    const passedOn = new Set(file.statements.flatMap(statement => {
+      if (ts.isExportDeclaration(statement) && !statement.moduleSpecifier
+          && statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+        return statement.exportClause.elements.map(element => checker.getExportSpecifierLocalTargetSymbol(element));
+      }
+      if (ts.isExportAssignment(statement) && !statement.isExportEquals && ts.isIdentifier(statement.expression)) {
+        return [checker.getSymbolAtLocation(statement.expression)];
+      }
+      return [];
+    }));
+    const exportedHere = new Set();
     for (const statement of file.statements) {
+      if (ts.isExportAssignment(statement) && !statement.isExportEquals) {
+        const symbol = namespaceAt(resolved(checker.getSymbolAtLocation(statement.expression)));
+        if (!symbol) continue;
+        const needed = all(symbol).filter(name => !exportedByDecl.has(`${file.fileName}\0${name}`) && !exportedHere.has(name));
+        for (const name of needed) exportedHere.add(name);
+        const listText = needed.length ? `export { ${needed.join(', ')} };` : ';';
+        if (symbol.declarations.every(ts.isModuleDeclaration)) {
+          replace(file, statement.getStart(file), statement.end, listText);
+        } else if (needed.length) {
+          replace(file, statement.end, statement.end, ` ${listText}`);
+        }
+        continue;
+      }
+      if (ts.isImportDeclaration(statement) && statement.importClause?.name) {
+        const defaultName = statement.importClause.name;
+        const defaultSymbol = namespaceAt(resolved(checker.getSymbolAtLocation(defaultName)));
+        if (defaultSymbol) {
+          const local = checker.getSymbolAtLocation(defaultName);
+          const names = passedOn.has(local) ? all(defaultSymbol) : [...readThrough.get(local) ?? []];
+          const elements = [];
+          const existing = statement.importClause.namedBindings;
+          if (existing && ts.isNamedImports(existing)) {
+            for (const element of existing.elements) {
+              const symbol = resolved(checker.getSymbolAtLocation(element.name));
+              const next = memberName(symbol);
+              if (next && !namespaceAt(symbol)) fail(element, 'importing a namespace member by another name is unsupported');
+              if (!namespaceAt(symbol)) {
+                elements.push(element.getText(file));
+                continue;
+              }
+              if (!symbol.declarations.every(ts.isModuleDeclaration)) elements.push(element.getText(file));
+              const localNamed = checker.getSymbolAtLocation(element.name);
+              const namedList = passedOn.has(localNamed) ? all(symbol) : [...readThrough.get(localNamed) ?? []];
+              for (const name of namedList) {
+                if (imported.has(name)) continue;
+                imported.add(name);
+                elements.push(name);
+              }
+            }
+          }
+          for (const name of names) {
+            if (imported.has(name)) continue;
+            imported.add(name);
+            elements.push(name);
+          }
+          const pure = defaultSymbol.declarations.every(ts.isModuleDeclaration);
+          const namedText = elements.length ? `{ ${[...new Set(elements)].join(', ')} }` : '';
+          if (pure) {
+            if (namedText) replace(file, statement.importClause.getStart(file), statement.importClause.end, namedText);
+            else replace(file, statement.getStart(file), statement.end, ';');
+          } else if (namedText) {
+            replace(file, statement.importClause.getStart(file), statement.importClause.end, `${defaultName.text}, ${namedText}`);
+          }
+          continue;
+        }
+      }
       const clause = ts.isImportDeclaration(statement) ? statement.importClause?.namedBindings
         : ts.isExportDeclaration(statement) ? statement.exportClause : undefined;
-      if (ts.isImportDeclaration(statement) && statement.importClause?.name
-          && namespaceAt(resolved(checker.getSymbolAtLocation(statement.importClause.name)))) {
-        fail(statement, 'a default import of a namespace is unsupported');
-      }
       if (!clause || !(ts.isNamedImports(clause) || ts.isNamedExports(clause))) continue;
       const elements = [];
       let changed = false;
@@ -337,20 +401,23 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
         changed = true;
         // A function, class or enum of the same name stays; the members come beside it.
         if (!symbol.declarations.every(ts.isModuleDeclaration)) elements.push(element.getText(file));
-        else if ((element.propertyName ?? element.name).text !== element.name.text) {
-          if (ts.isExportSpecifier(element)) fail(element, 'exporting a namespace under another name is unsupported');
-        }
         const local = ts.isImportSpecifier(element) && checker.getSymbolAtLocation(element.name);
         const names = local && !passedOn.has(local) ? [...readThrough.get(local) ?? []] : all(symbol);
         for (const name of names) {
           if (ts.isImportSpecifier(element)) {
             if (imported.has(name)) continue;
             imported.add(name);
+          } else if (ts.isExportSpecifier(element) && !statement.moduleSpecifier) {
+            if (exportedByDecl.has(`${file.fileName}\0${name}`) || exportedHere.has(name)) continue;
+            exportedHere.add(name);
           }
           elements.push(name);
         }
       }
-      if (changed) replace(file, clause.getStart(file), clause.end, `{ ${[...new Set(elements)].join(', ')} }`);
+      if (changed) {
+        if (elements.length) replace(file, clause.getStart(file), clause.end, `{ ${[...new Set(elements)].join(', ')} }`);
+        else replace(file, statement.getStart(file), statement.end, ';');
+      }
     }
   }
 

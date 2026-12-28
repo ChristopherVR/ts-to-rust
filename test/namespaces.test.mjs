@@ -168,3 +168,43 @@ export namespace Geo {
 `,
   });
 });
+
+test('default and renamed imports and exports of namespaces match Node.js', async t => {
+  await compareStrings(t, `
+import { Geo as G } from './geo';
+import { Renamed } from './reexport';
+import DefGeo, { tag } from './def';
+import * as ns from './renamed';
+export function run(): string {
+  return [
+    G.area(3),
+    Renamed.area(4),
+    DefGeo.double(5),
+    tag,
+    ns.Box.volume(2, 3),
+  ].join('|');
+}
+`, ['run'], {
+    'geo.ts': `
+export namespace Geo {
+  export function area(r: number): number { return r * r; }
+}
+`,
+    'reexport.ts': `
+export { Geo as Renamed } from './geo';
+`,
+    'def.ts': `
+namespace Calc {
+  export function double(n: number): number { return n * 2; }
+}
+export const tag = 'ok';
+export default Calc;
+`,
+    'renamed.ts': `
+namespace Cube {
+  export function volume(a: number, b: number): number { return a * b * b; }
+}
+export { Cube as Box };
+`,
+  });
+});

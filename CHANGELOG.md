@@ -5,6 +5,15 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Dictionary rest destructuring (`{ a, ...rest }`) now works in function/arrow parameters and
+  `for...of` heads, in addition to variable declarations.
+- Mutually recursive `const` arrow functions inside blocks now compile.
+- Built-in conversion functions (`String`, `Number`, `Boolean`, `parseInt`, `parseFloat`, `isNaN`,
+  `isFinite`) can be passed as function values (including to `(x: any) => any` callbacks and
+  `Array.prototype.map`).
+- Namespaces with values now support default imports/exports (`export default Geo`,
+  `import Geo from './geo'`) and renamed imports/exports (`import { Geo as G }`,
+  `export { Geo as G }`).
 - Types-only namespaces nested inside a namespace with values now compile (including cross-module
   imports and nested type namespaces).
 - Dynamic values now support `value.flat(depth?)`, spreading into `Math.max`/`Math.min`/`Math.hypot`

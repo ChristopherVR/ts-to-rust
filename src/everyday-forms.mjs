@@ -34,7 +34,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, clockValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests];
+const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests];
 
 export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
@@ -208,6 +208,41 @@ function clockValues(node, list, { checker, isLibrary }) {
   list.push({ start: at.getStart(), end: at.end, text: `(() => ${node.getText()}())` });
 }
 
+const BUILTIN_FUNCTIONS = new Set(['String', 'Number', 'Boolean', 'parseInt', 'parseFloat', 'isNaN', 'isFinite']);
+
+// `String`, `Number`, `Boolean`, `parseInt`, `parseFloat`, `isNaN` and `isFinite` passed as a
+// function value: a wrapper arrow with the contextual signature's parameter count.
+function builtinFunctionValues(node, list, { checker, isLibrary }) {
+  if (!ts.isIdentifier(node) || !BUILTIN_FUNCTIONS.has(node.text)) return;
+  const at = outermost(node), parent = at.parent;
+  const given = (ts.isParameter(parent) || ts.isVariableDeclaration(parent) || ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent))
+      && parent.initializer === at
+    || (ts.isCallExpression(parent) || ts.isNewExpression(parent)) && Boolean(parent.arguments?.includes(at))
+    || ts.isArrayLiteralExpression(parent)
+    || ts.isReturnStatement(parent) && parent.expression === at
+    || ts.isBinaryExpression(parent) && parent.right === at && [K.QuestionQuestionToken, K.BarBarToken, K.EqualsToken].includes(parent.operatorToken.kind);
+  if (!given || ts.isTypeNode(parent) || ts.isPropertyAccessExpression(parent) && parent.name === at) return;
+  const symbol = checker.getSymbolAtLocation(node);
+  if (!symbol?.declarations?.length || !symbol.declarations.every(declaration => isLibrary(declaration.getSourceFile()))) return;
+  const contextual = checker.getContextualType(at);
+  const signatures = contextual?.getCallSignatures();
+  if (!signatures || signatures.length !== 1) return;
+  const params = signatures[0].getParameters();
+  const arity = node.text === 'parseInt' ? Math.min(params.length, 2) : Math.min(params.length, 1);
+  const firstType = params[0] && checker.getTypeOfSymbolAtLocation(params[0], at);
+  const needsString = (node.text === 'parseInt' || node.text === 'parseFloat')
+    && Boolean(firstType && (firstType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)));
+  const firstArg = needsString ? 'String(__tsr_v)' : '__tsr_v';
+  const secondType = params[1] && checker.getTypeOfSymbolAtLocation(params[1], at);
+  const needsNumber = node.text === 'parseInt'
+    && Boolean(secondType && (secondType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)));
+  const secondArg = needsNumber ? '(__tsr_r === undefined ? undefined : Number(__tsr_r))' : '__tsr_r';
+  const wrapped = arity === 0 ? `(() => ${node.text}())`
+    : arity === 1 ? `((__tsr_v) => ${node.text}(${firstArg}))`
+    : `((__tsr_v, __tsr_r) => ${node.text}(${firstArg}, ${secondArg}))`;
+  list.push({ start: at.getStart(), end: at.end, text: wrapped });
+}
+
 // An object type with members of its own and an index signature for any others: where the program
 // still checks without the signature, nothing reads, writes or gives it another property.
 function openShapes(node, list) {
@@ -329,43 +364,86 @@ function dictionaryMembers(file, list, { checker }) {
   if (known && typed) list.push(...edits);
 }
 
-// The edits that take a dictionary apart one read at a time.
-function restParts(node, checker) {
-  const statement = node.parent.parent;
-  if (!ts.isVariableStatement(statement) || statement.modifiers?.length || node.parent.declarations.length !== 1
-      || !(ts.isBlock(statement.parent) || ts.isSourceFile(statement.parent) || ts.isCaseOrDefaultClause(statement.parent))) return undefined;
-  const type = checker.getNonNullableType(checker.getTypeAtLocation(node.initializer));
+// The reads and deletes that take a dictionary apart from `sourceName` one key at a time.
+function dictPatternParts(pattern, type, sourceName, checker, node) {
   const shapes = (type.isUnion() ? type.types : [type]).filter(part => checker.getPropertiesOfType(part).length
     || checker.getIndexInfosOfType(part).length);
   const [dictionary, ...others] = new Set(shapes.map(part => isDictionary(checker, part) ? part : dictionaryOf(checker, part)));
   if (!dictionary || others.length) return undefined;
   const text = printed(checker, dictionary, node);
-  const name = `__tsr_dict${node.getStart()}`;
   const reads = [], keys = [];
   let rest = '';
-  for (const element of node.name.elements) {
+  for (const element of pattern.elements) {
     if (!ts.isIdentifier(element.name) || element.initializer || element.propertyName && !ts.isIdentifier(element.propertyName) && !ts.isStringLiteral(element.propertyName)) return undefined;
     if (element.dotDotDotToken) {
-      reads.push(`${element.name.text}: ${text} = { ...${name} }`);
+      reads.push(`${element.name.text}: ${text} = { ...${sourceName} }`);
       rest = element.name.text;
       continue;
     }
     const key = JSON.stringify((element.propertyName ?? element.name).text);
     const read = checker.getTypeAtLocation(element.name);
     const named = shapes.some(part => checker.getPropertyOfType(part, JSON.parse(key)));
-    reads.push(`${element.name.text} = ${name}[${key}]${named ? ` as ${printed(checker, read, node)}` : ''}`);
+    reads.push(`${element.name.text} = ${sourceName}[${key}]${named ? ` as ${printed(checker, read, node)}` : ''}`);
     keys.push(key);
   }
-  const list = statement.declarationList;
-  const keyword = list.getText().slice(0, node.getStart() - list.getStart());
-  return [{ start: list.getStart(), end: node.initializer.getStart(), text: `const ${name}: ${text} = ` },
-    { start: statement.end, end: statement.end, text: `${statement.getText().endsWith(';') ? '' : ';'} ${keyword}${reads.join(', ')};`
-      + (rest ? keys.map(key => ` delete ${rest}[${key}];`).join('') : '') }];
+  const deletes = rest ? keys.map(key => ` delete ${rest}[${key}];`).join('') : '';
+  return { text, reads, deletes };
 }
 
-// A dictionary's other entries: a copy of it without the keys the pattern names.
+// The edits that take a dictionary apart one read at a time.
+function restParts(node, checker) {
+  const statement = node.parent.parent;
+  if (!ts.isVariableStatement(statement) || statement.modifiers?.length || node.parent.declarations.length !== 1
+      || !(ts.isBlock(statement.parent) || ts.isSourceFile(statement.parent) || ts.isCaseOrDefaultClause(statement.parent))) return undefined;
+  const type = checker.getNonNullableType(checker.getTypeAtLocation(node.initializer));
+  const name = `__tsr_dict${node.getStart()}`;
+  const parts = dictPatternParts(node.name, type, name, checker, node);
+  if (!parts) return undefined;
+  const list = statement.declarationList;
+  const keyword = list.getText().slice(0, node.getStart() - list.getStart());
+  return [{ start: list.getStart(), end: node.initializer.getStart(), text: `const ${name}: ${parts.text} = ` },
+    { start: statement.end, end: statement.end, text: `${statement.getText().endsWith(';') ? '' : ';'} ${keyword}${parts.reads.join(', ')};${parts.deletes}` }];
+}
+
+// A dictionary's other entries: a copy of it without the keys the pattern names,
+// in variable declarations, function parameters and `for...of` heads.
 function dictionaryRests(node, list, { checker }) {
-  if (!ts.isVariableDeclaration(node) || !ts.isObjectBindingPattern(node.name) || !node.initializer || node.type
-      || !node.name.elements.at(-1)?.dotDotDotToken) return;
-  list.push(...restParts(node, checker) ?? []);
+  if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer && !node.type
+      && node.name.elements.at(-1)?.dotDotDotToken) {
+    list.push(...restParts(node, checker) ?? []);
+    return;
+  }
+  if (ts.isParameter(node) && ts.isObjectBindingPattern(node.name) && !node.initializer
+      && node.name.elements.at(-1)?.dotDotDotToken) {
+    const fn = node.parent;
+    if (!ts.isFunctionLike(fn) || !fn.body) return;
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
+    const name = `__tsr_dict${node.getStart()}`;
+    const parts = dictPatternParts(node.name, type, name, checker, node);
+    if (!parts) return;
+    const setup = `const ${parts.reads.join(', ')};${parts.deletes}`;
+    if (ts.isBlock(fn.body)) {
+      list.push({ start: node.name.getStart(), end: node.name.end, text: name },
+        { start: fn.body.getStart() + 1, end: fn.body.getStart() + 1, text: ` ${setup} ` });
+    } else if (ts.isArrowFunction(fn)) {
+      list.push({ start: node.name.getStart(), end: node.name.end, text: name },
+        { start: fn.body.getStart(), end: fn.body.getStart(), text: `{ ${setup} return (` },
+        { start: fn.body.end, end: fn.body.end, text: '); }' });
+    }
+    return;
+  }
+  if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)
+      && node.initializer.declarations.length === 1) {
+    const [decl] = node.initializer.declarations;
+    if (!ts.isObjectBindingPattern(decl.name) || !decl.name.elements.at(-1)?.dotDotDotToken) return;
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(decl.name));
+    const name = `__tsr_dict${decl.getStart()}`;
+    const parts = dictPatternParts(decl.name, type, name, checker, decl);
+    if (!parts) return;
+    const keyword = node.initializer.getText().slice(0, decl.getStart() - node.initializer.getStart());
+    const setup = `${keyword}${parts.reads.join(', ')};${parts.deletes}`;
+    list.push({ start: decl.name.getStart(), end: decl.name.end, text: name },
+      { start: node.statement.getStart(), end: node.statement.getStart(), text: `{ ${setup} ` },
+      { start: node.statement.end, end: node.statement.end, text: ' }' });
+  }
 }
