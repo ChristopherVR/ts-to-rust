@@ -416,7 +416,7 @@ Node.js's `process` global (from `@types/node`, or the compiler's own declaratio
 | `process.stdin` | A [stream](#standard-input) of standard input, and `process.stdin.isTTY` (`true` or `undefined`). `import { stdin, stdout, stderr } from 'node:process'` names the three streams. |
 | `process.chdir(directory)` | Changes the current working directory. |
 | `process.version` | `'v24.14.1'`, the Node.js release the host layer is verified against. |
-| `process.versions.NAME` | Node.js 24.14.1's versions (`node`, `v8`, `uv`, `unicode`, `tz`, ...), read by name. |
+| `process.versions` | Node.js 24.14.1's versions (`node`, `v8`, `uv`, `unicode`, `tz`, ...): property reads (`process.versions.node`), dynamic reads (`process.versions[k]`), `'node' in process.versions`, `Object.hasOwn(process.versions, name)`, `Object.keys`/`values`/`entries` and spreading (`{ ...process.versions }`). |
 | `process.exitCode` | Reads, and `process.exitCode = code` (a number or `undefined`). Node.js's validation: a code that is not a safe integer throws its `RangeError` (`The value of "code" is out of range. ...`), and the code is kept as a 32-bit integer (`2 ** 32 + 5` reads as 5). |
 | `process.exit(code?)` | Sets `process.exitCode` to `code` when given (`process.exit(undefined)` clears it), emits [`'exit'`](#exit-events), flushes standard output and ends the process with `process.exitCode` (or 0). A code that is not a safe integer panics (Node.js throws its `RangeError`). Pending timers and promises do not run, as in Node.js. |
 | `process.on(event, listener)`, `once`, `addListener`, `prependListener`, `prependOnceListener`, `off`, `removeListener` | Of the [`'beforeExit'` and `'exit'` events](#exit-events), named by a literal. |
@@ -730,9 +730,9 @@ When `input` is `process.stdin`, `output` is given, both are terminals and `term
 
 ## Node.js assert: `node:assert`
 
-`assert`, `ok`, `equal`, `notEqual`, `strictEqual`, `notStrictEqual`, `deepStrictEqual`, `notDeepStrictEqual`, `fail`, `ifError`, `match`, `doesNotMatch`, `throws`, `rejects`, `doesNotThrow` and `doesNotReject` of `node:assert` (and `node:assert/strict`), written as tests that throw an `Error` named `AssertionError` with Node.js's message and diff (`src/node-assert.mjs`). `throws` and `rejects` take an Error class, a regular expression or an object of `name` and `message`.
+`assert`, `ok`, `equal`, `notEqual`, `strictEqual`, `notStrictEqual`, `deepStrictEqual`, `notDeepStrictEqual`, `fail`, `ifError`, `match`, `doesNotMatch`, `throws`, `rejects`, `doesNotThrow` and `doesNotReject` of `node:assert` (and `node:assert/strict`, plus `deepEqual` and `notDeepEqual` in strict mode), written as tests that throw an `Error` named `AssertionError` with Node.js's message and diff (`src/node-assert.mjs`). `throws` and `rejects` take an Error class, a regular expression or an object of `name` and `message`.
 
-Fails at conversion: legacy (non-strict) `deepEqual`, and legacy `equal` of objects; validation functions; `assert` used as a value; comparisons of unrelated types; a multi-line assertion without a message where the message can be read (Node.js builds it from the source text); and non-`Error` thrown values with a class or object matcher.
+Fails at conversion: legacy (non-strict) `deepEqual` and `notDeepEqual`, and legacy `equal` of objects; validation functions; `assert` used as a value; comparisons of unrelated types; a multi-line assertion without a message where the message can be read (Node.js builds it from the source text); and non-`Error` thrown values with a class or object matcher.
 
 ## Node.js util: `node:util`
 
@@ -748,12 +748,14 @@ Import from `node:util` or `util`: named imports, a default import or a namespac
 
 - `callbackify(f)` of an async function the program declares (by its name, at the top level of the file or imported; not generic, one signature, no rest or `this` parameter), called at once (`callbackify(f)(...)`) or bound alone to a `const` that is only called, as for `promisify`. Each call does what Node.js's wrapper does: it calls `f` with the arguments before the callback; when the promise fulfills, a `process.nextTick` callback calls the callback with `(null, result)`, and when it rejects, with the reason, whatever it is (a thrown string reaches the callback as that string). The callback is a function with one signature and at most an error and a result parameter. The error parameter must accept `null` and be an `Error` or `NodeJS.ErrnoException`, and the result parameter must accept `undefined` (Node.js passes none on a rejection): write `(err: Error | null, result?: number) => ...`. A promise rejected with a falsy value (`undefined`, `null`, `false`, `0`, `-0`, `NaN`, `""`, `0n`) is wrapped in an `Error` with `code: 'ERR_FALSY_VALUE_REJECTION'` and `reason` set to the rejected value, matching Node.js.
 - `inherits(B, A)` of two classes declared at the top level of the file, as a top-level statement after both. Node.js sets the prototype of `B.prototype` to `A.prototype`, so B's objects get A's methods and are `instanceof A`; the compiler writes `class B extends A` (with `super()` first in B's constructor), which nothing in the program can tell apart when: B extends nothing; A extends nothing and has no constructor and no instance fields (so `super()` runs no code, as Node.js runs none of A's for B's objects); no code runs between B's declaration and the call (only function, interface, type and class declarations without static initializers, and other `inherits` calls), so no object of B exists before the call; and the program does not read `super_`. Other uses (ES5 constructor functions, calls inside functions, classes that fail these checks) fail at conversion, saying which check failed.
+- `stripVTControlCharacters(str)` strips ANSI/VT escape sequences as Node.js does.
+- `styleText(format, text, options?)` wraps `text` in ANSI escape codes for a style name or array of style names (with nested close-code replacement and `validateStream` / `process.stdout.isTTY` / `NO_COLOR` / `NODE_DISABLE_COLORS` handling matching Node.js).
 
 The rest of `node:util` fails at conversion.
 
 ## Node.js OS metadata: `node:os`
 
-Named imports (and `process.getBuiltinModule('node:os')` / `'os'`) provide `platform()`, `arch()`, `EOL`, `endianness()`, `type()`, `tmpdir()`, `homedir()` and `availableParallelism()`.
+Named imports (and `process.getBuiltinModule('node:os')` / `'os'`) provide `platform()`, `arch()`, `machine()`, `EOL`, `devNull`, `endianness()`, `type()`, `tmpdir()`, `homedir()` and `availableParallelism()`.
 
 ## Canvas
 

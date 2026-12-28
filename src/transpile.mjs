@@ -9774,7 +9774,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             }
             const input = readShared(expression(inner, locals), inner);
             if (dictOf(input.type) === valType) {
-              if (!sharedRead(input)) return owned(input, inner).ir;
+              if (!sharedRead(input)) return input.ir?.kind === 'dictliteral' ? input.ir : owned(input, inner).ir;
               // `from_dicts` copies what it merges, so a dictionary a field holds is copied too.
               ownData(input, inner);
               copied = true;

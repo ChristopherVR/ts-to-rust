@@ -130,6 +130,17 @@ const NODE_VERSIONS = Object.freeze({ node: '24.14.1', acorn: '8.15.0', ada: '3.
   ncrypto: '0.0.1', nghttp2: '1.68.0', openssl: '3.5.5', simdjson: '4.2.4', simdutf: '6.4.0', sqlite: '3.51.2', tz: '2025c',
   undici: '7.24.4', unicode: '17.0', uv: '1.51.0', uvwasi: '0.0.23', v8: '13.6.233.17-node.44', zlib: '1.3.1-e00f703',
   zstd: '1.5.7' });
+const versionsDict = (optional = false) => ({
+  kind: 'dictliteral',
+  type: optional ? 'dict<optionaltext>' : 'dict<text>',
+  entries: Object.entries(NODE_VERSIONS).map(([key, value]) => {
+    const lit = { kind: 'textliteral', units: Array.from(value, ch => ch.charCodeAt(0)) };
+    return {
+      key: Array.from(key, ch => ch.charCodeAt(0)),
+      value: optional ? { kind: 'some', value: lit } : lit,
+    };
+  }),
+});
 // A URL's components, by the number the runtime names them with (`origin` cannot be set).
 const URL_COMPONENTS = ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname',
   'search', 'hash'];
@@ -2605,6 +2616,9 @@ export function createHost(ctx) {
       if (ts.isPropertyAccessExpression(right) && !right.questionDotToken && right.name.text === 'env' && isProcess(right.expression)) {
         return host('process.envHas', [lower(node.left, locals, 'text', 'the environment variable name')], 'bool');
       }
+      if (ts.isPropertyAccessExpression(right) && !right.questionDotToken && right.name.text === 'versions' && isProcess(right.expression)) {
+        return { type: 'bool', ir: { kind: 'dicthas', input: versionsDict(), key: lower(node.left, locals, 'text', 'the version name'), inherited: true } };
+      }
     }
     if (ts.isCallExpression(node) && !node.questionDotToken && node.arguments.length === 2
         && ts.isPropertyAccessExpression(node.expression) && !node.expression.questionDotToken
@@ -2613,6 +2627,9 @@ export function createHost(ctx) {
       const target = strip(node.arguments[0]);
       if (ts.isPropertyAccessExpression(target) && !target.questionDotToken && target.name.text === 'env' && isProcess(target.expression)) {
         return host('process.envHas', [lower(node.arguments[1], locals, 'text', 'the environment variable name')], 'bool');
+      }
+      if (ts.isPropertyAccessExpression(target) && !target.questionDotToken && target.name.text === 'versions' && isProcess(target.expression)) {
+        return { type: 'bool', ir: { kind: 'dicthas', input: versionsDict(), key: lower(node.arguments[1], locals, 'text', 'the version name'), inherited: false } };
       }
     }
     if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !node.questionDotToken
@@ -2643,6 +2660,15 @@ export function createHost(ctx) {
         return lowerProcessListener(node, method, locals, { ctx, fail, host, strip, lower, checker });
       }
       fail(node, `process.${method} is not supported by the host layer`);
+    }
+    if (ts.isElementAccessExpression(node) && !node.questionDotToken && ts.isPropertyAccessExpression(strip(node.expression))
+        && strip(node.expression).name.text === 'versions' && isProcess(strip(node.expression).expression)) {
+      const key = lower(node.argumentExpression, locals, 'text', 'the version name');
+      const read = { kind: 'dictget', input: versionsDict(), key };
+      const readType = checker.getTypeAtLocation(node);
+      const optional = readType.isUnion?.() ? readType.types.some(t => (t.flags & ts.TypeFlags.Undefined) !== 0)
+        : (readType.flags & ts.TypeFlags.Undefined) !== 0;
+      return optional ? { type: 'optionaltext', ir: read } : { type: 'text', ir: { kind: 'unwrap', value: read } };
     }
     if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && ts.isPropertyAccessExpression(strip(node.expression))
         && strip(node.expression).name.text === 'versions' && isProcess(strip(node.expression).expression)) {
@@ -2675,7 +2701,19 @@ export function createHost(ctx) {
     if (name === 'arch') return host('process.arch', [], 'text');
     if (name === 'pid') return host('process.pid', [], 'f64');
     if (name === 'exitCode') return host('process.exitCode', [], 'optionalnumber');
-    if (name === 'versions') fail(node, 'process.versions is read by name (process.versions.node)');
+    if (name === 'versions') {
+      let use = node;
+      while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+      const parent = use.parent;
+      const enumerated = ts.isSpreadAssignment(parent)
+        || ts.isCallExpression(parent) && !parent.questionDotToken && parent.arguments.length === 1 && parent.arguments[0] === use
+          && ts.isPropertyAccessExpression(parent.expression) && !parent.expression.questionDotToken
+          && ['keys', 'values', 'entries'].includes(parent.expression.name.text)
+          && ts.isIdentifier(parent.expression.expression) && parent.expression.expression.text === 'Object'
+          && libraryDeclared(checker.getSymbolAtLocation(parent.expression.expression));
+      if (enumerated) return { type: 'dict<optionaltext>', ir: versionsDict(true) };
+      fail(node, 'process.versions is read by name (process.versions.node)');
+    }
     if (name === 'version') return { type: 'text', ir: textLiteral(NODE_VERSION) };
     if (name === 'env') {
       let use = node;
@@ -3645,10 +3683,11 @@ export function createHost(ctx) {
     if (ts.isIdentifier(node)) {
       const osBinding = nodeFunction(node);
       if (osBinding?.module === 'os' && osBinding.name === 'EOL') return host('os.eol', [], 'text');
+      if (osBinding?.module === 'os' && osBinding.name === 'devNull') return host('os.devNull', [], 'text');
     }
-    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && node.name.text === 'EOL'
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && (node.name.text === 'EOL' || node.name.text === 'devNull')
         && builtinModule(node.expression)?.replace(/^node:/u, '') === 'os') {
-      return host('os.eol', [], 'text');
+      return host(node.name.text === 'EOL' ? 'os.eol' : 'os.devNull', [], 'text');
     }
     if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === 'Stats') {
       const prop = node.name.text;

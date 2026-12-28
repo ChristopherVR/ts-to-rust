@@ -11838,6 +11838,17 @@ var NODE_VERSIONS = Object.freeze({
   zlib: "1.3.1-e00f703",
   zstd: "1.5.7"
 });
+var versionsDict = (optional = false) => ({
+  kind: "dictliteral",
+  type: optional ? "dict<optionaltext>" : "dict<text>",
+  entries: Object.entries(NODE_VERSIONS).map(([key, value]) => {
+    const lit = { kind: "textliteral", units: Array.from(value, (ch) => ch.charCodeAt(0)) };
+    return {
+      key: Array.from(key, (ch) => ch.charCodeAt(0)),
+      value: optional ? { kind: "some", value: lit } : lit
+    };
+  })
+});
 var URL_COMPONENTS = [
   "href",
   "origin",
@@ -14205,11 +14216,17 @@ function createHost(ctx) {
       if (typescript_default.isPropertyAccessExpression(right) && !right.questionDotToken && right.name.text === "env" && isProcess(right.expression)) {
         return host("process.envHas", [lower(node.left, locals, "text", "the environment variable name")], "bool");
       }
+      if (typescript_default.isPropertyAccessExpression(right) && !right.questionDotToken && right.name.text === "versions" && isProcess(right.expression)) {
+        return { type: "bool", ir: { kind: "dicthas", input: versionsDict(), key: lower(node.left, locals, "text", "the version name"), inherited: true } };
+      }
     }
     if (typescript_default.isCallExpression(node) && !node.questionDotToken && node.arguments.length === 2 && typescript_default.isPropertyAccessExpression(node.expression) && !node.expression.questionDotToken && node.expression.name.text === "hasOwn" && typescript_default.isIdentifier(node.expression.expression) && node.expression.expression.text === "Object" && libraryDeclared(checker.getSymbolAtLocation(node.expression.expression))) {
       const target = strip22(node.arguments[0]);
       if (typescript_default.isPropertyAccessExpression(target) && !target.questionDotToken && target.name.text === "env" && isProcess(target.expression)) {
         return host("process.envHas", [lower(node.arguments[1], locals, "text", "the environment variable name")], "bool");
+      }
+      if (typescript_default.isPropertyAccessExpression(target) && !target.questionDotToken && target.name.text === "versions" && isProcess(target.expression)) {
+        return { type: "bool", ir: { kind: "dicthas", input: versionsDict(), key: lower(node.arguments[1], locals, "text", "the version name"), inherited: false } };
       }
     }
     if ((typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) && !node.questionDotToken && typescript_default.isPropertyAccessExpression(strip22(node.expression)) && strip22(node.expression).name.text === "env" && isProcess(strip22(node.expression).expression)) {
@@ -14236,6 +14253,13 @@ function createHost(ctx) {
       }
       fail3(node, `process.${method} is not supported by the host layer`);
     }
+    if (typescript_default.isElementAccessExpression(node) && !node.questionDotToken && typescript_default.isPropertyAccessExpression(strip22(node.expression)) && strip22(node.expression).name.text === "versions" && isProcess(strip22(node.expression).expression)) {
+      const key = lower(node.argumentExpression, locals, "text", "the version name");
+      const read3 = { kind: "dictget", input: versionsDict(), key };
+      const readType = checker.getTypeAtLocation(node);
+      const optional = readType.isUnion?.() ? readType.types.some((t) => (t.flags & typescript_default.TypeFlags.Undefined) !== 0) : (readType.flags & typescript_default.TypeFlags.Undefined) !== 0;
+      return optional ? { type: "optionaltext", ir: read3 } : { type: "text", ir: { kind: "unwrap", value: read3 } };
+    }
     if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && typescript_default.isPropertyAccessExpression(strip22(node.expression)) && strip22(node.expression).name.text === "versions" && isProcess(strip22(node.expression).expression)) {
       const version = Object.hasOwn(NODE_VERSIONS, node.name.text) ? NODE_VERSIONS[node.name.text] : void 0;
       if (version === void 0) fail3(node, `process.versions.${node.name.text} is not a version Node.js ${NODE_VERSION2} reports`);
@@ -14260,7 +14284,14 @@ function createHost(ctx) {
     if (name === "arch") return host("process.arch", [], "text");
     if (name === "pid") return host("process.pid", [], "f64");
     if (name === "exitCode") return host("process.exitCode", [], "optionalnumber");
-    if (name === "versions") fail3(node, "process.versions is read by name (process.versions.node)");
+    if (name === "versions") {
+      let use = node;
+      while (typescript_default.isParenthesizedExpression(use.parent)) use = use.parent;
+      const parent = use.parent;
+      const enumerated = typescript_default.isSpreadAssignment(parent) || typescript_default.isCallExpression(parent) && !parent.questionDotToken && parent.arguments.length === 1 && parent.arguments[0] === use && typescript_default.isPropertyAccessExpression(parent.expression) && !parent.expression.questionDotToken && ["keys", "values", "entries"].includes(parent.expression.name.text) && typescript_default.isIdentifier(parent.expression.expression) && parent.expression.expression.text === "Object" && libraryDeclared(checker.getSymbolAtLocation(parent.expression.expression));
+      if (enumerated) return { type: "dict<optionaltext>", ir: versionsDict(true) };
+      fail3(node, "process.versions is read by name (process.versions.node)");
+    }
     if (name === "version") return { type: "text", ir: textLiteral(NODE_VERSION2) };
     if (name === "env") {
       let use = node;
@@ -15173,9 +15204,10 @@ function createHost(ctx) {
     if (typescript_default.isIdentifier(node)) {
       const osBinding = nodeFunction(node);
       if (osBinding?.module === "os" && osBinding.name === "EOL") return host("os.eol", [], "text");
+      if (osBinding?.module === "os" && osBinding.name === "devNull") return host("os.devNull", [], "text");
     }
-    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && node.name.text === "EOL" && builtinModule(node.expression)?.replace(/^node:/u, "") === "os") {
-      return host("os.eol", [], "text");
+    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && (node.name.text === "EOL" || node.name.text === "devNull") && builtinModule(node.expression)?.replace(/^node:/u, "") === "os") {
+      return host(node.name.text === "EOL" ? "os.eol" : "os.devNull", [], "text");
     }
     if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === "Stats") {
       const prop = node.name.text;
@@ -37213,7 +37245,7 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
       }
       const call = calledAt(ref);
       if (name === "inherits") return inherited(ref);
-      const known = name === "promisify" || name === "callbackify" || name === "format" || name === "inspect" || name === "isDeepStrictEqual" || name === "deprecate" || name === "stripVTControlCharacters" || path[0] === "types" && path.length === 2 && (Object.hasOwn(TYPE_CHECKS, path[1]) || FUNCTION_CHECKS.has(path[1]));
+      const known = name === "promisify" || name === "callbackify" || name === "format" || name === "inspect" || name === "isDeepStrictEqual" || name === "deprecate" || name === "stripVTControlCharacters" || name === "styleText" || path[0] === "types" && path.length === 2 && (Object.hasOwn(TYPE_CHECKS, path[1]) || FUNCTION_CHECKS.has(path[1]));
       if (!known) fail3(ref, `util.${name} is not supported by the host layer`);
       if (!call) fail3(ref, `util.${name} must be called directly`);
       if (call.arguments.some(typescript_default.isSpreadElement)) fail3(call, `spread arguments to util.${name} are unsupported`);
@@ -37245,6 +37277,39 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
           helpers.push("function __tsrStripVT(str: string): string { return str.replace(/[\\u001B\\u009B][[\\]()#;?]*((?:(?:(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]+)*|[a-zA-Z\\d]+(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]*)*)?(?:\\u0007|\\u001B\\u005C|\\u009C))|(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-nq-uy=><~]))/gu, ''); }");
         }
         overrides2.set(call, () => `__tsrStripVT(${argsText(call.arguments)})`);
+        return;
+      }
+      if (name === "styleText") {
+        if (call.arguments.length < 2 || call.arguments.length > 3) fail3(call, "util.styleText takes a format, text and optional options");
+        if (!ambient.has("styleText")) {
+          ambient.add("styleText");
+          helpers.push(`const __tsrStyleColors: Record<string, [number, number]> = {
+  reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24], blink: [5, 25],
+  inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29], doubleunderline: [21, 24],
+  black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39], magenta: [35, 39], cyan: [36, 39], white: [37, 39],
+  bgBlack: [40, 49], bgRed: [41, 49], bgGreen: [42, 49], bgYellow: [43, 49], bgBlue: [44, 49], bgMagenta: [45, 49], bgCyan: [46, 49], bgWhite: [47, 49],
+  framed: [51, 54], overlined: [53, 55],
+  gray: [90, 39], grey: [90, 39], redBright: [91, 39], greenBright: [92, 39], yellowBright: [93, 39], blueBright: [94, 39], magentaBright: [95, 39], cyanBright: [96, 39], whiteBright: [97, 39],
+  bgGray: [100, 49], bgGrey: [100, 49], bgRedBright: [101, 49], bgGreenBright: [102, 49], bgYellowBright: [103, 49], bgBlueBright: [104, 49], bgMagentaBright: [105, 49], bgCyanBright: [106, 49], bgWhiteBright: [107, 49],
+};
+function __tsrStyleText(format: string | readonly string[], text: string, options?: { validateStream?: boolean }): string {
+  const validate = options?.validateStream !== false;
+  const list = typeof format === 'string' ? [format] : format;
+  for (const name of list) {
+    if (__tsrStyleColors[name] === undefined) throw new TypeError('The argument \\'format\\' must be one of the supported style names. Received ' + JSON.stringify(name));
+  }
+  if (validate && (!process.stdout.isTTY || process.env['NO_COLOR'] !== undefined || process.env['NODE_DISABLE_COLORS'] !== undefined)) return text;
+  let out = text;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const pair = __tsrStyleColors[list[i]!]!;
+    const open = '\\u001b[' + String(pair[0]) + 'm';
+    const close = '\\u001b[' + String(pair[1]) + 'm';
+    out = open + out.replaceAll(close, open) + close;
+  }
+  return out;
+}`);
+        }
+        overrides2.set(call, () => `__tsrStyleText(${argsText(call.arguments)})`);
         return;
       }
       return typeCheck(call, path[1]);
@@ -38168,6 +38233,7 @@ var METHODS = /* @__PURE__ */ new Set([
   "strictEqual",
   "notStrictEqual",
   "deepEqual",
+  "notDeepEqual",
   "deepStrictEqual",
   "notDeepStrictEqual",
   "fail",
@@ -38336,7 +38402,7 @@ function lowerAssert({ program, checker, files, file, fail: fail3, override, tex
     if (node.questionDotToken || node.arguments.some(typescript_default.isSpreadElement)) fail3(node, "optional calls and spread arguments of assertions are unsupported");
     let method = target.namespace ? "ok" : target.method;
     if (target.strict) {
-      method = { equal: "strictEqual", notEqual: "notStrictEqual", deepEqual: "deepStrictEqual" }[method] ?? method;
+      method = { equal: "strictEqual", notEqual: "notStrictEqual", deepEqual: "deepStrictEqual", notDeepEqual: "notDeepStrictEqual" }[method] ?? method;
     }
     call(node, method);
   })(file);
@@ -38441,6 +38507,7 @@ function lowerAssert({ program, checker, files, file, fail: fail3, override, tex
     const text2 = typeText(actual, node);
     const deep2 = method === "deepStrictEqual" || method === "notDeepStrictEqual";
     if (method === "deepEqual") fail3(node, "legacy assert.deepEqual is unsupported: use assert.deepStrictEqual");
+    if (method === "notDeepEqual") fail3(node, "legacy assert.notDeepEqual is unsupported: use assert.notDeepStrictEqual");
     const messageParam = message.kind === "error" ? "Error" : "string | undefined";
     const key = `${method}:${text2}:${message.kind}`;
     const present = (name2) => [left.undefinedToo ? `${name2} !== undefined` : "", left.nullToo ? `${name2} !== null` : ""].filter(Boolean);
@@ -77244,7 +77311,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             }
             const input = readShared(expression(inner2, locals), inner2);
             if (dictOf(input.type) === valType) {
-              if (!sharedRead(input)) return owned(input, inner2).ir;
+              if (!sharedRead(input)) return input.ir?.kind === "dictliteral" ? input.ir : owned(input, inner2).ir;
               ownData(input, inner2);
               copied = true;
               return input.ir;

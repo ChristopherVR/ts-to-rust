@@ -1945,6 +1945,15 @@ const OPS: &[Op] = &[
     op!("os.arch", OS, "arch", None, [], Returns::Type(text), false),
     op!("os.eol", OS, "eol", None, [], Returns::Type(text), false),
     op!(
+        "os.devNull",
+        OS,
+        "dev_null",
+        None,
+        [],
+        Returns::Type(text),
+        false
+    ),
+    op!(
         "case.map",
         CASE,
         "locale_case",

@@ -147,10 +147,10 @@ interface NodeProcess {
   chdir(directory: string): void;
   readonly hrtime: { (time?: [number, number]): [number, number]; bigint(): bigint };
   readonly version: string;
-  /** Node.js's `process.versions`, read by name. */
+  /** Node.js's `process.versions`, read by name or enumerated. */
   readonly versions: { readonly [name in 'node' | 'acorn' | 'ada' | 'amaro' | 'ares' | 'brotli' | 'cldr' | 'icu' | 'llhttp'
     | 'merve' | 'modules' | 'napi' | 'nbytes' | 'ncrypto' | 'nghttp2' | 'openssl' | 'simdjson' | 'simdutf' | 'sqlite' | 'tz'
-    | 'undici' | 'unicode' | 'uv' | 'uvwasi' | 'v8' | 'zlib' | 'zstd']: string };
+    | 'undici' | 'unicode' | 'uv' | 'uvwasi' | 'v8' | 'zlib' | 'zstd']: string } & { readonly [key: string]: string | undefined };
   /** The code the process ends with when nothing gives one (`process.exit()`). */
   exitCode: number | undefined;
   exit(code?: number): never;
@@ -689,6 +689,7 @@ declare module 'node:os' {
   export function platform(): 'aix' | 'android' | 'darwin' | 'freebsd' | 'linux' | 'openbsd' | 'sunos' | 'win32';
   export function arch(): string;
   export const EOL: '\r\n' | '\n';
+  export const devNull: '\\\\.\\nul' | '/dev/null';
   export function endianness(): 'BE' | 'LE';
   export function type(): string;
   export function tmpdir(): string;
@@ -1154,6 +1155,7 @@ declare namespace TsrNodeAssert {
   function strictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
   function notStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
   function deepEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+  function notDeepEqual(actual: unknown, expected: unknown, message?: string | Error): void;
   function deepStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
   function notDeepStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
   function fail(message?: string | Error): never;
@@ -1176,6 +1178,7 @@ declare module 'node:assert' {
   export import strictEqual = TsrNodeAssert.strictEqual;
   export import notStrictEqual = TsrNodeAssert.notStrictEqual;
   export import deepEqual = TsrNodeAssert.deepEqual;
+  export import notDeepEqual = TsrNodeAssert.notDeepEqual;
   export import deepStrictEqual = TsrNodeAssert.deepStrictEqual;
   export import notDeepStrictEqual = TsrNodeAssert.notDeepStrictEqual;
   export import fail = TsrNodeAssert.fail;
@@ -1278,6 +1281,10 @@ declare namespace TsrNodeUtil {
   function deprecate<T extends Function>(fn: T, msg: string, code?: string): T;
   function inherits(constructor: unknown, superConstructor: unknown): void;
   function stripVTControlCharacters(str: string): string;
+  interface StyleTextOptions {
+    validateStream?: boolean;
+  }
+  function styleText(format: string | readonly string[], text: string, options?: StyleTextOptions): string;
   /** @types/node's overloads. */
   function callbackify(fn: () => Promise<void>): (callback: (err: NodeJS.ErrnoException) => void) => void;
   function callbackify<TResult>(fn: () => Promise<TResult>): (callback: (err: NodeJS.ErrnoException | null, result: TResult) => void) => void;
@@ -1343,6 +1350,7 @@ declare module 'node:util' {
   export import deprecate = TsrNodeUtil.deprecate;
   export import inherits = TsrNodeUtil.inherits;
   export import stripVTControlCharacters = TsrNodeUtil.stripVTControlCharacters;
+  export import styleText = TsrNodeUtil.styleText;
   export import callbackify = TsrNodeUtil.callbackify;
   export import TextEncoder = TsrNodeUtil.TextEncoder;
   export import TextDecoder = TsrNodeUtil.TextDecoder;
@@ -1358,6 +1366,7 @@ declare module 'util' {
   export import deprecate = TsrNodeUtil.deprecate;
   export import inherits = TsrNodeUtil.inherits;
   export import stripVTControlCharacters = TsrNodeUtil.stripVTControlCharacters;
+  export import styleText = TsrNodeUtil.styleText;
   export import callbackify = TsrNodeUtil.callbackify;
   export import TextEncoder = TsrNodeUtil.TextEncoder;
   export import TextDecoder = TsrNodeUtil.TextDecoder;

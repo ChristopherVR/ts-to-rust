@@ -8,7 +8,7 @@ import { moduleImports } from './node-modules-rewrite.mjs';
 
 const K = ts.SyntaxKind;
 const MODULES = new Set(['node:assert', 'assert', 'node:assert/strict', 'assert/strict']);
-const METHODS = new Set(['ok', 'equal', 'notEqual', 'strictEqual', 'notStrictEqual', 'deepEqual', 'deepStrictEqual',
+const METHODS = new Set(['ok', 'equal', 'notEqual', 'strictEqual', 'notStrictEqual', 'deepEqual', 'notDeepEqual', 'deepStrictEqual',
   'notDeepStrictEqual', 'fail', 'ifError', 'match', 'doesNotMatch', 'throws', 'rejects', 'doesNotThrow', 'doesNotReject']);
 const RUNTIME = readFileSync(new URL('./node-assert-runtime.ts', import.meta.url), 'utf8').split(/^\/\/ @part (\w+)\n/mu);
 const PARTS = new Map();
@@ -187,7 +187,7 @@ export function lowerAssert({ program, checker, files, file, fail, override, tex
     if (node.questionDotToken || node.arguments.some(ts.isSpreadElement)) fail(node, 'optional calls and spread arguments of assertions are unsupported');
     let method = target.namespace ? 'ok' : target.method;
     if (target.strict) {
-      method = { equal: 'strictEqual', notEqual: 'notStrictEqual', deepEqual: 'deepStrictEqual' }[method] ?? method;
+      method = { equal: 'strictEqual', notEqual: 'notStrictEqual', deepEqual: 'deepStrictEqual', notDeepEqual: 'notDeepStrictEqual' }[method] ?? method;
     }
     call(node, method);
   })(file);
@@ -286,6 +286,7 @@ export function lowerAssert({ program, checker, files, file, fail, override, tex
     const text = typeText(actual, node);
     const deep = method === 'deepStrictEqual' || method === 'notDeepStrictEqual';
     if (method === 'deepEqual') fail(node, 'legacy assert.deepEqual is unsupported: use assert.deepStrictEqual');
+    if (method === 'notDeepEqual') fail(node, 'legacy assert.notDeepEqual is unsupported: use assert.notDeepStrictEqual');
     const messageParam = message.kind === 'error' ? 'Error' : 'string | undefined';
     const key = `${method}:${text}:${message.kind}`;
     const present = name => [left.undefinedToo ? `${name} !== undefined` : '', left.nullToo ? `${name} !== null` : ''].filter(Boolean);

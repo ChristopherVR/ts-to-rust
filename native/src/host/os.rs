@@ -42,6 +42,11 @@ pub mod __tsr_host_os {
         s.encode_utf16().collect()
     }
 
+    pub fn dev_null() -> Vec<u16> {
+        let s = if cfg!(windows) { "\\\\.\\nul" } else { "/dev/null" };
+        s.encode_utf16().collect()
+    }
+
     pub fn endianness() -> Vec<u16> {
         let s = if cfg!(target_endian = "little") {
             "LE"

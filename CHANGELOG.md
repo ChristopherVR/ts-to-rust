@@ -5,6 +5,10 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Added `os.devNull` (`node:os`), `util.styleText(format, text, options?)` (`node:util`),
+  `assert.strict.notDeepEqual` / `node:assert/strict`'s `notDeepEqual`, and `process.versions`
+  dynamic reads (`process.versions[k]`), `in`, `Object.hasOwn`, `Object.keys`/`values`/`entries`
+  and spreading (`{ ...process.versions }`).
 - `process.env` now supports `Object.keys`, `Object.values`, `Object.entries`, `'NAME' in process.env`,
   `Object.hasOwn(process.env, name)` and spreading (`{ ...process.env }`).
 - `node:timers/promises` (`setTimeout`, `setImmediate`, `scheduler.wait`) now supports the

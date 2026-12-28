@@ -492,7 +492,7 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
       }
       const call = calledAt(ref);
       if (name === 'inherits') return inherited(ref);
-      const known = name === 'promisify' || name === 'callbackify' || name === 'format' || name === 'inspect' || name === 'isDeepStrictEqual' || name === 'deprecate' || name === 'stripVTControlCharacters'
+      const known = name === 'promisify' || name === 'callbackify' || name === 'format' || name === 'inspect' || name === 'isDeepStrictEqual' || name === 'deprecate' || name === 'stripVTControlCharacters' || name === 'styleText'
         || path[0] === 'types' && path.length === 2 && (Object.hasOwn(TYPE_CHECKS, path[1]) || FUNCTION_CHECKS.has(path[1]));
       if (!known) fail(ref, `util.${name} is not supported by the host layer`);
       if (!call) fail(ref, `util.${name} must be called directly`);
@@ -526,6 +526,39 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
           helpers.push('function __tsrStripVT(str: string): string { return str.replace(/[\\u001B\\u009B][[\\]()#;?]*((?:(?:(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]+)*|[a-zA-Z\\d]+(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]*)*)?(?:\\u0007|\\u001B\\u005C|\\u009C))|(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-nq-uy=><~]))/gu, \'\'); }');
         }
         overrides.set(call, () => `__tsrStripVT(${argsText(call.arguments)})`);
+        return;
+      }
+      if (name === 'styleText') {
+        if (call.arguments.length < 2 || call.arguments.length > 3) fail(call, 'util.styleText takes a format, text and optional options');
+        if (!ambient.has('styleText')) {
+          ambient.add('styleText');
+          helpers.push(`const __tsrStyleColors: Record<string, [number, number]> = {
+  reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24], blink: [5, 25],
+  inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29], doubleunderline: [21, 24],
+  black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39], magenta: [35, 39], cyan: [36, 39], white: [37, 39],
+  bgBlack: [40, 49], bgRed: [41, 49], bgGreen: [42, 49], bgYellow: [43, 49], bgBlue: [44, 49], bgMagenta: [45, 49], bgCyan: [46, 49], bgWhite: [47, 49],
+  framed: [51, 54], overlined: [53, 55],
+  gray: [90, 39], grey: [90, 39], redBright: [91, 39], greenBright: [92, 39], yellowBright: [93, 39], blueBright: [94, 39], magentaBright: [95, 39], cyanBright: [96, 39], whiteBright: [97, 39],
+  bgGray: [100, 49], bgGrey: [100, 49], bgRedBright: [101, 49], bgGreenBright: [102, 49], bgYellowBright: [103, 49], bgBlueBright: [104, 49], bgMagentaBright: [105, 49], bgCyanBright: [106, 49], bgWhiteBright: [107, 49],
+};
+function __tsrStyleText(format: string | readonly string[], text: string, options?: { validateStream?: boolean }): string {
+  const validate = options?.validateStream !== false;
+  const list = typeof format === 'string' ? [format] : format;
+  for (const name of list) {
+    if (__tsrStyleColors[name] === undefined) throw new TypeError('The argument \\'format\\' must be one of the supported style names. Received ' + JSON.stringify(name));
+  }
+  if (validate && (!process.stdout.isTTY || process.env['NO_COLOR'] !== undefined || process.env['NODE_DISABLE_COLORS'] !== undefined)) return text;
+  let out = text;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const pair = __tsrStyleColors[list[i]!]!;
+    const open = '\\u001b[' + String(pair[0]) + 'm';
+    const close = '\\u001b[' + String(pair[1]) + 'm';
+    out = open + out.replaceAll(close, open) + close;
+  }
+  return out;
+}`);
+        }
+        overrides.set(call, () => `__tsrStyleText(${argsText(call.arguments)})`);
         return;
       }
       return typeCheck(call, path[1]);

@@ -100,3 +100,85 @@ export function run(): string {
 }
 `);
 });
+
+test('os.devNull and process.versions enumeration and dynamic reads match Node.js', async t => {
+  await matchesNode(t, `
+import os, { devNull } from 'node:os';
+
+export function run(): string {
+  const keys = Object.keys(process.versions);
+  const values = Object.values(process.versions);
+  const entries = Object.entries(process.versions);
+  const copy: Record<string, string | undefined> = { ...process.versions, extra: '1' };
+  const k: string = 'node';
+  const missing: string = '__missing__';
+  const known: keyof typeof process.versions = 'v8';
+  return [
+    devNull === os.devNull,
+    devNull,
+    keys.includes('node'),
+    keys.length === values.length && keys.length === entries.length,
+    'node' in process.versions,
+    'toString' in process.versions,
+    '__missing__' in process.versions,
+    Object.hasOwn(process.versions, 'node'),
+    Object.hasOwn(process.versions, 'toString'),
+    process.versions[k] === process.versions.node,
+    process.versions[missing] === undefined,
+    process.versions[known] === process.versions.v8,
+    copy['node'] === process.versions.node,
+    copy['extra'],
+  ].join('|');
+}
+`);
+});
+
+test('assert.strict.notDeepEqual and node:assert/strict notDeepEqual match Node.js', async t => {
+  await matchesNode(t, `
+import assert from 'node:assert';
+import { notDeepEqual } from 'node:assert/strict';
+
+export function run(): string {
+  const out: string[] = [];
+  notDeepEqual({ a: 1 }, { a: 2 });
+  assert.strict.notDeepEqual([1, 2], [1, 3]);
+  out.push('ok');
+  try {
+    notDeepEqual({ a: 1 }, { a: 1 }, 'same obj');
+    out.push('unexpected');
+  } catch (e) {
+    if (e instanceof Error) out.push(e.name + ':' + e.message);
+  }
+  try {
+    assert.strict.notDeepEqual([1, 2], [1, 2]);
+    out.push('unexpected');
+  } catch (e) {
+    if (e instanceof Error) out.push(e.name);
+  }
+  return out.join('|');
+}
+`);
+});
+
+test('util.styleText matches Node.js', async t => {
+  await matchesNode(t, `
+import { styleText } from 'node:util';
+
+export function run(): string {
+  const out: string[] = [
+    styleText('red', 'plain-non-tty'),
+    styleText('red', 'hi', { validateStream: false }),
+    styleText(['bold', 'green'], 'ok', { validateStream: false }),
+    styleText('red', 'a ' + styleText('blue', 'b', { validateStream: false }) + ' c', { validateStream: false }),
+    styleText(['bgYellow', 'black'], 'warn', { validateStream: false }),
+  ];
+  try {
+    styleText('notARealStyle' as 'red', 'x', { validateStream: false });
+    out.push('unexpected');
+  } catch (e) {
+    if (e instanceof Error) out.push(e.name);
+  }
+  return out.join('|');
+}
+`);
+});
