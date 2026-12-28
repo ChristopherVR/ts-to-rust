@@ -1135,3 +1135,49 @@ export function typedSpread(): string {
 }
 `, ['flat', 'mathSpread', 'typedSpread']);
 });
+
+test('any parameters, returns, and any.sort/toSorted match Node.js', async t => {
+  await compareStrings(t, `
+function echo(x: any): any {
+  return x;
+}
+function addAny(a: any, b: any): any {
+  return a + b;
+}
+class Box {
+  wrap(x: any): any {
+    return { v: x };
+  }
+}
+export function anyFunctions(): string {
+  const b = new Box();
+  return [
+    String(echo(42)),
+    String(echo('hi')),
+    JSON.stringify(echo({ k: 1 })),
+    String(addAny(10, 32)),
+    String(addAny('a', 'b')),
+    JSON.stringify(b.wrap([1, 2])),
+  ].join('|');
+}
+export function anySort(): string {
+  const a: any = JSON.parse('[10, 2, 1, 20]');
+  const defaultSorted = a.toSorted();
+  const numSorted = a.toSorted((x: any, y: any) => x - y);
+  a.sort((x: any, y: any) => y - x);
+  let bad = 'none';
+  try {
+    const obj: any = JSON.parse('{}');
+    obj.sort();
+  } catch (e) {
+    bad = e instanceof TypeError ? 'TypeError' : 'other';
+  }
+  return [
+    JSON.stringify(defaultSorted),
+    JSON.stringify(numSorted),
+    JSON.stringify(a),
+    bad,
+  ].join('|');
+}
+`, ['anyFunctions', 'anySort']);
+});

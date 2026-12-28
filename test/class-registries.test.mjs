@@ -261,7 +261,7 @@ export function f(): string { registry.M = Like; return new registry.M().hi(); }
 export function f(): string { Object.assign(registry, { M: Sub }); return new registry.M().hi(); }`, /unsupported call.*Object\.assign/u],
   ['passed as any', `const registry = { M };
 function swap(r: any): void { r.M = Sub; }
-export function f(): string { swap(registry); return new registry.M().hi(); }`, /unsupported parameter type: any/u],
+export function f(): string { swap(registry); return new registry.M().hi(); }`, /unsupported expression|unsupported parameter type: any/u],
   ['JSON.stringify', `const registry = { M };
 export function f(): string { return new registry.M().hi() + JSON.stringify(registry); }`, /JSON\.stringify of an object/u],
   ['a generic class the program may replace', `${BOX}class Other2<T> extends Box<T> {}

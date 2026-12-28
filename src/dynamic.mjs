@@ -152,7 +152,7 @@ export function createDynamic(ctx) {
     || type.isIntersection() && type.types.some(anyLike);
   const VIEW_RESULTS = new Set(['at', 'concat', 'copyWithin', 'fill', 'pop', 'reverse', 'shift', 'slice', 'sort', 'splice', 'toSorted']);
   const ANY_RESULTS = new Set(['at', 'concat', 'copyWithin', 'every', 'fill', 'filter', 'find', 'findIndex', 'findLast', 'findLastIndex',
-    'flatMap', 'map', 'pop', 'reduce', 'reverse', 'shift', 'slice', 'some', 'splice']);
+    'flatMap', 'map', 'pop', 'reduce', 'reverse', 'shift', 'slice', 'some', 'sort', 'splice', 'toSorted']);
   function declaredDynamic(node) {
     node = ctx.stripParens(node);
     while (ts.isAsExpression(node) || ts.isNonNullExpression(node) || ts.isParenthesizedExpression(node)
@@ -720,8 +720,11 @@ export function createDynamic(ctx) {
             ir: dyn(name.toLowerCase(), [recvIr, argsToDynArray(args, locals)]) };
         });
       }
-      if ((name === 'sort' || name === 'toSorted') && !isAny(callee.expression) && isArrayLikeType(checker.getTypeAtLocation(callee.expression))) {
-        return invoke(received => sorted(name === 'sort' ? received : dyn('box', [dyn('snapshot', [received])]), node, locals));
+      if ((name === 'sort' || name === 'toSorted') && (unknown || isArrayLikeType(checker.getTypeAtLocation(callee.expression)))) {
+        return invoke(received => {
+          const recvIr = unknown ? expectMethod('expectarray', received, callee) : received;
+          return sorted(name === 'sort' ? recvIr : dyn('box', [dyn('snapshot', [recvIr])]), node, locals);
+        });
       }
       if (name === 'hasOwnProperty' || name === 'toString') {
         // V8 names the callee in the TypeError of an own property that is not a function.
@@ -1054,6 +1057,7 @@ export function createDynamic(ctx) {
         && ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === 'keys'
         && ts.isIdentifier(call.expression.expression) && call.expression.expression.text === 'Object') return false;
     const contextual = checker.getContextualType(node);
+    if (contextual && (contextual.flags & F.Any)) return true;
     const expected = contextual ? ctx.valueType(contextual) : ctx.valueType(checker.getTypeAtLocation(node));
     if (expected === DYN) return true;
     if (contextual) return false;
@@ -1204,7 +1208,7 @@ export function createDynamic(ctx) {
   function update(node, locals) {
     // Handle mutations before the static array statement paths (especially reverse).
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-        && (ARRAY_CHANGES.has(node.expression.name.text) || node.expression.name.text === 'push' || node.expression.name.text === 'sort' && !isAny(node.expression.expression))
+        && (ARRAY_CHANGES.has(node.expression.name.text) || node.expression.name.text === 'push' || node.expression.name.text === 'sort')
         && dynamicIn(node.expression.expression, locals)) {
       const mutation = call(node, locals);
       if (mutation) return [{ kind: 'expr', value: mutation.ir }];

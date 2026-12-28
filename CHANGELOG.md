@@ -5,6 +5,10 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Added support for `any` parameters and return types on user-written functions and methods
+  (including `Promise<any>`), `sort()` / `toSorted()` on `any`-typed dynamic arrays, and abstract
+  generic base classes whose non-overridden methods wrap `this` in a subclass at a larger type
+  (e.g. `abstract class Schema<T> { array(): Schema<T[]> { return new ArraySchema<T>(this); } }`).
 - Added `fs.readdirSync` and `fs.promises.readdir` `{ withFileTypes: true }` (`Dirent`) and
   `{ recursive: true }` support, and the `node:querystring` built-in module (`parse`, `decode`,
   `stringify`, `encode`, `escape`, `unescape`).

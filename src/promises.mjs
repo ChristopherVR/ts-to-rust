@@ -231,6 +231,7 @@ export function createPromiseLowering(ctx) {
     if (!argument) return '';
     // A promise that never fulfills (`Promise<never>`, from `Promise.reject`) holds no value.
     if (argument.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Never)) return 'promise<void>';
+    if (argument.flags & ts.TypeFlags.Any) return 'promise<dyn>';
     // A promise keeps its fulfillment after the resolving call has returned.
     // (A function is held as an owned function value.)
     const owned = ctx.ownedType(argument);

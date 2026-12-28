@@ -5824,12 +5824,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (!ts.isIdentifier(parameter.name) && parameter.modifiers?.length) fail(parameter, 'a parameter property must be a name');
       const declared = checker.getTypeAtLocation(parameter);
-      // A method's `unknown` parameter (not compiled per use) takes dynamic values; so does an
+      // A method's `unknown` or `any` parameter (not compiled per use) takes dynamic values; so does an
       // `object` parameter given something other than an object with identity.
-      let type = declared.flags & ts.TypeFlags.Any && unknownTypes[index] === DYN ? DYN
-        // A `never` parameter (`assertNever(value: never)`) takes what its callers pass, which
-        // types cannot rule out (a cast, a number no member of an enum has).
-        : declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Never) ? unknownTypes[index] ?? DYN
+      let type = declared.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never) ? unknownTypes[index] ?? DYN
         : objectParameter(declared) ? unknownTypes[index] ?? valueType(declared) : valueType(declared);
       if (!type) fail(parameter, 'unsupported parameter type: ' + unsupportedType(declared));
       if (parameter.dotDotDotToken && type !== DYN && (!elementOf(unshared(type)) || tupleOf(type))) fail(parameter, 'a rest parameter must be an array');
@@ -5848,7 +5845,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A function that never returns (`never`: it always throws or loops forever) has an
     // uninhabited result, `Infallible`.
     let result = holes.resultType(implementation) ?? (returned && (returned.flags & ts.TypeFlags.Void ? 'void'
-      : returned.flags & ts.TypeFlags.Never ? 'never' : ownedType(returned)));
+      : returned.flags & ts.TypeFlags.Never ? 'never' : returned.flags & ts.TypeFlags.Any ? DYN : ownedType(returned)));
     if (!result || nullishOf(result) && hasFn(result)) result = promises.getterResult(implementation, returned) ?? result;
     if (fnOf(definedOf(result) ?? result) && (ts.isGetAccessorDeclaration(implementation) || returnsOwnedFunction(implementation))) {
       // A function returning a closure that captures its locals (or a stored function value):
@@ -29310,20 +29307,67 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // not made here fails where it is used.)
   function instantiateWithin() {
     const saved = typeSubst;
+    const scannedBodies = new Set();
+    const scanNode = (node, skipGrowingOf) => {
+      if (skipGrowingOf && ts.isMethodDeclaration(node) && !node.modifiers?.some(m => m.kind === K.StaticKeyword)
+          && growing(skipGrowingOf, node)) return;
+      if (ts.isNewExpression(node) || ts.isTypeReferenceNode(node)) {
+        const type = ts.isTypeReferenceNode(node) ? checker.getTypeFromTypeNode(node) : checker.getTypeAtLocation(node);
+        const template = type?.symbol && classBySymbol.get(type.symbol);
+        if (template?.generic && (template.baseUnit || template.extended) && template.instances.size < 31
+            && containsTypeParameter(type) && closedType(type)) classOfType(type, node);
+      }
+      if (ts.isCallExpression(node) && !q(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression)) {
+        const recvType = checker.getTypeAtLocation(node.expression.expression);
+        if (recvType && (!containsTypeParameter(recvType) || closedType(recvType))) {
+          const recvClass = classOfType(recvType, node.expression.expression);
+          if (recvClass) {
+            const key = node.expression.name.text;
+            let owner = recvClass;
+            let found;
+            while (owner) {
+              const m = owner.members.get(key);
+              if (m) { found = m; break; }
+              owner = owner.base;
+            }
+            if (found?.kind === 'method' && found.binding?.generic && found.decl.body && found.class.template
+                && growing(found.class.template, found.decl)) {
+              const bodyKey = `${found.class.name}::${found.key}`;
+              if (!scannedBodies.has(bodyKey)) {
+                scannedBodies.add(bodyKey);
+                const prev = typeSubst;
+                typeSubst = found.class.subst;
+                try {
+                  scanNode(found.decl.body, undefined);
+                } finally {
+                  typeSubst = prev;
+                }
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, child => scanNode(child, skipGrowingOf));
+    };
     try {
       for (let index = 0; index < classList.length; index++) {
         const info = classList[index];
         if (!info.template) continue;
         typeSubst = info.subst;
-        (function scan(node) {
-          if (ts.isNewExpression(node) || ts.isTypeReferenceNode(node)) {
-            const type = ts.isTypeReferenceNode(node) ? checker.getTypeFromTypeNode(node) : checker.getTypeAtLocation(node);
-            const template = type?.symbol && classBySymbol.get(type.symbol);
-            if (template?.generic && (template.baseUnit || template.extended) && template.instances.size < 31
-                && containsTypeParameter(type) && closedType(type)) classOfType(type, node);
-          }
-          ts.forEachChild(node, scan);
-        })(info.node);
+        scanNode(info.node, info.template);
+      }
+      typeSubst = new Map();
+      let prevCount = -1;
+      while (scannedBodies.size !== prevCount) {
+        prevCount = scannedBodies.size;
+        for (const module of modules.keys()) scanNode(module, undefined);
+        for (let index = 0; index < classList.length; index++) {
+          const info = classList[index];
+          if (!info.template) continue;
+          typeSubst = info.subst;
+          scanNode(info.node, info.template);
+        }
+        typeSubst = new Map();
       }
     } finally {
       typeSubst = saved;
@@ -30003,6 +30047,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { field, key: { kind: 'numbertext', value: index.ir } };
   }
 
+  function methodOverridden(template, key) {
+    const declares = node => node.members.some(m => !m.modifiers?.some(mod => mod.kind === K.StaticKeyword)
+      && (ts.isMethodDeclaration(m) || ts.isGetAccessorDeclaration(m) || ts.isSetAccessorDeclaration(m))
+      && m.name && (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) && m.name.text === key);
+    const extendsTemplate = (node, seen = new Set()) => {
+      if (seen.has(node)) return false;
+      seen.add(node);
+      const ext = node.heritageClauses?.find(c => c.token === K.ExtendsKeyword)?.types[0];
+      if (!ext) return false;
+      const target = ext.expression;
+      const named = ts.isIdentifier(target) ? target : ts.isPropertyAccessExpression(target) ? target.name : undefined;
+      const base = named && classBySymbol.get(canonical(checker.getSymbolAtLocation(named)));
+      if (!base) return false;
+      return base === template || extendsTemplate(base.node, seen);
+    };
+    for (const item of [...classList, ...genericTemplates]) {
+      if (item === template || item.synthetic) continue;
+      if (extendsTemplate(item.node) && declares(item.node)) return true;
+    }
+    return false;
+  }
+
   // Function names and signatures of a class's constructor, methods and accessors.
   function bindMembers(info) {
     const prefix = snake(info.name);
@@ -30017,7 +30083,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const thisType = classType(info);
     for (const member of info.methods) {
       if (member.kind === 'method' && (member.decl.typeParameters?.length
-          || info.template && !info.base && !info.template.extended && !member.base && member.decl.body && growing(info.template, member.decl))) {
+          || info.template && !info.base && (!info.template.extended || !methodOverridden(info.template, member.key)) && !member.base && member.decl.body && growing(info.template, member.decl))) {
         if (member.base) fail(member.decl, 'a generic method cannot override a method');
         member.binding = { name: memberFnName(joinName(`${prefix}${member.static ? '_static' : ''}`, snake(member.key))),
           module: info.node.getSourceFile(), declaration: member.decl, subst: info.subst, generic: true, instances: new Map(),

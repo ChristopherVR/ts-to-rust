@@ -6307,7 +6307,9 @@ function createDynamic(ctx) {
     "shift",
     "slice",
     "some",
-    "splice"
+    "sort",
+    "splice",
+    "toSorted"
   ]);
   function declaredDynamic(node) {
     node = ctx.stripParens(node);
@@ -6805,8 +6807,11 @@ function createDynamic(ctx) {
           };
         });
       }
-      if ((name === "sort" || name === "toSorted") && !isAny(callee.expression) && isArrayLikeType(checker.getTypeAtLocation(callee.expression))) {
-        return invoke((received) => sorted(name === "sort" ? received : dyn("box", [dyn("snapshot", [received])]), node, locals));
+      if ((name === "sort" || name === "toSorted") && (unknown || isArrayLikeType(checker.getTypeAtLocation(callee.expression)))) {
+        return invoke((received) => {
+          const recvIr = unknown ? expectMethod("expectarray", received, callee) : received;
+          return sorted(name === "sort" ? recvIr : dyn("box", [dyn("snapshot", [recvIr])]), node, locals);
+        });
       }
       if (name === "hasOwnProperty" || name === "toString") {
         const printed2 = calleeText(callee);
@@ -7136,6 +7141,7 @@ function createDynamic(ctx) {
     const call2 = node.parent;
     if (typescript_default.isObjectLiteralExpression(node) && typescript_default.isCallExpression(call2) && call2.arguments[0] === node && typescript_default.isPropertyAccessExpression(call2.expression) && call2.expression.name.text === "keys" && typescript_default.isIdentifier(call2.expression.expression) && call2.expression.expression.text === "Object") return false;
     const contextual = checker.getContextualType(node);
+    if (contextual && contextual.flags & F6.Any) return true;
     const expected = contextual ? ctx.valueType(contextual) : ctx.valueType(checker.getTypeAtLocation(node));
     if (expected === DYN) return true;
     if (contextual) return false;
@@ -7282,7 +7288,7 @@ function createDynamic(ctx) {
     });
   }
   function update(node, locals) {
-    if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && (ARRAY_CHANGES.has(node.expression.name.text) || node.expression.name.text === "push" || node.expression.name.text === "sort" && !isAny(node.expression.expression)) && dynamicIn(node.expression.expression, locals)) {
+    if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && (ARRAY_CHANGES.has(node.expression.name.text) || node.expression.name.text === "push" || node.expression.name.text === "sort") && dynamicIn(node.expression.expression, locals)) {
       const mutation = call(node, locals);
       if (mutation) return [{ kind: "expr", value: mutation.ir }];
     }
@@ -8006,6 +8012,7 @@ function createPromiseLowering(ctx) {
     if (argument && isThenable(argument) && !optionalThen(argument)) argument = checker.getAwaitedType(argument);
     if (!argument) return "";
     if (argument.flags & (typescript_default.TypeFlags.Void | typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Never)) return "promise<void>";
+    if (argument.flags & typescript_default.TypeFlags.Any) return "promise<dyn>";
     const owned = ctx.ownedType(argument);
     const inner2 = ctx.fnOf(owned) ? ctx.toFunc(owned) : owned;
     if (inner2 === "unit" || inner2 === "void") return "promise<void>";
@@ -74567,7 +74574,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (!typescript_default.isIdentifier(parameter.name) && parameter.modifiers?.length) fail2(parameter, "a parameter property must be a name");
       const declared3 = checker.getTypeAtLocation(parameter);
-      let type = declared3.flags & typescript_default.TypeFlags.Any && unknownTypes[index] === DYN ? DYN : declared3.flags & (typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.Never) ? unknownTypes[index] ?? DYN : objectParameter(declared3) ? unknownTypes[index] ?? valueType(declared3) : valueType(declared3);
+      let type = declared3.flags & (typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.Never) ? unknownTypes[index] ?? DYN : objectParameter(declared3) ? unknownTypes[index] ?? valueType(declared3) : valueType(declared3);
       if (!type) fail2(parameter, "unsupported parameter type: " + unsupportedType(declared3));
       if (parameter.dotDotDotToken && type !== DYN && (!elementOf(unshared(type)) || tupleOf(type))) fail2(parameter, "a rest parameter must be an array");
       if (hasFn(type) && !fnOf(definedOf(type) ?? type)) fail2(parameter, "function values inside parameter types are unsupported");
@@ -74581,7 +74588,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
     const signature2 = checker.getSignatureFromDeclaration(implementation);
     const returned2 = signature2 && checker.getReturnTypeOfSignature(signature2);
-    let result = holes.resultType(implementation) ?? (returned2 && (returned2.flags & typescript_default.TypeFlags.Void ? "void" : returned2.flags & typescript_default.TypeFlags.Never ? "never" : ownedType(returned2)));
+    let result = holes.resultType(implementation) ?? (returned2 && (returned2.flags & typescript_default.TypeFlags.Void ? "void" : returned2.flags & typescript_default.TypeFlags.Never ? "never" : returned2.flags & typescript_default.TypeFlags.Any ? DYN : ownedType(returned2)));
     if (!result || nullishOf(result) && hasFn(result)) result = promises.getterResult(implementation, returned2) ?? result;
     if (fnOf(definedOf(result) ?? result) && (typescript_default.isGetAccessorDeclaration(implementation) || returnsOwnedFunction(implementation))) {
       result = toFunc(result);
@@ -95468,19 +95475,67 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function instantiateWithin() {
     const saved = typeSubst;
+    const scannedBodies = /* @__PURE__ */ new Set();
+    const scanNode = (node, skipGrowingOf) => {
+      if (skipGrowingOf && typescript_default.isMethodDeclaration(node) && !node.modifiers?.some((m) => m.kind === K81.StaticKeyword) && growing(skipGrowingOf, node)) return;
+      if (typescript_default.isNewExpression(node) || typescript_default.isTypeReferenceNode(node)) {
+        const type = typescript_default.isTypeReferenceNode(node) ? checker.getTypeFromTypeNode(node) : checker.getTypeAtLocation(node);
+        const template = type?.symbol && classBySymbol.get(type.symbol);
+        if (template?.generic && (template.baseUnit || template.extended) && template.instances.size < 31 && containsTypeParameter(type) && closedType(type)) classOfType(type, node);
+      }
+      if (typescript_default.isCallExpression(node) && !q(node) && typescript_default.isPropertyAccessExpression(node.expression) && !q(node.expression)) {
+        const recvType = checker.getTypeAtLocation(node.expression.expression);
+        if (recvType && (!containsTypeParameter(recvType) || closedType(recvType))) {
+          const recvClass = classOfType(recvType, node.expression.expression);
+          if (recvClass) {
+            const key = node.expression.name.text;
+            let owner = recvClass;
+            let found;
+            while (owner) {
+              const m = owner.members.get(key);
+              if (m) {
+                found = m;
+                break;
+              }
+              owner = owner.base;
+            }
+            if (found?.kind === "method" && found.binding?.generic && found.decl.body && found.class.template && growing(found.class.template, found.decl)) {
+              const bodyKey = `${found.class.name}::${found.key}`;
+              if (!scannedBodies.has(bodyKey)) {
+                scannedBodies.add(bodyKey);
+                const prev = typeSubst;
+                typeSubst = found.class.subst;
+                try {
+                  scanNode(found.decl.body, void 0);
+                } finally {
+                  typeSubst = prev;
+                }
+              }
+            }
+          }
+        }
+      }
+      typescript_default.forEachChild(node, (child) => scanNode(child, skipGrowingOf));
+    };
     try {
       for (let index = 0; index < classList.length; index++) {
         const info = classList[index];
         if (!info.template) continue;
         typeSubst = info.subst;
-        (function scan(node) {
-          if (typescript_default.isNewExpression(node) || typescript_default.isTypeReferenceNode(node)) {
-            const type = typescript_default.isTypeReferenceNode(node) ? checker.getTypeFromTypeNode(node) : checker.getTypeAtLocation(node);
-            const template = type?.symbol && classBySymbol.get(type.symbol);
-            if (template?.generic && (template.baseUnit || template.extended) && template.instances.size < 31 && containsTypeParameter(type) && closedType(type)) classOfType(type, node);
-          }
-          typescript_default.forEachChild(node, scan);
-        })(info.node);
+        scanNode(info.node, info.template);
+      }
+      typeSubst = /* @__PURE__ */ new Map();
+      let prevCount = -1;
+      while (scannedBodies.size !== prevCount) {
+        prevCount = scannedBodies.size;
+        for (const module of modules.keys()) scanNode(module, void 0);
+        for (let index = 0; index < classList.length; index++) {
+          const info = classList[index];
+          if (!info.template) continue;
+          typeSubst = info.subst;
+          scanNode(info.node, info.template);
+        }
+        typeSubst = /* @__PURE__ */ new Map();
       }
     } finally {
       typeSubst = saved;
@@ -96100,6 +96155,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (index.type !== "f64") fail2(node.argumentExpression, "an array-like object is indexed with numbers");
     return { field, key: { kind: "numbertext", value: index.ir } };
   }
+  function methodOverridden(template, key) {
+    const declares2 = (node) => node.members.some((m) => !m.modifiers?.some((mod) => mod.kind === K81.StaticKeyword) && (typescript_default.isMethodDeclaration(m) || typescript_default.isGetAccessorDeclaration(m) || typescript_default.isSetAccessorDeclaration(m)) && m.name && (typescript_default.isIdentifier(m.name) || typescript_default.isStringLiteral(m.name)) && m.name.text === key);
+    const extendsTemplate = (node, seen = /* @__PURE__ */ new Set()) => {
+      if (seen.has(node)) return false;
+      seen.add(node);
+      const ext = node.heritageClauses?.find((c) => c.token === K81.ExtendsKeyword)?.types[0];
+      if (!ext) return false;
+      const target = ext.expression;
+      const named3 = typescript_default.isIdentifier(target) ? target : typescript_default.isPropertyAccessExpression(target) ? target.name : void 0;
+      const base = named3 && classBySymbol.get(canonical(checker.getSymbolAtLocation(named3)));
+      if (!base) return false;
+      return base === template || extendsTemplate(base.node, seen);
+    };
+    for (const item of [...classList, ...genericTemplates]) {
+      if (item === template || item.synthetic) continue;
+      if (extendsTemplate(item.node) && declares2(item.node)) return true;
+    }
+    return false;
+  }
   function bindMembers(info) {
     const prefix = snake(info.name);
     const owner = ctorOwnerOf(info);
@@ -96120,7 +96194,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const thisType = classType(info);
     for (const member of info.methods) {
-      if (member.kind === "method" && (member.decl.typeParameters?.length || info.template && !info.base && !info.template.extended && !member.base && member.decl.body && growing(info.template, member.decl))) {
+      if (member.kind === "method" && (member.decl.typeParameters?.length || info.template && !info.base && (!info.template.extended || !methodOverridden(info.template, member.key)) && !member.base && member.decl.body && growing(info.template, member.decl))) {
         if (member.base) fail2(member.decl, "a generic method cannot override a method");
         member.binding = {
           name: memberFnName(joinName(`${prefix}${member.static ? "_static" : ""}`, snake(member.key))),

@@ -93,7 +93,7 @@ impl Emitter<'_> {
     /// A runtime call returning `Result<T, Error>`: its `TypeError` propagates where a
     /// `catch` could see it, and otherwise ends the program as an uncaught error does.
     pub(super) fn dyn_throwing(&self, call: String, propagate: bool) -> String {
-        if self.catches && !propagate {
+        if self.catches && !propagate && self.current_fallible.get() {
             return call;
         }
         if self.catches

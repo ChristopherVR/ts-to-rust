@@ -102,3 +102,45 @@ test('generic uses fail closed when no supported type can be inferred', t => {
     assert.match(result.stderr, message, source);
   }
 });
+
+test('abstract generic base class with growing methods wrapping subclasses matches Node.js', async t => {
+  const { matchesNode } = await import('./support/host.mjs');
+  await matchesNode(t, `
+abstract class Schema<T> {
+  abstract parse(input: unknown): T;
+  array(): Schema<T[]> {
+    return new ArraySchema<T>(this);
+  }
+}
+class NumberSchema extends Schema<number> {
+  parse(input: unknown): number {
+    return Number(input);
+  }
+}
+class StringSchema extends Schema<string> {
+  parse(input: unknown): string {
+    return String(input);
+  }
+}
+class ArraySchema<T> extends Schema<T[]> {
+  readonly item: Schema<T>;
+  constructor(item: Schema<T>) {
+    super();
+    this.item = item;
+  }
+  parse(input: unknown): T[] {
+    return (input as unknown[]).map(x => this.item.parse(x));
+  }
+}
+export function run(): string {
+  const nums = new NumberSchema().array();
+  const grid = nums.array();
+  const tags = new StringSchema().array();
+  return [
+    JSON.stringify(nums.parse([1, 2, 3])),
+    JSON.stringify(grid.parse([[4, 5], [6]])),
+    JSON.stringify(tags.parse(['a', 'b'])),
+  ].join('|');
+}
+`);
+});
