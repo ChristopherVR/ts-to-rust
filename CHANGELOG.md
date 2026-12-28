@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.161
+
+- Keep literals passed to library any parameters statically typed (8327b878)
+
+Built from main commit 8327b878e41a336a7ac862374f7d498435fb6d01.
+
 ## Unreleased
 
 - Added `node:child_process` (`execFileSync` and `spawnSync` with `{ cwd?, input?, encoding? }` and
