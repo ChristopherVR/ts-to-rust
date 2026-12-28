@@ -89,7 +89,8 @@ const HOST_TYPES = new Map([
   ['Hmac', { type: 'host<hash>', members: { update: 'function', digest: 'function' } }],
   ['Stats', { type: 'host<stats>', members: { isFile: 'function', isDirectory: 'function',
     isSymbolicLink: 'function', size: 'number', mtimeMs: 'number', atimeMs: 'number',
-    ctimeMs: 'number', birthtimeMs: 'number' } }],
+    ctimeMs: 'number', birthtimeMs: 'number', mtime: 'object', atime: 'object',
+    ctime: 'object', birthtime: 'object' } }],
   ...CANVAS_TYPES,
 ]);
 // The globals only the browser target has (`--target browser`, see src/canvas.mjs).
@@ -2145,6 +2146,22 @@ export function createHost(ctx) {
       case 'randomBytes':
         expect([1], 'a size (the callback form is unsupported)');
         return host('nodeCrypto.randomBytes', [lower(args[0], locals, 'f64', 'the size')], 'host<buffer>');
+      case 'randomInt': {
+        expect([1, 2], 'max or min and max (the callback form is unsupported)');
+        const min = args.length === 2 ? lower(args[0], locals, 'f64', 'min') : { kind: 'literal', type: 'f64', value: '0' };
+        const max = lower(args[args.length - 1], locals, 'f64', 'max');
+        return host('nodeCrypto.randomInt', [min, max], 'f64');
+      }
+      case 'randomFillSync': {
+        expect([1, 2, 3], 'a Buffer and optional offset and size');
+        const buf = lower(args[0], locals, 'host<buffer>', 'the Buffer');
+        const offset = args[1] && !ctx.isUndefined(args[1]) ? lower(args[1], locals, 'f64', 'the offset')
+          : { kind: 'literal', type: 'f64', value: '0' };
+        const size = args[2] && !ctx.isUndefined(args[2])
+          ? ctx.coerce(ctx.expression(strip(args[2]), locals), 'optionalnumber', args[2])
+          : { kind: 'undefined', type: 'optionalnumber' };
+        return host('nodeCrypto.randomFillSync', [buf, offset, size], 'host<buffer>');
+      }
       case 'randomUUID':
         expect([0], 'no arguments (options are unsupported)');
         return host('nodeCrypto.randomUUID', [], 'text');
@@ -2295,8 +2312,17 @@ export function createHost(ctx) {
       return host(op(base), [path(0), path(1)], promise('void'));
     }
     if (base === 'stat' || base === 'lstat') {
-      expect([1], 'a path');
-      return host(op(base), [path()], promise('host<stats>'));
+      if (promised || args.length === 1) {
+        expect([1], 'a path');
+        return host(op(base), [path()], promise('host<stats>'));
+      }
+      expect([1, 2], 'a path and optional { throwIfNoEntry }');
+      const properties = literalProperties(args[1], `${name} options`, ['throwIfNoEntry']);
+      if (!properties) fail(args[1], `${name} options must be an object literal`);
+      const flag = properties.get('throwIfNoEntry');
+      if (!flag || strip(flag).kind === K.TrueKeyword) return host(op(base), [path()], 'host<stats>');
+      if (strip(flag).kind === K.FalseKeyword) return host(`fs.${base}OptionalSync`, [path()], 'optional<host<stats>>');
+      fail(flag, `${name}: throwIfNoEntry must be a boolean literal`);
     }
     if (base === 'realpath' || base === 'mkdtemp') {
       expect([1], 'a path');
@@ -3693,6 +3719,10 @@ export function createHost(ctx) {
       const prop = node.name.text;
       if (['size', 'mtimeMs', 'atimeMs', 'ctimeMs', 'birthtimeMs'].includes(prop)) {
         return host(`stats.${prop}`, [lower(node.expression, locals, 'host<stats>', 'the Stats object')], 'f64');
+      }
+      if (['mtime', 'atime', 'ctime', 'birthtime'].includes(prop)) {
+        const ms = host(`stats.${prop}Ms`, [lower(node.expression, locals, 'host<stats>', 'the Stats object')], 'f64').ir;
+        return { type: 'date', ir: { kind: 'datecall', op: 'newtime', args: [ms] } };
       }
     }
     if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === 'CryptoKey') {

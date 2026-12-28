@@ -302,6 +302,9 @@ fn formdata() -> Scalar {
 fn stats() -> Scalar {
     Scalar::host(Host::Stats)
 }
+fn optional_stats() -> Scalar {
+    Scalar::optional(stats()).expect("optional stats")
+}
 fn promised_stats() -> Scalar {
     Scalar::promise(stats()).expect("promised stats")
 }
@@ -3560,12 +3563,30 @@ const OPS: &[Op] = &[
         true
     ),
     op!(
+        "fs.statOptionalSync",
+        FS,
+        "stat_optional",
+        None,
+        [Text],
+        Returns::Type(optional_stats),
+        true
+    ),
+    op!(
         "fs.lstatSync",
         FS,
         "lstat",
         None,
         [Text],
         Returns::Type(stats),
+        true
+    ),
+    op!(
+        "fs.lstatOptionalSync",
+        FS,
+        "lstat_optional",
+        None,
+        [Text],
+        Returns::Type(optional_stats),
         true
     ),
     op!(
@@ -4844,6 +4865,24 @@ const OPS: &[Op] = &[
         "random_bytes",
         Some("host_node_random"),
         [Number],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "nodeCrypto.randomInt",
+        NODE_CRYPTO,
+        "random_int",
+        Some("host_node_random"),
+        [Number, Number],
+        Returns::Type(number),
+        true
+    ),
+    op!(
+        "nodeCrypto.randomFillSync",
+        NODE_CRYPTO,
+        "random_fill_sync",
+        Some("host_node_random"),
+        [Value(buffer), Number, Value(optional_number)],
         Returns::Type(buffer),
         true
     ),

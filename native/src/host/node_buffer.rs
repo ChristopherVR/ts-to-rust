@@ -315,6 +315,13 @@ pub mod __tsr_host_node_buffer {
         }))
     }
 
+    /// Runs `f` on the buffer's mutable byte slice.
+    pub fn with_bytes_mut<R>(buffer: &Buffer, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        let view = &buffer.0;
+        let mut bytes = data(view);
+        f(&mut bytes[view.start..view.end])
+    }
+
     /// Buffer.from(arrayBuffer, offset, length) checks the raw values before
     /// the typed array constructor truncates them. Omitted length uses the rest.
     pub fn wrap(buffer: Buffer, offset: f64, length: Option<f64>) -> Result<Buffer, Error> {

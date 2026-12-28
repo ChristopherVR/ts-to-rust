@@ -182,3 +182,80 @@ export function run(): string {
 }
 `);
 });
+
+test('fs.Stats Date properties and statSync/lstatSync throwIfNoEntry match Node.js', async t => {
+  await matchesNode(t, `
+import { statSync, lstatSync } from 'node:fs';
+
+export function run(): string {
+  const missing = statSync('__tsr_missing_path_batch7__', { throwIfNoEntry: false });
+  const lmissing = lstatSync('__tsr_missing_path_batch7__', { throwIfNoEntry: false });
+  const existing = statSync('package.json', { throwIfNoEntry: false });
+  const lexisting = lstatSync('package.json', { throwIfNoEntry: true });
+  return [
+    missing === undefined,
+    lmissing === undefined,
+    existing !== undefined,
+    existing !== undefined && existing.isFile(),
+    existing !== undefined && existing.mtime instanceof Date,
+    existing !== undefined && existing.atime instanceof Date,
+    existing !== undefined && existing.ctime instanceof Date,
+    existing !== undefined && existing.birthtime instanceof Date,
+    existing !== undefined && existing.mtime.getTime() === Math.trunc(existing.mtimeMs),
+    lexisting.mtime.getTime() === Math.trunc(lexisting.mtimeMs),
+  ].join('|');
+}
+`);
+});
+
+test('crypto.randomInt and crypto.randomFillSync match Node.js', async t => {
+  await matchesNode(t, `
+import { randomInt, randomFillSync } from 'node:crypto';
+
+export function run(): string {
+  const out: string[] = [];
+  const a = randomInt(100);
+  const b = randomInt(-50, 50);
+  const c = randomInt(7, 8);
+  out.push(String(Number.isInteger(a) && a >= 0 && a < 100));
+  out.push(String(Number.isInteger(b) && b >= -50 && b < 50));
+  out.push(String(c));
+
+  const pairs: [number, number][] = [[0, 0], [5, 3], [1.5, 10], [0, 2 ** 48]];
+  for (const [min, max] of pairs) {
+    try {
+      randomInt(min, max);
+      out.push('unexpected');
+    } catch (e) {
+      if (e instanceof Error) out.push(e.name + ':' + e.message);
+    }
+  }
+
+  const buf = Buffer.alloc(16);
+  const ret = randomFillSync(buf, 4, 8);
+  out.push(String(ret === buf));
+  out.push(String(buf[0] === 0 && buf[3] === 0 && buf[12] === 0 && buf[15] === 0));
+  const full = Buffer.alloc(16);
+  randomFillSync(full);
+  let nonZero = false;
+  for (let i = 0; i < full.length; i++) {
+    if (full[i] !== 0) nonZero = true;
+  }
+  out.push(String(nonZero));
+
+  try {
+    randomFillSync(Buffer.alloc(4), 2, 3);
+    out.push('unexpected');
+  } catch (e) {
+    if (e instanceof Error) out.push(e.name + ':' + e.message);
+  }
+  try {
+    randomFillSync(Buffer.alloc(4), -1);
+    out.push('unexpected');
+  } catch (e) {
+    if (e instanceof Error) out.push(e.name + ':' + e.message);
+  }
+  return out.join('|');
+}
+`);
+});

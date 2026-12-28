@@ -436,20 +436,37 @@ pub mod __tsr_host_fs {
 
         pub(super) fn stat_entry(path: &str, follow: bool) -> Result<Stats, Error> {
             let stats = call(if follow { "statSync" } else { "lstatSync" }, &[text(path)])?;
+            Ok(stats_from_js(&stats))
+        }
+
+        pub(super) fn stat_entry_optional(path: &str, follow: bool) -> Result<Option<Stats>, Error> {
+            let options = Object::new();
+            let _ = Reflect::set(&options, &JsValue::from_str("throwIfNoEntry"), &JsValue::FALSE);
+            let stats = call(
+                if follow { "statSync" } else { "lstatSync" },
+                &[text(path), options.into()],
+            )?;
+            if stats.is_undefined() {
+                return Ok(None);
+            }
+            Ok(Some(stats_from_js(&stats)))
+        }
+
+        fn stats_from_js(stats: &JsValue) -> Stats {
             let test = |method: &str| {
-                Reflect::get(&stats, &JsValue::from_str(method))
+                Reflect::get(stats, &JsValue::from_str(method))
                     .ok()
                     .and_then(|method| method.dyn_into::<Function>().ok())
-                    .and_then(|method| method.call0(&stats).ok())
+                    .and_then(|method| method.call0(stats).ok())
                     .is_some_and(|value| value.is_truthy())
             };
             let number = |key: &str| {
-                Reflect::get(&stats, &JsValue::from_str(key))
+                Reflect::get(stats, &JsValue::from_str(key))
                     .ok()
                     .and_then(|value| value.as_f64())
                     .unwrap_or(0.0)
             };
-            Ok(Stats {
+            Stats {
                 is_file: test("isFile"),
                 is_dir: test("isDirectory"),
                 is_symlink: test("isSymbolicLink"),
@@ -458,7 +475,7 @@ pub mod __tsr_host_fs {
                 atime_ms: number("atimeMs"),
                 ctime_ms: number("ctimeMs"),
                 birthtime_ms: number("birthtimeMs"),
-            })
+            }
         }
 
         pub(super) fn realpath_entry(path: &str) -> Result<Vec<u16>, Error> {
@@ -672,6 +689,31 @@ pub mod __tsr_host_fs {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn stat_entry_optional(path: &str, follow: bool) -> Result<Option<Stats>, Error> {
+        let meta = if follow {
+            ::std::fs::metadata(path)
+        } else {
+            ::std::fs::symlink_metadata(path)
+        };
+        match meta {
+            Ok(meta) => Ok(Some(stats_from_meta(&meta))),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ::std::io::ErrorKind::NotFound | ::std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(io_failure(
+                &error,
+                if follow { "stat" } else { "lstat" },
+                path,
+            )),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn realpath_entry(path: &str) -> Result<Vec<u16>, Error> {
         let canon = ::std::fs::canonicalize(path)
             .map_err(|error| io_failure(&error, "lstat", path))?;
@@ -736,9 +778,19 @@ pub mod __tsr_host_fs {
         stat_entry(&path_of(path), true)
     }
 
+    /// `statSync(path, { throwIfNoEntry: false })`.
+    pub fn stat_optional(path: &[u16]) -> Result<Option<Stats>, Error> {
+        stat_entry_optional(&path_of(path), true)
+    }
+
     /// `lstatSync(path)`.
     pub fn lstat(path: &[u16]) -> Result<Stats, Error> {
         stat_entry(&path_of(path), false)
+    }
+
+    /// `lstatSync(path, { throwIfNoEntry: false })`.
+    pub fn lstat_optional(path: &[u16]) -> Result<Option<Stats>, Error> {
+        stat_entry_optional(&path_of(path), false)
     }
 
     /// `realpathSync(path)`.

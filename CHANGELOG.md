@@ -5,6 +5,9 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Added `fs.Stats` `Date` getters (`mtime`, `atime`, `ctime`, `birthtime`), `fs.statSync` /
+  `fs.lstatSync` `{ throwIfNoEntry: false }` option, and `crypto.randomInt` and
+  `crypto.randomFillSync` (`node:crypto`).
 - Added `os.devNull` (`node:os`), `util.styleText(format, text, options?)` (`node:util`),
   `assert.strict.notDeepEqual` / `node:assert/strict`'s `notDeepEqual`, and `process.versions`
   dynamic reads (`process.versions[k]`), `in`, `Object.hasOwn`, `Object.keys`/`values`/`entries`

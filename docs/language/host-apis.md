@@ -27,7 +27,7 @@ A host module is imported by name, or as a namespace or default (`import fs from
 | `__tsr_host_abort` | `AbortController`, `AbortSignal` | none (std) |
 | `__tsr_host_fs` | `node:fs`, `node:fs/promises` | none (std); `js-sys = "=0.3.107"` and `wasm-bindgen = "=0.2.130"` on `wasm32`, where Node.js's own `node:fs` does the I/O |
 | `__tsr_host_os` | `node:os` | none (std) |
-| `__tsr_host_node_crypto` | `node:crypto` hashes, HMACs, `randomBytes`, `randomUUID`, `timingSafeEqual` (see [`node:crypto`](#node-js-crypto-nodecrypto)) | `md-5 = "=0.10.6"`, `sha1 = "=0.10.7"`, `sha2 = "=0.10.9"`, `sha3 = "=0.10.8"`, `ripemd = "=0.1.3"`, `hmac = "=0.12.1"` for hashes; `getrandom = "=0.3.4"` for random values on targets other than `wasm32`, `wasm-bindgen = "=0.2.130"` on `wasm32` (the host's `crypto.getRandomValues`) |
+| `__tsr_host_node_crypto` | `node:crypto` hashes, HMACs, `randomBytes`, `randomInt`, `randomFillSync`, `randomUUID`, `timingSafeEqual` (see [`node:crypto`](#node-js-crypto-nodecrypto)) | `md-5 = "=0.10.6"`, `sha1 = "=0.10.7"`, `sha2 = "=0.10.9"`, `sha3 = "=0.10.8"`, `ripemd = "=0.1.3"`, `hmac = "=0.12.1"` for hashes; `getrandom = "=0.3.4"` for random values on targets other than `wasm32`, `wasm-bindgen = "=0.2.130"` on `wasm32` (the host's `crypto.getRandomValues`) |
 | `__tsr_host_zlib` | `node:zlib` compression, decompression and `crc32` (see [`node:zlib`](#node-js-zlib-nodezlib)); compression is the runtime's own port of Node.js's zlib and Brotli | `flate2 = "=1.1.9"` (feature `zlib-rs`) and `zlib-rs = "=0.6.9"` for zlib, raw deflate and gzip; `brotli-decompressor = "=6.4.2"`, `alloc-no-stdlib = "=3.0.0"` and `alloc-stdlib = "=0.3.0"` for Brotli (Brotli compression needs only `brotli-decompressor`, for its static dictionary); `zstd-safe = "=7.2.4"` (features `std`, `experimental`, `zstdmt`, `no_asm`) and `zstd-sys = "=2.0.16"` for Zstandard on targets other than `wasm32` (zstd is C, so these need a C compiler), `js-sys = "=0.3.107"` and `wasm-bindgen = "=0.2.130"` on `wasm32`, where Node.js's own `node:zlib` does the work |
 | `__tsr_host_console` | Console output, inspection of primitives, groups and assertions | none (std) |
 | `__tsr_host_path` | `node:path` | none (std) |
@@ -291,7 +291,7 @@ Named imports of these functions (also from `fs` and `fs/promises`):
 | `rmSync(path, { recursive, force })`, `rm(path, { recursive, force })` | Removes a file or directory. |
 | `renameSync(oldPath, newPath)`, `rename(oldPath, newPath)` | Renames a file or directory. |
 | `copyFileSync(src, dest)`, `copyFile(src, dest)` | Copies a file. |
-| `statSync(path)`, `stat(path)`, `lstatSync(path)`, `lstat(path)` | Returns `Stats` (`isFile()`, `isDirectory()`, `isSymbolicLink()`, `size`, `mtimeMs`, `atimeMs`, `ctimeMs`, `birthtimeMs`). |
+| `statSync(path, options?)`, `stat(path)`, `lstatSync(path, options?)`, `lstat(path)` | Returns `Stats` (`isFile()`, `isDirectory()`, `isSymbolicLink()`, `size`, `mtimeMs`, `atimeMs`, `ctimeMs`, `birthtimeMs`, `mtime`, `atime`, `ctime`, `birthtime`). `statSync` and `lstatSync` accept `{ throwIfNoEntry?: boolean }`, returning `undefined` when `throwIfNoEntry: false` and the entry does not exist. |
 | `realpathSync(path)`, `realpath(path)` | Resolves canonical path. |
 | `mkdtempSync(prefix)`, `mkdtemp(prefix)` | Creates a unique temporary directory with 6 random characters appended. |
 | `rmdirSync(path)`, `rmdir(path)` | Removes an empty directory. |
@@ -662,10 +662,12 @@ export function sign(key: Uint8Array, message: string): string {
 - `hash.copy()` copies a running hash (an HMAC has no `copy`).
 - `hash(algorithm, data, outputEncoding?)` hashes at once: `'hex'` by default, `'buffer'` for a `Buffer`.
 - `randomBytes(size)` returns a `Buffer` of random bytes from the operating system (on `wasm32`, the JavaScript host's `crypto.getRandomValues`, as for `randomUUID`). A size outside 0 to 2^31 - 1 (or `NaN`) throws Node.js's `RangeError`; a fraction is truncated.
+- `randomInt(max)` and `randomInt(min, max)` return an unbiased cryptographically secure random integer in `[min, max)` (default `min = 0`), validating safe integers and `max - min <= 2^48 - 1` with Node.js's `TypeError` and `RangeError` messages.
+- `randomFillSync(buffer, offset?, size?)` fills a `Buffer` slice in place with random bytes and returns the `Buffer`, validating `offset` and `size` with Node.js's `RangeError` messages.
 - `randomUUID()` returns a random version 4 UUID.
 - `timingSafeEqual(a, b)` compares two `Uint8Array`s or `Buffer`s in time independent of their contents; inputs of different lengths throw `RangeError: Input buffers must have the same byte length`.
 
-Encodings (`update`'s input encoding, `digest`'s and `hash`'s output encoding) are literals: `hex`, `base64`, `base64url`, `latin1`, `binary`, `utf8`, `utf-8`, `ascii`, `utf16le`, `utf-16le`, `ucs2` or `ucs-2`. Algorithm names and encodings computed at run time, options (`outputLength`), the callback form of `randomBytes`, namespace and default imports, and the rest of `node:crypto` (ciphers, key derivation, signatures, `KeyObject`, `getHashes`, `randomInt`, `webcrypto`, streams of hashes) fail at conversion. The digests are byte-exact (they are defined by their input); the error objects have Node.js's `name` and `message` but no `code`.
+Encodings (`update`'s input encoding, `digest`'s and `hash`'s output encoding) are literals: `hex`, `base64`, `base64url`, `latin1`, `binary`, `utf8`, `utf-8`, `ascii`, `utf16le`, `utf-16le`, `ucs2` or `ucs-2`. Algorithm names and encodings computed at run time, options (`outputLength`), the callback forms of `randomBytes` and `randomInt`, namespace and default imports, and the rest of `node:crypto` (ciphers, key derivation, signatures, `KeyObject`, `getHashes`, `webcrypto`, streams of hashes) fail at conversion. The digests are byte-exact (they are defined by their input); the error objects have Node.js's `name` and `message` but no `code`.
 
 ## Node.js zlib: `node:zlib`
 

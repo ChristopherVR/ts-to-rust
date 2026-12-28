@@ -319,6 +319,108 @@ pub mod __tsr_host_node_crypto {
         Ok(buffer::from_bytes(bytes))
     }
 
+    /// `crypto.randomInt(min, max)`.
+    pub fn random_int(min: f64, max: f64) -> Result<f64, Error> {
+        fn is_safe_int(n: f64) -> bool {
+            n.is_finite() && n.fract() == 0.0 && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&n)
+        }
+        if !is_safe_int(min) {
+            let message = ::std::format!(
+                "The \"min\" argument must be a safe integer. Received type number ({})",
+                received(min)
+            );
+            return Err(Error::new("TypeError", units(&message)));
+        }
+        if !is_safe_int(max) {
+            let message = ::std::format!(
+                "The \"max\" argument must be a safe integer. Received type number ({})",
+                received(max)
+            );
+            return Err(Error::new("TypeError", units(&message)));
+        }
+        if max <= min {
+            let message = ::std::format!(
+                "The value of \"max\" is out of range. It must be greater than the value of \"min\" ({}). Received {}",
+                received(min),
+                received(max)
+            );
+            return Err(Error::new("RangeError", units(&message)));
+        }
+        let min_i = min as i64;
+        let max_i = max as i64;
+        let range = (max_i - min_i) as u64;
+        const MAX_RANGE: u64 = 281_474_976_710_655;
+        if range > MAX_RANGE {
+            let message = ::std::format!(
+                "The value of \"max - min\" is out of range. It must be <= 281474976710655. Received {}",
+                received(range as f64)
+            );
+            return Err(Error::new("RangeError", units(&message)));
+        }
+        if range == 1 {
+            return Ok(min);
+        }
+        let total = 1u64 << 48;
+        let limit = total - (total % range);
+        let mut buf = [0u8; 6];
+        loop {
+            fill_random(&mut buf);
+            let value = (u64::from(buf[0]) << 40)
+                | (u64::from(buf[1]) << 32)
+                | (u64::from(buf[2]) << 24)
+                | (u64::from(buf[3]) << 16)
+                | (u64::from(buf[4]) << 8)
+                | u64::from(buf[5]);
+            if value < limit {
+                return Ok((min_i + (value % range) as i64) as f64);
+            }
+        }
+    }
+
+    /// `crypto.randomFillSync(buffer, offset?, size?)`.
+    pub fn random_fill_sync(
+        buffer: Buffer,
+        offset: f64,
+        size: Option<f64>,
+    ) -> Result<Buffer, Error> {
+        let len = buffer::with_bytes_mut(&buffer, |bytes| bytes.len());
+        if !offset.is_finite() || offset.fract() != 0.0 || offset < 0.0 || offset > len as f64 {
+            let message = ::std::format!(
+                "The value of \"offset\" is out of range. It must be >= 0 && <= {}. Received {}",
+                len,
+                received(offset)
+            );
+            return Err(Error::new("RangeError", units(&message)));
+        }
+        let offset_u = offset as usize;
+        let size_u = match size {
+            Some(s) => {
+                if !s.is_finite() || s.fract() != 0.0 || !(0.0..=2_147_483_647.0).contains(&s) {
+                    let message = ::std::format!(
+                        "The value of \"size\" is out of range. It must be >= 0 && <= 2147483647. Received {}",
+                        received(s)
+                    );
+                    return Err(Error::new("RangeError", units(&message)));
+                }
+                let s_u = s as usize;
+                if s_u + offset_u > len {
+                    let message = ::std::format!(
+                        "The value of \"size + offset\" is out of range. It must be <= {}. Received {}",
+                        len,
+                        received(s + offset)
+                    );
+                    return Err(Error::new("RangeError", units(&message)));
+                }
+                s_u
+            }
+            None => len - offset_u,
+        };
+        buffer::with_bytes_mut(&buffer, |bytes| {
+            fill_random(&mut bytes[offset_u..offset_u + size_u]);
+        });
+        Ok(buffer)
+    }
+
     /// `crypto.randomUUID()`: a version 4 UUID.
     pub fn random_uuid() -> Vec<u16> {
         let mut bytes = [0u8; 16];

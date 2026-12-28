@@ -356,6 +356,10 @@ declare module 'node:fs' {
     readonly atimeMs: number;
     readonly ctimeMs: number;
     readonly birthtimeMs: number;
+    readonly mtime: Date;
+    readonly atime: Date;
+    readonly ctime: Date;
+    readonly birthtime: Date;
   }
   /** All of standard input, the descriptor 0. */
   export function readFileSync(path: 0): Buffer;
@@ -375,8 +379,10 @@ declare module 'node:fs' {
   export function rmSync(path: string | URL, options?: { recursive?: boolean; force?: boolean }): void;
   export function renameSync(oldPath: string | URL, newPath: string | URL): void;
   export function copyFileSync(src: string | URL, dest: string | URL): void;
-  export function statSync(path: string | URL): Stats;
-  export function lstatSync(path: string | URL): Stats;
+  export function statSync(path: string | URL, options?: { throwIfNoEntry?: true }): Stats;
+  export function statSync(path: string | URL, options: { throwIfNoEntry: false }): Stats | undefined;
+  export function lstatSync(path: string | URL, options?: { throwIfNoEntry?: true }): Stats;
+  export function lstatSync(path: string | URL, options: { throwIfNoEntry: false }): Stats | undefined;
   export function realpathSync(path: string | URL): string;
   export function mkdtempSync(prefix: string): string;
   export function rmdirSync(path: string | URL): void;
@@ -725,6 +731,9 @@ declare module 'node:crypto' {
   export function hash(algorithm: string, data: BinaryLike, outputEncoding: 'buffer'): Buffer;
   export function randomBytes(size: number): Buffer;
   export function randomBytes(size: number, callback: (error: Error | null, buffer: Buffer) => void): void;
+  export function randomInt(max: number): number;
+  export function randomInt(min: number, max: number): number;
+  export function randomFillSync(buffer: Buffer, offset?: number, size?: number): Buffer;
   export function randomUUID(): `${string}-${string}-${string}-${string}-${string}`;
   export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean;
 }
