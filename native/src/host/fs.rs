@@ -391,9 +391,9 @@ pub mod __tsr_host_fs {
     // file system, and a call there stops the instance with a panic that says so.
     #[cfg(target_arch = "wasm32")]
     use self::node::{
-        access_entry, append, copy_entry, exists_at, list, list_dirents, list_recursive, make,
-        mkdtemp_entry, read, realpath_entry, remove_entry, remove_file, rename_entry, rmdir_entry,
-        stat_entry, stat_entry_optional, truncate_entry, write,
+        access_entry, append, copy_entry, cp_entry, exists_at, list, list_dirents, list_recursive,
+        make, mkdtemp_entry, read, realpath_entry, remove_entry, remove_file, rename_entry,
+        rmdir_entry, stat_entry, stat_entry_optional, truncate_entry, write,
     };
 
     #[cfg(target_arch = "wasm32")]
@@ -560,6 +560,21 @@ pub mod __tsr_host_fs {
 
         pub(super) fn copy_entry(src: &str, dest: &str) -> Result<(), Error> {
             call("copyFileSync", &[text(src), text(dest)]).map(drop)
+        }
+
+        pub(super) fn cp_entry(
+            src: &str,
+            dest: &str,
+            recursive: bool,
+            force: bool,
+            error_on_exist: bool,
+        ) -> Result<(), Error> {
+            let opts = options(&[
+                ("recursive", recursive),
+                ("force", force),
+                ("errorOnExist", error_on_exist),
+            ]);
+            call("cpSync", &[text(src), text(dest), opts]).map(drop)
         }
 
         pub(super) fn stat_entry(path: &str, follow: bool) -> Result<Stats, Error> {
@@ -766,6 +781,59 @@ pub mod __tsr_host_fs {
         ::std::fs::copy(src, dest)
             .map(|_| ())
             .map_err(|error| system_failure(code(&error), "copyfile", Some(src), Some(dest)))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cp_entry(
+        src: &str,
+        dest: &str,
+        recursive: bool,
+        force: bool,
+        error_on_exist: bool,
+    ) -> Result<(), Error> {
+        let sep = if cfg!(windows) { '\\' } else { '/' };
+        let meta = ::std::fs::metadata(src)
+            .map_err(|error| io_failure(&error, "stat", src))?;
+        if meta.is_dir() && !recursive {
+            return Err(failure(IS_DIRECTORY, "cp", Some(src)));
+        }
+        let mut stack: Vec<(String, String)> = ::std::vec![(String::from(src), String::from(dest))];
+        while let Some((from, to)) = stack.pop() {
+            let m = ::std::fs::metadata(&from)
+                .map_err(|error| io_failure(&error, "stat", &from))?;
+            if m.is_dir() {
+                ::std::fs::create_dir_all(&to)
+                    .map_err(|error| io_failure(&error, "mkdir", &to))?;
+                let entries = ::std::fs::read_dir(&from)
+                    .map_err(|error| io_failure(&error, "scandir", &from))?;
+                for entry in entries {
+                    let entry = entry.map_err(|error| io_failure(&error, "scandir", &from))?;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let child_from = ::std::format!("{from}{sep}{name}");
+                    let child_to = ::std::format!("{to}{sep}{name}");
+                    stack.push((child_from, child_to));
+                }
+            } else {
+                if ::std::fs::symlink_metadata(&to).is_ok() && !force {
+                    if error_on_exist {
+                        let message = ::std::format!(
+                            "Path is a file: cp returned EEXIST (file already exists) {to}"
+                        );
+                        return Err(Error::new("SystemError", units(&message)));
+                    }
+                    continue;
+                }
+                if let Some(parent) = ::std::path::Path::new(&to).parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = ::std::fs::create_dir_all(parent);
+                }
+                ::std::fs::copy(&from, &to)
+                    .map(|_| ())
+                    .map_err(|error| system_failure(code(&error), "copyfile", Some(&from), Some(&to)))?;
+            }
+        }
+        Ok(())
     }
 
     /// `appendFileSync(path, text)`.
@@ -996,6 +1064,17 @@ pub mod __tsr_host_fs {
         copy_entry(&path_of(src), &path_of(dest))
     }
 
+    /// `cpSync(src, dest, { recursive, force, errorOnExist })`.
+    pub fn cp(
+        src: &[u16],
+        dest: &[u16],
+        recursive: bool,
+        force: bool,
+        error_on_exist: bool,
+    ) -> Result<(), Error> {
+        cp_entry(&path_of(src), &path_of(dest), recursive, force, error_on_exist)
+    }
+
     // @helper host_fs_streams
     /// The files of node:fs's streams by handle (`None`: a directory, which Node.js opens
     /// and fails to read).
@@ -1208,6 +1287,19 @@ pub mod __tsr_host_fs {
         let src = path_of(src);
         let dest = path_of(dest);
         host_thread(move || copy_entry(&src, &dest))
+    }
+
+    /// `cp(src, dest, { recursive, force, errorOnExist })` of `node:fs/promises`.
+    pub fn cp_async(
+        src: &[u16],
+        dest: &[u16],
+        recursive: bool,
+        force: bool,
+        error_on_exist: bool,
+    ) -> Promise<()> {
+        let src = path_of(src);
+        let dest = path_of(dest);
+        host_thread(move || cp_entry(&src, &dest, recursive, force, error_on_exist))
     }
 
     /// `stat(path)` of `node:fs/promises`.

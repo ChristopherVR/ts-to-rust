@@ -13899,6 +13899,7 @@ function createHost(ctx) {
       rm: "rm",
       rename: "rename",
       copyFile: "copyFile",
+      cp: "cp",
       stat: "stat",
       lstat: "lstat",
       realpath: "realpath",
@@ -13917,6 +13918,7 @@ function createHost(ctx) {
       rmSync: "rm",
       renameSync: "rename",
       copyFileSync: "copyFile",
+      cpSync: "cp",
       statSync: "stat",
       lstatSync: "lstat",
       realpathSync: "realpath",
@@ -13996,6 +13998,20 @@ function createHost(ctx) {
     if (base === "rename" || base === "copyFile") {
       expect([2], "a source path and a destination path");
       return host(op(base), [path(0), path(1)], promise("void"));
+    }
+    if (base === "cp") {
+      expect([2, 3], "a source path, destination path and optional { recursive, force, errorOnExist }");
+      let recursive = { kind: "literal", type: "bool", value: "false" };
+      let force = { kind: "literal", type: "bool", value: "true" };
+      let errorOnExist = { kind: "literal", type: "bool", value: "false" };
+      if (args[2]) {
+        const properties2 = literalProperties2(args[2], "cp options", ["recursive", "force", "errorOnExist"]);
+        if (!properties2) fail3(args[2], "cp options must be an object literal");
+        if (properties2.has("recursive")) recursive = lower(properties2.get("recursive"), locals, "bool", "cp recursive");
+        if (properties2.has("force")) force = lower(properties2.get("force"), locals, "bool", "cp force");
+        if (properties2.has("errorOnExist")) errorOnExist = lower(properties2.get("errorOnExist"), locals, "bool", "cp errorOnExist");
+      }
+      return host(op("cp"), [path(0), path(1), recursive, force, errorOnExist], promise("void"));
     }
     if (base === "stat" || base === "lstat") {
       if (promised || args.length === 1) {
@@ -37332,7 +37348,7 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
       }
       const call = calledAt(ref);
       if (name === "inherits") return inherited(ref);
-      const known = name === "promisify" || name === "callbackify" || name === "format" || name === "inspect" || name === "isDeepStrictEqual" || name === "deprecate" || name === "stripVTControlCharacters" || name === "styleText" || path[0] === "types" && path.length === 2 && (Object.hasOwn(TYPE_CHECKS, path[1]) || FUNCTION_CHECKS.has(path[1]));
+      const known = name === "promisify" || name === "callbackify" || name === "format" || name === "inspect" || name === "isDeepStrictEqual" || name === "deprecate" || name === "stripVTControlCharacters" || name === "styleText" || name === "parseArgs" || path[0] === "types" && path.length === 2 && (Object.hasOwn(TYPE_CHECKS, path[1]) || FUNCTION_CHECKS.has(path[1]));
       if (!known) fail3(ref, `util.${name} is not supported by the host layer`);
       if (!call) fail3(ref, `util.${name} must be called directly`);
       if (call.arguments.some(typescript_default.isSpreadElement)) fail3(call, `spread arguments to util.${name} are unsupported`);
@@ -37399,7 +37415,182 @@ function __tsrStyleText(format: string | readonly string[], text: string, option
         overrides2.set(call, () => `__tsrStyleText(${argsText(call.arguments)})`);
         return;
       }
+      if (name === "parseArgs") return parseArgsCall(call);
       return typeCheck(call, path[1]);
+    }
+    function parseArgsCall(call) {
+      if (call.arguments.length > 1) fail3(call, "util.parseArgs takes at most one config object");
+      let argsExpr = "process.argv.slice(2)";
+      let strict = true;
+      let allowPositionals;
+      let allowNegative = false;
+      const opts = [];
+      if (call.arguments.length === 1) {
+        const cfg = typescript_default.skipParentheses(call.arguments[0]);
+        if (!typescript_default.isObjectLiteralExpression(cfg)) fail3(cfg, "util.parseArgs config must be an object literal");
+        for (const prop of cfg.properties) {
+          if (!typescript_default.isPropertyAssignment(prop) && !typescript_default.isShorthandPropertyAssignment(prop)) {
+            fail3(prop, "util.parseArgs config only supports plain properties");
+          }
+          const key = prop.name.text;
+          const val = typescript_default.isPropertyAssignment(prop) ? typescript_default.skipParentheses(prop.initializer) : prop.name;
+          if (key === "args") {
+            argsExpr = textOf(val);
+          } else if (key === "strict") {
+            if (val.kind !== typescript_default.SyntaxKind.TrueKeyword && val.kind !== typescript_default.SyntaxKind.FalseKeyword) {
+              fail3(val, "util.parseArgs strict must be a boolean literal");
+            }
+            strict = val.kind === typescript_default.SyntaxKind.TrueKeyword;
+          } else if (key === "allowPositionals") {
+            if (val.kind !== typescript_default.SyntaxKind.TrueKeyword && val.kind !== typescript_default.SyntaxKind.FalseKeyword) {
+              fail3(val, "util.parseArgs allowPositionals must be a boolean literal");
+            }
+            allowPositionals = val.kind === typescript_default.SyntaxKind.TrueKeyword;
+          } else if (key === "allowNegative") {
+            if (val.kind !== typescript_default.SyntaxKind.TrueKeyword && val.kind !== typescript_default.SyntaxKind.FalseKeyword) {
+              fail3(val, "util.parseArgs allowNegative must be a boolean literal");
+            }
+            allowNegative = val.kind === typescript_default.SyntaxKind.TrueKeyword;
+          } else if (key === "options") {
+            if (!typescript_default.isObjectLiteralExpression(val)) fail3(val, "util.parseArgs options must be an object literal");
+            for (const optProp of val.properties) {
+              if (!typescript_default.isPropertyAssignment(optProp) || !(typescript_default.isIdentifier(optProp.name) || typescript_default.isStringLiteral(optProp.name))) {
+                fail3(optProp, "util.parseArgs option entries must be plain properties");
+              }
+              const optName = optProp.name.text;
+              const optObj = typescript_default.skipParentheses(optProp.initializer);
+              if (!typescript_default.isObjectLiteralExpression(optObj)) fail3(optObj, `util.parseArgs option '${optName}' must be an object literal`);
+              let optType;
+              let short;
+              let multiple = false;
+              let defaultExpr;
+              for (const field of optObj.properties) {
+                if (!typescript_default.isPropertyAssignment(field) || !typescript_default.isIdentifier(field.name)) {
+                  fail3(field, `util.parseArgs option '${optName}' only supports plain properties`);
+                }
+                const fval = typescript_default.skipParentheses(field.initializer);
+                if (field.name.text === "type") {
+                  if (!typescript_default.isStringLiteral(fval) || fval.text !== "string" && fval.text !== "boolean") {
+                    fail3(fval, `util.parseArgs option '${optName}' type must be 'string' or 'boolean'`);
+                  }
+                  optType = fval.text;
+                } else if (field.name.text === "short") {
+                  if (!typescript_default.isStringLiteral(fval) || fval.text.length !== 1) {
+                    fail3(fval, `util.parseArgs option '${optName}' short must be a single character`);
+                  }
+                  short = fval.text;
+                } else if (field.name.text === "multiple") {
+                  if (fval.kind !== typescript_default.SyntaxKind.TrueKeyword && fval.kind !== typescript_default.SyntaxKind.FalseKeyword) {
+                    fail3(fval, `util.parseArgs option '${optName}' multiple must be a boolean literal`);
+                  }
+                  multiple = fval.kind === typescript_default.SyntaxKind.TrueKeyword;
+                } else if (field.name.text === "default") {
+                  defaultExpr = textOf(fval);
+                } else {
+                  fail3(field, `util.parseArgs option '${optName}': unsupported property '${field.name.text}'`);
+                }
+              }
+              if (!optType) fail3(optObj, `util.parseArgs option '${optName}' requires a type`);
+              opts.push({ name: optName, type: optType, short, multiple, defaultExpr });
+            }
+          } else {
+            fail3(prop, `util.parseArgs option '${key}' is not supported`);
+          }
+        }
+      }
+      if (allowPositionals === void 0) allowPositionals = !strict;
+      const fnName = `__tsr_parse_args_${helperCount++}`;
+      const valueFields = opts.map((o) => {
+        const tsType = o.multiple ? o.type === "string" ? "string[]" : "boolean[]" : o.type;
+        return `${JSON.stringify(o.name)}?: ${tsType} | undefined`;
+      });
+      const valuesType = valueFields.length ? `{ ${valueFields.join("; ")} }` : `Record<string, string | undefined>`;
+      const initFields = opts.map((o, i) => {
+        const varName = `__opt_${i}`;
+        const tsType = o.multiple ? o.type === "string" ? "string[]" : "boolean[]" : o.type;
+        const init = o.defaultExpr !== void 0 ? `${o.defaultExpr}` : "undefined";
+        return `  let ${varName}: ${tsType} | undefined = ${init};
+  let __set_${i} = false;`;
+      }).join("\n");
+      const longCases = opts.map((o, i) => {
+        const setBool = (val) => o.multiple ? `if (!__set_${i} || __opt_${i} === undefined) { __opt_${i} = [${val}]; __set_${i} = true; } else { __opt_${i}.push(${val}); }` : `__opt_${i} = ${val}; __set_${i} = true;`;
+        const setStr = (valExpr) => o.multiple ? `if (!__set_${i} || __opt_${i} === undefined) { __opt_${i} = [${valExpr}]; __set_${i} = true; } else { __opt_${i}.push(${valExpr}); }` : `__opt_${i} = ${valExpr}; __set_${i} = true;`;
+        if (o.type === "boolean") {
+          return `      if (__longName === ${JSON.stringify(o.name)}) {
+        if (__hasEq) { ${strict ? `throw new TypeError("Option '--" + __longName + "' does not take an argument");` : ""} }
+        ${setBool("true")}
+        __matched = true;
+      }${allowNegative ? ` else if (__longName === ${JSON.stringify("no-" + o.name)}) {
+        if (__hasEq) { ${strict ? `throw new TypeError("Option '--" + __longName + "' does not take an argument");` : ""} }
+        ${setBool("false")}
+        __matched = true;
+      }` : ""}`;
+        }
+        return `      if (__longName === ${JSON.stringify(o.name)}) {
+        let __v: string;
+        if (__hasEq) { __v = __eqVal; }
+        else if (__i + 1 < __args.length) { __i++; __v = __args[__i]!; }
+        else { throw new TypeError("Option '--${o.name} <value>' argument missing"); }
+        ${setStr("__v")}
+        __matched = true;
+      }`;
+      }).join(" else ");
+      const shortCases = opts.filter((o) => o.short).map((o) => {
+        const i = opts.indexOf(o);
+        const setBool = o.multiple ? `if (!__set_${i} || __opt_${i} === undefined) { __opt_${i} = [true]; __set_${i} = true; } else { __opt_${i}.push(true); }` : `__opt_${i} = true; __set_${i} = true;`;
+        const setStr = (valExpr) => o.multiple ? `if (!__set_${i} || __opt_${i} === undefined) { __opt_${i} = [${valExpr}]; __set_${i} = true; } else { __opt_${i}.push(${valExpr}); }` : `__opt_${i} = ${valExpr}; __set_${i} = true;`;
+        if (o.type === "boolean") {
+          return `        if (__ch === ${JSON.stringify(o.short)}) { ${setBool} __shortMatched = true; }`;
+        }
+        return `        if (__ch === ${JSON.stringify(o.short)}) {
+          let __v: string;
+          if (__j + 1 < __arg.length) { __v = __arg.slice(__j + 1); __j = __arg.length; }
+          else if (__i + 1 < __args.length) { __i++; __v = __args[__i]!; }
+          else { throw new TypeError("Option '-${o.short}, --${o.name} <value>' argument missing"); }
+          ${setStr("__v")}
+          __shortMatched = true;
+        }`;
+      }).join(" else ");
+      const returnValues = opts.length ? `{ ${opts.map((o, i) => `${JSON.stringify(o.name)}: __opt_${i}`).join(", ")} }` : `{}`;
+      const positionalCheck = !allowPositionals && strict ? `throw new TypeError("Unexpected argument '" + __arg + "'. This command does not take positional arguments");` : `__positionals.push(__arg);`;
+      helpers.push(`function ${fnName}(__args: readonly string[]): { values: ${valuesType}; positionals: string[] } {
+${initFields}
+  const __positionals: string[] = [];
+  let __endOfOptions = false;
+  for (let __i = 0; __i < __args.length; __i++) {
+    const __arg = __args[__i]!;
+    if (__endOfOptions) {
+      ${positionalCheck}
+      continue;
+    }
+    if (__arg === '--') {
+      __endOfOptions = true;
+      continue;
+    }
+    if (__arg.startsWith('--') && __arg.length > 2) {
+      const __eq = __arg.indexOf('=');
+      const __hasEq = __eq >= 0;
+      const __longName = __hasEq ? __arg.slice(2, __eq) : __arg.slice(2);
+      const __eqVal = __hasEq ? __arg.slice(__eq + 1) : '';
+      let __matched = false;
+      ${longCases || "void __longName; void __hasEq; void __eqVal;"}
+      if (!__matched) { ${strict ? `throw new TypeError("Unknown option '--" + __longName + "'");` : ""} }
+      continue;
+    }
+    if (__arg.startsWith('-') && __arg.length > 1) {
+      for (let __j = 1; __j < __arg.length; __j++) {
+        const __ch = __arg[__j]!;
+        let __shortMatched = false;
+        ${shortCases || "void __ch;"}
+        if (!__shortMatched) { ${strict ? `throw new TypeError("Unknown option '-" + __ch + "'");` : ""} }
+      }
+      continue;
+    }
+    ${positionalCheck}
+  }
+  return { values: ${returnValues}, positionals: __positionals };
+}`);
+      overrides2.set(call, () => `${fnName}(${argsExpr})`);
     }
     function promisified(call) {
       if (call.arguments.length !== 1) fail3(call, "util.promisify takes a function");

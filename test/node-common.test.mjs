@@ -308,3 +308,96 @@ export function run(): string {
 }
 `);
 });
+
+test('fs.cpSync and fs.promises.cp copy files and directories recursively as Node.js does', async t => {
+  await matchesNode(t, `
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+export async function run(): Promise<string> {
+  const base = mkdtempSync(join(tmpdir(), 'tsr-cp-test-'));
+  try {
+    mkdirSync(join(base, 'src', 'sub'), { recursive: true });
+    writeFileSync(join(base, 'src', 'a.txt'), 'hello');
+    writeFileSync(join(base, 'src', 'sub', 'b.txt'), 'world');
+
+    cpSync(join(base, 'src'), join(base, 'dst1'), { recursive: true });
+    await cp(join(base, 'src'), join(base, 'dst2'), { recursive: true });
+
+    // force: false skips existing file
+    writeFileSync(join(base, 'dst1', 'a.txt'), 'kept');
+    cpSync(join(base, 'src'), join(base, 'dst1'), { recursive: true, force: false });
+
+    // force: false + errorOnExist: true throws
+    let existedErr = 'none';
+    try {
+      cpSync(join(base, 'src', 'a.txt'), join(base, 'dst1', 'a.txt'), { force: false, errorOnExist: true });
+    } catch (e) {
+      if (e instanceof Error) existedErr = e.name;
+    }
+
+    return [
+      readFileSync(join(base, 'dst1', 'a.txt'), 'utf8'),
+      readFileSync(join(base, 'dst1', 'sub', 'b.txt'), 'utf8'),
+      readFileSync(join(base, 'dst2', 'a.txt'), 'utf8'),
+      readFileSync(join(base, 'dst2', 'sub', 'b.txt'), 'utf8'),
+      existedErr,
+    ].join('|');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+`);
+});
+
+test('util.parseArgs matches Node.js', async t => {
+  await matchesNode(t, `
+import { parseArgs } from 'node:util';
+
+export function run(): string {
+  const r1 = parseArgs({
+    args: ['-ab', '--name=alice', '-o', 'out.txt', '--tag', 'x', '--tag=y', '--', '--not-a-flag', 'pos1'],
+    options: {
+      alpha: { type: 'boolean', short: 'a' },
+      beta: { type: 'boolean', short: 'b' },
+      name: { type: 'string' },
+      out: { type: 'string', short: 'o' },
+      tag: { type: 'string', multiple: true },
+      mode: { type: 'string', default: 'fast' },
+    },
+    allowPositionals: true,
+  });
+  const r2 = parseArgs({
+    args: ['--no-color', '-v'],
+    options: {
+      color: { type: 'boolean', default: true },
+      verbose: { type: 'boolean', short: 'v' },
+    },
+    allowNegative: true,
+  });
+  const errs: string[] = [];
+  try {
+    parseArgs({ args: ['--unknown'], options: {} });
+  } catch (e) {
+    if (e instanceof Error) errs.push(e.name + ':' + e.message);
+  }
+  try {
+    parseArgs({ args: ['pos'], options: {} });
+  } catch (e) {
+    if (e instanceof Error) errs.push(e.name + ':' + e.message);
+  }
+  try {
+    parseArgs({ args: ['--name'], options: { name: { type: 'string' } } });
+  } catch (e) {
+    if (e instanceof Error) errs.push(e.name + ':' + e.message);
+  }
+  return [
+    JSON.stringify(r1),
+    JSON.stringify(r2),
+    errs.join(';'),
+  ].join('|');
+}
+`);
+});

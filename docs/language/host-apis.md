@@ -291,6 +291,7 @@ Named imports of these functions (also from `fs` and `fs/promises`):
 | `rmSync(path, { recursive, force })`, `rm(path, { recursive, force })` | Removes a file or directory. |
 | `renameSync(oldPath, newPath)`, `rename(oldPath, newPath)` | Renames a file or directory. |
 | `copyFileSync(src, dest)`, `copyFile(src, dest)` | Copies a file. |
+| `cpSync(src, dest, options?)`, `cp(src, dest, options?)` | Copies a file or directory, with `{ recursive?, force?, errorOnExist? }`. |
 | `statSync(path, options?)`, `stat(path)`, `lstatSync(path, options?)`, `lstat(path)` | Returns `Stats` (`isFile()`, `isDirectory()`, `isSymbolicLink()`, `size`, `mtimeMs`, `atimeMs`, `ctimeMs`, `birthtimeMs`, `mtime`, `atime`, `ctime`, `birthtime`). `statSync` and `lstatSync` accept `{ throwIfNoEntry?: boolean }`, returning `undefined` when `throwIfNoEntry: false` and the entry does not exist. |
 | `realpathSync(path)`, `realpath(path)` | Resolves canonical path. |
 | `mkdtempSync(prefix)`, `mkdtemp(prefix)` | Creates a unique temporary directory with 6 random characters appended. |
@@ -760,6 +761,7 @@ Import from `node:util` or `util`: named imports, a default import or a namespac
 - `inherits(B, A)` of two classes declared at the top level of the file, as a top-level statement after both. Node.js sets the prototype of `B.prototype` to `A.prototype`, so B's objects get A's methods and are `instanceof A`; the compiler writes `class B extends A` (with `super()` first in B's constructor), which nothing in the program can tell apart when: B extends nothing; A extends nothing and has no constructor and no instance fields (so `super()` runs no code, as Node.js runs none of A's for B's objects); no code runs between B's declaration and the call (only function, interface, type and class declarations without static initializers, and other `inherits` calls), so no object of B exists before the call; and the program does not read `super_`. Other uses (ES5 constructor functions, calls inside functions, classes that fail these checks) fail at conversion, saying which check failed.
 - `stripVTControlCharacters(str)` strips ANSI/VT escape sequences as Node.js does.
 - `styleText(format, text, options?)` wraps `text` in ANSI escape codes for a style name or array of style names (with nested close-code replacement and `validateStream` / `process.stdout.isTTY` / `NO_COLOR` / `NODE_DISABLE_COLORS` handling matching Node.js).
+- `parseArgs(config?)` parses CLI arguments (`args`, `options` with `type`, `short`, `multiple`, `default`, plus `strict`, `allowPositionals`, `allowNegative`) into `{ values, positionals }` with Node.js's flag parsing and `TypeError` validation.
 
 The rest of `node:util` fails at conversion.
 

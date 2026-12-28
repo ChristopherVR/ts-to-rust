@@ -2259,11 +2259,11 @@ export function createHost(ctx) {
     if (ctx.browser) fail(node, `node:${module} is not available with --target browser, which has no file system`);
     const base = promised
       ? { readFile: 'readFile', writeFile: 'writeFile', appendFile: 'appendFile', readdir: 'readdir', mkdir: 'mkdir',
-        unlink: 'unlink', rm: 'rm', rename: 'rename', copyFile: 'copyFile', stat: 'stat', lstat: 'lstat',
+        unlink: 'unlink', rm: 'rm', rename: 'rename', copyFile: 'copyFile', cp: 'cp', stat: 'stat', lstat: 'lstat',
         realpath: 'realpath', mkdtemp: 'mkdtemp', rmdir: 'rmdir', truncate: 'truncate', access: 'access' }[name]
       : { readFileSync: 'readFile', writeFileSync: 'writeFile', appendFileSync: 'appendFile', existsSync: 'exists',
         readdirSync: 'readdir', mkdirSync: 'mkdir', unlinkSync: 'unlink', rmSync: 'rm', renameSync: 'rename',
-        copyFileSync: 'copyFile', statSync: 'stat', lstatSync: 'lstat', realpathSync: 'realpath',
+        copyFileSync: 'copyFile', cpSync: 'cp', statSync: 'stat', lstatSync: 'lstat', realpathSync: 'realpath',
         mkdtempSync: 'mkdtemp', rmdirSync: 'rmdir', truncateSync: 'truncate', accessSync: 'access' }[name];
     if (!base) fail(node, `${name} of ${module} is not supported by the host layer`);
     const op = suffix => `fs.${suffix}${promised ? '' : 'Sync'}`;
@@ -2340,6 +2340,20 @@ export function createHost(ctx) {
     if (base === 'rename' || base === 'copyFile') {
       expect([2], 'a source path and a destination path');
       return host(op(base), [path(0), path(1)], promise('void'));
+    }
+    if (base === 'cp') {
+      expect([2, 3], 'a source path, destination path and optional { recursive, force, errorOnExist }');
+      let recursive = { kind: 'literal', type: 'bool', value: 'false' };
+      let force = { kind: 'literal', type: 'bool', value: 'true' };
+      let errorOnExist = { kind: 'literal', type: 'bool', value: 'false' };
+      if (args[2]) {
+        const properties = literalProperties(args[2], 'cp options', ['recursive', 'force', 'errorOnExist']);
+        if (!properties) fail(args[2], 'cp options must be an object literal');
+        if (properties.has('recursive')) recursive = lower(properties.get('recursive'), locals, 'bool', 'cp recursive');
+        if (properties.has('force')) force = lower(properties.get('force'), locals, 'bool', 'cp force');
+        if (properties.has('errorOnExist')) errorOnExist = lower(properties.get('errorOnExist'), locals, 'bool', 'cp errorOnExist');
+      }
+      return host(op('cp'), [path(0), path(1), recursive, force, errorOnExist], promise('void'));
     }
     if (base === 'stat' || base === 'lstat') {
       if (promised || args.length === 1) {

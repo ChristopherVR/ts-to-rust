@@ -388,6 +388,7 @@ declare module 'node:fs' {
   export function rmSync(path: string | URL, options?: { recursive?: boolean; force?: boolean }): void;
   export function renameSync(oldPath: string | URL, newPath: string | URL): void;
   export function copyFileSync(src: string | URL, dest: string | URL): void;
+  export function cpSync(src: string | URL, dest: string | URL, options?: { recursive?: boolean; force?: boolean; errorOnExist?: boolean }): void;
   export function statSync(path: string | URL, options?: { throwIfNoEntry?: true }): Stats;
   export function statSync(path: string | URL, options: { throwIfNoEntry: false }): Stats | undefined;
   export function lstatSync(path: string | URL, options?: { throwIfNoEntry?: true }): Stats;
@@ -513,6 +514,7 @@ declare module 'node:fs/promises' {
   export function rm(path: string | URL, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
   export function rename(oldPath: string | URL, newPath: string | URL): Promise<void>;
   export function copyFile(src: string | URL, dest: string | URL): Promise<void>;
+  export function cp(src: string | URL, dest: string | URL, options?: { recursive?: boolean; force?: boolean; errorOnExist?: boolean }): Promise<void>;
   export function stat(path: string | URL): Promise<import('node:fs').Stats>;
   export function lstat(path: string | URL): Promise<import('node:fs').Stats>;
   export function realpath(path: string | URL): Promise<string>;
@@ -1304,6 +1306,24 @@ declare namespace TsrNodeUtil {
     validateStream?: boolean;
   }
   function styleText(format: string | readonly string[], text: string, options?: StyleTextOptions): string;
+  interface ParseArgsOptionConfig {
+    type: 'string' | 'boolean';
+    multiple?: boolean;
+    short?: string;
+    default?: string | boolean | readonly string[] | readonly boolean[];
+  }
+  type ParseArgsOptionsConfig = Record<string, ParseArgsOptionConfig>;
+  type ParseArgsOptionValue<O extends ParseArgsOptionConfig> =
+    O['multiple'] extends true
+      ? (O['type'] extends 'string' ? string[] : boolean[])
+      : (O['type'] extends 'string' ? string : boolean);
+  function parseArgs<const T extends ParseArgsOptionsConfig = Record<string, never>>(config?: {
+    args?: readonly string[];
+    options?: T;
+    strict?: boolean;
+    allowPositionals?: boolean;
+    allowNegative?: boolean;
+  }): { values: { [K in keyof T]?: ParseArgsOptionValue<T[K]> | undefined }; positionals: string[] };
   /** @types/node's overloads. */
   function callbackify(fn: () => Promise<void>): (callback: (err: NodeJS.ErrnoException) => void) => void;
   function callbackify<TResult>(fn: () => Promise<TResult>): (callback: (err: NodeJS.ErrnoException | null, result: TResult) => void) => void;
@@ -1370,6 +1390,7 @@ declare module 'node:util' {
   export import inherits = TsrNodeUtil.inherits;
   export import stripVTControlCharacters = TsrNodeUtil.stripVTControlCharacters;
   export import styleText = TsrNodeUtil.styleText;
+  export import parseArgs = TsrNodeUtil.parseArgs;
   export import callbackify = TsrNodeUtil.callbackify;
   export import TextEncoder = TsrNodeUtil.TextEncoder;
   export import TextDecoder = TsrNodeUtil.TextDecoder;
@@ -1386,6 +1407,7 @@ declare module 'util' {
   export import inherits = TsrNodeUtil.inherits;
   export import stripVTControlCharacters = TsrNodeUtil.stripVTControlCharacters;
   export import styleText = TsrNodeUtil.styleText;
+  export import parseArgs = TsrNodeUtil.parseArgs;
   export import callbackify = TsrNodeUtil.callbackify;
   export import TextEncoder = TsrNodeUtil.TextEncoder;
   export import TextDecoder = TsrNodeUtil.TextDecoder;

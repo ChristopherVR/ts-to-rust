@@ -3581,6 +3581,15 @@ const OPS: &[Op] = &[
         true
     ),
     op!(
+        "fs.cpSync",
+        FS,
+        "cp",
+        None,
+        [Text, Text, Bool, Bool, Bool],
+        Returns::Type(void),
+        true
+    ),
+    op!(
         "fs.statSync",
         FS,
         "stat",
@@ -3901,6 +3910,15 @@ const OPS: &[Op] = &[
         "copy_file_async",
         Some("host_fs_promises"),
         [Text, Text],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
+        "fs.cp",
+        FS,
+        "cp_async",
+        Some("host_fs_promises"),
+        [Text, Text, Bool, Bool, Bool],
         Returns::Type(promised_void),
         false
     ),

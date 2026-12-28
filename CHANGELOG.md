@@ -5,6 +5,9 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Added `fs.cpSync` and `fs.promises.cp` (`{ recursive, force, errorOnExist }`) and
+  `util.parseArgs(config?)` (`node:util`) with statically typed `values`, short/long/grouped/negative
+  flags, `multiple`, `default`, `--` terminator, and Node.js `TypeError` validation.
 - Expanded generated-Rust Clippy/rustc lint detection in `native/src/emitter/lints.rs` across
   arithmetic/bitwise/boolean/float-constant/branch/loop/match/closure/unit/push/no-effect source
   shapes (including top-level `const` float literals) so arbitrary valid TypeScript shapes pass
