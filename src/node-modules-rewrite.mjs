@@ -8,6 +8,7 @@ import { emitNode } from './source-edits.mjs';
 import { lowerAssert } from './node-assert.mjs';
 import { EVENT_TARGET_RE, lowerEventTarget } from './event-target.mjs';
 import { lowerNodeEvents } from './node-events.mjs';
+import { lowerQuerystring } from './node-querystring.mjs';
 import { lowerTimerPromises } from './node-timers.mjs';
 import { wrapErrorListeners } from './process-events.mjs';
 import { lowerStdioCallbacks } from './stdio-callbacks.mjs';
@@ -16,7 +17,7 @@ import { HOST_NAMESPACE_IMPORT, lowerHostNamespaces } from './host-namespaces.mj
 import { lowerProcessImports, PROCESS_STREAM_IMPORT } from './process-imports.mjs';
 import { lowerProcessInfo, PROCESS_INFO } from './process-info.mjs';
 
-const MODULES = /['"](?:node:)?(?:events|timers\/promises|assert(?:\/strict)?)['"]|process\s*\.\s*std(?:out|err)\s*\.\s*write|process\s*\.\s*hrtime\s*\(|['"](?:uncaughtException|unhandledRejection)['"]/u;
+const MODULES = /['"](?:node:)?(?:events|timers\/promises|assert(?:\/strict)?|querystring)['"]|process\s*\.\s*std(?:out|err)\s*\.\s*write|process\s*\.\s*hrtime\s*\(|['"](?:uncaughtException|unhandledRejection)['"]/u;
 
 export const hasNodeModules = text => MODULES.test(text) || HOST_NAMESPACE_IMPORT.test(text) || PROCESS_STREAM_IMPORT.test(text)
   || PROCESS_INFO.test(text) || EVENT_TARGET_RE.test(text);
@@ -24,7 +25,7 @@ export const hasNodeModules = text => MODULES.test(text) || HOST_NAMESPACE_IMPOR
 // Parts over the whole program, then parts over one module at a time.
 const PROGRAM_PARTS = [lowerNodeEvents, lowerEventTarget];
 const FILE_PARTS = [lowerHostNamespaces, lowerProcessImports, lowerTimerPromises, lowerStdioCallbacks, lowerHrtime, wrapErrorListeners, lowerAssert,
-  lowerProcessInfo];
+  lowerProcessInfo, lowerQuerystring];
 
 export function lowerNodeModules({ program, checker, files, fail, edits }) {
   const users = [...files].filter(file => !file.isDeclarationFile && !program.isSourceFileDefaultLibrary(file)

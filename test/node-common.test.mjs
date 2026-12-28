@@ -259,3 +259,52 @@ export function run(): string {
 }
 `);
 });
+
+test('fs.readdirSync and fs.promises.readdir support withFileTypes (Dirent) and recursive as Node.js does', async t => {
+  await matchesNode(t, `
+import { readdirSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
+
+export async function run(): Promise<string> {
+  const flatDirents = readdirSync('examples/text-stats', { withFileTypes: true })
+    .map(d => [d.name, d.parentPath, d.path, d.isFile(), d.isDirectory(), d.isSymbolicLink()].join(':'))
+    .sort();
+  const recNames = readdirSync('examples/text-stats', { recursive: true }).sort();
+  const recDirents = (await readdir('examples/text-stats', { recursive: true, withFileTypes: true }))
+    .map(d => [d.parentPath, d.name, d.isFile(), d.isDirectory()].join(':'))
+    .sort();
+  const asyncRec = (await readdir('examples/text-stats', { recursive: true })).sort();
+  return [
+    flatDirents.join(','),
+    recNames.join(','),
+    recNames.join(',') === asyncRec.join(','),
+    recDirents.join(','),
+  ].join('|');
+}
+`);
+});
+
+test('node:querystring parse, stringify, escape and unescape match Node.js', async t => {
+  await matchesNode(t, `
+import qs, { parse, stringify, escape, unescape, decode, encode } from 'node:querystring';
+
+export function run(): string {
+  const p1 = parse('a=1&b=hello+world&a=2&c=');
+  const p2 = qs.parse('x:1;y:2', ';', ':');
+  const p3 = decode('a=1&b=2&c=3', '&', '=', { maxKeys: 2 });
+  const pEmpty = parse('');
+  const s1 = stringify({ a: 'hello world', b: ['1', '2'], c: true, d: 42 });
+  const s2 = encode({ x: 1, y: 2 }, ';', ':');
+  return [
+    JSON.stringify(p1),
+    JSON.stringify(p2),
+    JSON.stringify(p3),
+    JSON.stringify(pEmpty),
+    s1,
+    s2,
+    escape('a b+c&d=e%f'),
+    unescape('a+b%20c%26d'),
+  ].join('|');
+}
+`);
+});

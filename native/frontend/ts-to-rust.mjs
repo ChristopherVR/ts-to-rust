@@ -11769,6 +11769,14 @@ var HOST_TYPES = new Map([
     ctime: "object",
     birthtime: "object"
   } }],
+  ["Dirent", { type: "host<dirent>", members: {
+    name: "string",
+    parentPath: "string",
+    path: "string",
+    isFile: "function",
+    isDirectory: "function",
+    isSymbolicLink: "function"
+  } }],
   ...CANVAS_TYPES
 ]);
 var BROWSER_NAMES = new Set(BROWSER_GLOBALS.map(([name]) => name));
@@ -11807,6 +11815,7 @@ var NODE_DECLARED = /* @__PURE__ */ new Set([
   "ReadableStream",
   "ReadableStreamDefaultReader",
   "Stats",
+  "Dirent",
   "Hash",
   "Hmac",
   "PerformanceEntry",
@@ -13943,8 +13952,35 @@ function createHost(ctx) {
       return host("fs.existsSync", [path()], "bool");
     }
     if (base === "readdir") {
-      expect([1], "a path (options are unsupported)");
-      return host(op("readdir"), [path()], promise("array<text>"));
+      expect([1, 2], "a path and optional { recursive, withFileTypes }");
+      if (args.length === 1) return host(op("readdir"), [path()], promise("array<text>"));
+      const properties2 = literalProperties2(args[1], `${name} options`, ["recursive", "withFileTypes"]);
+      if (!properties2) fail3(args[1], `${name} options must be an object literal`);
+      const withTypes = properties2.get("withFileTypes");
+      const wantDirents = withTypes ? strip22(withTypes).kind === K11.TrueKeyword : false;
+      if (withTypes && strip22(withTypes).kind !== K11.TrueKeyword && strip22(withTypes).kind !== K11.FalseKeyword) {
+        fail3(withTypes, `${name}: withFileTypes must be a boolean literal`);
+      }
+      const recNode = properties2.get("recursive");
+      const recursive = recNode ? lower(recNode, locals, "bool", `${name} recursive`) : { kind: "literal", type: "bool", value: "false" };
+      if (wantDirents) {
+        return host(op("readdirDirents"), [path(), recursive], promise("array<host<dirent>>"));
+      }
+      if (!recNode || strip22(recNode).kind === K11.FalseKeyword) {
+        return host(op("readdir"), [path()], promise("array<text>"));
+      }
+      if (strip22(recNode).kind === K11.TrueKeyword) {
+        return host(op("readdirRecursive"), [path()], promise("array<text>"));
+      }
+      return {
+        type: promise("array<text>"),
+        ir: {
+          kind: "conditional",
+          test: recursive,
+          yes: host(op("readdirRecursive"), [path()], promise("array<text>")).ir,
+          no: host(op("readdir"), [path()], promise("array<text>")).ir
+        }
+      };
     }
     if (base === "unlink") {
       expect([1], "a path");
@@ -15235,6 +15271,13 @@ function createHost(ctx) {
     if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && (node.name.text === "EOL" || node.name.text === "devNull") && builtinModule(node.expression)?.replace(/^node:/u, "") === "os") {
       return host(node.name.text === "EOL" ? "os.eol" : "os.devNull", [], "text");
     }
+    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === "Dirent") {
+      const prop = node.name.text;
+      if (prop === "name") return host("dirent.name", [lower(node.expression, locals, "host<dirent>", "the Dirent object")], "text");
+      if (prop === "parentPath" || prop === "path") {
+        return host("dirent.parentPath", [lower(node.expression, locals, "host<dirent>", "the Dirent object")], "text");
+      }
+    }
     if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === "Stats") {
       const prop = node.name.text;
       if (["size", "mtimeMs", "atimeMs", "ctimeMs", "birthtimeMs"].includes(prop)) {
@@ -15314,6 +15357,13 @@ function createHost(ctx) {
     }
     if (owner === "SubtleCrypto") {
       return subtleCall(node, method, lower(target.expression, locals, "host<subtle>", "crypto.subtle"), locals);
+    }
+    if (owner === "Dirent") {
+      if (["isFile", "isDirectory", "isSymbolicLink"].includes(method)) {
+        if (node.arguments.length) fail3(node, `Dirent.${method} takes no arguments`);
+        return host(`dirent.${method}`, [lower(target.expression, locals, "host<dirent>", "the Dirent object")], "bool");
+      }
+      fail3(node, `Dirent.${method} is not supported by the host layer`);
     }
     if (owner === "Stats") {
       if (["isFile", "isDirectory", "isSymbolicLink"].includes(method)) {
@@ -39734,8 +39784,162 @@ function relativeSpecifier2(from, to) {
   return path.replace(/\.(m|c)?tsx?$/u, "");
 }
 
+// src/node-querystring.mjs
+var MODULES3 = /* @__PURE__ */ new Set(["node:querystring", "querystring"]);
+var SUPPORTED = /* @__PURE__ */ new Set(["parse", "decode", "stringify", "encode", "escape", "unescape"]);
+var TYPE_FLAGS2 = typescript_default.TypeFormatFlags.NoTruncation | typescript_default.TypeFormatFlags.UseFullyQualifiedType;
+var QS_BASE_HELPERS = `function __tsrQsEscape(str: string): string {
+  return encodeURIComponent(str);
+}
+function __tsrQsUnescape(str: string): string {
+  try {
+    return decodeURIComponent(str);
+  } catch {
+    return str;
+  }
+}`;
+var QS_PARSE_HELPER = `function __tsrQsParse(
+  str: string,
+  sep?: string,
+  eq?: string,
+  options?: { maxKeys?: number },
+): Record<string, string | string[] | undefined> {
+  const out: Record<string, string | string[] | undefined> = {};
+  if (str.length === 0) return out;
+  const s = sep !== undefined && sep.length > 0 ? sep : '&';
+  const e = eq !== undefined && eq.length > 0 ? eq : '=';
+  const maxKeys = options?.maxKeys !== undefined ? options.maxKeys : 1000;
+  const parts = str.split(s);
+  const limit = maxKeys > 0 && parts.length > maxKeys ? maxKeys : parts.length;
+  for (let i = 0; i < limit; i++) {
+    const part = parts[i]!.replaceAll('+', '%20');
+    const idx = part.indexOf(e);
+    const rawKey = idx >= 0 ? part.slice(0, idx) : part;
+    const rawVal = idx >= 0 ? part.slice(idx + e.length) : '';
+    const key = __tsrQsUnescape(rawKey);
+    const val = __tsrQsUnescape(rawVal);
+    const existing = out[key];
+    if (existing === undefined) {
+      out[key] = val;
+    } else if (Array.isArray(existing)) {
+      existing.push(val);
+    } else {
+      out[key] = [existing, val];
+    }
+  }
+  return out;
+}`;
+function formatExpr(expr, type, checker) {
+  if (type.flags & typescript_default.TypeFlags.StringLike) return `__tsrQsEscape(${expr})`;
+  if (type.flags & typescript_default.TypeFlags.NumberLike) return `(Number.isFinite(${expr}) ? String(${expr}) : '')`;
+  if (type.flags & typescript_default.TypeFlags.BooleanLike) return `(${expr} ? 'true' : 'false')`;
+  if (type.flags & (typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Undefined)) return `''`;
+  return `(typeof ${expr} === 'string' ? __tsrQsEscape(${expr}) : typeof ${expr} === 'number' ? (Number.isFinite(${expr}) ? String(${expr}) : '') : typeof ${expr} === 'boolean' ? (${expr} ? 'true' : 'false') : '')`;
+}
+function appendValueCode(partsVar, ksExpr, valExpr, type, checker) {
+  const nonNull = type.isUnion?.() ? type.types.filter((t) => !(t.flags & (typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Undefined))) : [type];
+  const arrayType = nonNull.find((t) => checker.isArrayType(t));
+  if (arrayType && nonNull.length === 1) {
+    const elemType = checker.getTypeArguments(arrayType)[0];
+    return `for (const __v of ${valExpr}) { ${partsVar}.push(${ksExpr} + ${formatExpr("__v", elemType, checker)}); }`;
+  }
+  if (arrayType) {
+    const elemType = checker.getTypeArguments(arrayType)[0];
+    return `if (Array.isArray(${valExpr})) { for (const __v of ${valExpr}) { ${partsVar}.push(${ksExpr} + ${formatExpr("__v", elemType, checker)}); } } else { ${partsVar}.push(${ksExpr} + ${formatExpr(valExpr, type, checker)}); }`;
+  }
+  return `${partsVar}.push(${ksExpr} + ${formatExpr(valExpr, type, checker)});`;
+}
+function lowerQuerystring({ checker, file, fail: fail3, override, helper, textOf }) {
+  const { statements, bindings } = moduleImports(file, checker, MODULES3, fail3);
+  if (!statements.length) return;
+  for (const binding of bindings.values()) {
+    if (binding.name && !SUPPORTED.has(binding.name) && !binding.typeOnly) {
+      fail3(binding.element, `node:querystring's ${binding.name} is not supported`);
+    }
+  }
+  let usedBase = false;
+  let usedParse = false;
+  let strCount = 0;
+  const visit = (node) => {
+    if (typescript_default.isCallExpression(node) && !node.questionDotToken) {
+      let fnName;
+      if (typescript_default.isIdentifier(node.expression)) {
+        const found = importedMeaning(node.expression, checker, bindings);
+        if (found?.name && SUPPORTED.has(found.name)) fnName = found.name;
+      } else if (typescript_default.isPropertyAccessExpression(node.expression) && !node.expression.questionDotToken && typescript_default.isIdentifier(node.expression.expression)) {
+        const found = importedMeaning(node.expression.expression, checker, bindings);
+        if (found?.namespace) {
+          if (!SUPPORTED.has(node.expression.name.text)) {
+            fail3(node, `node:querystring.${node.expression.name.text} is not supported`);
+          }
+          fnName = node.expression.name.text;
+        }
+      }
+      if (fnName) {
+        usedBase = true;
+        if (fnName === "escape") {
+          override(node, () => `__tsrQsEscape(${node.arguments.map((a) => textOf(a)).join(", ")})`);
+          return;
+        }
+        if (fnName === "unescape") {
+          override(node, () => `__tsrQsUnescape(${node.arguments.map((a) => textOf(a)).join(", ")})`);
+          return;
+        }
+        if (fnName === "parse" || fnName === "decode") {
+          usedParse = true;
+          override(node, () => `__tsrQsParse(${node.arguments.map((a) => textOf(a)).join(", ")})`);
+          return;
+        }
+        if (fnName === "stringify" || fnName === "encode") {
+          const args = node.arguments;
+          if (!args.length) {
+            override(node, () => `''`);
+            return;
+          }
+          const objArg = args[0];
+          const objType = checker.getTypeAtLocation(objArg);
+          const typeStr = checker.typeToString(objType, objArg, TYPE_FLAGS2);
+          const name = `__tsrQsStringify_${strCount++}`;
+          const indexInfos = checker.getIndexInfosOfType(objType);
+          let body;
+          if (indexInfos.length > 0) {
+            const valType = indexInfos[0].type;
+            body = `  for (const [__k, __val] of Object.entries(__obj)) {
+    const __ks = __tsrQsEscape(__k) + __e;
+    ${appendValueCode("__parts", "__ks", "__val", valType, checker)}
+  }`;
+          } else {
+            const lines = [];
+            for (const prop of objType.getProperties()) {
+              const propType = checker.getTypeOfSymbolAtLocation(prop, objArg);
+              const keyLit = JSON.stringify(prop.name);
+              const access = /^[A-Za-z_$][\w$]*$/u.test(prop.name) ? `__obj.${prop.name}` : `__obj[${keyLit}]`;
+              lines.push(`  { const __ks = __tsrQsEscape(${keyLit}) + __e; const __val = ${access}; ${appendValueCode("__parts", "__ks", "__val", propType, checker)} }`);
+            }
+            body = lines.join("\n");
+          }
+          helper(name, `function ${name}(__obj: ${typeStr}, __sep?: string, __eq?: string): string {
+  const __s = __sep !== undefined ? __sep : '&';
+  const __e = __eq !== undefined ? __eq : '=';
+  const __parts: string[] = [];
+${body}
+  return __parts.join(__s);
+}`);
+          override(node, () => `${name}(${args.map((a) => textOf(a)).join(", ")})`);
+          return;
+        }
+      }
+    }
+    typescript_default.forEachChild(node, visit);
+  };
+  visit(file);
+  if (usedBase) helper("__tsrQsBase", QS_BASE_HELPERS);
+  if (usedParse) helper("__tsrQsParse", QS_PARSE_HELPER);
+  for (const statement of statements) override(statement, () => "");
+}
+
 // src/node-timers.mjs
-var MODULES3 = /* @__PURE__ */ new Set(["node:timers/promises", "timers/promises"]);
+var MODULES4 = /* @__PURE__ */ new Set(["node:timers/promises", "timers/promises"]);
 var HELPERS2 = {
   __tsrAbortErrorDecl: "declare function __tsrAbortError(signal: AbortSignal): Error;",
   __tsrSleep: `function __tsrSleep(delay?: number): Promise<void> {
@@ -39829,7 +40033,7 @@ function signalOption(arg, fail3, textOf) {
   return signal ?? "undefined";
 }
 function lowerTimerPromises({ checker, file, fail: fail3, override, textOf, helper }) {
-  const { statements, bindings } = moduleImports(file, checker, MODULES3, fail3);
+  const { statements, bindings } = moduleImports(file, checker, MODULES4, fail3);
   if (!statements.length) return;
   for (const binding of bindings.values()) {
     if (binding.name && !["setTimeout", "setImmediate", "scheduler"].includes(binding.name)) {
@@ -39951,7 +40155,7 @@ function lowerHrtime({ checker, file, fail: fail3, override, textOf, helper }) {
 }
 
 // src/host-namespaces.mjs
-var MODULES4 = /* @__PURE__ */ new Set([
+var MODULES5 = /* @__PURE__ */ new Set([
   "node:fs",
   "fs",
   "node:fs/promises",
@@ -39974,7 +40178,7 @@ function lowerHostNamespaces({ checker, file, override }) {
       override(statement, () => "export {};");
       continue;
     }
-    if (!typescript_default.isImportDeclaration(statement) || !typescript_default.isStringLiteral(statement.moduleSpecifier) || !MODULES4.has(statement.moduleSpecifier.text) || statement.attributes) continue;
+    if (!typescript_default.isImportDeclaration(statement) || !typescript_default.isStringLiteral(statement.moduleSpecifier) || !MODULES5.has(statement.moduleSpecifier.text) || statement.attributes) continue;
     const clause = statement.importClause;
     if (!clause || clause.isTypeOnly) continue;
     const named2 = clause.namedBindings;
@@ -40021,8 +40225,8 @@ function lowerHostNamespaces({ checker, file, override }) {
 }
 
 // src/node-modules-rewrite.mjs
-var MODULES5 = /['"](?:node:)?(?:events|timers\/promises|assert(?:\/strict)?)['"]|process\s*\.\s*std(?:out|err)\s*\.\s*write|process\s*\.\s*hrtime\s*\(|['"](?:uncaughtException|unhandledRejection)['"]/u;
-var hasNodeModules = (text2) => MODULES5.test(text2) || HOST_NAMESPACE_IMPORT.test(text2) || PROCESS_STREAM_IMPORT.test(text2) || PROCESS_INFO.test(text2) || EVENT_TARGET_RE.test(text2);
+var MODULES6 = /['"](?:node:)?(?:events|timers\/promises|assert(?:\/strict)?|querystring)['"]|process\s*\.\s*std(?:out|err)\s*\.\s*write|process\s*\.\s*hrtime\s*\(|['"](?:uncaughtException|unhandledRejection)['"]/u;
+var hasNodeModules = (text2) => MODULES6.test(text2) || HOST_NAMESPACE_IMPORT.test(text2) || PROCESS_STREAM_IMPORT.test(text2) || PROCESS_INFO.test(text2) || EVENT_TARGET_RE.test(text2);
 var PROGRAM_PARTS = [lowerNodeEvents, lowerEventTarget];
 var FILE_PARTS = [
   lowerHostNamespaces,
@@ -40032,7 +40236,8 @@ var FILE_PARTS = [
   lowerHrtime,
   wrapErrorListeners,
   lowerAssert,
-  lowerProcessInfo
+  lowerProcessInfo,
+  lowerQuerystring
 ];
 function lowerNodeModules({ program, checker, files, fail: fail3, edits }) {
   const users = [...files].filter((file) => !file.isDeclarationFile && !program.isSourceFileDefaultLibrary(file) && !file.fileName.includes("/node_modules/"));

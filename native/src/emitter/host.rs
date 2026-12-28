@@ -302,6 +302,15 @@ fn formdata() -> Scalar {
 fn stats() -> Scalar {
     Scalar::host(Host::Stats)
 }
+fn dirent() -> Scalar {
+    Scalar::host(Host::Dirent)
+}
+fn dirents() -> Scalar {
+    Scalar::array(dirent()).expect("dirents")
+}
+fn promised_dirents() -> Scalar {
+    Scalar::promise(dirents()).expect("promised dirents")
+}
 fn optional_stats() -> Scalar {
     Scalar::optional(stats()).expect("optional stats")
 }
@@ -3491,6 +3500,24 @@ const OPS: &[Op] = &[
         true
     ),
     op!(
+        "fs.readdirRecursiveSync",
+        FS,
+        "read_dir_recursive",
+        None,
+        [Text],
+        Returns::Type(texts),
+        true
+    ),
+    op!(
+        "fs.readdirDirentsSync",
+        FS,
+        "read_dir_dirents",
+        None,
+        [Text, Bool],
+        Returns::Type(dirents),
+        true
+    ),
+    op!(
         "fs.mkdirSync",
         FS,
         "mkdir",
@@ -3644,6 +3671,51 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "dirent.name",
+        FS,
+        "dirent_name",
+        None,
+        [Value(dirent)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "dirent.parentPath",
+        FS,
+        "dirent_parent_path",
+        None,
+        [Value(dirent)],
+        Returns::Type(text),
+        false
+    ),
+    op!(
+        "dirent.isFile",
+        FS,
+        "dirent_is_file",
+        None,
+        [Value(dirent)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "dirent.isDirectory",
+        FS,
+        "dirent_is_dir",
+        None,
+        [Value(dirent)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
+        "dirent.isSymbolicLink",
+        FS,
+        "dirent_is_symlink",
+        None,
+        [Value(dirent)],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
         "stats.isDirectory",
         FS,
         "stats_is_dir",
@@ -3749,6 +3821,24 @@ const OPS: &[Op] = &[
         Some("host_fs_promises"),
         [Text],
         Returns::Type(promised_texts),
+        false
+    ),
+    op!(
+        "fs.readdirRecursive",
+        FS,
+        "read_dir_recursive_async",
+        Some("host_fs_promises"),
+        [Text],
+        Returns::Type(promised_texts),
+        false
+    ),
+    op!(
+        "fs.readdirDirents",
+        FS,
+        "read_dir_dirents_async",
+        Some("host_fs_promises"),
+        [Text, Bool],
+        Returns::Type(promised_dirents),
         false
     ),
     op!(

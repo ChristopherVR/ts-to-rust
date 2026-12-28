@@ -361,6 +361,14 @@ declare module 'node:fs' {
     readonly ctime: Date;
     readonly birthtime: Date;
   }
+  export interface Dirent {
+    readonly name: string;
+    readonly parentPath: string;
+    readonly path: string;
+    isFile(): boolean;
+    isDirectory(): boolean;
+    isSymbolicLink(): boolean;
+  }
   /** All of standard input, the descriptor 0. */
   export function readFileSync(path: 0): Buffer;
   /** The file's bytes. */
@@ -372,8 +380,9 @@ declare module 'node:fs' {
   export function writeFileSync(path: string | URL, data: string | Uint8Array): void;
   export function appendFileSync(path: string | URL, data: string | Uint8Array): void;
   export function existsSync(path: string | URL): boolean;
-  /** The names of a directory's entries. */
-  export function readdirSync(path: string | URL): string[];
+  /** The names of a directory's entries, or `Dirent` objects when `withFileTypes: true`. */
+  export function readdirSync(path: string | URL, options?: { withFileTypes?: false; recursive?: boolean }): string[];
+  export function readdirSync(path: string | URL, options: { withFileTypes: true; recursive?: boolean }): Dirent[];
   export function mkdirSync(path: string | URL, options?: { recursive?: boolean }): void;
   export function unlinkSync(path: string | URL): void;
   export function rmSync(path: string | URL, options?: { recursive?: boolean; force?: boolean }): void;
@@ -497,7 +506,8 @@ declare module 'node:fs/promises' {
   export function readFile(path: string | URL, options: { encoding: 'utf8' | 'utf-8' | 'latin1' }): Promise<string>;
   export function writeFile(path: string | URL, data: string | Uint8Array): Promise<void>;
   export function appendFile(path: string | URL, data: string | Uint8Array): Promise<void>;
-  export function readdir(path: string | URL): Promise<string[]>;
+  export function readdir(path: string | URL, options?: { withFileTypes?: false; recursive?: boolean }): Promise<string[]>;
+  export function readdir(path: string | URL, options: { withFileTypes: true; recursive?: boolean }): Promise<import('node:fs').Dirent[]>;
   export function mkdir(path: string | URL, options?: { recursive?: boolean }): Promise<void>;
   export function unlink(path: string | URL): Promise<void>;
   export function rm(path: string | URL, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
@@ -1381,6 +1391,46 @@ declare module 'util' {
   export import TextDecoder = TsrNodeUtil.TextDecoder;
   export import types = TsrNodeUtil.types;
   export default TsrNodeUtil;
+}
+
+declare namespace TsrNodeQuerystring {
+  type ParsedUrlQuery = Record<string, string | string[] | undefined>;
+  type ParsedUrlQueryInput = Record<string, string | number | boolean | readonly string[] | readonly number[] | readonly boolean[] | null | undefined>;
+  interface ParseOptions {
+    maxKeys?: number;
+  }
+  function parse(str: string, sep?: string, eq?: string, options?: ParseOptions): ParsedUrlQuery;
+  const decode: typeof parse;
+  function stringify(obj?: ParsedUrlQueryInput, sep?: string, eq?: string): string;
+  const encode: typeof stringify;
+  function escape(str: string): string;
+  function unescape(str: string): string;
+}
+
+declare module 'node:querystring' {
+  export import ParsedUrlQuery = TsrNodeQuerystring.ParsedUrlQuery;
+  export import ParsedUrlQueryInput = TsrNodeQuerystring.ParsedUrlQueryInput;
+  export import ParseOptions = TsrNodeQuerystring.ParseOptions;
+  export import parse = TsrNodeQuerystring.parse;
+  export import decode = TsrNodeQuerystring.decode;
+  export import stringify = TsrNodeQuerystring.stringify;
+  export import encode = TsrNodeQuerystring.encode;
+  export import escape = TsrNodeQuerystring.escape;
+  export import unescape = TsrNodeQuerystring.unescape;
+  export default TsrNodeQuerystring;
+}
+
+declare module 'querystring' {
+  export import ParsedUrlQuery = TsrNodeQuerystring.ParsedUrlQuery;
+  export import ParsedUrlQueryInput = TsrNodeQuerystring.ParsedUrlQueryInput;
+  export import ParseOptions = TsrNodeQuerystring.ParseOptions;
+  export import parse = TsrNodeQuerystring.parse;
+  export import decode = TsrNodeQuerystring.decode;
+  export import stringify = TsrNodeQuerystring.stringify;
+  export import encode = TsrNodeQuerystring.encode;
+  export import escape = TsrNodeQuerystring.escape;
+  export import unescape = TsrNodeQuerystring.unescape;
+  export default TsrNodeQuerystring;
 }
 
 interface ImportMeta {

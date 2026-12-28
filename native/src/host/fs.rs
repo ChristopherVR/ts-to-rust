@@ -278,6 +278,98 @@ pub mod __tsr_host_fs {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn list_recursive(path: &str) -> Result<Vec<Vec<u16>>, Error> {
+        let sep = if cfg!(windows) { '\\' } else { '/' };
+        let mut out = Vec::new();
+        let mut stack: Vec<(String, String)> = ::std::vec![(String::from(path), String::new())];
+        while let Some((dir, prefix)) = stack.pop() {
+            let entries =
+                ::std::fs::read_dir(&dir).map_err(|error| io_failure(&error, "scandir", &dir))?;
+            let mut batch: Vec<(String, bool)> = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|error| io_failure(&error, "scandir", &dir))?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let is_dir = entry
+                    .file_type()
+                    .map(|ft| ft.is_dir() && !ft.is_symlink())
+                    .unwrap_or(false);
+                batch.push((name, is_dir));
+            }
+            if !cfg!(windows) {
+                batch.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            }
+            let mut subdirs = Vec::new();
+            for (name, is_dir) in batch {
+                let rel = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    ::std::format!("{prefix}{sep}{name}")
+                };
+                out.push(rel.encode_utf16().collect());
+                if is_dir {
+                    let child_dir = if dir.ends_with('/') || (cfg!(windows) && dir.ends_with('\\')) {
+                        ::std::format!("{dir}{name}")
+                    } else {
+                        ::std::format!("{dir}{sep}{name}")
+                    };
+                    subdirs.push((child_dir, rel));
+                }
+            }
+            for sub in subdirs.into_iter().rev() {
+                stack.push(sub);
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn list_dirents(path: &str, recursive: bool) -> Result<Vec<Dirent>, Error> {
+        let sep = if cfg!(windows) { '\\' } else { '/' };
+        let mut out = Vec::new();
+        let mut stack: Vec<String> = ::std::vec![String::from(path)];
+        while let Some(dir) = stack.pop() {
+            let entries =
+                ::std::fs::read_dir(&dir).map_err(|error| io_failure(&error, "scandir", &dir))?;
+            let mut batch: Vec<(String, bool, bool, bool)> = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|error| io_failure(&error, "scandir", &dir))?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let ft = entry.file_type().ok();
+                let is_symlink = ft.as_ref().is_some_and(|t| t.is_symlink());
+                let is_dir = !is_symlink && ft.as_ref().is_some_and(|t| t.is_dir());
+                let is_file = !is_symlink && ft.as_ref().is_some_and(|t| t.is_file());
+                batch.push((name, is_file, is_dir, is_symlink));
+            }
+            if !cfg!(windows) {
+                batch.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            }
+            let parent_u16: Vec<u16> = dir.encode_utf16().collect();
+            let mut subdirs = Vec::new();
+            for (name, is_file, is_dir, is_symlink) in batch {
+                out.push(Dirent {
+                    name: name.encode_utf16().collect(),
+                    parent_path: parent_u16.clone(),
+                    is_file,
+                    is_dir,
+                    is_symlink,
+                });
+                if recursive && is_dir {
+                    let child_dir = if dir.ends_with('/') || (cfg!(windows) && dir.ends_with('\\')) {
+                        ::std::format!("{dir}{name}")
+                    } else {
+                        ::std::format!("{dir}{sep}{name}")
+                    };
+                    subdirs.push(child_dir);
+                }
+            }
+            for sub in subdirs.into_iter().rev() {
+                stack.push(sub);
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn make(path: &str, recursive: bool) -> Result<(), Error> {
         let made = if recursive {
             if ::std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_dir()) {
@@ -299,14 +391,14 @@ pub mod __tsr_host_fs {
     // file system, and a call there stops the instance with a panic that says so.
     #[cfg(target_arch = "wasm32")]
     use self::node::{
-        access_entry, append, copy_entry, exists_at, list, make, mkdtemp_entry, read,
-        realpath_entry, remove_entry, remove_file, rename_entry, rmdir_entry, stat_entry,
-        truncate_entry, write,
+        access_entry, append, copy_entry, exists_at, list, list_dirents, list_recursive, make,
+        mkdtemp_entry, read, realpath_entry, remove_entry, remove_file, rename_entry, rmdir_entry,
+        stat_entry, stat_entry_optional, truncate_entry, write,
     };
 
     #[cfg(target_arch = "wasm32")]
     mod node {
-        use super::{Error, Stats};
+        use super::{Dirent, Error, Stats};
         use ::js_sys::{Array, Function, Object, Reflect, Uint8Array};
         use ::std::string::String;
         use ::std::vec::Vec;
@@ -408,6 +500,42 @@ pub mod __tsr_host_fs {
         pub(super) fn list(path: &str) -> Result<Vec<Vec<u16>>, Error> {
             let names: Array = call("readdirSync", &[text(path)])?.unchecked_into();
             Ok(names.iter().map(string).collect())
+        }
+
+        pub(super) fn list_recursive(path: &str) -> Result<Vec<Vec<u16>>, Error> {
+            let names: Array =
+                call("readdirSync", &[text(path), options(&[("recursive", true)])])?
+                    .unchecked_into();
+            Ok(names.iter().map(string).collect())
+        }
+
+        pub(super) fn list_dirents(path: &str, recursive: bool) -> Result<Vec<Dirent>, Error> {
+            let opts = options(&[("withFileTypes", true), ("recursive", recursive)]);
+            let entries: Array = call("readdirSync", &[text(path), opts])?.unchecked_into();
+            let mut out = Vec::new();
+            for entry in entries.iter() {
+                let test = |method: &str| {
+                    Reflect::get(&entry, &JsValue::from_str(method))
+                        .ok()
+                        .and_then(|m| m.dyn_into::<Function>().ok())
+                        .and_then(|m| m.call0(&entry).ok())
+                        .is_some_and(|v| v.is_truthy())
+                };
+                let name = Reflect::get(&entry, &JsValue::from_str("name"))
+                    .map(string)
+                    .unwrap_or_default();
+                let parent_path = Reflect::get(&entry, &JsValue::from_str("parentPath"))
+                    .map(string)
+                    .unwrap_or_default();
+                out.push(Dirent {
+                    name,
+                    parent_path,
+                    is_file: test("isFile"),
+                    is_dir: test("isDirectory"),
+                    is_symlink: test("isSymbolicLink"),
+                });
+            }
+            Ok(out)
         }
 
         pub(super) fn make(path: &str, recursive: bool) -> Result<(), Error> {
@@ -557,6 +685,32 @@ pub mod __tsr_host_fs {
         list(&path_of(path))
     }
 
+    /// `readdirSync(path, { recursive: true })`.
+    pub fn read_dir_recursive(path: &[u16]) -> Result<Vec<Vec<u16>>, Error> {
+        list_recursive(&path_of(path))
+    }
+
+    /// `readdirSync(path, { withFileTypes: true, recursive })`.
+    pub fn read_dir_dirents(path: &[u16], recursive: bool) -> Result<Vec<Dirent>, Error> {
+        list_dirents(&path_of(path), recursive)
+    }
+
+    pub fn dirent_name(d: Dirent) -> Vec<u16> {
+        d.name
+    }
+    pub fn dirent_parent_path(d: Dirent) -> Vec<u16> {
+        d.parent_path
+    }
+    pub fn dirent_is_file(d: Dirent) -> bool {
+        d.is_file
+    }
+    pub fn dirent_is_dir(d: Dirent) -> bool {
+        d.is_dir
+    }
+    pub fn dirent_is_symlink(d: Dirent) -> bool {
+        d.is_symlink
+    }
+
     /// `mkdirSync(path, { recursive })`.
     pub fn mkdir(path: &[u16], recursive: bool) -> Result<(), Error> {
         make(&path_of(path), recursive)
@@ -650,6 +804,16 @@ pub mod __tsr_host_fs {
         pub atime_ms: f64,
         pub ctime_ms: f64,
         pub birthtime_ms: f64,
+    }
+
+    /// `node:fs` `Dirent`: directory entry from `readdirSync(..., { withFileTypes: true })`.
+    #[derive(Clone, Debug)]
+    pub struct Dirent {
+        pub name: Vec<u16>,
+        pub parent_path: Vec<u16>,
+        pub is_file: bool,
+        pub is_dir: bool,
+        pub is_symlink: bool,
     }
 
     fn system_time_ms(time: ::std::io::Result<::std::time::SystemTime>) -> f64 {
@@ -986,6 +1150,18 @@ pub mod __tsr_host_fs {
     pub fn read_dir_async(path: &[u16]) -> Promise<Vec<Vec<u16>>> {
         let path = path_of(path);
         host_thread(move || list(&path))
+    }
+
+    /// `readdir(path, { recursive: true })` of `node:fs/promises`.
+    pub fn read_dir_recursive_async(path: &[u16]) -> Promise<Vec<Vec<u16>>> {
+        let path = path_of(path);
+        host_thread(move || list_recursive(&path))
+    }
+
+    /// `readdir(path, { withFileTypes: true, recursive })` of `node:fs/promises`.
+    pub fn read_dir_dirents_async(path: &[u16], recursive: bool) -> Promise<Vec<Dirent>> {
+        let path = path_of(path);
+        host_thread(move || list_dirents(&path, recursive))
     }
 
     /// `mkdir(path, { recursive })` of `node:fs/promises`.

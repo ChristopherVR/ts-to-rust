@@ -285,7 +285,7 @@ Named imports of these functions (also from `fs` and `fs/promises`):
 | `writeFileSync(path, data)`, `writeFile(path, data)` | A string is written as UTF-8 (a lone surrogate as U+FFFD); a `Uint8Array` as is. |
 | `appendFileSync(path, data)`, `appendFile(path, data)` | Appends a string (UTF-8) or `Uint8Array` to a file, creating it if needed. |
 | `existsSync(path)` | Never throws. |
-| `readdirSync(path)`, `readdir(path)` | Entry names, sorted on POSIX systems as libuv sorts them and in the file system's order on Windows, as Node.js lists them. |
+| `readdirSync(path, options?)`, `readdir(path, options?)` | Entry names (or `Dirent` objects with `name`, `parentPath`, `path`, `isFile()`, `isDirectory()`, `isSymbolicLink()` when `{ withFileTypes: true }`), with optional `{ recursive: true }`, sorted on POSIX systems as libuv sorts them and in the file system's order on Windows, as Node.js lists them. |
 | `mkdirSync(path, { recursive })`, `mkdir(path, { recursive })` | The result (the first directory made) is not available. |
 | `unlinkSync(path)`, `unlink(path)` | Removes a file. |
 | `rmSync(path, { recursive, force })`, `rm(path, { recursive, force })` | Removes a file or directory. |
@@ -767,6 +767,10 @@ The rest of `node:util` fails at conversion.
 
 Named imports (and `process.getBuiltinModule('node:os')` / `'os'`) provide `platform()`, `arch()`, `machine()`, `EOL`, `devNull`, `endianness()`, `type()`, `tmpdir()`, `homedir()` and `availableParallelism()`.
 
+## Node.js query strings: `node:querystring`
+
+Named, default and namespace imports from `node:querystring` (or `querystring`) provide `parse` / `decode` (with custom `sep`, `eq` and `{ maxKeys }`), `stringify` / `encode` (with custom `sep` and `eq`), `escape` and `unescape` (`src/node-querystring.mjs`).
+
 ## Canvas
 
 Canvas 2D needs the browser target: `--target browser` on the command line (see [Configuration](../configuration.md)) gives the program `document`, `window`, `OffscreenCanvas`, `Path2D` and `ImageData`. The default target is Node.js, which has none of them. On that target `typeof document` is `'undefined'`, and a use of a browser global fails at conversion.
@@ -805,7 +809,7 @@ Everything not listed above fails at conversion, among them:
 - Web Crypto: algorithm names (other than `digest`'s) and key formats computed at run time other than from a union of string literals, algorithm objects that are not literals (or `const` locals used only as `crypto.subtle` arguments), members of `key.algorithm` other than those above, Node.js's experimental algorithms (`Ed448`, `X448`, `AES-OCB`, `ChaCha20-Poly1305`, KMAC, ML-DSA, ML-KEM, Argon2), a `cSHAKE128`/`cSHAKE256` digest with a `length`, and importing or exporting PBKDF2/HKDF keys as JWK;
 - `structuredClone` transfer lists other than `[x.buffer]` of the typed array local `x` it clones under the rules in [`structuredClone`](#structuredclone), and of the values listed above;
 - `TextDecoder` for Shift_JIS, EUC-JP, Big5, EUC-KR and ISO-2022-JP with a label of type `string` (literals and unions of literals are supported; see [`TextDecoder`](#textdecoder));
-- `AbortSignal` events other than `abort` listeners and `onabort`, the stream forms listed under [Streams](#streams), workers, other `performance` members (besides `now()`, `timeOrigin` and the [user timing](#timers-and-performance-now) functions), the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:assert`, `node:buffer`, `node:crypto`, `node:events`, `node:fs`, `node:os`, `node:path`, `node:readline`, `node:readline/promises`, `node:stream`, `node:timers/promises`, `node:url`, `node:util` and `node:zlib` functions above (`node:worker_threads` among the rest).
+- `AbortSignal` events other than `abort` listeners and `onabort`, the stream forms listed under [Streams](#streams), workers, other `performance` members (besides `now()`, `timeOrigin` and the [user timing](#timers-and-performance-now) functions), the DOM beyond [canvas](#canvas) (and canvas on the Node.js target), and Node.js built-in modules other than the `node:assert`, `node:buffer`, `node:crypto`, `node:events`, `node:fs`, `node:os`, `node:path`, `node:querystring`, `node:readline`, `node:readline/promises`, `node:stream`, `node:timers/promises`, `node:url`, `node:util` and `node:zlib` functions above (`node:worker_threads` among the rest).
 
 ### Compression
 

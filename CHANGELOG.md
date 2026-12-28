@@ -5,6 +5,9 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Added `fs.readdirSync` and `fs.promises.readdir` `{ withFileTypes: true }` (`Dirent`) and
+  `{ recursive: true }` support, and the `node:querystring` built-in module (`parse`, `decode`,
+  `stringify`, `encode`, `escape`, `unescape`).
 - Added global `EventTarget`, `Event`, and `CustomEvent<T>` support (including subclasses, dynamic
   event names, `{ once }`, `{ signal }` (`AbortSignal`), `{ handleEvent }` listeners,
   deduplication, `preventDefault()`, `stopImmediatePropagation()`, and `instanceof` checks).

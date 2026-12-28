@@ -91,6 +91,8 @@ const HOST_TYPES = new Map([
     isSymbolicLink: 'function', size: 'number', mtimeMs: 'number', atimeMs: 'number',
     ctimeMs: 'number', birthtimeMs: 'number', mtime: 'object', atime: 'object',
     ctime: 'object', birthtime: 'object' } }],
+  ['Dirent', { type: 'host<dirent>', members: { name: 'string', parentPath: 'string', path: 'string',
+    isFile: 'function', isDirectory: 'function', isSymbolicLink: 'function' } }],
   ...CANVAS_TYPES,
 ]);
 // The globals only the browser target has (`--target browser`, see src/canvas.mjs).
@@ -124,7 +126,7 @@ const HOST_GLOBALS = new Map([
 const FETCH_INTERFACES = new Set(['Response', 'Request', 'Headers', 'FormData', 'ReadableStream', 'ReadableStreamDefaultReader']);
 // Interfaces Node.js's declarations (`@types/node`, undici's types) declare beside the DOM's.
 const NODE_DECLARED = new Set(['Blob', 'Response', 'Headers', 'FormData', 'Request', 'RequestInit', 'ReadableStream',
-  'ReadableStreamDefaultReader', 'Stats', 'Hash', 'Hmac', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure']);
+  'ReadableStreamDefaultReader', 'Stats', 'Dirent', 'Hash', 'Hmac', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure']);
 // `process.versions` of the Node.js release the host layer is verified against.
 const NODE_VERSIONS = Object.freeze({ node: '24.14.1', acorn: '8.15.0', ada: '3.4.2', amaro: '1.1.7', ares: '1.34.6',
   brotli: '1.2.0', cldr: '48.0', icu: '78.2', llhttp: '9.3.0', merve: '1.0.0', modules: '137', napi: '10', nbytes: '0.1.1',
@@ -2300,8 +2302,36 @@ export function createHost(ctx) {
       return host('fs.existsSync', [path()], 'bool');
     }
     if (base === 'readdir') {
-      expect([1], 'a path (options are unsupported)');
-      return host(op('readdir'), [path()], promise('array<text>'));
+      expect([1, 2], 'a path and optional { recursive, withFileTypes }');
+      if (args.length === 1) return host(op('readdir'), [path()], promise('array<text>'));
+      const properties = literalProperties(args[1], `${name} options`, ['recursive', 'withFileTypes']);
+      if (!properties) fail(args[1], `${name} options must be an object literal`);
+      const withTypes = properties.get('withFileTypes');
+      const wantDirents = withTypes ? strip(withTypes).kind === K.TrueKeyword : false;
+      if (withTypes && strip(withTypes).kind !== K.TrueKeyword && strip(withTypes).kind !== K.FalseKeyword) {
+        fail(withTypes, `${name}: withFileTypes must be a boolean literal`);
+      }
+      const recNode = properties.get('recursive');
+      const recursive = recNode ? lower(recNode, locals, 'bool', `${name} recursive`)
+        : { kind: 'literal', type: 'bool', value: 'false' };
+      if (wantDirents) {
+        return host(op('readdirDirents'), [path(), recursive], promise('array<host<dirent>>'));
+      }
+      if (!recNode || strip(recNode).kind === K.FalseKeyword) {
+        return host(op('readdir'), [path()], promise('array<text>'));
+      }
+      if (strip(recNode).kind === K.TrueKeyword) {
+        return host(op('readdirRecursive'), [path()], promise('array<text>'));
+      }
+      return {
+        type: promise('array<text>'),
+        ir: {
+          kind: 'conditional',
+          test: recursive,
+          yes: host(op('readdirRecursive'), [path()], promise('array<text>')).ir,
+          no: host(op('readdir'), [path()], promise('array<text>')).ir,
+        },
+      };
     }
     if (base === 'unlink') {
       expect([1], 'a path');
@@ -3715,6 +3745,13 @@ export function createHost(ctx) {
         && builtinModule(node.expression)?.replace(/^node:/u, '') === 'os') {
       return host(node.name.text === 'EOL' ? 'os.eol' : 'os.devNull', [], 'text');
     }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === 'Dirent') {
+      const prop = node.name.text;
+      if (prop === 'name') return host('dirent.name', [lower(node.expression, locals, 'host<dirent>', 'the Dirent object')], 'text');
+      if (prop === 'parentPath' || prop === 'path') {
+        return host('dirent.parentPath', [lower(node.expression, locals, 'host<dirent>', 'the Dirent object')], 'text');
+      }
+    }
     if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === 'Stats') {
       const prop = node.name.text;
       if (['size', 'mtimeMs', 'atimeMs', 'ctimeMs', 'birthtimeMs'].includes(prop)) {
@@ -3804,6 +3841,13 @@ export function createHost(ctx) {
     }
     if (owner === 'SubtleCrypto') {
       return subtleCall(node, method, lower(target.expression, locals, 'host<subtle>', 'crypto.subtle'), locals);
+    }
+    if (owner === 'Dirent') {
+      if (['isFile', 'isDirectory', 'isSymbolicLink'].includes(method)) {
+        if (node.arguments.length) fail(node, `Dirent.${method} takes no arguments`);
+        return host(`dirent.${method}`, [lower(target.expression, locals, 'host<dirent>', 'the Dirent object')], 'bool');
+      }
+      fail(node, `Dirent.${method} is not supported by the host layer`);
     }
     if (owner === 'Stats') {
       if (['isFile', 'isDirectory', 'isSymbolicLink'].includes(method)) {
