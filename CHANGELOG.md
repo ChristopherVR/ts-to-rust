@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.147
+
+- Format emitter and regenerate example Rust outputs for CI (e7d10f7c)
+
+Built from main commit e7d10f7cad9348da951fc913abcd2d7c48b2d6d8.
+
 ## Unreleased
 
 - Built-in `void`-returning calls (`clearTimeout`, `clearInterval`, `clearImmediate`,
