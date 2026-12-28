@@ -5,6 +5,9 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Added global `EventTarget`, `Event`, and `CustomEvent<T>` support (including subclasses, dynamic
+  event names, `{ once }`, `{ signal }` (`AbortSignal`), `{ handleEvent }` listeners,
+  deduplication, `preventDefault()`, `stopImmediatePropagation()`, and `instanceof` checks).
 - Added `fs.Stats` `Date` getters (`mtime`, `atime`, `ctime`, `birthtime`), `fs.statSync` /
   `fs.lstatSync` `{ throwIfNoEntry: false }` option, and `crypto.randomInt` and
   `crypto.randomFillSync` (`node:crypto`).

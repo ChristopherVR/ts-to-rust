@@ -724,6 +724,14 @@ Fails at conversion: `Readable.from` of other iterables (a value typed `Iterable
 
 Fails at conversion: event names that are not literals, the listeners of one event and its `emit` calls disagreeing on argument types, a listener using `this`, a value that may be an emitter of several classes, an emitter printed or serialized, `listeners` and `rawListeners`, the `'newListener'` and `'removeListener'` events, and the options of `once` and of the constructor.
 
+## `EventTarget`, `Event` and `CustomEvent`
+
+The global `EventTarget`, `Event` and `CustomEvent<T>` classes follow WHATWG DOM Events / Node.js semantics (`src/event-target.mjs`), including subclasses (`class Bus extends EventTarget`, `class MyEvent extends Event`):
+
+- `Event`: `type`, `bubbles`, `cancelable`, `composed`, `defaultPrevented`, `eventPhase`, `isTrusted`, `timeStamp`, `target`, `currentTarget`, `srcElement`, `returnValue`, `cancelBubble`, phase constants (`NONE`, `CAPTURING_PHASE`, `AT_TARGET`, `BUBBLING_PHASE`), `preventDefault()`, `stopPropagation()`, `stopImmediatePropagation()` and `composedPath()`.
+- `CustomEvent<T>`: extends `Event` with typed `detail` (defaulting to `null` when omitted) and `instanceof CustomEvent` / `instanceof Event`.
+- `EventTarget`: `addEventListener(type, listener, options?)` (supporting dynamic event names, function listeners, `{ handleEvent }` listener objects, `null` listeners, duplicate deduplication, `{ once }`, `{ capture }` and `{ signal }`), `removeEventListener(type, listener, options?)` and `dispatchEvent(event)` (with re-entrant dispatch checks and cancelable return value).
+
 ## Node.js readline: `node:readline`
 
 `createInterface({ input, output, prompt, crlfDelay, terminal: false })` over [`process.stdin`](#standard-input) or a readable stream of `Buffer`s or strings that the program builds (a [file stream](#file-streams), `Readable.from`, `PassThrough`, ...), with `process.stdout` or `process.stderr` as the `output`: lines split as Node.js's `Interface` splits them, `on`, `once` and `addListener` of `'line'`, `'close'` and `'error'`, `question`, `prompt`, `setPrompt`, `getPrompt`, `pause`, `resume`, `close()`, `events.once(rl, 'close')` and `for await (const line of rl)` with its queueing and backpressure. `node:readline/promises` gives the same interface with a `question` returning a promise (its options, such as `signal`, fail at conversion).
