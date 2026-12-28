@@ -17,6 +17,33 @@ pub mod __tsr_host_node_crypto {
         text.encode_utf16().collect()
     }
 
+    // Node formats large, integral sizes with underscores and spells nonfinite numbers and
+    // exponents as JavaScript does.
+    fn received(size: f64) -> ::std::string::String {
+        if size.is_nan() {
+            return "NaN".into();
+        }
+        if size.is_infinite() {
+            return if size < 0.0 { "-Infinity" } else { "Infinity" }.into();
+        }
+        let mut text = if size.abs() >= 1e21 {
+            ::std::format!("{size:e}").replace('e', "e+")
+        } else if size != 0.0 && size.abs() < 1e-6 {
+            ::std::format!("{size:e}")
+        } else {
+            size.to_string()
+        };
+        if size.abs() > 4_294_967_296.0 && size.fract() == 0.0 {
+            let start = usize::from(text.starts_with('-'));
+            let mut i = text.len();
+            while i > start + 3 {
+                i -= 3;
+                text.insert(i, '_');
+            }
+        }
+        text
+    }
+
     /// `crypto.timingSafeEqual(a, b)`.
     pub fn timing_safe_equal(a: &[u8], b: &[u8]) -> Result<bool, Error> {
         if a.len() != b.len() {
@@ -248,6 +275,115 @@ pub mod __tsr_host_node_crypto {
     pub fn utf8(text: &[u16]) -> Vec<u8> {
         ::std::string::String::from_utf16_lossy(text).into_bytes()
     }
+
+    /// `crypto.pbkdf2Sync(password, salt, iterations, keylen, digest)` (RFC 2898).
+    pub fn pbkdf2_sync(
+        password: &[u8],
+        salt: &[u8],
+        iterations: f64,
+        keylen: f64,
+        algorithm: u32,
+    ) -> Result<Buffer, Error> {
+        if !iterations.is_finite()
+            || iterations.fract() != 0.0
+            || !(1.0..=2_147_483_647.0).contains(&iterations)
+        {
+            let message = ::std::format!(
+                "The value of \"iterations\" is out of range. It must be >= 1 && <= 2147483647. Received {}",
+                received(iterations)
+            );
+            return Err(Error::new("RangeError", units(&message)));
+        }
+        if !keylen.is_finite()
+            || keylen.fract() != 0.0
+            || !(0.0..=2_147_483_647.0).contains(&keylen)
+        {
+            let message = ::std::format!(
+                "The value of \"keylen\" is out of range. It must be >= 0 && <= 2147483647. Received {}",
+                received(keylen)
+            );
+            return Err(Error::new("RangeError", units(&message)));
+        }
+        let iters = iterations as u32;
+        let want = keylen as usize;
+        if want == 0 {
+            return Err(Error::new("Error", units("Deriving bits failed")));
+        }
+        let base = hmac_digester(algorithm, password);
+        let mut out = Vec::with_capacity(want);
+        let mut block: u32 = 1;
+        while out.len() < want {
+            let mut mac = base.copy();
+            mac.update(salt);
+            mac.update(&block.to_be_bytes());
+            let mut u = mac.finish();
+            let mut t = u.clone();
+            for _ in 1..iters {
+                let mut mac = base.copy();
+                mac.update(&u);
+                u = mac.finish();
+                for (ti, ui) in t.iter_mut().zip(&u) {
+                    *ti ^= *ui;
+                }
+            }
+            out.extend_from_slice(&t);
+            block += 1;
+        }
+        out.truncate(want);
+        Ok(buffer::from_bytes(out))
+    }
+
+    /// `crypto.hkdfSync(digest, ikm, salt, info, keylen)` (RFC 5869).
+    pub fn hkdf_sync(
+        algorithm: u32,
+        ikm: &[u8],
+        salt: &[u8],
+        info: &[u8],
+        keylen: f64,
+    ) -> Result<Vec<u8>, Error> {
+        if !keylen.is_finite()
+            || keylen.fract() != 0.0
+            || !(0.0..=9_007_199_254_740_991.0).contains(&keylen)
+        {
+            let message = ::std::format!(
+                "The value of \"length\" is out of range. It must be >= 0 && <= 9007199254740991. Received {}",
+                received(keylen)
+            );
+            return Err(Error::new("RangeError", units(&message)));
+        }
+        let hash_len = digester(algorithm).finish().len();
+        let max_len = 255 * hash_len;
+        if keylen > max_len as f64 {
+            return Err(Error::new("RangeError", units("Invalid key length")));
+        }
+        let want = keylen as usize;
+        if want == 0 {
+            return Err(Error::new("Error", units("Deriving bits failed")));
+        }
+        let actual_salt = if salt.is_empty() {
+            ::std::vec![0u8; hash_len]
+        } else {
+            salt.to_vec()
+        };
+        let mut extract = hmac_digester(algorithm, &actual_salt);
+        extract.update(ikm);
+        let prk = extract.finish();
+        let base = hmac_digester(algorithm, &prk);
+        let mut out = Vec::with_capacity(want);
+        let mut prev: Vec<u8> = Vec::new();
+        let mut counter: u8 = 1;
+        while out.len() < want {
+            let mut mac = base.copy();
+            mac.update(&prev);
+            mac.update(info);
+            mac.update(&[counter]);
+            prev = mac.finish();
+            out.extend_from_slice(&prev);
+            counter = counter.wrapping_add(1);
+        }
+        out.truncate(want);
+        Ok(out)
+    }
     // @end-helper
 
     // @helper host_node_random
@@ -276,33 +412,6 @@ pub mod __tsr_host_node_crypto {
                 __tsr_get_random_values(chunk);
             }
         }
-    }
-
-    // Node formats large, integral sizes with underscores and spells nonfinite numbers and
-    // exponents as JavaScript does.
-    fn received(size: f64) -> ::std::string::String {
-        if size.is_nan() {
-            return "NaN".into();
-        }
-        if size.is_infinite() {
-            return if size < 0.0 { "-Infinity" } else { "Infinity" }.into();
-        }
-        let mut text = if size.abs() >= 1e21 {
-            ::std::format!("{size:e}").replace('e', "e+")
-        } else if size != 0.0 && size.abs() < 1e-6 {
-            ::std::format!("{size:e}")
-        } else {
-            size.to_string()
-        };
-        if size.abs() > 4_294_967_296.0 && size.fract() == 0.0 {
-            let start = usize::from(text.starts_with('-'));
-            let mut i = text.len();
-            while i > start + 3 {
-                i -= 3;
-                text.insert(i, '_');
-            }
-        }
-        text
     }
 
     /// `crypto.randomBytes(size)`.

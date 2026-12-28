@@ -748,6 +748,8 @@ declare module 'node:crypto' {
   export function randomFillSync(buffer: Buffer, offset?: number, size?: number): Buffer;
   export function randomUUID(): `${string}-${string}-${string}-${string}-${string}`;
   export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean;
+  export function pbkdf2Sync(password: BinaryLike, salt: BinaryLike, iterations: number, keylen: number, digest: string): Buffer;
+  export function hkdfSync(digest: string, ikm: BinaryLike, salt: BinaryLike, info: BinaryLike, keylen: number): ArrayBuffer;
 }
 
 declare module 'crypto' {

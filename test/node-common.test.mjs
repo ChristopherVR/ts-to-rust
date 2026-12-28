@@ -401,3 +401,24 @@ export function run(): string {
 }
 `);
 });
+
+test('crypto.pbkdf2Sync and crypto.hkdfSync match Node.js', async t => {
+  await matchesNode(t, `
+import { pbkdf2Sync, hkdfSync } from 'node:crypto';
+
+export function run(): string {
+  const k1 = pbkdf2Sync('password', 'salt', 1000, 32, 'sha256').toString('hex');
+  const k2 = pbkdf2Sync(Buffer.from('pw'), Buffer.from('sa'), 100, 16, 'sha512').toString('hex');
+  const h1 = Buffer.from(hkdfSync('sha256', 'secret', 'salt', 'info', 32)).toString('hex');
+  const h2 = Buffer.from(hkdfSync('sha256', 'key', '', '', 16)).toString('hex');
+  const errs: string[] = [];
+  try { pbkdf2Sync('p', 's', 1, 0, 'sha1'); } catch (e) { if (e instanceof Error) errs.push(e.name + ':' + e.message); }
+  try { hkdfSync('sha256', 'k', 's', 'i', 0); } catch (e) { if (e instanceof Error) errs.push(e.name + ':' + e.message); }
+  try { pbkdf2Sync('p', 's', 0, 16, 'sha256'); } catch (e) { if (e instanceof Error) errs.push(e.name + ':' + e.message); }
+  try { pbkdf2Sync('p', 's', 10, -1, 'sha256'); } catch (e) { if (e instanceof Error) errs.push(e.name + ':' + e.message); }
+  try { hkdfSync('sha256', 'k', 's', 'i', -1); } catch (e) { if (e instanceof Error) errs.push(e.name + ':' + e.message); }
+  try { hkdfSync('sha256', 'k', 's', 'i', 255 * 32 + 1); } catch (e) { if (e instanceof Error) errs.push(e.name + ':' + e.message); }
+  return [k1, k2, h1, h2, errs.join(';')].join('|');
+}
+`);
+});

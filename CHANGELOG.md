@@ -5,6 +5,8 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Added `crypto.pbkdf2Sync` (RFC 2898) and `crypto.hkdfSync` (RFC 5869) key derivation to
+  `node:crypto`.
 - Added `fs.cpSync` and `fs.promises.cp` (`{ recursive, force, errorOnExist }`) and
   `util.parseArgs(config?)` (`node:util`) with statically typed `values`, short/long/grouped/negative
   flags, `multiple`, `default`, `--` terminator, and Node.js `TypeError` validation.

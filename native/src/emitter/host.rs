@@ -4968,6 +4968,24 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "nodeCrypto.pbkdf2Sync",
+        NODE_CRYPTO,
+        "pbkdf2_sync",
+        Some("host_node_hash"),
+        [Bytes, Bytes, Number, Number, Bits],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "nodeCrypto.hkdfSync",
+        NODE_CRYPTO,
+        "hkdf_sync",
+        Some("host_node_hash"),
+        [Bits, Bytes, Bytes, Bytes, Number],
+        Returns::Type(bytes),
+        true
+    ),
+    op!(
         "nodeCrypto.randomBytes",
         NODE_CRYPTO,
         "random_bytes",

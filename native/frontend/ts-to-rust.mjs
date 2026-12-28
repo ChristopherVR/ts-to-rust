@@ -13816,6 +13816,24 @@ function createHost(ctx) {
           lower(args[0], locals, "bytes", "the first input"),
           lower(args[1], locals, "bytes", "the second input")
         ], "bool");
+      case "pbkdf2Sync": {
+        expect([5], "password, salt, iterations, keylen and a literal digest name");
+        const password = hashData(args[0], locals, "the password");
+        const salt = hashData(args[1], locals, "the salt");
+        const iterations = lower(args[2], locals, "f64", "iterations");
+        const keylen = lower(args[3], locals, "f64", "keylen");
+        const algorithm = digestAlgorithm(args[4], "pbkdf2Sync");
+        return host("nodeCrypto.pbkdf2Sync", [password, salt, iterations, keylen, algorithm], "host<buffer>");
+      }
+      case "hkdfSync": {
+        expect([5], "a literal digest name, ikm, salt, info and keylen");
+        const algorithm = digestAlgorithm(args[0], "hkdfSync");
+        const ikm = hashData(args[1], locals, "ikm");
+        const salt = hashData(args[2], locals, "salt");
+        const info = hashData(args[3], locals, "info");
+        const keylen = lower(args[4], locals, "f64", "keylen");
+        return host("nodeCrypto.hkdfSync", [algorithm, ikm, salt, info, keylen], "typed<u8>");
+      }
       default:
         fail3(node, `${name} of node:crypto is not supported by the host layer`);
     }
@@ -15038,7 +15056,7 @@ function createHost(ctx) {
         let backing;
         if (typescript_default.isIdentifier(source) && locals.get(checker.getSymbolAtLocation(source))?.bufferBacking) {
           backing = lower(source, locals, type, "the ArrayBuffer");
-        } else if (typescript_default.isNewExpression(source) && hostValue(source.expression) === "ArrayBuffer") {
+        } else if (typescript_default.isNewExpression(source) && hostValue(source.expression) === "ArrayBuffer" || typescript_default.isCallExpression(source) && isArrayBuffer(checker.getTypeAtLocation(source))) {
           backing = host("buffer.fromBytes", [lower(source, locals, "typed<u8>", "the ArrayBuffer")], type).ir;
         } else fail3(source, "Buffer wrapping requires a fresh ArrayBuffer or a const ArrayBuffer local used only for Buffer views");
         const offset = optional(args[1], "f64", bits(0));
