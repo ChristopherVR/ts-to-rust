@@ -7,11 +7,52 @@ import { importedMeaning, moduleImports } from './node-modules-rewrite.mjs';
 const MODULES = new Set(['node:timers/promises', 'timers/promises']);
 
 const HELPERS = {
+  __tsrAbortErrorDecl: 'declare function __tsrAbortError(signal: AbortSignal): Error;',
   __tsrSleep: `function __tsrSleep(delay?: number): Promise<void> {
   return new Promise<void>(resolve => { setTimeout(() => resolve(), delay ?? 1); });
 }`,
   __tsrSleepValue: `function __tsrSleepValue<T>(delay: number | undefined, value: T): Promise<T> {
   return new Promise<T>(resolve => { setTimeout(() => resolve(value), delay ?? 1); });
+}`,
+  __tsrSleepSignal: `function __tsrSleepSignal<T>(delay: number | undefined, value: T, signal?: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (signal?.aborted) { reject(__tsrAbortError(signal)); return; }
+    let done = false;
+    let id = 0;
+    const onAbort = (): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(id);
+      reject(__tsrAbortError(signal!));
+    };
+    id = setTimeout(() => {
+      if (done) return;
+      done = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    }, delay ?? 1);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}`,
+  __tsrSleepVoidSignal: `function __tsrSleepVoidSignal(delay: number | undefined, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) { reject(__tsrAbortError(signal)); return; }
+    let done = false;
+    let id = 0;
+    const onAbort = (): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(id);
+      reject(__tsrAbortError(signal!));
+    };
+    id = setTimeout(() => {
+      if (done) return;
+      done = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, delay ?? 1);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
 }`,
   __tsrImmediate: `function __tsrImmediate(): Promise<void> {
   return new Promise<void>(resolve => { setImmediate(() => resolve()); });
@@ -19,7 +60,45 @@ const HELPERS = {
   __tsrImmediateValue: `function __tsrImmediateValue<T>(value: T): Promise<T> {
   return new Promise<T>(resolve => { setImmediate(() => resolve(value)); });
 }`,
+  __tsrImmediateSignal: `function __tsrImmediateSignal<T>(value: T, signal?: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (signal?.aborted) { reject(__tsrAbortError(signal)); return; }
+    let done = false;
+    let id = 0;
+    const onAbort = (): void => {
+      if (done) return;
+      done = true;
+      clearImmediate(id);
+      reject(__tsrAbortError(signal!));
+    };
+    id = setImmediate(() => {
+      if (done) return;
+      done = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    });
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}`,
 };
+
+function signalOption(arg, fail, textOf) {
+  let node = arg;
+  while (ts.isParenthesizedExpression(node)) node = node.expression;
+  if (ts.isIdentifier(node) && node.text === 'undefined') return 'undefined';
+  if (!ts.isObjectLiteralExpression(node)) fail(arg, 'node:timers/promises options must be an object literal with `signal`');
+  let signal;
+  for (const property of node.properties) {
+    if (ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) && property.name.text === 'signal') {
+      signal = textOf(property.initializer);
+    } else if (ts.isShorthandPropertyAssignment(property) && property.name.text === 'signal') {
+      signal = 'signal';
+    } else {
+      fail(property, 'only the `signal` option of node:timers/promises is supported');
+    }
+  }
+  return signal ?? 'undefined';
+}
 
 export function lowerTimerPromises({ checker, file, fail, override, textOf, helper }) {
   const { statements, bindings } = moduleImports(file, checker, MODULES, fail);
@@ -33,6 +112,11 @@ export function lowerTimerPromises({ checker, file, fail, override, textOf, help
     helper(name, HELPERS[name]);
     override(call, () => `${name}(${args.map(textOf).join(', ')})`);
   };
+  const useSignal = (name, call, argsText) => {
+    helper('__tsrAbortErrorDecl', HELPERS.__tsrAbortErrorDecl);
+    helper(name, HELPERS[name]);
+    override(call, () => `${name}(${argsText.join(', ')})`);
+  };
   const meaning = node => importedMeaning(node, checker, bindings);
   (function visit(node) {
     if (ts.isImportDeclaration(node)) return;
@@ -40,7 +124,7 @@ export function lowerTimerPromises({ checker, file, fail, override, textOf, help
     if (!(ts.isIdentifier(node) || ts.isPropertyAccessExpression(node))) return;
     let target = meaning(node);
     let callee = node;
-    // `scheduler.wait(delay)`.
+    // `scheduler.wait(delay, options?)`.
     if (ts.isPropertyAccessExpression(node) && meaning(node.expression)?.name === 'scheduler') {
       if (node.name.text !== 'wait') fail(node, `scheduler.${node.name.text} is not supported`);
       target = { name: 'wait' };
@@ -60,15 +144,24 @@ export function lowerTimerPromises({ checker, file, fail, override, textOf, help
     }
     const args = [...call.arguments];
     if (target.name === 'setTimeout') {
-      if (args.length > 2) fail(call, 'setTimeout of node:timers/promises with options is not supported');
-      if (args.length === 2) use('__tsrSleepValue', call, args);
+      if (args.length > 3) fail(call, 'setTimeout of node:timers/promises takes at most delay, value and options');
+      if (args.length === 3) {
+        const sig = signalOption(args[2], fail, textOf);
+        useSignal('__tsrSleepSignal', call, [textOf(args[0]), textOf(args[1]), sig]);
+      } else if (args.length === 2) use('__tsrSleepValue', call, args);
       else use('__tsrSleep', call, args);
     } else if (target.name === 'wait') {
-      if (args.length !== 1) fail(call, 'scheduler.wait with options is not supported');
-      use('__tsrSleep', call, args);
+      if (args.length > 2) fail(call, 'scheduler.wait takes at most delay and options');
+      if (args.length === 2) {
+        const sig = signalOption(args[1], fail, textOf);
+        useSignal('__tsrSleepVoidSignal', call, [textOf(args[0]), sig]);
+      } else use('__tsrSleep', call, args);
     } else {
-      if (args.length > 1) fail(call, 'setImmediate of node:timers/promises with options is not supported');
-      if (args.length) use('__tsrImmediateValue', call, args);
+      if (args.length > 2) fail(call, 'setImmediate of node:timers/promises takes at most value and options');
+      if (args.length === 2) {
+        const sig = signalOption(args[1], fail, textOf);
+        useSignal('__tsrImmediateSignal', call, [textOf(args[0]), sig]);
+      } else if (args.length) use('__tsrImmediateValue', call, args);
       else use('__tsrImmediate', call, args);
     }
   })(file);

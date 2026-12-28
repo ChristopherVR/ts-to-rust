@@ -28,6 +28,15 @@ pub mod __tsr_host_os {
         name.encode_utf16().collect()
     }
 
+    pub fn machine() -> Vec<u16> {
+        let name = match (::std::env::consts::OS, ::std::env::consts::ARCH) {
+            ("macos" | "windows", "aarch64") => "arm64",
+            (_, "x86") => "i686",
+            (_, other) => other,
+        };
+        name.encode_utf16().collect()
+    }
+
     pub fn eol() -> Vec<u16> {
         let s = if cfg!(windows) { "\r\n" } else { "\n" };
         s.encode_utf16().collect()

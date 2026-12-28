@@ -5,6 +5,12 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- `process.env` now supports `Object.keys`, `Object.values`, `Object.entries`, `'NAME' in process.env`,
+  `Object.hasOwn(process.env, name)` and spreading (`{ ...process.env }`).
+- `node:timers/promises` (`setTimeout`, `setImmediate`, `scheduler.wait`) now supports the
+  `{ signal }` (`AbortSignal`) option, rejecting with Node.js's `AbortError` (`code: 'ABORT_ERR'`,
+  `cause: signal.reason`).
+- Added `util.stripVTControlCharacters` (`node:util`) and `os.machine()` (`node:os`).
 - Built-in `void`-returning calls (`clearTimeout`, `clearInterval`, `clearImmediate`,
   `AbortController.abort`, and `URLSearchParams`/`Headers`/`FormData` mutators) are accepted where
   `T | void` is expected (e.g. `load().catch(() => clearTimeout(id))`).

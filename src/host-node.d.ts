@@ -694,6 +694,7 @@ declare module 'node:os' {
   export function tmpdir(): string;
   export function homedir(): string;
   export function availableParallelism(): number;
+  export function machine(): string;
 }
 
 declare module 'os' {
@@ -1238,11 +1239,14 @@ declare module 'events' {
 }
 
 declare module 'node:timers/promises' {
+  export interface TimerOptions {
+    signal?: AbortSignal;
+  }
   export function setTimeout(delay?: number): Promise<void>;
-  export function setTimeout<T>(delay: number | undefined, value: T): Promise<T>;
+  export function setTimeout<T>(delay: number | undefined, value: T, options?: TimerOptions): Promise<T>;
   export function setImmediate(): Promise<void>;
-  export function setImmediate<T>(value: T): Promise<T>;
-  export const scheduler: { wait(delay?: number): Promise<void> };
+  export function setImmediate<T>(value: T, options?: TimerOptions): Promise<T>;
+  export const scheduler: { wait(delay?: number, options?: TimerOptions): Promise<void> };
 }
 
 declare module 'timers/promises' {
@@ -1272,6 +1276,7 @@ declare namespace TsrNodeUtil {
   function isDeepStrictEqual(val1: unknown, val2: unknown): boolean;
   function deprecate<T extends Function>(fn: T, msg: string, code?: string): T;
   function inherits(constructor: unknown, superConstructor: unknown): void;
+  function stripVTControlCharacters(str: string): string;
   /** @types/node's overloads. */
   function callbackify(fn: () => Promise<void>): (callback: (err: NodeJS.ErrnoException) => void) => void;
   function callbackify<TResult>(fn: () => Promise<TResult>): (callback: (err: NodeJS.ErrnoException | null, result: TResult) => void) => void;
@@ -1336,6 +1341,7 @@ declare module 'node:util' {
   export import isDeepStrictEqual = TsrNodeUtil.isDeepStrictEqual;
   export import deprecate = TsrNodeUtil.deprecate;
   export import inherits = TsrNodeUtil.inherits;
+  export import stripVTControlCharacters = TsrNodeUtil.stripVTControlCharacters;
   export import callbackify = TsrNodeUtil.callbackify;
   export import TextEncoder = TsrNodeUtil.TextEncoder;
   export import TextDecoder = TsrNodeUtil.TextDecoder;
@@ -1350,6 +1356,7 @@ declare module 'util' {
   export import isDeepStrictEqual = TsrNodeUtil.isDeepStrictEqual;
   export import deprecate = TsrNodeUtil.deprecate;
   export import inherits = TsrNodeUtil.inherits;
+  export import stripVTControlCharacters = TsrNodeUtil.stripVTControlCharacters;
   export import callbackify = TsrNodeUtil.callbackify;
   export import TextEncoder = TsrNodeUtil.TextEncoder;
   export import TextDecoder = TsrNodeUtil.TextDecoder;

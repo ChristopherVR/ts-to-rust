@@ -492,7 +492,7 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
       }
       const call = calledAt(ref);
       if (name === 'inherits') return inherited(ref);
-      const known = name === 'promisify' || name === 'callbackify' || name === 'format' || name === 'inspect' || name === 'isDeepStrictEqual' || name === 'deprecate'
+      const known = name === 'promisify' || name === 'callbackify' || name === 'format' || name === 'inspect' || name === 'isDeepStrictEqual' || name === 'deprecate' || name === 'stripVTControlCharacters'
         || path[0] === 'types' && path.length === 2 && (Object.hasOwn(TYPE_CHECKS, path[1]) || FUNCTION_CHECKS.has(path[1]));
       if (!known) fail(ref, `util.${name} is not supported by the host layer`);
       if (!call) fail(ref, `util.${name} must be called directly`);
@@ -518,6 +518,16 @@ export function lowerNodeUtil({ program, checker, files, fail, edits }) {
       }
       if (name === 'isDeepStrictEqual') return deepEqual(call);
       if (name === 'deprecate') return deprecated(call);
+      if (name === 'stripVTControlCharacters') {
+        if (call.arguments.length !== 1) fail(call, 'util.stripVTControlCharacters takes one string');
+        if (!ambient.has('stripVT')) {
+          ambient.add('stripVT');
+          // Node.js's lib/internal/util/inspect.js `ansi` regex.
+          helpers.push('function __tsrStripVT(str: string): string { return str.replace(/[\\u001B\\u009B][[\\]()#;?]*((?:(?:(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]+)*|[a-zA-Z\\d]+(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]*)*)?(?:\\u0007|\\u001B\\u005C|\\u009C))|(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-nq-uy=><~]))/gu, \'\'); }');
+        }
+        overrides.set(call, () => `__tsrStripVT(${argsText(call.arguments)})`);
+        return;
+      }
       return typeCheck(call, path[1]);
     }
 

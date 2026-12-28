@@ -240,6 +240,16 @@ pub mod __tsr_host_abort {
         reason_optional(Some(signal))
     }
 
+    /// Node.js's `AbortError` (`code: 'ABORT_ERR'`, `cause: signal.reason`) for aborted timers.
+    pub fn abort_error(signal: AbortSignal) -> Error {
+        Error::coded_plain(
+            "AbortError",
+            "ABORT_ERR",
+            "The operation was aborted".encode_utf16().collect(),
+        )
+        .with_cause(reason(signal))
+    }
+
     pub fn reason_optional(signal: Option<AbortSignal>) -> Error {
         signal
             .as_ref()

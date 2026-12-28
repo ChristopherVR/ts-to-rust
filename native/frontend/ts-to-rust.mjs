@@ -13836,7 +13836,8 @@ function createHost(ctx) {
         type: ["os.type", "text"],
         tmpdir: ["os.tmpdir", "text"],
         homedir: ["os.homedir", "text"],
-        availableParallelism: ["os.availableParallelism", "f64"]
+        availableParallelism: ["os.availableParallelism", "f64"],
+        machine: ["os.machine", "text"]
       };
       const entry = Object.hasOwn(ops, name) ? ops[name] : void 0;
       if (!entry) fail3(node, `${name} of node:os is not supported by the host layer`);
@@ -14199,6 +14200,18 @@ function createHost(ctx) {
   function processExpression(node, locals) {
     const stdio = lowerStdio(node, locals, { isProcess, host, ctx, fail: fail3, checker });
     if (stdio) return stdio;
+    if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K11.InKeyword) {
+      const right = strip22(node.right);
+      if (typescript_default.isPropertyAccessExpression(right) && !right.questionDotToken && right.name.text === "env" && isProcess(right.expression)) {
+        return host("process.envHas", [lower(node.left, locals, "text", "the environment variable name")], "bool");
+      }
+    }
+    if (typescript_default.isCallExpression(node) && !node.questionDotToken && node.arguments.length === 2 && typescript_default.isPropertyAccessExpression(node.expression) && !node.expression.questionDotToken && node.expression.name.text === "hasOwn" && typescript_default.isIdentifier(node.expression.expression) && node.expression.expression.text === "Object" && libraryDeclared(checker.getSymbolAtLocation(node.expression.expression))) {
+      const target = strip22(node.arguments[0]);
+      if (typescript_default.isPropertyAccessExpression(target) && !target.questionDotToken && target.name.text === "env" && isProcess(target.expression)) {
+        return host("process.envHas", [lower(node.arguments[1], locals, "text", "the environment variable name")], "bool");
+      }
+    }
     if ((typescript_default.isPropertyAccessExpression(node) || typescript_default.isElementAccessExpression(node)) && !node.questionDotToken && typescript_default.isPropertyAccessExpression(strip22(node.expression)) && strip22(node.expression).name.text === "env" && isProcess(strip22(node.expression).expression)) {
       const name2 = typescript_default.isPropertyAccessExpression(node) ? textLiteral(node.name.text) : lower(node.argumentExpression, locals, "text", "the environment variable name");
       return host("process.env", [name2], "optionaltext");
@@ -14249,7 +14262,14 @@ function createHost(ctx) {
     if (name === "exitCode") return host("process.exitCode", [], "optionalnumber");
     if (name === "versions") fail3(node, "process.versions is read by name (process.versions.node)");
     if (name === "version") return { type: "text", ir: textLiteral(NODE_VERSION2) };
-    if (name === "env") fail3(node, "process.env is read by name (process.env.NAME or process.env[name])");
+    if (name === "env") {
+      let use = node;
+      while (typescript_default.isParenthesizedExpression(use.parent)) use = use.parent;
+      const parent = use.parent;
+      const enumerated = typescript_default.isSpreadAssignment(parent) || typescript_default.isCallExpression(parent) && !parent.questionDotToken && parent.arguments.length === 1 && parent.arguments[0] === use && typescript_default.isPropertyAccessExpression(parent.expression) && !parent.expression.questionDotToken && ["keys", "values", "entries"].includes(parent.expression.name.text) && typescript_default.isIdentifier(parent.expression.expression) && parent.expression.expression.text === "Object" && libraryDeclared(checker.getSymbolAtLocation(parent.expression.expression));
+      if (enumerated) return host("process.envDict", [], "dict<optionaltext>");
+      fail3(node, "process.env is read by name (process.env.NAME or process.env[name])");
+    }
     fail3(node, `process.${name} is not supported by the host layer`);
   }
   function maybeSignal(node, locals) {
@@ -16046,9 +16066,12 @@ function createHost(ctx) {
     }
   }
   function deprecationCall(node, locals) {
-    if (!typescript_default.isIdentifier(node.expression) || !["__tsrDeprecationWarning", "__tsrUnsupported", "__tsrCallbackifyReason", "__tsrDeepCycles", "__tsrSameObject"].includes(node.expression.text)) return void 0;
+    if (!typescript_default.isIdentifier(node.expression) || !["__tsrDeprecationWarning", "__tsrUnsupported", "__tsrCallbackifyReason", "__tsrAbortError", "__tsrDeepCycles", "__tsrSameObject"].includes(node.expression.text)) return void 0;
     const declaration = checker.getResolvedSignature(node)?.declaration;
     if (!declaration || !typescript_default.isFunctionDeclaration(declaration) || declaration.body || !declaration.modifiers?.some((modifier2) => modifier2.kind === typescript_default.SyntaxKind.DeclareKeyword)) return void 0;
+    if (node.expression.text === "__tsrAbortError") {
+      return host("abort.abortError", [lower(node.arguments[0], locals, "host<abortsignal>", "the AbortSignal")], "error");
+    }
     if (node.expression.text === "__tsrCallbackifyReason") {
       const arg = strip22(node.arguments[0]);
       const local = typescript_default.isIdentifier(arg) && locals.get(checker.getSymbolAtLocation(arg));
@@ -37190,7 +37213,7 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
       }
       const call = calledAt(ref);
       if (name === "inherits") return inherited(ref);
-      const known = name === "promisify" || name === "callbackify" || name === "format" || name === "inspect" || name === "isDeepStrictEqual" || name === "deprecate" || path[0] === "types" && path.length === 2 && (Object.hasOwn(TYPE_CHECKS, path[1]) || FUNCTION_CHECKS.has(path[1]));
+      const known = name === "promisify" || name === "callbackify" || name === "format" || name === "inspect" || name === "isDeepStrictEqual" || name === "deprecate" || name === "stripVTControlCharacters" || path[0] === "types" && path.length === 2 && (Object.hasOwn(TYPE_CHECKS, path[1]) || FUNCTION_CHECKS.has(path[1]));
       if (!known) fail3(ref, `util.${name} is not supported by the host layer`);
       if (!call) fail3(ref, `util.${name} must be called directly`);
       if (call.arguments.some(typescript_default.isSpreadElement)) fail3(call, `spread arguments to util.${name} are unsupported`);
@@ -37215,6 +37238,15 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
       }
       if (name === "isDeepStrictEqual") return deepEqual(call);
       if (name === "deprecate") return deprecated(call);
+      if (name === "stripVTControlCharacters") {
+        if (call.arguments.length !== 1) fail3(call, "util.stripVTControlCharacters takes one string");
+        if (!ambient.has("stripVT")) {
+          ambient.add("stripVT");
+          helpers.push("function __tsrStripVT(str: string): string { return str.replace(/[\\u001B\\u009B][[\\]()#;?]*((?:(?:(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]+)*|[a-zA-Z\\d]+(?:;[-a-zA-Z\\d\\/#&.:=?%@~_]*)*)?(?:\\u0007|\\u001B\\u005C|\\u009C))|(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-nq-uy=><~]))/gu, ''); }");
+        }
+        overrides2.set(call, () => `__tsrStripVT(${argsText(call.arguments)})`);
+        return;
+      }
       return typeCheck(call, path[1]);
     }
     function promisified(call) {
@@ -39259,19 +39291,97 @@ function relativeSpecifier(from, to) {
 // src/node-timers.mjs
 var MODULES3 = /* @__PURE__ */ new Set(["node:timers/promises", "timers/promises"]);
 var HELPERS2 = {
+  __tsrAbortErrorDecl: "declare function __tsrAbortError(signal: AbortSignal): Error;",
   __tsrSleep: `function __tsrSleep(delay?: number): Promise<void> {
   return new Promise<void>(resolve => { setTimeout(() => resolve(), delay ?? 1); });
 }`,
   __tsrSleepValue: `function __tsrSleepValue<T>(delay: number | undefined, value: T): Promise<T> {
   return new Promise<T>(resolve => { setTimeout(() => resolve(value), delay ?? 1); });
 }`,
+  __tsrSleepSignal: `function __tsrSleepSignal<T>(delay: number | undefined, value: T, signal?: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (signal?.aborted) { reject(__tsrAbortError(signal)); return; }
+    let done = false;
+    let id = 0;
+    const onAbort = (): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(id);
+      reject(__tsrAbortError(signal!));
+    };
+    id = setTimeout(() => {
+      if (done) return;
+      done = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    }, delay ?? 1);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}`,
+  __tsrSleepVoidSignal: `function __tsrSleepVoidSignal(delay: number | undefined, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) { reject(__tsrAbortError(signal)); return; }
+    let done = false;
+    let id = 0;
+    const onAbort = (): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(id);
+      reject(__tsrAbortError(signal!));
+    };
+    id = setTimeout(() => {
+      if (done) return;
+      done = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, delay ?? 1);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}`,
   __tsrImmediate: `function __tsrImmediate(): Promise<void> {
   return new Promise<void>(resolve => { setImmediate(() => resolve()); });
 }`,
   __tsrImmediateValue: `function __tsrImmediateValue<T>(value: T): Promise<T> {
   return new Promise<T>(resolve => { setImmediate(() => resolve(value)); });
+}`,
+  __tsrImmediateSignal: `function __tsrImmediateSignal<T>(value: T, signal?: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (signal?.aborted) { reject(__tsrAbortError(signal)); return; }
+    let done = false;
+    let id = 0;
+    const onAbort = (): void => {
+      if (done) return;
+      done = true;
+      clearImmediate(id);
+      reject(__tsrAbortError(signal!));
+    };
+    id = setImmediate(() => {
+      if (done) return;
+      done = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    });
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
 }`
 };
+function signalOption(arg, fail3, textOf) {
+  let node = arg;
+  while (typescript_default.isParenthesizedExpression(node)) node = node.expression;
+  if (typescript_default.isIdentifier(node) && node.text === "undefined") return "undefined";
+  if (!typescript_default.isObjectLiteralExpression(node)) fail3(arg, "node:timers/promises options must be an object literal with `signal`");
+  let signal;
+  for (const property2 of node.properties) {
+    if (typescript_default.isPropertyAssignment(property2) && (typescript_default.isIdentifier(property2.name) || typescript_default.isStringLiteral(property2.name)) && property2.name.text === "signal") {
+      signal = textOf(property2.initializer);
+    } else if (typescript_default.isShorthandPropertyAssignment(property2) && property2.name.text === "signal") {
+      signal = "signal";
+    } else {
+      fail3(property2, "only the `signal` option of node:timers/promises is supported");
+    }
+  }
+  return signal ?? "undefined";
+}
 function lowerTimerPromises({ checker, file, fail: fail3, override, textOf, helper }) {
   const { statements, bindings } = moduleImports(file, checker, MODULES3, fail3);
   if (!statements.length) return;
@@ -39283,6 +39393,11 @@ function lowerTimerPromises({ checker, file, fail: fail3, override, textOf, help
   const use = (name, call, args) => {
     helper(name, HELPERS2[name]);
     override(call, () => `${name}(${args.map(textOf).join(", ")})`);
+  };
+  const useSignal = (name, call, argsText) => {
+    helper("__tsrAbortErrorDecl", HELPERS2.__tsrAbortErrorDecl);
+    helper(name, HELPERS2[name]);
+    override(call, () => `${name}(${argsText.join(", ")})`);
   };
   const meaning = (node) => importedMeaning(node, checker, bindings);
   (function visit(node) {
@@ -39310,15 +39425,24 @@ function lowerTimerPromises({ checker, file, fail: fail3, override, textOf, help
     }
     const args = [...call.arguments];
     if (target.name === "setTimeout") {
-      if (args.length > 2) fail3(call, "setTimeout of node:timers/promises with options is not supported");
-      if (args.length === 2) use("__tsrSleepValue", call, args);
+      if (args.length > 3) fail3(call, "setTimeout of node:timers/promises takes at most delay, value and options");
+      if (args.length === 3) {
+        const sig = signalOption(args[2], fail3, textOf);
+        useSignal("__tsrSleepSignal", call, [textOf(args[0]), textOf(args[1]), sig]);
+      } else if (args.length === 2) use("__tsrSleepValue", call, args);
       else use("__tsrSleep", call, args);
     } else if (target.name === "wait") {
-      if (args.length !== 1) fail3(call, "scheduler.wait with options is not supported");
-      use("__tsrSleep", call, args);
+      if (args.length > 2) fail3(call, "scheduler.wait takes at most delay and options");
+      if (args.length === 2) {
+        const sig = signalOption(args[1], fail3, textOf);
+        useSignal("__tsrSleepVoidSignal", call, [textOf(args[0]), sig]);
+      } else use("__tsrSleep", call, args);
     } else {
-      if (args.length > 1) fail3(call, "setImmediate of node:timers/promises with options is not supported");
-      if (args.length) use("__tsrImmediateValue", call, args);
+      if (args.length > 2) fail3(call, "setImmediate of node:timers/promises takes at most value and options");
+      if (args.length === 2) {
+        const sig = signalOption(args[1], fail3, textOf);
+        useSignal("__tsrImmediateSignal", call, [textOf(args[0]), sig]);
+      } else if (args.length) use("__tsrImmediateValue", call, args);
       else use("__tsrImmediate", call, args);
     }
   })(file);

@@ -2218,6 +2218,7 @@ export function createHost(ctx) {
         tmpdir: ['os.tmpdir', 'text'],
         homedir: ['os.homedir', 'text'],
         availableParallelism: ['os.availableParallelism', 'f64'],
+        machine: ['os.machine', 'text'],
       };
       const entry = Object.hasOwn(ops, name) ? ops[name] : undefined;
       if (!entry) fail(node, `${name} of node:os is not supported by the host layer`);
@@ -2599,6 +2600,21 @@ export function createHost(ctx) {
   function processExpression(node, locals) {
     const stdio = lowerStdio(node, locals, { isProcess, host, ctx, fail, checker });
     if (stdio) return stdio;
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InKeyword) {
+      const right = strip(node.right);
+      if (ts.isPropertyAccessExpression(right) && !right.questionDotToken && right.name.text === 'env' && isProcess(right.expression)) {
+        return host('process.envHas', [lower(node.left, locals, 'text', 'the environment variable name')], 'bool');
+      }
+    }
+    if (ts.isCallExpression(node) && !node.questionDotToken && node.arguments.length === 2
+        && ts.isPropertyAccessExpression(node.expression) && !node.expression.questionDotToken
+        && node.expression.name.text === 'hasOwn' && ts.isIdentifier(node.expression.expression)
+        && node.expression.expression.text === 'Object' && libraryDeclared(checker.getSymbolAtLocation(node.expression.expression))) {
+      const target = strip(node.arguments[0]);
+      if (ts.isPropertyAccessExpression(target) && !target.questionDotToken && target.name.text === 'env' && isProcess(target.expression)) {
+        return host('process.envHas', [lower(node.arguments[1], locals, 'text', 'the environment variable name')], 'bool');
+      }
+    }
     if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !node.questionDotToken
         && ts.isPropertyAccessExpression(strip(node.expression)) && strip(node.expression).name.text === 'env'
         && isProcess(strip(node.expression).expression)) {
@@ -2661,7 +2677,19 @@ export function createHost(ctx) {
     if (name === 'exitCode') return host('process.exitCode', [], 'optionalnumber');
     if (name === 'versions') fail(node, 'process.versions is read by name (process.versions.node)');
     if (name === 'version') return { type: 'text', ir: textLiteral(NODE_VERSION) };
-    if (name === 'env') fail(node, 'process.env is read by name (process.env.NAME or process.env[name])');
+    if (name === 'env') {
+      let use = node;
+      while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+      const parent = use.parent;
+      const enumerated = ts.isSpreadAssignment(parent)
+        || ts.isCallExpression(parent) && !parent.questionDotToken && parent.arguments.length === 1 && parent.arguments[0] === use
+          && ts.isPropertyAccessExpression(parent.expression) && !parent.expression.questionDotToken
+          && ['keys', 'values', 'entries'].includes(parent.expression.name.text)
+          && ts.isIdentifier(parent.expression.expression) && parent.expression.expression.text === 'Object'
+          && libraryDeclared(checker.getSymbolAtLocation(parent.expression.expression));
+      if (enumerated) return host('process.envDict', [], 'dict<optionaltext>');
+      fail(node, 'process.env is read by name (process.env.NAME or process.env[name])');
+    }
     fail(node, `process.${name} is not supported by the host layer`);
   }
 
@@ -4531,10 +4559,13 @@ export function createHost(ctx) {
   // Also `__tsrUnsupported(message)`, which node-util writes where Node.js would do what
   // compiled code cannot reproduce: a panic with the message.
   function deprecationCall(node, locals) {
-    if (!ts.isIdentifier(node.expression) || !['__tsrDeprecationWarning', '__tsrUnsupported', '__tsrCallbackifyReason', '__tsrDeepCycles', '__tsrSameObject'].includes(node.expression.text)) return undefined;
+    if (!ts.isIdentifier(node.expression) || !['__tsrDeprecationWarning', '__tsrUnsupported', '__tsrCallbackifyReason', '__tsrAbortError', '__tsrDeepCycles', '__tsrSameObject'].includes(node.expression.text)) return undefined;
     const declaration = checker.getResolvedSignature(node)?.declaration;
     if (!declaration || !ts.isFunctionDeclaration(declaration) || declaration.body
         || !declaration.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword)) return undefined;
+    if (node.expression.text === '__tsrAbortError') {
+      return host('abort.abortError', [lower(node.arguments[0], locals, 'host<abortsignal>', 'the AbortSignal')], 'error');
+    }
     if (node.expression.text === '__tsrCallbackifyReason') {
       const arg = strip(node.arguments[0]);
       const local = ts.isIdentifier(arg) && locals.get(checker.getSymbolAtLocation(arg));

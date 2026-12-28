@@ -389,7 +389,7 @@ Domain names go through UTS #46 processing (the `idna` crate 1.1.0 with ICU4X 2.
 
 ### `fs.promises` and `node:timers/promises`
 
-`fs.promises` is `node:fs/promises`. `setTimeout(delay, value?)`, `setImmediate(value?)` and `scheduler.wait(delay)` of `node:timers/promises` resolve from the timer's or immediate's callback, as Node.js's do; their options (`signal`, `ref`) and `setInterval` fail at conversion.
+`fs.promises` is `node:fs/promises`. `setTimeout(delay, value?, options?)`, `setImmediate(value?, options?)` and `scheduler.wait(delay?, options?)` of `node:timers/promises` resolve from the timer's or immediate's callback, as Node.js's do, and support `{ signal }` (`AbortSignal`, rejecting with `AbortError` / `ABORT_ERR` and `cause: signal.reason`); `ref` and `setInterval` fail at conversion.
 
 ### `import.meta`, `__dirname` and `__filename`
 
@@ -402,7 +402,7 @@ Node.js's `process` global (from `@types/node`, or the compiler's own declaratio
 | Member | Notes |
 |---|---|
 | `process.argv` | A new `string[]` each read: the executable's path twice (where Node.js has its executable and the script), then the arguments. Changing it in place (`process.argv.push(...)`, assigning an element) fails at conversion, as does handing it to a function that changes it where another read could miss the change; copy it first. |
-| `process.env.NAME`, `process.env[name]` | `string \| undefined`, read from the environment when the expression runs. `process.env` itself is not a value (but see [names taken off `process`](#names-taken-off-process)), and assigning to it fails at conversion. |
+| `process.env.NAME`, `process.env[name]` | `string \| undefined`, read from the environment when the expression runs. `Object.keys(process.env)`, `Object.values(process.env)`, `Object.entries(process.env)`, `'NAME' in process.env`, `Object.hasOwn(process.env, name)`, and `{ ...process.env }` are also supported. Assigning to `process.env` fails at conversion. |
 | `process.cwd()` | |
 | `process.platform` | Node.js's name of the operating system the program runs on (`'win32'`, `'linux'`, `'darwin'`, ...). |
 | `process.arch` | Node.js's CPU architecture name (`'x64'`, `'arm64'`, ...). |

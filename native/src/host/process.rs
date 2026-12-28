@@ -43,6 +43,25 @@ pub mod __tsr_host_process {
         ::std::env::var_os(name).map(|value| units(&value))
     }
 
+    /// `'NAME' in process.env` and `Object.hasOwn(process.env, 'NAME')`.
+    pub fn env_has(name: &[u16]) -> bool {
+        env(name).is_some()
+    }
+
+    /// Snapshot of `process.env` entries for `Object.keys`, `Object.values`, `Object.entries`,
+    /// and `{ ...process.env }`. Skips Windows hidden drive variables (`=C:`) as Node.js does.
+    pub fn env_entries() -> Vec<(Vec<u16>, Option<Vec<u16>>)> {
+        ::std::env::vars_os()
+            .filter_map(|(k, v)| {
+                let key = units(&k);
+                if key.first() == Some(&u16::from(b'=')) {
+                    return None;
+                }
+                Some((key, Some(units(&v))))
+            })
+            .collect()
+    }
+
     /// `process.cwd()`.
     pub fn cwd() -> Vec<u16> {
         match ::std::env::current_dir() {

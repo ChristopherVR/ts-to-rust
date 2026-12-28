@@ -1763,6 +1763,15 @@ const OPS: &[Op] = &[
         false
     ),
     op!(
+        "process.envHas",
+        PROCESS,
+        "env_has",
+        None,
+        [Text],
+        Returns::Type(boolean),
+        false
+    ),
+    op!(
         "process.cwd",
         PROCESS,
         "cwd",
@@ -2704,6 +2713,15 @@ const OPS: &[Op] = &[
         None,
         [],
         Returns::Type(number),
+        false
+    ),
+    op!(
+        "os.machine",
+        OS,
+        "machine",
+        None,
+        [],
+        Returns::Type(text),
         false
     ),
     op!(
@@ -7630,6 +7648,29 @@ impl Emitter<'_> {
             return Ok((
                 Scalar::error(),
                 format!("self::__tsr_error::Error::callbackify_reason({reason})"),
+            ));
+        }
+        if name == "process.envDict" {
+            self.host_module(PROCESS)?;
+            let Some(dict) = Scalar::dict(Scalar::OptionalText) else {
+                return invalid("process.env dictionary type unavailable");
+            };
+            return Ok((
+                dict,
+                format!("self::__tsr_dict::Dict::from_entries(self::{PROCESS}::env_entries())"),
+            ));
+        }
+        if name == "abort.abortError" {
+            let [arg] = args else {
+                return invalid("host operation abort.abortError takes 1 argument");
+            };
+            self.host_module(ABORT)?;
+            let signal = self
+                .expression(arg, scope)?
+                .expect(Scalar::host(Host::AbortSignal), "AbortSignal")?;
+            return Ok((
+                Scalar::error(),
+                format!("self::{ABORT}::abort_error({signal})"),
             ));
         }
         if let Some(function) = name.strip_prefix("console.") {
