@@ -2278,11 +2278,11 @@ export function createHost(ctx) {
     const base = promised
       ? { readFile: 'readFile', writeFile: 'writeFile', appendFile: 'appendFile', readdir: 'readdir', mkdir: 'mkdir',
         unlink: 'unlink', rm: 'rm', rename: 'rename', copyFile: 'copyFile', cp: 'cp', stat: 'stat', lstat: 'lstat',
-        realpath: 'realpath', link: 'link', symlink: 'symlink', readlink: 'readlink', mkdtemp: 'mkdtemp', rmdir: 'rmdir', truncate: 'truncate', access: 'access' }[name]
+        realpath: 'realpath', link: 'link', symlink: 'symlink', readlink: 'readlink', chmod: 'chmod', utimes: 'utimes', mkdtemp: 'mkdtemp', rmdir: 'rmdir', truncate: 'truncate', access: 'access' }[name]
       : { readFileSync: 'readFile', writeFileSync: 'writeFile', appendFileSync: 'appendFile', existsSync: 'exists',
         readdirSync: 'readdir', mkdirSync: 'mkdir', unlinkSync: 'unlink', rmSync: 'rm', renameSync: 'rename',
         copyFileSync: 'copyFile', cpSync: 'cp', statSync: 'stat', lstatSync: 'lstat', realpathSync: 'realpath',
-        linkSync: 'link', symlinkSync: 'symlink', readlinkSync: 'readlink',
+        linkSync: 'link', symlinkSync: 'symlink', readlinkSync: 'readlink', chmodSync: 'chmod', utimesSync: 'utimes',
         mkdtempSync: 'mkdtemp', rmdirSync: 'rmdir', truncateSync: 'truncate', accessSync: 'access' }[name];
     if (!base) fail(node, `${name} of ${module} is not supported by the host layer`);
     const op = suffix => `fs.${suffix}${promised ? '' : 'Sync'}`;
@@ -2406,6 +2406,27 @@ export function createHost(ctx) {
       const len = args.length === 2 ? lower(args[1], locals, 'f64', 'truncate length')
         : { kind: 'literal', type: 'f64', value: '0' };
       return host(op('truncate'), [path(), len], promise('void'));
+    }
+    if (base === 'chmod') {
+      expect([2], 'a path and a numeric mode');
+      return host(op('chmod'), [path(), lower(args[1], locals, 'f64', 'chmod mode')], promise('void'));
+    }
+    if (base === 'utimes') {
+      expect([3], 'a path, atime and mtime');
+      const toSecs = (arg, label) => {
+        const val = ctx.expression(strip(arg), locals);
+        if (val.type === 'f64') return val.ir;
+        if (val.type === 'date') {
+          return {
+            kind: 'binary',
+            op: '/',
+            left: { kind: 'datecall', op: 'gettime', args: [val.ir] },
+            right: { kind: 'literal', type: 'f64', value: '1000' },
+          };
+        }
+        fail(arg, `${name}: ${label} must be a number or Date`);
+      };
+      return host(op('utimes'), [path(), toSecs(args[1], 'atime'), toSecs(args[2], 'mtime')], promise('void'));
     }
     if (base === 'rm') {
       expect([1, 2], 'a path and optional { recursive, force }');

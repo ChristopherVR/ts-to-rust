@@ -468,3 +468,34 @@ export async function run(): Promise<string> {
 }
 `);
 });
+
+test('fs chmod and utimes (sync and promises) match Node.js', async t => {
+  await matchesNode(t, `
+import { chmodSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmod, utimes } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+export async function run(): Promise<string> {
+  const base = mkdtempSync(join(tmpdir(), 'tsr-utimes-test-'));
+  try {
+    const file = join(base, 'a.txt');
+    writeFileSync(file, 'hi');
+
+    const d1 = new Date('2025-01-15T12:00:00.000Z');
+    utimesSync(file, d1, d1);
+    const ok1 = Math.floor(statSync(file).mtimeMs / 1000) === Math.floor(d1.getTime() / 1000);
+
+    await utimes(file, 1700000000, 1700000000);
+    const ok2 = Math.floor(statSync(file).mtimeMs / 1000) === 1700000000;
+
+    chmodSync(file, 0o444);
+    await chmod(file, 0o666);
+
+    return [ok1, ok2, 'chmod-ok'].join('|');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+`);
+});

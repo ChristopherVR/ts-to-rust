@@ -38311,10 +38311,10 @@ pub mod __tsr_host_fs {
     // file system, and a call there stops the instance with a panic that says so.
     #[cfg(target_arch = "wasm32")]
     use self::node::{
-        access_entry, append, copy_entry, cp_entry, exists_at, link_entry, list, list_dirents,
-        list_recursive, make, mkdtemp_entry, read, readlink_entry, realpath_entry, remove_entry,
-        remove_file, rename_entry, rmdir_entry, stat_entry, stat_entry_optional, symlink_entry,
-        truncate_entry, write,
+        access_entry, append, chmod_entry, copy_entry, cp_entry, exists_at, link_entry, list,
+        list_dirents, list_recursive, make, mkdtemp_entry, read, readlink_entry, realpath_entry,
+        remove_entry, remove_file, rename_entry, rmdir_entry, stat_entry, stat_entry_optional,
+        symlink_entry, truncate_entry, utimes_entry, write,
     };
 
     #[cfg(target_arch = "wasm32")]
@@ -38562,6 +38562,18 @@ pub mod __tsr_host_fs {
             call("readlinkSync", &[text(path)]).map(string)
         }
 
+        pub(super) fn chmod_entry(path: &str, mode: f64) -> Result<(), Error> {
+            call("chmodSync", &[text(path), JsValue::from_f64(mode)]).map(drop)
+        }
+
+        pub(super) fn utimes_entry(path: &str, atime: f64, mtime: f64) -> Result<(), Error> {
+            call(
+                "utimesSync",
+                &[text(path), JsValue::from_f64(atime), JsValue::from_f64(mtime)],
+            )
+            .map(drop)
+        }
+
         pub(super) fn mkdtemp_entry(prefix: &str) -> Result<Vec<u16>, Error> {
             call("mkdtempSync", &[text(prefix)]).map(string)
         }
@@ -38734,6 +38746,48 @@ pub mod __tsr_host_fs {
             &s
         };
         Ok(units(trimmed))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn chmod_entry(path: &str, mode: f64) -> Result<(), Error> {
+        let bits = mode as u32;
+        #[cfg(unix)]
+        let perms = {
+            use ::std::os::unix::fs::PermissionsExt;
+            ::std::fs::Permissions::from_mode(bits)
+        };
+        #[cfg(windows)]
+        let perms = {
+            let mut perms = ::std::fs::metadata(path)
+                .map_err(|error| io_failure(&error, "chmod", path))?
+                .permissions();
+            perms.set_readonly((bits & 0o200) == 0);
+            perms
+        };
+        ::std::fs::set_permissions(path, perms).map_err(|error| io_failure(&error, "chmod", path))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn utimes_entry(path: &str, atime: f64, mtime: f64) -> Result<(), Error> {
+        fn to_system_time(secs: f64) -> ::std::time::SystemTime {
+            let secs = if secs.is_finite() { secs } else { 0.0 };
+            if secs >= 0.0 {
+                ::std::time::UNIX_EPOCH + ::std::time::Duration::from_secs_f64(secs)
+            } else {
+                ::std::time::UNIX_EPOCH
+                    .checked_sub(::std::time::Duration::from_secs_f64(-secs))
+                    .unwrap_or(::std::time::UNIX_EPOCH)
+            }
+        }
+        let file = ::std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|error| io_failure(&error, "utime", path))?;
+        let times = ::std::fs::FileTimes::new()
+            .set_accessed(to_system_time(atime))
+            .set_modified(to_system_time(mtime));
+        file.set_times(times)
+            .map_err(|error| io_failure(&error, "utime", path))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -38996,6 +39050,16 @@ pub mod __tsr_host_fs {
     /// `readlinkSync(path)`.
     pub fn readlink(path: &[u16]) -> Result<Vec<u16>, Error> {
         readlink_entry(&path_of(path))
+    }
+
+    /// `chmodSync(path, mode)`.
+    pub fn chmod(path: &[u16], mode: f64) -> Result<(), Error> {
+        chmod_entry(&path_of(path), mode)
+    }
+
+    /// `utimesSync(path, atime, mtime)`.
+    pub fn utimes(path: &[u16], atime: f64, mtime: f64) -> Result<(), Error> {
+        utimes_entry(&path_of(path), atime, mtime)
     }
 
     /// `mkdtempSync(prefix)`.

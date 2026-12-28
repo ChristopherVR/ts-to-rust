@@ -13924,6 +13924,8 @@ function createHost(ctx) {
       link: "link",
       symlink: "symlink",
       readlink: "readlink",
+      chmod: "chmod",
+      utimes: "utimes",
       mkdtemp: "mkdtemp",
       rmdir: "rmdir",
       truncate: "truncate",
@@ -13946,6 +13948,8 @@ function createHost(ctx) {
       linkSync: "link",
       symlinkSync: "symlink",
       readlinkSync: "readlink",
+      chmodSync: "chmod",
+      utimesSync: "utimes",
       mkdtempSync: "mkdtemp",
       rmdirSync: "rmdir",
       truncateSync: "truncate",
@@ -14067,6 +14071,27 @@ function createHost(ctx) {
       expect([1, 2], "a path and an optional length");
       const len = args.length === 2 ? lower(args[1], locals, "f64", "truncate length") : { kind: "literal", type: "f64", value: "0" };
       return host(op("truncate"), [path(), len], promise("void"));
+    }
+    if (base === "chmod") {
+      expect([2], "a path and a numeric mode");
+      return host(op("chmod"), [path(), lower(args[1], locals, "f64", "chmod mode")], promise("void"));
+    }
+    if (base === "utimes") {
+      expect([3], "a path, atime and mtime");
+      const toSecs = (arg, label) => {
+        const val = ctx.expression(strip22(arg), locals);
+        if (val.type === "f64") return val.ir;
+        if (val.type === "date") {
+          return {
+            kind: "binary",
+            op: "/",
+            left: { kind: "datecall", op: "gettime", args: [val.ir] },
+            right: { kind: "literal", type: "f64", value: "1000" }
+          };
+        }
+        fail3(arg, `${name}: ${label} must be a number or Date`);
+      };
+      return host(op("utimes"), [path(), toSecs(args[1], "atime"), toSecs(args[2], "mtime")], promise("void"));
     }
     if (base === "rm") {
       expect([1, 2], "a path and optional { recursive, force }");

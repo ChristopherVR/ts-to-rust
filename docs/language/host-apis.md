@@ -297,6 +297,8 @@ Named imports of these functions (also from `fs` and `fs/promises`):
 | `linkSync(existingPath, newPath)`, `link(existingPath, newPath)` | Creates a hard link. |
 | `symlinkSync(target, path, type?)`, `symlink(target, path, type?)` | Creates a symbolic link (`type`: `'file'`, `'dir'`, or `'junction'`). |
 | `readlinkSync(path)`, `readlink(path)` | Reads the target path of a symbolic link. |
+| `chmodSync(path, mode)`, `chmod(path, mode)` | Sets file permissions (numeric mode; toggles read-only on Windows as libuv does). |
+| `utimesSync(path, atime, mtime)`, `utimes(path, atime, mtime)` | Sets file access and modification timestamps (`number` in seconds or `Date`). |
 | `mkdtempSync(prefix)`, `mkdtemp(prefix)` | Creates a unique temporary directory with 6 random characters appended. |
 | `rmdirSync(path)`, `rmdir(path)` | Removes an empty directory. |
 | `truncateSync(path, len?)`, `truncate(path, len?)` | Truncates a file to `len` bytes (default 0). |

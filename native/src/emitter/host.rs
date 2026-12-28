@@ -3662,6 +3662,24 @@ const OPS: &[Op] = &[
         true
     ),
     op!(
+        "fs.chmodSync",
+        FS,
+        "chmod",
+        None,
+        [Text, Number],
+        Returns::Type(void),
+        true
+    ),
+    op!(
+        "fs.utimesSync",
+        FS,
+        "utimes",
+        None,
+        [Text, Number, Number],
+        Returns::Type(void),
+        true
+    ),
+    op!(
         "fs.mkdtempSync",
         FS,
         "mkdtemp",
@@ -4001,6 +4019,24 @@ const OPS: &[Op] = &[
         Some("host_fs_promises"),
         [Text],
         Returns::Type(promised_text),
+        false
+    ),
+    op!(
+        "fs.chmod",
+        FS,
+        "chmod_async",
+        Some("host_fs_promises"),
+        [Text, Number],
+        Returns::Type(promised_void),
+        false
+    ),
+    op!(
+        "fs.utimes",
+        FS,
+        "utimes_async",
+        Some("host_fs_promises"),
+        [Text, Number, Number],
+        Returns::Type(promised_void),
         false
     ),
     op!(

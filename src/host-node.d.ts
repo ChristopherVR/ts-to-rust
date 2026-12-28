@@ -397,6 +397,8 @@ declare module 'node:fs' {
   export function linkSync(existingPath: string | URL, newPath: string | URL): void;
   export function symlinkSync(target: string | URL, path: string | URL, type?: 'dir' | 'file' | 'junction'): void;
   export function readlinkSync(path: string | URL): string;
+  export function chmodSync(path: string | URL, mode: number): void;
+  export function utimesSync(path: string | URL, atime: number | Date, mtime: number | Date): void;
   export function mkdtempSync(prefix: string): string;
   export function rmdirSync(path: string | URL): void;
   export function truncateSync(path: string | URL, len?: number): void;
@@ -524,6 +526,8 @@ declare module 'node:fs/promises' {
   export function link(existingPath: string | URL, newPath: string | URL): Promise<void>;
   export function symlink(target: string | URL, path: string | URL, type?: 'dir' | 'file' | 'junction'): Promise<void>;
   export function readlink(path: string | URL): Promise<string>;
+  export function chmod(path: string | URL, mode: number): Promise<void>;
+  export function utimes(path: string | URL, atime: number | Date, mtime: number | Date): Promise<void>;
   export function mkdtemp(prefix: string): Promise<string>;
   export function rmdir(path: string | URL): Promise<void>;
   export function truncate(path: string | URL, len?: number): Promise<void>;
