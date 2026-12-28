@@ -55,3 +55,22 @@ export async function settled(): Promise<string> {
   return [inspect(u[0]), inspect(n[0]), inspect(nu[0]), inspect(nu[1]), inspect(v[0])].join(' | ');
 }
 `));
+
+test('built-in void calls used where T | void is expected match Node.js', t => matchesNode(t, `
+async function load(ok: boolean): Promise<number> {
+  if (!ok) throw new Error('missing');
+  return 7;
+}
+export async function run(): Promise<string> {
+  const params = new URLSearchParams('a=1');
+  const headers = new Headers();
+  const ac = new AbortController();
+  const id = setTimeout(() => {}, 100);
+  const a = await load(false).catch(() => headers.set('x-test', '1'));
+  const b = await load(false).catch(() => clearTimeout(id));
+  const c = await load(false).catch(() => params.set('b', '2'));
+  const d = await load(false).catch(() => ac.abort());
+  const e = await load(true).catch(() => params.delete('a'));
+  return [String(a), String(b), String(c), String(d), String(e), headers.get('x-test'), params.toString(), ac.signal.aborted].join('|');
+}
+`));

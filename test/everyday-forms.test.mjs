@@ -244,3 +244,28 @@ test('String, Number, Boolean, parseInt and parseFloat passed as functions match
     }
   `,
 }));
+
+test('local and conditional ErrorOptions match Node.js', t => programs(t, {
+  error_options_local_and_cond: `
+    function wrap(msg: string, cause?: Error): Error {
+      const opts: ErrorOptions = cause ? { cause } : {};
+      return new Error(msg, opts);
+    }
+    function direct(msg: string, cause?: Error): Error {
+      return new TypeError(msg, cause ? { cause } : undefined);
+    }
+    export function run(): string {
+      const root = new Error('root');
+      const a = wrap('with', root);
+      const b = wrap('without');
+      const c = direct('dir-with', root);
+      const d = direct('dir-without');
+      return [
+        a.message, a.cause instanceof Error ? a.cause.message : 'none',
+        b.message, b.cause === undefined ? 'none' : 'some',
+        c.name, c.cause instanceof Error ? c.cause.message : 'none',
+        d.name, d.cause === undefined ? 'none' : 'some',
+      ].join('|');
+    }
+  `,
+}));

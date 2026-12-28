@@ -635,6 +635,18 @@ export function createPromiseLowering(ctx) {
   function errorOptionsCause(optNode, locals) {
     if (!optNode || ctx.isUndefined(optNode)) return undefined;
     const obj = ctx.stripParens(optNode);
+    if (ts.isConditionalExpression(obj)) {
+      const test = ctx.condition(obj.condition, locals).ir;
+      const toOpt = branch => {
+        const value = errorOptionsCause(branch, locals);
+        if (!value) return { kind: 'undefined', type: 'optional<error>' };
+        return value.optional ? value.ir : { kind: 'some', value };
+      };
+      return { optional: true, ir: { kind: 'conditional', test, yes: toOpt(obj.whenTrue), no: toOpt(obj.whenFalse) } };
+    }
+    if (ctx.isErrorOptions(checker.getTypeAtLocation(obj)) && !ts.isObjectLiteralExpression(obj)) {
+      return { optional: true, ir: ctx.expression(obj, locals).ir };
+    }
     if (!ts.isObjectLiteralExpression(obj)) fail(optNode, 'Error options must be an object literal');
     let cause;
     for (const prop of obj.properties) {
@@ -682,7 +694,8 @@ export function createPromiseLowering(ctx) {
         : { type: 'text', ir: { kind: 'textliteral', units: [] } };
       if (message.type !== 'text') fail(args[1], 'error message must be a string');
       const cause = args.length >= 3 ? errorOptionsCause(args[2], locals) : undefined;
-      return { kind: 'newerror', name: 'AggregateError', message: message.ir, errors: errorsIr, ...(cause ? { cause } : {}),
+      const causeIr = cause?.optional ? cause.ir : cause;
+      return { kind: 'newerror', name: 'AggregateError', message: message.ir, errors: errorsIr, ...(causeIr ? { cause: causeIr } : {}),
         ...omitted(args[1]) };
     }
     if (bare.expression.text === 'SuppressedError') {
@@ -704,12 +717,13 @@ export function createPromiseLowering(ctx) {
       : { type: 'text', ir: { kind: 'textliteral', units: [] } };
     if (message.type !== 'text') fail(args[0], 'error message must be a string');
     const cause = args.length >= 2 ? errorOptionsCause(args[1], locals) : undefined;
+    const causeIr = cause?.optional ? cause.ir : cause;
     const coded = nodeErrorCode(bare);
     if (coded) {
       const [plain, code] = coded;
       return { kind: 'newerror', name: `${plain ? 'PlainCoded' : 'Coded'}:${code}:${bare.expression.text}`, message: message.ir };
     }
-    return { kind: 'newerror', name: bare.expression.text, message: message.ir, ...(cause ? { cause } : {}), ...omitted(args[0]) };
+    return { kind: 'newerror', name: bare.expression.text, message: message.ir, ...(causeIr ? { cause: causeIr } : {}), ...omitted(args[0]) };
   }
 
   // The constructor defines an own `message` only when it is given one that is not undefined.
@@ -1399,9 +1413,18 @@ export function createPromiseLowering(ctx) {
     return calleesReturnUndefined(node, true, seen);
   }
 
+  const VOID_GLOBALS = new Set(['clearTimeout', 'clearInterval', 'clearImmediate']);
+  const VOID_METHODS = new Map([
+    ['AbortController', new Set(['abort'])],
+    ['Headers', new Set(['append', 'delete', 'set'])],
+    ['URLSearchParams', new Set(['append', 'delete', 'set', 'sort'])],
+    ['FormData', new Set(['append', 'delete', 'set'])],
+  ]);
+
   function calleesReturnUndefined(call, async, seen) {
     const callee = ctx.stripParens(call.expression);
     if (ts.isIdentifier(callee)) {
+      if (!async && VOID_GLOBALS.has(callee.text) && (ctx.builtin(callee) || scheduler(callee))) return true;
       let symbol = checker.getSymbolAtLocation(callee);
       if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
       const declaration = symbol?.valueDeclaration;
@@ -1414,6 +1437,10 @@ export function createPromiseLowering(ctx) {
     if (!ts.isPropertyAccessExpression(callee)) return false;
     if (!async && ts.isIdentifier(callee.expression) && callee.expression.text === 'console' && ctx.builtin(callee.expression)) return true;
     const declaration = checker.getResolvedSignature(call)?.declaration;
+    if (!async && declaration && isDefaultLibrary(declaration.getSourceFile())) {
+      const owner = checker.getNonNullableType(checker.getTypeAtLocation(callee.expression)).symbol?.name;
+      if (owner && VOID_METHODS.get(owner)?.has(callee.name.text)) return true;
+    }
     if (!declaration || !ts.isMethodDeclaration(declaration) || !ts.isClassLike(declaration.parent)) return false;
     // The instance may be of a subclass, whose method may return something.
     const members = ctx.classMembers(callee.name.text);

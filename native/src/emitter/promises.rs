@@ -979,10 +979,19 @@ impl Emitter<'_> {
                     format!("{ERROR}::{constructor}({name:?}, {message})")
                 };
                 if let Some(cause) = cause {
-                    let cause = self.error_value(cause, scope)?;
-                    built = format!(
-                        "{{ let __tsr_err = {built}; let __tsr_cause = {cause}; __tsr_err.with_cause(__tsr_cause) }}"
-                    );
+                    if let Ok(rendered) = self.expression(cause, scope)
+                        && Some(rendered.ty) == Scalar::optional(Scalar::error())
+                    {
+                        built = format!(
+                            "{{ let __tsr_err = {built}; match {} {{ ::core::option::Option::Some(__tsr_cause) => __tsr_err.with_cause(__tsr_cause), ::core::option::Option::None => __tsr_err }} }}",
+                            rendered.rust
+                        );
+                    } else {
+                        let cause = self.error_value(cause, scope)?;
+                        built = format!(
+                            "{{ let __tsr_err = {built}; let __tsr_cause = {cause}; __tsr_err.with_cause(__tsr_cause) }}"
+                        );
+                    }
                 }
                 if *omitted {
                     built = format!("{built}.without_message()");

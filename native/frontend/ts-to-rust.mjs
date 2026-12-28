@@ -8327,6 +8327,18 @@ function createPromiseLowering(ctx) {
   function errorOptionsCause(optNode, locals) {
     if (!optNode || ctx.isUndefined(optNode)) return void 0;
     const obj = ctx.stripParens(optNode);
+    if (typescript_default.isConditionalExpression(obj)) {
+      const test = ctx.condition(obj.condition, locals).ir;
+      const toOpt = (branch) => {
+        const value = errorOptionsCause(branch, locals);
+        if (!value) return { kind: "undefined", type: "optional<error>" };
+        return value.optional ? value.ir : { kind: "some", value };
+      };
+      return { optional: true, ir: { kind: "conditional", test, yes: toOpt(obj.whenTrue), no: toOpt(obj.whenFalse) } };
+    }
+    if (ctx.isErrorOptions(checker.getTypeAtLocation(obj)) && !typescript_default.isObjectLiteralExpression(obj)) {
+      return { optional: true, ir: ctx.expression(obj, locals).ir };
+    }
     if (!typescript_default.isObjectLiteralExpression(obj)) fail3(optNode, "Error options must be an object literal");
     let cause;
     for (const prop of obj.properties) {
@@ -8367,12 +8379,13 @@ function createPromiseLowering(ctx) {
       const message2 = args.length >= 2 && !ctx.isUndefined(args[1]) ? ctx.expression(args[1], locals) : { type: "text", ir: { kind: "textliteral", units: [] } };
       if (message2.type !== "text") fail3(args[1], "error message must be a string");
       const cause2 = args.length >= 3 ? errorOptionsCause(args[2], locals) : void 0;
+      const causeIr2 = cause2?.optional ? cause2.ir : cause2;
       return {
         kind: "newerror",
         name: "AggregateError",
         message: message2.ir,
         errors: errorsIr,
-        ...cause2 ? { cause: cause2 } : {},
+        ...causeIr2 ? { cause: causeIr2 } : {},
         ...omitted(args[1])
       };
     }
@@ -8395,12 +8408,13 @@ function createPromiseLowering(ctx) {
     const message = args.length >= 1 && !ctx.isUndefined(args[0]) ? ctx.expression(args[0], locals) : { type: "text", ir: { kind: "textliteral", units: [] } };
     if (message.type !== "text") fail3(args[0], "error message must be a string");
     const cause = args.length >= 2 ? errorOptionsCause(args[1], locals) : void 0;
+    const causeIr = cause?.optional ? cause.ir : cause;
     const coded = nodeErrorCode(bare3);
     if (coded) {
       const [plain, code] = coded;
       return { kind: "newerror", name: `${plain ? "PlainCoded" : "Coded"}:${code}:${bare3.expression.text}`, message: message.ir };
     }
-    return { kind: "newerror", name: bare3.expression.text, message: message.ir, ...cause ? { cause } : {}, ...omitted(args[0]) };
+    return { kind: "newerror", name: bare3.expression.text, message: message.ir, ...causeIr ? { cause: causeIr } : {}, ...omitted(args[0]) };
   }
   const omitted = (message) => !message || ctx.isUndefined(message) ? { omitted: true } : {};
   function nodeErrorCode(node) {
@@ -9017,9 +9031,17 @@ function createPromiseLowering(ctx) {
     }
     return calleesReturnUndefined(node, true, seen);
   }
+  const VOID_GLOBALS = /* @__PURE__ */ new Set(["clearTimeout", "clearInterval", "clearImmediate"]);
+  const VOID_METHODS = /* @__PURE__ */ new Map([
+    ["AbortController", /* @__PURE__ */ new Set(["abort"])],
+    ["Headers", /* @__PURE__ */ new Set(["append", "delete", "set"])],
+    ["URLSearchParams", /* @__PURE__ */ new Set(["append", "delete", "set", "sort"])],
+    ["FormData", /* @__PURE__ */ new Set(["append", "delete", "set"])]
+  ]);
   function calleesReturnUndefined(call, async, seen) {
     const callee = ctx.stripParens(call.expression);
     if (typescript_default.isIdentifier(callee)) {
+      if (!async && VOID_GLOBALS.has(callee.text) && (ctx.builtin(callee) || scheduler(callee))) return true;
       let symbol = checker.getSymbolAtLocation(callee);
       if (symbol && symbol.flags & typescript_default.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
       const declaration2 = symbol?.valueDeclaration;
@@ -9030,6 +9052,10 @@ function createPromiseLowering(ctx) {
     if (!typescript_default.isPropertyAccessExpression(callee)) return false;
     if (!async && typescript_default.isIdentifier(callee.expression) && callee.expression.text === "console" && ctx.builtin(callee.expression)) return true;
     const declaration = checker.getResolvedSignature(call)?.declaration;
+    if (!async && declaration && isDefaultLibrary(declaration.getSourceFile())) {
+      const owner = checker.getNonNullableType(checker.getTypeAtLocation(callee.expression)).symbol?.name;
+      if (owner && VOID_METHODS.get(owner)?.has(callee.name.text)) return true;
+    }
     if (!declaration || !typescript_default.isMethodDeclaration(declaration) || !typescript_default.isClassLike(declaration.parent)) return false;
     const members = ctx.classMembers(callee.name.text);
     return members.length > 0 && members.every((member) => typescript_default.isMethodDeclaration(member) && isAsync2(member) === async && returnsUndefined(member, seen));
@@ -43336,12 +43362,23 @@ function rewriteNamespaces(program, entry, host, errorsOf, fail3, names2 = /* @_
       }
       let declared3 = [];
       if (typescript_default.isVariableStatement(statement)) {
-        for (const item of statement.declarationList.declarations) {
-          if (!typescript_default.isIdentifier(item.name)) fail3(item, "destructuring declarations in a namespace are unsupported");
-          declared3.push(item);
-        }
+        const collect5 = (pattern) => {
+          if (typescript_default.isIdentifier(pattern)) {
+            declared3.push(pattern.parent);
+            return;
+          }
+          if (typescript_default.isObjectBindingPattern(pattern) || typescript_default.isArrayBindingPattern(pattern)) {
+            for (const element of pattern.elements) {
+              if (typescript_default.isOmittedExpression(element)) continue;
+              collect5(element.name);
+            }
+          }
+        };
+        for (const item of statement.declarationList.declarations) collect5(item.name);
       } else if (typescript_default.isFunctionDeclaration(statement) || typescript_default.isClassDeclaration(statement) || typescript_default.isEnumDeclaration(statement) || typescript_default.isInterfaceDeclaration(statement) || typescript_default.isTypeAliasDeclaration(statement)) {
         declared3 = [statement];
+      } else if (typescript_default.isImportEqualsDeclaration(statement) && !visible && !typescript_default.isExternalModuleReference(statement.moduleReference)) {
+        continue;
       } else if (typescript_default.isImportEqualsDeclaration(statement) || typescript_default.isExportDeclaration(statement) || typescript_default.isExportAssignment(statement)) {
         fail3(statement, "import and export declarations in a namespace with values are unsupported");
       }
@@ -43465,7 +43502,11 @@ function rewriteNamespaces(program, entry, host, errorsOf, fail3, names2 = /* @_
         const parent = node.parent;
         const declarationName = parent.name === node && (renamed.has(parent) || typescript_default.isModuleDeclaration(parent));
         if (declarationName) {
-          if (renamed.has(parent)) replace(file, node.getStart(file), node.end, renamed.get(parent));
+          if (renamed.has(parent)) {
+            const next3 = renamed.get(parent);
+            const shorthandBinding = typescript_default.isBindingElement(parent) && typescript_default.isObjectBindingPattern(parent.parent) && !parent.propertyName && !parent.dotDotDotToken;
+            replace(file, node.getStart(file), node.end, shorthandBinding ? `${node.text}: ${next3}` : next3);
+          }
           return;
         }
         if (typescript_default.isPropertyAccessExpression(parent) && parent.name === node || typescript_default.isQualifiedName(parent) && parent.right === node || parent.name === node && !typescript_default.isShorthandPropertyAssignment(parent)) return;
@@ -43625,9 +43666,22 @@ function exportedNames2(declarations3) {
     for (const statement of body.statements) {
       if (!has2(statement, K30.ExportKeyword) || typescript_default.isInterfaceDeclaration(statement) || typescript_default.isTypeAliasDeclaration(statement)) continue;
       if (typescript_default.isVariableStatement(statement)) {
+        const addNames = (pattern) => {
+          if (typescript_default.isIdentifier(pattern)) {
+            names2.add(pattern.text);
+            return true;
+          }
+          if (typescript_default.isObjectBindingPattern(pattern) || typescript_default.isArrayBindingPattern(pattern)) {
+            for (const element of pattern.elements) {
+              if (typescript_default.isOmittedExpression(element)) continue;
+              if (!addNames(element.name)) return false;
+            }
+            return true;
+          }
+          return false;
+        };
         for (const item of statement.declarationList.declarations) {
-          if (!item.initializer || !typescript_default.isIdentifier(item.name)) return void 0;
-          names2.add(item.name.text);
+          if (!item.initializer || !addNames(item.name)) return void 0;
         }
       } else if (namespaceDeclaration(statement)) {
         if (instantiated(statement)) names2.add(statement.name.text);
@@ -43671,8 +43725,9 @@ function namespaceAliases(checker, files, namespaces, resolved2) {
   for (const file of files) {
     (function visit(node) {
       typescript_default.forEachChild(node, visit);
-      if (typescript_default.isImportEqualsDeclaration(node) && !node.isTypeOnly && !has2(node, K30.ExportKeyword) && typescript_default.isQualifiedName(node.moduleReference)) {
-        const symbol = resolved2(checker.getSymbolAtLocation(node.moduleReference.right));
+      if (typescript_default.isImportEqualsDeclaration(node) && !node.isTypeOnly && !has2(node, K30.ExportKeyword) && (typescript_default.isQualifiedName(node.moduleReference) || typescript_default.isIdentifier(node.moduleReference))) {
+        const ref = typescript_default.isQualifiedName(node.moduleReference) ? node.moduleReference.right : node.moduleReference;
+        const symbol = resolved2(checker.getSymbolAtLocation(ref));
         const alias = checker.getSymbolAtLocation(node.name);
         if (symbol && namespaces.has(symbol) && symbol.declarations.every(typescript_default.isModuleDeclaration) && uses(file, node.name, alias, (use) => member(use, namespaces.get(symbol)))) {
           aliases.set(alias, symbol);
@@ -70167,6 +70222,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const promises = createPromiseLowering({
     sourceFiles: () => [...modules.keys()],
     isCollection: (type) => isCollection(type),
+    isErrorOptions: (type) => isErrorOptions(type),
     classMembers: classMembers2,
     boxCopy: (value, type, node) => boxCopy(value, type, node),
     dynamicPrimitive: (type) => dynamic.unboxable(type),
@@ -71558,12 +71614,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   };
   function errorOptions(node, locals) {
     let use = node;
-    while (typescript_default.isParenthesizedExpression(use.parent)) use = use.parent;
-    if (typescript_default.isIdentifier(node) && !((typescript_default.isCallExpression(use.parent) || typescript_default.isNewExpression(use.parent)) && use.parent.arguments?.includes(use) && isErrorOptions(checker.getContextualType(use)))) {
+    while (typescript_default.isParenthesizedExpression(use.parent) || typescript_default.isConditionalExpression(use.parent) && (use.parent.whenTrue === use || use.parent.whenFalse === use)) {
+      use = use.parent;
+    }
+    const allowed = (typescript_default.isCallExpression(use.parent) || typescript_default.isNewExpression(use.parent)) && use.parent.arguments?.includes(use) && isErrorOptions(checker.getContextualType(use)) || typescript_default.isVariableDeclaration(use.parent) && use.parent.initializer === use && isErrorOptions(checker.getTypeAtLocation(use.parent.name)) || typescript_default.isReturnStatement(use.parent) && use.parent.expression === use && isErrorOptions(checker.getContextualType(use));
+    if (typescript_default.isIdentifier(node) && !allowed) {
       fail2(node, "ErrorOptions can only be passed on as ErrorOptions (to super, or to a parameter of that type)");
     }
     if (typescript_default.isIdentifier(node)) return void 0;
     const cause = promises.errorOptionsCause(node, locals);
+    if (cause?.optional) return { type: "optional<error>", ir: cause.ir };
     return { type: "optional<error>", ir: cause ? { kind: "some", value: cause } : { kind: "undefined", type: "optional<error>" } };
   }
   function plainValueType(type) {
@@ -97624,7 +97684,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             kind: "assign",
             name: ctorState.fieldLocals.get(errorRoot.cause),
             op: "=",
-            value: forwarded2 ? cause : { kind: "some", value: cause }
+            value: forwarded2 ? cause : cause.optional ? cause.ir : { kind: "some", value: cause }
           });
         }
       }

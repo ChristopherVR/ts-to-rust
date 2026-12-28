@@ -111,13 +111,21 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
       }
       let declared = [];
       if (ts.isVariableStatement(statement)) {
-        for (const item of statement.declarationList.declarations) {
-          if (!ts.isIdentifier(item.name)) fail(item, 'destructuring declarations in a namespace are unsupported');
-          declared.push(item);
-        }
+        const collect = pattern => {
+          if (ts.isIdentifier(pattern)) { declared.push(pattern.parent); return; }
+          if (ts.isObjectBindingPattern(pattern) || ts.isArrayBindingPattern(pattern)) {
+            for (const element of pattern.elements) {
+              if (ts.isOmittedExpression(element)) continue;
+              collect(element.name);
+            }
+          }
+        };
+        for (const item of statement.declarationList.declarations) collect(item.name);
       } else if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)
           || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) {
         declared = [statement];
+      } else if (ts.isImportEqualsDeclaration(statement) && !visible && !ts.isExternalModuleReference(statement.moduleReference)) {
+        continue;
       } else if (ts.isImportEqualsDeclaration(statement) || ts.isExportDeclaration(statement) || ts.isExportAssignment(statement)) {
         fail(statement, 'import and export declarations in a namespace with values are unsupported');
       }
@@ -271,7 +279,12 @@ export function rewriteNamespaces(program, entry, host, errorsOf, fail, names = 
         const parent = node.parent;
         const declarationName = parent.name === node && (renamed.has(parent) || ts.isModuleDeclaration(parent));
         if (declarationName) {
-          if (renamed.has(parent)) replace(file, node.getStart(file), node.end, renamed.get(parent));
+          if (renamed.has(parent)) {
+            const next = renamed.get(parent);
+            const shorthandBinding = ts.isBindingElement(parent) && ts.isObjectBindingPattern(parent.parent)
+              && !parent.propertyName && !parent.dotDotDotToken;
+            replace(file, node.getStart(file), node.end, shorthandBinding ? `${node.text}: ${next}` : next);
+          }
           return;
         }
         if ((ts.isPropertyAccessExpression(parent) && parent.name === node)
@@ -451,9 +464,19 @@ function exportedNames(declarations) {
     for (const statement of body.statements) {
       if (!has(statement, K.ExportKeyword) || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) continue;
       if (ts.isVariableStatement(statement)) {
+        const addNames = pattern => {
+          if (ts.isIdentifier(pattern)) { names.add(pattern.text); return true; }
+          if (ts.isObjectBindingPattern(pattern) || ts.isArrayBindingPattern(pattern)) {
+            for (const element of pattern.elements) {
+              if (ts.isOmittedExpression(element)) continue;
+              if (!addNames(element.name)) return false;
+            }
+            return true;
+          }
+          return false;
+        };
         for (const item of statement.declarationList.declarations) {
-          if (!item.initializer || !ts.isIdentifier(item.name)) return undefined;
-          names.add(item.name.text);
+          if (!item.initializer || !addNames(item.name)) return undefined;
         }
       } else if (namespaceDeclaration(statement)) {
         if (instantiated(statement)) names.add(statement.name.text);
@@ -507,10 +530,11 @@ function namespaceAliases(checker, files, namespaces, resolved) {
   for (const file of files) {
     (function visit(node) {
       ts.forEachChild(node, visit);
-      // `import Shapes = Geometry.Shapes;` is such a constant too.
+      // `import Shapes = Geometry.Shapes;` or `import I = Inner;` is such a constant too.
       if (ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && !has(node, K.ExportKeyword)
-          && ts.isQualifiedName(node.moduleReference)) {
-        const symbol = resolved(checker.getSymbolAtLocation(node.moduleReference.right));
+          && (ts.isQualifiedName(node.moduleReference) || ts.isIdentifier(node.moduleReference))) {
+        const ref = ts.isQualifiedName(node.moduleReference) ? node.moduleReference.right : node.moduleReference;
+        const symbol = resolved(checker.getSymbolAtLocation(ref));
         const alias = checker.getSymbolAtLocation(node.name);
         if (symbol && namespaces.has(symbol) && symbol.declarations.every(ts.isModuleDeclaration)
             && uses(file, node.name, alias, use => member(use, namespaces.get(symbol)))) {

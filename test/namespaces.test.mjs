@@ -208,3 +208,23 @@ export { Cube as Box };
 `,
   });
 });
+
+test('destructuring declarations and import aliases inside namespaces match Node.js', async t => {
+  await compareStrings(t, `
+namespace Outer {
+  export namespace Inner {
+    export const factor = 3;
+    export function scale(n: number): number { return n * factor; }
+  }
+  import I = Inner;
+  const pair: [number, number] = [4, 5];
+  const cfg = { host: 'local', port: 8080 };
+  export const [first, second] = pair;
+  export const { host, port: listenPort } = cfg;
+  export function total(): number { return I.scale(first + second); }
+}
+export function run(): string {
+  return [Outer.first, Outer.second, Outer.host, Outer.listenPort, Outer.total(), Object.keys(Outer).join(',')].join('|');
+}
+`, ['run']);
+});

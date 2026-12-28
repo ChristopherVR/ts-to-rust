@@ -1627,6 +1627,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   };
   const promises = createPromiseLowering({
     sourceFiles: () => [...modules.keys()], isCollection: type => isCollection(type),
+    isErrorOptions: type => isErrorOptions(type),
     classMembers,
     boxCopy: (value, type, node) => boxCopy(value, type, node), dynamicPrimitive: type => dynamic.unboxable(type),
     dynamicHeld: type => dynamicHosts().isHost(type),
@@ -3175,13 +3176,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   };
   function errorOptions(node, locals) {
     let use = node;
-    while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
-    if (ts.isIdentifier(node) && !((ts.isCallExpression(use.parent) || ts.isNewExpression(use.parent))
-        && use.parent.arguments?.includes(use) && isErrorOptions(checker.getContextualType(use)))) {
+    while (ts.isParenthesizedExpression(use.parent) || ts.isConditionalExpression(use.parent) && (use.parent.whenTrue === use || use.parent.whenFalse === use)) {
+      use = use.parent;
+    }
+    const allowed = (ts.isCallExpression(use.parent) || ts.isNewExpression(use.parent))
+        && use.parent.arguments?.includes(use) && isErrorOptions(checker.getContextualType(use))
+      || ts.isVariableDeclaration(use.parent) && use.parent.initializer === use && isErrorOptions(checker.getTypeAtLocation(use.parent.name))
+      || ts.isReturnStatement(use.parent) && use.parent.expression === use && isErrorOptions(checker.getContextualType(use));
+    if (ts.isIdentifier(node) && !allowed) {
       fail(node, 'ErrorOptions can only be passed on as ErrorOptions (to super, or to a parameter of that type)');
     }
     if (ts.isIdentifier(node)) return undefined;
     const cause = promises.errorOptionsCause(node, locals);
+    if (cause?.optional) return { type: 'optional<error>', ir: cause.ir };
     return { type: 'optional<error>', ir: cause ? { kind: 'some', value: cause } : { kind: 'undefined', type: 'optional<error>' } };
   }
 
@@ -32638,7 +32645,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const cause = forwarded ? expression(stripParens(argNodes[1]), locals).ir : promises.errorOptionsCause(argNodes[1], locals);
         if (cause) {
           body.push({ kind: 'assign', name: ctorState.fieldLocals.get(errorRoot.cause), op: '=',
-            value: forwarded ? cause : { kind: 'some', value: cause } });
+            value: forwarded ? cause : cause.optional ? cause.ir : { kind: 'some', value: cause } });
         }
       }
       const message = args?.[0];

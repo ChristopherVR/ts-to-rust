@@ -5,6 +5,13 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Built-in `void`-returning calls (`clearTimeout`, `clearInterval`, `clearImmediate`,
+  `AbortController.abort`, and `URLSearchParams`/`Headers`/`FormData` mutators) are accepted where
+  `T | void` is expected (e.g. `load().catch(() => clearTimeout(id))`).
+- `ErrorOptions` supports local variables (`const opts: ErrorOptions = ...`) and conditional
+  expressions (`new Error(msg, cause ? { cause } : undefined)`).
+- Namespaces with values now support destructuring declarations (`export const { a, b } = ...`,
+  `export const [x, y] = ...`) and `import X = A.B` aliases inside namespace blocks.
 - Dictionary rest destructuring (`{ a, ...rest }`) now works in function/arrow parameters and
   `for...of` heads, in addition to variable declarations.
 - Mutually recursive `const` arrow functions inside blocks now compile.
