@@ -1240,7 +1240,8 @@ declare module 'events' {
 
 declare module 'node:timers/promises' {
   export interface TimerOptions {
-    signal?: AbortSignal;
+    ref?: boolean;
+    signal?: typeof globalThis extends { AbortSignal: { prototype: infer S } } ? S : never;
   }
   export function setTimeout(delay?: number): Promise<void>;
   export function setTimeout<T>(delay: number | undefined, value: T, options?: TimerOptions): Promise<T>;

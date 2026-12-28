@@ -39377,7 +39377,7 @@ function signalOption(arg, fail3, textOf) {
     } else if (typescript_default.isShorthandPropertyAssignment(property2) && property2.name.text === "signal") {
       signal = "signal";
     } else {
-      fail3(property2, "only the `signal` option of node:timers/promises is supported");
+      fail3(property2, "node:timers/promises options only support `signal`");
     }
   }
   return signal ?? "undefined";
