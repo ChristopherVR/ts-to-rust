@@ -11784,6 +11784,13 @@ var HOST_TYPES = new Map([
     isDirectory: "function",
     isSymbolicLink: "function"
   } }],
+  ["SpawnSyncReturns", { type: "host<spawnsyncresult>", members: {
+    pid: "number",
+    stdout: "object",
+    stderr: "object",
+    status: "number",
+    error: "object"
+  } }],
   ...CANVAS_TYPES
 ]);
 var BROWSER_NAMES = new Set(BROWSER_GLOBALS.map(([name]) => name));
@@ -11823,6 +11830,7 @@ var NODE_DECLARED = /* @__PURE__ */ new Set([
   "ReadableStreamDefaultReader",
   "Stats",
   "Dirent",
+  "SpawnSyncReturns",
   "Hash",
   "Hmac",
   "PerformanceEntry",
@@ -11915,6 +11923,8 @@ var HOST_MODULES = /* @__PURE__ */ new Set([
   "crypto",
   "node:zlib",
   "zlib",
+  "node:child_process",
+  "child_process",
   ...PATH_MODULES,
   ...PROCESS_MODULES
 ]);
@@ -13882,12 +13892,80 @@ function createHost(ctx) {
     if (whole.ir.op !== "fs.readFileSync") return void 0;
     return host("fs.readFileTextSync", [whole.ir.args[0], latin1], "text");
   }
+  function childProcessCall(node, name, locals) {
+    if (ctx.browser) fail3(node, "node:child_process is not available with --target browser");
+    if (name !== "spawnSync" && name !== "execFileSync") {
+      fail3(node, `${name} of node:child_process is not supported by the host layer`);
+    }
+    const args = node.arguments;
+    if (args.length < 1 || args.length > 3) {
+      fail3(node, `${name} takes a command, optional arguments array, and optional options`);
+    }
+    const file = lower(args[0], locals, "text", `${name} command`);
+    let argvNode;
+    let optsNode;
+    if (args.length === 2) {
+      if (typescript_default.isObjectLiteralExpression(strip22(args[1]))) optsNode = args[1];
+      else argvNode = args[1];
+    } else if (args.length === 3) {
+      argvNode = args[1];
+      optsNode = args[2];
+    }
+    let argv = { kind: "arrayliteral", type: "array<text>", items: [] };
+    if (argvNode) {
+      const bare3 = strip22(argvNode);
+      if (!(typescript_default.isArrayLiteralExpression(bare3) && !bare3.elements.length)) {
+        argv = lower(argvNode, locals, "array<text>", `${name} arguments`);
+      }
+    }
+    let cwd = { kind: "undefined", type: "optionaltext" };
+    let input = { kind: "undefined", type: "optional<typed<u8>>" };
+    let encoding = "";
+    if (optsNode) {
+      const properties2 = literalProperties2(optsNode, `${name} options`, ["cwd", "input", "encoding"]);
+      if (!properties2) fail3(optsNode, `${name} options must be an object literal`);
+      const cwdNode = properties2.get("cwd");
+      if (cwdNode) {
+        const val = ctx.expression(strip22(cwdNode), locals);
+        if (!["text", "optionaltext", "undefined"].includes(val.type)) {
+          fail3(cwdNode, `${name} cwd must be a string`);
+        }
+        cwd = ctx.coerce(val, "optionaltext", cwdNode);
+      }
+      const inputNode = properties2.get("input");
+      if (inputNode) {
+        const val = copyBuffer(ctx.expression(strip22(inputNode), locals));
+        if (val.type === "text") {
+          const bytes = host("buffer.bytes", [host("buffer.fromText", [val.ir, textLiteral("utf8")], "host<buffer>").ir], "typed<u8>").ir;
+          input = { kind: "some", value: bytes };
+        } else if (val.type === "typed<u8>") {
+          input = { kind: "some", value: val.ir };
+        } else if (val.type !== "undefined") {
+          fail3(inputNode, `${name} input must be a string, Buffer, or Uint8Array`);
+        }
+      }
+      const encNode = properties2.get("encoding");
+      if (encNode) {
+        const bare3 = strip22(encNode);
+        if (!typescript_default.isStringLiteralLike(bare3)) fail3(encNode, `${name} encoding must be a string literal`);
+        encoding = bare3.text === "buffer" ? "" : bare3.text;
+      }
+    }
+    if (name === "spawnSync") {
+      return host("cp.spawnSync", [file, argv, cwd, input, textLiteral(encoding)], "host<spawnsyncresult>");
+    }
+    if (encoding) {
+      return host("cp.execFileSyncText", [file, argv, cwd, input, textLiteral(encoding)], "text");
+    }
+    return host("cp.execFileSync", [file, argv, cwd, input], "host<buffer>");
+  }
   function nodeCall(node, { module, name }, locals) {
     const args = node.arguments;
     if (args.some(typescript_default.isSpreadElement)) fail3(node, "spread arguments are unsupported");
     if (module === "url") return urlModuleCall(node, name, locals);
     if (module === "crypto") return cryptoModuleCall(node, name, locals);
     if (module === "zlib") return zlibCall(node, name, locals);
+    if (module === "child_process") return childProcessCall(node, name, locals);
     const promised = module === "fs/promises";
     if (module === "os") {
       if (args.length) fail3(node, `os.${name} takes no arguments`);
@@ -15347,6 +15425,18 @@ function createHost(ctx) {
     }
     if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && (node.name.text === "EOL" || node.name.text === "devNull") && builtinModule(node.expression)?.replace(/^node:/u, "") === "os") {
       return host(node.name.text === "EOL" ? "os.eol" : "os.devNull", [], "text");
+    }
+    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === "SpawnSyncReturns") {
+      const prop = node.name.text;
+      const recv = lower(node.expression, locals, "host<spawnsyncresult>", "the SpawnSyncReturns object");
+      if (prop === "pid") return host("cp.resultPid", [recv], "f64");
+      if (prop === "status") return host("cp.resultStatus", [recv], "optionalnumber");
+      if (prop === "error") return host("cp.resultError", [recv], "optional<error>");
+      if (prop === "stdout" || prop === "stderr") {
+        const isText = Boolean(checker.getTypeAtLocation(node).flags & typescript_default.TypeFlags.StringLike);
+        if (isText) return host(prop === "stdout" ? "cp.resultStdoutText" : "cp.resultStderrText", [recv], "text");
+        return host(prop === "stdout" ? "cp.resultStdoutBuf" : "cp.resultStderrBuf", [recv], "host<buffer>");
+      }
     }
     if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === "Dirent") {
       const prop = node.name.text;

@@ -134,6 +134,7 @@ pub(crate) enum Host {
     FormData,
     Stats,
     Dirent,
+    SpawnSyncResult,
     Request,
     RequestInit,
     FetchInput,
@@ -167,7 +168,7 @@ pub(crate) enum Host {
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 51] = [
+    const ALL: [(Self, &'static str, &'static str); 52] = [
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (
@@ -220,6 +221,11 @@ impl Host {
         ),
         (Self::Stats, "stats", "self::__tsr_host_fs::Stats"),
         (Self::Dirent, "dirent", "self::__tsr_host_fs::Dirent"),
+        (
+            Self::SpawnSyncResult,
+            "spawnsyncresult",
+            "self::__tsr_host_child_process::SpawnSyncResult",
+        ),
         (Self::Request, "request", "self::__tsr_host_fetch::Request"),
         (
             Self::RequestInit,

@@ -5,6 +5,8 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Added `node:child_process` (`execFileSync` and `spawnSync` with `{ cwd?, input?, encoding? }` and
+  `SpawnSyncReturns<T>`).
 - Added `fs.chmodSync`/`fs.promises.chmod` and `fs.utimesSync`/`fs.promises.utimes` (`node:fs`,
   `node:fs/promises`).
 - Added `fs.linkSync`/`fs.promises.link`, `fs.symlinkSync`/`fs.promises.symlink`, and

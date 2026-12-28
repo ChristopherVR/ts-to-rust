@@ -27,6 +27,7 @@ A host module is imported by name, or as a namespace or default (`import fs from
 | `__tsr_host_abort` | `AbortController`, `AbortSignal` | none (std) |
 | `__tsr_host_fs` | `node:fs`, `node:fs/promises` | none (std); `js-sys = "=0.3.107"` and `wasm-bindgen = "=0.2.130"` on `wasm32`, where Node.js's own `node:fs` does the I/O |
 | `__tsr_host_os` | `node:os` | none (std) |
+| `__tsr_host_child_process` | `node:child_process` (`execFileSync`, `spawnSync`) | none (std) |
 | `__tsr_host_node_crypto` | `node:crypto` hashes, HMACs, `pbkdf2Sync`, `hkdfSync`, `randomBytes`, `randomInt`, `randomFillSync`, `randomUUID`, `timingSafeEqual` (see [`node:crypto`](#node-js-crypto-nodecrypto)) | `md-5 = "=0.10.6"`, `sha1 = "=0.10.7"`, `sha2 = "=0.10.9"`, `sha3 = "=0.10.8"`, `ripemd = "=0.1.3"`, `hmac = "=0.12.1"` for hashes; `getrandom = "=0.3.4"` for random values on targets other than `wasm32`, `wasm-bindgen = "=0.2.130"` on `wasm32` (the host's `crypto.getRandomValues`) |
 | `__tsr_host_zlib` | `node:zlib` compression, decompression and `crc32` (see [`node:zlib`](#node-js-zlib-nodezlib)); compression is the runtime's own port of Node.js's zlib and Brotli | `flate2 = "=1.1.9"` (feature `zlib-rs`) and `zlib-rs = "=0.6.9"` for zlib, raw deflate and gzip; `brotli-decompressor = "=6.4.2"`, `alloc-no-stdlib = "=3.0.0"` and `alloc-stdlib = "=0.3.0"` for Brotli (Brotli compression needs only `brotli-decompressor`, for its static dictionary); `zstd-safe = "=7.2.4"` (features `std`, `experimental`, `zstdmt`, `no_asm`) and `zstd-sys = "=2.0.16"` for Zstandard on targets other than `wasm32` (zstd is C, so these need a C compiler), `js-sys = "=0.3.107"` and `wasm-bindgen = "=0.2.130"` on `wasm32`, where Node.js's own `node:zlib` does the work |
 | `__tsr_host_console` | Console output, inspection of primitives, groups and assertions | none (std) |
@@ -342,6 +343,14 @@ A `const` naming a method (`const log = console.log`, `const { log, error: fail 
 `console.assert(condition, ...messages)` evaluates all arguments and writes an assertion message to standard error only when the condition is falsy. A leading spread supplies the condition from the first argument after expansion. An empty argument list fails the assertion.
 
 `console.count(label?)`, `console.countReset(label?)`, `console.time(label?)` and `console.timeEnd(label?)` maintain per-label counters and timers (default label `'default'`).
+
+## Node.js child processes: `node:child_process`
+
+`execFileSync(file, args?, options?)` and `spawnSync(command, args?, options?)`, imported from `node:child_process` or `child_process`.
+
+- Options: `{ cwd?, input?, encoding? }`, where `input` is a `string`, `Buffer`, or `Uint8Array`, and `encoding` is a literal encoding name (`'utf8'`, `'latin1'`, `'hex'`, `'base64'`, `'buffer'`, etc.).
+- `execFileSync` returns a `string` when a text `encoding` is given and a `Buffer` otherwise, throwing an `Error` on spawn failure or non-zero exit status.
+- `spawnSync` returns a `SpawnSyncReturns<T>` with `pid`, `status` (`number | null`), `error` (`Error | undefined`), `stdout`, and `stderr`.
 
 ## Node.js paths: `node:path`
 

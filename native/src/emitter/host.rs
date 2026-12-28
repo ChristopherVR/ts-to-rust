@@ -305,6 +305,9 @@ fn stats() -> Scalar {
 fn dirent() -> Scalar {
     Scalar::host(Host::Dirent)
 }
+fn spawn_sync_result() -> Scalar {
+    Scalar::host(Host::SpawnSyncResult)
+}
 fn dirents() -> Scalar {
     Scalar::array(dirent()).expect("dirents")
 }
@@ -499,6 +502,7 @@ const URL: &str = "__tsr_host_url";
 const FETCH: &str = "__tsr_host_fetch";
 const FORMDATA: &str = "__tsr_host_formdata";
 const OS: &str = "__tsr_host_os";
+const CHILD_PROCESS: &str = "__tsr_host_child_process";
 const NODE_CRYPTO: &str = "__tsr_host_node_crypto";
 const ZLIB: &str = "__tsr_host_zlib";
 const CANVAS: &str = "__tsr_host_canvas";
@@ -510,6 +514,7 @@ const MODULE_NEEDS: &[(&str, &[&str])] = &[
     (CANVAS, &[BLOB]),
     (NODE_CRYPTO, &[NODE_BUFFER]),
     (ZLIB, &[NODE_BUFFER]),
+    (CHILD_PROCESS, &[NODE_BUFFER]),
     (LOCALE_TABLES, &[LOCALE_TAGS, LOCALE]),
 ];
 /// The event loop (native/src/async_runtime.rs), embedded with promises.
@@ -623,6 +628,7 @@ const MODULES: &[(&str, &str, &[FragmentCrates])] = &[
         )],
     ),
     (OS, include_str!("../host/os.rs"), &[]),
+    (CHILD_PROCESS, include_str!("../host/child_process.rs"), &[]),
     (
         ZLIB,
         include_str!("../host/zlib.rs"),
@@ -1964,6 +1970,113 @@ const OPS: &[Op] = &[
         [],
         Returns::Type(text),
         false
+    ),
+    op!(
+        "cp.spawnSync",
+        CHILD_PROCESS,
+        "spawn_sync",
+        None,
+        [
+            Text,
+            Value(texts),
+            Value(optional_text),
+            Value(optional_bytes),
+            Text
+        ],
+        Returns::Type(spawn_sync_result),
+        false
+    ),
+    op!(
+        "cp.execFileSync",
+        CHILD_PROCESS,
+        "exec_file_sync",
+        None,
+        [
+            Text,
+            Value(texts),
+            Value(optional_text),
+            Value(optional_bytes)
+        ],
+        Returns::Type(buffer),
+        true
+    ),
+    op!(
+        "cp.execFileSyncText",
+        CHILD_PROCESS,
+        "exec_file_sync_text",
+        None,
+        [
+            Text,
+            Value(texts),
+            Value(optional_text),
+            Value(optional_bytes),
+            Text
+        ],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "cp.resultPid",
+        CHILD_PROCESS,
+        "result_pid",
+        None,
+        [Value(spawn_sync_result)],
+        Returns::Type(number),
+        false
+    ),
+    op!(
+        "cp.resultStatus",
+        CHILD_PROCESS,
+        "result_status",
+        None,
+        [Value(spawn_sync_result)],
+        Returns::Type(optional_number),
+        false
+    ),
+    op!(
+        "cp.resultError",
+        CHILD_PROCESS,
+        "result_error",
+        None,
+        [Value(spawn_sync_result)],
+        Returns::Type(optional_error),
+        false
+    ),
+    op!(
+        "cp.resultStdoutBuf",
+        CHILD_PROCESS,
+        "result_stdout_buf",
+        None,
+        [Value(spawn_sync_result)],
+        Returns::Type(buffer),
+        false
+    ),
+    op!(
+        "cp.resultStderrBuf",
+        CHILD_PROCESS,
+        "result_stderr_buf",
+        None,
+        [Value(spawn_sync_result)],
+        Returns::Type(buffer),
+        false
+    ),
+    op!(
+        "cp.resultStdoutText",
+        CHILD_PROCESS,
+        "result_stdout_text",
+        None,
+        [Value(spawn_sync_result)],
+        Returns::Type(text),
+        true
+    ),
+    op!(
+        "cp.resultStderrText",
+        CHILD_PROCESS,
+        "result_stderr_text",
+        None,
+        [Value(spawn_sync_result)],
+        Returns::Type(text),
+        true
     ),
     op!(
         "case.map",

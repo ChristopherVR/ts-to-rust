@@ -93,6 +93,8 @@ const HOST_TYPES = new Map([
     ctime: 'object', birthtime: 'object' } }],
   ['Dirent', { type: 'host<dirent>', members: { name: 'string', parentPath: 'string', path: 'string',
     isFile: 'function', isDirectory: 'function', isSymbolicLink: 'function' } }],
+  ['SpawnSyncReturns', { type: 'host<spawnsyncresult>', members: { pid: 'number', stdout: 'object',
+    stderr: 'object', status: 'number', error: 'object' } }],
   ...CANVAS_TYPES,
 ]);
 // The globals only the browser target has (`--target browser`, see src/canvas.mjs).
@@ -126,7 +128,7 @@ const HOST_GLOBALS = new Map([
 const FETCH_INTERFACES = new Set(['Response', 'Request', 'Headers', 'FormData', 'ReadableStream', 'ReadableStreamDefaultReader']);
 // Interfaces Node.js's declarations (`@types/node`, undici's types) declare beside the DOM's.
 const NODE_DECLARED = new Set(['Blob', 'Response', 'Headers', 'FormData', 'Request', 'RequestInit', 'ReadableStream',
-  'ReadableStreamDefaultReader', 'Stats', 'Dirent', 'Hash', 'Hmac', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure']);
+  'ReadableStreamDefaultReader', 'Stats', 'Dirent', 'SpawnSyncReturns', 'Hash', 'Hmac', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure']);
 // `process.versions` of the Node.js release the host layer is verified against.
 const NODE_VERSIONS = Object.freeze({ node: '24.14.1', acorn: '8.15.0', ada: '3.4.2', amaro: '1.1.7', ares: '1.34.6',
   brotli: '1.2.0', cldr: '48.0', icu: '78.2', llhttp: '9.3.0', merve: '1.0.0', modules: '137', napi: '10', nbytes: '0.1.1',
@@ -176,8 +178,8 @@ const PATH_MODULES = new Set(['node:path', 'path', 'node:path/posix', 'path/posi
 // `import process from 'node:process'` names the global `process`.
 const PROCESS_MODULES = new Set(['node:process', 'process']);
 const HOST_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises', 'node:url', 'url',
-  'node:os', 'os', 'buffer', 'node:buffer', 'node:crypto', 'crypto', 'node:zlib', 'zlib', ...PATH_MODULES,
-  ...PROCESS_MODULES]);
+  'node:os', 'os', 'buffer', 'node:buffer', 'node:crypto', 'crypto', 'node:zlib', 'zlib',
+  'node:child_process', 'child_process', ...PATH_MODULES, ...PROCESS_MODULES]);
 // Node.js's milestones (`performance.nodeTiming`), which `performance.measure` reads by name.
 const MILESTONES = ['nodeStart', 'v8Start', 'environment', 'loopStart', 'loopExit', 'bootstrapComplete'];
 // The decompressions of node:zlib, by the mode the runtime (native/src/host/zlib.rs) takes.
@@ -2248,6 +2250,75 @@ export function createHost(ctx) {
     return host('fs.readFileTextSync', [whole.ir.args[0], latin1], 'text');
   }
 
+  // `execFileSync` and `spawnSync` of `node:child_process`.
+  function childProcessCall(node, name, locals) {
+    if (ctx.browser) fail(node, 'node:child_process is not available with --target browser');
+    if (name !== 'spawnSync' && name !== 'execFileSync') {
+      fail(node, `${name} of node:child_process is not supported by the host layer`);
+    }
+    const args = node.arguments;
+    if (args.length < 1 || args.length > 3) {
+      fail(node, `${name} takes a command, optional arguments array, and optional options`);
+    }
+    const file = lower(args[0], locals, 'text', `${name} command`);
+    let argvNode;
+    let optsNode;
+    if (args.length === 2) {
+      if (ts.isObjectLiteralExpression(strip(args[1]))) optsNode = args[1];
+      else argvNode = args[1];
+    } else if (args.length === 3) {
+      argvNode = args[1];
+      optsNode = args[2];
+    }
+    let argv = { kind: 'arrayliteral', type: 'array<text>', items: [] };
+    if (argvNode) {
+      const bare = strip(argvNode);
+      if (!(ts.isArrayLiteralExpression(bare) && !bare.elements.length)) {
+        argv = lower(argvNode, locals, 'array<text>', `${name} arguments`);
+      }
+    }
+    let cwd = { kind: 'undefined', type: 'optionaltext' };
+    let input = { kind: 'undefined', type: 'optional<typed<u8>>' };
+    let encoding = '';
+    if (optsNode) {
+      const properties = literalProperties(optsNode, `${name} options`, ['cwd', 'input', 'encoding']);
+      if (!properties) fail(optsNode, `${name} options must be an object literal`);
+      const cwdNode = properties.get('cwd');
+      if (cwdNode) {
+        const val = ctx.expression(strip(cwdNode), locals);
+        if (!['text', 'optionaltext', 'undefined'].includes(val.type)) {
+          fail(cwdNode, `${name} cwd must be a string`);
+        }
+        cwd = ctx.coerce(val, 'optionaltext', cwdNode);
+      }
+      const inputNode = properties.get('input');
+      if (inputNode) {
+        const val = copyBuffer(ctx.expression(strip(inputNode), locals));
+        if (val.type === 'text') {
+          const bytes = host('buffer.bytes', [host('buffer.fromText', [val.ir, textLiteral('utf8')], 'host<buffer>').ir], 'typed<u8>').ir;
+          input = { kind: 'some', value: bytes };
+        } else if (val.type === 'typed<u8>') {
+          input = { kind: 'some', value: val.ir };
+        } else if (val.type !== 'undefined') {
+          fail(inputNode, `${name} input must be a string, Buffer, or Uint8Array`);
+        }
+      }
+      const encNode = properties.get('encoding');
+      if (encNode) {
+        const bare = strip(encNode);
+        if (!ts.isStringLiteralLike(bare)) fail(encNode, `${name} encoding must be a string literal`);
+        encoding = bare.text === 'buffer' ? '' : bare.text;
+      }
+    }
+    if (name === 'spawnSync') {
+      return host('cp.spawnSync', [file, argv, cwd, input, textLiteral(encoding)], 'host<spawnsyncresult>');
+    }
+    if (encoding) {
+      return host('cp.execFileSyncText', [file, argv, cwd, input, textLiteral(encoding)], 'text');
+    }
+    return host('cp.execFileSync', [file, argv, cwd, input], 'host<buffer>');
+  }
+
   // `readFileSync(...)` and the other functions of `node:fs` and `node:fs/promises`.
   function nodeCall(node, { module, name }, locals) {
     const args = node.arguments;
@@ -2255,6 +2326,7 @@ export function createHost(ctx) {
     if (module === 'url') return urlModuleCall(node, name, locals);
     if (module === 'crypto') return cryptoModuleCall(node, name, locals);
     if (module === 'zlib') return zlibCall(node, name, locals);
+    if (module === 'child_process') return childProcessCall(node, name, locals);
     const promised = module === 'fs/promises';
     if (module === 'os') {
       if (args.length) fail(node, `os.${name} takes no arguments`);
@@ -3805,6 +3877,18 @@ export function createHost(ctx) {
     if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && (node.name.text === 'EOL' || node.name.text === 'devNull')
         && builtinModule(node.expression)?.replace(/^node:/u, '') === 'os') {
       return host(node.name.text === 'EOL' ? 'os.eol' : 'os.devNull', [], 'text');
+    }
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === 'SpawnSyncReturns') {
+      const prop = node.name.text;
+      const recv = lower(node.expression, locals, 'host<spawnsyncresult>', 'the SpawnSyncReturns object');
+      if (prop === 'pid') return host('cp.resultPid', [recv], 'f64');
+      if (prop === 'status') return host('cp.resultStatus', [recv], 'optionalnumber');
+      if (prop === 'error') return host('cp.resultError', [recv], 'optional<error>');
+      if (prop === 'stdout' || prop === 'stderr') {
+        const isText = Boolean(checker.getTypeAtLocation(node).flags & ts.TypeFlags.StringLike);
+        if (isText) return host(prop === 'stdout' ? 'cp.resultStdoutText' : 'cp.resultStderrText', [recv], 'text');
+        return host(prop === 'stdout' ? 'cp.resultStdoutBuf' : 'cp.resultStderrBuf', [recv], 'host<buffer>');
+      }
     }
     if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && interfaceAt(node.expression) === 'Dirent') {
       const prop = node.name.text;

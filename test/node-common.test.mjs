@@ -499,3 +499,53 @@ export async function run(): Promise<string> {
 }
 `);
 });
+
+test('node:child_process execFileSync and spawnSync match Node.js', async t => {
+  await matchesNode(t, `
+import { execFileSync, spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+
+export function run(): string {
+  const outText = execFileSync('node', ['-e', 'process.stdout.write("hello-cp")'], { encoding: 'utf8' });
+  const outBuf = execFileSync('node', ['-e', 'process.stdout.write("buf-cp")']);
+  const echoIn = execFileSync('node', ['-e', 'const fs = require("fs"); process.stdout.write(fs.readFileSync(0, "utf8").toUpperCase());'], {
+    input: 'pipe-me',
+    encoding: 'utf8',
+  });
+  const withCwd = execFileSync('node', ['-e', 'process.stdout.write(process.cwd())'], {
+    cwd: tmpdir(),
+    encoding: 'utf8',
+  });
+
+  const sp = spawnSync('node', ['-e', 'process.stdout.write("out1"); process.stderr.write("err1"); process.exit(3);'], {
+    encoding: 'utf8',
+  });
+  const spBuf = spawnSync('node', ['-e', 'process.stdout.write("raw")']);
+  const missing = spawnSync('__tsr_nonexistent_command_xyz__', [], { encoding: 'utf8' });
+
+  let failed = false;
+  try {
+    execFileSync('node', ['-e', 'process.exit(2)']);
+  } catch {
+    failed = true;
+  }
+
+  return [
+    outText,
+    outBuf.toString('utf8'),
+    echoIn,
+    withCwd.length > 0,
+    sp.pid > 0,
+    sp.status,
+    sp.stdout,
+    sp.stderr,
+    sp.error === undefined,
+    spBuf.status,
+    spBuf.stdout.toString('utf8'),
+    missing.status === null,
+    missing.error !== undefined,
+    failed,
+  ].join('|');
+}
+`);
+});

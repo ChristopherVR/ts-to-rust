@@ -730,6 +730,31 @@ declare module 'os' {
   export * from 'node:os';
 }
 
+declare module 'node:child_process' {
+  export interface SpawnSyncOptions {
+    cwd?: string;
+    input?: string | Uint8Array;
+    encoding?: 'utf8' | 'utf-8' | 'latin1' | 'ascii' | 'buffer';
+  }
+  export interface SpawnSyncReturns<T> {
+    readonly pid: number;
+    readonly stdout: T;
+    readonly stderr: T;
+    readonly status: number | null;
+    readonly error?: Error;
+  }
+  export function spawnSync(command: string, args?: readonly string[]): SpawnSyncReturns<Buffer>;
+  export function spawnSync(command: string, args: readonly string[] | undefined, options: SpawnSyncOptions & { encoding: 'utf8' | 'utf-8' | 'latin1' | 'ascii' }): SpawnSyncReturns<string>;
+  export function spawnSync(command: string, args?: readonly string[], options?: SpawnSyncOptions): SpawnSyncReturns<Buffer>;
+  export function execFileSync(file: string, args?: readonly string[]): Buffer;
+  export function execFileSync(file: string, args: readonly string[] | undefined, options: SpawnSyncOptions & { encoding: 'utf8' | 'utf-8' | 'latin1' | 'ascii' }): string;
+  export function execFileSync(file: string, args?: readonly string[], options?: SpawnSyncOptions): Buffer;
+}
+
+declare module 'child_process' {
+  export * from 'node:child_process';
+}
+
 declare module 'node:crypto' {
   type BinaryLike = string | Uint8Array | DataView;
   type BinaryToTextEncoding = 'base64' | 'base64url' | 'hex' | 'binary';
