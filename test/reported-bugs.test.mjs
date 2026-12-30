@@ -389,8 +389,5 @@ class Dog { static sound = 'woof'; }
 function kennel(s: string) { return class extends Dog { static tag = s; }; }
 export function f(): string { return String([kennel('!'), Dog].length); }`,
     /a class in a function used as a value can only be constructed/u],
-    ['forEach whose callback assigns its local array again', `
-export function f(): string { let xs = [1, 2, 3]; xs.forEach(x => { xs = [x]; }); return xs.join(); }`,
-    /an array assigned again cannot be used by a closure/u],
   ]);
 });

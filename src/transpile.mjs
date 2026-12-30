@@ -915,6 +915,9 @@ function lowerToFixpoint(source, program, project, options) {
   const distinct = new Set();
   const reasonBindings = new Set();
   const indexedViews = new Set();
+  // Local functions and function parameters that a closure and the code around it both call:
+  // owned function values, which each holds (see `failOwned`).
+  const ownedFunctions = new Set();
   // A JavaScript package may throw data without a corresponding local throw.
   let dataReasons = Boolean(options.interopPackages?.length);
   // The member names of the classes not extending Error whose objects are thrown or rejected
@@ -956,7 +959,7 @@ function lowerToFixpoint(source, program, project, options) {
   for (;;) {
     const wanted = new Set();
     try {
-      return analyzeSharing(source, program, project, { ...options, hiddenFields, erased, distinct, heldTypes, erasedTypes, identityRequest: { known: identities, wanted } },
+      return analyzeSharing(source, program, project, { ...options, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, identityRequest: { known: identities, wanted } },
         new Set(shared.keys()), reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds);
     } catch (error) {
       if (error?.lowered) lowered ??= error;
@@ -990,6 +993,10 @@ function lowerToFixpoint(source, program, project, options) {
       }
       if (error?.indexedView && !indexedViews.has(error.indexedView)) {
         indexedViews.add(error.indexedView);
+        continue;
+      }
+      if (error?.ownedFunction && !ownedFunctions.has(error.ownedFunction)) {
+        ownedFunctions.add(error.ownedFunction);
         continue;
       }
       if (error === HIDDEN_FIELDS) continue;
@@ -1074,6 +1081,18 @@ function failShared(node, kind, message) {
     fail(node, message);
   } catch (error) {
     if (kind) error.shareKind = kind;
+    throw error;
+  }
+}
+
+// An exclusive borrow of a function (a local closure that changes what it captures, or a function
+// parameter) by another closure, where the code around uses the function too: as an owned
+// function value, both hold it.
+function failOwned(node, declaration, message) {
+  try {
+    fail(node, message);
+  } catch (error) {
+    error.ownedFunction = declaration;
     throw error;
   }
 }
@@ -1199,7 +1218,7 @@ function rememberTypes(checker, stale) {
   return remembering;
 }
 
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, heldTypes = new Set(), erasedTypes = new Set() } = {},
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set() } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // A primitive (or undefined) thrown or rejected with in this lowering, and whether a claimed
   // Error read was lowered as a plain string before one was (see `claimedErrorRead`).
@@ -5969,6 +5988,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (visiting.has(parameter)) return false;
     visiting.add(parameter);
     if (!ts.isIdentifier(parameter.name) || !implementation.body) return false;
+    if (ownedFunctions.has(parameter)) return true;
     if (promises.isAsync(implementation) || ts.isConstructorDeclaration(implementation) && parameter.modifiers?.length) return true;
     const symbol = checker.getSymbolAtLocation(parameter.name);
     let escapes = false;
@@ -16042,7 +16062,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const name = ts.isFunctionDeclaration(fnNode) ? fnNode.name
       : ts.isVariableDeclaration(parent) && parent.initializer === node && ts.isIdentifier(parent.name) ? parent.name : undefined;
-    if (!name) return 'owned';
+    if (!name || ownedFunctions.has(fnNode)) return 'owned';
     const symbol = checker.getSymbolAtLocation(name);
     let owned = false;
     (function scan(child) {
@@ -16158,6 +16178,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (!cellCache.has(currentFunction)) cellCache.set(currentFunction, cellsOf(currentFunction));
     return cellCache.get(currentFunction).has(symbol);
   }
+  function readAround(fnNode, symbol) {
+    const type = valueType(checker.getTypeOfSymbol(symbol));
+    if (!isCollection(unshared(definedOf(type) ?? type))) return false;
+    let whole = fnNode;
+    while (whole.parent && !ts.isStatement(whole.parent) && !ts.isFunctionLike(whole.parent) && !ts.isVariableDeclarationList(whole.parent)) whole = whole.parent;
+    let read = false;
+    (function scan(node) {
+      if (read || node === fnNode) return;
+      if (ts.isIdentifier(node) && referenced(node) === symbol) read = true;
+      else ts.forEachChild(node, scan);
+    })(whole);
+    return read;
+  }
   function cellsOf(fn) {
     const cells = new Set();
     const nested = [];
@@ -16168,6 +16201,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       ts.forEachChild(node, visit);
     })(fn);
     const inside = (outer, node) => node.pos >= outer.pos && node.end <= outer.end;
+    // `xs.push((xs = []).length)`: the call changes the array it read first.
+    (function visit(node) {
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken && ts.isIdentifier(node.left)
+          && ts.findAncestor(node.parent, parent => ts.isStatement(parent) || ts.isFunctionLike(parent) || ts.isCallExpression(parent) || ts.isNewExpression(parent))?.arguments) {
+        const symbol = referenced(node.left);
+        const decl = symbol?.valueDeclaration;
+        if (decl && (ts.isVariableDeclaration(decl) || ts.isParameter(decl)) && inside(fn, decl) && readAround(node, symbol)) cells.add(symbol);
+      }
+      ts.forEachChild(node, visit);
+    })(fn);
     // What each nested function captures directly, and the nested function declarations it calls.
     const direct = new Map();
     const calls = new Map();
@@ -16243,7 +16286,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
         }
       }
-      if (kind === 'argument' && !later) continue;
+      if (kind === 'argument' && !later) {
+        // A callback that assigns a collection the expression around its call reads as well
+        // (`xs.forEach(x => { xs = [x]; })`, `xs.push(ys.reduce(...))`): that goes on with the
+        // collection it read before.
+        for (const [symbol, { write }] of capturesOf.get(fnNode)) {
+          if (write && reboundByClosure.has(symbol) && readAround(fnNode, symbol)) cells.add(symbol);
+        }
+        continue;
+      }
       const captured = capturesOf.get(fnNode);
       const end = kind === 'local' ? closureLifetime(fnNode) : Infinity;
       const lifted = liftedCaptures(fnNode);
@@ -16876,6 +16927,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const local = captured && locals.get(captured);
         if (local && captures.writes.has(captured)) {
           const kind = shareableKind(local.type);
+          const declared = captured.valueDeclaration;
+          const callee = local.closure ?? (fnOf(definedOf(local.type) ?? local.type) && declared && ts.isParameter(declared) ? declared : undefined);
+          if (callee) failOwned(node, callee, `${local.name} is changed by closure ${name} and cannot be used while ${name} can still be called`);
           if (kind) failShared(node, kind, `${local.name} is changed by closure ${name} and cannot be used while ${name} can still be called`);
           fail(node, `${local.name} is changed by closure ${name} and cannot be used while ${name} can still be called`);
         }
@@ -24092,14 +24146,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (binding === local && other !== symbol) fail(left, 'an array with an alias cannot be assigned again (the alias would keep the old value in JavaScript)');
     }
     if (iterating.has(symbol)) failShared(left, shareableKind(local.type), 'an array cannot be assigned again while for...of iterates it');
-    (function scan(node) {
-      if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol) {
-        for (let parent = node.parent; parent && parent !== currentFunction; parent = parent.parent) {
-          if (ts.isFunctionLike(parent) && !liftedCaptures(parent).has(symbol)) fail(node, 'an array assigned again cannot be used by a closure');
-        }
-      }
-      ts.forEachChild(node, scan);
-    })(currentFunction);
     const value = owned(expression(right, locals), right);
     return [{ kind: 'assign', name: local.name, op: '=', value: coerce(value, local.type, right) }];
   }
