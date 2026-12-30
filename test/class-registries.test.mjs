@@ -257,8 +257,6 @@ test('registries that stay conversion errors', t => rejects(t, [
   ['a property assigned an unrelated class', `class Like { x = 4; static made = 0; static make(): M { return new M(); } hi(): string { return 'like'; } }
 const registry = { M };
 export function f(): string { registry.M = Like; return new registry.M().hi(); }`, /Like is not M or a class extending it/u],
-  ['Object.assign', `const registry = { M };
-export function f(): string { Object.assign(registry, { M: Sub }); return new registry.M().hi(); }`, /unsupported call.*Object\.assign/u],
   ['passed as any', `const registry = { M };
 function swap(r: any): void { r.M = Sub; }
 export function f(): string { swap(registry); return new registry.M().hi(); }`, /unsupported expression|unsupported parameter type: any/u],

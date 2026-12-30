@@ -11042,6 +11042,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!definedOf(value.type) && value.type !== 'undefined' && isPure(operand)) {
         return { type: 'bool', ir: negated ? TRUE : FALSE };
       }
+      // (One that runs code runs all the same.)
+      if (!definedOf(value.type) && value.ir && ['f64', 'bool', 'text', 'bigint'].includes(value.type)) {
+        return { type: 'bool', ir: constantAfter(negated ? TRUE : FALSE, value.ir) };
+      }
       if (!definedOf(value.type)) {
         fail(node, 'only an optional value can be compared with undefined or null');
       }
@@ -17964,7 +17968,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (elementOf(readType) && searchArray) {
       // `includes` compares with SameValueZero (NaN is found), `indexOf` and `lastIndexOf` with
       // `===`. The array is read after the argument is evaluated, as in JavaScript.
-      const input = expression(target.expression, locals);
+      const input = readShared(definedReceiver(expression(target.expression, locals), target.expression), target.expression);
       // `a.sort().indexOf(x)` of an array that may have holes: the sorted copy, made first.
       const receiver = stripParens(target.expression);
       const sorted = ts.isCallExpression(receiver) && ts.isPropertyAccessExpression(receiver.expression)

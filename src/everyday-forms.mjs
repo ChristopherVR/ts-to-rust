@@ -4,11 +4,17 @@
 //   for (const x of set ?? []) ...        for (const x of set ?? new Set<string>()) ...
 //   const [a, ...rest] = iterable;        const [a, ...rest] = [...iterable];
 //   Promise.race(running.values())        Promise.race([...running.values()])
+//   Array.from<number>({ length: n }).fill(0)  Array.from({ length: n }, () => 0)
+//   (c ? set : map).has(k)                (c ? set.has(k) : map.has(k))
+//   { ...{ a, b }, c }                    { a, b, c }
+//   const xs = c ? [] : list();           const xs = c ? [] as T[] : list();
 //   Array.from({ length: n }, worker)     Array.from({ length: n }, () => worker())
 //   function* g(n: number) { n = f(n); }  function* g(p: number) { let n: typeof p = p; n = f(n); }
 //   for (const { a } of map.values()) f(a);  for (const v of map.values()) { const { a } = v; f(a); }
 //   for (const [i, [x, y]] of ps.entries()) f(x);  for (const [i, p] of ps.entries()) { const [x, y] = p; f(x); }
 //   const [first, last] = [xs[0], xs.at(-1)];  const first = xs[0], last = xs.at(-1);
+//   Object.assign(o, { a: f(), b });       { const v = f(); o.a = v; o.b = b; }
+//   for (const k of ks) Object.assign(o, { [k]: p[k] });  for (const k of ks) if (k === 'a') o[k] = p[k]; else o[k] = p[k];
 //   constructor(now = Date.now) {}        constructor(now = () => Date.now()) {}
 //   const [a, b] = this.f as [T, T];      const a = this.f[0]!, b = this.f[1]!;
 //   const [a, b] = s.split('=') as [T, U];  const t = s.split('='), a: T = t[0]!, b: U = t[1]!;
@@ -23,6 +29,7 @@ import ts from 'typescript';
 import { evaluatedTextsOf } from './const-eval.mjs';
 import { projectModules } from './class-rewrite.mjs';
 import { rebuild } from './binding-rewrite.mjs';
+import { applyEdits } from './source-edits.mjs';
 
 const K = ts.SyntaxKind;
 const bare = node => {
@@ -38,7 +45,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes];
+const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, keyBranches, assignedLiterals];
 
 export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
@@ -541,4 +548,209 @@ function dictionaryRests(node, list, { checker }) {
       { start: node.statement.getStart(), end: node.statement.getStart(), text: `{ ${setup} ` },
       { start: node.statement.end, end: node.statement.end, text: ' }' });
   }
+}
+
+const quotedKey = text => `'${JSON.stringify(text).slice(1, -1).replaceAll('\\"', '"').replaceAll("'", "\\'")}'`;
+const KEY_BRANCHES = 16;
+const BRANCH_TEXT = 40_000;
+
+// The parts of `Object.assign(target, { a: v, [key]: w })` as a statement: properties whose names
+// run no code, given to an object (not one of an unknown type, whose properties are its own).
+function assignedParts(node, { checker, isLibrary }) {
+  if (!ts.isExpressionStatement(node)) return undefined;
+  const call = strip(node.expression);
+  if (!ts.isCallExpression(call) || call.arguments.length !== 2 || call.arguments.some(ts.isSpreadElement)
+      || !ts.isPropertyAccessExpression(call.expression) || call.expression.name.text !== 'assign' || call.expression.questionDotToken
+      || !ts.isIdentifier(call.expression.expression) || call.expression.expression.text !== 'Object') return undefined;
+  if (!checker.getSymbolAtLocation(call.expression.expression)?.declarations?.some(declaration => isLibrary(declaration.getSourceFile()))) return undefined;
+  const [target, literal] = call.arguments;
+  const source = strip(literal);
+  if (!ts.isObjectLiteralExpression(source) || !source.properties.length) return undefined;
+  const type = checker.getTypeAtLocation(target);
+  if (!(type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Union | ts.TypeFlags.Intersection)) || checker.getSignaturesOfType(type, ts.SignatureKind.Call).length) return undefined;
+  const parts = [];
+  for (const property of source.properties) {
+    if (ts.isShorthandPropertyAssignment(property)) {
+      parts.push({ name: property.name.text, value: property.name });
+      continue;
+    }
+    if (!ts.isPropertyAssignment(property)) return undefined;
+    const name = property.name;
+    if (ts.isIdentifier(name) || ts.isStringLiteral(name)) {
+      // (`{ __proto__: v }` sets the prototype of the literal.)
+      if (name.text === '__proto__') return undefined;
+      parts.push({ name: name.text, value: property.initializer });
+      continue;
+    }
+    const key = ts.isComputedPropertyName(name) && strip(name.expression);
+    if (!key || !(ts.isIdentifier(key) && constantName(key, checker) || ts.isStringLiteralLike(key))) return undefined;
+    parts.push({ key, value: property.initializer });
+  }
+  return { target, parts };
+}
+
+// Whether a name is a `const`, or a parameter nothing assigns.
+function constantName(node, checker) {
+  let declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+  while (declaration && ts.isBindingElement(declaration)) declaration = declaration.parent.parent;
+  if (!declaration) return false;
+  if (ts.isVariableDeclaration(declaration)) return Boolean(declaration.parent.flags & ts.NodeFlags.Const);
+  if (!ts.isParameter(declaration)) return false;
+  const symbol = checker.getSymbolAtLocation(node);
+  return !(function assigned(child) {
+    if (ts.isIdentifier(child) && child.parent !== declaration && checker.getSymbolAtLocation(child) === symbol && ts.isAssignmentTarget(child)) return true;
+    return Boolean(ts.forEachChild(child, assigned));
+  })(declaration.parent);
+}
+
+const literalKeys = (key, checker, type = checker.getTypeAtLocation(key)) => {
+  const parts = type.isUnion() ? type.types : [type];
+  return parts.every(part => part.isStringLiteral()) ? parts.map(part => part.value) : undefined;
+};
+
+// `Object.assign(o, { [key]: p[key] })` where the key names one of several properties: a branch per
+// key, in each of which the key and what is read by it have one type. The branches hold the
+// statement, or the loop's body where that reads by the key as well (`const v = p[key]`).
+function keyBranches(node, list, context) {
+  const { checker } = context;
+  const parts = assignedParts(node, context)?.parts;
+  const split = parts?.filter(part => part.key && literalKeys(part.key, checker)?.length > 1);
+  if (split?.length !== 1) return;
+  const [{ key }] = split;
+  const symbol = checker.getSymbolAtLocation(key);
+  let declaration = symbol.valueDeclaration;
+  while (ts.isBindingElement(declaration)) declaration = declaration.parent.parent;
+  const loop = ts.isVariableDeclaration(declaration) && ts.isForOfStatement(declaration.parent.parent) ? declaration.parent.parent : undefined;
+  const inside = (outer, item) => item && item.getSourceFile() === outer.getSourceFile() && item.pos >= outer.pos && item.end <= outer.end;
+  let earlier = false;
+  if (loop) (function scan(child) {
+    // (So does another read by the key, whose values would have several types.)
+    if (child === node) return;
+    if (ts.isElementAccessExpression(child) && checker.getSymbolAtLocation(strip(child.argumentExpression)) === symbol) earlier = true;
+    ts.forEachChild(child, scan);
+  })(loop.statement);
+  if (loop) (function scan(child) {
+    if (ts.isIdentifier(child) && checker.getSymbolAtLocation(child) !== symbol) {
+      const own = checker.getSymbolAtLocation(child)?.valueDeclaration;
+      if (inside(loop.statement, own) && !inside(node, own)) earlier = true;
+    }
+    ts.forEachChild(child, scan);
+  })(node);
+  const whole = earlier ? loop.statement : node;
+  // (The loop may have left out some keys by the statement.)
+  const names = literalKeys(key, checker, earlier ? checker.getTypeOfSymbol(symbol) : undefined);
+  if (!names || names.length > KEY_BRANCHES) return;
+  // (Another assignment of the same body is in its branches already.)
+  context.branched ??= new Set();
+  for (let at = node; at; at = at.parent) if (context.branched.has(at)) return;
+  // (A test of the key is still written in each branch, where it may be known to fail.)
+  const from = whole.getStart(), widened = [];
+  (function scan(child) {
+    const isKey = item => ts.isIdentifier(strip(item)) && checker.getSymbolAtLocation(strip(item)) === symbol;
+    const tested = ts.isSwitchStatement(child) && isKey(child.expression) ? child.expression
+      : ts.isBinaryExpression(child) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(child.operatorToken.kind)
+        ? [child.left, child.right].find(isKey) : undefined;
+    if (tested) widened.push({ start: tested.getStart() - from, end: tested.end - from, text: `(${key.text} as string)` });
+    ts.forEachChild(child, scan);
+  })(whole);
+  const text = applyEdits(whole.getText(), widened).text;
+  if (text.length * names.length > BRANCH_TEXT) return;
+  context.branched.add(whole);
+  list.push({ start: whole.getStart(), end: whole.end,
+    text: `{ ${names.map((name, index) => `${index < names.length - 1 ? `if (${key.text} === ${quotedKey(name)}) ` : ''}{ ${text} }`).join(' else ')} }` });
+}
+
+// `Object.assign(o, { a: f(), b })` as a statement: the target and the values run in order, then
+// each property is assigned (as `Object.assign` does, through a setter where there is one).
+function assignedLiterals(node, list, context) {
+  const found = assignedParts(node, context);
+  if (!found) return;
+  const { checker } = context;
+  const { target, parts } = found;
+  // Whether a value is the same wherever it is written among the assignments.
+  const settled = value => {
+    value = strip(value);
+    if (ts.isIdentifier(value)) return value.text === 'undefined' || constantName(value, checker);
+    if (ts.isArrayLiteralExpression(value)) return value.elements.every(element => !ts.isSpreadElement(element) && settled(element));
+    if (ts.isObjectLiteralExpression(value)) {
+      return value.properties.every(property => ts.isShorthandPropertyAssignment(property) ? settled(property.name)
+        : ts.isPropertyAssignment(property) && !ts.isComputedPropertyName(property.name) && settled(property.initializer));
+    }
+    return ts.isLiteralExpression(value) || ts.isArrowFunction(value) || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(value.kind)
+      || ts.isPrefixUnaryExpression(value) && ts.isNumericLiteral(value.operand);
+  };
+  const at = node.getStart();
+  const lines = [];
+  let holder = strip(target).getText();
+  if (!ts.isIdentifier(strip(target)) && strip(target).kind !== K.ThisKeyword
+      || ts.isIdentifier(strip(target)) && !constantName(strip(target), checker) && !parts.every(part => settled(part.value))) {
+    holder = `__tsr_target${at}`;
+    lines.push(`const ${holder} = ${target.getText()};`);
+  }
+  // (The first value runs before any assignment where it is, if those after it do nothing.)
+  const inPlace = parts.slice(1).every(part => settled(part.value));
+  const values = parts.map((part, index) => {
+    if (settled(part.value) || inPlace) return part.value.getText();
+    lines.push(`const __tsr_value${at}_${index} = ${part.value.getText()};`);
+    return `__tsr_value${at}_${index}`;
+  });
+  for (const [index, part] of parts.entries()) {
+    const access = part.key ? `[${part.key.getText()}]` : /^[A-Za-z_$][\w$]*$/u.test(part.name) && checker.getPropertyOfType(checker.getTypeAtLocation(target), part.name) ? `.${part.name}` : `[${quotedKey(part.name)}]`;
+    lines.push(`${holder}${access} = ${values[index]};`);
+  }
+  list.push({ start: at, end: node.end, text: `{ ${lines.join(' ')} }` });
+}
+
+// `Array.from<number>({ length: n }).fill(0)`: the filled list, where the value is one that runs
+// no code (every element of the list `Array.from` makes is replaced).
+function filledLists(node, list, { checker, isLibrary }) {
+  if (!ts.isCallExpression(node) || node.arguments.length !== 1 || !ts.isPropertyAccessExpression(node.expression)
+      || node.expression.name.text !== 'fill' || node.expression.questionDotToken) return;
+  const made = strip(node.expression.expression), [value] = node.arguments;
+  if (!ts.isCallExpression(made) || made.arguments.length !== 1 || made.expression.getText() !== 'Array.from') return;
+  if (!checker.getSymbolAtLocation(made.expression.expression)?.declarations?.some(declaration => isLibrary(declaration.getSourceFile()))) return;
+  const source = strip(made.arguments[0]);
+  if (!ts.isObjectLiteralExpression(source) || source.properties.length !== 1 || source.properties[0].name?.getText() !== 'length') return;
+  const settled = strip(value);
+  if (!(ts.isLiteralExpression(settled) || [K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(settled.kind)
+      || ts.isIdentifier(settled) && constantName(settled, checker) || ts.isPrefixUnaryExpression(settled) && ts.isNumericLiteral(settled.operand))) return;
+  const type = checker.getIndexTypeOfType(checker.getTypeAtLocation(node), ts.IndexKind.Number);
+  if (!type) return;
+  list.push({ start: node.getStart(), end: node.end, text: `Array.from(${source.getText()}, (): ${checker.typeToString(type, node, ts.TypeFormatFlags.NoTruncation)} => ${value.getText()})` });
+}
+
+// `(test ? set : map).has(key)` of library collections: each branch calls its own.
+function chosenReceivers(node, list, context) {
+  const access = ts.isCallExpression(node) && !node.questionDotToken ? node.expression : node;
+  if (!ts.isPropertyAccessExpression(access) || access.questionDotToken || access === node && access.name.text !== 'size') return;
+  const chosen = strip(access.expression);
+  if (!ts.isConditionalExpression(chosen) || !ts.isParenthesizedExpression(access.expression)) return;
+  const { checker } = context;
+  const arms = [chosen.whenTrue, chosen.whenFalse];
+  if (!arms.every(arm => collectionOf(checker.getTypeAtLocation(arm), context))) return;
+  const call = node.getSourceFile().text.slice(access.expression.end, node.end);
+  if (call.length > 2_000) return;
+  const [yes, no] = arms.map(arm => `(${arm.getText()})${call}`);
+  list.push({ start: node.getStart(), end: node.end, text: `(${chosen.condition.getText()} ? ${yes} : ${no})` });
+}
+
+// `{ ...{ a: 1, b }, c }`: a literal spread into another lists its properties there.
+function literalSpreads(node, list) {
+  if (!ts.isSpreadAssignment(node)) return;
+  const literal = strip(node.expression);
+  if (!ts.isObjectLiteralExpression(literal) || !literal.properties.length
+      || !literal.properties.every(property => ts.isShorthandPropertyAssignment(property) || ts.isSpreadAssignment(property)
+        || ts.isPropertyAssignment(property) && property.name.text !== '__proto__')) return;
+  list.push({ start: node.getStart(), end: literal.properties[0].getStart(), text: '' },
+    { start: literal.properties.at(-1).end, end: node.end, text: '' });
+}
+
+// `test ? [] : list()`: an empty array nothing gives a type is one of the kind beside it.
+function emptyArms(node, list, { checker }) {
+  if (!isEmptyArray(node) || !ts.isArrayLiteralExpression(node)) return;
+  const at = outermost(node), parent = at.parent;
+  if (!ts.isConditionalExpression(parent) || parent.condition === at || checker.getContextualType(node)) return;
+  const other = checker.getNonNullableType(checker.getTypeAtLocation(parent.whenTrue === at ? parent.whenFalse : parent.whenTrue));
+  if (!checker.isArrayType(other) || isEmptyArray(strip(parent.whenTrue === at ? parent.whenFalse : parent.whenTrue))) return;
+  list.push({ start: node.getStart(), end: node.end, text: `([] as ${checker.typeToString(other, node, ts.TypeFormatFlags.NoTruncation)})` });
 }

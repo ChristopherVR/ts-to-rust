@@ -4834,7 +4834,12 @@ impl<'m> Emitter<'m> {
             && crate::effects::expression_reads(then).get(name) == Some(&1)
             && !crate::effects::expression_nested(then).contains(name);
         let previous = moves.then(|| self.move_now.replace(vec![emitted.clone()]));
-        let value = self.expression(then, &inner);
+        // (A collection a record holds is copied out of it: `shape.text?.paragraphs`.)
+        let value = if matches!(then, Expr::Field { .. }) {
+            self.owned_value(then, &inner)
+        } else {
+            self.expression(then, &inner)
+        };
         if let Some(previous) = previous {
             *self.move_now.borrow_mut() = previous;
         }
@@ -7128,6 +7133,15 @@ impl<'m> Emitter<'m> {
                     self.owned_value(bare, scope)?
                         .expect(result, "returned array")?
                 }
+                // `return found ? list : DEFAULTS`: each arm as if it were returned alone.
+                Expr::Conditional { test, yes, no } => {
+                    let test = self
+                        .expression(test, scope)?
+                        .expect(Scalar::Bool, "conditional test")?;
+                    let yes = self.return_value(yes, scope, result)?;
+                    let no = self.return_value(no, scope, result)?;
+                    self.conditional_value(&test, &yes, &no, false)
+                }
                 _ => {
                     return invalid(
                         "an array result must be a fresh array or an owned local; returning a borrow is unsupported",
@@ -7147,6 +7161,23 @@ impl<'m> Emitter<'m> {
                 "::core::option::Option::Some({})",
                 self.emitted_name(name, scope)
             )
+        } else if let Expr::Some { value } = bare
+            && matches!(&**value, Expr::Conditional { .. })
+            && let Some(defined) = result.defined().filter(|ty| ty.is_collection())
+        {
+            format!(
+                "::core::option::Option::Some({})",
+                self.return_value(value, scope, defined)?
+            )
+        } else if let Expr::Conditional { test, yes, no } = bare
+            && result.defined().is_some_and(Scalar::is_collection)
+        {
+            let test = self
+                .expression(test, scope)?
+                .expect(Scalar::Bool, "conditional test")?;
+            let yes = self.return_value(yes, scope, result)?;
+            let no = self.return_value(no, scope, result)?;
+            self.conditional_value(&test, &yes, &no, false)
         } else if let Expr::Variable { name } = bare
             && result == Scalar::Text
             && scope
@@ -7296,7 +7327,9 @@ impl<'m> Emitter<'m> {
         while let Expr::Group { value } = bare {
             bare = value;
         }
-        if !matches!(bare, Expr::Bind { .. }) || !self.selects_data(bare, scope) {
+        if !matches!(bare, Expr::Bind { .. } | Expr::Conditional { .. })
+            || !self.selects_data(bare, scope)
+        {
             return Ok(None);
         }
         self.selected_arm(bare, scope).map(Some)

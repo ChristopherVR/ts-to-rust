@@ -42,7 +42,9 @@ impl Emitter<'_> {
             functions: RefCell::default(),
         };
         let (from, ty) = if let Some((place, ty)) = self.place(value, scope)? {
-            let borrowed = matches!(value, Expr::Variable { name } if scope.get(name).is_some_and(|local| local.borrowed));
+            // (A narrowed optional place, `x.as_ref().expect(..)`, is a reference already.)
+            let borrowed = matches!(value, Expr::Unwrap { .. })
+                || matches!(value, Expr::Variable { name } if scope.get(name).is_some_and(|local| local.borrowed));
             (
                 if borrowed {
                     place
