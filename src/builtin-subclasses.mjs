@@ -14,11 +14,14 @@
 //
 // What the generated class cannot be is a `Map` or `Set` itself. An instance given for a `Map` or
 // `Set` parameter of a module function is passed to a copy of the function typed with its class
-// (see `passedOn`); other uses that need a built-in fail at conversion: storing an instance
-// where a `Map` or `Set` type is expected, built-in members
-// other than the ones written here (`Map.groupBy` through the subclass), and `instanceof Map` of
-// a value whose type does not tell whether it is an instance of such a class.
+// (see `passedOn`), and a place declared with a `Map` or `Set` type that an instance is stored in
+// is typed with the generated class, with every place its values come from and go to
+// (src/builtin-slots.mjs). Other uses that need a built-in fail at conversion: storing an instance
+// where a place cannot be typed so, built-in members other than the ones written here
+// (`Map.groupBy` through the subclass), and `instanceof Map` of a value whose type does not tell
+// whether it is an instance of such a class.
 import ts from 'typescript';
+import { createSlots } from './builtin-slots.mjs';
 import { afterImports, createImporter } from './rewrite-imports.mjs';
 import { emitNode } from './source-edits.mjs';
 
@@ -204,11 +207,88 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
     || node.kind === K.FalseKeyword || ts.isIdentifier(node) || ts.isLiteralExpression(node)
     || ts.isObjectLiteralExpression(node) && node.properties.every(p => ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) && effectFree(p.initializer))
     || ts.isParenthesizedExpression(node) && effectFree(node.expression);
+  const copyHint = root => root.kind.startsWith('Weak') ? '' : ` (copy it: new ${root.kind}(x))`;
   // The text of `node` with the replacements below it (not its own).
   const inner = node => emitNode(node, child => child === node ? undefined : override(child));
   function override(node) {
     const replace = replacements.get(node);
     return replace ? replace() : undefined;
+  }
+  // Places typed with a built-in that hold instances (src/builtin-slots.mjs).
+  // (A module only types are imported from is checked too, though not compiled.)
+  const checked = [...new Set([...files, ...program.getSourceFiles().filter(file => !file.isDeclarationFile && !ts.isJsonSourceFile(file)
+    && !program.isSourceFileFromExternalLibrary(file) && !isLibrary(file))])];
+  for (const file of checked) if (!edits.has(file)) edits.set(file, []);
+  const slots = createSlots({ checker, files: checked, libraryOnly, collectionTypes: COLLECTION_TYPES,
+    rootOfType: type => [...rootsOfType(checker.getNonNullableType(type)).roots][0],
+    passable: node => Boolean(passable(node, [...rootsOfType(checker.getTypeAtLocation(node)).roots][0])),
+    // Classes of one module extending the same `Map<K, V>` can extend one generated class.
+    share: (root, other) => {
+      const typeArguments = item => item.heritage.typeArguments.map(arg => checker.getTypeFromTypeNode(arg));
+      const base = item => item.shares ?? item;
+      if (base(root) === base(other)) return true;
+      if (root.kind !== other.kind || root.node.getSourceFile() !== other.node.getSourceFile()) return false;
+      if (root.generic || other.generic) {
+        // (Each then names the generic generated class with its own type arguments.)
+        for (const item of [base(root), base(other)]) item.generic = true;
+      } else if (typeArguments(root).some((type, index) => type !== typeArguments(other)[index])) return false;
+      base(other).shares = base(root);
+      return true;
+    },
+    reject: (node, root, why) => fail(node, `an instance of a class extending ${root.kind} cannot be used as a built-in ${root.kind} here: ${why}${copyHint(root)}`) });
+  for (const root of roots) {
+    let first = root;
+    while (first.shares) first = first.shares;
+    if (first === root) continue;
+    Object.assign(root, { helper: first.helper, fill: first.fill, generic: first.generic });
+    root.shares = first;
+  }
+  // A `get` narrowing its result is a method of another name here (see `getName`), which the
+  // built-in's `get`, called where the instance is stored as a Map, runs.
+  for (const root of slots.adopted) {
+    if (!root.getName) continue;
+    root.getName = undefined;
+    const [key, value] = root.heritage.typeArguments;
+    const optional = type => (type.isUnion() ? type.types : [type]).some(t => t.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void));
+    const own = root.node.members.find(m => ts.isMethodDeclaration(m) && m.name?.getText() === 'get' && !m.modifiers?.some(modifier => modifier.kind === K.StaticKeyword));
+    const result = checker.getSignatureFromDeclaration(own).getReturnType();
+    if (optional(result)) continue;
+    root.narrowGet = fresh('__tsr_get');
+    edits.get(root.node.getSourceFile()).push({ start: root.node.end - 1, end: root.node.end - 1,
+      text: `\n  override get(key: ${key.getText()}): (${value.getText()}) | undefined { return this.${root.narrowGet}(key); }\n` });
+  }
+  // Such a `get` overrides nothing.
+  for (const root of roots) {
+    if (!root.getName && !root.narrowGet) continue;
+    const own = root.node.members.find(m => ts.isMethodDeclaration(m) && m.name?.getText() === 'get');
+    for (const modifier of own?.modifiers ?? []) if (modifier.kind === K.OverrideKeyword) replacements.set(modifier, () => '');
+  }
+  const narrowGet = node => {
+    const symbol = checker.getSymbolAtLocation(node);
+    const names = (symbol?.declarations ?? []).map(declaration => ts.isClassLike(declaration.parent) && familyOf.get(declaration.parent)?.narrowGet);
+    return names.length && names.every(Boolean) ? names[0] : undefined;
+  };
+  // The class an expression's value belongs to, by its type or by the place it comes from.
+  const rootAt = node => [...rootsOfType(checker.getNonNullableType(checker.getTypeAtLocation(node))).roots][0] ?? slots.rootAt(node);
+  // The generated class of `root` in `file`, imported where it is another module's.
+  const helperIn = (file, root) => {
+    if (root.node.getSourceFile() === file) return root.helper;
+    importer ??= createImporter({ checker, files, entry, edits, fresh, fail });
+    root.exported = true;
+    return importer.generatedIn(file, root.node.getSourceFile(), root.helper);
+  };
+  for (const [node, root] of slots.typeNodes) {
+    const name = helperIn(node.getSourceFile(), root);
+    replacements.set(node, () => root.generic ? `${name}<${node.typeArguments.map(arg => emitNode(arg, override)).join(', ')}>` : name);
+  }
+  for (const [node, root] of slots.creations) {
+    const name = helperIn(node.getSourceFile(), root);
+    const args = node.arguments ?? [];
+    if (args.length > 1 || args.some(ts.isSpreadElement)) fail(node, `a ${root.kind} made of more than one argument is unsupported where instances of ${root.label} are stored`);
+    replacements.set(node, () => {
+      const typeArguments = root.generic && node.typeArguments ? `<${node.typeArguments.map(type => emitNode(type, override)).join(', ')}>` : '';
+      return `new ${name}${typeArguments}(${args.map(arg => entriesText(arg, root) ?? emitNode(arg, override)).join('')})`;
+    });
   }
   // JavaScript's constructor adds the entries with `this.set` (`this.add`): an override of it
   // would run before the object's fields are initialized.
@@ -254,12 +334,12 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
         if (symbol && libraryOnly(symbol)) {
           const type = receiver.kind === K.SuperKeyword ? undefined : checker.getTypeAtLocation(receiver);
           const enclosing = receiver.kind === K.SuperKeyword ? ts.findAncestor(node, ts.isClassLike) : undefined;
-          const root = enclosing ? rootOfClass.get(enclosing) : type && [...rootsOfType(checker.getNonNullableType(type)).roots][0];
+          const root = enclosing ? rootOfClass.get(enclosing) : type && rootAt(receiver);
           if (root && !MEMBERS[root.kind].has(node.name.text)) {
             fail(node.name, `${node.name.text} of a class extending ${root.kind} is unsupported`);
           }
           // The generated class has the Set methods only when the program uses them.
-          if (root && SET_OPERATIONS.includes(node.name.text)) root.operations = true;
+          if (root && SET_OPERATIONS.includes(node.name.text)) (root.shares ?? root).operations = true;
           if (root && node.name.text === 'forEach' && ts.isCallExpression(node.parent) && node.parent.expression === node
               && node.parent.arguments.length > 1) {
             // The thisArg is the callback's `this`: no arrow function has one, so a thisArg
@@ -279,6 +359,11 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
           }
         }
       }
+      if (ts.isIdentifier(node) && node.text === 'get' && (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node
+          || ts.isMethodDeclaration(node.parent) && node.parent.name === node)) {
+        const name = narrowGet(node);
+        if (name) replacements.set(node, () => name);
+      }
       // `super.get(...)` in a class whose generated class names its `get` otherwise.
       if (ts.isPropertyAccessExpression(node) && node.expression.kind === K.SuperKeyword && node.name.text === 'get') {
         const root = rootOfClass.get(ts.findAncestor(node, ts.isClassLike));
@@ -290,17 +375,29 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
         const kind = node.right.text;
         const kindRoots = roots.filter(root => root.kind === kind);
         const found = rootsOfType(checker.getTypeAtLocation(node.left));
-        const matching = [...found.roots].filter(root => root.kind === kind);
-        if (kindRoots.length && found.unknown) {
-          fail(node, `instanceof ${kind} of a value that may be an instance of a class extending ${kind} is unsupported`);
+        const placed = slots.rootAt(node.left);
+        if (placed) {
+          found.roots.add(placed);
+          found.collection = false;
         }
+        const matching = [...found.roots].filter(root => root.kind === kind);
+        const dynamic = checker.getTypeAtLocation(node.left).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.NonPrimitive);
+        if (dynamic && !kind.startsWith('Weak')) {
+          // A dynamically typed value is never an object of a generated class: the lowering does not
+          // take one as `unknown`, for its `[Symbol.iterator]`.
+        } else if (kindRoots.length && found.unknown) {
+          // The value may be a built-in Map or an object of one of the generated classes.
+          if (!stable(node.left)) fail(node.left, `test a variable, \`this\` or a property of them with instanceof ${kind}`);
+          const names = [...new Set([kind, ...kindRoots.map(root => helperIn(node.getSourceFile(), root))])];
+          replacements.set(node, () => `(${names.map(name => `${emitNode(node.left, override)} instanceof ${name}`).join(' || ')})`);
+        } else
         if (matching.length) {
           if (!stable(node.left)) fail(node.left, `test a variable, \`this\` or a property of them with instanceof ${kind}`);
           // The generated class is extended only by the class extending the built-in, so
           // testing that class is the same; in another module it is imported by name.
           const file = node.getSourceFile();
           const classes = matching.map(root => {
-            if (root.node.getSourceFile() === file) return root.helper;
+            if (root.node.getSourceFile() === file || root === placed) return helperIn(file, root);
             const name = root.node.name ?? (ts.isVariableDeclaration(root.node.parent) ? root.node.parent.name : undefined);
             const symbol = classSymbol(root.node);
             if (!name || !symbol || !ts.isSourceFile(statementOf(root.node).parent)
@@ -339,7 +436,7 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
           if (root) constructs(node, root, node.arguments, constructed);
           // `new Map(registry)`: the built-in constructor takes the entries as an array.
           const [arg] = node.arguments ?? [];
-          if (!root && arg && !ts.isSpreadElement(arg) && familyType(checker.getTypeAtLocation(arg))) {
+          if (!root && !slots.creations.has(node) && arg && !ts.isSpreadElement(arg) && rootAt(arg)) {
             replacements.set(arg, () => `[...${inner(arg)}]`);
           }
         }
@@ -358,58 +455,57 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
     const expected = rootsOfType(contextual);
     if (!expected.collection) return;
     const root = [...rootsOfType(type).roots].find(own => !expected.roots.has(own));
-    if (!root) return;
+    if (!root || slots.accepts(node)) return;
     if (passedOn(node, type, root)) return;
-    const hint = root.kind.startsWith('Weak') ? '' : ` (copy it: new ${root.kind}(x))`;
-    fail(node, `an instance of a class extending ${root.kind} cannot be used as a built-in ${root.kind}${hint}`);
+    fail(node, `an instance of a class extending ${root.kind} cannot be used as a built-in ${root.kind}${copyHint(root)}`);
   }
 
   // A function taking the instance for a `Map`, `ReadonlyMap`, `Set` or `ReadonlySet` parameter
   // (`fill(registry)` for `function fill(m: Map<string, number>)`) is called in a copy of the
   // function whose parameter has the instance's class: its member calls are then the class's
   // (overrides included) on the same object, which the caller keeps seeing, as in JavaScript.
-  function passedOn(node, type, root) {
-    if (root.kind.startsWith('Weak')) return false;
+  function passable(node, root) {
+    if (!root || root.kind.startsWith('Weak')) return undefined;
     let outer = node;
     while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
     const call = outer.parent;
-    if (!(ts.isCallExpression(call) && call.arguments.includes(outer) && ts.isIdentifier(call.expression))) return false;
+    if (!(ts.isCallExpression(call) && call.arguments.includes(outer) && ts.isIdentifier(call.expression))) return undefined;
     const declaration = checker.getResolvedSignature(call)?.getDeclaration();
     if (!declaration || !ts.isFunctionDeclaration(declaration) || !declaration.body || !declaration.name
-        || declaration.getSourceFile() !== node.getSourceFile() || !ts.isSourceFile(declaration.parent)) return false;
+        || declaration.getSourceFile() !== node.getSourceFile() || !ts.isSourceFile(declaration.parent)) return undefined;
     const index = call.arguments.indexOf(outer);
     const parameter = declaration.parameters[index];
-    if (!parameter || parameter.dotDotDotToken || !ts.isIdentifier(parameter.name)) return false;
+    if (!parameter || parameter.dotDotDotToken || !ts.isIdentifier(parameter.name)) return undefined;
     const reference = parameter.type && ts.isTypeReferenceNode(parameter.type) ? parameter.type : undefined;
     const symbol = reference && checker.getSymbolAtLocation(reference.typeName);
     const kinds = root.kind === 'Map' ? ['Map', 'ReadonlyMap'] : ['Set', 'ReadonlySet'];
-    if (!symbol || !kinds.includes(symbol.name) || !libraryOnly(symbol)) return false;
+    if (!symbol || !kinds.includes(symbol.name) || !libraryOnly(symbol)) return undefined;
     const builtinParameter = other => {
       const type = declaration.parameters[other]?.type;
       const named = type && ts.isTypeReferenceNode(type) && checker.getSymbolAtLocation(type.typeName);
       return Boolean(named && COLLECTION_TYPES.has(named.name) && libraryOnly(named));
     };
-    if (call.arguments.some((argument, other) => other !== index && builtinParameter(other) && familyType(checker.getTypeAtLocation(argument)))) {
-      fail(call, `passing instances of classes extending ${root.kind} for two parameters of ${declaration.name.text} is unsupported`);
-    }
-    // The function may use the parameter only as the instance can be used: its members, its
-    // entries and comparisons.
+    if (call.arguments.some((argument, other) => other !== index && builtinParameter(other) && familyType(checker.getTypeAtLocation(argument)))) return undefined;
+    // The copy uses the parameter only as the instance can be used: its members, its entries.
     const parameterSymbol = checker.getSymbolAtLocation(parameter.name);
-    (function visit(child) {
+    const members = (function only(child) {
       if (ts.isIdentifier(child) && child !== parameter.name && checker.getSymbolAtLocation(child) === parameterSymbol) {
         let use = child;
         while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
         const parent = use.parent;
-        const ok = ts.isPropertyAccessExpression(parent) && parent.expression === use
+        return ts.isPropertyAccessExpression(parent) && parent.expression === use
             && !(ts.isBinaryExpression(parent.parent) && parent.parent.left === parent && ts.isAssignmentOperator(parent.parent.operatorToken.kind))
           || ts.isForOfStatement(parent) && parent.expression === use
           || ts.isSpreadElement(parent);
-        if (!ok) {
-          fail(child, `${declaration.name.text} is given an instance of ${root.label} for ${parameter.name.text}, which it may only use for its members, iteration and spreading (not compare, keep, return, pass on or assign)`);
-        }
       }
-      ts.forEachChild(child, visit);
+      return !ts.forEachChild(child, inner => !only(inner));
     })(declaration.body);
+    return members ? { call, declaration, index, parameter } : undefined;
+  }
+  function passedOn(node, type, root) {
+    const passed = passable(node, root);
+    if (!passed) return false;
+    const { call, declaration, index, parameter } = passed;
     const classText = checker.typeToString(type, declaration, ts.TypeFormatFlags.NoTruncation);
     const key = `${index}\0${classText}`;
     if (!copies.has(declaration)) copies.set(declaration, new Map());
@@ -426,6 +522,7 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
     const file = node.getSourceFile();
     replacements.set(heritage, () => root.generic
       ? `${root.helper}<${heritage.typeArguments.map(arg => arg.getText(file)).join(', ')}>` : root.helper);
+    if (root.shares) continue;
     // The generated class goes at module level, right before the statement holding the class
     // (which may be a function declaring it), so its type arguments must be module-level types.
     let statement = node;
@@ -460,7 +557,7 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
         : setClass(`${root.helper}<T>`, 'T', 'generic', root.fill, true, root.operations)
       : kind === 'Map' ? mapClass(root.helper, first, second, numeric, root.fill, optionalValue, optionalKey, root.getName)
         : setClass(root.helper, first, numeric, root.fill, optionalKey, root.operations);
-    edits.get(file).push({ start: at, end: at, text: text + '\n', order: -1 });
+    edits.get(file).push({ start: at, end: at, text: `${root.exported ? 'export ' : ''}${text}\n`, order: -1 });
   }
 
   for (const [declaration, list] of copies) {
@@ -480,7 +577,7 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
       edits.get(file).push({ start: at, end: at, text: importer.importsOf(file).join('\n') + '\n', order: -2 });
     }
   }
-  for (const file of files) {
+  for (const file of checked) {
     (function visit(node) {
       if (replacements.has(node)) {
         const text = replacements.get(node)();

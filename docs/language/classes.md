@@ -132,13 +132,27 @@ Consecutive statements that write fields of one local object (`this.words++; thi
 - A `get` of the class extending Map may narrow its result, as a default map's does: `get(key: K): V { let v = super.get(key); if (v === undefined) { v = this.make(key); this.set(key, v); } return v; }`.
 - The ES2025 Set methods (`union`, `intersection`, `difference`, `symmetricDifference`, `isSubsetOf`, `isSupersetOf`, `isDisjointFrom`) take a built-in Set and return a built-in Set (not an instance of the class), as in JavaScript, including the order of `intersection`'s result (it iterates the smaller side).
 - `forEach(callback, thisArg)` takes a thisArg when the callback is an arrow function (which has no `this` of its own) and the thisArg a variable, `this` or a literal.
-- `x instanceof Map` (or `Set`) is true for an instance, also of a class declared in another module, which the test imports; the operand's type must tell whether it may be one.
+- `x instanceof Map` (or `Set`) is true for an instance, also of a class declared in another module, which the test imports.
 - `class Labels extends WeakMap<Node, string>` and `class Seen extends WeakSet<Node>` work the same way, with `get`, `set`, `has`, `delete` and `add` and the constructor's entries (also through an overridden `set` or `add`).
 - A module constant holding an instance (`const registry = new Registry()`) holds its entries as they are once the modules have loaded (see [Objects made while the modules load](#objects-made-while-the-modules-load)).
 
 An instance can be passed for a `Map`, `ReadonlyMap`, `Set` or `ReadonlySet` parameter of a function declared at module level in the same module (`fill(registry)` for `function fill(m: Map<string, number>)`). The call runs a copy of the function whose parameter has the instance's class, so the function changes the same object the caller holds, and its calls (`m.set(...)`, overrides included), iteration and spreads are the class's, as in JavaScript. The function may use that parameter only for its members, `for...of` and spreads.
 
-The instances are not built-in Maps or Sets themselves, so these fail at conversion: keeping, returning, comparing or passing on such a parameter, passing one for two parameters of one call, storing one where a `Map`, `ReadonlyMap`, `Set`, `ReadonlySet`, `WeakMap` or `WeakSet` type is expected (copy it with `new Map(registry)`), passing one to a Set method of another Set, other built-in members (`Map.groupBy` through the subclass), `forEach`'s `thisArg` with a `function` callback or an argument that has effects, type arguments naming types declared in a function, a `get` override narrowing its result in a class below the one extending Map, `super(entries)` in a constructor of a hierarchy that overrides `set` or `add`, construction through an override when a class of the chain has a constructor or an instance field (JavaScript would run the override before they are initialized), `instanceof Map` of a generic value whose type does not tell, and a module constant holding an instance of a class extending `WeakMap` or `WeakSet` (a WeakMap's entries cannot be listed to rebuild it). Class instances and Maps cannot become `unknown` or `object` values, so `instanceof Map` of such a value never meets an instance. Subclassing other built-ins than these and `Promise` fails.
+An instance can also be stored where a `Map`, `ReadonlyMap`, `Set`, `ReadonlySet`, `WeakMap` or `WeakSet` type is declared: a property, a variable, a parameter, what a function returns (or its promise gives), a type alias:
+
+```ts
+interface ContentTypes { overrides: Map<string, string> }
+const indexed: ContentTypes = { overrides: new IndexedMap() };
+const plain: ContentTypes = { overrides: new Map() };
+for (const types of [indexed, plain]) {
+  types.overrides.set('a', 'b');                                  // IndexedMap's override, where it is one
+  if (types.overrides instanceof IndexedMap) types.overrides.lookup('A');
+}
+```
+
+The place is typed with the generated class, and so is every place its values come from or go to (`src/builtin-slots.mjs` follows them through the program), where `new Map(...)` makes an object of the generated class. Rust sees that class in the type of an exported function or record holding such a place. Several classes of one module extending the same built-in with the same types can share a place, and a `get` narrowing its result is still the class's own where the instance is used as one. Such a place fails at conversion when its values also reach something that must be a built-in: an element of an array or tuple, a type parameter of a class (`Box<Map<string, number>>`), a parameter of a built-in function, a Map declared with other types, `unknown`.
+
+The instances are not built-in Maps or Sets themselves, so these fail at conversion too: printing one with `console.log` or `util.inspect`, passing one to a Set method of another Set, other built-in members (`Map.groupBy` through the subclass), `forEach`'s `thisArg` with a `function` callback or an argument that has effects, type arguments naming types declared in a function, a `get` override narrowing its result in a class below the one extending Map, `super(entries)` in a constructor of a hierarchy that overrides `set` or `add`, construction through an override when a class of the chain has a constructor or an instance field (JavaScript would run the override before they are initialized), and a module constant holding an instance of a class extending `WeakMap` or `WeakSet` (a WeakMap's entries cannot be listed to rebuild it). Class instances and Maps cannot become `unknown` or `object` values, so `instanceof Map` of such a value never meets an instance. Subclassing other built-ins than these and `Promise` fails.
 
 ## Classes extending Promise
 

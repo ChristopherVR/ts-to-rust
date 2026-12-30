@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareAwaited, compareStrings, rejects } from './support/compare.mjs';
 
 // Classes extending Map and Set (src/builtin-subclasses.mjs): overriding, `super` calls,
 // construction through an overridden `set`/`add`, live iteration while entries change,
@@ -169,16 +169,22 @@ test('classes extending Map and Set fail closed where they would differ', async 
       /hasOwnProperty of a class extending Set is unsupported/u],
     ['forEach thisArg', bag + 'export function f(): number { let n = 0; new Bag().forEach(function () { n++; }, {}); return n; }',
       /forEach of a class extending Map takes a thisArg only for an arrow function callback/u],
-    ['instanceof unknown', bag + 'export function f(x: unknown): boolean { return x instanceof Map; }',
-      /instanceof Map of a value that may be an instance of a class extending Map is unsupported/u],
+    ['held as unknown', bag + 'export function f(): boolean { const x: unknown = new Bag(); return x instanceof Map; }',
+      /a dynamic value cannot hold an object of a class with symbol-keyed members/u],
+    ['a Map in a tuple', bag + 'export function f(): number { const all: [Map<string, number>, number] = [new Bag(), 1]; return all[0].size; }',
+      /cannot be used as a built-in Map here: it may reach an element of/u],
+    ['a type parameter of a class', bag + 'class Box<T> { constructor(public value: T) {} }\nexport function f(): number { const b = new Box<Map<string, number>>(new Bag()); return b.value.size; }',
+      /cannot be used as a built-in Map/u],
+    ['a Map of other types', bag + 'interface Holder { m: Map<string, number | string> }\nexport function f(): number { const h: Holder = { m: new Bag() }; return h.m.size; }',
+      /cannot be used as a built-in Map here: it may be stored as Map<string, number \| string>, a Map of other types/u],
+    ['printed', bag + 'export function f(): void { console.log(new Bag([["a", 1]])); }',
+      /an object of a class extending Map/u],
     ['adder before fields', tags.replace('{ add', '{ seen = 0; add') + 'export function f(): number { return new Tags(["A"]).size; }',
       /would add these entries through the overridden add of Tags/u],
     ['adder from super', tags.replace('{ add', '{ constructor(xs: string[]) { super(xs); } add') + 'export function f(): number { return new Tags(["A"]).size; }',
       /would add these entries through the overridden add of Tags/u],
     ['local type arguments', 'export function f(): number { type Row = { n: number }; class Rows extends Set<Row> {} return new Rows().size; }',
       /must name module-level types/u],
-    ['WeakMap as a WeakMap', 'class W extends WeakMap<object, number> {}\nfunction g(m: WeakMap<object, number>): boolean { return m.has({}); }\nexport function f(): boolean { return g(new W()); }',
-      /cannot be used as a built-in WeakMap$/mu],
     ['Promise', 'class P<K> extends Promise<number> { k?: K; }\nexport function f(): number { return 1; }',
       /P must be generic in its value, as class P<T> extends Promise<T>, or name one value type/u],
   ]);
@@ -283,4 +289,154 @@ export function weak(): string {
   return \`\${l.label(a)} \${l.label(b)} \${l.count} \${l.has(b)} \${s.has(a)} \${s.has(b)} \${a.name} \${b.name} \${l instanceof WeakMap} \${s instanceof WeakSet} \${String(l)} \${c.get(a)} \${c.get(b)}\`;
 }
 `, ['weak']);
+});
+
+// Instances stored where a Map, Set or WeakMap type is declared, which also hold built-in ones:
+// calls through the place run the overrides, and `instanceof` tells the classes apart
+// (src/builtin-slots.mjs).
+test('instances of classes extending Map stored in Map fields match JavaScript', async t => {
+  await compareStrings(t, `class Idx extends Map<string, string> {
+  #n: Map<string, string> | undefined; log = '';
+  override set(k: string, v: string): this { this.#n = undefined; this.log += '+' + k; return super.set(k, v); }
+  override delete(k: string): boolean { this.#n = undefined; return super.delete(k); }
+  override clear(): void { this.#n = undefined; super.clear(); }
+  look(p: string): string | undefined {
+    let i = this.#n;
+    if (!i) { i = new Map<string, string>(); for (const [n, c] of this) { const k = n.toLowerCase(); if (!i.has(k)) i.set(k, c); } this.#n = i; }
+    return i.get(p.toLowerCase());
+  }
+}
+interface Types { defaults: Map<string, string>; overrides: Map<string, string> }
+function parse(x: string | undefined): Types {
+  const defaults = new Map<string, string>(); const overrides = new Idx();
+  if (!x) return { defaults, overrides };
+  for (const p of x.split(',')) { overrides.set('/' + p, p.length + ''); defaults.set(p, '1'); }
+  return { defaults, overrides };
+}
+function plain(): Types { const overrides = new Map([['/Q', 'q'], ['/r', 'r']]); return { defaults: new Map(), overrides }; }
+function find(t: Types, p: string): string | undefined {
+  const e = t.overrides.get(p); if (e) return 'e' + e;
+  if (t.overrides instanceof Idx) return 'i' + t.overrides.look(p);
+  for (const [n, c] of t.overrides) if (n.toLowerCase() === p.toLowerCase()) return 'p' + c;
+  return undefined;
+}
+function build(t: Types): string { return Array.from(t.defaults).map(([a, b]) => a + b).join() + ';' + Array.from(t.overrides).map(([a, b]) => a + b).join(); }
+export function f(): string {
+  const t = parse('Ab,Cde'); const u = plain(); const out: string[] = [];
+  for (const x of [t, u, parse(undefined)]) {
+    out.push(String(find(x, '/ab')), String(find(x, '/Ab')), String(find(x, '/q')), build(x));
+    x.overrides.set('/q', 'new'); out.push(String(find(x, '/Q')), String(x.overrides.size), String(x.overrides instanceof Map), String(x.overrides instanceof Idx), String(x.defaults instanceof Map));
+    x.overrides.delete('/q'); out.push([...x.overrides.keys()].join('|'), [...x.overrides.values(), ...x.defaults.values()].join('|'));
+    if (x.overrides instanceof Idx) out.push(x.overrides.log);
+    x.overrides.clear(); out.push(String(x.overrides.size));
+  }
+  return out.join(' ');
+}
+`, ['f']);
+});
+
+test('instances stored as a Map across modules, classes and callbacks match JavaScript', async t => {
+  const modules = {
+    'm2lib.ts': `import { plainTypes } from './m2base';
+import type { Types } from './m2base';
+export class Idx extends Map<string, number> { sets = 0; override set(k: string, v: number): this { this.sets++; return super.set(k, v); } }
+export async function load(n: number): Promise<Types> {
+  if (n === 0) return plainTypes();
+  const overrides = new Idx(); overrides.set('n', n);
+  return { name: 'idx', overrides };
+}
+export function make(): Idx { const i = new Idx(); i.set('z', 26); return i; }
+`,
+    'm2base.ts': `export type Table = Map<string, number>;
+export interface Types { name: string; overrides: Table; extra?: Map<string, number> | undefined }
+export function plainTypes(): Types { return { name: 'plain', overrides: new Map<string, number>([['p', 1]]), extra: new Map(Object.entries({ q: 2 })) }; }
+export function total(m: ReadonlyMap<string, number>): number { let s = 0; m.forEach(v => { s += v; }); for (const v of m.values()) s += v; return s; }
+export class Holder { constructor(private readonly held: Map<string, number>, public last?: Map<string, number>) {} get map(): Map<string, number> { return this.held; } swap(m: Map<string, number>): void { this.last = m; } }
+`,
+  };
+  await compareAwaited(t, `import { Idx, load, make } from './m2lib';
+import { Holder, total, plainTypes, type Types } from './m2base';
+function must<T>(x: T | undefined): T { if (x === undefined) throw new Error('none'); return x; }
+interface Src { read(m: Map<string, number>): Map<string, number>; pick: (m: Map<string, number>) => number }
+class S implements Src { read(m: Map<string, number>): Map<string, number> { m.set('read', 7); return m; } pick = (m: Map<string, number>): number => m.size; }
+const shared: Types = { name: 's', overrides: make() };
+const seeded: Types = { name: 's', overrides: new Map([['s', 3]]) };
+export async function a(): Promise<string> {
+  const out: string[] = [];
+  for (const n of [0, 5]) {
+    const t = await load(n);
+    t.overrides.set('w', 1);
+    out.push(t.name, String(total(t.overrides)), String(t.overrides instanceof Idx ? t.overrides.sets : -1), String(t.extra?.size));
+  }
+  return out.join();
+}
+export function b(): string {
+  const p = plainTypes(); const i = make(); const out: string[] = [];
+  const h = new Holder(i); const h2 = new Holder(p.overrides, must(p.extra));
+  h.swap(h2.map); out.push(String(h.last === p.overrides), String(h.map === i), String(h.last === h.map), String(h2.last?.get('q')));
+  h.map.set('zz', 1); out.push(String(i.sets), String(i.size));
+  const s: Src = new S(); const r = s.read(h.map); out.push(String(r === i), String(i.sets), String(s.pick(r)));
+  let cur: Map<string, number> = new Map(); cur.set('c', 1); out.push(String(cur.size)); cur = i; out.push(String(cur.size)); cur = new Map(cur); cur.set('d', 1); out.push(String(cur.size), String(i.size), String(cur instanceof Idx));
+  const copy: Types = { ...p, overrides: new Map([...p.overrides, ...i]) }; out.push(String(copy.overrides.size), [...copy.overrides].join('|'));
+  const { overrides, name } = copy; overrides.delete('z'); out.push(name, String(copy.overrides.size));
+  const cb = [1, 2].map(k => { const m: Map<string, number> = k === 1 ? i : new Map(); m.set('cb', k); return m.size; }); out.push(cb.join('/'));
+  shared.overrides.set('m', 1); seeded.overrides.set('m', 1); out.push(String(shared.overrides.size), String(seeded.overrides.size), String(shared.overrides instanceof Idx), String(seeded.overrides instanceof Idx));
+  return out.join();
+}
+export function live(): string {
+  const t: Types = { name: 'l', overrides: new Map([['a', 1], ['b', 2]]) }; const u: Types = { name: 'u', overrides: make() };
+  const out: string[] = [];
+  for (const x of [t, u]) for (const [k, v] of x.overrides) { out.push(k + v); if (k === 'a') { x.overrides.delete('b'); x.overrides.set('c', 3); } }
+  return out.join() + u.name;
+}
+`, ['a', 'b', 'live'], modules);
+});
+
+// Fields of Set, ReadonlySet, WeakMap and optional Map types, and a generic class.
+test('instances of classes extending Set and WeakMap stored as built-ins match JavaScript', async t => {
+  await compareStrings(t, `class Tags extends Set<string> { override add(v: string): this { return super.add(v.toLowerCase()); } }
+class Dflt<K, V> extends Map<K, V> { constructor(readonly mk: () => V) { super(); } need(k: K): V { let v = this.get(k); if (v === undefined) { v = this.mk(); this.set(k, v); } return v; } }
+interface Node1 { id: number }
+class Lab extends WeakMap<Node1, string> { n = 0; override set(k: Node1, v: string): this { this.n++; return super.set(k, v); } }
+interface Doc { tags: Set<string>; ro: ReadonlySet<string>; by?: Map<string, number[]>; labels: WeakMap<Node1, string> }
+function mk(k: number): Doc {
+  const d: Doc = k ? { tags: new Tags(), ro: new Set(['r']), labels: new Lab() } : { tags: new Set(), ro: new Tags(['X']), labels: new WeakMap() };
+  if (k) d.by = new Dflt<string, number[]>(() => []); else d.by = new Map([['z', [1]]]);
+  return d;
+}
+function keep(s: Set<string>): Set<string> { return s; }
+export function f(): string {
+  const out: string[] = [];
+  for (const k of [0, 1]) {
+    const d = mk(k); d.tags.add('A').add('b'); const n = { id: 1 }; d.labels.set(n, 'L');
+    out.push([...d.tags].join('|'), [...d.ro].join('|'), String(d.ro.has('x')), String(d.labels.get(n)), String(d.labels.has({ id: 1 })));
+    d.by?.set('y', [2]); if (d.by instanceof Dflt) { d.by.need('q').push(1, 2); }
+    d.by?.get('y')?.push(9);
+    if (d.by) for (const [a, b] of d.by) out.push(a + b.join('+'));
+    if (d.labels instanceof Lab) out.push(String(d.labels.n));
+    const s = keep(d.tags); out.push(String(s === d.tags), String(s instanceof Tags), s instanceof Set ? 'set' : '');
+    const it = d.tags.values(); out.push(String(it.next().value));
+    out.push([...d.tags.entries()].map(e => e.join('=')).join(';'), String(d.tags.size));
+  }
+  return out.join();
+}
+`, ['f']);
+});
+
+// Several classes in one place, some of them generic, one narrowing the result of `get`.
+test('instances of several classes extending Map stored in one field match JavaScript', async t => {
+  await compareStrings(t, `class Bag extends Map<string, number> { extra = 1; }
+class Other extends Map<string, number> { override set(k: string, v: number): this { return super.set(k + '!', v); } }
+class Def<K, V> extends Map<K, V> { constructor(readonly d: V) { super(); } override get(k: K): V { const v = super.get(k); if (v === undefined) { this.set(k, this.d); return this.d; } return v; } twice(k: K): V[] { return [this.get(k), this.get(k)]; } }
+class Def2 extends Def<string, number> { override get(k: string): number { return super.get(k) + 100; } }
+interface A { m: Map<string, number>; id: number }
+const mk = (n: number): A => ({ id: n, m: n === 0 ? new Bag() : n === 1 ? new Other() : n === 2 ? new Def<string, number>(42) : n === 3 ? new Def2(1) : new Map() });
+export function f(): string { const out: string[] = []; for (let i = 0; i < 5; i++) { const a = mk(i); a.m.set('k', 2); out.push(String(a.m.get('k')), String(a.m.get('q')), [...a.m].join('|'), String(a.m.size));
+ if (a.m instanceof Def) out.push('D' + a.m.twice('w').join('/') + a.m.get('v')); if (a.m instanceof Other || a.m instanceof Bag) out.push('OB'); }
+ const p = new Def2(5); const n: number = p.get('x') + 1; out.push(String(n)); return out.join(); }
+
+class Plain extends Map<string, string> { n = 0; }
+function is<T>(x: T): boolean { return x instanceof Map; }
+export function generic(): string { return \`\${is(new Plain())}\${is(new Map([['a', 1]]))}\${is(1)}\`; }
+`, ['f', 'generic']);
 });

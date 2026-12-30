@@ -13336,6 +13336,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       for (const info of hierarchy) {
         for (let current = info; current; current = current.base) {
           if (current.index) unsupported('an object of a class with an index signature');
+          // (src/builtin-subclasses.mjs: Node.js shows the entries, `Registry(1) [Map] { 'a' => 1 }`.)
+          const collection = /^__Tsr((?:Weak)?(?:Map|Set))_\d+$/u.exec(current.tsName ?? '')?.[1];
+          if (collection) unsupported(`an object of a class extending ${collection} (or a ${collection} stored where one is)`);
           for (const [key, member] of current.members) {
             if (key === '@@toStringTag') unsupported('an object of a class with Symbol.toStringTag');
             if (['toString', 'valueOf', 'toJSON', '@@toPrimitive'].includes(key) && member.kind !== 'field') entry.conversions.add(key);

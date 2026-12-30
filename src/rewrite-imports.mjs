@@ -46,6 +46,13 @@ export function createImporter({ checker, files, entry, edits, fresh, fail }) {
         fail(reference, `${purpose} uses ${reference.text}, which ${targetFile.fileName} does not export`);
       }
     }
+    return aliasIn(file, targetFile, exportedName, !(target.flags & ts.SymbolFlags.Value));
+  }
+
+  // The name by which module `file` can use `exportedName`, which the rewrite adds to `targetFile`.
+  const generatedIn = (file, targetFile, exportedName) => aliasIn(file, targetFile, exportedName, false);
+
+  function aliasIn(file, targetFile, exportedName, typeOnly) {
     if (!imports.has(file)) imports.set(file, new Map());
     const own = imports.get(file);
     const key = targetFile.fileName + '\0' + exportedName;
@@ -56,7 +63,6 @@ export function createImporter({ checker, files, entry, edits, fresh, fail }) {
         specifier = relative(dirname(file.fileName), targetFile.fileName).replace(/\\/gu, '/').replace(/\.(m|c)?tsx?$/u, '');
         if (!specifier.startsWith('.')) specifier = './' + specifier;
       }
-      const typeOnly = !(target.flags & ts.SymbolFlags.Value);
       own.set(key, { alias: fresh(`__tsr_i_${exportedName}`), exportedName, specifier, typeOnly });
     }
     return own.get(key).alias;
@@ -68,7 +74,7 @@ export function createImporter({ checker, files, entry, edits, fresh, fail }) {
       `import ${item.typeOnly ? 'type ' : ''}{ ${item.exportedName} as ${item.alias} } from ${JSON.stringify(item.specifier)};`);
   }
 
-  return { nameIn, importsOf, files: () => [...imports.keys()] };
+  return { nameIn, generatedIn, importsOf, files: () => [...imports.keys()] };
 }
 
 // Where declarations added to `file` go: before its first statement that is not an import.
