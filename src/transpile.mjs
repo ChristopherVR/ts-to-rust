@@ -32837,7 +32837,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // evaluating the positions, then mutate that handle.
       failShared(update, type, 'copyWithin changes the typed array held by a field');
     }
-    if (numericTyped(type) && (op === 'set' || op === 'fill') && !local) {
+    if (numericTyped(type) && (op === 'set' || op === 'fill')) {
       // `o.words.set(source, offset?)`, `o.words.fill(v, start?, end?)`: under the object's lock.
       const lowered = args.map(arg => expression(arg, locals));
       if (op === 'set') {
@@ -32848,6 +32848,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (lowered[1] && lowered[1].type !== 'f64') fail(args[1], 'set offset must be a number');
       } else if (!args.length || args.length > 3 || lowered.some(value => value.type !== 'f64')) {
         fail(update, 'fill takes a number and optional numeric bounds');
+      }
+      if (local) {
+        // The object does not exist yet: a local holds the field.
+        const [first, ...bounds] = lowered.map(value => value.ir);
+        if (op === 'fill') return [{ kind: 'typedfill', name: local, value: first, ...bounds[0] ? { start: bounds[0] } : {}, ...bounds[1] ? { end: bounds[1] } : {} }];
+        if (JSON.stringify(first).includes(JSON.stringify(local))) fail(args[0], 'set from the same typed array of an object under construction is unsupported');
+        return [{ kind: 'typedcopy', name: local, source: first, ...bounds[0] ? { offset: bounds[0] } : {} }];
       }
       return [{ kind: 'expr', value: { kind: 'mutate', target: fieldTarget(receiver, member, locals),
         op: op === 'set' ? 'typedcopy' : 'typedfill', args: lowered.map(value => value.ir) } }];
@@ -34065,6 +34072,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             }
             return;
           }
+          // `this.advance()`: a method (or accessor) that sees none of those fields.
+          if (!nested && !holders.size && namedAccess(access) && access.expression === use && !q(access)
+              && ['method', 'accessor'].includes(memberAt(access, true)?.kind) && seesNone(access, open)) return;
           // `this.f = this`: the object only reaches itself.
           const stored = !nested && ts.isBinaryExpression(access) && access.right === use
             && access.operatorToken.kind === K.EqualsToken && fieldOf(stripParens(access.left))?.kind === 'field';
