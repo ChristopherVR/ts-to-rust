@@ -323,6 +323,16 @@ impl Emitter<'_> {
                     Self::inspect_view(items)
                 )
             }
+            InspectShape::Variants { root, members } => {
+                let classes = members.iter().map(|member| member.class.as_str());
+                let mut code = self.variant_match(root, ty, var, classes)?;
+                for (index, member) in members.iter().enumerate() {
+                    let built = self.inspect_build(&member.v, ty, var, depth)?;
+                    code.push_str(&format!("{index} => {built}, "));
+                }
+                code.push_str("_ => ::core::unreachable!(), }");
+                code
+            }
             InspectShape::Ref { id } => {
                 let name = self.inspect_function(*id, ty)?;
                 format!("self::{name}({var}, __tsr_path)")
@@ -438,6 +448,11 @@ impl Emitter<'_> {
                     entries(&class.fields, seen, list, text);
                 }
             }
+            InspectShape::Variants { members, .. } => {
+                for member in members {
+                    self.inspect_scan(&member.v, seen, list, text);
+                }
+            }
             InspectShape::Ref { id } => {
                 if seen.insert(*id)
                     && let Some(entry) = self.inspect_shapes.get(*id)
@@ -489,7 +504,9 @@ impl Emitter<'_> {
             }) => {
                 // An object with identity is read under its lock, and may hold itself.
                 let shared = ty.class_name().filter(|_| ty.record_name().is_none());
-                if shared.as_ref().or(ty.record_name().as_ref()) != Some(record) {
+                if shared.as_ref().or(ty.record_name().as_ref()) != Some(record)
+                    && !self.under_root(shared.as_deref(), record)
+                {
                     return invalid(format!("inspect record shape {record} over {ty}"));
                 }
                 let body = self.inspect_record_body(ty, shared.as_deref(), fields)?;

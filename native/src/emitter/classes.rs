@@ -230,6 +230,41 @@ impl<'m> Emitter<'m> {
             .collect()
     }
 
+    /// Whether `class` is an object class of the hierarchy of `root`.
+    pub(super) fn under_root(&self, root: Option<&str>, class: &str) -> bool {
+        root.is_some_and(|root| self.variants(root).contains(&class))
+    }
+
+    /// The head of a `match` over which of `classes` the object `var` is of, by its position
+    /// among them. The object's lock is released before an arm runs.
+    pub(super) fn variant_match<'c>(
+        &self,
+        root: &str,
+        ty: Scalar,
+        var: &str,
+        classes: impl Iterator<Item = &'c str>,
+    ) -> Result<String> {
+        if ty.class_name().as_deref() != Some(root) {
+            return invalid(format!("object shapes of {root} over {ty}"));
+        }
+        let known = self.variants(root);
+        let mut arms = String::new();
+        let mut count = 0;
+        for (index, class) in classes.enumerate() {
+            if !known.contains(&class) {
+                return invalid(format!("class {root} has no variant {class}"));
+            }
+            arms.push_str(&format!(
+                "{root}TsrObject::{class} {{ .. }} => {index}usize, "
+            ));
+            count += 1;
+        }
+        if count < known.len() {
+            arms.push_str("_ => usize::MAX, ");
+        }
+        Ok(format!("match {var}.with(|o| match o {{ {arms}}}) {{ "))
+    }
+
     /// A field of a hierarchy by its IR name: its type, Rust name, and declaring class.
     pub(super) fn class_field(&self, root: &str, name: &str) -> Result<(Scalar, String, &'m str)> {
         for class in self.hierarchy(root) {
@@ -470,7 +505,12 @@ impl<'m> Emitter<'m> {
     }
 
     /// The roots of the class handles a value of type `ty` can hold.
-    fn handle_roots(&self, ty: Scalar, out: &mut HashSet<String>, records: &mut Vec<String>) {
+    pub(super) fn handle_roots(
+        &self,
+        ty: Scalar,
+        out: &mut HashSet<String>,
+        records: &mut Vec<String>,
+    ) {
         if let Some(root) = ty.class_name() {
             out.insert(root);
         } else if ty.func_signature().is_some() {

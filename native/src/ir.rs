@@ -309,6 +309,12 @@ pub(crate) enum JsonShape {
         #[serde(default)]
         cyclic: bool,
     },
+    /// An object of one of the classes under `root`, each written by its own shape: the
+    /// members of a union of object types held as objects.
+    Variants {
+        root: String,
+        members: Vec<JsonVariant>,
+    },
     /// The record shape at this index of the module's `json` table.
     Ref {
         id: usize,
@@ -326,6 +332,22 @@ pub(crate) enum JsonShape {
         #[serde(default)]
         helper: Option<String>,
     },
+}
+
+/// A member of a union of object types held as objects: its class and its shape.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JsonVariant {
+    pub class: String,
+    pub v: JsonShape,
+}
+
+/// A member of a union of object types held as objects, as `util.inspect` shows it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InspectVariant {
+    pub class: String,
+    pub v: InspectShape,
 }
 
 /// How `util.inspect` (and console output) shows a value, from its checked type: the
@@ -404,6 +426,12 @@ pub(crate) enum InspectShape {
         v: Box<InspectShape>,
         #[serde(default)]
         gaps: bool,
+    },
+    /// An object of one of the classes under `root`, each shown by its own shape: the members
+    /// of a union of object types held as objects.
+    Variants {
+        root: String,
+        members: Vec<InspectVariant>,
     },
     /// The record or class hierarchy at this index of the module's `inspect` table.
     Ref {

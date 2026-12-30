@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 // A union of classes from different hierarchies is one handle type: `instanceof`, discriminant
 // narrowing and identity work as in one hierarchy, and members every class of the union has are
@@ -73,11 +73,18 @@ const PREFIX = `class A { n = 1; m(): number { return 1; } t = 'a'; }
 class B { n = 2; m(): number { return 2; } t = 3; }
 type U = A | B;
 `;
-test('union members that cannot be read exactly fail closed', async t => {
-  await rejects(t, [
-    ['a computed write', 'function get(): U { return new A(); }\nexport function f(): void { get().n = 3; }', /needs the object held by a name/u],
-    ['different member types', 'export function f(u: U): string { return String(u.t); }', /one type/u],
-  ], PREFIX);
+test('a member written through a computed object, and one of different types', async t => {
+  await compareStrings(t, `${PREFIX}
+let made = 0;
+const kept: U[] = [new A(), new B()];
+function get(): U { made++; return kept[made % 2]!; }
+function read(u: U): string { return String(u.t) + typeof u.t; }
+export function run(): string {
+  get().n = 30;
+  get().n += made;
+  get().n++;
+  return kept.map(u => u.n).join() + made + kept.map(read).join();
+}`, ['run']);
 });
 
 // A record type in a union with a class: its objects are shared objects of a synthetic class
@@ -87,8 +94,14 @@ test('unions of a class and a record match JavaScript', async t => {
   await compareStrings(t, readFileSync(new URL('./fixtures/class-record-unions.ts', import.meta.url), 'utf8'), ['main', 'plain']);
 });
 
-test('in of an optional field of a class and record union fails at conversion', async t => {
-  await rejects(t, [['optional', `class A { constructor(public a: number) {} }
+test('in of an optional field of a class and record union matches JavaScript', async t => {
+  await compareStrings(t, `class A { constructor(public a: number) {} }
 interface B { b?: number; n: number }
-export function f(x: A | B): number { return 'b' in x ? 1 : 0; }`, /field is optional/u]]);
+function f(x: A | B): string { return 'b' in x ? 'b' + x.b : 'a' in x ? 'a' + x.a : 'n' + x.n; }
+export function run(): string {
+  const late: B = { n: 3 };
+  const first = f(late);
+  late.b = 4;
+  return first + f(late) + f(new A(1)) + f({ n: 1, b: 2 }) + f({ n: 5 });
+}`, ['run']);
 });

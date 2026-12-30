@@ -1,6 +1,9 @@
 //! `structuredClone` of a value that holds shared handles: every array and object reached is
 //! copied once, so that a copy holds one array wherever its original does.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+
 use super::{Emitter, Result, Scopes, invalid};
 use crate::ir::{Expr, WeakOp};
 use crate::types::Scalar;
@@ -11,7 +14,12 @@ use crate::types::Scalar;
 struct Plain<'a> {
     classes: &'a [String],
     extras: bool,
+    /// The functions copying the objects of a hierarchy that can hold each other, by its root.
+    functions: RefCell<BTreeMap<String, String>>,
 }
+
+/// The copies made, by the address of the object each is of.
+const CLONES: &str = "::std::collections::HashMap<usize, ::std::boxed::Box<dyn ::core::any::Any>>";
 
 impl Emitter<'_> {
     /// `structuredClone(value)`; `classes` are the classes that stand for plain values.
@@ -31,20 +39,38 @@ impl Emitter<'_> {
         let plain = Plain {
             classes,
             extras: op == WeakOp::GapClone,
+            functions: RefCell::default(),
         };
         let (from, ty) = if let Some((place, ty)) = self.place(value, scope)? {
             let borrowed = matches!(value, Expr::Variable { name } if scope.get(name).is_some_and(|local| local.borrowed));
-            (if borrowed { place } else { format!("&{place}") }, ty)
+            (
+                if borrowed {
+                    place
+                } else {
+                    super::borrowed_place(&place)
+                },
+                ty,
+            )
         } else {
             let value = self.expression(value, scope)?;
             (format!("&{}", value.rust), value.ty)
         };
         let made = self.clone_of(ty, "__tsr_from", &plain, 0)?;
         let result = ty;
+        let functions = plain.functions.into_inner();
+        // (The functions take the copies made so far by reference.)
+        let clones = if functions.is_empty() {
+            format!(
+                "let mut __tsr_clones: {CLONES} = ::std::collections::HashMap::new(); let _ = &mut __tsr_clones;"
+            )
+        } else {
+            format!("let __tsr_clones: &mut {CLONES} = &mut ::std::collections::HashMap::new();")
+        };
+        let functions = functions.into_values().collect::<String>();
         Ok((
             ty,
             format!(
-                "{{ let __tsr_from = {from}; let mut __tsr_clones: ::std::collections::HashMap<usize, ::std::boxed::Box<dyn ::core::any::Any>> = ::std::collections::HashMap::new(); let _ = &mut __tsr_clones; let __tsr_copy: {result} = {made}; __tsr_copy }}"
+                "{{ {functions}let __tsr_from = {from}; {clones} let __tsr_copy: {result} = {made}; __tsr_copy }}"
             ),
         ))
     }
@@ -135,12 +161,57 @@ impl Emitter<'_> {
             }
             return Ok(format!("{text}__tsr_record_{depth} }}"));
         }
-        let Some(root) = ty
-            .class_name()
-            .filter(|root| plain.classes.iter().any(|class| class == root))
-        else {
+        if let Some(members) = ty.union_members() {
+            let mut arms = String::new();
+            for member in members {
+                let Some(variant) = ty.union_variant(member) else {
+                    return invalid(format!("structuredClone cannot copy {ty}"));
+                };
+                let made = self.clone_of(member, &next, plain, depth + 1)?;
+                let path = super::union_path(ty);
+                arms += &format!("{path}::{variant}({next}) => {path}::{variant}({made}), ");
+            }
+            return Ok(format!("match {from} {{ {arms}}}"));
+        }
+        if let Some(value) = ty.dict_value() {
+            self.require_helpers(&["dict_keys", "dict_values"]);
+            let made = self.clone_of(value, &next, plain, depth + 1)?;
+            return Ok(format!(
+                "{ty}::from_entries({from}.keys().into_iter().zip({from}.values().iter()).map(|(__tsr_key, {next})| (__tsr_key, {made})).collect())",
+                ty = turbofish(ty)
+            ));
+        }
+        if let Some(key) = ty.map_key().filter(|_| ty.is_set()) {
+            let made = self.clone_of(key, &next, plain, depth + 1)?;
+            return Ok(format!(
+                "{ty}::from_values({from}.iter().map(|{next}| {made}).collect())",
+                ty = turbofish(ty)
+            ));
+        }
+        if let (Some(key), Some(value)) = (ty.map_key(), ty.map_value()) {
+            let made_key = self.clone_of(key, "__tsr_key", plain, depth + 1)?;
+            let made = self.clone_of(value, &next, plain, depth + 1)?;
+            return Ok(format!(
+                "{ty}::from_entries({from}.iter().map(|(__tsr_key, {next})| ({made_key}, {made})).collect())",
+                ty = turbofish(ty)
+            ));
+        }
+        let Some(root) = ty.class_name().filter(|root| {
+            let variants = self.variants(root);
+            !variants.is_empty()
+                && variants
+                    .iter()
+                    .all(|variant| plain.classes.iter().any(|class| class == variant))
+        }) else {
             return invalid(format!("structuredClone cannot copy {ty}"));
         };
+        if self.variants(&root).len() > 1 || self.holds_itself(&root) {
+            self.clone_function(&root, plain)?;
+            return Ok(format!(
+                "__tsr_clone_{}({from}, __tsr_clones)",
+                root.to_lowercase()
+            ));
+        }
         let mut reads = String::new();
         let mut values = Vec::new();
         for (at, (field, emitted)) in self.classes[root.as_str()].chain.iter().enumerate() {
@@ -169,4 +240,97 @@ impl Emitter<'_> {
             values.join(", ")
         ))
     }
+
+    /// Whether an object of the hierarchy can hold another of it, through any others.
+    fn holds_itself(&self, root: &str) -> bool {
+        let mut seen = HashSet::new();
+        let mut pending = vec![root.to_owned()];
+        while let Some(next) = pending.pop() {
+            let mut reached = HashSet::new();
+            for class in self.hierarchy(&next) {
+                for (field, _) in &self.classes[class].chain {
+                    self.handle_roots(field.ty, &mut reached, &mut Vec::new());
+                }
+            }
+            if reached.contains(root) {
+                return true;
+            }
+            for other in reached {
+                if self.classes.contains_key(other.as_str()) && seen.insert(other.clone()) {
+                    pending.push(other);
+                }
+            }
+        }
+        false
+    }
+
+    /// Adds the function copying an object of the hierarchy of `root`. The copy is made of what
+    /// the object holds and known before what it holds is copied, so that an object which holds
+    /// itself has a copy which does.
+    fn clone_function(&self, root: &str, plain: &Plain) -> Result<()> {
+        if plain.functions.borrow().contains_key(root) {
+            return Ok(());
+        }
+        plain
+            .functions
+            .borrow_mut()
+            .insert(root.to_owned(), String::new());
+        let mut made = String::new();
+        let mut parts = String::new();
+        for variant in self.variants(root) {
+            let object = format!("{root}TsrObject::{variant}");
+            let chain = &self.classes[variant].chain;
+            let names = chain
+                .iter()
+                .map(|(_, emitted)| emitted.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let copies = chain
+                .iter()
+                .map(|(_, emitted)| {
+                    format!("{emitted}: ::std::borrow::ToOwned::to_owned({emitted})")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            made += &format!("{object} {{ {names} }} => {object} {{ {copies} }}, ");
+            for (field, emitted) in chain {
+                if !self.holds_handle(field.ty, 0)? {
+                    if !self.clonable_value(field.ty) {
+                        return invalid(format!("structuredClone cannot copy {}", field.ty));
+                    }
+                    continue;
+                }
+                let copy = self.clone_of(field.ty, "__tsr_part", plain, 0)?;
+                let some = if chain.len() > 1 { ", .." } else { "" };
+                parts += &format!(
+                    "let __tsr_held = __tsr_from.with(|o| match o {{ {object} {{ {emitted}{some} }} => ::core::option::Option::Some(::std::borrow::ToOwned::to_owned({emitted})), {other}}}); \
+                     if let ::core::option::Option::Some(__tsr_part) = &__tsr_held {{ let __tsr_value = {copy}; __tsr_made.with_mut(|o| {{ {bind} {{ *{emitted} = __tsr_value; }} }}); }} ",
+                    other = if self.variants(root).len() > 1 {
+                        "_ => ::core::option::Option::None "
+                    } else {
+                        ""
+                    },
+                    bind = if self.variants(root).len() > 1 {
+                        format!("if let {object} {{ {emitted}{some} }} = o")
+                    } else {
+                        format!("let {object} {{ {emitted}{some} }} = o;")
+                    },
+                );
+            }
+        }
+        let name = root.to_lowercase();
+        let text = format!(
+            "fn __tsr_clone_{name}(__tsr_from: &{root}, __tsr_clones: &mut {CLONES}) -> {root} {{ \
+             if let ::core::option::Option::Some(__tsr_known) = __tsr_clones.get(&__tsr_from.address()).and_then(|known| known.downcast_ref::<{root}>()) {{ return __tsr_known.clone(); }} \
+             let __tsr_made: {root} = self::__tsr_object::Handle::new(__tsr_from.with(|o| match o {{ {made}}})); \
+             __tsr_clones.insert(__tsr_from.address(), ::std::boxed::Box::new(__tsr_made.clone())); {parts}__tsr_made }} "
+        );
+        plain.functions.borrow_mut().insert(root.to_owned(), text);
+        Ok(())
+    }
+}
+
+/// A generic type's name as an expression names it (`Dict::<f64>`).
+fn turbofish(ty: Scalar) -> String {
+    ty.to_string().replacen('<', "::<", 1)
 }

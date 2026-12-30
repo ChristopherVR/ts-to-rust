@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 // Records whose fields change are objects with identity: `=`, `op=`, `++`, a literal key or a key
 // typed as a union of field names change the one object every reference sees, including a
@@ -140,9 +140,8 @@ test('changed records are shared like JavaScript objects', async t => {
   await compareStrings(t, SHARED, ['main']);
 });
 
-// A discriminated union flattened into one record cannot change (see records.md).
-test('union record field writes fail closed', async t => {
-  await rejects(t, [
-    ['a narrowed variant write', "type U = { kind: 'a'; x: number } | { kind: 'b'; y: number };\nexport function f(): number { const p: U = { kind: 'a', x: 1 }; if (p.kind === 'a') p.x = 2; return p.kind === 'a' ? p.x : 0; }", /./u],
-  ]);
+// The objects of a discriminated union that changes are objects of classes (test/object-unions.test.mjs).
+test('a field written through a narrowed variant', async t => {
+  await compareStrings(t, `type U = { kind: 'a'; x: number } | { kind: 'b'; y: number };
+export function main(): string { const p: U = { kind: 'a', x: 1 }; if (p.kind === 'a') p.x = 2; return p.kind === 'a' ? String(p.x) : ''; }`, ['main']);
 });

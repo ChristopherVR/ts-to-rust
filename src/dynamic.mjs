@@ -93,6 +93,16 @@ export function createDynamic(ctx) {
     },
   });
 
+  // An object type with a string index and also named properties, or indexes of keys of a pattern
+  // (`{ [attr: `@_${string}`]: string; '#text'?: string; [child: string]: unknown }`): what the string
+  // index holds, every property holds. (Not a class, whose instances have methods of their own.)
+  function openObject(type, indexes = checker.getIndexInfosOfType(type)) {
+    return indexes.some(index => index.keyType.flags & F.String)
+      && indexes.every(index => index.keyType.flags & (F.String | F.Number | F.TemplateLiteral | F.ESSymbol))
+      && !(type.symbol?.flags & ts.SymbolFlags.Class)
+      && checker.getPropertiesOfType(type).every(property => !(property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)));
+  }
+
   // Plain data that holds itself through arrays and string indexes (`type Json = null | string |
   // Json[] | { [key: string]: Json }`): no struct describes it, so its values are dynamic.
   const holding = new Map();
@@ -106,9 +116,10 @@ export function createDynamic(ctx) {
       if (part.isUnion()) return part.types.some(reaches);
       if (!(part.flags & F.Object)) return false;
       if (checker.isArrayType(part)) return reaches(checker.getTypeArguments(part)[0]);
-      if (checker.isTupleType(part) || checker.getPropertiesOfType(part).length || part.getCallSignatures().length
-          || part.getConstructSignatures().length) return false;
-      return checker.getIndexInfosOfType(part).some(index => reaches(index.type));
+      if (checker.isTupleType(part) || part.getCallSignatures().length || part.getConstructSignatures().length) return false;
+      const indexes = checker.getIndexInfosOfType(part);
+      if (checker.getPropertiesOfType(part).length && !openObject(part, indexes)) return false;
+      return indexes.some(index => reaches(index.type));
     };
     const found = (type.isUnion() || Boolean(type.flags & F.Object)) && reaches(type);
     holding.set(type, found);
@@ -139,6 +150,8 @@ export function createDynamic(ctx) {
         && !type.getConstructSignatures().length && !checker.getIndexInfosOfType(type).length) return true;
     if (checker.isTupleType(type)) return false;
     const indexes = checker.getIndexInfosOfType(type);
+    if (!type.getCallSignatures().length && !type.getConstructSignatures().length && openObject(type, indexes)
+        && indexes.some(index => index.keyType.flags & F.String && isDynamic(index.type, depth + 1))) return true;
     if (indexes.some(index => index.keyType.flags & (F.String | F.Number))
         && !checker.getPropertiesOfType(type).length && !type.getCallSignatures().length
         && !type.getConstructSignatures().length) {

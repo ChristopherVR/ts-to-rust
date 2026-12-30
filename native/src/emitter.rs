@@ -13244,6 +13244,16 @@ fn decided_comparisons(left: &Expr, right: &Expr, constants: &HashMap<&str, f64>
 
 const UNWRAP_MESSAGE: &str = "\"value is not undefined\"";
 
+/// A reference to a place (see `Emitter::place`): the value of a present optional is read as one.
+fn borrowed_place(place: &str) -> String {
+    let reads = format!(".as_ref().expect({UNWRAP_MESSAGE})");
+    if place.ends_with(&reads) {
+        place.to_owned()
+    } else {
+        format!("&{place}")
+    }
+}
+
 const UNREACHABLE: &str = "abstract method without an implementation";
 
 /// Whether the first of `rest` to use the local `name` sets it whole (`name = value`, at the top

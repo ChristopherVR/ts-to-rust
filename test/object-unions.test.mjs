@@ -1,0 +1,327 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { compareStrings, workspace } from './support/compare.mjs';
+
+// Unions of object types whose objects the program changes, or whose members' fields do not fit one
+// record: each member is an object of a class of its own, under one root.
+
+const U5 = `
+interface Run { text: string; bold?: boolean; revision?: { author: string; id: string } }
+interface Control { tag: string; blocks?: Block[] }
+interface Paragraph { type: 'paragraph'; id: string; runs: Run[]; align?: 'left' | 'right'; contentControl?: Control }
+interface Cell { blocks: Block[]; width?: number }
+interface Table { type: 'table'; id: string; rows: Cell[][]; look?: { first: boolean }; contentControl?: Control }
+type Block = Paragraph | Table;
+interface Doc { blocks: Block[]; warnings: string[] }
+function text(blocks: readonly Block[]): string {
+  let out = '';
+  for (const [index, block] of blocks.entries()) {
+    if (block.type === 'table') {
+      out += '[' + block.rows.map(row => row.map(cell => text(cell.blocks)).join('|')).join('/') + ']';
+      continue;
+    }
+    out += index + ':' + block.runs.map(run => run.text + (run.bold ? '*' : '')).join('') + ';';
+  }
+  return out;
+}
+function rename(blocks: Block[], prefix: string): void {
+  blocks.forEach(block => {
+    block.id = prefix + block.id;
+    if (block.type === 'paragraph') { block.runs.push({ text: '+' }); block.align = 'left'; }
+    else for (const row of block.rows) for (const cell of row) rename(cell.blocks, prefix + '.');
+  });
+}
+function copyBlock(block: Block): Block {
+  if (block.type === 'paragraph') return { ...block, runs: block.runs.map(run => ({ ...run })) };
+  return { ...block, rows: block.rows.map(row => row.map(cell => ({ ...cell, blocks: cell.blocks.map(copyBlock) }))) };
+}
+function find(blocks: Block[], id: string): Block | undefined { return blocks.find(b => b.id === id); }
+function paragraph(id: string, t: string): Paragraph { return { type: 'paragraph', id, runs: [{ text: t }] }; }
+export function t1(): string {
+  const doc: Doc = { blocks: [paragraph('p1', 'one'), { type: 'table', id: 't1', rows: [[{ blocks: [paragraph('p2', 'cell')] }]] }], warnings: [] };
+  const copy = doc.blocks.map(copyBlock);
+  rename(doc.blocks, 'x');
+  const t = find(doc.blocks, 'xt1');
+  if (t?.type === 'table') t.look = { first: true };
+  const same = find(doc.blocks, 'xt1') === t;
+  return text(doc.blocks) + '#' + text(copy) + JSON.stringify(doc) + JSON.stringify(copy) + same + (find(copy, 'nope')?.type ?? 'none');
+}
+export function t2(): string {
+  const p = paragraph('p', 'a');
+  const list: Block[] = [p];
+  p.runs[0]!.text = 'b';
+  p.id = 'q';
+  const first = list[0]!;
+  const { id, type } = first;
+  const ids = new Map<string, Block>(list.map(b => [b.id, b]));
+  const got = ids.get('q');
+  return id + type + text(list) + (first === p) + (got === first) + list.includes(p) + list.indexOf(p) + list.filter(b => b.type === 'paragraph').length
+    + ('rows' in first) + ('runs' in first);
+}
+export function t3(): string {
+  const list: Block[] = [paragraph('p', 'a'), { type: 'table', id: 't', rows: [] }];
+  const moved = list.map(b => b.type === 'paragraph' ? { ...b, id: b.id + '2' } : b);
+  const wide = list.map((b): Block => ({ ...b, id: 'n' + b.id }));
+  return JSON.stringify(moved) + JSON.stringify(wide) + (moved[1] === list[1]);
+}
+`;
+
+const U6 = `
+interface P { type: 'p'; id: string; runs: string[] }
+interface T { type: 't'; id: string; rows: number[]; }
+type B = P | T;
+export function t3(): string {
+  const list: B[] = [{ type: 'p', id: 'a', runs: ['x'] }, { type: 't', id: 't', rows: [] }];
+  list[0]!.id = 'z';
+  const wide = list.map((b): B => ({ ...b, id: 'n' + b.id }));
+  return JSON.stringify(wide) + JSON.stringify(list);
+}
+export function t4(): string {
+  const list: B[] = [{ type: 'p', id: 'a', runs: ['x'] }, { type: 't', id: 't', rows: [] }];
+  list[0]!.id = 'z';
+  const moved = list.map(b => b.type === 'p' ? { ...b, id: b.id + '2' } : b);
+  return JSON.stringify(moved) + (moved[1] === list[1]);
+}
+export function t5(): string {
+  const list: B[] = [{ type: 'p', id: 'a', runs: ['x'] }, { type: 't', id: 't', rows: [] }];
+  list[0]!.id = 'z';
+  const moved = list.map(b => ({ ...b, id: b.id + '2' }));
+  return JSON.stringify(moved);
+}
+`;
+
+const U7 = `
+type Shape = { kind: 'circle'; r: number; label?: string } | { kind: 'rect'; w: number; h: number; label: string } | { kind: 'group'; items: Shape[] };
+interface Err { error: string } interface Blank { blank: true }
+type Value = number | string | boolean | null | Err | Blank | Value[];
+function area(s: Shape): number {
+  switch (s.kind) {
+    case 'circle': return 3 * s.r * s.r;
+    case 'rect': return s.w * s.h;
+    case 'group': return s.items.reduce((sum, item) => sum + area(item), 0);
+  }
+}
+function grow(s: Shape, by: number): void {
+  if (s.kind === 'circle') s.r += by;
+  else if (s.kind === 'rect') { s.w += by; s.h++; }
+  else s.items.forEach(item => grow(item, by));
+}
+function show(v: Value): string {
+  if (v === null) return 'null';
+  if (Array.isArray(v)) return '[' + v.map(show).join() + ']';
+  if (typeof v === 'object') return 'error' in v ? '#' + v.error : 'blank';
+  return typeof v + ':' + v;
+}
+export function t1(): string {
+  const shapes: Shape[] = [{ kind: 'circle', r: 1 }, { kind: 'group', items: [{ kind: 'rect', w: 2, h: 3, label: 'x' }] }];
+  const before = shapes.map(area).join();
+  grow({ kind: 'group', items: shapes }, 2);
+  const labels = shapes.map(s => s.kind === 'group' ? 'g' : s.label ?? 'none').join();
+  return before + '|' + shapes.map(area).join() + labels + JSON.stringify(shapes);
+}
+export function t2(): string {
+  const list: Value[] = [1, 'a', true, null, { error: 'REF' }, { blank: true }, [2, { error: 'x' }]];
+  return list.map(show).join(' ') + JSON.stringify(list);
+}
+export function t3(): string {
+  const s: Shape = { kind: 'circle', r: 1 };
+  const all = new Set<Shape>([s]);
+  const byKind = new Map<string, Shape[]>();
+  for (const { kind } of all) byKind.set(kind, [...all]);
+  grow(s, 1);
+  const { r } = s;
+  return r + ':' + all.has(s) + byKind.get('circle')!.length + (byKind.get('circle')![0] === s) + typeof s;
+}
+export function t4(): string {
+  const opt = (n: number): Shape | undefined => n > 0 ? { kind: 'circle', r: n } : undefined;
+  const a = opt(1), b = opt(-1);
+  if (a) grow(a, 1);
+  return \`\${a?.kind}\${b?.kind}\${JSON.stringify({ a, b })}\`;
+}
+`;
+
+const U9 = `
+interface Base { id: string; hidden?: boolean }
+interface TextEl extends Base { type: 'text'; text: string; style?: { size: number } }
+interface GroupEl extends Base { type: 'group'; children: El[] }
+interface ImageEl extends Base { type: 'image'; src: string; crop?: number[] }
+type El = TextEl | GroupEl | ImageEl;
+type Mark = { t: 'a'; n: number } | { t: 'b'; s: string };
+const isText = (el: El): el is TextEl => el.type === 'text';
+function visit(els: readonly El[], fn: (el: El, depth: number) => void, depth = 0): void {
+  for (const el of els) { fn(el, depth); if (el.type === 'group') visit(el.children, fn, depth + 1); }
+}
+function make(): El[] {
+  return [{ type: 'text', id: '1', text: 'hi' }, { type: 'group', id: '2', children: [{ type: 'image', id: '3', src: 's', crop: [1, 2] }, { type: 'text', id: '4', text: 'yo', style: { size: 2 } }] }];
+}
+export function t1(): string {
+  const els = make();
+  const out: string[] = [];
+  visit(els, (el, depth) => { out.push(depth + el.id + (el.hidden ?? '-')); el.hidden = depth > 0; });
+  visit(els, el => { if (isText(el)) el.text += '!'; if ('src' in el) el.src = 'z' + el.src; });
+  const texts = els.filter(isText);
+  texts.push({ type: 'text', id: '9', text: 'new' });
+  texts[0]!.text += '?';
+  return out.join() + JSON.stringify(els) + JSON.stringify(texts) + texts.map(t => t.text).join();
+}
+export function t2(): string {
+  const els = make();
+  const found = els.find((el): el is GroupEl => el.type === 'group');
+  if (!found) return 'none';
+  found.children.push(...make());
+  found.children.splice(0, 1);
+  const byId = new Map<string, El>();
+  visit(els, el => byId.set(el.id, el));
+  const third = byId.get('3');
+  const img = byId.get('4');
+  if (img && img.type === 'text' && img.style) img.style.size *= 2;
+  return \`\${third?.id}\${third?.type === 'image' ? third.crop?.join('/') : ''}\${byId.size}\` + JSON.stringify(found);
+}
+export function t3(): string {
+  const marks: Mark[] = [{ t: 'a', n: 1 }, { t: 'b', s: 'x' }];
+  const undo: Mark[] = [];
+  const top = marks.pop();
+  if (top) undo.push(top);
+  for (const m of marks) { if (m.t === 'a') m.n++; else m.s = ''; }
+  const state: { current: Mark | null; all: Record<string, Mark> } = { current: null, all: {} };
+  state.current = marks[0] ?? null;
+  state.all['k'] = undo[0]!;
+  if (state.current?.t === 'a') state.current.n *= 10;
+  const k = state.all['k'];
+  return JSON.stringify(state) + (k === top) + (state.current === marks[0]) + JSON.stringify(k);
+}
+export function t4(): string {
+  const els = make();
+  const copy = structuredClone(els);
+  const first = els[0]!;
+  first.id = 'changed';
+  const sorted = [...els].sort((a, b) => a.id < b.id ? -1 : 1);
+  const [head, ...rest] = sorted;
+  return copy.map(el => el.id).join() + sorted.map(el => el.id).join() + head!.id + rest.length + els.some(el => el === head) + els.concat(copy).length;
+}
+`;
+
+const A1 = `
+type ErrorCode = '#A' | '#B';
+interface Corner { row: number; col: number }
+interface RefSpec { kind: 'cell' | 'area'; start: Corner; end: Corner }
+interface StructuredRef { table?: string; specials: string[]; column?: string }
+type Const = number | string | boolean | { error: ErrorCode };
+export type Ast =
+  | { type: 'number'; value: number }
+  | { type: 'string'; value: string }
+  | { type: 'error'; code: ErrorCode }
+  | { type: 'ref'; ref?: RefSpec; spill?: boolean }
+  | { type: 'structured'; ref: StructuredRef; text: string }
+  | { type: 'array'; rows: Const[][] }
+  | { type: 'unary'; op: '-' | '+'; operand: Ast }
+  | { type: 'call'; name: string; args: Ast[] };
+function show(a: Ast): string {
+  switch (a.type) {
+    case 'number': return String(a.value);
+    case 'string': return JSON.stringify(a.value);
+    case 'error': return a.code;
+    case 'ref': return a.ref ? a.ref.kind + a.ref.start.row + ',' + a.ref.end.col : '#REF';
+    case 'structured': { const r = a.ref; return (r.table ?? '-') + r.specials.join('|') + (r.column ?? '') + a.text; }
+    case 'array': return a.rows.map(r => r.map(c => typeof c === 'object' ? c.error : String(c)).join(',')).join(';');
+    case 'unary': return a.op + show(a.operand);
+    case 'call': return a.name + '(' + a.args.map(show).join(',') + ')';
+  }
+}
+export function t1(): string {
+  const start: Corner = { row: 1, col: 2 };
+  const spec: RefSpec = { kind: 'cell', start, end: start };
+  const r: Ast = { type: 'ref', ref: spec };
+  spec.start.row = 9;
+  const list: Ast[] = [r, { type: 'ref', spill: true }, { type: 'structured', ref: { specials: ['a', 'b'], table: 'T' }, text: 'x' },
+    { type: 'number', value: 1 }, { type: 'string', value: 's' }, { type: 'array', rows: [[1, 'a', { error: '#A' }], [true]] }];
+  return show({ type: 'call', name: 'F', args: list }) + (r.type === 'ref' && r.ref === spec);
+}
+`;
+
+const K1 = `
+interface Node { name: string; parent?: Node; children: Node[]; meta: Record<string, Node>; seen: Map<string, Node>; group: Set<Node> }
+type Leaf = { kind: 'leaf'; tags: string[] }; type Branch = { kind: 'branch'; left: Tree; right: Tree | null; note?: string };
+type Tree = Leaf | Branch; type Cell = string | number | Leaf | Branch | (string | Leaf)[];
+function node(name: string): Node { return { name, children: [], meta: {}, seen: new Map(), group: new Set() }; }
+export function t1(): string {
+  const root = node('root'), child = node('child');
+  child.parent = root; root.children.push(child); root.meta['c'] = child; root.seen.set('r', root); root.group.add(child);
+  const copy = structuredClone(root);
+  child.name = 'changed'; root.children.push(node('late'));
+  const c = copy.children[0]!;
+  c.name += '!';
+  return \`\${copy.children.length}\${c.name}\${c.parent === copy}\${copy.meta['c'] === c}\${copy.seen.get('r') === copy}\${copy.group.has(c)}\${copy.group.has(child)}\${root.children[0]!.name}\${copy === root}\`;
+}
+export function t2(): string {
+  const leaf: Leaf = { kind: 'leaf', tags: ['a'] };
+  const tree: Tree = { kind: 'branch', left: leaf, right: leaf };
+  const copy = structuredClone<Tree>(tree);
+  leaf.tags.push('b');
+  tree.note = 'n';
+  if (copy.kind === 'branch') { const l = copy.left; if (l.kind === 'leaf') l.tags.push('z'); return JSON.stringify(copy) + (copy.left === copy.right) + ('note' in copy) + Object.keys(copy).join() + JSON.stringify(tree); }
+  return 'no';
+}
+export function t3(): string {
+  const leaf: Leaf = { kind: 'leaf', tags: [] };
+  const cells: Cell[] = [1, 'x', leaf, { kind: 'branch', left: leaf, right: null }];
+  const copy = structuredClone(cells);
+  leaf.tags.push('q');
+  const third = copy[2];
+  return JSON.stringify(copy) + JSON.stringify(cells) + (typeof third === 'object' && !Array.isArray(third) ? third === leaf : 0);
+}
+`;
+
+const O1 = `
+interface Item { id: string; note?: string | undefined; tags: string[]; extra?: number }
+function strip(item: Item): string[] { item.extra = 5; item.note = undefined; return item.tags.map(t => t + '!'); }
+export function t1(): string {
+  const a: Item = { id: 'a', note: 'n', tags: ['x'] };
+  const b = { ...a, tags: strip(a) };
+  const c = { ...a, tags: strip(a) };
+  return JSON.stringify(a) + JSON.stringify(b) + JSON.stringify(c) + Object.keys(b).join() + ('note' in b) + ('extra' in b) + ('note' in c);
+}
+export function t2(): string {
+  const a: Item = { id: 'a', tags: ['x'] };
+  a.extra = 1; a.note = 'z';
+  const b = { ...a, tags: a.tags.map(t => t + '1') };
+  const c = { ...b, id: 'c' };
+  return JSON.stringify(b) + JSON.stringify(c);
+}
+`;
+
+const INS = `
+import { format, inspect } from 'node:util';
+type S = { k: 'a'; n: number; id: string } | { k: 'b'; s: string; id: string; deep?: { list: S[] } };
+export function f(): string {
+  const list: S[] = [{ k: 'a', n: 1, id: 'x' }, { k: 'b', s: 'q', id: 'y' }];
+  for (const x of list) { x.id += '!'; if (x.k === 'b') x.deep = { list: [{ k: 'a', n: 9, id: 'z' }] }; }
+  return inspect(list) + format('%o|%j', list[0], list[1]) + inspect(list[1], { depth: 0 });
+}
+`;
+
+test('blocks of a document are changed, copied and compared as in JavaScript', t => compareStrings(t, U5, ['t1', 't2', 't3']));
+test('a changed variant is spread into the variant it is of', t => compareStrings(t, U6, ['t3', 't4', 't5']));
+test('shapes changed through a narrowed parameter, and values beside primitives', t => compareStrings(t, U7, ['t1', 't2', 't3', 't4']));
+test('elements narrowed by predicates, held in Maps, popped and cloned', t => compareStrings(t, U9, ['t1', 't2', 't3', 't4']));
+test('variants that give one field different object types', t => compareStrings(t, A1, ['t1']));
+test('structuredClone copies objects that hold each other and variants', t => compareStrings(t, K1, ['t1', 't2', 't3']));
+test('the presence and order of properties of a spread object are read before later initializers run', t => compareStrings(t, O1, ['t1', 't2']));
+test('changed variants are printed as Node.js prints them', t => compareStrings(t, INS, ['f']));
+
+test('forms of changed unions that are not exact are refused', async t => {
+  const S = "type S = { k: 'a'; n: number; id: string } | { k: 'b'; s: string; id: string };\nfunction change(x: S): void { x.id += '!'; }\n";
+  const REFUSED = [
+    ['object rest', `${S}export function f(x: S): string { change(x); const { id, ...rest } = x; return id + rest.k; }`, /object rest of a union/u],
+    ['another view', `${S}export function f(list: S[]): number { const o: { id: string } = list[0]!; o.id = 'z'; list.forEach(change); return list.length; }`, /expected/u],
+  ];
+  for (const [name, source, message] of REFUSED) {
+    await t.test(name, t => {
+      const { write, compile } = workspace(t);
+      write('entry.ts', source);
+      const result = compile();
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, message);
+    });
+  }
+});

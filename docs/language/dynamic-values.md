@@ -28,6 +28,7 @@ export function names(json: string): string[] {
 |---|---|
 | `unknown`, `object`, `{}` narrowed from `unknown` | a dynamic value |
 | `Record<string, unknown>`, `Record<PropertyKey, unknown>`, `{ [key: string]: unknown }` | a dynamic value (an object at run time) |
+| An interface or object type with a string index and named properties, or with an index of a template literal pattern, whose values are dynamic or its own type (`interface Xml { [key: string]: Xml \| Xml[] \| string \| undefined; '#text'?: string }`, `{ name: string; [key: string]: unknown }`) | a dynamic value (an object at run time) |
 | `unknown[]`, `readonly Record<string, unknown>[]` (arrays of dynamic values) | a dynamic value (an array at run time) |
 | A union with any of these (`Record<string, unknown> \| undefined`, `object \| null`) | a dynamic value (it holds `undefined` and `null` itself) |
 | The result of `JSON.parse`, `Object.values` and `Object.entries` of a dynamic value | a dynamic value |

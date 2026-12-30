@@ -53,7 +53,11 @@ impl Emitter<'_> {
                 ty,
             ),
             Some((place, ty)) => (
-                format!("let __tsr_json_0: &{} = &{place};", Self::json_view(ty)),
+                format!(
+                    "let __tsr_json_0: &{} = {};",
+                    Self::json_view(ty),
+                    super::borrowed_place(&place)
+                ),
                 ty,
             ),
             None if let Some((selected, ty)) = self.selected_data(value, scope)? => (
@@ -227,6 +231,13 @@ impl Emitter<'_> {
                 }
                 any
             }
+            JsonShape::Variants { members, .. } => {
+                let mut any = false;
+                for member in members {
+                    any |= self.json_dynamic(&member.v, seen)?;
+                }
+                any
+            }
             JsonShape::Tuple { items: fields } | JsonShape::Record { fields, .. } => {
                 let mut any = false;
                 for field in fields {
@@ -275,6 +286,13 @@ impl Emitter<'_> {
                 let mut any = false;
                 for member in members {
                     any |= self.json_cyclic(member, seen)?;
+                }
+                any
+            }
+            JsonShape::Variants { members, .. } => {
+                let mut any = false;
+                for member in members {
+                    any |= self.json_cyclic(&member.v, seen)?;
                 }
                 any
             }
@@ -538,6 +556,16 @@ impl Emitter<'_> {
             JsonShape::Record { .. } | JsonShape::Instance { .. } => {
                 return invalid("a JSON record shape must be named by the json table");
             }
+            JsonShape::Variants { root, members } => {
+                let classes = members.iter().map(|member| member.class.as_str());
+                code.push_str(&self.variant_match(root, ty, var, classes)?);
+                for (index, member) in members.iter().enumerate() {
+                    code.push_str(&format!("{index} => {{ "));
+                    self.json_write(&member.v, ty, var, depth, code)?;
+                    code.push_str("} ");
+                }
+                code.push_str("_ => ::core::unreachable!(), } ");
+            }
             JsonShape::Ref { id } => {
                 let name = self.json_record_function(*id, ty)?;
                 code.push_str(&format!("self::{name}(out, {var}); "));
@@ -752,7 +780,9 @@ impl Emitter<'_> {
         };
         // An object with identity: its fields are read by their member names under its lock.
         let shared = ty.class_name().filter(|_| ty.record_name().is_none());
-        if shared.as_ref().or(ty.record_name().as_ref()) != Some(record) {
+        if shared.as_ref().or(ty.record_name().as_ref()) != Some(record)
+            && !self.under_root(shared.as_deref(), record)
+        {
             return invalid(format!("JSON record shape {record} over {ty}"));
         }
         self.json_functions.borrow_mut().insert(id, String::new());

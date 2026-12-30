@@ -125,13 +125,22 @@ export function shared(): string {
 `, ['main', 'sparse', 'shared']);
 });
 
+test('a later spread adds its keys in the order its one source has', async t => {
+  await compareStrings(t, `export function main(): string {
+  const p = { a: 1, b: 2 };
+  const q = { c: 3, ...p };
+  return Object.keys(q).join();
+}
+`, ['main']);
+});
+
 test('record enumeration rejects ambiguous order', async t => {
   await rejects(t, [
-    ['later spread', `export function f(): string {
-      const p = { a: 1, b: 2 };
+    ['later spread', `export function f(flip: boolean): string {
+      const p: { a: number; b: number } = flip ? { b: 2, a: 1 } : { a: 1, b: 2 };
       const q = { c: 3, ...p };
       return Object.keys(q).join();
-    }`, /Object.keys needs the property order/u],
+    }`, /needs the property order|cannot track the property order/u],
   ]);
 });
 
