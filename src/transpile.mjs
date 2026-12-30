@@ -25446,7 +25446,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (index.type !== 'f64') fail(left.argumentExpression, 'element writes need a numeric index');
     const typed = numericTyped(local.type) || bigTyped(local.type);
     const element = bigTyped(local.type) ? 'bigint' : typed ? 'f64' : elementOf(local.type);
-    if (op !== '=' && element !== 'f64' && element !== 'bigint') fail(left, 'compound element assignment requires numbers');
+    const appends = op === '+=' && element === 'text' && right;
+    if (op !== '=' && element !== 'f64' && element !== 'bigint' && !appends) fail(left, 'compound element assignment requires numbers');
     if (!typed && insideCaughtBlock(left)) {
       // An index that is neither inside the array nor at its end panics, which a catch clause
       // could otherwise observe.
@@ -25466,6 +25467,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         ts.forEachChild(node, scan);
       })(part);
+    }
+    // `lines[i] += text`: the index runs once, then the string is read, then the right side runs.
+    if (appends) {
+      const at = '__tsr_index' + chainCount++;
+      const read = { kind: 'arrayat', input: { kind: 'variable', name: local.name }, index: { kind: 'variable', name: at } };
+      return [{ kind: 'let', name: at, type: 'f64', mutable: false, value: index.ir },
+        { kind: 'arrayset', name: local.name, index: { kind: 'variable', name: at }, op: '=', value: { kind: 'textconcat',
+          left: { kind: 'bytefallback', left: read, right: MISSING_TEXT }, right: toText(expression(right, locals), right) } }];
     }
     // An increment or decrement (no right side) adds or subtracts one.
     const value = right ? coerce(owned(expression(right, locals), right), element, right)
@@ -32205,8 +32214,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const compound = update.operatorToken.kind === K.AsteriskAsteriskEqualsToken
         ? '**=' : assignment.get(update.operatorToken.kind);
-      if ((elementOf(type) === 'f64' || numericTyped(type)) && ts.isElementAccessExpression(left)
-          && compound && compound !== '=') {
+      if ((elementOf(type) === 'f64' || numericTyped(type) || elementOf(type) === 'text' && compound === '+=' && update.right)
+          && ts.isElementAccessExpression(left) && compound && compound !== '=') {
         return sharedElementCompound(left, receiver, type, compound, update.right, locals);
       }
       if (!dictOf(type) || update.operatorToken.kind !== K.EqualsToken) {
@@ -32234,6 +32243,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return undefined;
   }
 
+  // What a missing element is in a string.
+  const MISSING_TEXT = { kind: 'textliteral', units: Array.from('undefined', char => char.charCodeAt(0)) };
+
   // `xs[i] op= v` (or `xs[i]++`, with `right` the value 1) of a shared array or typed array: the
   // handle and index are evaluated once, then the element is read (NaN when missing), then the
   // right side, and the result is written back.
@@ -32248,10 +32260,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const target = { kind: 'field', object: { kind: 'variable', name: handleName }, field: 'items' };
     const access = { input: { kind: 'load', target }, index: { kind: 'variable', name: indexName } };
     const old = numericTyped(type) ? { kind: 'typedat', ...access, float: floatTyped(type) } : { kind: 'arrayat', ...access };
-    const read = { kind: 'bytefallback', left: old, right: { kind: 'nonfinite', value: 'nan' } };
+    const text = elementOf(type) === 'text';
+    const read = { kind: 'bytefallback', left: old, right: text ? MISSING_TEXT : { kind: 'nonfinite', value: 'nan' } };
     const right = rightNode.ir ? rightNode : expression(rightNode, locals);
-    if (right.type !== 'f64') fail(rightNode.ir ? left : rightNode, 'compound element assignment requires numbers');
-    const value = compound === '**='
+    if (right.type !== 'f64' && !text) fail(rightNode.ir ? left : rightNode, 'compound element assignment requires numbers');
+    const value = text ? { kind: 'textconcat', left: read, right: toText(right, rightNode) } : compound === '**='
       ? { kind: 'pow', left: read, right: right.ir }
       : { kind: 'binary', op: compound.slice(0, -1), left: read, right: right.ir };
     return [
