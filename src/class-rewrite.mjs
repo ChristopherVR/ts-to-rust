@@ -8,7 +8,7 @@
 import { resolve } from 'node:path';
 import ts from 'typescript';
 import { annotateLookalikes, lowerClassExpressions } from './class-expressions.mjs';
-import { setEvaluatedTexts } from './const-eval.mjs';
+import { evaluatedTextsOf, setEvaluatedTexts } from './const-eval.mjs';
 import { lowerDecorators, lowerLocalDecorators } from './decorators.mjs';
 import { lowerMixins } from './mixins.mjs';
 import { hasBuiltinSubclasses, lowerBuiltinSubclasses } from './builtin-subclasses.mjs';
@@ -938,12 +938,13 @@ function rebuild(program, host, edits, evaluationExtras, originals) {
   const rewrittenHost = Object.create(host);
   rewrittenHost.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
     const rewritten = texts.get(resolve(fileName));
-    if (!rewritten) return host.getSourceFile(fileName, languageVersion, onError, shouldCreate);
+    // (An earlier rewrite may have changed the file: the program has it, not the disk.)
+    if (!rewritten) return program.getSourceFile(fileName) ?? host.getSourceFile(fileName, languageVersion, onError, shouldCreate);
     rewritten.sourceFile ??= ts.createSourceFile(fileName, rewritten.text, languageVersion, true, ts.ScriptKind.TS);
     setRewrittenOrigin(rewritten.sourceFile, rewritten);
     return rewritten.sourceFile;
   };
-  rewrittenHost.readFile = fileName => texts.get(resolve(fileName))?.text ?? host.readFile(fileName);
+  rewrittenHost.readFile = fileName => texts.get(resolve(fileName))?.text ?? program.getSourceFile(fileName)?.text ?? host.readFile(fileName);
   // A rewrite may add a module (src/node-streams-shared.mjs).
   serveAddedModules(rewrittenHost, host, texts);
   const options = { ...program.getCompilerOptions(), noUnusedLocals: false, noUnusedParameters: false };
@@ -955,9 +956,9 @@ function rebuild(program, host, edits, evaluationExtras, originals) {
     if (added.length) carried.set(item.source.fileName, [...carried.get(item.source.fileName) ?? [], ...added]);
   }
   extrasCarried.set(rewritten, carried);
-  setEvaluatedTexts(rewritten, new Map([...texts.values()].filter(item => item.sourceFile)
+  setEvaluatedTexts(rewritten, new Map([...evaluatedTextsOf(program) ?? [], ...[...texts.values()].filter(item => item.sourceFile)
     .map(item => [item.sourceFile.fileName, (originals?.get(item.source.fileName) ?? item.source.text)
-      + '\n' + (carried.get(item.source.fileName) ?? []).join('\n')])));
+      + '\n' + (carried.get(item.source.fileName) ?? []).join('\n')])]));
   return { program: rewritten, host: rewrittenHost };
 }
 

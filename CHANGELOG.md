@@ -41,6 +41,8 @@ release workflow uses it as the GitHub release notes.
   too (`c ? null : xs[i]`, without `noUncheckedIndexedAccess`). A declared `T | null` that would take
   such a read is refused unless the read is proved to find a value.
 - `new Map(rows.map(row => [row.id, row]))` makes a `Map` of a wider value type than the rows have.
+- Programs with a class extending `Map` or `Set`, or another class the compiler rewrites, keep the
+  rewrites of their other modules (`const { raw } = String` was refused there).
 - `{ id }` of a `string | null | undefined` local a test has narrowed gives the property the value left.
 - Unions of object types whose objects change, are passed on as one member, or have fields no single
   record holds are compiled as objects, recursive unions included. Object types with a string index

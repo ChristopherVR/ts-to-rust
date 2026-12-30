@@ -365,3 +365,28 @@ export function main(): string {
 }
 `, []);
 });
+
+test('a rewritten class in one module keeps what other rewrites made of the others', async t => {
+  await matchesNode(t, [], `
+import { Counted } from './counted';
+import { pattern } from './words';
+export function main(): string {
+  const map = new Counted();
+  map.set('a', '1').set('b', '2');
+  return [map.size, map.changes, pattern.source, pattern.test('x-y')].join();
+}
+`, [], {
+    'counted.ts': `
+export class Counted extends Map<string, string> {
+  changes = 0;
+  override set(key: string, value: string): this { this.changes = (this.changes ?? 0) + 1; return super.set(key, value); }
+}
+`,
+    'words.ts': `
+const { raw } = String;
+const { PI, floor } = Math;
+const SIGN = raw\`[\\-\\u2212]\`;
+export const pattern = new RegExp(\`x\${SIGN}y|\${floor(PI)}\`, 'u');
+`,
+  });
+});
