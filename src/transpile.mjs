@@ -6963,7 +6963,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             continue;
           }
           if (isEncoder(declaration.initializer)) {
-            if (hasExport || exportedBinding === checker.getSymbolAtLocation(declaration.name)) {
+            // (An encoder has no state: a module importing it calls the same function.)
+            if (hasExport && root || exportedBinding === checker.getSymbolAtLocation(declaration.name)) {
               fail(declaration, 'TextEncoder objects must remain private');
             }
             encoders.add(checker.getSymbolAtLocation(declaration.name));
@@ -6971,13 +6972,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
           const decoder = isDecoder(declaration.initializer) && decoderConfig(declaration.initializer);
           if (decoder) {
-            if (hasExport || exportedBinding === checker.getSymbolAtLocation(declaration.name)) {
-              fail(declaration, 'TextDecoder objects must remain private');
-            }
             if (declaration.type && valueType(checker.getTypeFromTypeNode(declaration.type)) !== 'host<textdecoder>') {
               fail(declaration, 'a TextDecoder binding must have type TextDecoder or use the inferred type');
             }
-            if (!decoderNeedsValue(declaration)) {
+            // An exported decoder is one object its importers share.
+            if (!hasExport && !publicBinding && !decoderNeedsValue(declaration)) {
               declare(declaration.name, decoder, decoders);
               continue;
             }
@@ -7015,7 +7014,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           } else if (declaration.initializer && isRegexLiteral(stripAssertions(declaration.initializer))) {
             // A shared RegExp object, built when first used.
             Object.assign(binding, { data: true, type: 'regexp', irName: root ? name : joinName('__tsr_m' + index, name) });
-          } else if (declaration.initializer && isRegexConstructor(stripAssertions(declaration.initializer))) {
+          } else if (declaration.initializer && (isRegexConstructor(stripAssertions(declaration.initializer))
+              || isRegexChoice(declaration.initializer))) {
             // Resolve pattern fragments with the other scalar constants, after linking imports.
             binding.pattern = stripAssertions(declaration.initializer);
             binding.irName = root ? name : joinName('__tsr_m' + index, name);
@@ -7328,6 +7328,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return undefined;
   }
 
+  const entrySource = source;
   function checkedConstant(binding) {
     if (binding.type !== undefined) return binding;
     const owner = binding.declaration;
@@ -7430,11 +7431,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (!owner.initializer) fail(owner, 'const must have an initializer');
     if (binding.pattern) {
-      const [source, flags = ''] = binding.pattern.arguments.map(arg => {
-        const value = read(arg);
-        if (value.type !== 'text') fail(arg, 'module RegExp requires a constant string pattern and flags');
-        return textValue(value, arg);
-      });
+      let source, flags;
+      try {
+        if (!isRegexConstructor(binding.pattern)) fail(binding.pattern, 'a regular expression chosen while the module loads');
+        [source, flags = ''] = binding.pattern.arguments.map(arg => {
+          const value = read(arg);
+          if (value.type !== 'text') fail(arg, 'module RegExp requires a constant string pattern and flags');
+          return textValue(value, arg);
+        });
+      } catch (error) {
+        // The RegExp Node makes when the modules load (`new RegExp(WORD.source, 'u')`).
+        evaluateModules ??= createModuleEvaluator(program, checker, entrySource, new Set(modules.keys()));
+        const result = ts.isIdentifier(owner.name) ? evaluateModules(binding.module, owner.name.text) : { error: 'pattern' };
+        if (result.error || Object.prototype.toString.call(result.value) !== '[object RegExp]' || result.value.lastIndex !== 0) throw error;
+        ({ source, flags } = result.value);
+      }
       if (!validPattern(source, flags)) fail(binding.pattern, 'invalid module RegExp pattern or flags');
       modulePatterns.set(binding.pattern, [source, flags]);
       if (regexNeedsValue(owner)) Object.assign(binding, { data: true, type: 'regexp' });
@@ -11428,8 +11439,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const listed = intlStatic(node, locals);
       if (listed) return listed;
       if (ts.isPropertyAccessExpression(target) && !q(target) && target.name.text === 'encode'
-          && (isEncoder(target.expression) || ts.isIdentifier(stripParens(target.expression))
-            && encoders.has(checker.getSymbolAtLocation(stripParens(target.expression))))) {
+          && (isEncoder(target.expression) || encoders.has(encoderNamed(stripParens(target.expression))))) {
         if (node.arguments.length !== 1) fail(node, 'TextEncoder.encode takes one string');
         const input = expression(node.arguments[0], locals);
         if (input.type !== 'text') fail(node.arguments[0], 'TextEncoder.encode takes a string');
@@ -15125,6 +15135,48 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return leaf(node.whenTrue) && leaf(node.whenFalse);
   }
 
+  // Whether a choice compiles to its condition choosing between static programs: only `test` and
+  // `exec` are called on it (directly, or on the const `name` it initializes), its literals have no
+  // lastIndex, and its condition gives the same value wherever it is evaluated (comparisons of
+  // consts and parameters nothing assigns). Any other choice is a RegExp object.
+  const staticChoices = new Map();
+  function isStaticChoice(choice, name) {
+    if (staticChoices.has(choice)) return staticChoices.get(choice);
+    const called = use => {
+      while (ts.isParenthesizedExpression(use.parent) || ts.isNonNullExpression(use.parent)) use = use.parent;
+      const access = use.parent;
+      return ts.isPropertyAccessExpression(access) && access.expression === use && !q(access) && ['test', 'exec'].includes(access.name.text)
+        && ts.isCallExpression(access.parent) && access.parent.expression === access && access.parent.arguments.length === 1;
+    };
+    const leaves = node => {
+      node = stripAssertions(node);
+      if (ts.isConditionalExpression(node)) return fixed(node.condition) && leaves(node.whenTrue) && leaves(node.whenFalse);
+      return !/[gy]/u.test(regexFlags(node)) && Boolean(regexOf(node));
+    };
+    const fixed = node => {
+      if (ts.isIdentifier(node)) {
+        const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+        if (!declaration || !ts.isIdentifier(declaration.name ?? node)) return false;
+        if (ts.isParameter(declaration)) return !parameterAssigned(declaration.parent, checker.getSymbolAtLocation(node));
+        return ts.isVariableDeclaration(declaration) && Boolean(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const);
+      }
+      if (ts.isStringLiteral(node) || ts.isNumericLiteral(node)) return true;
+      if (ts.isParenthesizedExpression(node)) return fixed(node.expression);
+      if (ts.isPrefixUnaryExpression(node)) return node.operator === K.ExclamationToken && fixed(node.operand);
+      return ts.isBinaryExpression(node) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken,
+        K.AmpersandAmpersandToken, K.BarBarToken].includes(node.operatorToken.kind) && fixed(node.left) && fixed(node.right);
+    };
+    let uses;
+    if (name) {
+      indexIdentifiers();
+      const symbol = checker.getSymbolAtLocation(name);
+      uses = (identifiersByName.get(name.text) ?? []).filter(use => use !== name && checker.getSymbolAtLocation(use) === symbol);
+    } else uses = [choice];
+    const result = uses.every(called) && leaves(choice);
+    staticChoices.set(choice, result);
+    return result;
+  }
+
   function regexOf(node) {
     node = stripAssertions(node);
     // A choice, given directly or by a const local it initializes.
@@ -15133,11 +15185,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const branch = part => isRegexChoice(part) ? choiceOf(part, fresh) : { ...regexOf(stripAssertions(part)), fresh };
       return { choice: { condition: choice.condition, yes: branch(choice.whenTrue), no: branch(choice.whenFalse) } };
     };
-    if (isRegexChoice(node)) return choiceOf(node, true);
+    if (isRegexChoice(node)) return isStaticChoice(node) ? choiceOf(node, true) : undefined;
     if (ts.isIdentifier(node)) {
       const declaration = canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
       if (declaration && ts.isVariableDeclaration(declaration) && declaration.initializer
-          && ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const && isRegexChoice(declaration.initializer)) {
+          && ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const && isRegexChoice(declaration.initializer)
+          && ts.findAncestor(declaration, ts.isFunctionLike)
+          && isStaticChoice(stripAssertions(declaration.initializer), declaration.name)) {
         return choiceOf(declaration.initializer, false);
       }
     }
@@ -20921,39 +20975,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const call = (op, regex, input, args = []) => ({ kind: 'regexcall', op, regex: regex.id, input, args });
     const receiverRegex = regexOf(target.expression);
     if (receiverRegex?.choice && (name === 'test' || name === 'exec') && node.arguments.length === 1) {
-      // A choice among literals: its condition decides which program runs. The condition is
-      // evaluated again here, so it may only read bindings that cannot have changed (const
-      // locals, parameters nothing assigns) through operators without effects.
+      // A choice among literals: its condition decides which program runs, evaluated where the
+      // call stands (see isStaticChoice).
       const input = text(node.arguments[0]);
       const lower = regex => {
-        if (!regex.choice) {
-          stateful(regex, name);
-          if (name === 'exec' && (regex.program.global || regex.program.sticky)) fail(node, 'exec on a global or sticky regex literal is unsupported');
-          return call(name, regex, input);
-        }
-        const { condition } = regex.choice;
-        (function stable(part) {
-          if (ts.isIdentifier(part)) {
-            const local = locals.get(checker.getSymbolAtLocation(part));
-            if (!local || local.mutable || local.cell) fail(part, 'a regular expression chosen at run time must be chosen by const locals or unassigned parameters');
-          } else if (!(ts.isStringLiteral(part) || ts.isNumericLiteral(part) || ts.isParenthesizedExpression(part)
-              || ts.isBinaryExpression(part) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken,
-                K.AmpersandAmpersandToken, K.BarBarToken].includes(part.operatorToken.kind)
-              || ts.isPrefixUnaryExpression(part) && part.operator === K.ExclamationToken)) {
-            fail(part, 'a regular expression chosen at run time must be chosen by comparisons without effects');
-          }
-          if (ts.isBinaryExpression(part)) [part.left, part.right].forEach(stable);
-          else if (ts.isParenthesizedExpression(part) || ts.isPrefixUnaryExpression(part)) stable(part.expression ?? part.operand);
-        })(condition);
-        const test = expression(condition, locals);
-        if (test.type !== 'bool') fail(condition, 'expected a boolean condition');
+        if (!regex.choice) return call(name, regex, input);
+        const test = expression(regex.choice.condition, locals);
+        if (test.type !== 'bool') fail(regex.choice.condition, 'expected a boolean condition');
         return { kind: 'conditional', test: test.ir, yes: lower(regex.choice.yes), no: lower(regex.choice.no) };
       };
       // (The input is evaluated once: only one branch runs.)
       return name === 'test' ? { type: 'bool', ir: lower(receiverRegex) } : { type: optionalOf('match'), ir: lower(receiverRegex) };
-    }
-    if (receiverRegex?.choice || regexOf(node.arguments[0] ?? node)?.choice) {
-      fail(node, 'a regular expression chosen at run time is supported only as the receiver of test and exec');
     }
     if (receiverRegex && (name === 'test' || name === 'exec') && node.arguments.length === 1) {
       stateful(receiverRegex, name);
@@ -22116,7 +22148,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     // An object (a byte view, a collection or record a call made) is truthy once evaluated.
     if (value.type === 'bytes' || value.type === 'dataview' || isCollection(value.type) || recordOf(value.type)
-        || classOf(value.type) || handleOf(value.type) || funcOf(value.type)) {
+        || classOf(value.type) || handleOf(value.type) || funcOf(value.type) || value.type === 'regexp'
+        || /^host</u.test(value.type) || weakOf(value.type)) {
       return { type: 'bool', ir: constantAfter(TRUE, value.ir) };
     }
     fail(node, 'condition requires a boolean, number, bigint or string, got ' + value.type);
@@ -22139,6 +22172,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     node = node && stripParens(node);
     return Boolean(node) && ts.isNewExpression(node) && ts.isIdentifier(node.expression)
       && node.expression.text === 'TextEncoder' && builtin(node.expression) && !(node.arguments ?? []).length;
+  }
+
+  // The symbol of a constant a name, or a member of a module namespace, stands for.
+  function encoderNamed(node) {
+    const name = ts.isIdentifier(node) ? node : ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) ? node.name : undefined;
+    return name && canonical(checker.getSymbolAtLocation(name));
   }
 
   // `new Uint8Array(length | array | typedArray)`, and likewise Uint32Array and Int32Array.
@@ -23964,7 +24003,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           { kind: 'let', name: local.name, type: declared, mutable, value: coerce(owned(read, stored.right), declared, decl) }];
       }
       if (!mutable && ts.isIdentifier(decl.name) && (isRegexLiteral(stripAssertions(decl.initializer))
-          && !regexNeedsValue(decl) || isRegexChoice(decl.initializer))) {
+          && !regexNeedsValue(decl)
+          || isRegexChoice(decl.initializer) && isStaticChoice(stripAssertions(decl.initializer), decl.name))) {
         return [];
       }
       const initializer = stripParens(decl.initializer);

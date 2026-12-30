@@ -160,7 +160,7 @@ test('unsupported decoder behavior fails without replacing valid native source',
     ['unknown label', '', "new TextDecoder('utf-7').decode(bytes)", /"utf-7" encoding is not supported/u],
     ['options object', 'const options = { fatal: true };', "new TextDecoder('utf-8', options).decode(bytes)", /options must be an object literal/u],
     ['shadow constructor', 'declare class TextDecoder { decode(bytes: Uint8Array): string; }', 'new TextDecoder().decode(bytes)', /unsupported class modifier: declare/u],
-    ['exported decoder', 'export const decoder = new TextDecoder();', 'decoder.decode(bytes)', /must remain private/u],
+    ['exported encoder', 'export const encoder = new TextEncoder();', 'String(encoder.encode("a").length + bytes.length)', /TextEncoder objects must remain private/u],
   ]) await t.test(label, child => {
     const { root, write, compile } = workspace(child);
     const body = 'return ' + expression + ';';
@@ -343,4 +343,22 @@ export function finish(): string {
   return out.join('/');
 }
 `, ['chunks', 'begin', 'finish']);
+});
+
+test('TextDecoder and TextEncoder constants exported between modules match JavaScript', async t => {
+  await compareStrings(t, `import { utf8, enc, loose, renamed } from './coders';
+import * as all from './coders';
+export { utf8 as again } from './coders';
+export const own = new TextDecoder('utf-16le');
+function g(d: TextDecoder): string { return d.decode(new Uint8Array([65, 0])); }
+function bad(): string { try { return utf8.decode(new Uint8Array([0xff])); } catch (e) { return e instanceof TypeError ? 'TE' : 'other'; } }
+export function f(): string {
+  const parts = loose.decode(new Uint8Array([0xe2, 0x82]), { stream: true }) + loose.decode(new Uint8Array([0xac]), { stream: true }) + loose.decode();
+  return [utf8.decode(enc.encode('héé')), bad(), g(utf8).length, g(own), renamed === utf8, renamed.fatal, own.encoding, parts, all.utf8.decode(all.enc.encode('x')), loose.decode(new Uint8Array([0xff, 66])), utf8 ? 't' : 'f'].join('|');
+}
+`, ['f'], { 'coders.ts': `export const utf8 = new TextDecoder('utf-8', { fatal: true });
+export const enc = new TextEncoder();
+export { utf8 as renamed };
+export const loose = new TextDecoder();
+` });
 });

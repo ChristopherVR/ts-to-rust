@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import { availableLocales } from '../src/intl-locales.mjs';
 import { compareStrings, rejects } from './support/compare.mjs';
+import { matchesNode } from './support/host.mjs';
 
 // Non-ASCII characters as \u escapes, so both sides print them alike.
 const ASCII = `/// <reference lib="es2023.intl" />
@@ -235,4 +236,30 @@ export function segments(): string {
       Array.from(new Intl.Segmenter(locale, { granularity }).segment(text), part => ascii(part.segment)).join('/')).join(';')).join('|');
 }
 `, ['compared', 'options', 'defaults', 'invalid', 'segments']);
+});
+
+// The objects of host APIs as conditions, and a cache of formatters by time zone.
+test('Intl objects are truthy as conditions', async t => {
+  await matchesNode(t, `const formatters = new Map<string, Intl.DateTimeFormat>();
+let made = 0;
+function formatter(zone: string): Intl.DateTimeFormat {
+  let f = formatters.get(zone);
+  if (!f) {
+    made++;
+    f = new Intl.DateTimeFormat('en-US', { timeZone: zone, hour: 'numeric', hourCycle: 'h23' });
+    formatters.set(zone, f);
+  }
+  return f;
+}
+function valid(zone: string): boolean {
+  try { return Boolean(formatter(zone)); } catch { return false; }
+}
+class Key { id = 1; }
+export function f(): string {
+  const count = (): RegExp => { made += 10; return /a/; };
+  const seen = [valid('UTC'), valid('Mars/Base'), valid('UTC'), !formatter('Asia/Tokyo'), made];
+  if (count()) seen.push(made);
+  return seen.join() + (new WeakMap<Key, string>() ? 'w' : '') + formatter('Asia/Tokyo').format(new Date(0));
+}
+`);
 });

@@ -227,3 +227,48 @@ export function xs(): string { return encode('a\u0001_x0041_\r', true) + '|' + e
 test('a RegExp chosen at run time with a module function replacement matches JavaScript', async t => {
   await compareStrings(t, CHOSEN, ['xs']);
 });
+
+// `c ? /a/g : /b/` as a RegExp object: passed to string methods, with a lastIndex an `exec` loop
+// reads and sets, and chosen by a condition that has effects or changes later.
+const CHOICES = String.raw`
+export const seg = (path: string, p: string): string[] => path.split(p === 'win32' ? /[\\/]/ : /\//);
+const MODE = [1].length === 1; const M = MODE ? /q/g : /r/;
+function pick(c: boolean): RegExp { return c ? /b+/g : /a/; }
+export function f(): string {
+  const s = 'a/b\\c/bb'; let n = 0; const c = (): boolean => { n++; return n % 2 === 0; };
+  const m = s.match(c() ? /[ab]/g : /(c)/); const m2 = s.match(c() ? /[ab]/g : /(c)/);
+  const show = (x: RegExpMatchArray | null): string => x ? x.length + (x[0] ?? '') + (x.index ?? 'u') : 'n';
+  const all = [...s.matchAll(c() ? /b/g : /a|b/g)].map(x => x.index + x[0]).join('+');
+  let flip = true; const late = flip ? /a/ : /b/; flip = false;
+  const t = (c() ? /B/i : /z/).test(s); const e = (c() ? /B/ : /B/gi).exec(s);
+  const g = n > 2 ? /b/g : /c/g; const seen: number[] = []; while (g.exec(s)) seen.push(g.lastIndex);
+  return [seg(s, 'win32').join('|'), seg(s, 'x').join('|'), s.replace(c() ? /a/ : /b/, 'Z'), s.replace(c() ? /a/ : /b/g, x => x + '!'), show(m), show(m2),
+    'aXbX'.replaceAll(c() ? /X/g : /b/g, 'm'), s.search(c() ? /b/ : /c/), n, all, late.test('a'), t, e?.index, seen.join('.'),
+    M.test('q'), M.lastIndex, M.test('q'), pick(true).source, s.replace(pick(false), '-'), late.source].join(' ');
+}
+function qualifiers(k: string): string { const t = k === 'P' ? /"|\bPages\b/gi : /"|\bMasters\b/gi; const out: string[] = []; const s = 'a "q" pages x Masters PAGES';
+ for (let m = t.exec(s); m; m = t.exec(s)) { if (m[0] === '"') { const e = s.indexOf('"', t.lastIndex); if (e === -1) break; t.lastIndex = e + 1; continue; } out.push(m[0] + m.index + ':' + t.lastIndex); } return out.join(); }
+export function g(): string { return qualifiers('P') + ';' + qualifiers('M'); }
+const G = /b/g; export function h(): string { const out: string[] = []; for (let i = 0; i < 4; i++) { const m = G.exec('abab'); out.push(m ? String(m.index) + G.lastIndex : 'n' + G.lastIndex); } G.lastIndex = 2; out.push(String(G.test('abab')), String(G.lastIndex)); return out.join(); }
+export function spread(): string { const g: RegExp = new RegExp('b|c', 'g'); const s = 'abcb'; const o: string[] = []; for (const m of s.matchAll(g)) o.push(m[0] + m.index); return o.join() + [...s.matchAll(g)].length + Array.from(s.matchAll(g), m => m[0]).join(''); }
+`;
+
+test('a RegExp chosen among literals works wherever a RegExp does', async t => {
+  await compareStrings(t, CHOICES, ['f', 'g', 'h', 'spread']);
+});
+
+// Module constants made from the source or flags of others, or by an expression of constants.
+const MADE = String.raw`
+const RTL = /([\u0590-\u060b]+)/u;
+const ANY = new RegExp(RTL.source, 'u');
+const J = new RegExp('^' + RTL.source + '|x$', 'i');
+const W = new RegExp([RTL.source, 'x'].join('|'), RTL.flags + 'gy');
+export const X = new RegExp(RTL);
+export function f(): string {
+  return [ANY.test('\u0591'), ANY.test('a'), J.test('X'), W.flags, W.exec('x')?.index, W.lastIndex, X.source.length, X.flags].join(' ');
+}
+`;
+
+test('module RegExp constants made from other constants match JavaScript', async t => {
+  await compareStrings(t, MADE, ['f']);
+});

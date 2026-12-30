@@ -222,14 +222,14 @@ In a program with a `try` statement or async code, `DataView` range errors are c
 
 ### `TextEncoder`
 
-`new TextEncoder().encode(text)` (inline or through a `TextEncoder` constant) returns UTF-8 bytes with lone surrogates replaced by U+FFFD.
+`new TextEncoder().encode(text)` (inline or through a `TextEncoder` constant, also one imported from another module) returns UTF-8 bytes with lone surrogates replaced by U+FFFD.
 
 ### `TextDecoder`
 
 One-shot built-in `TextDecoder.decode(bytes)` supports replacement and fatal UTF-8, UTF-16LE and UTF-16BE with literal constructor options and optional BOM preservation. Every other WHATWG label, the single-byte legacy encodings (`windows-1252`, `latin1`, `iso-8859-2`, ...), labels computed at run time and decoders stored as values come from the [host platform layer](host-apis.md#textdecoder).
 
 - Its input is a `Uint8Array` parameter, window or owned value (such as `Uint8Array.from(...)`).
-- Construct the decoder inline or bind it at module scope with a private `const`, optionally annotated as `TextDecoder`. Literal labels and options can use `as const`. An explicit `undefined` label selects UTF-8, as in `const decoder: TextDecoder = new TextDecoder(undefined, { fatal: true })`.
+- Construct the decoder inline or bind it at module scope with a `const`, optionally annotated as `TextDecoder`. An exported one is a single object its importers share, a value of the [host decoder](host-apis.md#textdecoder); an entry module cannot export a `TextEncoder`. Literal labels and options can use `as const`. An explicit `undefined` label selects UTF-8, as in `const decoder: TextDecoder = new TextDecoder(undefined, { fatal: true })`.
 - A function that can throw from fatal decoding, directly or through a checked call, returns Rust `Result<T, TextDecodeError>` unless the module also needs the shared `ReadError` for `DataView`. Other signatures remain infallible.
 - In a module that throws its own errors, the error is the shared `Error` (a `TypeError`); with a `try` statement in the module, its message names the encoding as in JavaScript, and fatal decoding errors are catchable.
 - For incremental decoding, pass `{ stream: true }` with each chunk and finish with `decode()` or a final `decode(bytes)`. The [host decoder](host-apis.md#textdecoder) retains incomplete sequences and BOM state between calls.
