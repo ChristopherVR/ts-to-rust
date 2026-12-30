@@ -31650,6 +31650,53 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return sharedCollectionAt(receiver);
   }
 
+  // `delete o.f;` and `delete o[key];` (a key typed as a union of field names) of an optional
+  // property of an object whose fields change: the property is missing until it is written
+  // again, which adds it last (see `presenceBit`; the flags are known once lowering ends).
+  const deletions = [];
+  function recordDeletion(node, target, locals) {
+    const checked = checker.getNonNullableType(typeAt(target.expression));
+    const name = sharedRecordOf(safeValueType(checked));
+    if (!name) return undefined;
+    const keys = ts.isPropertyAccessExpression(target) ? [target.name.text] : fieldKeys(target);
+    if (!keys) return undefined;
+    const object = definedReceiver(expression(target.expression, locals), target.expression);
+    if (definedOf(object.type)) fail(target.expression, 'changing a field of an object that may be missing is unsupported here; test it first');
+    if (sharedRecordOf(object.type) !== name) fail(node, 'delete of a property of this object is unsupported');
+    const statements = [];
+    const bind = (value, type) => {
+      const local = '__tsr_deleted' + chainCount++;
+      statements.push({ kind: 'let', name: local, type, mutable: false, value });
+      return { kind: 'variable', name: local };
+    };
+    const input = bind(object.ir, object.type);
+    const claimed = ts.isElementAccessExpression(target) && !keys.some(key => symbolNames.has(key)) && mayBeOtherKey(target, {});
+    let key;
+    if (keys.length > 1 || claimed || ts.isElementAccessExpression(target) && !isPure(target.argumentExpression)) {
+      const value = expression(target.argumentExpression, locals);
+      if (!['text', 'symbol'].includes(value.type)) fail(target.argumentExpression, 'a record key must be a string or symbol');
+      key = bind(value.ir, value.type);
+    }
+    const members = sharedRecords.get(name).members;
+    const remove = key => {
+      const member = members.get(key);
+      const field = recordFields(`record<${name}>`).find(field => field.name === key);
+      const property = recordProperty(checked, key);
+      if (!member || !field || !mayBeUndefined(field.type) || !property || !(property.flags & ts.SymbolFlags.Optional)) {
+        fail(node, `delete of the property ${key}, which its type does not declare optional, is unsupported`);
+      }
+      notePresence(presenceKey(`record<${name}>`, key), { facts: ['missing'], edges: [] });
+      const yes = [{ kind: 'store', target: { kind: 'field', object: input, field: member.ir },
+        value: coerce({ type: 'undefined', ir: null }, field.type, node) }];
+      deletions.push({ name, field: key, input, yes });
+      return { kind: 'if', test: ownField(`record<${name}>`, field, input), yes };
+    };
+    if (keys.length === 1 && !claimed) return [...statements, remove(keys[0])];
+    return [...statements, ...keys.reduceRight((rest, name) => [{ kind: 'if',
+      test: { kind: 'binary', op: '===', left: key, right: recordKeyIr(name, locals) }, yes: [remove(name)],
+      ...(rest.length ? { no: rest } : {}) }], claimed ? [{ kind: 'expr', value: unknownKey('bool') }] : [])];
+  }
+
   // `delete d[k];` of a dictionary (a local or a field) or of an index of an array-like
   // object: the key is removed, so a later write adds it at the end of the property order.
   // (Deleting an own data property of a plain object always succeeds.)
@@ -31657,6 +31704,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const dynamicDelete = dynamic.deletion(node, locals);
     if (dynamicDelete) return dynamicDelete;
     const target = stripParens(node.expression);
+    const removed = (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) && !q(target)
+      && recordDeletion(node, target, locals);
+    if (removed) return removed;
     if (!ts.isElementAccessExpression(target) || q(target)) fail(node, 'delete is supported on dictionary keys and array-like indexes');
     const receiver = stripParens(target.expression);
     const receiverType = unshared(valueType(typeAt(receiver)));
@@ -34514,6 +34564,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   decideBoxedFields();
   decideInspectFields();
   finalizePresence();
+  for (const { name, field, input, yes } of deletions) {
+    const flag = ownBits.get(name + '.' + field);
+    if (flag) yes.push({ kind: 'store', target: { kind: 'field', object: input, field: flag.bit }, value: absentRank });
+  }
   for (const record of boundaryRecords) {
     for (const field of record.fields) {
       const flag = ownBits.get(record.name + '.' + field.name);
