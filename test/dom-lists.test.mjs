@@ -165,3 +165,24 @@ export function walks(): string {
 }
 `, FLAGS);
 });
+
+// xmldom's `documentElement` is `null` once the root is removed, which lib.dom does not say. A place
+// that takes `null` gets it, in a try block too.
+test('a missing value goes where the program accepts one', async t => {
+  await matchesNode(t, XMLDOM, `${PARSE}
+const nameOf = (element: Element | null): string => element ? element.nodeName : 'nothing';
+function root(text: string, remove: boolean): string {
+  try {
+    const doc = parse(text);
+    if (remove) doc.removeChild(doc.firstChild as ChildNode);
+    const found: Element | null = doc.documentElement;
+    return nameOf(doc.documentElement) + (found ? found.nodeName : ' none');
+  } catch (error) {
+    return error instanceof Error ? error.name : 'other';
+  }
+}
+export function roots(): string {
+  return [root('<a/>', false), root('<a/>', true), root('<a>', false)].join('|');
+}
+`, FLAGS);
+});

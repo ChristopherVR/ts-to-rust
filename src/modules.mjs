@@ -355,6 +355,9 @@ function matchesAlias(path, pattern) {
     && path.length >= pattern.length - 1;
 }
 
+// Checker -> source file -> the imported bindings it uses as values (see `valueReferences`).
+const referencesOf = new WeakMap();
+
 export function discoverModules(source, program, project, allowPackages, fail, compilePackages = [], units, interop, isHostModule) {
   const checker = units ? units.checker : program.getTypeChecker();
   const { paths } = program.getCompilerOptions();
@@ -1277,9 +1280,14 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     return Boolean(target && target.flags & ts.SymbolFlags.Value);
   }
 
-  // The imported bindings a module uses as values (outside types and its own imports).
+  // The imported bindings a module uses as values (outside types and its own imports): the same
+  // for each of its imports, and each time the program is lowered again.
   function valueReferences(module) {
+    if (!referencesOf.has(checker)) referencesOf.set(checker, new Map());
+    const known = referencesOf.get(checker);
+    if (known.has(module)) return known.get(module);
     const used = new Set();
+    known.set(module, used);
     (function scan(node) {
       if (ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node) || ts.isTypeNode(node)
           || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return;

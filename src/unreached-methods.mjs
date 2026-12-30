@@ -6,6 +6,10 @@
 // class neither extends `C` nor is extended by it. (The compiler takes no cast that would give such
 // an `x` an object of `C`.) Those branches are emptied with the members they mention.
 //
+// The methods of a class no code makes an object of (it is only named by `instanceof` tests, in
+// types and as the base of other such classes) never run either, whatever calls name them: they
+// keep their signatures, with a body that throws.
+//
 // The compiler edits the sources, builds the program again from the edited text (TypeScript
 // checks it) and compiles that program; diagnostics point at the source as written.
 import ts from 'typescript';
@@ -39,8 +43,15 @@ export function withoutUnreachedMethods(error, program, entry, host, errorsOf) {
   const mentions = new Map();
   const members = [];
   const branches = [];
+  const visible = exportedClasses(program, checker, program.getSourceFile(entry.fileName));
+  const made = madeClasses(modules, checker, visible);
+  const bodies = [];
   for (const module of modules) {
     (function visit(node, around) {
+      if (made && member(node) && node.body && !isStatic(node) && ts.isClassDeclaration(node.parent) && !made.has(node.parent)) {
+        bodies.push(node);
+        return;
+      }
       if (member(node)) {
         members.push(node);
         around = [...around, node];
@@ -57,9 +68,8 @@ export function withoutUnreachedMethods(error, program, entry, host, errorsOf) {
       ts.forEachChild(node, child => visit(child, around));
     })(module, []);
   }
-  const refused = members.filter(refusedIn);
+  const refused = [...members, ...bodies].filter(refusedIn);
   if (!refused.length) return undefined;
-  const visible = exportedClasses(program, checker, program.getSourceFile(entry.fileName));
   const dropped = new Set();
   for (let changed = true; changed;) {
     changed = false;
@@ -70,7 +80,7 @@ export function withoutUnreachedMethods(error, program, entry, host, errorsOf) {
       changed = true;
     }
   }
-  if (!refused.some(item => dropped.has(item))) return undefined;
+  if (!refused.some(item => dropped.has(item) || bodies.includes(item))) return undefined;
   const edits = new Map();
   for (const item of [...dropped, ...branches]) {
     if (ts.findAncestor(item.parent, outer => dropped.has(outer))) continue;
@@ -78,10 +88,59 @@ export function withoutUnreachedMethods(error, program, entry, host, errorsOf) {
     if (!edits.has(source)) edits.set(source, []);
     edits.get(source).push({ start: item.getStart(source), end: item.end, text: dropped.has(item) ? '' : '{}' });
   }
+  for (const { body } of bodies) {
+    const source = body.getSourceFile();
+    if (!edits.has(source)) edits.set(source, []);
+    edits.get(source).push({ start: body.getStart(source), end: body.end, text: "{ throw new Error('no object has this method'); }" });
+  }
   const evaluated = new Map(evaluatedTextsOf(program) ?? []);
   for (const source of edits.keys()) if (!evaluated.has(source.fileName)) evaluated.set(source.fileName, source.text);
   const next = rebuild(program, host, edits, evaluated);
   return errorsOf(next).length ? undefined : next;
+}
+
+const isStatic = node => Boolean(ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Static);
+
+// The class declarations code may make an object of: those named as a value other than in an
+// `instanceof` test or as a base class, their bases, and those a caller sees. Undefined where a
+// module may be used as an object, whose members nothing names.
+function madeClasses(modules, checker, visible) {
+  const made = new Set();
+  const make = node => {
+    for (let at = node; at && !made.has(at);) {
+      made.add(at);
+      const base = at.heritageClauses?.find(clause => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
+      at = base && classOf(base);
+    }
+  };
+  const resolved = node => {
+    const symbol = ts.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+    return symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+  };
+  const classOf = node => resolved(node)?.declarations?.find(ts.isClassDeclaration);
+  visible.forEach(make);
+  let followed = true;
+  for (const module of modules) {
+    (function visit(node) {
+      if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node) || ts.isImportDeclaration(node) || ts.isExportDeclaration(node)
+          || ts.isInterfaceDeclaration(node)) return;
+      if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) followed = false;
+      if (ts.isIdentifier(node)) {
+        const { parent } = node;
+        const symbol = resolved(node);
+        if (symbol?.flags & ts.SymbolFlags.ValueModule && !(ts.isPropertyAccessExpression(parent) && parent.expression === node)) followed = false;
+        const declaration = symbol?.declarations?.find(ts.isClassDeclaration);
+        const named = declaration && (parent === declaration
+          || ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword && parent.right === node
+          || ts.isExpressionWithTypeArguments(parent) && ts.isClassDeclaration(parent.parent.parent));
+        if (declaration && !named) make(declaration);
+      }
+      // (A class without a name, or given as a value, is made through what holds it.)
+      if (ts.isClassExpression(node) || ts.isClassDeclaration(node) && !node.name) make(node);
+      ts.forEachChild(node, visit);
+    })(module);
+  }
+  return followed ? made : undefined;
 }
 
 // Whether a condition is false for every value: `x instanceof C` of unrelated classes.

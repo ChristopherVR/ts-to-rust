@@ -115,6 +115,8 @@ Fails at conversion: `pop`, `shift`, `splice`, `sort`, `reverse`, `fill`, `copyW
 
 A `for…in` loop over a dictionary field such as `this.entries` snapshots the keys, then checks each key before entering the body. Deleting an unvisited entry skips it. New keys are not added to the current iteration. The field must remain bound to the same dictionary.
 
+`delete dictionary.key` is `delete dictionary['key']`.
+
 For a dictionary or `Map` storing `T | null`, a missing key reads as `undefined`. A key set to `null` still exists and reads as `null`. Strict comparisons and string conversion distinguish these cases.
 
 `Record<string, T>` dictionaries keep JavaScript property order (array-index keys ascending, then insertion order). Array-index keys (`"0"` to `"4294967294"`) are kept apart, ordered by number, so writing or reading one by a number (`list[i] = node`) formats no string.

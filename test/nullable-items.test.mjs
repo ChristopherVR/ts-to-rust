@@ -219,3 +219,72 @@ test('a method a caller can reach still fails with its reason', t => {
     assert.match(result.stderr, /a cast through unknown to another type is unsupported|computed|key/u);
   }
 });
+
+// A shared array given where a read-only array of a wider type is expected is copied only where
+// no code could tell the copy from the array.
+test('shared arrays read as arrays of a wider type match Node.js', async t => {
+  await matchesNode(t, [], `
+class Item { readonly kids: (Item | string)[] = []; constructor(readonly name: string) {} }
+function collect(nodes: readonly (Item | string)[], out: Item[] = []): Item[] {
+  for (const node of nodes) { if (typeof node === 'string') continue; out.push(node); collect(node.kids, out); }
+  return out;
+}
+class Doc { readonly nodes: readonly Item[]; constructor(readonly root: Item) { this.nodes = [root]; }
+  all(): Item[] { return collect(this.nodes); } }
+const size = (list: readonly (number | undefined)[]): number => list.filter(item => item !== undefined).length;
+export function main(): string {
+  const root = new Item('a'); root.kids.push('t', new Item('b')); 
+  const kids = root.kids; kids.push(new Item('c'));
+  const doc = new Doc(root); const seen = doc.all(); const same = seen; same.push(root);
+  const numbers = [1, 2, 3]; const total = size(numbers);
+  return doc.all().map(item => item.name).join() + root.kids.length + seen.length + total + numbers.join();
+}
+`, []);
+});
+
+test('an array changed while it is read as a wider type is refused', t => {
+  const { write, compile } = workspace(t, []);
+  write('entry.ts', `
+const numbers: number[] = [1];
+function grow(list: readonly (number | string)[]): number { numbers.push(2); return list.length; }
+export function main(): number { return grow(numbers); }
+`);
+  const result = compile();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /expected array<union<f64;text>>/u);
+});
+
+test('own keys of shared dictionaries and arrays match Node.js', async t => {
+  await matchesNode(t, [], `
+interface Holder { table: Record<string, number>; list: number[] }
+export function main(): string {
+  const holder: Holder = { table: { a: 1 }, list: [5] };
+  const table = holder.table;
+  const list = holder.list;
+  table.b = 2;
+  list.push(6);
+  const has = (key: string): boolean => Object.prototype.hasOwnProperty.call(holder.table, key);
+  const at = (index: number): boolean => Object.prototype.hasOwnProperty.call(holder.list, index);
+  delete holder.table.a;
+  return [has('a'), has('b'), has('toString'), at(1), at(2), at(0.5), table === holder.table, list === holder.list].join();
+}
+`, []);
+});
+
+test('methods of a class nothing makes an object of never run', async t => {
+  const source = made => `
+class Base { size = 1; twice(): number { return this.size * 2; } }
+class Real extends Base { extra = 3; }
+class Unmade extends Base { other(): Date { return this as unknown as Date; } more(): number { return this.other().getTime(); } }
+const read = (value: Base): number => value instanceof Unmade ? value.more() : value.twice();
+export function main(): string { return [read(new Base()), read(new Real())${made}].join(); }
+`;
+  await matchesNode(t, [], source(''), []);
+  for (const made of [', read(new Unmade())', ', read(new (class extends Unmade {})())', ', [Unmade].length']) {
+    const { write, compile } = workspace(t, []);
+    write('entry.ts', source(made));
+    const result = compile();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /a cast through unknown to another type is unsupported|unsupported/u);
+  }
+});

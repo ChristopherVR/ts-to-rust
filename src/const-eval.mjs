@@ -373,7 +373,18 @@ export function evaluatedTextsOf(program) {
 }
 
 // The JavaScript TypeScript emits for a module, as the compile-time context runs it.
+// (A program is lowered several times, each time from the same texts.)
+const transpiled = new Map();
 export function transpileForEvaluation(text, fileName, options = {}) {
+  const key = [fileName, Boolean(options.experimentalDecorators), JSON.stringify(options.mainModule), text].join('\0');
+  if (!transpiled.has(key)) {
+    if (transpiled.size >= 2048) transpiled.clear();
+    transpiled.set(key, transpileText(text, fileName, options));
+  }
+  return transpiled.get(key);
+}
+
+function transpileText(text, fileName, options) {
   const output = ts.transpileModule(text, {
     fileName,
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: false,

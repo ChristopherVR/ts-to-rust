@@ -16,6 +16,7 @@
 //   type P = Record<string, X | Y> & { a?: X }  type P = Record<string, X | Y>, reading `p.a as X`
 //   const { a, ...rest } = dictionary;    const d = dictionary, a = d['a'], rest = { ...d }; delete rest['a'];
 //   list.forEach((x, i) => (out[i] = x))  list.forEach((x, i) => { out[i] = x; })
+//   delete dictionary.key                 delete dictionary['key']
 //
 // The program written must check as TypeScript; a form that does not is left as it was.
 import ts from 'typescript';
@@ -37,7 +38,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks];
+const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes];
 
 export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
@@ -487,6 +488,16 @@ function statementCallbacks(node, list, { checker, isLibrary }) {
   if (!declarations?.length || !declarations.every(declaration => isLibrary(declaration.getSourceFile()))) return;
   list.push({ start: node.body.getStart(), end: node.body.end, parts: [{ text: '{ ' },
     { text: body.getText(), origin: body.getStart(), verbatim: true }, { text: '; }' }] });
+}
+
+// A dictionary's key deleted by its name.
+function dottedDeletes(node, list, { checker }) {
+  if (!ts.isDeleteExpression(node)) return;
+  const target = bare(node.expression);
+  if (!ts.isPropertyAccessExpression(target) || target.questionDotToken || !ts.isIdentifier(target.name)) return;
+  const type = checker.getTypeAtLocation(target.expression);
+  if (type.isUnion() || !checker.getIndexInfoOfType(type, ts.IndexKind.String) || checker.getPropertyOfType(type, target.name.text)) return;
+  list.push({ start: target.expression.end, end: target.name.end, text: `[${JSON.stringify(target.name.text)}]` });
 }
 
 // A dictionary's other entries: a copy of it without the keys the pattern names,

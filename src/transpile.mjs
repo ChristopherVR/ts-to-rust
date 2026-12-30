@@ -822,7 +822,16 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     // Refused for a method nothing calls: converted without such methods, and refused for what it
     // is refused for then (src/unreached-methods.mjs).
     const reached = withoutUnreachedMethods(error, program, source, host, errorsOf);
-    if (reached) return convert(reached.getSourceFile(input), reached);
+    if (reached) {
+      unproven = false;
+      try {
+        return convert(reached.getSourceFile(input), reached);
+      } catch (failure) {
+        error = failure;
+      }
+      program = reached;
+      source = program.getSourceFile(input);
+    }
     // Locals that closures mention before they have a value (src/late-forms.mjs).
     const late = rewriteLateLocals(program, source, host, errorsOf);
     if (late) {
@@ -1555,6 +1564,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const conditionalTypes = new Map();
   const emptyType = type => (type.isUnion() ? type.types : [type])
     .every(part => part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined));
+  // The member an access names where a union's or a wider type's is meant, and its object (see `unionDispatch`).
+  let forcedMember;
+  let forcedObject;
   let chainCount = 0;
   // The program's collators and segmenters (native/src/host/icu.rs): their specs, and the data
   // payloads they load by their index in native/src/host/icu_data.bin, in the order of first use.
@@ -4350,12 +4362,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // An array of `T` where an array of optional `T` (or a wider record) is expected (`readonly
   // (string | undefined)[]` given a `string[]`): a converted copy, exact only when nothing else
-  // holds the array (a literal, map or call result), or when it is module data (which never
-  // changes) given as the default of a parameter (which the function cannot change).
+  // holds the array (a literal, map or call result), when it is module data (which never
+  // changes) given as the default of a parameter (which the function cannot change), or when no
+  // code changes or compares the array while both are in use (src/aliases.mjs `copyExact`).
   function widenedArray(value, target, node) {
     const sharedInput = sharedCollectionOf(value.type);
+    const sharedTarget = sharedCollectionOf(target);
     const element = elementOf(sharedInput ? sharedInput.sharedCollection : value.type);
-    const wanted = elementOf(target);
+    const wanted = elementOf(sharedTarget ? sharedTarget.sharedCollection : target);
+    // (Nothing changes the array while the copy is made: it needs no check for that.)
+    const itemsOf = ({ ir }) => sharedInput ? { kind: 'load', target: { kind: 'field', object: ir, field: sharedInput.items.ir } } : ir;
+    const held = ir => sharedTarget ? { kind: 'objnew', class: sharedTarget.name, fields: [ir] } : ir;
     const optionalElement = Boolean(element && wanted && definedOf(wanted) === element);
     const widerRecord = Boolean(element && wanted && canWidenRecord(element, wanted));
     // (`number[]` given as `(number | string)[]`.)
@@ -4363,12 +4380,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const widerUnion = Boolean(union && !nullishOf(element) && !definedOf(element) && (unionOf(element) ?? [element]).every(member => union.members.includes(member)));
     if (!optionalElement && !widerRecord && !widerUnion || tupleOf(value.type) || !node) return undefined;
     const bare = stripAssertions(node);
+    // (Items that are numbers, strings, booleans or objects: copying one copies nothing JavaScript shares.)
+    const exact = () => (unionOf(element) ?? [element]).every(member => ['f64', 'text', 'bool', 'bigint'].includes(member)
+        || Boolean(classOf(member)) && !sharedCollectionOf(member))
+      && ts.isExpression(bare) && aliasesOf().copyExact(bare);
     if (widerUnion && !optionalElement && !widerRecord) {
-      if (sharedInput || !(ts.isArrayLiteralExpression(bare)
-          || value.ir?.kind === 'arraycallback' && ['map', 'filter', 'flatmap'].includes(value.ir.op))) return undefined;
+      const made = ts.isArrayLiteralExpression(bare)
+        || value.ir?.kind === 'arraycallback' && ['map', 'filter', 'flatmap'].includes(value.ir.op);
+      const known = (sharedInput || !made) && exact();
+      if ((sharedInput || !made) && !known) return undefined;
       const item = '__tsr_widened' + chainCount++;
-      return { kind: 'arraycallback', op: 'map', input: value.ir, callback: { type: wanted, element: item,
-        body: [{ kind: 'return', value: coerce({ type: element, ir: { kind: 'variable', name: item } }, wanted) }] } };
+      return held({ kind: 'arraycallback', op: 'map', input: known ? itemsOf(value) : value.ir, callback: { type: wanted, element: item,
+        body: [{ kind: 'return', value: coerce({ type: element, ir: { kind: 'variable', name: item } }, wanted) }] } });
     }
     const fresh = ts.isArrayLiteralExpression(bare)
       || value.ir?.kind === 'arraycallback' && value.ir.op === 'map'
@@ -4381,14 +4404,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const index = parent.arguments.indexOf(at);
       return index >= 0 && !changedArguments(parent).has(index);
     };
-    if (!fresh && !(dataRoot(node) && readOnlyTarget(node)) && !(widerRecord && readOnlyArg())) return undefined;
-    const input = sharedInput ? readShared(value, node) : value;
+    const known = optionalElement && !fresh && exact();
+    if (!fresh && !known && !(!sharedTarget && (dataRoot(node) && readOnlyTarget(node) || widerRecord && readOnlyArg()))) return undefined;
+    const input = known ? { ir: itemsOf(value) } : sharedInput ? readShared(value, node) : value;
     const name = '__tsr_widened' + chainCount++;
     const bodyValue = optionalElement
       ? { kind: 'some', value: { kind: 'variable', name } }
       : widenedRecord({ type: element, ir: { kind: 'variable', name } }, wanted, node);
-    return { kind: 'arraycallback', op: 'map', input: input.ir,
-      callback: { type: wanted, element: name, body: [{ kind: 'return', value: bodyValue }] } };
+    return held({ kind: 'arraycallback', op: 'map', input: input.ir,
+      callback: { type: wanted, element: name, body: [{ kind: 'return', value: bodyValue }] } });
   }
 
   // A constant made by `[a, b] as const`, given where a read-only array is expected: an array of
@@ -13567,6 +13591,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (key.type === 'symbol' && symbolDictionary(objectNode)) {
       return { type: 'bool', ir: { kind: 'maphas', input: readShared(object, objectNode).ir, key: key.ir } };
     }
+    // (A dictionary or array held as a shared handle is read through it.)
+    if (sharedCollectionOf(object.type)) object = readShared(object, objectNode);
     if (dictOf(object.type) && key.type === 'text') {
       return { type: 'bool', ir: { kind: 'dicthas', input: object.ir, key: key.ir, inherited: false } };
     }
@@ -29873,8 +29899,6 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // `x.m` or `x.m(...)` through a union of classes: one branch per class, each testing
   // `x instanceof C` (the last needs no test), lowered as if `x` were that class. Every branch
   // must give one type; the receiver is read once per test, so it must be pure.
-  let forcedMember;
-  let forcedObject;
   // The `e.message` read whose caught-instance dispatch is lowering its fallback (see caughtInstanceRead).
   let instanceReadBypass;
   function unionDispatch(node, access, locals, lower) {

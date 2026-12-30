@@ -23,7 +23,22 @@ release workflow uses it as the GitHub release notes.
 - `const { raw } = String` and `const { floor, PI } = Math` (also `JSON`, `Number` and `Object`),
   `instanceof` tests of unrelated classes, `a && b` of booleans that may be missing, and `indexOf`,
   `lastIndexOf` and `includes` over arrays holding objects among strings and numbers.
-- A method nothing in the program can call no longer stops the conversion when its body is unsupported.
+- A method nothing in the program can call, or of a class nothing makes an object of, no longer stops
+  the conversion when its body is unsupported.
+- `delete record.key` of a dictionary, `Object.prototype.hasOwnProperty.call` on shared dictionaries
+  and arrays, and an existing array given where a read-only array of a wider element type is expected,
+  where nothing changes or compares the array.
+- Object literals spread any record expression, optional and conditional sources (`...(test && item)`)
+  at any position, and `delete` works on optional properties of records.
+- Closures use arrays that are assigned again, and local functions that change what they capture can
+  be shared.
+- Spreads of code lists into `String.fromCharCode`, and patterns in `entries()` loops and in
+  declarations from a list.
+- Instances of classes extending `Map`, `Set`, `WeakMap` and `WeakSet` can be stored where the
+  built-in is declared.
+- `RegExp` values chosen at run time, constants made from other `RegExp`s, exported decoders, and host
+  objects as conditions.
+- Large programs convert faster: what a module imports and its compile-time JavaScript are found once.
 - Fixed a clash between the names of shared collection handles and a class of the program or of a
   JavaScript package called the same (`SharedArray1`).
 - Fixed arrays made by `map(() => undefined)` and then written by index: their `undefined` items were

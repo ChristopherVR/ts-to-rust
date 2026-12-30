@@ -313,15 +313,19 @@ export function domAssertions(diagnostics, { original, checker, rewrittenFile, m
       if (promised.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) continue;
       const classes = [...new Set(members(promised).map(item => domClass(original, item)).filter(Boolean))];
       if (cast && !classes.length) continue;
+      // What the place the value goes to takes stays (`const root: Element | null = document.documentElement`):
+      // the program tests for it there.
+      const place = cast ? undefined : checker.getContextualType(theirs);
+      const expects = flag => allows(promised, flag) || Boolean(place && allows(place, flag));
       const present = members(given).filter(item => !(item.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
       if (classes.length === 1 && present.length === 1 && present[0].symbol?.escapedName.toString() !== classes[0]
           && [...CLASSES.values()].includes(present[0].symbol?.escapedName.toString())) {
         const missing = [[ts.TypeFlags.Null, ' | null'], [ts.TypeFlags.Undefined, ' | undefined']]
-          .filter(([flag]) => allows(given, flag) && allows(promised, flag)).map(([, text]) => text).join('');
+          .filter(([flag]) => allows(given, flag) && expects(flag)).map(([, text]) => text).join('');
         assert(source, mine, { as: classes[0], missing });
       }
-      const lost = [ts.TypeFlags.Null, ts.TypeFlags.Undefined].map(flag => allows(given, flag) && !allows(promised, flag));
-      const kept = [ts.TypeFlags.Null, ts.TypeFlags.Undefined].map(flag => allows(given, flag) && allows(promised, flag));
+      const lost = [ts.TypeFlags.Null, ts.TypeFlags.Undefined].map(flag => allows(given, flag) && !expects(flag));
+      const kept = [ts.TypeFlags.Null, ts.TypeFlags.Undefined].map(flag => allows(given, flag) && expects(flag));
       if ((lost[0] || lost[1]) && !kept[0] && !kept[1]) assert(source, mine, { present: true });
       // Only one of the two was promised: the other stops the program.
       else if (lost[1] && kept[0] || lost[0] && kept[1]) {
