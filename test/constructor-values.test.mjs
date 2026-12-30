@@ -495,8 +495,8 @@ test('constructor values fail closed where they would differ', async t => {
       /instanceof of a class value needs a variable/u],
     ['class value given to a built-in', 'class A {}\nexport function f(c: new () => A): string { return String(c); }\nexport function g(): string { return f(A); }',
       /a class value cannot be passed to a built-in function/u],
-    ['Map instance kept', 'class R extends Map<string, number> {}\nconst kept: Map<string, number>[] = [];\nfunction keep(m: Map<string, number>): void { kept.push(m); }\nexport function f(): number { keep(new R()); return kept.length; }',
-      /keep is given an instance of R for m, which it may only use for its members, iteration and spreading/u],
+    ['Map instance used after it is kept as a Map', 'class R extends Map<string, number> {}\nconst kept: Map<string, number>[] = [];\nfunction keep(m: Map<string, number>): void { kept.push(m); }\nexport function f(): boolean { const r = new R(); keep(r); return kept[0] === r; }',
+      /an instance of a class extending Map cannot be used as a built-in Map here/u],
   ]);
 });
 
