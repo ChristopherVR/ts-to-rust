@@ -47,6 +47,8 @@ release workflow uses it as the GitHub release notes.
 - Unions of object types whose objects change, are passed on as one member, or have fields no single
   record holds are compiled as objects, recursive unions included. Object types with a string index
   beside named properties are dynamic values, and `structuredClone` copies objects that hold each other.
+  An object a type guard or assertion sees as another member is read as what it is, and a member can be
+  passed where an object type it extends is expected.
 - `delete record.key` of a dictionary, `Object.prototype.hasOwnProperty.call` on shared dictionaries
   and arrays, and an existing array given where a read-only array of a wider element type is expected,
   where nothing changes or compares the array.

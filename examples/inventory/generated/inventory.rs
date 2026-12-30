@@ -722,6 +722,14 @@ pub mod __tsr_error {
             self
         }
 
+        /// The identity the copies of an error share, for weak collections.
+        pub fn error_identity(&self) -> usize {
+            match self.object_address() {
+                0 => ::std::sync::Arc::as_ptr(&self.identity) as usize,
+                address => address,
+            }
+        }
+
         fn object_address(&self) -> usize {
             self.identity.4.load(::core::sync::atomic::Ordering::Relaxed)
         }
