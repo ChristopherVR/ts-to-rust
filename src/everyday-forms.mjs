@@ -23,6 +23,8 @@
 //   const { a, ...rest } = dictionary;    const d = dictionary, a = d['a'], rest = { ...d }; delete rest['a'];
 //   list.forEach((x, i) => (out[i] = x))  list.forEach((x, i) => { out[i] = x; })
 //   delete dictionary.key                 delete dictionary['key']
+//   typeof Intl.X === 'function' ? a : b  a
+//   const s: { f(x: T): U } = new Intl.X()  const s = new Intl.X()
 //
 // The program written must check as TypeScript; a form that does not is left as it was.
 import ts from 'typescript';
@@ -45,7 +47,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, keyBranches, assignedLiterals];
+const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, keyBranches, assignedLiterals, intlTests, intlShapes];
 
 export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
@@ -280,6 +282,36 @@ function clockValues(node, list, { checker, isLibrary }) {
     || ts.isBinaryExpression(parent) && parent.right === at && [K.QuestionQuestionToken, K.BarBarToken, K.EqualsToken].includes(parent.operatorToken.kind);
   if (!given || !checker.getSymbolAtLocation(node.expression)?.declarations?.some(declaration => isLibrary(declaration.getSourceFile()))) return;
   list.push({ start: at.getStart(), end: at.end, text: `(() => ${node.getText()}())` });
+}
+
+// The constructor `Intl.X` a node names, if it is one Node.js has.
+function intlConstructor(node, { checker, isLibrary }) {
+  node = strip(node);
+  return ts.isPropertyAccessExpression(node) && !node.questionDotToken && ts.isIdentifier(node.expression) && node.expression.text === 'Intl'
+    && checker.getSymbolAtLocation(node.expression)?.declarations?.some(declaration => isLibrary(declaration.getSourceFile()))
+    && typeof Intl[node.name.text] === 'function' ? node.name.text : undefined;
+}
+
+// `typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(...) : fallback`: Node.js has it.
+function intlTests(node, list, context) {
+  if (!ts.isConditionalExpression(node)) return;
+  const test = strip(node.condition);
+  if (!ts.isBinaryExpression(test) || !ts.isTypeOfExpression(strip(test.left)) || !ts.isStringLiteral(strip(test.right))
+      || !intlConstructor(strip(test.left).expression, context)) return;
+  const equal = [K.EqualsEqualsToken, K.EqualsEqualsEqualsToken].includes(test.operatorToken.kind);
+  if (!equal && ![K.ExclamationEqualsToken, K.ExclamationEqualsEqualsToken].includes(test.operatorToken.kind)) return;
+  const branch = (strip(test.right).text === 'function') === equal ? node.whenTrue : node.whenFalse;
+  list.push({ start: node.getStart(), end: branch.getStart(), text: '(' }, { start: branch.end, end: node.end, text: ')' });
+}
+
+// A const typed with the members of an Intl object the program uses is that object.
+function intlShapes(node, list, context) {
+  if (!ts.isVariableDeclaration(node) || !node.type || !node.initializer || !ts.isIdentifier(node.name)
+      || !(node.parent.flags & ts.NodeFlags.Const) || !ts.isNewExpression(strip(node.initializer))
+      || !intlConstructor(strip(node.initializer).expression, context)) return;
+  const declared = context.checker.getTypeFromTypeNode(node.type).symbol;
+  if (!declared || declared.declarations.some(declaration => context.isLibrary(declaration.getSourceFile()))) return;
+  list.push({ start: node.name.end, end: node.type.end, text: '' });
 }
 
 const BUILTIN_FUNCTIONS = new Set(['String', 'Number', 'Boolean', 'parseInt', 'parseFloat', 'isNaN', 'isFinite']);

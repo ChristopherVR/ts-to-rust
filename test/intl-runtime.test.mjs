@@ -263,3 +263,32 @@ export function f(): string {
 }
 `);
 });
+
+// Formatters and segmenters exported by a module, one chosen by whether the host has it and typed
+// by what the program uses of it.
+test('Intl objects exported between modules match JavaScript', async t => {
+  await matchesNode(t, `import { seg, graphemes, count, plural, fallback } from './texts';
+import * as text from './texts';
+export function f(): string { let s = ''; for (const { segment, index } of seg.segment('ae\\u0301b')) s += segment.length + ':' + index + ','; return s + graphemes('xe\\u0301').length + count.format(1234.5) + text.count.format(1) + plural(1) + [...text.seg.segment('e\\u0301')].length + fallback('e\\u0301').length + (typeof Intl.Segmenter === 'function') + (typeof Intl.DateTimeFormat !== 'undefined' ? 'y' : 'n'); }
+`, undefined, { 'texts.ts': `export const seg: { segment(text: string): Iterable<{ segment: string; index: number }> } =
+  typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : { segment: fallback };
+export function fallback(text: string): { segment: string; index: number }[] { return Array.from(text.matchAll(/[^]/gu), m => ({ segment: m[0], index: m.index })); }
+export function graphemes(text: string): string[] { return Array.from(seg.segment(text), p => p.segment); }
+export const count = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2 });
+const own = new Intl.PluralRules('en');
+export function plural(n: number): string { return own.select(n); }
+` });
+});
+
+// A formatter of a module is made anew where it is used as a value, which a comparison would tell.
+test('comparing a formatter that a module holds fails at conversion', t => {
+  const message = /comparing Intl formatters is unsupported where one is a constant of a module/u;
+  return rejects(t, [
+    ['strict equality', `export function f(): boolean { const o = { c: count }; return o.c === count; }`, message],
+    ['Object.is', `export function f(): boolean { const o = { c: count }; return Object.is(o.c, count); }`, message],
+    ['a type parameter', `const same = <T>(a: T, b: T): boolean => a === b;
+export function f(): boolean { const o = { c: count }; return same(o.c, count); }`, message],
+    ['a value that may be undefined', `const day = new Intl.DateTimeFormat('en-US');
+export function f(): boolean { const o: { c?: Intl.DateTimeFormat } = { c: day }; return o.c !== day; }`, message],
+  ], "const count = new Intl.NumberFormat('en-US');\n");
+});

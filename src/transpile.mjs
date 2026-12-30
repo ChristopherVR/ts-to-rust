@@ -1598,6 +1598,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The program's collators and segmenters (native/src/host/icu.rs): their specs, and the data
   // payloads they load by their index in native/src/host/icu_data.bin, in the order of first use.
   const icuData = { payloads: [], collators: [], segmenters: [] };
+  // A module's formatter is made anew where it is used as a value (see moduleFormatter), which a
+  // comparison of formatters would tell: a program that has both is refused, whichever comes first.
+  const formatterUses = { remade: false, compared: undefined };
+  function formatterUse(use, node) {
+    formatterUses[use] ||= node;
+    if (formatterUses.remade && formatterUses.compared) {
+      fail(formatterUses.compared, 'comparing Intl formatters is unsupported where one is a constant of a module; make it in a function');
+    }
+  }
+  const FORMATTER_TYPE = /host<(?:datetimeformat|numberformat|pluralrules|listformat|relativetimeformat|displaynames|collator|segmenter)>/u;
+  const comparedFormatters = values => values.some(value => FORMATTER_TYPE.test(value.type));
   // The number of the collator or segmenter of spec `text` (see src/intl.mjs's collatorSpec):
   // its payloads renumbered by their position in the program's list.
   function icuSpecIndex(kind, text) {
@@ -11411,6 +11422,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
         }
         if (left.type === 'bytes' || right.type === 'bytes') views.unsupported(node, ['u8'], 'Uint8Array identity is not supported');
+        if (comparedFormatters([left, right])) formatterUse('compared', node);
         // A typed array the owned model keeps is its elements, which have no identity.
         const typed = typedOf(definedOf(left.type) ?? left.type) ?? typedOf(definedOf(right.type) ?? right.type);
         if (typed) views.unsupported(node, [typed], 'typed array identity is not supported');
@@ -17722,6 +17734,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // primitive comparisons and object identity use strict equality.
       const values = args();
       if (values.length !== 2) fail(node, 'Object.is requires two values');
+      if (comparedFormatters(values)) formatterUse('compared', node);
       const [left, right] = values;
       const primitive = value => ['f64', 'text', 'bool', 'symbol', 'bigint', 'undefined', 'unit', 'nullunit'].includes(value.type);
       const kind = value => value.type === 'undefined' ? value.null ? 'nullunit' : 'unit' : value.type;
@@ -18918,11 +18931,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       && ts.isIdentifier(callee.expression) && callee.expression.text === 'Intl' && builtin(callee.expression)
       ? node : undefined;
   }
+  // The declaration a name, or a member of an imported namespace, stands for.
+  function formatterDeclaration(node) {
+    node = stripAssertions(node);
+    if (ts.isIdentifier(node)) return canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
+    if (!ts.isPropertyAccessExpression(node) || !ts.isIdentifier(node.expression)) return undefined;
+    const named = canonical(checker.getSymbolAtLocation(node.expression));
+    return named && named.flags & ts.SymbolFlags.ValueModule ? canonical(checker.getSymbolAtLocation(node.name))?.valueDeclaration : undefined;
+  }
   // A formatter bound by a const with literal arguments: its resolved options are constants.
   function constDateTimeFormat(node) {
     node = stripAssertions(node);
-    if (!ts.isIdentifier(node)) return undefined;
-    const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    const declaration = formatterDeclaration(node);
     if (!declaration || !ts.isVariableDeclaration(declaration) || !declaration.initializer
         || !(declaration.parent.flags & ts.NodeFlags.Const)) return undefined;
     const construction = dateTimeFormatConstruction(declaration.initializer);
@@ -18932,7 +18952,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // inlined (see inlinedBinding).
   function boundDateTimeFormat(node) {
     const construction = constDateTimeFormat(node);
-    const declaration = construction && checker.getSymbolAtLocation(stripAssertions(node)).valueDeclaration;
+    const declaration = construction && formatterDeclaration(node);
     return construction && (inlinedBinding(declaration) || moduleFormatter(declaration)) ? construction : undefined;
   }
   // A module's `const f = new Intl.X(literals)` that is a value somewhere: it has no binding
@@ -18944,7 +18964,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const statement = construction && declaration.parent.parent;
     return Boolean(construction && ts.isIdentifier(declaration.name) && declaration.parent.flags & ts.NodeFlags.Const
       && ts.isVariableStatement(statement) && ts.isSourceFile(statement.parent) && declaration.parent.declarations.length === 1
-      && !statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword) && literalDateTimeFormat(construction));
+      && !(exportedStatement(statement) && statement.getSourceFile() === source) && literalDateTimeFormat(construction));
+  }
+  function exportedStatement(statement) {
+    return Boolean(statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword));
   }
   // Whether a declaration `const f = new Intl.X(literals)` (alone in its statement, not exported)
   // is only ever the receiver of the methods above: it then has no run-time value. Otherwise
@@ -19016,7 +19039,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const options = resolvedOptionRead(node);
     if (options) return options;
     if ((ts.isNewExpression(node) || ts.isCallExpression(node)) && dateTimeFormatConstruction(node)) return formatterValue(node, locals);
-    if (ts.isIdentifier(node) && boundDateTimeFormat(node)) return formatterValue(boundDateTimeFormat(node), locals);
+    if ((ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) && boundDateTimeFormat(node)) {
+      formatterUse('remade', node);
+      return formatterValue(boundDateTimeFormat(node), locals);
+    }
     if (!ts.isCallExpression(node) || q(node)) return undefined;
     const callee = stripParens(node.expression);
     if (!ts.isPropertyAccessExpression(callee) || q(callee)) return undefined;
@@ -22274,6 +22300,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (ts.isIdentifier(subject) && (builtin(subject) || host.isGlobal(subject))) return host.typeofPath([subject.text]);
     const member = host.memberTypeof(subject);
     if (member) return member;
+    // `typeof Intl.Segmenter`: what Node.js has.
+    if (ts.isPropertyAccessExpression(subject) && !q(subject) && ts.isIdentifier(subject.expression) && subject.expression.text === 'Intl'
+        && builtin(subject.expression)) return typeof Intl[subject.name.text];
     const chain = [];
     let current = subject;
     while (ts.isPropertyAccessExpression(current) || ts.isNonNullExpression(current) || ts.isParenthesizedExpression(current)) {

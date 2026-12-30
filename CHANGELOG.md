@@ -29,6 +29,14 @@ release workflow uses it as the GitHub release notes.
 - Generic functions declared in a function are compiled for the types their calls give, arrays of
   several element types spread into an array of their union, and exports, constants and locals can
   have names that are Rust keywords.
+- Constructors call methods and fill typed array fields before every field is assigned.
+- `Object.assign` of object literals, conditionals that choose a collection to return, search or read,
+  and `list[i] += text` compile.
+- `WeakMap` and `WeakSet` take any object as a key. A `DataView` can be kept in a field, classes
+  extending `Map` and `Set` can override `forEach`, and module constants can be made by constructors of
+  imported classes and by `Uint8Array.of` and `from`.
+- `Intl` formatters can be imported from other modules, and feature tests of `Intl` compile. Comparing
+  two uses of a formatter that is a module constant is refused: it gave `false` where Node.js gives `true`.
 - Fixed missing elements and keys that became `null` instead of `undefined` where `null` was possible
   too (`c ? null : xs[i]`, without `noUncheckedIndexedAccess`). A declared `T | null` that would take
   such a read is refused unless the read is proved to find a value.
