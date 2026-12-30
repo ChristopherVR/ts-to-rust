@@ -1086,6 +1086,12 @@ impl<'m> Emitter<'m> {
                     .borrow_mut()
                     .push_str(include_str!("weak_symbol.rs"));
             }
+            if emitter.output.borrow().contains("self::__tsr_dyn::") {
+                emitter
+                    .output
+                    .borrow_mut()
+                    .push_str(include_str!("weak_dynamic.rs"));
+            }
         }
         if emitter.output.borrow().contains("self::__tsr_gen::") || uses_agen {
             if emitter.uses_global_name("__tsr_gen") {
@@ -13767,6 +13773,14 @@ __TSR_KEY_SLOT__
         pub fn at(self, address: usize) -> Self {
             self.identity.4.store(address, ::core::sync::atomic::Ordering::Relaxed);
             self
+        }
+
+        /// The identity the copies of an error share, for weak collections.
+        pub fn error_identity(&self) -> usize {
+            match self.object_address() {
+                0 => ::std::sync::Arc::as_ptr(&self.identity) as usize,
+                address => address,
+            }
         }
 
         fn object_address(&self) -> usize {

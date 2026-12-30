@@ -700,3 +700,16 @@ var z = 2;
 var z: number;
 export function main(): string { return [x, y, z].join(); }
 `, ['main']));
+
+test('a callback parameter is passed on with its thisArg', async t => {
+  await compareStrings(t, `
+function each(list: number[], callback: (value: number) => void, thisArg?: unknown): void { list.forEach(callback, thisArg); }
+function keep(list: readonly number[], test: (value: number) => boolean, self: object): number[] { return list.filter(test, self); }
+export function f(): string {
+  let s = 0;
+  each([1, 2], v => { s += v; });
+  each([1, 2], v => { s += v; }, { a: 1 });
+  return s + keep([1, 2, 3], v => v > 1, {}).join('');
+}
+`, ['f']);
+});

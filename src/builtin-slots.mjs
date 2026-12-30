@@ -351,6 +351,23 @@ export function createSlots({ checker, files, libraryOnly, collectionTypes, root
     else flow(slotOf(parameter), node, contextual);
   };
 
+  // `map.forEach((value, key, all) => ...)`: the callback's last parameter holds the collection.
+  function iterated(call) {
+    const callee = strip(call.expression);
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'forEach' || !call.arguments?.length
+        || !libraryOnly(checker.getSymbolAtLocation(callee.name))) return;
+    const receiver = callee.expression;
+    const held = receiver.kind === K.SuperKeyword ? ts.findAncestor(call, ts.isClassLike) : receiver;
+    const root = held && rootOfType(typeAt(held));
+    if (!root && !isCollection(typeAt(held))) return;
+    for (const signature of checker.getNonNullableType(typeAt(call.arguments[0])).getCallSignatures()) {
+      const parameter = signature.parameters[2]?.valueDeclaration;
+      if (!parameter || !ts.isParameter(parameter) || parameter.dotDotDotToken || !isCollection(typeAt(parameter))) continue;
+      if (root) find(slotOf(parameter)).roots.set(root, parameter);
+      else for (const source of sources(held)) union(slotOf(parameter), source);
+    }
+  }
+
   for (const file of files) {
     (function visit(node) {
       if (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isParameter(node) || ts.isBindingElement(node)
@@ -378,6 +395,7 @@ export function createSlots({ checker, files, libraryOnly, collectionTypes, root
         returned(node.body, node);
       } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
         node.arguments?.forEach((arg, index) => { if (!ts.isSpreadElement(arg)) argument(node, arg, index); });
+        iterated(node);
       } else if (ts.isArrayLiteralExpression(node)) {
         for (const element of node.elements) {
           const contextual = ts.isSpreadElement(element) ? undefined : checker.getContextualType(element);

@@ -483,3 +483,47 @@ export function f(): boolean {
 }`, /try block/u],
   ]);
 });
+
+// `this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)` in fields, which may be
+// optional, sees and makes the changes of the bytes it is given.
+test('a DataView of given bytes is kept in fields', async t => {
+  await compareStrings(t, `
+class Reader {
+  #view: DataView;
+  #at = 0;
+  bytes: Uint8Array;
+  constructor(bytes: Uint8Array) { this.bytes = bytes; this.#view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength); }
+  u16(): number { const v = this.#view.getUint16(this.#at, true); this.#at += 2; return v; }
+  put(n: number): void { this.#view.setUint8(0, n); }
+  get left(): number { return this.#view.byteLength - this.#at; }
+}
+interface Holder {
+  view?: DataView;
+  n: number;
+}
+function hold(b: Uint8Array): Holder { return { view: new DataView(b.buffer, b.byteOffset, b.byteLength), n: b.length }; }
+export function f(): string { const all = new Uint8Array([9, 1, 2, 3, 4]); const b = all.subarray(1); const r = new Reader(b); const s = r.u16(); all[3] = 7; const t = r.u16(); r.put(42); const h = hold(b); all[2] = 5; let e = ''; try {
+  r.u16();
+}
+catch (x) {
+  e = (x as Error).name;
+} return [s, t, all.join('-'), b[0], r.left, h.view?.getUint8(1), h.n, e].join(); }
+`, ['f']);
+});
+
+test('an optional DataView field is read through optional chains', async t => {
+  await compareStrings(t, `
+class M {
+  readonly #view: DataView | undefined;
+  code: number | undefined;
+  constructor(b: Uint8Array | undefined) { if (b) {
+    this.#view = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    this.code = this.#view.getUint16(0, true);
+  } }
+  at(i: number): number | undefined { return this.#view?.getUint8(i); }
+  long(i: number): number { if (!this.#view)
+    return -1; return this.#view.getUint16(i, true); }
+}
+export function f(): string { const m = new M(new Uint8Array([1, 2, 3])); const n = new M(undefined); return [m.code, m.at(1), m.long(1), n.code, n.at(0), n.long(0)].join(); }
+`, ['f']);
+});

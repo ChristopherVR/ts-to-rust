@@ -168,7 +168,7 @@ test('classes extending Map and Set fail closed where they would differ', async 
     ['Object members', 'class Ids extends Set<number> {}\nexport function f(): boolean { return new Ids([1]).hasOwnProperty("size"); }',
       /hasOwnProperty of a class extending Set is unsupported/u],
     ['forEach thisArg', bag + 'export function f(): number { let n = 0; new Bag().forEach(function () { n++; }, {}); return n; }',
-      /forEach of a class extending Map takes a thisArg only for an arrow function callback/u],
+      /forEach of a class extending Map takes a thisArg only for an arrow function or a callback parameter/u],
     ['held as unknown', bag + 'export function f(): boolean { const x: unknown = new Bag(); return x instanceof Map; }',
       /a dynamic value cannot hold an object of a class with symbol-keyed members/u],
     ['a Map in a tuple', bag + 'export function f(): number { const all: [Map<string, number>, number] = [new Bag(), 1]; return all[0].size; }',
@@ -439,4 +439,104 @@ class Plain extends Map<string, string> { n = 0; }
 function is<T>(x: T): boolean { return x instanceof Map; }
 export function generic(): string { return \`\${is(new Plain())}\${is(new Map([['a', 1]]))}\${is(1)}\`; }
 `, ['f', 'generic']);
+});
+
+// A Map whose values are made when first read: overriding iterators and `forEach`, which passes its
+// thisArg on, as every reader of the Map sees them.
+test('a class extending Map overrides its iterators and forEach', async t => {
+  await compareStrings(t, `
+class Parts extends Map<string, number> {
+  private readonly pending = new Map<string, () => number>();
+  log: string[] = [];
+  defer(name: string, make: () => number): void { super.set(name, -1); this.pending.set(name, make); }
+  override get(name: string): number | undefined { const d = this.pending.get(name); if (d) {
+    super.set(name, d());
+    this.pending.delete(name);
+    this.log.push('+' + name);
+  } return super.get(name); }
+  override set(name: string, v: number): this { this.pending?.delete(name); return super.set(name, v); }
+  override delete(name: string): boolean { this.pending.delete(name); return super.delete(name); }
+  override clear(): void { this.pending.clear(); super.clear(); }
+  private settle(): void { for (const name of [...this.pending.keys()])
+    this.get(name); }
+  override values(): MapIterator<number> { this.settle(); return super.values(); }
+  override entries(): MapIterator<[
+    string,
+    number
+  ]> { this.settle(); return super.entries(); }
+  override [Symbol.iterator](): MapIterator<[
+    string,
+    number
+  ]> { return this.entries(); }
+  override forEach(callback: (value: number, key: string, map: Map<string, number>) => void, thisArg?: unknown): void { this.settle(); super.forEach(callback, thisArg); }
+}
+function total(m: Map<string, number>): number { let t = 0; for (const [, v] of m)
+  t += v; return t; }
+export function f(): string {
+  const p = new Parts();
+  p.set('z', 1);
+  p.defer('a', () => 5);
+  p.defer('b', () => 6);
+  p.defer('c', () => 7);
+  const out: string[] = [String(p.get('a')), p.log.join('')];
+  p.delete('c');
+  let s = '';
+  p.forEach((v, k, m) => { s += k + v + m.size; });
+  out.push(s, p.log.join(''));
+  p.defer('d', () => 8);
+  out.push([...p].join('/'));
+  p.defer('e', () => 9);
+  out.push([...p.values()].join('/'));
+  p.defer('g', () => 10);
+  out.push(String(total(p)), String(total(new Map([['q', 2]]))), [...p.keys()].join(''), p.log.join(''));
+  const it = p.values();
+  out.push(String(it.next().value), String(it.next().value));
+  const c = new Map(p);
+  out.push(String(c.size), String(c.get('g')), Array.from(p, ([k]) => k).join(''));
+  p.clear();
+  out.push(String(p.size), String(total(p)));
+  return out.join(',');
+}
+`, ['f']);
+});
+
+test('the Map or Set a forEach callback is given is the instance', async t => {
+  await compareStrings(t, `
+class M extends Map<string, number> {
+  extra = 7;
+}
+class S extends Set<number> {
+  tag = 't';
+  override forEach(cb: (v: number, w: number, s: Set<number>) => void, self?: unknown): void { super.forEach(cb, self); cb(-1, -1, this); }
+  override *values(): SetIterator<number> { yield 0; yield* super.values(); }
+}
+function size(m: Map<string, number>): number { return m.size + (m instanceof M ? m.extra : 0); }
+interface Box {
+  all: Map<string, number>;
+}
+export function f(): string {
+  const m = new M([['a', 1]]);
+  const out: string[] = [];
+  m.forEach((v, k, all) => { out.push(k + v + size(all) + (all === m)); });
+  const boxes: Box[] = [];
+  m.forEach((_v, _k, all: Map<string, number>) => { boxes.push({ all }); });
+  out.push(String(boxes[0]!.all === m), String(size(new Map())));
+  const plain = new Map([['q', 1]]);
+  plain.forEach((v, k, all) => { out.push(k + v + all.size); });
+  const s = new S([3, 4]);
+  s.forEach((v, w, all) => { out.push(\`\${v}\${w}\${all.size}\${all.has(3)}\`); });
+  out.push([...s.values()].join('+'), [...s].join('+'), s.tag);
+  return out.join(',');
+}
+`, ['f']);
+});
+
+test('an overridden forEach takes a callback given the Map', async t => {
+  await compareStrings(t, `
+class M extends Map<string, number> {
+  n = 0;
+  override forEach(cb: (v: number, k: string, m: Map<string, number>) => void, thisArg?: unknown): void { this.n++; super.forEach(cb, thisArg); }
+}
+export function f(): string { const m = new M(); m.set('a', 1); let s = ''; m.forEach((v, k, all) => { s += k + v + all.size; }); return s + m.n; }
+`, ['f']);
 });

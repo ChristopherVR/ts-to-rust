@@ -98,7 +98,7 @@ export function createDynamic(ctx) {
   // index holds, every property holds. (Not a class, whose instances have methods of their own.)
   function openObject(type, indexes = checker.getIndexInfosOfType(type)) {
     return indexes.some(index => index.keyType.flags & F.String)
-      && indexes.every(index => index.keyType.flags & (F.String | F.Number | F.TemplateLiteral | F.ESSymbol))
+      && indexes.every(index => index.keyType.flags & (F.String | F.Number | F.TemplateLiteral | F.StringMapping | F.ESSymbol))
       && !(type.symbol?.flags & ts.SymbolFlags.Class)
       && checker.getPropertiesOfType(type).every(property => !(property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)));
   }

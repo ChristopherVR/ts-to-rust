@@ -37,6 +37,8 @@ pub mod __tsr_weak {
     pub enum Identity {
         Object(usize),
         Symbol(u64),
+        /// A primitive held by a dynamic value: never a key.
+        Primitive,
     }
 
     /// An object or symbol weak collections and references can refer to.
@@ -111,7 +113,7 @@ pub mod __tsr_weak {
 
         pub fn type_of(&self) -> Vec<u16> {
             match self.address() {
-                Identity::Object(_) => "object",
+                Identity::Object(_) | Identity::Primitive => "object",
                 Identity::Symbol(_) => "symbol",
             }.encode_utf16().collect()
         }

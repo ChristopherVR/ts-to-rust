@@ -119,3 +119,104 @@ test('a module tuple written through a parameter is shared', t => compareStrings
 function g(x: [number, number]): void { x[0] = 5; }
 export function f(): string { g(pair); return pair.join(); }
 `, ['f']));
+
+test('module constants hold instances of imported classes', async t => {
+  await compareStrings(t, `
+import Dflt, { Item, count } from './c2b';
+import * as ns from './c2b';
+const a = new Item('a');
+const b = new ns.Item();
+const d = new Dflt();
+const before = count();
+export function f(): string { const c = new Item('c'); a.bump('k'); a.bump('k'); return [a.id, b.id, d.id, c.id, before, count(), Item.all.join('+'), a.bump('k'), d.bump('init'), a.name, b.name, d.name, a === (a as Item)].join(); }
+`, ['f'], { 'c2b.ts': `
+let made = 0;
+export const count = (): number => made;
+export class Item {
+  readonly id: number;
+  static all: number[] = [];
+  tags = new Map<string, number>();
+  constructor(readonly name = 'x') { this.id = ++made; Item.all.push(this.id); }
+  bump(k: string): number { const n = (this.tags.get(k) ?? 0) + 1; this.tags.set(k, n); return n; }
+}
+export default class Dflt extends Item {
+  constructor() { super('dflt'); this.bump('init'); }
+}
+` });
+});
+
+// A snapshot of a collection is taken before the loop that changes the collection.
+test('loops over spread copies of keys and values that change the collection', async t => {
+  await compareStrings(t, `
+class P {
+  pending = new Map<string, number>();
+  seen = new Set<number>([1, 2]);
+  list = [5, 6];
+  m2 = new Map<string, number[]>([['k', [1]]]);
+  drop(k: string): void { this.pending.delete(k); this.pending.set('n' + k, 0); this.seen.add(this.seen.size + 1); this.list.push(9); for (const v of this.m2.values())
+    v.push(3); }
+  run(): string { let s = ''; for (const k of [...this.pending.keys()]) {
+    this.drop(k);
+    s += k;
+  } for (const [k, v] of [...this.pending.entries()]) {
+    this.drop(k);
+    s += k + v;
+  } for (const v of Array.from(this.seen)) {
+    this.drop('q');
+    s += v;
+  } for (const v of Array.from(this.pending.values())) {
+    this.drop('r');
+    s += v;
+  } for (const v of [...this.list]) {
+    this.drop('t');
+    s += v;
+  } for (const l of [...this.m2.values()]) {
+    s += l.length;
+    this.drop('u');
+    s += l.length;
+  } return s; }
+}
+export function f(): string { const p = new P(); p.pending.set('a', 1).set('b', 2); const o = p.pending; return p.run() + p.pending.size + o.size; }
+`, ['f']);
+});
+
+test('a loop over a spread copy of the keys calls a method deleting them', async t => {
+  await compareStrings(t, `
+class P {
+  private readonly pending = new Map<string, () => number>();
+  add(n: string, f: () => number): void { this.pending.set(n, f); }
+  take(n: string): number { const d = this.pending.get(n); if (d) {
+    const v = d();
+    this.pending.delete(n);
+    return v;
+  } return -1; }
+  all(): void { for (const n of [...this.pending.keys()])
+    this.take(n); }
+}
+export function f(): string { const p = new P(); p.add('a', () => 3); const r = p.take('a'); p.add('b', () => 4); p.all(); return String(r) + p.take('b'); }
+`, ['f']);
+});
+
+test('module constants made by Uint8Array.of, from and functions', async t => {
+  await compareStrings(t, `
+const APP14 = 0xee;
+const HEAD = Uint8Array.of(0xff, APP14, 0x100);
+const FROM = Uint8Array.from([1, 2, 3], x => x * 2);
+const PART = FROM.slice(1);
+function hex(text: string): Uint8Array { const out = new Uint8Array(text.length / 2); for (let i = 0; i < out.length; i++)
+  out[i] = parseInt(text.slice(i * 2, i * 2 + 2), 16); return out; }
+const MAGIC = hex('504b0304');
+export function f(bytes: Uint8Array): number { let n = HEAD.length + MAGIC.length; for (let i = 0; i < MAGIC.length; i++)
+  if (bytes[i] === MAGIC[i])
+    n += 10; for (const b of PART)
+  n += b; return n + HEAD[2]!; }
+export function g(): string { return [f(new Uint8Array([0x50, 0x4b, 9])), HEAD.join('-'), FROM.join('-')].join(); }
+`, ['g']);
+});
+
+test('Object.hasOwn takes a numeric key', async t => {
+  await compareStrings(t, `
+const P: Readonly<Record<number, string>> = { 437: 'ibm437', 65001: 'utf-8', 1.5: 'x' };
+export function f(): string { const o: Record<string, number> = { a: 1, '7': 2 }; return [Object.hasOwn(P, 437), Object.hasOwn(P, 5), Object.hasOwn(P, 1.5), Object.hasOwn(o, 'a'), Object.hasOwn(o, 7), P[437]].join(); }
+`, ['f']);
+});

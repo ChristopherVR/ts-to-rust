@@ -575,7 +575,9 @@ export function createBufferViews(ctx) {
       if (ts.isIdentifier(callee.expression) && callee.expression.text === 'Atomics' && ctx.builtin(callee.expression)) {
         return atomics(node, locals);
       }
-      const kind = kindAt(callee.expression);
+      // (`view?.getUint8(at)`: the chain has proved the view defined.)
+      const linked = callee.questionDotToken && ctx.plainLink?.(callee);
+      const kind = linked ? kindOfType(checker.getNonNullableType(checker.getTypeAtLocation(callee.expression))) : kindAt(callee.expression);
       if (!kind || kind !== 'buffer' && !isView(kind)) return undefined;
       const method = callee.name.text;
       const args = node.arguments;
@@ -594,7 +596,7 @@ export function createBufferViews(ctx) {
         }
         fail(node, `ArrayBuffer.prototype.${method} is unsupported`);
       }
-      const name = checker.getTypeAtLocation(callee.expression).symbol?.name;
+      const name = checker.getNonNullableType(checker.getTypeAtLocation(callee.expression)).symbol?.name;
       const view = () => handle(callee.expression, locals, viewType(kind), 'the view');
       if (kind === 'view') {
         const access = /^(get|set)(Int8|Uint8|Int16|Uint16|Float16|Int32|Uint32|Float32|Float64|BigInt64|BigUint64)$/u.exec(method);

@@ -8,6 +8,7 @@
 // keeps its entries in arrays where a deletion leaves a hole; the holes are compacted only while
 // no iteration is running. Since the generated class is an ordinary class, overriding, `super`
 // calls, fields, accessors and `instanceof` of the subclass work as for any hierarchy.
+import { forwardedCallback } from './binding-rewrite.mjs';
 //
 // A generic class extends a generic generated class. `WeakMap` and `WeakSet` are written the same
 // way, without iteration.
@@ -342,12 +343,12 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
           if (root && SET_OPERATIONS.includes(node.name.text)) (root.shares ?? root).operations = true;
           if (root && node.name.text === 'forEach' && ts.isCallExpression(node.parent) && node.parent.expression === node
               && node.parent.arguments.length > 1) {
-            // The thisArg is the callback's `this`: no arrow function has one, so a thisArg
-            // without effects can be left out.
+            // The thisArg is the callback's `this`: no arrow function has one (nor does a callback
+            // passed on), so a thisArg without effects can be left out.
             const call = node.parent;
             const [callback, thisArg] = call.arguments;
-            if (call.arguments.length > 2 || !ts.isArrowFunction(callback) || !effectFree(thisArg)) {
-              fail(call, `forEach of a class extending ${root.kind} takes a thisArg only for an arrow function callback, as a variable, \`this\` or a literal`);
+            if (call.arguments.length > 2 || !(ts.isArrowFunction(callback) || forwardedCallback(checker, callback)) || !effectFree(thisArg)) {
+              fail(call, `forEach of a class extending ${root.kind} takes a thisArg only for an arrow function or a callback parameter, as a variable, \`this\` or a literal`);
             }
             replacements.set(call, () => `${emitNode(call.expression, override)}(${emitNode(callback, override)})`);
           }
@@ -517,6 +518,14 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
     replacements.set(call.expression, () => copy.name);
     return true;
   }
+  // An override declaring forEach's thisArg (`forEach(callback, thisArg?: unknown)`) overrides a
+  // method that has one.
+  for (const cls of familyNodes) {
+    const root = familyOf.get(cls);
+    if (cls.members.some(member => ts.isMethodDeclaration(member) && member.name.getText() === 'forEach' && member.parameters.length > 1)) {
+      (root.shares ?? root).thisArg = true;
+    }
+  }
   for (const root of roots) {
     const { node, heritage, kind } = root;
     const file = node.getSourceFile();
@@ -553,10 +562,10 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
       root.generic ? 'K' : first, root.generic ? 'V' : second, root.fill, root.getName)
       : kind === 'WeakSet' ? weakSetClass(root.generic ? `${root.helper}<T extends WeakKey>` : root.helper, root.generic ? 'T' : first, root.fill)
       : root.generic
-      ? kind === 'Map' ? mapClass(`${root.helper}<K, V>`, 'K', 'V', 'generic', root.fill, true, true, root.getName)
-        : setClass(`${root.helper}<T>`, 'T', 'generic', root.fill, true, root.operations)
-      : kind === 'Map' ? mapClass(root.helper, first, second, numeric, root.fill, optionalValue, optionalKey, root.getName)
-        : setClass(root.helper, first, numeric, root.fill, optionalKey, root.operations);
+      ? kind === 'Map' ? mapClass(`${root.helper}<K, V>`, 'K', 'V', 'generic', root.fill, true, true, root.getName, root.thisArg)
+        : setClass(`${root.helper}<T>`, 'T', 'generic', root.fill, true, root.operations, root.thisArg)
+      : kind === 'Map' ? mapClass(root.helper, first, second, numeric, root.fill, optionalValue, optionalKey, root.getName, root.thisArg)
+        : setClass(root.helper, first, numeric, root.fill, optionalKey, root.operations, root.thisArg);
     edits.get(file).push({ start: at, end: at, text: `${root.exported ? 'export ' : ''}${text}\n`, order: -1 });
   }
 
@@ -593,7 +602,7 @@ export function lowerBuiltinSubclasses({ program, checker, files, entry, fail, e
 // The keys are in `keys` in insertion order, at the positions `index` maps them to; `live[i]` is
 // false for a deleted entry. The values are in the compiled Map `data`. Iterations (`active`)
 // keep positions stable: compaction waits for them.
-function mapClass(name, key, value, numeric, fill, optionalValue, optionalKey, getName = 'get') {
+function mapClass(name, key, value, numeric, fill, optionalValue, optionalKey, getName = 'get', thisArg = false) {
   const key_at = optionalKey ? `(this.#keys[i] as ${key})` : 'this.#keys[i]!';
   const stored = numeric === 'generic' ? `(typeof key === 'number' && key === 0 ? 0 : key) as ${key}`
     : numeric ? `(key === 0 ? 0 : key)` : 'key';
@@ -669,7 +678,7 @@ function mapClass(name, key, value, numeric, fill, optionalValue, optionalKey, g
     this.#keys = keys;
     this.#live = live;
   }
-  forEach(callbackfn: (value: ${value}, key: ${key}, map: this) => void): void {
+  forEach(callbackfn: (value: ${value}, key: ${key}, map: ${name}) => void${thisArg ? ', _thisArg?: unknown' : ''}): void {
     this.#active++;
     try {
       for (let i = 0; i < this.#live.length; i++) {
@@ -694,8 +703,8 @@ function mapClass(name, key, value, numeric, fill, optionalValue, optionalKey, g
     }
     return undefined;
   }
-  entries(): Generator<[${key}, ${value}], undefined, unknown> { return this.#entries(); }
-  *keys(): Generator<${key}, undefined, unknown> {
+  entries(): MapIterator<[${key}, ${value}]> { return this.#entries(); }
+  *keys(): MapIterator<${key}> {
     this.#active++;
     try {
       for (let i = 0; i < this.#live.length; i++) {
@@ -706,7 +715,7 @@ function mapClass(name, key, value, numeric, fill, optionalValue, optionalKey, g
     }
     return undefined;
   }
-  *values(): Generator<${value}, undefined, unknown> {
+  *values(): MapIterator<${value}> {
     this.#active++;
     try {
       for (let i = 0; i < this.#live.length; i++) {
@@ -719,7 +728,7 @@ function mapClass(name, key, value, numeric, fill, optionalValue, optionalKey, g
     }
     return undefined;
   }
-  [Symbol.iterator](): Generator<[${key}, ${value}], undefined, unknown> { return this.#entries(); }
+  [Symbol.iterator](): MapIterator<[${key}, ${value}]> { return this.#entries(); }
   toString(): string { return '[object Map]'; }
   ${fill}(entries: readonly (readonly [${key}, ${value}])[] | undefined): this {
     if (entries !== undefined) {
@@ -733,7 +742,7 @@ function mapClass(name, key, value, numeric, fill, optionalValue, optionalKey, g
 }`;
 }
 
-function setClass(name, element, numeric, fill, optionalElement, operations) {
+function setClass(name, element, numeric, fill, optionalElement, operations, thisArg = false) {
   const value_at = optionalElement ? `(this.#values[i] as ${element})` : 'this.#values[i]!';
   const stored = numeric === 'generic' ? `(typeof value === 'number' && value === 0 ? 0 : value) as ${element}`
     : numeric ? `(value === 0 ? 0 : value)` : 'value';
@@ -805,7 +814,7 @@ function setClass(name, element, numeric, fill, optionalElement, operations) {
     this.#values = items;
     this.#live = live;
   }
-  forEach(callbackfn: (value: ${element}, value2: ${element}, set: this) => void): void {
+  forEach(callbackfn: (value: ${element}, value2: ${element}, set: ${name}) => void${thisArg ? ', _thisArg?: unknown' : ''}): void {
     this.#active++;
     try {
       for (let i = 0; i < this.#live.length; i++) {
@@ -826,13 +835,13 @@ function setClass(name, element, numeric, fill, optionalElement, operations) {
     }
     return undefined;
   }
-  values(): Generator<${element}, undefined, unknown> { return this.#items(); }
-  keys(): Generator<${element}, undefined, unknown> { return this.#items(); }
-  *entries(): Generator<[${element}, ${element}], undefined, unknown> {
+  values(): SetIterator<${element}> { return this.#items(); }
+  keys(): SetIterator<${element}> { return this.#items(); }
+  *entries(): SetIterator<[${element}, ${element}]> {
     for (const value of this.#items()) yield [value, value];
     return undefined;
   }
-  [Symbol.iterator](): Generator<${element}, undefined, unknown> { return this.#items(); }
+  [Symbol.iterator](): SetIterator<${element}> { return this.#items(); }
   toString(): string { return '[object Set]'; }
 ${operations ? setOperations(element, value_at) : ''}  ${fill}(values: readonly (${element})[] | undefined): this {
     if (values !== undefined) for (let i = 0; i < values.length; i++) this.add(values[i] as ${element});

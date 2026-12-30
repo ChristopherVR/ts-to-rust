@@ -3500,10 +3500,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return plain(held) ? `finreg<${held}>` : undefined;
       }
       const anyObject = keyType && keyType.flags & ts.TypeFlags.NonPrimitive && kind !== 'weakref';
-      const key = anyObject ? 'object' : keyType && valueType(keyType);
-      if (!anyObject && key !== 'symbol' && key !== 'weakkey' && !classOf(key) && !(recordOf(key) && !tupleRecords.has(recordOf(key)))) return undefined;
+      // (An object type held as a dynamic value, `{ [key: string]: unknown }`, too.)
+      const declaredKey = anyObject ? 'object' : keyType && valueType(keyType);
+      const key = declaredKey === DYN && kind !== 'weakref' ? 'object' : declaredKey;
+      if (key !== 'object' && key !== 'symbol' && key !== 'weakkey' && !classOf(key) && !(recordOf(key) && !tupleRecords.has(recordOf(key)))) return undefined;
       if (kind !== 'weakmap') return `${kind}<${key}>`;
-      const value = valueTypeArgument && ownedType(valueTypeArgument);
+      const value = valueTypeArgument && toFunc(ownedType(valueTypeArgument));
       return plain(value) || owned(value) && deeplyReadonly(valueTypeArgument) ? `weakmap<${key};${value}>` : undefined;
     }
     if (COLLECTIONS.has(type.symbol?.name) && type.symbol.declarations?.every(
@@ -4314,6 +4316,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const copy = { kind: 'typednew', type: 'typed<u8>', source: value.ir };
       return target === 'typed<u8>' ? copy : { kind: 'some', value: copy };
+    }
+    // A DataView of bytes others hold, kept (`this.view = new DataView(bytes.buffer, ...)`): a view
+    // of their buffer.
+    if (value.type === 'dataview' && (target === 'typed<view>' || definedOf(target) === 'typed<view>')) {
+      views.unsupported(node, ['view'], 'storing a DataView of bytes this function does not own is unsupported');
     }
     // A RegExpMatchArray coerced to `readonly string[]` or `readonly (string | undefined)[]` (or its shared handle).
     if (value.type === 'match') {
@@ -5163,7 +5170,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function isComposite(declaration) {
     const initializer = declaration.initializer && stripAssertions(declaration.initializer);
     if (!initializer || !(ts.isCallExpression(initializer) || ts.isAwaitExpression(initializer))) return false;
-    const type = valueType(checker.getTypeAtLocation(declaration.name));
+    // (A Uint8Array is owned bytes here, as the constant's own type is.)
+    const type = ownedType(checker.getTypeAtLocation(declaration.name));
     return Boolean(type && (recordOf(definedOf(type) ?? type) || isCollection(definedOf(type) ?? type)
       || sharedCollectionOf(definedOf(type) ?? type)));
   }
@@ -5675,7 +5683,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // `new C(...)` of a class of the compiled modules.
   function isClassConstructor(node) {
     if (!ts.isNewExpression(node) || !(ts.isIdentifier(node.expression) || ts.isPropertyAccessExpression(node.expression))) return false;
-    const declaration = checker.getSymbolAtLocation(ts.isIdentifier(node.expression) ? node.expression : node.expression.name)
+    // (The class may be imported.)
+    const declaration = canonical(checker.getSymbolAtLocation(ts.isIdentifier(node.expression) ? node.expression : node.expression.name))
       ?.declarations?.[0];
     return Boolean(declaration) && (ts.isClassDeclaration(declaration)
       || ts.isVariableDeclaration(declaration) && Boolean(classExpressionOf(declaration)))
@@ -9300,7 +9309,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const viewed = viewKinds.size && (viewKindOf(own) || own === 'host<arraybuffer>');
       if (!viewed && (!argument || !typedOf(argument.sharedCollection))) return false;
       if (['getRandomValues', 'encodeInto', 'read', 'readInto', 'push', 'unshift', 'splice', 'fill',
-          'indexOf', 'lastIndexOf', 'includes', 'add', 'has', 'delete'].includes(callee.name.text)) return false;
+          'indexOf', 'lastIndexOf', 'includes', 'add', 'get', 'has', 'delete'].includes(callee.name.text)) return false;
       if (callee.name.text === 'set') {
         const recvType = safeValueType(typeAt(callee.expression));
         const recvInner = sharedCollectionOf(definedOf(recvType) ?? recvType)?.sharedCollection ?? recvType;
@@ -11874,7 +11883,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         if ((name === 'fromCharCode' || name === 'fromCodePoint') && ts.isIdentifier(receiver) && receiver.text === 'String'
             && builtin(receiver) && args.every(arg => arg.type === 'f64')) {
-          return { type: 'text', ir: { kind: 'textfromcodes', args: args.map(arg => arg.ir), points: name === 'fromCodePoint' } };
+          return { type: 'text', ir: wrapBindings(args.bindings, { kind: 'textfromcodes', args: args.map(arg => arg.ir), points: name === 'fromCodePoint' }) };
         }
         if (name === 'escape' && ts.isIdentifier(receiver) && receiver.text === 'RegExp' && builtin(receiver)) {
           if (args.length !== 1 || args[0].type !== 'text') fail(node, 'RegExp.escape requires one string argument');
@@ -12098,8 +12107,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
           && target.expression.text === 'Object' && builtin(target.expression) && target.name.text === 'hasOwn'
-          && args.length === 2 && dictOf(args[0].type) && args[1].type === 'text') {
-        return { type: 'bool', ir: { kind: 'dicthas', input: args[0].ir, key: args[1].ir, inherited: false } };
+          && args.length === 2 && dictOf(args[0].type) && ['text', 'f64'].includes(args[1].type)) {
+        // (A numeric key is the property name JavaScript converts it to.)
+        return { type: 'bool', ir: { kind: 'dicthas', input: args[0].ir, key: toText(args[1], node.arguments[1]), inherited: false } };
       }
       if (ts.isPropertyAccessExpression(target) && !q(target) && ts.isIdentifier(target.expression)
           && target.expression.text === 'Object' && builtin(target.expression)
@@ -18268,7 +18278,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (name !== 'FinalizationRegistry' && !(first && first.flags & ts.TypeFlags.NonPrimitive)) {
       const key = first && safeValueType(first);
-      if (key !== 'symbol' && key !== 'weakkey' && !classOf(key) && !recordOf(key)) {
+      if (key !== 'symbol' && key !== 'weakkey' && key !== DYN && !classOf(key) && !recordOf(key)) {
         // (A collection compared by identity is a shared handle, as a Map key is.)
         failShared(node, shareableKind(key), `${name} keys and targets must be symbols, class instances, object types (objects with identity) or object, not ${typeName(first)}`);
       }
@@ -18574,9 +18584,17 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return undefined;
     };
     let registrySymbol = false;
+    let dynamicKey = false;
     const object = (arg, expected) => {
       if (ts.isSpreadElement(arg)) fail(arg, 'spread arguments are unsupported');
-      const value = expression(arg, locals);
+      let value = expression(arg, locals);
+      // (An error or a Date is found by the identity a dynamic value of it has.)
+      if (expected === 'object' && ['error', 'caught', 'date'].includes(value.type)) value = { type: DYN, ir: coerce(value, DYN, arg) };
+      // (A primitive it may hold is no key: adding it throws.)
+      if (value.type === DYN && expected === 'object') {
+        dynamicKey = true;
+        return value.ir;
+      }
       if ((definedOf(value.type) ?? value.type) === DYN) {
         fail(arg, 'a dynamic value (from unknown, object or JSON.parse) as a weak key or target is unsupported; pass a class instance or an object type with identity');
       }
@@ -18586,7 +18604,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return value.ir;
       }
       if (!objectOf(value.type) && !sharedRecordOf(value.type) || definedOf(value.type)) {
-        fail(arg, 'a registered target or unregister token must be a symbol, a class instance or an object type with identity');
+        // (A collection as a key is a shared handle, whose identity the next lowering has.)
+        failShared(arg, expected && shareableKind(value.type),
+          'a registered target or unregister token must be a symbol, a class instance or an object type with identity');
       }
       return value.ir;
     };
@@ -18626,7 +18646,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return [object(pair.elements[0], key), coerce(owned(expression(pair.elements[1], locals), pair.elements[1]), value, pair.elements[1])];
         });
         return { type, ir: { kind: 'weakcall', op: 'new', type, args: lowered,
-          symbolcheck: (key === 'symbol' || key === 'weakkey') && lowered.length > 0 } };
+          symbolcheck: dynamicKey || (key === 'symbol' || key === 'weakkey') && lowered.length > 0 } };
       }
       if (kind === 'weakref') {
         if (args.length !== 1) fail(node, 'new WeakRef takes one target');
@@ -18667,7 +18687,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const result = { get: definedOf(value) ? value : optionalOf(value ?? 'f64'), has: 'bool', delete: 'bool', unregister: 'bool',
       deref: optionalOf(inner), set: receiverExpr.type, add: receiverExpr.type, register: 'void' }[op];
     const symbolcheck = registrySymbol || op === 'register' && (definedOf(inner) ?? inner) === 'weakkey'
-      || (key === 'symbol' || key === 'weakkey') && (op === 'set' || op === 'add');
+      || (dynamicKey || key === 'symbol' || key === 'weakkey') && (op === 'set' || op === 'add');
     return { type: result, ir: { kind: 'weakcall', op, args: [receiver, ...lowered], symbolcheck } };
   }
   function wellKnownSymbol(node) {
@@ -32976,9 +32996,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && ts.isCallExpression(parent.parent) && parent.parent.expression === parent) return;
     // Spreading into an array literal (`[...x, y]`) or `push`/`unshift` (`list.push(...x, y)`)
     // copies `x` before any later element or the mutation runs.
-    if (ts.isSpreadElement(parent) && (ts.isArrayLiteralExpression(parent.parent)
-        || ts.isCallExpression(parent.parent) && ts.isPropertyAccessExpression(parent.parent.expression)
-          && ['push', 'unshift', 'splice'].includes(parent.parent.expression.name.text))) return;
+    // So do `[...x.keys()]` (`values()`, `entries()`) and `Array.from(x)`, also as what a loop
+    // changing `x` goes over (`for (const key of [...x.keys()]) x.delete(key)`).
+    const iterator = ts.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent)
+      && ['keys', 'values', 'entries'].includes(parent.name.text) && ts.isCallExpression(parent.parent)
+      && parent.parent.expression === parent && !parent.parent.arguments.length ? parent.parent : read;
+    const taker = iterator.parent;
+    if (ts.isSpreadElement(taker) && (ts.isArrayLiteralExpression(taker.parent)
+        || ts.isCallExpression(taker.parent) && ts.isPropertyAccessExpression(taker.parent.expression)
+          && ['push', 'unshift', 'splice'].includes(taker.parent.expression.name.text))) return;
+    if (ts.isCallExpression(taker) && taker.arguments.length === 1 && taker.arguments[0] === iterator
+        && ts.isPropertyAccessExpression(taker.expression) && ts.isIdentifier(taker.expression.expression)
+        && taker.expression.expression.text === 'Array' && taker.expression.name.text === 'from'
+        && builtin(taker.expression.expression)) return;
     // `dst.set(read, offset?)` copies `read` immediately into `dst`; only `offset` runs while `read` is in use.
     if (ts.isCallExpression(parent) && parent.arguments[0] === read
         && ts.isPropertyAccessExpression(parent.expression) && !q(parent.expression) && !q(parent)

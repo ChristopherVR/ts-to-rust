@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { compareAwaited, compareStrings, rejects, success, workspace } from './support/compare.mjs';
+import { matchesNode } from './support/host.mjs';
 
 // WeakMap, WeakSet, WeakRef and FinalizationRegistry: object identity keys, no iteration, and
 // the observable behaviour that does not depend on when the garbage collector runs.
@@ -454,10 +455,155 @@ test('weak collections outside the exact subset fail at conversion', async t => 
   await rejects(t, [
     ['a WeakRef to object', 'export function f(n: Node): boolean { const r = new WeakRef<object>(n); return r.deref() !== undefined; }',
       /a WeakRef target must be a class instance or an object type, not object/u],
-    ['a dynamic value as a key', 'const m = new WeakMap<object, number>();\nfunction g(o: object | undefined): boolean { return o ? m.has(o) : false; }\n'
-      + 'export function f(): boolean { return g(undefined); }',
+    ['a dynamic value as a registered target', 'const r = new FinalizationRegistry<number>(() => {});\n'
+      + 'export function f(s: string): void { const o: unknown = JSON.parse(s); r.register(o as object, 1); }',
       /a dynamic value \(from unknown, object or JSON.parse\) as a weak key or target is unsupported/u],
     ['register as a value', 'export function f(n: Node): void { const r = new FinalizationRegistry<number>(() => {}); const x = r.register(n, 1); void x; }',
       /use register as a statement/u],
   ], NODE);
+});
+
+// `WeakMap<object, V>` and `WeakSet<object>` with dynamic values as keys: plain objects and arrays,
+// objects of the program (found by the same identity as through their static types), caught
+// errors, and primitives, which are never found and cannot be added.
+test('dynamic values are weak keys by identity', async t => {
+  await compareStrings(t, `
+interface Doc {
+  title: string;
+}
+class N {
+  constructor(public id = 0) { }
+}
+const seen = new WeakSet<object>();
+const ids = new WeakMap<object, number>();
+let next = 0;
+class Ids {
+  of(o: object): number { let i = ids.get(o); if (i === undefined) {
+    i = ++next;
+    ids.set(o, i);
+  } return i; }
+}
+const z = new Ids();
+function walk(v: unknown): number { if (typeof v !== 'object' || v === null)
+  return 1; if (seen.has(v))
+  return 100; seen.add(v); let t = 0; for (const x of Object.values(v))
+  t += walk(x); return t; }
+export function graph(): string { const o: Record<string, unknown> = { a: 1, b: { c: [1, 2] } }; o.self = o; return \`\${walk(o)},\${walk(o)},\${walk(JSON.parse('{"a":[1,{"b":2}]}'))}\`; }
+export function mixed(): string { const n = new N(1); const m = new N(1); ids.set(n, 50); const u: unknown = n; return [z.of(n), z.of(m), z.of(m), ids.get(m), ids.has(n), typeof u === 'object' && u !== null ? z.of(u) : -1, ids.delete(n), z.of(n)].join(); }
+export function docs(): string { const d: Doc = { title: 'x' }; const e: Doc = { title: 'x' }; const r = [z.of(d), z.of(e), z.of(d)]; return (r[0] === r[2]) + ',' + (r[0] === r[1]) + d.title; }
+export function bad(): string { const out: string[] = []; const five: unknown = JSON.parse('5'); const no: unknown = JSON.parse('null'); for (const v of [five, no, 'x', true, undefined]) {
+  try {
+    ids.set(v as object, 1);
+    out.push('set');
+  }
+  catch (e) {
+    out.push((e as Error).name + ':' + (e as Error).message);
+  }
+  try {
+    seen.add(v as object);
+  }
+  catch (e) {
+    out.push((e as Error).message);
+  }
+  out.push(String(ids.has(v as object)), String(ids.get(v as object)), String(seen.delete(v as object)));
+} return out.join('|'); }
+const errors = new WeakSet<object>();
+function chain(c: unknown): number { if (!(c instanceof Error) || errors.has(c))
+  return 0; errors.add(c); return 1 + chain(c.cause); }
+export function errs(): string { const inner = new Error('in'); const outer = new Error('out', { cause: inner }); return \`\${chain(outer)}\${chain(inner)}\${chain(new Error('in'))}\`; }
+`, ['graph', 'mixed', 'docs', 'bad', 'errs']);
+});
+
+test('dictionaries, arrays and typed arrays are weak keys, and functions weak values', async t => {
+  await compareStrings(t, `
+interface Style {
+  readonly basedOn?: string;
+  language?: string;
+}
+type Styles = Readonly<Record<string, Style>>;
+type Lang = 'ea' | 'bidi';
+type Resolver = (id: string | undefined) => {
+  language?: string;
+} | undefined;
+const resolvers: Record<Lang, WeakMap<object, Resolver>> = { ea: new WeakMap(), bidi: new WeakMap() };
+let made = 0;
+function cached<T extends Style, R extends object>(cache: WeakMap<object, (id: string | undefined) => R | undefined>, styles: Readonly<Record<string, T>>, create: () => (id: string | undefined) => R | undefined): (id: string | undefined) => R | undefined { let r = cache.get(styles); if (!r) {
+  r = create();
+  cache.set(styles, r);
+} return r; }
+function lang(k: Lang, styles: Styles, id: string): string | undefined { const r = cached(resolvers[k], styles, () => { made++; return (i: string | undefined) => i === undefined ? undefined : styles[i]; }); return r(id)?.language; }
+const defaults = new WeakMap<object, string | undefined>();
+function first(styles: Styles): string | undefined { if (!defaults.has(styles)) {
+  made += 10;
+  defaults.set(styles, Object.keys(styles)[0]);
+} return defaults.get(styles); }
+const sums = new WeakMap<Uint8Array, number>();
+const visited = new WeakSet<object>();
+export function f(): string { const s: Styles = { a: { language: 'x' }, b: {} }; const t: Styles = { a: { language: 'y' } }; const b = new Uint8Array([1, 2]); const l = [1]; sums.set(b, 3); visited.add(b); visited.add(l); l.push(2); const g = first({}); const other = b.slice(); const p = visited.has(b), q = visited.has(l), r = visited.has([1, 2]); return [lang('ea', s, 'a'), lang('ea', s, 'b'), lang('bidi', s, 'a'), lang('ea', t, 'a'), made, first(s), first(s), g, made, sums.get(b), sums.has(other), p, q, r].join(); }
+`, ['f']);
+});
+
+test('an object parameter of a method is a weak key', async t => {
+  await compareStrings(t, `
+interface Port {
+  name: string;
+}
+interface Range {
+  row: number;
+}
+class Refs {
+  readonly #areas = new WeakMap<object, {
+    sheet: Port;
+    areas: readonly Range[];
+  }>();
+  remember(key: object, sheet: Port, areas: readonly Range[]): void { this.#areas.set(key, { sheet, areas }); }
+  reference(key: object | undefined): {
+    sheet: Port;
+    areas: readonly Range[];
+  } { const ref = key && this.#areas.get(key); if (!ref)
+    throw new Error('none'); return ref; }
+}
+class Obj {
+  n = 1;
+}
+export function f(): string { const r = new Refs(); const o = new Obj(); const p: Port = { name: 'p' }; r.remember(o, p, [{ row: 2 }]); let s = r.reference(o).sheet.name + r.reference(o).areas.length; p.name = 'q'; s += r.reference(o).sheet.name; try {
+  r.reference(new Obj());
+}
+catch (e) {
+  s += (e as Error).message;
+} return s; }
+`, ['f']);
+});
+
+test('dictionaries of unknown values are weak keys', async t => {
+  await compareStrings(t, `
+interface XmlObject {
+  [key: string]: unknown;
+}
+const order = new WeakMap<XmlObject, string[]>();
+export function f(): string { const a: XmlObject = { x: 1 }; const b: XmlObject = { x: 1 }; order.set(a, ['p', 'q']); return \`\${order.get(a)?.join('|')}\${order.has(b)}\${order.delete(a)}\${order.has(a)}\`; }
+`, ['f']);
+});
+
+test('a WeakMap keyed by objects with declared and open keys', async t => {
+  await compareStrings(t, `
+interface XmlObject {
+  [key: \`@_\${string}\`]: string | undefined;
+  '#text'?: string;
+  [key: string]: XmlObject | XmlObject[] | string | undefined;
+}
+const order = new WeakMap<XmlObject, readonly string[]>();
+const marked = new WeakSet<XmlObject>();
+const link = new WeakMap<XmlObject, XmlObject>();
+function mark(n: XmlObject, names: string[]): XmlObject { order.set(n, names); marked.add(n); return n; }
+export function f(): string { const a: XmlObject = { '@_x': '1', kid: { '#text': 'k' } }; mark(a, ['p', 'q']); link.set(a, a['kid'] as XmlObject); const c = { ...a }; return \`\${order.get(a)?.join('|')}\${order.has(c)}\${marked.has(a)}\${marked.has(a['kid'] as XmlObject)}\${link.get(a)?.['#text']}\${link.get(a) === a['kid']}\${[...(order.get(c) ?? [])].length}\`; }
+`, ['f']);
+});
+
+test('Dates held by dynamic values are weak keys', async t => {
+  await matchesNode(t, `
+const held = new WeakSet<object>();
+function add(x: unknown): boolean { const o = x as object; const h = held.has(o); held.add(o); return h; }
+export function f(): string { const d = new Date(0); const e = new Date(0); return [add(d), add(e), add(d), held.has(d), held.has(new Date(0)), add(new Map<string, number>()), add([1])].join(); }
+`);
 });

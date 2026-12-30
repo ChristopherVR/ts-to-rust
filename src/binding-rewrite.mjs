@@ -368,8 +368,8 @@ function caughtPattern(context, node) {
 // ---- Callbacks given a `this` --------------------------------------------------------------------
 
 // `xs.map(callback, thisArg)` (and the other built-in methods with a `thisArg` parameter):
-// - an arrow function, or a function expression or declaration that does not use `this`, ignores
-//   the thisArg, which is dropped when reading it has no effects;
+// - an arrow function, a function expression or declaration that does not use `this`, or a
+//   callback the function was given (see `forwardedCallback`) ignores the thisArg, which is dropped when reading it has no effects;
 // - a function expression given the `this` it is written in, or a const, is that function as an
 //   arrow, reading the const where it read `this`;
 // - `obj.method` given `obj` (`this` or a const) is an arrow calling the method on it with the
@@ -387,11 +387,13 @@ function thisArgCallback(context, node) {
   const callback = strip(node.arguments[index - 1]);
   const pure = thisArg.kind === K.ThisKeyword || thisArg.kind === K.NullKeyword || ts.isLiteralExpression(thisArg)
     || ts.isIdentifier(thisArg) && stableName(checker, thisArg);
-  if (!pure) return false;
   const drop = () => {
     list.push({ start: node.arguments[index - 1].end, end: node.arguments[index].end, text: '' });
     return true;
   };
+  const given = ts.isIdentifier(thisArg) && checker.getSymbolAtLocation(thisArg)?.valueDeclaration;
+  if ((pure || given && ts.isParameter(given)) && forwardedCallback(checker, callback)) return drop();
+  if (!pure) return false;
   if (ts.isArrowFunction(callback)) return drop();
   if (ts.isFunctionExpression(callback) || ts.isIdentifier(callback)) {
     let fn = callback;
@@ -437,6 +439,16 @@ function thisArgCallback(context, node) {
     return true;
   }
   return false;
+}
+
+// Whether `node` names a parameter holding a function whose type declares no `this`
+// (`forEach(callback, thisArg) { super.forEach(callback, thisArg); }`). A function using `this`
+// cannot be such a value (passing one fails conversion), so the thisArg given with it is not seen.
+export function forwardedCallback(checker, node) {
+  const declaration = ts.isIdentifier(node) && checker.getSymbolAtLocation(node)?.valueDeclaration;
+  if (!declaration || !ts.isParameter(declaration)) return false;
+  const signatures = checker.getTypeAtLocation(node).getCallSignatures();
+  return signatures.length > 0 && signatures.every(signature => !signature.thisParameter);
 }
 
 // Whether `fn` declares `name` (as a parameter, variable or function) somewhere inside it.

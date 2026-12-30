@@ -269,3 +269,28 @@ test('local and conditional ErrorOptions match Node.js', t => programs(t, {
     }
   `,
 }));
+
+test('String.fromCharCode and fromCodePoint take spread bytes and arrays', async t => {
+  await compareStrings(t, `
+const log: string[] = [];
+const n = (v: number): number => { log.push(String(v)); return v; };
+export function g(bytes: Uint8Array, units: readonly number[]): string {
+  const at = 1;
+  return [String.fromCharCode(...bytes.subarray(at, at + 5)), String.fromCharCode(...bytes), String.fromCharCode(n(65), ...units, n(65602), ...new Uint16Array([0xd83d, 0xde00])),
+    String.fromCodePoint(...units), String.fromCharCode(...String.fromCharCode(...units).split('').map(c => c.charCodeAt(0) + 1))].join('|');
+}
+export function f(): string { let e = ''; try {
+  e = String.fromCodePoint(...[65, -1, 1.5]);
+}
+catch (x) {
+  e = (x as Error).message;
+} return g(new Uint8Array([65, 66, 67, 68, 69, 70, 71]), [97, 98, 0x10041 & 0xffff]) + log.join() + e; }
+`, ['f']);
+});
+
+test('a spread tuple of code points', async t => {
+  await compareStrings(t, `
+export function g(bytes: Uint8Array): string { return String.fromCharCode(...bytes) + String.fromCodePoint(...[65, 0x1f600]) + String.fromCharCode(...Array.from(bytes, b => b + 1)); }
+export function f(): string { return g(new Uint8Array([65, 66, 67, 68, 69, 70, 71])); }
+`, ['f']);
+});

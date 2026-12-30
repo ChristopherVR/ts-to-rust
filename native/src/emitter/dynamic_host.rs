@@ -110,6 +110,12 @@ impl Emitter<'_> {
         let mut methods = format!(
             "    fn address(&self) -> usize {{ {address} }}\n    fn constructor(&self) -> &'static str {{ {constructor} }}\n    fn keys(&self) -> ::std::vec::Vec<::std::vec::Vec<u16>> {{ {keys} }}\n    fn property(&self, key: &[u16]) -> ::core::option::Option<{DYN}::Value> {{ {property} }}\n    fn inherits(&self, key: &[u16]) -> bool {{ {inherits} }}\n    fn json(&self, out: &mut ::std::vec::Vec<u16>) -> ::core::result::Result<(), self::__tsr_error::Error> {{ {json} }}\n    fn text(&self) -> ::std::vec::Vec<u16> {{ {text} }}\n"
         );
+        // As a key of a weak collection, which finds the object by the same address.
+        if address == "self.address()" && self.output.borrow().contains("self::__tsr_weak::") {
+            methods.push_str(&format!(
+                "    fn watch(&self) -> ::core::option::Option<{DYN}::Watch> {{ let weak = self.downgrade(); ::core::option::Option::Some(::std::boxed::Box::new(move || weak.upgrade().map(|held| {DYN}::Value::Host(::std::sync::Arc::new(held))))) }}\n"
+            ));
+        }
         if let Some(body) = readable {
             methods.push_str(&format!("    fn readable(&self) -> bool {{ {body} }}\n"));
         }

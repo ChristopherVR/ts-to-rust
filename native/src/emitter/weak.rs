@@ -10,6 +10,13 @@ const SET_ERROR: &str = "Invalid value used in weak set";
 
 impl Emitter<'_> {
     fn check_weak_symbol(&self, key: Scalar, name: &str, message: &str) -> String {
+        if key == Scalar::dynamic() {
+            // A primitive held by a dynamic value.
+            return self.weak_type_error(
+                &format!("self::__tsr_weak::Target::registered({name}).is_some()"),
+                &format!("{message:?}.encode_utf16().collect::<::std::vec::Vec<_>>()"),
+            );
+        }
         if key != Scalar::symbol() && key != Scalar::mixed_key() {
             return String::new();
         }
@@ -17,6 +24,16 @@ impl Emitter<'_> {
             &format!("{name}.key().is_some()"),
             &format!("{message:?}.encode_utf16().collect::<::std::vec::Vec<_>>()"),
         )
+    }
+
+    /// The type whose values a key is checked for: a collection of `object` also takes dynamic
+    /// values, which can hold primitives.
+    fn weak_key_type(&self, arg: &Expr, key: Scalar, scope: &Scopes) -> Result<Scalar> {
+        if key.is_weak_object() {
+            self.expression_type(arg, scope)
+        } else {
+            Ok(key)
+        }
     }
 
     fn weak_type_error(&self, condition: &str, message: &str) -> String {
@@ -109,7 +126,9 @@ impl Emitter<'_> {
             // `object` (a `WeakMap<object, V>` key) takes any object with identity.
             let any = expected.is_none_or(Scalar::is_weak_object);
             if expected.is_some_and(|expected| expected != ty && !any)
-                || !(ty.is_class() || ty.record_name().is_some())
+                || !(ty.is_class()
+                    || ty.record_name().is_some()
+                    || ty == Scalar::dynamic() && expected.is_some())
             {
                 return invalid(format!("a weak key or target must be an object, got {ty}"));
             }
@@ -174,7 +193,7 @@ impl Emitter<'_> {
                     parts.push_str(&format!("let {name} = {rust}; "));
                     if !map || index % 2 == 0 {
                         adds.push_str(&self.check_weak_symbol(
-                            key,
+                            self.weak_key_type(arg, key, scope)?,
                             &name,
                             if map { MAP_ERROR } else { SET_ERROR },
                         ));
@@ -308,7 +327,8 @@ impl Emitter<'_> {
                 let key_name = self.fresh_local_name("__tsr_key", scope);
                 let held = self.fresh_local_name("__tsr_value", scope);
                 let map = self.fresh_local_name("__tsr_weak", scope);
-                let check = self.check_weak_symbol(key, &key_name, MAP_ERROR);
+                let checked = self.weak_key_type(&args[1], key, scope)?;
+                let check = self.check_weak_symbol(checked, &key_name, MAP_ERROR);
                 (
                     recv_ty,
                     format!(
@@ -324,7 +344,8 @@ impl Emitter<'_> {
                 let name = self.fresh_local_name("__tsr_key", scope);
                 let set = self.fresh_local_name("__tsr_weak", scope);
                 let value = object(&args[1], Some(key))?;
-                let check = self.check_weak_symbol(key, &name, SET_ERROR);
+                let checked = self.weak_key_type(&args[1], key, scope)?;
+                let check = self.check_weak_symbol(checked, &name, SET_ERROR);
                 (
                     recv_ty,
                     format!(

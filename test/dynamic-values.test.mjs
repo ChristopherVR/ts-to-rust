@@ -1204,3 +1204,89 @@ export function inferred(): string {
 }
 `, ['written', 'library', 'inferred']);
 });
+
+// Object types with a string index and declared properties, or template keys, beside it.
+test('an object type of declared and open keys is a dynamic value', async t => {
+  await compareStrings(t, `
+interface Opts {
+  name: string;
+  count?: number;
+  tags: string[];
+  [k: string]: unknown;
+}
+function show(o: Opts): string { return o.name.toUpperCase() + (o.count ?? 0) + o.tags.length + String(o['extra']) + ('count' in o); }
+export function f(): string { const o: Opts = { name: 'n', tags: ['a'], extra: true }; const before = show(o); o.count = 3; o.tags.push('b'); o.name += '!'; const { name, ...rest } = o; const copy: Opts = { ...o, name: 'c' }; copy.tags.push('z'); return [before, show(o), name, Object.keys(rest).join('+'), show(copy), o.count > 2, JSON.stringify(o)].join(); }
+`, ['f']);
+});
+
+test('recursive data with declared keys', async t => {
+  await compareStrings(t, `
+interface Xo {
+  '#text'?: string;
+  [key: string]: Xo | Xo[] | string | undefined;
+}
+export function f(): string { const a: Xo = { kid: { '#text': 'k' }, '#text': 'z' }; const c = a['kid']; const t: string | undefined = a['#text']; return \`\${t?.length}\${t}\${typeof c === 'object' && !Array.isArray(c) ? c['#text'] : ''}\${Object.keys(a).join()}\`; }
+`, ['f']);
+});
+
+test('recursive data with template keys', async t => {
+  await compareStrings(t, `
+interface Xo {
+  [k: \`@_\${string}\`]: string | undefined;
+  [key: string]: Xo | Xo[] | string | undefined;
+}
+export function f(): string { const a: Xo = { kid: { '@_b': 'k' }, '@_c': 'z' }; const c = a['kid']; const t: string | undefined = a['@_c']; return \`\${t?.length}\${t}\${typeof c === 'object' && !Array.isArray(c) ? c['@_b'] : ''}\${Object.keys(a).join()}\`; }
+`, ['f']);
+});
+
+test('the objects declared keys hold are shared', async t => {
+  await compareStrings(t, `
+interface P {
+  x: number;
+}
+class C {
+  v = 1;
+}
+interface Opts {
+  pos: P;
+  c?: C;
+  m?: Map<string, number>;
+  [k: string]: unknown;
+}
+export function f(): string { const p: P = { x: 1 }; const o: Opts = { pos: p }; o.pos.x = 5; const q = o.pos; q.x++; return [p.x, o.pos.x, o.pos === p].join(); }
+`, ['f']);
+});
+
+test('the class instances declared keys hold are shared', async t => {
+  await compareStrings(t, `
+class C {
+  v = 1;
+}
+interface Opts {
+  c?: C;
+  [k: string]: unknown;
+}
+export function f(): string { const c = new C(); const o: Opts = { c }; o.c!.v = 5; const q = o.c; q!.v++; return [c.v, o.c?.v, o.c === c, o['c'] === c].join(); }
+`, ['f']);
+});
+
+test('the collections declared keys hold are shared', async t => {
+  await compareStrings(t, `
+interface Opts {
+  m?: Map<string, number>;
+  list: number[];
+  [k: string]: unknown;
+}
+export function f(): string { const m = new Map([['a', 1]]); const list = [1]; const o: Opts = { m, list }; o.m!.set('b', 2); o.list.push(3); list.push(4); return [m.size, o.m?.size, o.m === m, list.join('+'), o.list.length].join(); }
+`, ['f']);
+});
+
+test('the functions declared keys hold are called', async t => {
+  await compareStrings(t, `
+interface Opts {
+  cb?: (n: number) => number;
+  [k: string]: unknown;
+}
+export function f(): string { const o: Opts = { cb: n => n + 1 }; return [o.cb?.(1), typeof o.cb].join(); }
+`, ['f']);
+});
