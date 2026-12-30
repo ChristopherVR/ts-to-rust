@@ -5,7 +5,7 @@ import { argumentReader } from './arguments.mjs';
 import vm from 'node:vm';
 import { consumerFiles, originalCalleeText, lowerPackages, originOf, packageHost } from './js-lane.mjs';
 import { workspaceRoot } from './workspace-root.mjs';
-import { domTypeEdits, domTypeNote, receiverAssertions, XMLDOM } from './dom-types.mjs';
+import { domTypeEdits, assertionEdits, domAssertions, domTypeNote, importEdit, XMLDOM } from './dom-types.mjs';
 import { JsError } from './js-model.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { instantiated, rewriteNamespaces } from './namespaces.mjs';
@@ -42,6 +42,7 @@ import { rewriteGapArrays } from './gap-arrays.mjs';
 import { createGapExtras, readsGaps } from './gap-extras.mjs';
 import { liftsIndexRefusal, rewriteIndexWrites } from './index-writes.mjs';
 import { rewriteEverydayForms } from './everyday-forms.mjs';
+import { withoutUnreachedMethods } from './unreached-methods.mjs';
 import { rewriteAssertedForms, rewriteLateLocals } from './late-forms.mjs';
 import { specializeGenerics } from './specialize.mjs';
 import { inferredType, instantiateType } from './instantiate.mjs';
@@ -512,7 +513,9 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
       dom = compilePackages.includes(XMLDOM) ? domTypeEdits(callers, programFiles) : undefined;
       if (dom && !dom.edits.size) dom = undefined;
       lowered = lowerPackages(input, project && workspaceRoot(dirname(project)), compilePackages, sources, { builtinPackages, callers,
-        programEdits: dom?.edits, programImports: dom && new Map([[XMLDOM, dom.classes]]) });
+        programEdits: dom?.edits,
+        // (A program that only names the types gets its nodes from a caller, made by these.)
+        programImports: dom && new Map([[XMLDOM, new Set([...dom.classes, 'DOMImplementation', 'DOMParser'])]]) });
       if (dom) dom.callers = callers;
     } catch (error) {
       if (error instanceof JsError) throw new Error(error.message);
@@ -543,21 +546,25 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   if (settled) [program, diagnostics] = [settled, []];
   if (!diagnostics.length && !dom) program = preferOwnNodeDeclarations(program, input, options, host, errorsOf);
   source = program.getSourceFile(input);
-  // Receivers lib.dom declares present that xmldom's classes may leave null get a non-null
-  // assertion, until the program checks (each round asserts receivers of the last).
-  for (let round = 0; dom && diagnostics.length && round < 16; round++) {
-    const positions = receiverAssertions(diagnostics, file => {
+  // Where lib.dom promises more of a value than xmldom's class does, the program's expression gets
+  // the assertion its own types make, until the program checks (each round asserts what the last
+  // one left; see src/dom-types.mjs).
+  const domAsserted = new Map();
+  for (let round = 0; dom && (diagnostics.length || !round) && round < 24; round++) {
+    const rewrittenFile = file => {
       const consumer = lowered.consumers.get(resolve(file.fileName));
       if (consumer) return consumer;
-      const original = dom.callers.getSourceFile(file.fileName);
-      return original && !original.isDeclarationFile && { source: original, map: [{ at: 0, origin: 0, mapped: true }] };
-    });
-    if (!positions.length) break;
-    for (const { file, position } of positions) {
-      if (!lowered.edits.has(file.source)) lowered.edits.set(file.source, []);
-      lowered.edits.get(file.source).push({ start: position, end: position, text: '!' });
+      const own = dom.callers.getSourceFile(file.fileName);
+      return own && !own.isDeclarationFile && { source: own, map: [{ at: 0, origin: 0, mapped: true }] };
+    };
+    if (!domAssertions(diagnostics, { original: dom.callers.getTypeChecker(), checker: program.getTypeChecker(), rewrittenFile, made: domAsserted,
+      files: program.getSourceFiles().filter(file => lowered.consumers.has(resolve(file.fileName))) })) break;
+    const edits = new Map(lowered.edits);
+    for (const [file, own] of domAsserted) {
+      const { edits: assertions, classes } = assertionEdits(file, own);
+      edits.set(file, [...(edits.get(file) ?? []), ...importEdit(classes, dom.named.get(file)), ...assertions]);
     }
-    lowered.consumers = consumerFiles(lowered.edits);
+    lowered.consumers = consumerFiles(edits);
     host = programHost();
     program = ts.createProgram({ rootNames: hostRoots(input, options), options, host });
     source = program.getSourceFile(input);
@@ -812,6 +819,10 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     if (!narrowed) return first;
   } catch (error) {
     if (first) throw error;
+    // Refused for a method nothing calls: converted without such methods, and refused for what it
+    // is refused for then (src/unreached-methods.mjs).
+    const reached = withoutUnreachedMethods(error, program, source, host, errorsOf);
+    if (reached) return convert(reached.getSourceFile(input), reached);
     // Locals that closures mention before they have a value (src/late-forms.mjs).
     const late = rewriteLateLocals(program, source, host, errorsOf);
     if (late) {
@@ -1997,9 +2008,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // synthetic class holding the collection in its one field, `items`, so that every reference
   // sees every change and `===` compares identity, as in JavaScript (see `analyzeSource`).
   const sharedCollections = new Map();
+  // (The program, or a JavaScript package's typed source, may declare classes of the same names.)
+  const declaredShared = new Set(!sharedKinds.size ? [] : program.getSourceFiles().filter(file => !file.isDeclarationFile)
+    .flatMap(file => file.text.match(/\bShared(?:Array|Dict|Map|Set|Typed)\d+_*\b/gu) ?? []));
   for (const kind of sharedKinds) {
-    const name = 'Shared' + { array: 'Array', dict: 'Dict', map: 'Map', set: 'Set', typed: 'Typed' }[/^[a-z]+/u.exec(kind)[0]]
+    let name = 'Shared' + { array: 'Array', dict: 'Dict', map: 'Map', set: 'Set', typed: 'Typed' }[/^[a-z]+/u.exec(kind)[0]]
       + (sharedCollections.size + 1);
+    while (declaredShared.has(name)) name += 'N';
     const info = { synthetic: true, sharedCollection: kind, tsName: name, name, abstract: false, fields: [],
       members: new Map(), statics: new Map(), redeclared: [], methods: [], depth: 0, irNames: new Set() };
     info.root = info;
@@ -4084,14 +4099,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // Rewrap each possible member, keeping undefined. A guard may have
     // removed some tags before the remaining values flow to a different union.
     const from = unionAt(value.type);
-    if (union && from && nullishOf(target) && from.type !== union.type
-        && from.members.every(member => union.members.includes(member))) {
+    // (A `T | null | undefined` of one of the union's scalars is repacked in the same way.)
+    const scalar = nullishOf(value.type) && ['text', 'f64', 'bool'].includes(nullishOf(value.type)) ? nullishOf(value.type) : undefined;
+    if (union && nullishOf(target) && (from ? from.type !== union.type && from.members.every(member => union.members.includes(member))
+      : union.members.includes(scalar))) {
       // Repack only the defined member. Keep the two layers for null and
       // undefined independent, even when the source already carries both.
       if (nullishOf(value.type)) {
         const name = '__tsr_chain' + chainCount++;
         const held = { kind: 'variable', name };
-        const inner = { type: optionalOf(from.type), ir: { kind: 'unwrap', value: held } };
+        const inner = { type: optionalOf(from?.type ?? scalar), ir: { kind: 'unwrap', value: held } };
         return { kind: 'bind', name, value: value.ir, then: { kind: 'conditional',
           test: { kind: 'isundefined', value: held, negate: false },
           yes: { kind: 'undefined', type: target },
@@ -4201,7 +4218,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: 'optionalchain', input: value.ir, name,
         then: widenedRecord({ type: definedOf(value.type), ir: { kind: 'variable', name } }, definedOf(target), node) };
     }
-    const widened = widenedArray(value, target, node);
+    const widened = widenedArray(value, target, node) ?? tupleItems(value, target, node);
     if (widened) return widened;
     // A value set into an optional `T | null | undefined` (`x?: T | null`): it is set.
     if (nullishOf(definedOf(target) ?? '')) return { kind: 'some', value: toNullish(value, definedOf(target), node) };
@@ -4353,6 +4370,27 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       : widenedRecord({ type: element, ir: { kind: 'variable', name } }, wanted, node);
     return { kind: 'arraycallback', op: 'map', input: input.ir,
       callback: { type: wanted, element: name, body: [{ kind: 'return', value: bodyValue }] } };
+  }
+
+  // A constant made by `[a, b] as const`, given where a read-only array is expected: an array of
+  // its elements. Nothing can write to the elements of either, so the copy is exact.
+  function tupleItems(value, target, node) {
+    const wanted = elementOf(target);
+    if (!wanted || !tupleOf(value.type) || !node || !ts.isExpression(node) || !ts.isIdentifier(stripParens(node))) return undefined;
+    const declaration = checker.getSymbolAtLocation(stripParens(node))?.valueDeclaration;
+    const made = declaration && ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const
+      && declaration.initializer && stripParens(declaration.initializer);
+    if (!made || !ts.isAsExpression(made) || !ts.isConstTypeReference(made.type) || !ts.isArrayLiteralExpression(stripParens(made.expression))) return undefined;
+    const context = checker.getContextualType(node);
+    if (!context || !checker.isArrayType(context) || context.symbol?.name !== 'ReadonlyArray') return undefined;
+    const types = checker.getTypeArguments(checker.getTypeAtLocation(node));
+    const fields = recordFields(value.type);
+    if (!fields || fields.length !== types.length) return undefined;
+    const name = '__tsr_tuple' + chainCount++;
+    const input = value.ir.kind === 'variable' ? value.ir : { kind: 'variable', name };
+    const list = { kind: 'arrayliteral', type: target, items: fields.map((field, index) =>
+      coerce({ type: field.type, ir: { kind: 'field', input, name: field.name }, checked: types[index] }, wanted, node)) };
+    return input === value.ir ? list : { kind: 'bind', name, value: value.ir, then: list };
   }
 
   // Whether the value at `node` is a parameter's default: a parameter with a default is never
@@ -11090,6 +11128,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           chainValues.delete(node.left);
         }
       }
+      // `a && b` of a boolean `a` that may be empty: `b` when it is true, else `a` itself.
+      if (operator === K.AmpersandAmpersandToken && (nullishOf(left.type) ?? definedOf(left.type)) === 'bool'
+          && (nullishOf(right.type) ?? definedOf(right.type) ?? right.type) === 'bool') {
+        const type = valueType(checker.getTypeAtLocation(node));
+        if (type && (type === left.type || nullishOf(type) === 'bool')) {
+          const name = '__tsr_and' + chainCount++;
+          const held = { type: left.type, ir: { kind: 'variable', name } };
+          chainValues.set(node.left, held);
+          try {
+            return { type, ir: { kind: 'bind', name, value: left.ir, then: { kind: 'conditional', test: condition(node.left, locals).ir,
+              yes: coerce(right, type, node.right), no: coerce(held, type, node.left) } } };
+          } finally {
+            chainValues.delete(node.left);
+          }
+        }
+      }
       // `a || b` of a pure, possibly empty `a`: `a` when it is truthy (then defined), else `b`.
       if (operator === K.BarBarToken && isPure(node.left) && (definedOf(left.type) || nullishOf(left.type))) {
         let type = valueType(checker.getTypeAtLocation(node));
@@ -13329,6 +13383,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         key: { kind: 'numbertext', value: key.ir }, inherited: false } };
     }
     if (recordOf(object.type) && ['text', 'symbol'].includes(key.type)) return recordHasOwn(node, object, key, locals);
+    if (elementOf(object.type) && key.type === 'f64' && !holes.holeyInput(objectNode, locals)) {
+      // An array without holes: its own indexes.
+      const [list, index] = ['__tsr_owner', '__tsr_index'].map(prefix => prefix + chainCount++);
+      const at = { kind: 'variable', name: index };
+      const both = (left, right) => ({ kind: 'binary', op: '&&', left, right });
+      // (The array is read where its length is, unless evaluating the key could change it.)
+      const plain = isPure(objectNode) && isPure(keyNode);
+      const tested = { kind: 'bind', name: index, value: key.ir,
+        then: both(both({ kind: 'binary', op: '>=', left: at, right: numberIr('f64', '0') },
+          { kind: 'binary', op: '<', left: at, right: { kind: 'arraylength', input: plain ? object.ir : { kind: 'variable', name: list } } }),
+        { kind: 'binary', op: '===', left: { kind: 'math', name: 'floor', value: at }, right: at }) };
+      return { type: 'bool', ir: plain ? tested : { kind: 'bind', name: list, value: object.ir, then: tested } };
+    }
     fail(node, 'hasOwnProperty.call is supported on dictionaries, array-like objects and records');
   }
 
@@ -15115,6 +15182,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const accumulator = reduce && element === DYN && dynamic.anyArray(target.expression)
       && stripParens(node.arguments[0]).parameters?.[0];
     if (accumulator && accumulator.type) callType = valueType(checker.getTypeAtLocation(accumulator)) ?? callType;
+    // (`map(() => undefined)` making a `(T | undefined)[]`: an array of that type, all undefined.)
+    if (op === 'map' && elementOf(callType) === 'unit') {
+      const wanted = checker.getContextualType(node);
+      const made = wanted && valueType(checker.getNonNullableType(wanted));
+      if (definedOf(elementOf(made ?? '') ?? '')) callType = made;
+    }
     // (An accumulator that is a function is an owned one, given to each call and returned by it.)
     if (reduce && fnOf(callType)) callType = toFunc(callType) ?? callType;
     if (op !== 'foreach' && !callType) fail(node, 'unsupported result type: ' + typeName(checker.getTypeAtLocation(node)));
@@ -17281,7 +17354,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const held = element && (definedOf(element) ?? nullishOf(element)
         ?? (element === 'optionalnumber' ? 'f64' : element === 'optionaltext' ? 'text' : undefined));
       // (A union of numbers, strings and booleans compares the member held and its value.)
-      const mixed = unionOf(held ?? element ?? '')?.every(member => ['f64', 'text', 'bool'].includes(member));
+      // (An object in such a union is found by its identity.)
+      const mixed = unionOf(held ?? element ?? '')?.every(member => ['f64', 'text', 'bool'].includes(member) || classOf(member) || sharedRecordOf(member));
       // Objects are found by identity: records need it, and arrays and other collections are
       // shared. (An `Error` in an `(Error | undefined)[]` has no comparison that way yet.)
       const object = held ?? element;
@@ -20535,12 +20609,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return undefined;
     };
-    const defined = definedOf(element);
+    const defined = nullishOf(element) ?? definedOf(element);
     let body;
     if (defined) {
       const inner = '__tsr_chain' + chainCount++;
       const then = text(defined, { kind: 'variable', name: inner });
-      body = then && { kind: 'bytefallback', left: { kind: 'optionalchain', input: read, name: inner, then },
+      const input = nullishOf(element) ? { kind: 'nullish', op: 'flatten', value: read } : read;
+      body = then && { kind: 'bytefallback', left: { kind: 'optionalchain', input, name: inner, then },
         right: { kind: 'textliteral', units: [] } };
     } else body = text(element, read);
     if (!body) return undefined;
@@ -30862,6 +30937,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (['f64', 'bool', 'text', 'bigint', 'symbol', 'undefined', 'unit', 'nullunit'].includes(plain) || /^(?:array|typed)</u.test(plain)) {
       return presentTest(value, value.type, () => FALSE);
     }
+    // (`undefined` and `null` are no instances.)
+    if (plain !== value.type && objectOf(plain) && !info.generic) {
+      return presentTest(value, value.type, ir => info.root.name === objectOf(plain) ? { kind: 'instanceof', value: ir, class: info.name } : FALSE);
+    }
     if (!objectOf(value.type)) fail(node.left, 'instanceof requires an object of a compiled class');
     if (info.generic) {
       // `x instanceof Box` holds for every instantiation of Box in x's hierarchy.
@@ -30874,6 +30953,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       return { type: 'bool', ir: candidates.map(instance => ({ kind: 'instanceof', value: value.ir, class: instance.name }))
         .reduce((left, right) => ({ kind: 'binary', op: '||', left, right })) };
+    }
+    // An object of another hierarchy is no instance of the class. (A constant, so that the branch
+    // it guards, typed for the other class, is not compiled here.)
+    if (info.root.name !== objectOf(value.type)) {
+      return { type: 'bool', ir: value.ir.kind === 'variable' ? FALSE
+        : { kind: 'bind', name: '__tsr_instance_input' + chainCount++, value: value.ir, then: FALSE } };
     }
     return { type: 'bool', ir: { kind: 'instanceof', value: value.ir, class: info.name } };
   }

@@ -13,6 +13,7 @@
 //   interface P { a: X; [k: string]: unknown }  interface P { a: X }, where nothing uses the rest
 //   type P = Record<string, X | Y> & { a?: X }  type P = Record<string, X | Y>, reading `p.a as X`
 //   const { a, ...rest } = dictionary;    const d = dictionary, a = d['a'], rest = { ...d }; delete rest['a'];
+//   list.forEach((x, i) => (out[i] = x))  list.forEach((x, i) => { out[i] = x; })
 //
 // The program written must check as TypeScript; a form that does not is left as it was.
 import ts from 'typescript';
@@ -34,7 +35,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests];
+const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks];
 
 export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
@@ -403,6 +404,24 @@ function restParts(node, checker) {
   const keyword = list.getText().slice(0, node.getStart() - list.getStart());
   return [{ start: list.getStart(), end: node.initializer.getStart(), text: `const ${name}: ${parts.text} = ` },
     { start: statement.end, end: statement.end, text: `${statement.getText().endsWith(';') ? '' : ';'} ${keyword}${parts.reads.join(', ')};${parts.deletes}` }];
+}
+
+// An assignment as the whole body of an arrow `forEach` calls: its value goes nowhere, so it is a
+// statement.
+function statementCallbacks(node, list, { checker, isLibrary }) {
+  if (!ts.isArrowFunction(node) || ts.isBlock(node.body) || node.modifiers?.length) return;
+  const body = bare(node.body);
+  const changes = ts.isBinaryExpression(body) && ts.isAssignmentOperator(body.operatorToken.kind)
+    || ts.isPrefixUnaryExpression(body) && (body.operator === K.PlusPlusToken || body.operator === K.MinusMinusToken)
+    || ts.isPostfixUnaryExpression(body) || ts.isDeleteExpression(body);
+  const at = outermost(node);
+  const call = at.parent;
+  if (!changes || !ts.isCallExpression(call) || call.arguments[0] !== at || !ts.isPropertyAccessExpression(call.expression)
+    || call.expression.name.text !== 'forEach') return;
+  const declarations = checker.getSymbolAtLocation(call.expression.name)?.declarations;
+  if (!declarations?.length || !declarations.every(declaration => isLibrary(declaration.getSourceFile()))) return;
+  list.push({ start: node.body.getStart(), end: node.body.end, parts: [{ text: '{ ' },
+    { text: body.getText(), origin: body.getStart(), verbatim: true }, { text: '; }' }] });
 }
 
 // A dictionary's other entries: a copy of it without the keys the pattern names,

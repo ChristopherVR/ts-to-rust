@@ -3416,6 +3416,16 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
             text: negated ? ` || !(${name} instanceof ${classValue(implied.info, classRef)}))` : ` && ${name} instanceof ${classValue(implied.info, classRef)})` });
         }
       }
+      // `if (isElement(x))` of a guard that may also give `x` itself back when it is empty
+      // (`return node && node.nodeType === ELEMENT_NODE`), so it is no type predicate.
+      if (ts.isCallExpression(node) && inTest(node)) {
+        const guarded = types.guardedArgument(node, env.s);
+        if (guarded) {
+          const name = localName(checker.getSymbolAtLocation(guarded.name)) ?? guarded.name.text;
+          edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
+          edits.push({ pos: node.end, end: node.end, text: ` && ${name} instanceof ${classValue(guarded.info, classRef)})`, after: true, outermost: 0.25 });
+        }
+      }
       // `a && b` whose `a` is always falsy is `a`: `b` never runs.
       // `a || b` of an object or nothing: `(a) ?? (b)` (parenthesized, as `??` cannot mix with
       // `||` and `&&`).
@@ -3537,7 +3547,8 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
           })()) {
         edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
         edits.push({ pos: node.operatorToken.getStart(source), end: node.operatorToken.end, text: '?' });
-        edits.push({ pos: node.end, end: node.end, text: ' : undefined)', after: true });
+        // (After what the right operand adds at its own end, before what encloses the whole.)
+        edits.push({ pos: node.end, end: node.end, text: ' : undefined)', after: true, outermost: 0.5 });
       }
       if (ts.isExpression(node) && types.isNanOperand(node, env.s)) {
         // `a && b` of an object-or-empty `a` (`o.dictionary && 32`): `(a ? b : NaN)`, an empty
@@ -3548,7 +3559,7 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
           const and = strip(node);
           edits.push({ pos: and.getStart(source), end: and.getStart(source), text: '(' });
           edits.push({ pos: and.operatorToken.getStart(source), end: and.operatorToken.end, text: '?' });
-          edits.push({ pos: and.end, end: and.end, text: ` : ${empty === 'null' ? '0' : 'NaN'})`, after: true });
+          edits.push({ pos: and.end, end: and.end, text: ` : ${empty === 'null' ? '0' : 'NaN'})`, after: true, outermost: 0.5 });
         } else {
           edits.push({ pos: node.getStart(source), end: node.getStart(source), text: logical ? 'Number(' : '(' });
           edits.push({ pos: node.end, end: node.end, text: logical ? ')' : ' ?? NaN)', after: true });
@@ -3703,6 +3714,17 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
           }
         }
         edits.push({ pos: node.getStart(source), end: node.end, text: '{ ' + parts.join(' ') + ' }' });
+        return;
+      }
+      // `for (var k in a) o[k] = a[k];` of an array: its indexes, counted.
+      const indexCopy = ts.isForInStatement(node) && types.indexCopy(node, env.s);
+      if (indexCopy) {
+        const key = indexCopy.key.text;
+        edits.push({ pos: node.getStart(source), end: node.expression.getStart(source), text: `for (let ${key} = 0; ${key} < ` });
+        visit(node.expression);
+        edits.push({ pos: node.expression.end, end: indexCopy.body.getStart(source), text: `.length; ${key}++) `, after: true });
+        visit(indexCopy.body);
+        edits.push({ pos: indexCopy.body.end, end: node.end, text: '', after: true });
         return;
       }
       // `for (var k in a) o[k] = a[k];` over records: `o = { ...o, ...a };`.
@@ -4403,7 +4425,7 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
       if (braces) edits.push({ pos: statement.end, end: statement.end, text: ' }', after: true });
     }
     // Two insertions at one position keep their order: the parameter type before `)`.
-    edits.sort((a, b) => a.pos - b.pos || (a.after ? 1 : 0) - (b.after ? 1 : 0) || (a.outermost ? 1 : 0) - (b.outermost ? 1 : 0));
+    edits.sort((a, b) => a.pos - b.pos || (a.after ? 1 : 0) - (b.after ? 1 : 0) || Number(a.outermost ?? 0) - Number(b.outermost ?? 0));
   }
 
   // The `var`s of a function that cannot become block-scoped: each is declared with `let` at

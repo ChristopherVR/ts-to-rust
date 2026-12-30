@@ -244,13 +244,10 @@ export function createHoles(ctx) {
     return false;
   }
 
-  // Whether an initializer is an array that stores `undefined` alongside holes: the `map` of a
-  // local with holes whose callback may return `undefined`, or a call returning such an array.
+  // Whether an initializer is an array that stores `undefined` alongside holes: a `map`
+  // whose callback may return `undefined`, or a call returning such an array.
   function storedUndefined(init) {
     if (ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression) && init.expression.name.text === 'map') {
-      const receiver = stripParens(init.expression.expression);
-      const source = ts.isIdentifier(receiver) && canonicalDeclaration(receiver);
-      if (!source || !declared(source)) return false;
       const result = checker.getTypeAtLocation(init);
       const mapped = checker.isArrayType(result) && checker.getTypeArguments(result)[0];
       return Boolean(mapped && (mapped.flags & ts.TypeFlags.Undefined || mapped.isUnion() && mapped.types.some(part => part.flags & ts.TypeFlags.Undefined)));

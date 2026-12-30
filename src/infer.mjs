@@ -2312,6 +2312,40 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (!keyed(left) || !keyed(right, source.text)) return undefined;
     return { target: strip(left.expression), source, key };
   }
+  // `for (var k in a) if (hasOwn(a, k)) o[k] = a[k];` of an array into an array-like instance
+  // (xmldom's `copy`, filling a live list): the array's indexes in order, as a counting loop.
+  // An array has no other enumerable keys, and the guard holds for each of them.
+  const indexCopies = new Set();
+  function indexCopy(statement) {
+    if (!ts.isForInStatement(statement) || !ts.isVariableDeclarationList(statement.initializer)
+        || statement.initializer.declarations.length !== 1) return undefined;
+    const [{ name, initializer }] = statement.initializer.declarations;
+    const source = strip(statement.expression);
+    if (!ts.isIdentifier(name) || initializer || !ts.isIdentifier(source)) return undefined;
+    const key = checker.getSymbolAtLocation(name);
+    const from = checker.getSymbolAtLocation(source);
+    const single = body => ts.isBlock(body) ? body.statements.length === 1 ? body.statements[0] : undefined : body;
+    let body = single(statement.statement);
+    if (body && ts.isIfStatement(body)) {
+      const tested = !body.elseStatement && ownKeyTest(strip(body.expression));
+      if (!tested || !isSymbolAt(strip(tested[0]), from) || !isSymbolAt(strip(tested[1]), key)) return undefined;
+      body = single(body.thenStatement);
+    }
+    if (!key || !from || !body || !ts.isExpressionStatement(body)) return undefined;
+    const assignment = strip(body.expression);
+    if (!ts.isBinaryExpression(assignment) || assignment.operatorToken.kind !== K.EqualsToken) return undefined;
+    const keyed = access => ts.isElementAccessExpression(access) && !access.questionDotToken
+      && ts.isIdentifier(strip(access.expression)) && isSymbolAt(strip(access.argumentExpression), key);
+    const [left, right] = [strip(assignment.left), strip(assignment.right)];
+    if (!keyed(left) || !keyed(right) || !isSymbolAt(strip(right.expression), from) || isSymbolAt(strip(left.expression), from)) return undefined;
+    // (The key is read nowhere else: after the loop a `var` holds the last one, a string.)
+    const scope = ts.findAncestor(statement, isFunctionNode) ?? statement.getSourceFile();
+    if (ts.forEachChild(scope, function outside(child) {
+      return child !== statement && (isSymbolAt(child, key) || ts.forEachChild(child, outside));
+    })) return undefined;
+    const guard = single(statement.statement);
+    return { source, guard: ts.isIfStatement(guard) ? guard.expression : undefined, key: name, declaration: statement.initializer.declarations[0], target: strip(left.expression), body, assignment };
+  }
   // Keep a missing typed element as undefined when the consumer observes that value.
   const storedElements = new Set();
   function storedRead(node) {
@@ -3419,6 +3453,8 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   // the calls of it whose argument may be `undefined`.
   const inheriting = new Set();
   const createsFromUndefined = new Set();
+  // The dictionaries some code of the package reads by a computed key.
+  const readDictionaries = new Set();
   const inherits = root => [...inheriting].some(id => find(id) === find(root));
   const collectionFacts = list => list.filter(fact => fact.startsWith('array:') || fact.startsWith('record:'));
   const mutates = list => { if (collectionFacts(list).length) sharing.mutated.push(collectionFacts(list)); };
@@ -3474,6 +3510,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const own = enclosingFunction(decl);
       if (!own || enclosingFunction(expression) !== own || closuresOf(symbol).length) return true;
       // A local not used again after it is stored moves its value.
+      // After a `return` only the rest of its own expression runs, and `finally` blocks around it.
+      const exit = ts.findAncestor(sink, node => node === own || ts.isReturnStatement(node));
+      if (exit !== own && enclosingFunction(exit) === own) {
+        const after = [exit];
+        for (let node = exit; node !== own; node = node.parent) {
+          if (ts.isTryStatement(node.parent) && node.parent.finallyBlock && node.parent.finallyBlock !== node) after.push(node.parent.finallyBlock);
+        }
+        return references(symbol).some(use => use !== expression && use.pos >= sink.end
+          && after.some(node => use.pos >= node.pos && use.end <= node.end));
+      }
       const loops = [];
       for (let node = sink.parent; node && node !== own; node = node.parent) if (ts.isIterationStatement(node, false)) loops.push(node);
       return references(symbol).some(use => use !== expression
@@ -3909,6 +3955,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           // (A present key reads a stored value: `undefined` only if one is stored.)
           return recordsOf(object).flatMap(root => {
             const dict = makeDictionary(root);
+            readDictionaries.add(root);
             if (!present) return [...read(dict), 'undefined'];
             return storesUndefined.has(find(dict)) ? read(dict) : read(dict).filter(fact => fact !== 'undefined');
           });
@@ -4956,7 +5003,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     for (const root of roots) {
       matched = true;
       result.push(...read(recordField(root, key)));
-      if (recordInfo(root).dict !== undefined) result.push('undefined');
+      if (recordInfo(root).dict !== undefined) {
+        readDictionaries.add(root);
+        result.push('undefined');
+      }
     }
     collectionUse(node.expression, receiver, context);
     if (librariesOf(receiver).length) {
@@ -5908,6 +5958,22 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           }
         }
         const collection = typeOf(statement.expression, context);
+        const indexed = indexCopy(statement);
+        if (indexed) {
+          const target = typeOf(indexed.target, context);
+          const id = nodeId(statement) + sfx(statement, context);
+          // (Not known yet: no string keys this round.)
+          if (!collection.length || !target.length) return;
+          if (collection.every(fact => fact.startsWith('array:')) && target.every(fact => fact.startsWith('class:'))) {
+            indexCopies.add(id);
+            collectionUse(statement.expression, collection, context);
+            add(symbolSlot(checker.getSymbolAtLocation(indexed.key), indexed.declaration, sfx(indexed.declaration, context)), ['number']);
+            if (indexed.guard) typeOf(indexed.guard, context);
+            typeOf(indexed.assignment, context);
+            return;
+          }
+          indexCopies.delete(id);
+        }
         collectionUse(statement.expression, collection, context);
         if (statement.kind === K.ForInStatement) observe(collection);
         const facts = statement.kind === K.ForInStatement ? ['string'] : (() => {
@@ -7032,9 +7098,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         text = found.text;
       } else if (record) {
         const info = recordInfo(Number(record.slice(7)));
-        // A missing key reads `undefined`, so the value type includes it.
+        // A missing key reads `undefined`, so the value type of a dictionary the package reads by key
+        // includes it. One it only writes, lists or returns has the values written.
         const root = find(Number(record.slice(7)));
-        if (info.dict !== undefined) text = `Record<string, ${part(info.dict, 'dictionary value').replace(/(?: \| undefined)?$/u, ' | undefined')}>`;
+        if (info.dict !== undefined) {
+          const value = part(info.dict, 'dictionary value');
+          text = `Record<string, ${[...readDictionaries].some(other => find(other) === root) ? value.replace(/(?: \| undefined)?$/u, ' | undefined') : value}>`;
+        }
         else if (!info.fields.size) return { error: 'empty object' };
         else if (recordStack.has(root)) {
           // A record inside itself: its named interface.
@@ -7334,6 +7404,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       return { ...clone, args: clone.args.map(id => resultFor(id, classRef)) };
     },
     narrowedOr: (node, s = '') => narrowedOrs.get(nodeId(node) + s),
+    indexCopy: (node, s = '') => indexCopies.has(nodeId(node) + s) ? indexCopy(node) : undefined,
     isCopyLoop: (node, s = '') => copyLoops.has(nodeId(node) + s),
     copyLoopMayBeEmpty: (node, s = '') => copyLoops.get(nodeId(node) + s) === true,
     emptyAnd: (node, s = '') => emptyAnds.get(nodeId(node) + s),
@@ -7495,6 +7566,23 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         const info = lowestCommonClass(classesOf(narrowed));
         const all = [...classes.values()].filter(other => classesOf(facts).some(root => chain(other).includes(root)));
         if (info && all.some(other => !chain(other).includes(info))) return { parameter, info };
+      }
+      return undefined;
+    },
+    // The local `isElement(x)` tests and the class narrower than its own it then holds an instance
+    // of: { name, info }, or undefined.
+    guardedArgument: (call, s = '') => {
+      for (const argument of call.arguments) {
+        const name = strip(argument);
+        const facts = ts.isIdentifier(name) && readFacts.get(nodeId(name) + s);
+        if (!facts || !facts.length || facts.some(fact => !fact.startsWith('class:') && !isEmpty(fact))) continue;
+        const ref = refOf(name);
+        if (!ref || !guardOf(call, ref)) continue;
+        const narrowed = narrowByCall(call, true, ref, facts);
+        if (!narrowed.length || narrowed.some(fact => !fact.startsWith('class:'))) continue;
+        const info = lowestCommonClass(classesOf(narrowed));
+        const all = [...classes.values()].filter(other => classesOf(facts).some(root => chain(other).includes(root)));
+        if (info && all.some(other => !chain(other).includes(info))) return { name, info };
       }
       return undefined;
     },

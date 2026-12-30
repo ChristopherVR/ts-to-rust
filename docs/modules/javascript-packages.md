@@ -594,27 +594,36 @@ program's modules names the compiled xmldom class instead (`src/dom-types.mjs`):
 |---|---|
 | `Node`, `ParentNode`, `ChildNode` | `Node` |
 | `Element`, `Document` (and `XMLDocument`), `Attr`, `CharacterData`, `Text`, `Comment`, `CDATASection`, `ProcessingInstruction`, `DocumentFragment`, `DocumentType`, `NamedNodeMap`, `NodeList` | the class of the same name |
-| `NodeListOf<T>` | `NodeList` |
+| `NodeListOf<T>`, `HTMLCollection`, `HTMLCollectionOf<T>` | `NodeList` |
 
 The checker then verifies every member the program uses against the class that runs, as
 inference typed it, and the values are xmldom's objects in the generated code: `===`, `WeakSet`
 and `WeakMap` keys, `nodeType` tests and casts back to the type a value already has
 (`parseFromString(...) as unknown as Document`) work as on any compiled class.
 
-- **Receivers xmldom may leave empty.** lib.dom declares some members present that xmldom's
-  classes may hold as `null` or `undefined` (an `Element`'s `childNodes`, its `attributes`, a
-  document's `documentElement`). A property read, element read or method call through such a
-  member (`parent.childNodes.length`) gets a non-null assertion: JavaScript throws a `TypeError`
-  there, and the generated code panics.
+- **Values xmldom may leave empty.** xmldom's classes may hold `null` or `undefined` where
+  lib.dom promises a value (an `Element`'s `childNodes`, a document's `documentElement`, a node's
+  `nodeName`). Where the program relies on the promise, the value gets a non-null assertion: JavaScript
+  throws a `TypeError` when such a value is read through, and the generated code panics. Where
+  lib.dom promises one of `null` and `undefined` but not the other (`namespaceURI` is
+  `string | null`), a check of the value stands there instead. A value lib.dom types as a
+  subclass of what xmldom's own field holds (a document's `documentElement` is an `Element`) is
+  cast to it.
+- **Casts through `unknown`.** `node.ownerDocument as unknown as Node` keeps the value, so it gets the
+  same assertions and must hold a `Node`.
+- **Type-only programs.** A module that only names the types (`(root: Element) => string`) compiles too:
+  its nodes come from a caller, as xmldom's `DOMParser` and `DOMImplementation` make them.
+- **Lists.** `Array.from(list)`, `Array.from(list, fn)`, `[...list]` and
+  `for (const node of list)` over a `NodeList`, an `HTMLCollection` or a `NamedNodeMap` walk its
+  indexes, reading the length again at each step, as xmldom's iterators do, so a live list changed in
+  the loop gives the nodes Node.js gives.
 - **Fails at conversion.** Any other difference from lib.dom is a type error, reported with a
-  note naming the mapping: a DOM member xmldom lacks (`querySelector`), or a value whose
-  inferred xmldom type is wider than lib.dom's passed where only lib.dom's fits (an `Element`'s
-  `tagName` is `string | undefined` on xmldom's `Node`, where every field it shares with its
-  subclasses is declared). Another value cast to one of these types (a class of the program
+  note naming the mapping: a DOM member xmldom lacks (`querySelector`), or a mismatch lib.dom's own
+  types also have. Another value cast to one of these types (a class of the program
   `as unknown as Element`) is a cast through `unknown` to another type, which fails, since
   JavaScript would keep the other object. Without `--compile-package @xmldom/xmldom`, a function
   taking or returning one of these types fails with a note saying so. Other lib.dom types (the
-  HTML element interfaces, `HTMLCollection`) are not mapped.
+  HTML element interfaces) are not mapped.
 
 ## Constructs added for xmldom
 

@@ -10,6 +10,24 @@ release workflow uses it as the GitHub release notes.
 - `ts-to-rust project` converts each source as `ts-to-rust --input` does, with its rewrites and the
   selected packages. It reported some sources that convert as unsupported, or failed on them with
   `ctx.unproven is not a function`.
+- Programs that type xmldom's trees with lib.dom convert where xmldom's classes promise less than
+  lib.dom does: values that may be missing or are of a wider class are asserted, `HTMLCollection` is a
+  `NodeList`, `Array.from`, spreads and `for...of` walk live lists, and modules that only name DOM types
+  compile. `getElementsByTagName` and `getElementsByTagNameNS` compile from xmldom's source.
+- JavaScript packages: `for...in` copies of an array into an array-like object, own-key tests of an
+  array's indexes, dictionaries returned early and again later without a shared handle, and exact value
+  types for dictionaries the package never reads by key.
+- Strings, numbers and booleans that may be `null` or `undefined` go into arrays of wider unions and
+  join; a constant `[a, b] as const` is accepted where a read-only array is expected; and an
+  assignment may be the whole body of a `forEach` callback.
+- `const { raw } = String` and `const { floor, PI } = Math` (also `JSON`, `Number` and `Object`),
+  `instanceof` tests of unrelated classes, `a && b` of booleans that may be missing, and `indexOf`,
+  `lastIndexOf` and `includes` over arrays holding objects among strings and numbers.
+- A method nothing in the program can call no longer stops the conversion when its body is unsupported.
+- Fixed a clash between the names of shared collection handles and a class of the program or of a
+  JavaScript package called the same (`SharedArray1`).
+- Fixed arrays made by `map(() => undefined)` and then written by index: their `undefined` items were
+  skipped as holes.
 - Added `node:child_process` (`execFileSync` and `spawnSync` with `{ cwd?, input?, encoding? }` and
   `SpawnSyncReturns<T>`).
 - Added `fs.chmodSync`/`fs.promises.chmod` and `fs.utimesSync`/`fs.promises.utimes` (`node:fs`,

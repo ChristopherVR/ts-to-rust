@@ -1,6 +1,7 @@
 // `const { stdin, stdout } = process`, `const input = process.stdin`,
 // `const { PORT = '3000' } = process.env` and `const { columns = 80 } = process.stdout`: names
-// taken off `process` and its constant objects. An alias of a constant member is written as the
+// taken off `process` and its constant objects, and `const { raw } = String` or
+// `const { floor, PI } = Math`: names taken off a built-in object. An alias of a constant member is written as the
 // member at each later use; a value read when the statement runs stays a `const`.
 //
 // The compiler edits the sources, builds the program again from the edited text (TypeScript
@@ -16,7 +17,9 @@ import { isNodeProcess, PROCESS_MEMBERS } from './process-imports.mjs';
 const READ_ONCE = new Set(['exitCode', 'title', 'argv']);
 const STREAMS = new Set(['stdin', 'stdout', 'stderr']);
 const ALIASED = new Set([...STREAMS, 'env']);
-const MENTIONS = /=\s*process\b/u;
+// The built-in objects whose members never use `this`.
+const BUILTINS = new Set(['JSON', 'Math', 'Number', 'Object', 'String']);
+const MENTIONS = /=\s*(?:process|JSON|Math|Number|Object|String)\b/u;
 
 // The rewritten program, or undefined when nothing changes (or the result would not type-check).
 export function rewriteProcessAliases(program, entry, host, errorsOf) {
@@ -24,7 +27,7 @@ export function rewriteProcessAliases(program, entry, host, errorsOf) {
   const edits = new Map();
   for (const file of projectModules(program, checker, program.getSourceFile(entry.fileName))) {
     if (!MENTIONS.test(file.text)) continue;
-    const list = aliasEdits(file, checker);
+    const list = aliasEdits(file, checker, program);
     if (list.length) edits.set(file, list);
   }
   if (!edits.size) return undefined;
@@ -34,11 +37,13 @@ export function rewriteProcessAliases(program, entry, host, errorsOf) {
   return errorsOf(next).length ? undefined : next;
 }
 
-function aliasEdits(file, checker) {
+function aliasEdits(file, checker, program) {
   const list = [];
-  // What an initializer is: 'process', a stream of it, 'env', or undefined.
+  // What an initializer is: 'process', a stream of it, 'env', a built-in object, or undefined.
   const sourceOf = node => {
     if (isNodeProcess(node, checker)) return 'process';
+    if (ts.isIdentifier(node) && BUILTINS.has(node.text)
+        && checker.getSymbolAtLocation(node)?.declarations?.every(item => program.isSourceFileDefaultLibrary(item.getSourceFile()))) return node.text;
     return ts.isPropertyAccessExpression(node) && !node.questionDotToken && isNodeProcess(node.expression, checker)
       && ALIASED.has(node.name.text) ? node.name.text : undefined;
   };
@@ -50,12 +55,13 @@ function aliasEdits(file, checker) {
     const source = sourceOf(initializer);
     if (source === undefined) return undefined;
     if (ts.isIdentifier(pattern)) {
-      return source === 'process' ? undefined : [{ name: pattern, text: `process.${source}` }];
+      return source === 'process' || BUILTINS.has(source) ? undefined : [{ name: pattern, text: `process.${source}` }];
     }
     if (!ts.isObjectBindingPattern(pattern) || declaration.type) return undefined;
     const parts = pattern.elements.map(element => {
       const property = element.propertyName ?? element.name;
       if (element.dotDotDotToken || !ts.isIdentifier(element.name) || !ts.isIdentifier(property)) return undefined;
+      if (BUILTINS.has(source)) return element.initializer ? undefined : { name: element.name, text: `${source}.${property.text}`, object: source };
       const read = `${source === 'process' ? 'process' : `process.${source}`}.${property.text}`;
       if (source === 'process') {
         if (element.initializer) return undefined;
@@ -84,11 +90,13 @@ function aliasEdits(file, checker) {
         continue;
       }
       const symbol = checker.getSymbolAtLocation(part.name);
+      // (Another `String` where the name is used would be read instead.)
+      const hidden = use => part.object && ts.findAncestor(use, scope => scope.locals?.has(part.object));
       let usable = Boolean(symbol);
       (function references(use) {
         if (!usable) return;
         if (ts.isShorthandPropertyAssignment(use) && checker.getShorthandAssignmentValueSymbol(use) === symbol) {
-          if (use.pos < node.end) usable = false;
+          if (use.pos < node.end || hidden(use)) usable = false;
           else edits.push({ start: use.getStart(file), end: use.end, text: `${use.name.text}: ${part.text}` });
           return;
         }
@@ -98,7 +106,7 @@ function aliasEdits(file, checker) {
         }
         if (ts.isIdentifier(use) && use !== part.name && checker.getSymbolAtLocation(use) === symbol) {
           // (A use before the declaration would throw.)
-          if (use.pos < node.end || ts.isTypeQueryNode(use.parent)) usable = false;
+          if (use.pos < node.end || ts.isTypeQueryNode(use.parent) || hidden(use)) usable = false;
           else edits.push({ start: use.getStart(file), end: use.end, text: part.text });
           return;
         }

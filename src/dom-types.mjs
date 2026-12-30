@@ -10,10 +10,14 @@
 // can hold such a type: a cast of another value to it is a cast through `unknown` to another
 // type, which fails at conversion.
 //
-// Where lib.dom declares a member that xmldom's class may leave `null` or `undefined` (an
-// `Element`'s `childNodes` is the `Node` prototype's `null` until the parser sets it), a
-// property read or call through it gets a non-null assertion: JavaScript throws a TypeError
-// there, and the generated code panics. Any other difference is a conversion error.
+// lib.dom sometimes promises more than xmldom's classes declare: a member present that xmldom may
+// leave `null` or `undefined` (an `Element`'s `childNodes` is the `Node` prototype's `null` until
+// the parser sets it), or a more precise class (`attributes[0]` is an `Attr`; xmldom keeps the
+// nodes of every list as `Node`). Where the program relies on that promise and the checker
+// finds the class does not make it, the expression gets the assertion the program's own types
+// already made: `!`, `as Attr`, or a test that stops the program (`domAssertions`). Lists of
+// nodes are walked by index, as xmldom's iterators walk them (`listEdits`). Any other difference
+// is a conversion error.
 import ts from 'typescript';
 import { mapPosition } from './js-emit.mjs';
 
@@ -38,7 +42,10 @@ const CLASSES = new Map([
   ['NamedNodeMap', 'NamedNodeMap'],
   ['NodeList', 'NodeList'],
   ['NodeListOf', 'NodeList'],
+  ['HTMLCollection', 'NodeList'],
+  ['HTMLCollectionOf', 'NodeList'],
 ]);
+const LISTS = new Set(['NodeList', 'NodeListOf', 'HTMLCollection', 'HTMLCollectionOf', 'NamedNodeMap']);
 
 const PREFIX = '__tsr_dom_';
 const isDomLib = file => /(^|[\\/])lib\.dom(\.iterable)?\.d\.ts$/iu.test(file.fileName);
@@ -53,13 +60,95 @@ function domName(checker, name) {
     ? symbol.escapedName.toString() : undefined;
 }
 
+const isDomSymbol = symbol => Boolean(symbol?.declarations?.length)
+  && symbol.declarations.every(declaration => isDomLib(declaration.getSourceFile()));
+
+// The xmldom class the objects of a lib.dom type are, going up from an interface xmldom has no
+// class of its own for (`HTMLElement` is an `Element`), or undefined.
+function domClass(checker, type) {
+  const symbol = type.symbol;
+  if (!isDomSymbol(symbol)) return undefined;
+  const name = CLASSES.get(symbol.escapedName.toString());
+  if (name) return name;
+  if (!type.isClassOrInterface()) return undefined;
+  for (const base of checker.getBaseTypes(type)) {
+    const inherited = domClass(checker, base);
+    if (inherited) return inherited;
+  }
+  return undefined;
+}
+
+// A list of nodes: { list, element }, the xmldom classes of the list and of what it holds.
+function domList(checker, type) {
+  if (!isDomSymbol(type.symbol) || !LISTS.has(type.symbol.escapedName.toString())) return undefined;
+  const held = checker.getIndexTypeOfType(type, ts.IndexKind.Number);
+  const element = held && domClass(checker, held);
+  return element && { list: CLASSES.get(type.symbol.escapedName.toString()), element };
+}
+
+// xmldom's lists are walked with their own iterator, which compiled classes do not have: it reads
+// `length` and the element at the next index each time. The uses that walk one are written so.
+function listEdits(checker, file, used) {
+  const edits = [];
+  const helpers = new Map();
+  const listOf = node => domList(checker, checker.getTypeAtLocation(node));
+  const helper = ({ list, element }, mapped) => {
+    used.add(list);
+    used.add(element);
+    const name = `${PREFIX}${mapped ? 'map' : 'items'}_${list}_${element}`;
+    const [from, to] = [PREFIX + list, PREFIX + element];
+    helpers.set(name, mapped
+      ? `function ${name}<R>(list: ${from} | null | undefined, make: (node: ${to}, index: number) => R): R[] {`
+        + ` const made: R[] = []; for (let i = 0; i < list!.length; i++) made.push(make(list![i]! as ${to}, i)); return made; }`
+      : `function ${name}(list: ${from} | null | undefined): ${to}[] {`
+        + ` const items: ${to}[] = []; for (let i = 0; i < list!.length; i++) items.push(list![i]! as ${to}); return items; }`);
+    return name;
+  };
+  const around = (node, before, after) => {
+    edits.push({ start: node.getStart(file), end: node.getStart(file), text: before, order: -1 });
+    edits.push({ start: node.end, end: node.end, text: after, order: 1 });
+  };
+  let loops = 0;
+  (function visit(node) {
+    if (ts.isSpreadElement(node)) {
+      const list = listOf(node.expression);
+      if (list) around(node.expression, helper(list) + '(', ')');
+    } else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'from'
+        && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'Array'
+        && checker.getSymbolAtLocation(node.expression.expression)?.declarations?.every(declaration => declaration.getSourceFile().isDeclarationFile)
+        && (node.arguments.length === 1 || node.arguments.length === 2) && !node.arguments.some(ts.isSpreadElement)) {
+      const list = listOf(node.arguments[0]);
+      if (list) edits.push({ start: node.expression.getStart(file), end: node.expression.end, text: helper(list, node.arguments.length === 2) });
+    } else if (ts.isForOfStatement(node) && !node.awaitModifier && ts.isVariableDeclarationList(node.initializer)) {
+      const list = listOf(node.expression);
+      if (list) {
+        used.add(list.element);
+        const [held, at] = [`${PREFIX}list${++loops}`, `${PREFIX}at${loops}`];
+        const head = node.initializer.getText(file);
+        edits.push({ start: node.initializer.getStart(file), end: node.expression.getStart(file), text: `let ${held} = ` });
+        edits.push({ start: node.expression.end, end: node.statement.getStart(file), order: 1,
+          text: `, ${at} = 0; ${at} < ${held}!.length; ) { ${head} = ${held}![${at}++]! as ${PREFIX}${list.element}; ` });
+        edits.push({ start: node.end, end: node.end, text: ' }', order: 2 });
+        // (The declaration was copied: a type it names is not rewritten there.)
+        visit(node.expression);
+        visit(node.statement);
+        return;
+      }
+    }
+    ts.forEachChild(node, visit);
+  })(file);
+  if (helpers.size) edits.push({ start: file.text.length, end: file.text.length, text: '\n' + [...helpers.values()].join('\n') + '\n' });
+  return edits;
+}
+
 // Edits naming the xmldom classes in place of the lib.dom types, for the program's modules
 // (`files`, checked by `program` with the DOM library). Returns { edits: Map<SourceFile, edit[]>,
-// classes: Set<string> }, empty when no module names one.
+// classes: Set<string>, named: Map<SourceFile, Set<string>> }, empty when no module names one.
 export function domTypeEdits(program, files) {
   const checker = program.getTypeChecker();
   const edits = new Map();
   const classes = new Set();
+  const named = new Map();
   for (const file of files) {
     const own = [];
     const used = new Set();
@@ -71,46 +160,208 @@ export function domTypeEdits(program, files) {
           const target = CLASSES.get(dom);
           used.add(target);
           // `NodeListOf<ChildNode>`: xmldom's NodeList takes no type argument.
-          const whole = dom === 'NodeListOf' && ts.isTypeReferenceNode(node);
+          const whole = Boolean(node.typeArguments) && ts.isTypeReferenceNode(node);
           own.push({ start: name.getStart(file), end: whole ? node.end : name.end, text: PREFIX + target });
           if (whole) return;
         }
       }
       ts.forEachChild(node, visit);
     })(file);
+    own.push(...listEdits(checker, file, used));
     if (!own.length) continue;
-    const names = [...used].sort().map(name => `${name} as ${PREFIX}${name}`).join(', ');
-    own.push({ start: 0, end: 0, text: `import type { ${names} } from '${XMLDOM}';\n`, order: -1 });
+    own.push(...importEdit(used));
     for (const name of used) classes.add(name);
     edits.set(file, own);
+    named.set(file, used);
   }
-  return { edits, classes };
+  return { edits, classes, named };
 }
 
-// Diagnostics a receiver lib.dom declares present but xmldom's class may leave `null` or
-// `undefined` gets: `possibly 'null'`, `possibly 'undefined'`, `possibly 'null' or 'undefined'`
-// and `Object is possibly ...`.
-const POSSIBLY = new Set([18047, 18048, 18049, 2531, 2532, 2533]);
+// The import of the xmldom classes `names` a module needs beside those it already imports.
+export function importEdit(names, imported = new Set()) {
+  const added = [...names].filter(name => !imported.has(name)).sort().map(name => `${name} as ${PREFIX}${name}`);
+  return added.length ? [{ start: 0, end: 0, text: `import type { ${added.join(', ')} } from '${XMLDOM}';\n`, order: -1e9 }] : [];
+}
 
-// The receivers of property reads and calls the checker reports possibly missing in rewritten
-// program modules: each one's end, in the module's original text (the `!` goes there). Other
-// diagnostics are left for the caller to report.
-export function receiverAssertions(diagnostics, rewrittenFile) {
-  const positions = [];
-  for (const diagnostic of diagnostics) {
-    const file = diagnostic.file;
-    if (!file || !POSSIBLY.has(diagnostic.code)) continue;
-    const original = rewrittenFile(file);
-    if (!original) continue;
-    let node = ts.getTokenAtPosition(file, diagnostic.start);
-    while (node.parent && node.parent.getStart(file) >= diagnostic.start
-        && node.parent.end <= diagnostic.start + diagnostic.length) node = node.parent;
-    const parent = node.parent;
-    const receiver = parent && (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent))
-      && parent.expression === node && !parent.questionDotToken;
-    if (receiver) positions.push({ file: original, position: mapPosition(original, node.end - 1) + 1 });
+// Diagnostics where a value may be missing, or is not of the class or type needed.
+const RECEIVER = new Set([18047, 18048, 18049, 2531, 2532, 2533]);
+const MEMBER = new Set([2339, 2551, 2550]);
+const VALUE = new Set([2345, 2322, 2769, 2740, 2739, 2741]);
+
+// The innermost node whose text is exactly start..end (the outermost of nodes sharing it).
+function nodeAt(file, start, end) {
+  let node = ts.getTokenAtPosition(file, start);
+  while (node.parent && !ts.isSourceFile(node.parent) && node.parent.getStart(file) >= start && node.parent.end <= end) node = node.parent;
+  return node.getStart(file) === start && node.end === end ? node : undefined;
+}
+
+// The expressions whose value a diagnostic at `node` finds unfit.
+function subjects(node, code) {
+  const { parent } = node;
+  const accessed = part => ts.isPropertyAccessExpression(part) || ts.isElementAccessExpression(part);
+  if (RECEIVER.has(code)) return accessed(parent) && parent.expression === node && parent.questionDotToken || !ts.isExpression(node) ? [] : [node];
+  // `const { localName } = node`: the value taken apart.
+  const taken = ts.isBindingElement(node) ? node : parent;
+  if (ts.isBindingElement(taken) && ts.isObjectBindingPattern(taken.parent) && ts.isVariableDeclaration(taken.parent.parent)) {
+    const { initializer } = taken.parent.parent;
+    return initializer ? [initializer] : [];
   }
-  return positions;
+  if (MEMBER.has(code)) return ts.isPropertyAccessExpression(parent) && parent.name === node ? [parent.expression] : [];
+  // A whole call no overload takes: any of its arguments.
+  if (ts.isCallExpression(node) && code === 2769) return [...node.arguments];
+  if (code === 2769 && accessed(node) && ts.isCallExpression(parent)) return [...parent.arguments];
+  if (code === 2769 && ts.isIdentifier(node) && ts.isPropertyAccessExpression(parent) && parent.name === node
+      && ts.isCallExpression(parent.parent)) return [...parent.parent.arguments];
+  if ((ts.isPropertyAssignment(parent) || ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent)) && parent.name === node) {
+    return parent.initializer ? [parent.initializer] : [];
+  }
+  if (ts.isShorthandPropertyAssignment(node)) return [node.name];
+  if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && parent.left === node) return [parent.right];
+  if (ts.isReturnStatement(node)) return node.expression ? [node.expression] : [];
+  return ts.isExpression(node) ? [node] : [];
+}
+
+// The parts of an expression its value can be, and the elements of an array it makes (also in a
+// constant's initializer: `const pair = [a.value, b.value] as const`).
+function results(node) {
+  if (ts.isParenthesizedExpression(node)) return results(node.expression);
+  if (ts.isAsExpression(node) && ts.isConstTypeReference(node.type)) return results(node.expression);
+  if (ts.isArrayLiteralExpression(node)) return node.elements.flatMap(element => ts.isSpreadElement(element) ? [] : results(element));
+  if (ts.isIdentifier(node)) {
+    const made = constantArray(node);
+    if (made) return results(made);
+  }
+  if (ts.isConditionalExpression(node)) return [...results(node.whenTrue), ...results(node.whenFalse)];
+  if (ts.isBinaryExpression(node) && [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(node.operatorToken.kind)) {
+    return [...results(node.right), ...results(node.left)];
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return results(node.right);
+  return [node];
+}
+
+// The array literal a constant named here is initialized with, declared in an enclosing block.
+function constantArray(name) {
+  for (let scope = name.parent; scope; scope = scope.parent) {
+    const declaration = scope.locals?.get(name.escapedText)?.valueDeclaration;
+    if (!declaration) continue;
+    if (!ts.isVariableDeclaration(declaration) || !(declaration.parent.flags & ts.NodeFlags.Const) || !declaration.initializer) return undefined;
+    let made = declaration.initializer;
+    while (ts.isParenthesizedExpression(made) || ts.isAsExpression(made) && ts.isConstTypeReference(made.type)) made = made.expression;
+    return ts.isArrayLiteralExpression(made) ? made : undefined;
+  }
+  return undefined;
+}
+
+const members = type => type.isUnion() ? type.types : [type];
+const allows = (type, flag) => members(type).some(part => part.flags & (flag | ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+
+// The type of an expression where it is used (a shorthand property's name: of the property).
+function typeAt(checker, node) {
+  return checker.getTypeAtLocation(ts.isShorthandPropertyAssignment(node.parent) ? node.parent : node);
+}
+
+// The assertions the diagnostics of rewritten program modules ask for, where the program's own
+// types (`original`, its checker with lib.dom) promise what the xmldom class does not (`checker`,
+// the rewritten program's). `rewrittenFile(file)` gives a rewritten file's { source, map }.
+// `made` (source -> Map of key -> assertion) holds those of earlier rounds and gains the new
+// ones. Returns whether it changed; other diagnostics are left for the caller to report.
+export function domAssertions(diagnostics, { original, checker, rewrittenFile, made, files = [] }) {
+  let changed = false;
+  const assert = (source, node, assertion) => {
+    if (!made.has(source)) made.set(source, new Map());
+    const own = made.get(source);
+    const key = `${node.getStart(source)}:${node.end}`;
+    const before = own.get(key);
+    if (before && Object.keys(assertion).every(name => before[name] === assertion[name])) return;
+    own.set(key, { node, ...before, ...assertion });
+    changed = true;
+  };
+  // The values cast through `unknown` (`node.ownerDocument as unknown as Node`), which no
+  // diagnostic names: the cast keeps the value, so its type must be the one the program sees.
+  const erased = files.flatMap(file => {
+    const found = [];
+    (function visit(node) {
+      if (ts.isAsExpression(node) && node.type.kind === ts.SyntaxKind.UnknownKeyword && ts.isAsExpression(node.parent)) found.push(node.expression);
+      ts.forEachChild(node, visit);
+    })(file);
+    return found.map(node => ({ file, node }));
+  });
+  for (const { file, node: cast, code, start, length } of [...diagnostics, ...erased]) {
+    if (!file || !cast && !(RECEIVER.has(code) || MEMBER.has(code) || VALUE.has(code))) continue;
+    const rewritten = rewrittenFile(file);
+    if (!rewritten) continue;
+    const { source } = rewritten;
+    const node = cast ?? nodeAt(file, start, start + length);
+    if (!node) continue;
+    // The program's own node a rewritten one came from; an assertion made earlier is looked through.
+    const own = part => {
+      const from = mapPosition(rewritten, part.getStart(file));
+      const end = mapPosition(rewritten, part.end - 1) + 1;
+      let found = nodeAt(source, from, end);
+      if (found && ts.isShorthandPropertyAssignment(found)) found = found.name;
+      if (found?.kind === part.kind && found.getText(source).length === end - from) return [found, part];
+      return ts.isParenthesizedExpression(part) || ts.isAsExpression(part) || ts.isNonNullExpression(part)
+        || ts.isCallExpression(part) && part.arguments.length === 1 && part.expression.getText(file).startsWith(PREFIX + 'defined_')
+        ? own(ts.isCallExpression(part) ? part.arguments[0] : part.expression) : undefined;
+    };
+    for (const part of (cast ? [cast] : subjects(node, code)).flatMap(results)) {
+      const pair = own(part);
+      if (!pair) continue;
+      const [mine, theirs] = pair;
+      const promised = typeAt(original, mine);
+      const given = typeAt(checker, theirs);
+      if (promised.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) continue;
+      const classes = [...new Set(members(promised).map(item => domClass(original, item)).filter(Boolean))];
+      if (cast && !classes.length) continue;
+      const present = members(given).filter(item => !(item.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
+      if (classes.length === 1 && present.length === 1 && present[0].symbol?.escapedName.toString() !== classes[0]
+          && [...CLASSES.values()].includes(present[0].symbol?.escapedName.toString())) {
+        const missing = [[ts.TypeFlags.Null, ' | null'], [ts.TypeFlags.Undefined, ' | undefined']]
+          .filter(([flag]) => allows(given, flag) && allows(promised, flag)).map(([, text]) => text).join('');
+        assert(source, mine, { as: classes[0], missing });
+      }
+      const lost = [ts.TypeFlags.Null, ts.TypeFlags.Undefined].map(flag => allows(given, flag) && !allows(promised, flag));
+      const kept = [ts.TypeFlags.Null, ts.TypeFlags.Undefined].map(flag => allows(given, flag) && allows(promised, flag));
+      if ((lost[0] || lost[1]) && !kept[0] && !kept[1]) assert(source, mine, { present: true });
+      // Only one of the two was promised: the other stops the program.
+      else if (lost[1] && kept[0] || lost[0] && kept[1]) {
+        const text = classes.length === 1 ? PREFIX + classes[0] : present.length === 1 && present[0].flags & ts.TypeFlags.String ? 'string' : undefined;
+        if (text) assert(source, mine, { defined: text, promised: lost[1] ? 'null' : 'undefined' });
+      }
+    }
+  }
+  return changed;
+}
+
+// The edits making the assertions, for one module: those of inner expressions inside those of the
+// expressions around them.
+export function assertionEdits(source, own) {
+  const edits = [];
+  const helpers = new Map();
+  const sorted = [...own.values()].sort((a, b) => (a.node.end - a.node.getStart(source)) - (b.node.end - b.node.getStart(source)));
+  const classes = new Set();
+  sorted.forEach(({ node, as, missing, present, defined, promised }, depth) => {
+    let [before, after] = ['', ''];
+    if (as) {
+      classes.add(as);
+      // (`null` and `undefined` stay in the type of a value that may be missing.)
+      [before, after] = ['(', `${present ? '!' : ''} as ${PREFIX}${as}${present ? '' : defined ? ' | null | undefined' : missing})`];
+    } else if (present) after = '!';
+    if (defined) {
+      const name = `${PREFIX}defined_${promised}_${defined.replace(PREFIX, '')}`;
+      const other = promised === 'null' ? 'undefined' : 'null';
+      if (defined !== 'string') classes.add(defined.replace(PREFIX, ''));
+      helpers.set(name, `function ${name}(value: ${defined} | null | undefined): ${defined} | ${promised} {`
+        + ` if (value === ${other}) throw new TypeError('a value the DOM types declare never ${other} is ${other}'); return value; }`);
+      [before, after] = [`${name}(${before}`, `${after})`];
+    }
+    const start = node.getStart(source);
+    if (ts.isShorthandPropertyAssignment(node.parent)) edits.push({ start, end: node.end, text: `${node.text}: ${before}${node.text}` });
+    else if (before) edits.push({ start, end: start, text: before, order: -2 - depth });
+    if (after) edits.push({ start: node.end, end: node.end, text: after, order: -1e6 + depth });
+  });
+  if (helpers.size) edits.push({ start: source.text.length, end: source.text.length, text: '\n' + [...helpers.values()].join('\n') + '\n', order: 1 });
+  return { edits, classes };
 }
 
 // Why a lib.dom node type (`Element`, `Document | null`, ...) has no compiled type, or undefined

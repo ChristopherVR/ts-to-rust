@@ -9603,7 +9603,7 @@ impl<'m> Emitter<'m> {
                             Some(inner) if inner.defined() == Some(Scalar::F64) => {
                                 "|item: &::core::option::Option<::core::option::Option<f64>>, needle: &::core::option::Option<::core::option::Option<f64>>| item.flatten().is_some_and(f64::is_nan) && needle.flatten().is_some_and(f64::is_nan)".to_owned()
                             }
-                            Some(inner) if primitive_union(inner) => {
+                            Some(inner) if searchable_union(inner) => {
                                 union_same_nan(inner, true)
                             }
                             _ => "|_, _| false".to_owned(),
@@ -9626,7 +9626,7 @@ impl<'m> Emitter<'m> {
                     }
                     // `(number | string)[]`: the member held and its value, `NaN` found by
                     // `includes`.
-                    _ if primitive_union(element) => (
+                    _ if searchable_union(element) => (
                         self.owned_value(needle, scope)?
                             .expect(element, "search value")?,
                         union_same_nan(element, false),
@@ -12349,13 +12349,17 @@ impl<'m> Emitter<'m> {
                     format!("::core::option::Option::Some({value})")
                 };
                 if optional_left.is_some() {
-                    (
-                        result,
-                        format!(
-                            "match {} {{ ::core::option::Option::Some({value}) if {truthy} => {kept}, _ => {other} }}",
-                            first.rust
-                        ),
-                    )
+                    let arms = format!(
+                        "{{ ::core::option::Option::Some({value}) if {truthy} => {kept}, _ => {other} }}"
+                    );
+                    let chosen = if first.rust.starts_with('{') {
+                        // Keep a block out of the scrutinee (blocks_in_conditions).
+                        let input = self.fresh_pattern_name("__tsr_choice_input");
+                        format!("{{ let {input} = {}; match {input} {arms} }}", first.rust)
+                    } else {
+                        format!("match {} {arms}", first.rust)
+                    };
+                    (result, chosen)
                 } else {
                     let (yes, no) = if *and {
                         (other, value.clone())
@@ -12757,16 +12761,17 @@ pub mod __tsr_union {
 }
 ";
 
-/// Whether `ty` is a union of numbers, strings and booleans.
-fn primitive_union(ty: Scalar) -> bool {
+/// Whether an array search finds a member of a union as `===` compares it: a number, boolean or
+/// string by value, an object by identity (what the `PartialEq` of its handle compares).
+fn searchable_union(ty: Scalar) -> bool {
     ty.union_members().is_some_and(|members| {
-        members
-            .iter()
-            .all(|member| matches!(*member, Scalar::F64 | Scalar::Bool | Scalar::Text))
+        members.iter().all(|member| {
+            matches!(*member, Scalar::F64 | Scalar::Bool | Scalar::Text) || member.is_class()
+        })
     })
 }
 
-/// The `NaN`-equals-`NaN` test of `includes` for a primitive union (of values that may be
+/// The `NaN`-equals-`NaN` test of `includes` for a union of primitives and objects (of values that may be
 /// `undefined` when `optional`).
 fn union_same_nan(union: Scalar, optional: bool) -> String {
     if !union

@@ -1,0 +1,167 @@
+// Programs that type xmldom's trees with lib.dom and rely on what its types promise: lists of
+// attributes, elements found by name, members xmldom may leave missing (src/dom-types.mjs).
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { matchesNode, workspace } from './support/packages.mjs';
+
+const XMLDOM = [{ installed: '@xmldom/xmldom' }];
+const FLAGS = ['--compile-package', '@xmldom/xmldom'];
+const PARSE = `
+import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
+const parse = (text: string): Document => new DOMParser().parseFromString(text, 'text/xml') as unknown as Document;
+const write = (node: Node): string => new XMLSerializer().serializeToString(node as unknown as Parameters<InstanceType<typeof XMLSerializer>['serializeToString']>[0]);
+`;
+
+test('lists of nodes and values the DOM types promise match Node.js', async t => {
+  await matchesNode(t, XMLDOM, `${PARSE}
+const TEXT = '<r xmlns:a="urn:a" id="1" a:k="v"><a:i n="x"/>text<b/><a:i n="y"><a:i n="z"/></a:i><!--c--></r>';
+const elements = (parent: ParentNode): Element[] => {
+  const found: Element[] = [];
+  for (const node of parent.childNodes) if (node.nodeType === 1) found.push(node as Element);
+  return found;
+};
+const names = (items: readonly Attr[]): string => items.map(item => item.name).join();
+const text = (value: string): string => '[' + value + ']';
+const space = (value: string | null): string => value === null ? 'none' : value;
+
+export function lists(): string {
+  const root = parse(TEXT).documentElement;
+  const out: string[] = [names(Array.from(root.attributes)), names([...root.attributes])];
+  for (const { name, value } of Array.from(root.attributes)) out.push(text(name) + text(value));
+  for (const attribute of root.attributes) out.push(text(attribute.localName) + space(attribute.namespaceURI));
+  out.push(Array.from(root.childNodes, (node, index) => index + node.nodeName).join());
+  out.push(Array.from(root.childNodes).filter(node => node.nodeType === 1).length.toString());
+  out.push(elements(parse(TEXT).documentElement).map(item => item.localName).join());
+  for (const item of root.getElementsByTagNameNS('urn:a', 'i')) out.push(item.getAttribute('n') ?? 'missing');
+  out.push([...root.getElementsByTagName('b')].map(item => item.tagName).join());
+  const named = root.getElementsByTagNameNS('urn:a', 'i')[1];
+  if (named) out.push(text(named.getAttribute('n') ?? ''));
+  return out.join('\\n');
+}
+
+// A list walked while it changes: xmldom's iterator reads the length and the next index each time.
+export function changing(): string {
+  const doc = parse('<r><a/><b/><c/><d/></r>');
+  const root = doc.documentElement;
+  const seen: string[] = [];
+  for (const node of root.childNodes) {
+    seen.push(node.nodeName);
+    if (node.nodeName === 'a' || node.nodeName === 'c') root.removeChild(node);
+  }
+  const live = root.getElementsByTagName('*');
+  outer: for (const node of live) {
+    if (node.tagName === 'd') continue outer;
+    seen.push('live ' + node.tagName);
+    if (seen.length < 8) root.appendChild(doc.createElement('n' + seen.length));
+    for (const child of root.childNodes) if (child.nodeName === 'n7') break outer;
+  }
+  const kept = Array.from(root.childNodes);
+  for (const node of kept) root.removeChild(node);
+  return seen.join() + ' ' + kept.length + write(doc);
+}
+
+export function shapes(): string {
+  const root = parse(TEXT).documentElement;
+  const first = root.attributes[1];
+  const named = first ? { name: first.name, value: first.value } : undefined;
+  const { localName, namespaceURI } = root;
+  const both = [root.localName, root.getAttribute('id')] as const;
+  const pick = (values: readonly (string | null)[]): string => values.map(space).join('/');
+  const owner: Element = parse(TEXT).documentElement;
+  const parts = { localName, namespaceURI };
+  return [named?.name, named?.value, text(parts.localName), space(parts.namespaceURI), pick(both), write(owner).length].join();
+}
+`, FLAGS);
+});
+
+// Only a promise lib.dom makes is asserted: a mismatch in the program's own types stays an error.
+test('mismatches the DOM types do not explain are still reported', t => {
+  const { write, compile } = workspace(t, XMLDOM);
+  write('entry.ts', `${PARSE}
+const text = (value: string): string => value;
+export function main(): string { return text(parse('<a/>').documentElement.getAttribute('b')); }
+`);
+  const result = compile(...FLAGS);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /entry\.ts:7:\d+: TS2345: Argument of type 'string \| null/u);
+});
+
+// The tree edits, attribute changes, copies and walks xmldom compiles from its own source.
+test('DOM edits over xmldom match Node.js', async t => {
+  await matchesNode(t, XMLDOM, `${PARSE.replace('DOMParser,', 'DOMImplementation, DOMParser,')}
+const TEXT = '<r xmlns="urn:r" xmlns:a="urn:a" id="1" a:k="v"><a:i n="x"/>text<b><c/></b><!--c--><?p d?><![CDATA[raw]]></r>';
+
+export function edits(): string {
+  const doc = parse(TEXT);
+  const root = doc.documentElement;
+  const out: string[] = [];
+  const made = doc.createElementNS('urn:a', 'a:new');
+  made.setAttribute('plain', '1');
+  made.setAttributeNS('urn:a', 'a:q', 'two');
+  made.appendChild(doc.createTextNode('t<&'));
+  const first = root.firstChild;
+  root.insertBefore(made, first);
+  out.push(write(root));
+  const b = root.getElementsByTagName('b')[0];
+  if (b) {
+    const parent = b.parentNode;
+    if (parent) parent.replaceChild(doc.createElementNS('urn:r', 'swapped'), b);
+    out.push(String(b.parentNode === null));
+  }
+  const last = root.lastChild;
+  if (last) root.removeChild(last);
+  out.push(write(doc));
+  return out.join('\\n');
+}
+export function attributes(): string {
+  const root = parse(TEXT).documentElement;
+  const out: string[] = [];
+  out.push(String(root.hasAttribute('id')), String(root.hasAttributeNS('urn:a', 'k')), String(root.getAttributeNS('urn:a', 'k')), String(root.getAttribute('none')));
+  const node = root.getAttributeNodeNS('urn:a', 'k');
+  if (node) { out.push(node.name, node.value, String(node.namespaceURI), String(node.prefix)); node.value = 'w'; }
+  const id = root.getAttributeNode('id');
+  if (id) root.removeAttributeNode(id);
+  root.removeAttributeNS('urn:a', 'k');
+  root.setAttribute('z', 'last');
+  root.removeAttribute('missing');
+  out.push(write(root), String(root.attributes.length));
+  return out.join('|');
+}
+export function copies(): string {
+  const doc = parse(TEXT);
+  const root = doc.documentElement;
+  const deep = root.cloneNode(true) as Element;
+  const shallow = root.cloneNode(false) as Element;
+  deep.setAttribute('id', '2');
+  const other = new DOMImplementation().createDocument('urn:o', 'o', null) as unknown as Document;
+  const moved = other.importNode(deep, true);
+  other.documentElement.appendChild(moved);
+  return [write(root), write(deep), write(shallow), write(other), String(moved.ownerDocument === other)].join('\\n');
+}
+export function documents(): string {
+  const doc = parse('<a/>');
+  const root = doc.documentElement;
+  const next = doc.createElementNS('urn:n', 'n');
+  doc.replaceChild(next, root);
+  const comment = doc.createComment('note');
+  doc.insertBefore(comment, next);
+  const fragment = doc.createDocumentFragment();
+  fragment.appendChild(doc.createElementNS(null, 'x'));
+  fragment.appendChild(doc.createElementNS(null, 'y'));
+  next.appendChild(fragment);
+  return [write(doc), doc.documentElement.nodeName, String(root.parentNode === null), String(fragment.childNodes.length)].join('|');
+}
+export function walks(): string {
+  const root = parse(TEXT).documentElement;
+  const out: string[] = [];
+  for (let node: ChildNode | null = root.firstChild; node; node = node.nextSibling) out.push(node.nodeType + ':' + node.nodeName + '=' + String(node.nodeValue) + '/' + String(node.textContent));
+  const c = root.getElementsByTagNameNS('urn:r', 'c')[0];
+  if (c) out.push(String(root.contains(c)), String(c.lookupNamespaceURI('a')), String(c.lookupPrefix('urn:a')));
+  for (const child of Array.from(root.children)) out.push(child.localName);
+  out.push(root.textContent ?? 'null');
+  root.textContent = 'all';
+  out.push(write(root));
+  return out.join('\\n');
+}
+`, FLAGS);
+});

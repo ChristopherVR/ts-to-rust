@@ -1,0 +1,221 @@
+// Items that may be null or undefined given to arrays of wider types, constant pairs given where a
+// read-only array is expected, and assignments as the whole body of a `forEach` callback.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { matchesNode, workspace } from './support/packages.mjs';
+
+test('nullable items of mixed arrays and constant pairs match Node.js', async t => {
+  await matchesNode(t, [], `
+interface Pair { name: string; value: string | null | undefined; count: number | null | undefined }
+const pairs: Pair[] = [{ name: 'a', value: 'v', count: 1.5 }, { name: 'b', value: null, count: null },
+  { name: 'c', value: undefined, count: undefined }, { name: '', value: '', count: -0 }];
+const show = (value: string | number | null | undefined): string => value === null ? 'null' : value === undefined ? 'undefined' : typeof value + value;
+const all = (values: readonly (string | number | null | undefined)[]): string => values.map(show).join('/') + values.length;
+
+export function mixed(): string {
+  const out: string[] = [];
+  for (const { name, value, count } of pairs) {
+    out.push([value, 'x', 3].join(), [count, name, value].join('-'), String([value, count, true]));
+    out.push(all([value, count, 7]));
+    const kept: (string | number | null | undefined)[] = [];
+    kept.push(value);
+    kept.push(count);
+    out.push(all(kept));
+  }
+  return out.join('\\n');
+}
+
+export function constants(): string {
+  const out: string[] = [];
+  for (const { name, value, count } of pairs) {
+    const both = [name, value] as const;
+    const mixed = [name, count, value, 4] as const;
+    out.push(all(both), all(mixed), both[0] + show(mixed[1]) + mixed.length);
+  }
+  return out.join('\\n');
+}
+
+export function bodies(): string {
+  const out: (number | undefined)[] = [5, 6, 7].map(() => undefined);
+  [2, 0].forEach((index, i) => (out[index] = i));
+  const seen: Record<string, number> = {};
+  ['a', 'b', 'a'].forEach(key => (seen[key] = (seen[key] ?? 0) + 1));
+  let total = 0;
+  [1, 2, 3].forEach(value => (total += value));
+  [1, 2, 3].forEach(() => total++);
+  return out.map(value => show(value)).join() + JSON.stringify(seen) + total;
+}
+`, []);
+});
+
+// fflate's `unzipSync`: a dictionary returned early and again after a loop fills it is held by one
+// reference, and has the values written where the package never reads it by key.
+test('a dictionary a package only fills and returns has its declared type', async t => {
+  await matchesNode(t, [{ filled: {
+    'package.json': JSON.stringify({ name: 'filled', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function split(text: string): Record<string, string>; export function counts(text: string): Record<string, number>;',
+    'index.js': `
+      exports.split = function (text) {
+        var parts = Object.create(null);
+        if (!text) return parts;
+        var items = text.split(';');
+        for (var i = 0; i < items.length; ++i) {
+          var at = items[i].indexOf('=');
+          parts[items[i].slice(0, at)] = items[i].slice(at + 1);
+        }
+        return parts;
+      };
+      exports.counts = function (text) {
+        var found = Object.create(null);
+        for (var i = 0; i < text.length; ++i) found[text[i]] = (found[text[i]] || 0) + 1;
+        return found;
+      };`,
+  } }], `
+import { counts, split } from 'filled';
+const parts = (text: string): Record<string, string> => split(text);
+export function main(): string {
+  const values: Record<string, string> = parts('a=1;b=2;a=3');
+  const empty = parts('');
+  return Object.keys(values).join() + Object.values(values).join() + (values['z'] ?? 'none') + Object.keys(empty).length;
+}
+export function counted(): string { return JSON.stringify(counts('hello')); }
+`, ['--compile-package', 'filled']);
+});
+
+// xmldom's live lists: `for...in` over an array copied into an array-like instance, and own-key
+// tests of an array's indexes.
+test('array indexes copied into an array-like instance and tested match Node.js', async t => {
+  await matchesNode(t, [{ live: {
+    'package.json': JSON.stringify({ name: 'live', main: 'index.js', types: 'index.d.ts' }),
+    'index.d.ts': 'export function names(text: string): string; export function owns(text: string, index: number): boolean;',
+    'index.js': `
+      function hasOwn(object, key) { return Object.prototype.hasOwnProperty.call(object, key); }
+      function Item(name) { this.name = name; }
+      function List(refresh) { this._refresh = refresh; this.size = 0; }
+      List.prototype.item = function (i) { return this[i] || null; };
+      function copy(from, into) {
+        for (var p in from) {
+          if (hasOwn(from, p)) {
+            into[p] = from[p];
+          }
+        }
+      }
+      function update(list, text) {
+        var found = list._refresh(text);
+        for (var i = found.length; i in list; i++) { if (hasOwn(list, i)) delete list[i]; }
+        copy(found, list);
+        list.size = found.length;
+      }
+      function items(text) {
+        var out = [];
+        var parts = text.split(',');
+        for (var i = 0; i < parts.length; i++) if (parts[i]) out.push(new Item(parts[i]));
+        return out;
+      }
+      exports.names = function (text) {
+        var list = new List(items);
+        var out = [];
+        update(list, text);
+        for (var i = 0; i <= list.size; i++) { var item = list.item(i); out.push(item ? item.name : '-'); }
+        update(list, 'z');
+        out.push(String(list.size), list.item(0).name, String(list.item(1) === null));
+        return out.join(' ');
+      };
+      exports.owns = function (text, index) { return hasOwn(items(text), index); };`,
+  } }], `
+import { names, owns } from 'live';
+export function main(): string { return [names('a,b,,c'), names(''), names('q')].join('|'); }
+export function own(): string { return [0, -0, 1, 2, -1, 0.5, NaN, Infinity].map(index => String(owns('a,b', index))).join(); }
+`, ['--compile-package', 'live']);
+});
+
+test('names taken off built-in objects and instances of unrelated classes match Node.js', async t => {
+  await matchesNode(t, [], `
+const { raw } = String;
+const { floor, PI: pi, max } = Math;
+const { stringify } = JSON;
+const DIGITS = raw\`\\p{Nd}\`;
+const NUMBER = new RegExp(raw\`^\${DIGITS}+(?:\\.\${DIGITS}+)?$\`, 'u');
+class Animal { constructor(readonly name: string) {} }
+class Dog extends Animal {}
+class Rock { constructor(readonly weight: number) {} weigh(): string { return 'rock' + this.weight; } }
+const describe = (value: Animal | undefined): string => {
+  if ((value as unknown) instanceof Rock) return 'rock';
+  return value instanceof Dog ? 'dog ' + value.name : value instanceof Animal ? 'animal' : 'none';
+};
+export function taken(): string {
+  const { keys } = Object;
+  return [NUMBER.test('12.5'), NUMBER.test('x'), floor(pi), max(1, 7), stringify({ floor: floor(2.5) }), keys({ a: 1, b: 2 }).join()].join();
+}
+export function unrelated(): string {
+  return [describe(new Dog('d')), describe(new Animal('a')), describe(undefined), new Rock(2).weigh()].join();
+}
+`, []);
+});
+
+// A class of the program (or of a package's typed source) named as the compiler names its own
+// handle of a shared array.
+test('a class named like a shared collection keeps its own members', async t => {
+  await matchesNode(t, [], `
+class SharedArray1 { items: string[] = []; add(text: string): this { this.items.push(text); return this; } }
+class Holder { list: number[] = []; }
+export function main(): string {
+  const holder = new Holder();
+  const list = holder.list;
+  list.push(1);
+  holder.list.push(2);
+  const other = [holder.list, list];
+  other[0]!.push(3);
+  return new SharedArray1().add('a').add('b').items.join() + list.join() + String(holder.list === list);
+}
+`, []);
+});
+
+test('searches of arrays holding objects among strings and numbers match Node.js', async t => {
+  await matchesNode(t, [], `
+class Item { readonly nested: (Item | string | number)[] = []; constructor(readonly name: string) {} }
+class Leaf extends Item { get place(): number { return holder.nested.indexOf(this); } }
+const holder = new Item('holder');
+export function main(): string {
+  const [one, two, leaf] = [new Item('1'), new Item('1'), new Leaf('leaf')];
+  const list: (Item | string | number)[] = [one, 'a', NaN, 3, one, leaf, 'a'];
+  const maybe: (Item | string | null)[] = [null, one, 'b', null];
+  const open: (Item | number | undefined)[] = [undefined, NaN, two];
+  holder.nested.push('x', 2, leaf);
+  return [list.indexOf(one), list.lastIndexOf(one), list.indexOf(two), list.includes(leaf), list.indexOf('a', 2), list.includes(NaN), list.indexOf(NaN),
+    list.indexOf(3), maybe.indexOf(null), maybe.lastIndexOf(null), maybe.indexOf(one), maybe.includes(two), maybe.indexOf('b'),
+    open.includes(undefined), open.includes(NaN), open.indexOf(two), open.includes(one), leaf.place, holder.nested.includes(2)].join();
+}
+`, []);
+});
+
+// A method no code of the program can call does not stop it; one a caller can reach does.
+const DUCK = `
+class Other { constructor(readonly size: number) {} }
+class Kept {
+  constructor(readonly size: number) {}
+  asOther(): Other { return this as unknown as Other; }
+  twice(): number { return this.asOther().size * 2; }
+  double(): number { return this.size * 2; }
+}`;
+test('a method nothing can call is left out where it cannot be converted', async t => {
+  const rust = await matchesNode(t, [], `${DUCK}
+const sizeOf = (value: Other | undefined): number => {
+  if (value instanceof Kept) { return value.asOther().size; } else if (value) return value.size;
+  return -1;
+};
+export function main(): string { return [new Kept(4).double(), sizeOf(new Other(1)), sizeOf(undefined)].join(); }
+`, []);
+  assert.doesNotMatch(rust, /as_other|asOther/u);
+});
+
+test('a method a caller can reach still fails with its reason', t => {
+  for (const reached of ['export function main(): number { return new Kept(4).twice(); }', 'export function main(): Kept { return new Kept(4); }',
+    "export function main(key: 'asOther'): number { return new Kept(4)[key]().size; }"]) {
+    const { write, compile } = workspace(t, []);
+    write('entry.ts', `${DUCK}\n${reached}\n`);
+    const result = compile();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /a cast through unknown to another type is unsupported|computed|key/u);
+  }
+});
