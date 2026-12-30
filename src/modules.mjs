@@ -3,6 +3,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
+import { evaluatedTextsOf } from './const-eval.mjs';
 import { jsonAttributes, jsonOrigin } from './json-modules.mjs';
 import { importMetaField, moduleLocationValue, wholeImportsOnly } from './host.mjs';
 import { isCompiledPackageFile, setRewrittenOrigin } from './js-lane.mjs';
@@ -355,6 +356,25 @@ function matchesAlias(path, pattern) {
     && path.length >= pattern.length - 1;
 }
 
+// The names used outside types and imports in the text a module was rewritten from, if it was.
+const namesOfTexts = new Map();
+function writtenNames(program, module) {
+  const text = evaluatedTextsOf(program)?.get(module.fileName);
+  if (text === undefined || text === module.text) return undefined;
+  if (!namesOfTexts.has(text)) {
+    const names = new Set();
+    (function scan(node) {
+      if (ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node) || ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)
+          || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return;
+      if (ts.isIdentifier(node) && !(node.parent.name === node && !ts.isShorthandPropertyAssignment(node.parent) && !ts.isExportSpecifier(node.parent))) names.add(node.text);
+      ts.forEachChild(node, scan);
+    })(ts.createSourceFile(module.fileName, text, ts.ScriptTarget.ES2022, true));
+    if (namesOfTexts.size >= 2048) namesOfTexts.clear();
+    namesOfTexts.set(text, names);
+  }
+  return namesOfTexts.get(text);
+}
+
 // Checker -> source file -> the imported bindings it uses as values (see `valueReferences`).
 const referencesOf = new WeakMap();
 
@@ -549,7 +569,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       const names = [...clause.name ? [clause.name] : [], ...bindings && ts.isNamespaceImport(bindings) ? [bindings.name] : [],
         ...bindings && ts.isNamedImports(bindings) ? bindings.elements.filter(element => !element.isTypeOnly).map(element => element.name) : []];
       const used = valueReferences(statement.getSourceFile());
-      return names.some(name => used.has(checker.getSymbolAtLocation(name)));
+      if (names.some(name => used.has(checker.getSymbolAtLocation(name)))) return true;
+      // The source as written decides, where the compiler left out the code using the names.
+      const written = writtenNames(program, statement.getSourceFile());
+      return Boolean(written) && names.some(name => written.has(name.text) && isValue(checker.getSymbolAtLocation(name)));
     }
     if (!ts.isExportDeclaration(statement) || !statement.moduleSpecifier || statement.isTypeOnly) return false;
     if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {

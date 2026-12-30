@@ -42,7 +42,7 @@ import { rewriteGapArrays } from './gap-arrays.mjs';
 import { createGapExtras, readsGaps } from './gap-extras.mjs';
 import { liftsIndexRefusal, rewriteIndexWrites } from './index-writes.mjs';
 import { rewriteEverydayForms } from './everyday-forms.mjs';
-import { withoutUnreachedMethods } from './unreached-methods.mjs';
+import { withoutUnreachedCode } from './unreached-code.mjs';
 import { rewriteAssertedForms, rewriteLateLocals } from './late-forms.mjs';
 import { specializeGenerics } from './specialize.mjs';
 import { inferredType, instantiateType } from './instantiate.mjs';
@@ -819,9 +819,9 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     if (!narrowed) return first;
   } catch (error) {
     if (first) throw error;
-    // Refused for a method nothing calls: converted without such methods, and refused for what it
-    // is refused for then (src/unreached-methods.mjs).
-    const reached = withoutUnreachedMethods(error, program, source, host, errorsOf);
+    // Refused for code that never runs: converted without such code, and refused for what it is
+    // refused for then (src/unreached-code.mjs).
+    const reached = withoutUnreachedCode(error, program, source, host, errorsOf);
     if (reached) {
       unproven = false;
       try {
@@ -909,7 +909,9 @@ export function analyzeSource(source, program, project, options = {}) {
   }
   try {
     return lowerToFixpoint(source, program, project, { ...options, runtimeLoad: true });
-  } catch {
+  } catch (failure) {
+    if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('in init(): ' + failure.message);
+    if (original instanceof Error) original.inInit = failure;
     throw original;
   }
 }
@@ -9449,7 +9451,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword) return instanceOfIr(node, locals);
     if (ts.isElementAccessExpression(node) && !q(node) && objectOf(valueType(typeAt(node.expression)))
-        && !sharedCollectionAt(node.expression) && !arrayClassAt(node.expression)) {
+        && !sharedCollectionAt(node.expression) && !sharedCollectionOf(valueType(typeAt(node.expression))) && !arrayClassAt(node.expression)) {
       const object = expression(node.expression, locals);
       const access = indexAccess(node, locals);
       if (!access) fail(node, 'computed member access on objects is unsupported');

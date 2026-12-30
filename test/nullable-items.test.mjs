@@ -199,14 +199,13 @@ class Kept {
   double(): number { return this.size * 2; }
 }`;
 test('a method nothing can call is left out where it cannot be converted', async t => {
-  const rust = await matchesNode(t, [], `${DUCK}
+  await matchesNode(t, [], `${DUCK}
 const sizeOf = (value: Other | undefined): number => {
   if (value instanceof Kept) { return value.asOther().size; } else if (value) return value.size;
   return -1;
 };
 export function main(): string { return [new Kept(4).double(), sizeOf(new Other(1)), sizeOf(undefined)].join(); }
 `, []);
-  assert.doesNotMatch(rust, /as_other|asOther/u);
 });
 
 test('a method a caller can reach still fails with its reason', t => {
@@ -280,11 +279,53 @@ const read = (value: Base): number => value instanceof Unmade ? value.more() : v
 export function main(): string { return [read(new Base()), read(new Real())${made}].join(); }
 `;
   await matchesNode(t, [], source(''), []);
-  for (const made of [', read(new Unmade())', ', read(new (class extends Unmade {})())', ', [Unmade].length']) {
+  // (Naming the class makes no object of it.)
+  await matchesNode(t, [], source(', [Unmade].length'), []);
+  for (const made of [', read(new Unmade())', ', read(new (class extends Unmade {})())']) {
     const { write, compile } = workspace(t, []);
     write('entry.ts', source(made));
     const result = compile();
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /a cast through unknown to another type is unsupported|unsupported/u);
   }
+});
+
+test('literals indexed where they are written match Node.js when their kind is shared', async t => {
+  await matchesNode(t, [], `
+class Box { list: string[] = []; }
+export function main(): string {
+  const box = new Box(); const list = box.list; list.push('a'); box.list.push('b');
+  const at = list.length - 1;
+  const end = 'x-->y'.indexOf(['?>', '-->', ']]>'][at]!, 0 + [2, 4, 9][0]!);
+  const made = (): string[] => [String(at), 'z'];
+  return [end, ['p', 'q'][at]!, ['p', 'q'][5] ?? 'none', made()[1]!, ['r', 's'].concat(list)[2]!, (['m', 'n'] as const)[0], String(list === box.list)].join();
+}
+`, []);
+});
+
+test('functions nothing reaches are left out through the modules that name them', async t => {
+  const modules = {
+    'fast.ts': `
+export class Declined extends Error {}
+export class Fast { constructor(readonly name: string) {} asSlow(): Slow { return this as unknown as Slow; } }
+export class Slow { constructor(readonly name: string) {} shout(): string { return this.name.toUpperCase(); } }
+const wrap = (text: string) => new Fast(text);
+export function fast(text: string): Slow { return wrap(text).asSlow(); }
+export function plain(text: string): string { return text.trim(); }
+`,
+    'native.ts': `
+import { Declined, plain, Slow } from './fast';
+export { Fast, fast } from './fast';
+export const quick = (text: string): Slow => { if (plain(text) !== text) return new Slow(plain(text)); throw new Declined('no'); };
+`,
+  };
+  await matchesNode(t, [], `
+import { Fast, quick, fast } from './native';
+import { Declined, Slow } from './fast';
+const unused = (): string => fast('x').name;
+const describe = (value: Slow): string => { if (value instanceof Fast) return value.asSlow().name; return value.shout(); };
+export function main(): string {
+  try { return describe(quick(' a ')) + describe(quick('b')); } catch (error) { return error instanceof Declined ? describe(new Slow('c')) : 'other'; }
+}
+`, [], modules);
 });

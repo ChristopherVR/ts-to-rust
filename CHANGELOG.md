@@ -23,8 +23,9 @@ release workflow uses it as the GitHub release notes.
 - `const { raw } = String` and `const { floor, PI } = Math` (also `JSON`, `Number` and `Object`),
   `instanceof` tests of unrelated classes, `a && b` of booleans that may be missing, and `indexOf`,
   `lastIndexOf` and `includes` over arrays holding objects among strings and numbers.
-- A method nothing in the program can call, or of a class nothing makes an object of, no longer stops
-  the conversion when its body is unsupported.
+- Functions, methods and `instanceof` branches that no run of the program reaches no longer stop the
+  conversion when they are unsupported.
+- `['a', 'b'][index]` reads a literal in programs that share arrays of its kind.
 - `delete record.key` of a dictionary, `Object.prototype.hasOwnProperty.call` on shared dictionaries
   and arrays, and an existing array given where a read-only array of a wider element type is expected,
   where nothing changes or compares the array.
