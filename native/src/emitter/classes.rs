@@ -388,6 +388,9 @@ impl<'m> Emitter<'m> {
                         } else {
                             let other = if holders.len() == variants.len() {
                                 String::new()
+                            } else if prefix == "ref" && field.ty.defined().is_some() {
+                                // JavaScript reads `undefined` from an object without the property.
+                                "\n            _ => &::core::option::Option::None,".to_owned()
                             } else {
                                 format!(
                                     "\n            _ => ::core::unreachable!(\"field {} of another class\"),",

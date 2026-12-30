@@ -81,7 +81,9 @@ export function rename(blocks: Block[]): void {
 
 A member can hold the union again, unions that share a member are one, and an object type with the same fields as a member (`{ ...block }`) makes objects of it. Reads, writes, destructuring, `in` with a literal key, `Object.keys`, `values` and `entries`, spreads (`{ ...block, id }` makes an object of the member the source is), `JSON.stringify`, `structuredClone` and console output follow the member the object is. A property that members give different types reads as the union of them.
 
-Fail at conversion: object rest of such a union (`const { id, ...rest } = block`), and an object of it seen as another object type (`const named: { id: string } = block`).
+An object keeps the properties it was made with, whatever TypeScript takes it for. A type guard (`(o: More | Limits): o is Limits => 'max' in o` is false for `{}`, whichever member that was made as), a type assertion, a changed discriminant, or an array or function seen as one of the wider type can give an object of one member where another is expected: reading a property it lacks gives `undefined`, and writing one adds it. An object of a member can also be given where an object type it extends is expected (`function parse(options: Parse)` given a `More`), and stays the same object.
+
+Fail at conversion: object rest of such a union (`const { id, ...rest } = block`), reading a property that the member TypeScript sees always has from an object that may be of a member without it (the message names the guard or the assertion), and an object of it held by a value that becomes dynamic (`unknown`).
 
 ## Object literals with getters and setters
 

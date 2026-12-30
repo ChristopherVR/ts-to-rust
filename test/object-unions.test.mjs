@@ -300,6 +300,181 @@ export function f(): string {
 }
 `;
 
+const GUARDS = `
+interface Limits { maxDepth?: number; maxNodes?: number }
+interface Options { label?: string; limits?: Limits; onWarning?: (message: string) => void }
+interface More extends Options { spans?: boolean }
+const isLimits = (options: More | Limits): options is Limits => 'maxDepth' in options || 'maxNodes' in options;
+function read(options?: More | Limits): string {
+  const resolved: More = options ? isLimits(options) ? { limits: options } : options : {};
+  resolved.onWarning?.('w');
+  return \`\${resolved.label ?? 'none'} \${resolved.limits?.maxDepth ?? 'no'} \${resolved.limits?.maxNodes ?? 'no'} \${String(resolved.spans)}\`;
+}
+export function main(): string {
+  const seen: string[] = [];
+  return [read(), read({}), read({ label: 'a' }), read({ maxNodes: 4 }), read({ maxDepth: 1, maxNodes: 2 }), read({ limits: { maxDepth: 9 }, spans: true, onWarning: text => { seen.push(text); } }), seen.join()].join('|');
+}
+`;
+
+const EMPTY = `
+interface Limits { maxDepth?: number; maxNodes?: number }
+interface Opts { label?: string; count?: number; tags?: string[] }
+type U = Limits | Opts;
+const isLimits = (o: U): o is Limits => 'maxDepth' in o || 'maxNodes' in o;
+const isOpts = (o: U): o is Opts => !('maxDepth' in o);
+function build(label?: string, depth?: number): U[] {
+  const out: U[] = [{}, { maxDepth: 1 }, { label: 'x' }, { maxNodes: 2 }, { count: 3, tags: ['a'] }];
+  if (label !== undefined) out.push({ label });
+  if (depth !== undefined) out.push({ maxDepth: depth });
+  return out;
+}
+export function reads(): string {
+  return build('q', 7).map(o => isLimits(o) ? \`L\${o.maxDepth}\${o.maxNodes}\` : \`O\${o.label}\${o.count}\${o.tags?.length}\`).join();
+}
+export function otherWay(): string {
+  return build('q', 7).map(o => isOpts(o) ? \`O\${o.label}\${o.count}\${o.tags?.join()}\` : \`L\${o.maxDepth}\${o.maxNodes}\`).join();
+}
+export function writes(): string {
+  const all = build('q', 7);
+  for (const o of all) { if (isOpts(o)) { o.label = (o.label ?? '') + '!'; o.count = 1; } else { o.maxNodes = 5; } }
+  return JSON.stringify(all) + all.map(o => Object.keys(o).join('+')).join();
+}
+export function spreads(): string {
+  const out: string[] = [];
+  for (const o of build('q', 7)) { if (isOpts(o)) { out.push(String(o.count)); } }
+  return out.join();
+}
+export function keys(): string {
+  const out: string[] = [];
+  for (const o of build('q', 7)) if (isOpts(o)) out.push(Object.keys(o).join('+'), JSON.stringify(o), String('label' in o), String('maxNodes' in o));
+  return out.join();
+}
+export function destructured(): string {
+  const out: string[] = [];
+  for (const o of build('q', 7)) if (isOpts(o)) { const { label = 'none', count } = o; out.push(label + count); }
+  return out.join();
+}
+`;
+
+const TAKEN = `
+interface A { kind: 'a'; id: string; size?: number }
+interface B { kind: 'b'; id: string; note?: string }
+type U = A | B;
+const lying = (u: U): u is B => u.id.startsWith('b');
+export function guard(): string {
+  const all: U[] = [{ kind: 'a', id: 'b1', size: 3 }, { kind: 'b', id: 'x', note: 'n' }, { kind: 'b', id: 'b2' }];
+  return all.map(u => lying(u) ? \`B\${u.id}\${u.note}\${u.kind}\` : \`A\${u.id}\${u.size}\${u.kind}\`).join();
+}
+export function change(): string {
+  const all: U[] = [{ kind: 'a', id: 'b1', size: 3 }, { kind: 'b', id: 'x', note: 'n' }];
+  for (const u of all) { if (lying(u)) { u.note = 'w'; u.id += '+'; } else { u.size = 8; } }
+  return JSON.stringify(all);
+}
+export function casts(): string {
+  const all: U[] = [{ kind: 'a', id: 'b1', size: 3 }, { kind: 'b', id: 'x', note: 'n' }];
+  const as = all[0]! as B;
+  as.note = 'cast';
+  const back = as as U as A;
+  return \`\${as.note} \${back.size} \${JSON.stringify(all)} \${all[0] === as} \${Object.keys(as).join()}\`;
+}
+export function retag(): string {
+  const all: U[] = [{ kind: 'a', id: 'b1', size: 3 }, { kind: 'b', id: 'x', note: 'n' }];
+  for (const u of all) { u.kind = 'b'; if (u.kind === 'b') u.note = (u.note ?? '-') + 'z'; }
+  return JSON.stringify(all) + all.map(u => u.kind === 'b' ? \`\${u.note}\` : \`\${u.size}\`).join();
+}
+`;
+
+const HONEST = `
+interface A { kind: 'a'; id: string; size: number }
+interface B { kind: 'b'; id: string; note: string }
+interface C { kind: 'c'; text: string }
+type U = A | B | C;
+const isB = (u: U): u is B => u.kind === 'b';
+const isAB = (u: U): u is A | B => u.kind === 'a' || u.kind === 'b';
+function isKind<K extends U['kind']>(u: U, kind: K): u is Extract<U, { kind: K }> { return u.kind === kind; }
+export function honest(): string {
+  const all: U[] = [{ kind: 'a', id: 'b1', size: 3 }, { kind: 'b', id: 'x', note: 'n' }, { kind: 'c', text: 't' }];
+  for (const u of all) if (isB(u)) u.note += '!'; else if (isAB(u)) u.size++; else u.text += '?';
+  return JSON.stringify(all) + all.map(u => isKind(u, 'c') ? u.text : u.id).join();
+}
+`;
+
+const PASSED = `
+interface Limits { maxDepth?: number }
+interface Parse { label?: string; limits?: Limits; onWarning?: (message: string) => void }
+interface More extends Parse { spans?: boolean }
+const isLimits = (options: More | Limits): options is Limits => 'maxDepth' in options;
+function parse(text: string, options: Parse): string { options.onWarning?.('w'); return \`\${text} \${options.label ?? 'none'} \${options.limits?.maxDepth ?? 'no'}\`; }
+function read(options?: More | Limits): string {
+  const resolved: More = options ? isLimits(options) ? { limits: options } : options : {};
+  return parse('t', resolved);
+}
+export function main(): string {
+  const seen: string[] = [];
+  return [read(), read({}), read({ label: 'a' }), read({ maxDepth: 1 }), read({ limits: { maxDepth: 9 }, spans: true, onWarning: text => { seen.push(text); } }), seen.join()].join('|');
+}
+`;
+
+const WIDER = `
+interface Base { id: string; note?: string }
+interface Para extends Base { type: 'p'; runs: string[] }
+interface Table extends Base { type: 't'; rows: number }
+type Block = Para | Table;
+function bump(b: Block): void { b.id += '!'; if (b.type === 'p') b.runs.push('r'); else b.rows++; }
+function label(b: Base, prefix = 'x'): string { return \`\${prefix}\${b.id}\${b.note ?? '-'}\`; }
+function rename(b: Base): Base { b.note = 'n' + b.id; return b; }
+function ids(all: readonly Base[]): string { return all.map(b => b.id).join(); }
+function first(all: Base[]): Base | undefined { return all[0]; }
+export function run(): string {
+  const blocks: Block[] = [{ type: 'p', id: '1', runs: [] }, { type: 't', id: '2', rows: 1, note: 'q' }];
+  blocks.forEach(bump);
+  const out = blocks.map(b => label(b));
+  const same = rename(blocks[0]!);
+  out.push(String(same === blocks[0]), JSON.stringify(same), JSON.stringify(blocks), ids(blocks), String(first(blocks) === blocks[0]));
+  const plain: Base = { id: 'own' };
+  rename(plain);
+  out.push(label(plain), JSON.stringify(plain), Object.keys(same).join('+'), Object.keys(plain).join('+'));
+  const maybe: Base | undefined = blocks.find(b => b.id.startsWith('2'));
+  out.push(maybe?.note ?? 'none', JSON.stringify(plain), String(ids([{ id: 'z' }])));
+  return out.join('|');
+}
+`;
+
+const ROUTES = `
+interface A { kind: 'a'; id: string; size?: number }
+interface B { kind: 'b'; id: string; note?: string }
+type U = A | B;
+const touch = (u: U) => { u.id += '.'; };
+export function r1(): string {
+ const bs: B[] = [{ kind: "b", id: "1" }]; const us: U[] = bs; const a: A = { kind: "a", id: "2", size: 4 }; us.push(a); touch(a); return bs.map(b => \`\${b.note}\${b.id}\${b.kind}\`).join() + JSON.stringify(bs);
+}
+function pick<T extends U>(u: U): T { return u as T; }
+export function r2(): string {
+ const a: U = { kind: "a", id: "2", size: 4 }; touch(a); const b = pick<B>(a); return \`\${b.note}\${b.id}\` + JSON.stringify(b);
+}
+export function r4(): string {
+ const m = new Map<string, B>(); const us: Map<string, U> = m; const a: A = { kind: "a", id: "2", size: 4 }; us.set("k", a); touch(a); return \`\${m.get("k")?.note}\${m.get("k")?.id}\`;
+}
+interface H { on(b: U): string }
+export function r5(): string {
+ const h: H = { on(b: B) { return \`\${b.note}\${b.id}\`; } }; const a: A = { kind: "a", id: "2", size: 4 }; touch(a); return h.on(a);
+}
+export function r7(): string {
+ const a: A = { kind: "a", id: "2", size: 4 }; touch(a); const m = new Map<string, U>([["k", a]]); const n = m as Map<string, B>; return \`\${n.get("k")?.note}\${n.get("k")?.id}\`;
+}
+function assertB(x: U): asserts x is B { if (x.id === "") throw new Error("no"); }
+export function r10(): string {
+ const a: U[] = [{ kind: "a", id: "2", size: 4 }]; a.forEach(touch); const u = a[0]!; assertB(u); return \`\${u.note}\${u.id}\`;
+}
+const f = (b: B): string => \`\${b.note}\${b.id}\`;
+export function r11(): string {
+ const g = f as (u: U) => string; const a: A = { kind: "a", id: "2", size: 4 }; touch(a); return g(a);
+}
+export function r12(): string {
+ const a: U[] = [{ kind: "a", id: "2", size: 4 }, { kind: "b", id: "3" }]; a.forEach(touch); const bs = a.filter((u): u is B => u.id > "1"); return bs.map(b => \`\${b.note}\${b.id}\`).join();
+}
+`;
+
 test('blocks of a document are changed, copied and compared as in JavaScript', t => compareStrings(t, U5, ['t1', 't2', 't3']));
 test('a changed variant is spread into the variant it is of', t => compareStrings(t, U6, ['t3', 't4', 't5']));
 test('shapes changed through a narrowed parameter, and values beside primitives', t => compareStrings(t, U7, ['t1', 't2', 't3', 't4']));
@@ -308,12 +483,26 @@ test('variants that give one field different object types', t => compareStrings(
 test('structuredClone copies objects that hold each other and variants', t => compareStrings(t, K1, ['t1', 't2', 't3']));
 test('the presence and order of properties of a spread object are read before later initializers run', t => compareStrings(t, O1, ['t1', 't2']));
 test('changed variants are printed as Node.js prints them', t => compareStrings(t, INS, ['f']));
+test('an object a type guard takes for another member has the properties it was made with', t => compareStrings(t, GUARDS, ['main']));
+test('objects that fit several members are read, changed and listed as either', t => compareStrings(t, EMPTY, ['reads', 'otherWay', 'writes', 'spreads', 'keys', 'destructured']));
+test('guards that lie, assertions and changed discriminants give an object of another member', t => compareStrings(t, TAKEN, ['guard', 'change', 'casts', 'retag']));
+test('guards that tell the members apart leave required properties required', t => compareStrings(t, HONEST, ['honest']));
+test('containers, functions and type parameters give an object of another member', t => compareStrings(t, ROUTES, ['r1', 'r2', 'r4', 'r5', 'r7', 'r10', 'r11', 'r12']));
+test('an object of a member is passed as an interface it extends', async t => {
+  await t.test('required', t => compareStrings(t, PASSED, ['main']));
+  await t.test('with a default', t => compareStrings(t, PASSED.replace('options: Parse)', 'options: Parse = {})'), ['main']));
+  await t.test('changed, compared and in arrays', t => compareStrings(t, WIDER, ['run']));
+});
+test('an object of a member is seen as another object type', t => compareStrings(t, "type S = { k: 'a'; n: number; id: string } | { k: 'b'; s: string; id: string };\nfunction change(x: S): void { x.id += '!'; }\n"
+  + "export function f(): string { const list: S[] = [{ k: 'a', n: 1, id: 'x' }]; const o: { id: string } = list[0]!; o.id = 'z'; list.forEach(change); return o.id + JSON.stringify(list); }", ['f']));
 
 test('forms of changed unions that are not exact are refused', async t => {
   const S = "type S = { k: 'a'; n: number; id: string } | { k: 'b'; s: string; id: string };\nfunction change(x: S): void { x.id += '!'; }\n";
   const REFUSED = [
     ['object rest', `${S}export function f(x: S): string { change(x); const { id, ...rest } = x; return id + rest.k; }`, /object rest of a union/u],
-    ['another view', `${S}export function f(list: S[]): number { const o: { id: string } = list[0]!; o.id = 'z'; list.forEach(change); return list.length; }`, /expected/u],
+    ['a guard that takes a member for one with more required properties', `${S}const isB = (x: S): x is Extract<S, { k: 'b' }> => x.id > 'b';\nexport function f(x: S): string { change(x); return isB(x) ? x.s : ''; }`, /s may be missing here: the type guard on line 3/u],
+    ['an assertion of a member with more required properties', `${S}export function f(x: S): string { change(x); return (x as Extract<S, { k: 'b' }>).s; }`, /s may be missing here: the type assertion/u],
+    ['a dynamic value', `${S}function show(x: unknown): string { return typeof x === 'object' && x !== null && 'item' in x ? JSON.stringify(x.item) : ''; }\nexport function f(x: Extract<S, { k: 'a' }>): string { change(x); return show({ item: x }); }`, /cannot become a dynamically typed value/u],
   ];
   for (const [name, source, message] of REFUSED) {
     await t.test(name, t => {

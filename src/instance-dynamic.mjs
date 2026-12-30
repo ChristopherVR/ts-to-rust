@@ -220,6 +220,11 @@ export function createDynamicHosts(ctx) {
     // (Describing one notes the types its properties hold.)
     for (const [type, host] of hosts) {
       const entry = { type, kind: host.kind };
+      const members = ctx.objectUnion(type);
+      if (members) {
+        fail(host.node, `an object of the union ${members}, whose members are objects of their own here, cannot become a dynamically typed value;`
+          + ' give the place it is passed to the type of the object');
+      }
       const tsType = host.tsType && checker.getNonNullableType(host.tsType)
         || (host.kind === 'class' && classInfo(type) ? checker.getTypeAtLocation(classInfo(type).node) : undefined);
       if (host.kind === 'class') entry.classes = describeClass(type, host, uses);
