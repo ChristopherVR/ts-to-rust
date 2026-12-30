@@ -1559,6 +1559,13 @@ pub(crate) enum Expr {
         #[serde(default)]
         points: bool,
     },
+    /// `String.fromCharCode(...codes)` (or `fromCodePoint`, when `points`) of an array of
+    /// numbers or a typed array.
+    TextFromList {
+        input: Box<Expr>,
+        #[serde(default)]
+        points: bool,
+    },
     /// ECMAScript ToString of a number (`String(n)`, template substitutions, `'' + n`).
     NumberText {
         value: Box<Expr>,

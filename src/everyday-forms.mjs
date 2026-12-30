@@ -7,6 +7,8 @@
 //   Array.from({ length: n }, worker)     Array.from({ length: n }, () => worker())
 //   function* g(n: number) { n = f(n); }  function* g(p: number) { let n: typeof p = p; n = f(n); }
 //   for (const { a } of map.values()) f(a);  for (const v of map.values()) { const { a } = v; f(a); }
+//   for (const [i, [x, y]] of ps.entries()) f(x);  for (const [i, p] of ps.entries()) { const [x, y] = p; f(x); }
+//   const [first, last] = [xs[0], xs.at(-1)];  const first = xs[0], last = xs.at(-1);
 //   constructor(now = Date.now) {}        constructor(now = () => Date.now()) {}
 //   const [a, b] = this.f as [T, T];      const a = this.f[0]!, b = this.f[1]!;
 //   const [a, b] = s.split('=') as [T, U];  const t = s.split('='), a: T = t[0]!, b: U = t[1]!;
@@ -35,7 +37,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks];
+const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks];
 
 export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
@@ -196,6 +198,69 @@ function loopPatterns(node, list, context) {
   list.push({ start: declaration.name.getStart(), end: declaration.name.end, text: name },
     { start: node.statement.getStart(), end: node.statement.getStart(), text: `{ ${keyword}${declaration.name.getText()} = ${name}; ` },
     { start: node.statement.end, end: node.statement.end, text: ' }' });
+}
+
+// `for (const [index, { x, y }] of list.entries())`: a name for the element, taken apart in the body.
+function entryPatterns(node, list, { checker }) {
+  if (!ts.isForOfStatement(node) || !ts.isVariableDeclarationList(node.initializer)) return;
+  const [declaration] = node.initializer.declarations;
+  const source = strip(node.expression);
+  if (declaration.type || !ts.isCallExpression(source)
+      || !ts.isPropertyAccessExpression(source.expression) || source.expression.name.text !== 'entries' || source.arguments.length) return;
+  const type = checker.getTypeAtLocation(source.expression.expression);
+  if (!checker.isArrayType(type) && !checker.isTupleType(type)) return;
+  const file = node.getSourceFile();
+  const fresh = prefix => {
+    let name = prefix + node.getStart();
+    while (file.identifiers?.has(name)) name += '_';
+    return name;
+  };
+  const keyword = node.initializer.getText().slice(0, declaration.getStart() - node.initializer.getStart());
+  const inBody = text => list.push({ start: node.statement.getStart(), end: node.statement.getStart(), text: `{ ${keyword}${text}; ` },
+    { start: node.statement.end, end: node.statement.end, text: ' }' });
+  // `for (const entry of list.entries())`: the pair is a new array each turn.
+  if (ts.isIdentifier(declaration.name)) {
+    const at = fresh('__tsr_at'), value = fresh('__tsr_of');
+    list.push({ start: declaration.name.getStart(), end: declaration.name.end, text: `[${at}, ${value}]` });
+    return inBody(`${declaration.name.text} = [${at}, ${value}] as [number, typeof ${value}]`);
+  }
+  if (!ts.isArrayBindingPattern(declaration.name) || declaration.name.elements.length !== 2) return;
+  const [index, element] = declaration.name.elements;
+  const named = part => ts.isBindingElement(part) && ts.isIdentifier(part.name) && !part.initializer && !part.dotDotDotToken;
+  if (!ts.isOmittedExpression(index) && !named(index) || ts.isOmittedExpression(element) || element.dotDotDotToken) return;
+  const pattern = !named(element);
+  if (!pattern && !ts.isOmittedExpression(index)) return;
+  const value = pattern ? fresh('__tsr_of') : element.name.text;
+  list.push({ start: declaration.name.getStart(), end: declaration.name.end,
+    text: `[${ts.isOmittedExpression(index) ? fresh('__tsr_at') : index.name.text}, ${value}]` });
+  // (The default of the element itself is that of a variable holding `undefined`.)
+  if (pattern) inBody(element.initializer ? `[${element.getText()}] = [${value}]` : `${element.name.getText()} = ${value}`);
+}
+
+// `const [a, b] = [f(), g()]` where an element may be `undefined`: a variable for each, declared
+// in the order the elements run (none can name the variables, which have no value before).
+function listedValues(node, list, { checker }) {
+  if (!ts.isVariableDeclaration(node) || !ts.isArrayBindingPattern(node.name) || !node.initializer || !ts.isVariableDeclarationList(node.parent)) return;
+  const source = strip(node.initializer);
+  if (!ts.isArrayLiteralExpression(source)) return;
+  const names = node.name.elements, values = source.elements;
+  if (!names.length || names.length !== values.length || values.some(value => ts.isSpreadElement(value) || ts.isOmittedExpression(value))
+      || names.some(name => ts.isOmittedExpression(name) || !ts.isIdentifier(name.name) || name.initializer || name.dotDotDotToken)) return;
+  if (node.type && !(ts.isTupleTypeNode(node.type) && node.type.elements.length === names.length
+      && !node.type.elements.some(type => ts.isNamedTupleMember(type) || ts.isOptionalTypeNode(type) || ts.isRestTypeNode(type)))) return;
+  const absent = value => {
+    const type = checker.getTypeAtLocation(value);
+    return (type.isUnion() ? type.types : [type]).some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null));
+  };
+  if (!values.some(absent)) return;
+  // The declared types stay the pattern's: `let [a] = [undefined]` and widened literals differ.
+  const constant = Boolean(node.parent.flags & ts.NodeFlags.Const);
+  const parts = names.map((name, index) => {
+    const type = node.type ? node.type.elements[index].getText()
+      : constant ? undefined : checker.typeToString(checker.getTypeAtLocation(name.name), node, ts.TypeFormatFlags.NoTruncation);
+    return `${name.name.text}${type ? `: ${type}` : ''} = ${values[index].getText()}`;
+  });
+  list.push({ start: node.getStart(), end: node.end, text: parts.join(', ') });
 }
 
 // `Date.now` and `performance.now` as a value: a function that calls it.

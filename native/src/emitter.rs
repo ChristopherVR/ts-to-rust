@@ -6999,6 +6999,7 @@ impl<'m> Emitter<'m> {
                     && self.current_fallible.get()
                     && crate::effects::typed_length_throws(length)
             }
+            Expr::TextFromList { points: true, .. } => self.catches && self.current_fallible.get(),
             Expr::TextFromCodes { points: true, args } => {
                 self.catches
                     && self.current_fallible.get()
@@ -11842,13 +11843,57 @@ impl<'m> Emitter<'m> {
                     format!("self::{module}::rejoin({input}, {separator}, {replacement})"),
                 )
             }
-            Expr::TextFromCodes { args, points } => {
+            Expr::TextFromCodes { .. } | Expr::TextFromList { .. } => {
+                // The numbers, as a slice, and whether one may not be a code point.
+                let (codes, points, throws) = match expr {
+                    Expr::TextFromCodes { args, points } => (
+                        format!("&[{}]", self.numeric_arguments(args, scope)?.join(", ")),
+                        points,
+                        crate::effects::code_points_throw(args),
+                    ),
+                    Expr::TextFromList { input, points } => {
+                        let ty = self.expression_type(input, scope)?;
+                        let slice = if ty == Scalar::Bytes {
+                            self.expression(input, scope)?
+                                .expect(Scalar::Bytes, "typed array")?
+                        } else {
+                            self.array_view(input, scope)?
+                        };
+                        let bytes =
+                            ty == Scalar::Bytes || ty.typed() == Some(crate::types::Typed::U8);
+                        if bytes && !(*points && self.catches) {
+                            return Ok(Rendered {
+                                ty: Scalar::Text,
+                                rust: format!(
+                                    "({slice}).iter().copied().map(::core::primitive::u16::from).collect::<::std::vec::Vec<u16>>()"
+                                ),
+                            });
+                        }
+                        let codes = if ty.element() == Some(Scalar::F64)
+                            || ty.typed() == Some(crate::types::Typed::F64)
+                        {
+                            slice
+                        } else if ty.typed().is_some_and(|kind| {
+                            kind != crate::types::Typed::View && !kind.is_bigint()
+                        }) || ty == Scalar::Bytes
+                        {
+                            format!(
+                                "&({slice}).iter().map(|&value| ::core::primitive::f64::from(value)).collect::<::std::vec::Vec<f64>>()"
+                            )
+                        } else {
+                            return invalid(format!(
+                                "expected a list of character codes, got {ty}"
+                            ));
+                        };
+                        (codes, points, true)
+                    }
+                    _ => unreachable!("matched above"),
+                };
                 let helper = if *points { "from_points" } else { "from_codes" };
                 self.require_helpers(&[helper, "text_vec"]);
-                let checked = *points && self.catches && crate::effects::code_points_throw(args);
-                let args = self.numeric_arguments(args, scope)?;
+                let checked = *points && self.catches && throws;
                 let module = self.text_module();
-                let call = format!("self::{module}::{helper}(&[{}])", args.join(", "));
+                let call = format!("self::{module}::{helper}({codes})");
                 let rust = if checked {
                     self.require_helpers(&["number_text"]);
                     let checked = format!(

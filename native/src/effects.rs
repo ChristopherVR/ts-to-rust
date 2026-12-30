@@ -1151,6 +1151,10 @@ impl<'a> Effects<'a> {
                     self.expressions(args);
                 }
             }
+            Expr::TextFromList { input, points } => {
+                self.fatal |= self.range_errors && *points;
+                self.expression(input);
+            }
             Expr::TextFromCodes { args, points } => {
                 self.fatal |= self.range_errors && *points && code_points_throw(args);
                 self.expressions(args);

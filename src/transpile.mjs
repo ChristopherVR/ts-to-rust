@@ -11472,6 +11472,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         return value;
       }
+      const codes = node.arguments.some(ts.isSpreadElement) && codeList(node, locals);
+      if (codes) return codes;
       let fn = funcs.get(targetSymbol(stripParens(target)));
       const gathers = fn?.rest || fn?.generic && fn.declaration.parameters.at(-1)?.dotDotDotToken;
       // A function value whose type ends with a rest parameter gathers its arguments too.
@@ -13754,6 +13756,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const wrapBindings = (bindings, ir) => bindings?.length
     ? bindings.reduceRight((then, binding) => ({ ...binding, then }), ir) : ir;
 
+  // `String.fromCharCode(...codes)` and `String.fromCodePoint(...points)`, also among other
+  // arguments: the string of a list. (A Uint8Array is read as it is, not copied to a list first.)
+  function codeList(node, locals) {
+    const target = stripParens(node.expression);
+    if (!ts.isPropertyAccessExpression(target) || q(target) || q(node) || !['fromCharCode', 'fromCodePoint'].includes(target.name.text)
+        || !ts.isIdentifier(target.expression) || target.expression.text !== 'String' || !builtin(target.expression)) return undefined;
+    const list = arrayElements(node.arguments, arrayOf('f64'), locals);
+    let input = list.parts.length === 1 ? list.parts[0] : list;
+    if (input.kind === 'typedtoarray') input = input.input;
+    return { type: 'text', ir: { kind: 'textfromlist', input, points: target.name.text === 'fromCodePoint' } };
+  }
+
   // Expands fixed-length tuple spreads into individual arguments while preserving
   // left-to-right evaluation order.
   function expandTupleSpreads(argNodes, locals) {
@@ -14068,6 +14082,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (lowered.type === DYN) {
         return { type: arrayOf(DYN), ir: { kind: 'dyn', op: 'elements', args: [lowered.ir], name: node.getText() } };
       }
+      // The matches of `text.matchAll(pattern)` are a list already.
+      if (elementOf(lowered.type)) return lowered;
     }
     fail(node, 'only arrays, Sets and Map keys or values can be spread');
   }
