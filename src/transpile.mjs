@@ -9904,7 +9904,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const current = new Map();
       const assign = (name, value, property) => {
         const previous = current.get(name);
-        if (previous && !previous.pure) fail(property, 'a property value that is later overwritten must be side-effect free');
+        // The value it replaces has run by then.
+        if (previous && !previous.pure) settle();
         // An override keeps the property's enumeration position but evaluates at
         // the later write. Enumeration order is tracked separately by noteLiteralOrder.
         current.delete(name);
@@ -9980,9 +9981,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         bindings.push({ name, value });
         return { kind: 'move', name };
       };
+      // Before a spread whose source may do something runs, the values before it are evaluated.
+      let ran = false;
+      const settle = () => {
+        for (const [name, value] of current) {
+          if (['literal', 'textliteral', 'nonfinite', 'undefined', 'move'].includes(value.ir.kind)) continue;
+          ran ||= !value.pure;
+          current.set(name, { ...value, ir: capture(value.ir), pure: true });
+        }
+      };
       const entries = [];
       let leadingSpread;
-      for (const property of node.properties) {
+      for (const { property, part } of node.properties.flatMap(property => {
+        const parts = ts.isSpreadAssignment(property) ? conditionalParts(stripAssertions(property.expression)) : [];
+        return parts.length ? parts.map(part => ({ property, part })) : [{ property }];
+      })) {
         if (table && ts.isPropertyAssignment(property) && ts.isComputedPropertyName(property.name)) {
           const key = property.name.expression;
           const value = property.initializer;
@@ -9992,21 +10005,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         if (ts.isSpreadAssignment(property)) {
           const spread = stripAssertions(property.expression);
-          if (ts.isConditionalExpression(spread)) {
+          const choice = spreadChoice(spread);
+          if (choice?.branches.every(plainBranch)) {
             // `...(test ? { a } : {})`: each field the branches name takes the branch's value.
-            const branches = [stripAssertions(spread.whenTrue), stripAssertions(spread.whenFalse)];
-            if (!branches.every(ts.isObjectLiteralExpression) || !isPure(spread.condition)) {
-              fail(spread, 'conditional spreads need object literal branches and a side-effect-free test');
+            const { branches } = choice;
+            const fixed = isPure(choice.test);
+            if (!fixed) settle();
+            const test = condition(choice.test, locals);
+            if (test.type !== 'bool') fail(choice.test, 'conditional spread requires a boolean test');
+            if (!fixed) {
+              const name = '__tsr_spread' + chainCount++;
+              bindings.push({ name, value: test.ir });
+              test.ir = { kind: 'variable', name };
+              ran = true;
             }
-            const test = condition(spread.condition, locals);
-            if (test.type !== 'bool') fail(spread.condition, 'conditional spread requires a boolean test');
-            const named = new Set(branches.flatMap(branch => branch.properties.map(plainName)));
+            const named = new Set(branches.flatMap(branch => branch?.properties.map(plainName) ?? []));
+            // (Where a branch does not name a property, its value so far is read, and evaluated, before.)
+            if ([...current].some(([name, value]) => named.has(name) && !value.pure)) settle();
+            const replaced = new Set(node.properties.slice(node.properties.indexOf(property) + 1)
+              .filter(next => (ts.isPropertyAssignment(next) || ts.isShorthandPropertyAssignment(next)) && !ts.isComputedPropertyName(next.name)).map(plainName));
             for (const name of named) {
+              // A value a later property replaces is not kept.
+              if (replaced.has(name) && branches.every(branch => (branch?.properties ?? []).every(candidate => plainName(candidate) !== name
+                  || ts.isShorthandPropertyAssignment(candidate) || ts.isPropertyAssignment(candidate) && isPure(candidate.initializer)))) continue;
               const field = fieldOf(name);
               if (!field) fail(property, 'property is not part of the record type: ' + name);
               const origins = [], flags = [];
               const pick = branch => {
-                const found = branch.properties.find(candidate => plainName(candidate) === name);
+                const found = branch?.properties.find(candidate => plainName(candidate) === name);
                 if (found) {
                   flags.push(() => TRUE);
                   const { value } = plainValue(found);
@@ -10058,17 +10084,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               continue;
             }
           }
-          // (The first property's source runs first either way, so it can be any expression.)
-          if (!isPure(spread) && property !== node.properties[0]) fail(spread, 'spread source must be a side-effect-free read');
-          let input = expression(spread, locals);
+          if (!isPure(spread) && property !== node.properties[0]) {
+            settle();
+            ran = true;
+          }
+          if (part?.shared && !part.shared.ir) {
+            // The test chooses between two records: it runs once.
+            const test = condition(part.test, locals);
+            if (test.type !== 'bool') fail(part.test, 'conditional spread requires a boolean test');
+            part.shared.ir = { kind: 'variable', name: '__tsr_spread' + chainCount++ };
+            bindings.push({ name: part.shared.ir.name, value: test.ir });
+          }
+          let input = part ? conditionalSource(part, locals) : expression(spread, locals);
           if (!isPure(spread)) {
             const name = '__tsr_spread' + chainCount++;
             bindings.push({ name, value: input.ir });
             input = { ...input, ir: { kind: 'variable', name } };
           }
+          // The values it may replace are evaluated either way.
+          if ([...current.values()].some(value => !value.pure)) settle();
+          // An optional source copies nothing when it is `undefined` (or `null`).
+          let there;
+          if (!table && recordOf(definedOf(input.type)) && !tupleOf(definedOf(input.type))) {
+            there = { kind: 'isundefined', value: input.ir, negate: true };
+            input = { type: definedOf(input.type), ir: { kind: 'unwrap', value: input.ir } };
+          }
           const sourceTable = indexedRecords.get(recordOf(input.type));
           if (sourceTable !== table) fail(property, 'a symbol index spread must preserve its index signature');
-          if (property === node.properties[0]) leadingSpread = input;
+          if (property === node.properties[0]) leadingSpread = { ...input, there };
           const sourceFields = recordFields(input.type);
           const copiedObject = !sourceFields && !table && classOf(input.type) && !sharedCollectionOf(input.type);
           if (!sourceFields && !copiedObject) fail(spread, 'only records can be spread into a record');
@@ -10101,7 +10144,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               if (isCollection(held)) failShared(spread, shareableKind(held), 'spreading an object whose fields change is unsupported when a field is an array, dictionary, Map or Set');
             }
           }
-          const sourceType = checker.getNonNullableType(checker.getTypeAtLocation(spread));
+          const sourceType = checker.getNonNullableType(checker.getTypeAtLocation(part?.source ?? spread));
           noteFlow(input.type, type, spread);
           for (const field of fields) {
             if (!field.hidden && !sourceFields.some(own => own.name === field.name)) observeRecord(input.type, field.name);
@@ -10112,7 +10155,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             const read = { type: sourceField.type, ir: recordRead(sourceField, input.ir) };
             if (field.hidden && sourceField.type !== field.type) read.ir = hiddenValue(read, sourceField, field, spread), read.type = field.type;
             if (sourceField.hidden && !field.hidden && (definedOf(sourceField.type) !== field.type && sourceField.type !== field.type
-                || !current.has(field.name) && !definedOf(field.type))) {
+                || !there && !current.has(field.name) && !definedOf(field.type))) {
               // The copied value has another type than the property.
               fail(spread, `the object spread here can have a property ${field.name} its type does not declare, of another type; give the type that property`);
             }
@@ -10120,8 +10163,32 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             const key = presenceKey(input.type, sourceField.name);
             const copied = copiedPresence(input.type, sourceField);
             // A required property is always present: the spread copies it, `undefined` or not.
-            const optional = sourceField.hidden || Boolean(recordProperty(sourceType, sourceField.name)?.flags & ts.SymbolFlags.Optional);
+            // (A literal spread here has the type expected of the whole object, which may list more.)
+            const checked = recordProperty(sourceType, sourceField.name);
+            const optional = sourceField.hidden || !checked || Boolean(checked.flags & ts.SymbolFlags.Optional);
             const own = () => optional ? ownField(input.type, sourceField, input.ir) : TRUE;
+            if (there) {
+              // The field of the source where there is one, and otherwise what came before it.
+              const before = previous?.ir ?? (definedOf(field.type) || nullishOf(field.type) ? { kind: 'undefined', type: field.type } : undefined);
+              if (!before) fail(spread, `the spread object may be undefined, and nothing before it gives ${field.name}`);
+              const listed = definedOf(sourceField.type) ?? sourceField.type;
+              if (previous && isCollection(listed)) failShared(spread, shareableKind(listed), 'spreading an optional object over another value of a collection shares it');
+              let yes;
+              if (!definedOf(sourceField.type) || !previous || !optional) yes = coerce(read, field.type, spread);
+              else {
+                yes = { kind: 'bytefallback', left: read.ir, right: before };
+                spreadSites.push({ key, node: spread, fallback: yes, read, input, field: sourceField, target: field.type });
+              }
+              current.set(field.name, { ir: { kind: 'conditional', test: there, yes, no: before }, pure: previous?.pure ?? true,
+                origin: joinOrigins(previous?.origin ?? MISSING, copied),
+                own: () => {
+                  const [copy, held] = [own(), previous ? previous.own?.() ?? TRUE : FALSE];
+                  if (held === TRUE) return TRUE;
+                  const test = copy === TRUE ? there : { kind: 'conditional', test: there, yes: copy, no: FALSE };
+                  return held === FALSE ? test : { kind: 'binary', op: '||', left: held, right: test };
+                } });
+              continue;
+            }
             if (definedOf(sourceField.type) && previous && optional) {
               // (The object made holds the one collection or the other: shared handles.)
               const listed = definedOf(sourceField.type);
@@ -10169,7 +10236,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       while (prefix && (prefix === order.length || order[prefix - 1] < order[prefix])) prefix--;
       // A later initializer could mutate a shared source before the copy's
       // position fields are read. Do not infer per-instance order there.
-      const stable = !leadingSpread || !sharedRecordOf(leadingSpread.type) || [...current.values()].every(value => value.pure);
+      const stable = !leadingSpread?.there && (!leadingSpread || !sharedRecordOf(leadingSpread.type)
+        || !ran && [...current.values()].every(value => value.pure));
       const creationOrder = stable && groups && { ...groups, source: leadingSpread };
       let ir = recordLiteral(type, values, key => current.has(key) ? current.get(key).own?.() ?? TRUE : FALSE, creationOrder);
       for (let i = prefix - 1; i >= 0; i--) {
@@ -11972,6 +12040,47 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // appearance. A leading spread of a record copies that record's keys first (its own order);
   // a later spread, a spread bringing keys the record does not have, or a key whose position
   // depends on whether a spread optional field is present leave the order unknown.
+  // The objects a spread chooses from: `...(test ? a : b)`, or `...(value && a)`, where a falsy
+  // value (`undefined`, `''`, `0`, `false`) has no properties to copy (no branch).
+  function spreadChoice(spread) {
+    if (ts.isConditionalExpression(spread)) {
+      const branches = [spread.whenTrue, spread.whenFalse].map(stripAssertions);
+      return { test: spread.condition, branches: branches.map(branch => isUndefined(branch) || branch.kind === K.FalseKeyword ? undefined : branch) };
+    }
+    if (!ts.isBinaryExpression(spread) || spread.operatorToken.kind !== K.AmpersandAmpersandToken) return undefined;
+    const right = stripAssertions(spread.right);
+    const type = ts.isObjectLiteralExpression(right) || valueType(typeAt(right));
+    return type === true || recordOf(definedOf(type) ?? type) ? { test: spread.left, branches: [right, undefined] } : undefined;
+  }
+  const plainBranch = branch => !branch || ts.isObjectLiteralExpression(branch) && !branch.properties.some(ts.isSpreadAssignment);
+  // `...(test ? record : {})`: a spread of a record or of nothing, or `...(test ? a : b)` of two
+  // records, each a spread of it or of nothing. (Branches written out as literals of plain
+  // properties are read field by field instead.)
+  function conditionalParts(spread) {
+    const choice = spreadChoice(spread);
+    if (!choice) return [];
+    const { test, branches } = choice;
+    if (branches.every(plainBranch)) return [];
+    const nothing = branch => !branch || ts.isObjectLiteralExpression(branch) && !branch.properties.length;
+    const parts = branches.flatMap((source, index) => nothing(source) ? [] : [{ source, test, when: index === 0 }]);
+    if (!parts.every(({ source }) => { const type = valueType(typeAt(source)); return recordOf(definedOf(type) ?? type); })) return [];
+    if (parts.length === 2) {
+      // Records of one type are one expression.
+      if (valueType(typeAt(spread)) === valueType(typeAt(branches[0])) && valueType(typeAt(branches[0])) === valueType(typeAt(branches[1]))) return [];
+      const shared = {};
+      for (const part of parts) part.shared = shared;
+    }
+    return parts;
+  }
+  function conditionalSource({ source, test, when, shared }, locals) {
+    const chosen = shared ? { type: 'bool', ir: shared.ir } : condition(test, locals);
+    if (chosen.type !== 'bool') fail(test, 'conditional spread requires a boolean test');
+    const value = owned(expression(source, locals), source);
+    const type = definedOf(value.type) ? value.type : optionalOf(value.type);
+    const some = coerce(value, type, source), none = { kind: 'undefined', type };
+    return { type, ir: { kind: 'conditional', test: chosen.ir, yes: when ? some : none, no: when ? none : some } };
+  }
+
   function noteLiteralOrder(type, node, fields, plainName) {
     const name = recordOf(type);
     if (tupleOf(type)) return;
@@ -11984,19 +12093,44 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (symbolNames.has(key)) facts.unknownSymbols ??= property;
       else facts.unknownStrings ??= property;
     };
+    // A key written after the spreads that brought others.
+    const after = (key, property) => {
+      if (brought.includes(key)) uncertain(key, property);
+      else if (!keys.includes(key)) for (const other of brought) if (keyGroup(other) === keyGroup(key)) noteChain(name, [other, key]);
+    };
     let base;
+    // The keys that later spreads bring, which come after every key before those spreads.
+    const brought = [];
+    // The keys the object has by now whatever its conditional spreads bring, and those it may have.
+    const sure = new Set();
+    let earlier = [];
+    // Writing a key that an earlier conditional spread may have brought puts it there or here.
+    const again = (key, property) => {
+      if (sure.has(key) || !earlier.includes(key)) return;
+      if (earlier.slice(earlier.indexOf(key) + 1).some(other => keyGroup(other) === keyGroup(key))) uncertain(key, property);
+    };
     node.properties.forEach((property, index) => {
+      earlier = [...keys];
       if (ts.isSpreadAssignment(property)) {
         const spread = stripAssertions(property.expression);
-        if (ts.isConditionalExpression(spread)) {
-          for (const branch of [spread.whenTrue, spread.whenFalse].map(stripAssertions)) {
-            if (!ts.isObjectLiteralExpression(branch)) continue;
+        const [part, other] = conditionalParts(spread);
+        const choice = spreadChoice(spread);
+        if (other) {
+          facts.unknown ??= property;
+          return;
+        }
+        if (choice?.branches.every(plainBranch)) {
+          for (const branch of choice.branches) {
+            if (!branch) continue;
             const branchKeys = new Set();
             for (const inner of branch.properties) {
               const key = plainName(inner);
               if (key) branchKeys.add(key);
-              if (key && !keys.includes(key)) keys.push(key);
+              if (settled.has(key)) continue;
               if (base?.fields.some(field => field.name === key)) uncertain(key, property);
+              after(key, property);
+              again(key, property);
+              if (key && !keys.includes(key)) keys.push(key);
             }
             for (const group of ['names', 'symbols']) {
               const selected = [...branchKeys].filter(key => keyGroup(key) === group);
@@ -12009,17 +12143,28 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const enumSymbol = enums.objectOf(spread);
         if (enumSymbol) {
           for (const [key] of enums.entries(enumSymbol, spread)) {
+            after(key, property);
+            again(key, property);
+            sure.add(key);
             if (!keys.includes(key)) keys.push(key);
             if (!conditional.size) settled.add(key);
           }
           return;
         }
-        const sourceType = valueType(typeAt(spread));
+        let sourceType = valueType(typeAt(part?.source ?? spread));
         if (classOf(sourceType) && !sharedCollectionOf(sourceType)) {
           // A class instance's own properties are all present, in their definition order.
-          for (const own of instanceProperties().spreadFields(spread, sourceType)) if (!keys.includes(own.key)) keys.push(own.key);
+          for (const own of instanceProperties().spreadFields(spread, sourceType)) {
+            after(own.key, property);
+            again(own.key, property);
+            sure.add(own.key);
+            if (!keys.includes(own.key)) keys.push(own.key);
+          }
           return;
         }
+        // An optional source may bring none of its keys.
+        const always = !part && !definedOf(sourceType);
+        sourceType = definedOf(sourceType) ?? sourceType;
         const source = recordOf(sourceType) && !tupleOf(sourceType) && recordFields(sourceType);
         if (!source || source.some(field => !fields.some(own => own.name === field.name))) {
           facts.unknown ??= property;
@@ -12030,22 +12175,41 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // (`{ ...item, ...patch }`, `{ a: 1, b: 2, ...options }`).
         if (index !== 0 && source.every(field => settled.has(field.name))) return;
         if (index !== 0) {
-          facts.unknown ??= property;
+          const had = key => keys.includes(key) || base?.fields.some(field => field.name === key) || brought.includes(key);
+          if (source.some(field => had(field.name))) {
+            facts.unknown ??= property;
+            return;
+          }
+          if (recordOf(sourceType) !== name) facts.includes.add(recordOf(sourceType));
+          const before = [...base?.fields.map(field => field.name) ?? [], ...keys, ...brought];
+          const checked = checker.getNonNullableType(typeAt(part?.source ?? spread));
+          for (const field of source) {
+            for (const key of before) if (keyGroup(key) === keyGroup(field.name)) noteChain(name, [key, field.name]);
+            if (always && !conditional.size && !field.hidden && !(recordProperty(checked, field.name)?.flags & ts.SymbolFlags.Optional)) settled.add(field.name);
+          }
+          brought.push(...source.map(field => field.name));
           return;
         }
-        base = { name: recordOf(sourceType), fields: source, type: checker.getNonNullableType(typeAt(spread)) };
+        base = { name: recordOf(sourceType), fields: source, type: checker.getNonNullableType(typeAt(part?.source ?? spread)), always };
         if (base.name !== name) facts.includes.add(base.name);
         for (const field of source) {
-          if (!field.hidden && !(recordProperty(base.type, field.name)?.flags & ts.SymbolFlags.Optional)) settled.add(field.name);
+          if (always && !field.hidden && !(recordProperty(base.type, field.name)?.flags & ts.SymbolFlags.Optional)) settled.add(field.name);
         }
         return;
       }
       const key = plainName(property);
+      if (brought.includes(key)) {
+        if (!settled.has(key)) uncertain(key, property);
+        return;
+      }
+      after(key, property);
+      again(key, property);
+      sure.add(key);
       if (!conditional.size) settled.add(key);
       const inherited = base?.fields.find(field => field.name === key);
       if (inherited) {
         // The spread object has the key, so it keeps its position there, unless it may be missing.
-        const optional = inherited.hidden || Boolean(recordProperty(base.type, key)?.flags & ts.SymbolFlags.Optional);
+        const optional = !base.always || inherited.hidden || Boolean(recordProperty(base.type, key)?.flags & ts.SymbolFlags.Optional);
         if (optional) uncertain(key, property);
         return;
       }
@@ -12064,8 +12228,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       noteChain(name, group);
     }
     return {
-      names: conditional.has('names') ? undefined : keys.filter(key => !symbolNames.has(key)),
-      symbols: conditional.has('symbols') ? undefined : keys.filter(key => symbolNames.has(key)),
+      names: conditional.has('names') || brought.length ? undefined : keys.filter(key => !symbolNames.has(key)),
+      symbols: conditional.has('symbols') || brought.length ? undefined : keys.filter(key => symbolNames.has(key)),
     };
   }
 
