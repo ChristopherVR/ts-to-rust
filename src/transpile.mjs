@@ -89,6 +89,7 @@ import { parameterSymbol, storesOnce } from './parameter-stores.mjs';
 import { createReasonLocals } from './reason-locals.mjs';
 import { createErrorShapes, passesErrorOptions, showsErrors } from './error-inspect.mjs';
 import { createCaughtCalls } from './caught-calls.mjs';
+import { readsCertainGroup } from './regex-groups.mjs';
 import { createUncheckedReads } from './unchecked-reads.mjs';
 import { createCatchReach, DATA as DATA_REACHES, INSTANCE as INSTANCE_REACHES, PRIMITIVE as PRIMITIVE_REACHES } from './catch-reach.mjs';
 import { createBufferViews, viewKindOf } from './buffer-views.mjs';
@@ -4586,6 +4587,33 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       : '';
   }
 
+  // Whether the checker's type has `null` and not `undefined`.
+  function onlyNull(type) {
+    const parts = type?.isUnion() ? type.types : type ? [type] : [];
+    return parts.some(part => part.flags & ts.TypeFlags.Null)
+      && !parts.some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+  }
+  // Whether `value`, compiled from `node`, may be the `undefined` of a missing element or key that
+  // its checked type leaves out.
+  function maybeMissing(value, node) {
+    if (optionsAt(node).noUncheckedIndexedAccess) return false;
+    const checked = checker.getTypeAtLocation(node);
+    if (nullishOf(value.type)) return onlyNull(checked);
+    return Boolean(definedOf(value.type)) && !mayBeEmpty(checked) && !(checked.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Void))
+      && !uncheckedReads().proven(node) && !readsCertainGroup(node, checker, isLibrary);
+  }
+  // A missing element read where `T | null` is expected would be the `null` of an optional.
+  function missingAsNull(value, node) {
+    if (!(ts.isElementAccessExpression(node) || ts.isIdentifier(node)) || !definedOf(value?.type) && !nullishOf(value?.type)) return;
+    if (!onlyNull(checker.getContextualType(node)) || !maybeMissing(value, node)) return;
+    // (`xs[i] ?? null` and `xs[i] || null` put the other operand in its place.)
+    let use = node;
+    while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+    if (ts.isBinaryExpression(use.parent) && use.parent.left === use
+        && [K.QuestionQuestionToken, K.BarBarToken].includes(use.parent.operatorToken.kind)) return;
+    fail(node, 'an element or key read that may be undefined is used where the type has null and not undefined (noUncheckedIndexedAccess is off, so TypeScript does not say so); use ?? null, or add undefined to that type');
+  }
+
   // An element or key read that the checker types without `undefined` only because
   // noUncheckedIndexedAccess is off (`v[5]` of a `number[]`), so it may be `undefined` at run time.
   function uncheckedElementRead(node) {
@@ -4857,11 +4885,36 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return { type: narrowed, ir: unionNarrowed(value, narrowed, node) };
   }
+  // Whether the program tests the local `symbol` with `=== null` or `!== null`.
+  const nullTests = new Map();
+  function comparedWithNull(symbol) {
+    if (!nullTests.has(symbol)) {
+      let found = false;
+      (function scan(node) {
+        if (found) return;
+        if (ts.isBinaryExpression(node) && [K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken].includes(node.operatorToken.kind)
+            || ts.isSwitchStatement(node)) {
+          const sides = ts.isSwitchStatement(node) ? [node.expression] : [node.left, node.right];
+          found = sides.some(side => ts.isIdentifier(stripAssertions(side)) && referenced(stripAssertions(side)) === symbol);
+        }
+        ts.forEachChild(node, scan);
+      })(symbol.valueDeclaration.getSourceFile());
+      nullTests.set(symbol, found);
+    }
+    return nullTests.get(symbol);
+  }
   // A `T | null | undefined` value read where TypeScript narrowed its type: the narrower value.
   function narrowNullish(value, node) {
     const inner = nullishOf(value.type);
     if (!inner) return value;
     const declared = checker.getTypeAtLocation(node);
+    // A local made of `c ? null : xs[i]`: its type does not say that it may be undefined, and only
+    // a test for both (`== null`, truthiness) rules that out.
+    const symbol = ts.isIdentifier(node) && referenced(node);
+    if (symbol && onlyNull(checker.getTypeOfSymbol(symbol))) {
+      if (onlyNull(declared)) return value;
+      if (comparedWithNull(symbol)) return { type: optionalOf(inner), ir: { kind: 'nullish', op: 'flatten', value: value.ir } };
+    }
     let narrowed = valueType(declared);
     if (fnOf(narrowed) && unionOf(inner)?.includes(toFunc(narrowed))) narrowed = toFunc(narrowed);
     // A guard can exclude both empty alternatives and some union members
@@ -8648,6 +8701,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (claimed) return claimed;
     let value = lowerExpression(node, locals);
     if (ts.isElementAccessExpression(node)) value = tupleArrays.read(node, value);
+    missingAsNull(value, node);
     if (ts.isCallExpression(node)) liveUnsupported(node);
     if (erased.size && value?.type === DYN) value = widening.present(value, node);
     if (value?.type === DYN && ts.isIdentifier(node) && calledObject(node)) {
@@ -10041,10 +10095,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               let read;
               if (local?.caught) read = shorthandReason(property, local);
               else if (local) {
-                const narrowed = definedOf(local.type) && !mayBeEmpty(checker.getTypeAtLocation(property.name))
-                  ? { type: definedOf(local.type), ir: { kind: 'unwrap', value: localRead(local) } }
-                  : { type: local.type, ir: localRead(local) };
-                read = owned(narrowed, property.name, symbol);
+                read = owned(shorthandRead(property, local), property.name, symbol);
               } else if (binding?.state) read = owned(stateRead(property.name, binding), property.name);
               else if (binding?.data) {
                 usedData.add(binding);
@@ -10139,10 +10190,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             fail(property, 'shorthand property must name a local binding, a module function or module data');
           }
           if (local.caught) return { value: shorthandReason(property, local), pure: true };
-          const narrowed = definedOf(local.type) && !mayBeEmpty(checker.getTypeAtLocation(property.name))
-            ? { type: definedOf(local.type), ir: { kind: 'unwrap', value: localRead(local) } }
-            : { type: local.type, ir: localRead(local) };
-          return { value: owned(narrowed, property.name, symbol), pure: true };
+          return { value: owned(shorthandRead(property, local), property.name, symbol), pure: true };
         }
         return { value: owned(expression(property.initializer, locals), property.initializer), pure: isPure(property.initializer) };
       };
@@ -11614,6 +11662,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!type && (yes.type === DYN || no.type === DYN) && checker.getTypeAtLocation(node).flags & ts.TypeFlags.Any) type = DYN;
       type ??= conditionalTypes.get(node);
       if (!type) fail(node, 'conditional branches need a common supported type');
+      // `c ? null : xs[i]`: null, or the undefined of a missing element.
+      const missing = [[yes, node.whenTrue], [no, node.whenFalse]].filter(([arm, armNode]) => maybeMissing(arm, armNode));
+      if (missing.length && definedOf(type) && onlyNull(checker.getTypeAtLocation(node))) type = `nullish<${definedOf(type)}>`;
+      // `c ? 'none' : xs[i]` may be undefined as the read is.
+      else if (missing.length && missing.every(([arm]) => definedOf(arm.type) === type)) type = optionalOf(type);
       // An owned function value (or capturing closure) in one arm: both arms become owned.
       if ([yes.type, no.type].some(arm => funcOf(definedOf(arm) ?? arm))
           || [yes.ir, no.ir].some(arm => arm?.kind === 'closure')) type = toFunc(type) ?? type;
@@ -33415,6 +33468,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (elementOf(expr.type)) return { kind: 'arrayconcat', type: expr.type, parts: [expr.ir] };
     if (numericTyped(expr.type)) return { kind: 'typednew', type: expr.type, source: expr.ir };
     return undefined;
+  }
+
+  // The local a shorthand property (`{ id }`) reads, without the null and undefined TypeScript has
+  // ruled out there.
+  function shorthandRead(property, local) {
+    const read = { type: local.type, ir: localRead(local) };
+    if (nullishOf(local.type)) return narrowNullish(read, property.name);
+    return definedOf(local.type) && !mayBeEmpty(checker.getTypeAtLocation(property.name))
+      ? { type: definedOf(local.type), ir: { kind: 'unwrap', value: read.ir } } : read;
   }
 
   // The symbol a name stands for, also as a shorthand property (`{ list }`).

@@ -91,9 +91,12 @@ export function compareAwaited(t, source, names, modules = {}) {
 }
 
 // Each case must fail to compile with the given message and leave earlier output in place.
-export function rejects(t, cases, prefix = '') {
+export function rejects(t, cases, prefix = '', compilerOptions = {}) {
   return Promise.all(cases.map(([label, source, expected]) => t.test(label, child => {
     const { write, read, compile } = workspace(child);
+    const config = JSON.parse(read('tsconfig.json'));
+    Object.assign(config.compilerOptions, compilerOptions);
+    write('tsconfig.json', JSON.stringify(config));
     write('entry.ts', prefix + source);
     write('generated.rs', 'previous output');
     const result = compile();

@@ -329,3 +329,26 @@ export function main(): string {
 }
 `, [], modules);
 });
+
+test('shorthand properties hold the value TypeScript narrowed a nullable local to', async t => {
+  await matchesNode(t, [], `
+const find = (list: string[], at: number): string | null | undefined => at < 0 ? null : list[at];
+const show = (value: { id: string; n?: number | null }): string => \`\${value.id}:\${String(value.n)}\`;
+const num = (at: number): number | null | undefined => at < 0 ? null : at > 1 ? undefined : at;
+export function main(): string {
+  const out: string[] = [];
+  for (let at = -1; at < 3; at++) {
+    const id = find(['a', ''], at);
+    const n = num(at);
+    if (id == null) { out.push(String(id) + JSON.stringify({ n })); continue; }
+    out.push(show({ id, n }), JSON.stringify({ id }));
+    const held: Record<string, unknown> = { id };
+    out.push(String(held.id));
+    if (n !== null && n !== undefined) out.push(show({ id, n }));
+    if (n !== null) out.push(JSON.stringify({ n }));
+    if (n !== undefined) out.push(JSON.stringify({ n }));
+  }
+  return out.join('|');
+}
+`, []);
+});
