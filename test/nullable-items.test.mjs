@@ -352,3 +352,16 @@ export function main(): string {
 }
 `, []);
 });
+
+test('a Map of a wider value type is made from mapped pairs', async t => {
+  await matchesNode(t, [], `
+interface Rel { id: string; type: string; mode: 'Internal' | 'External' }
+type Input = Omit<Rel, 'id'> & { id?: string };
+const build = (map: ReadonlyMap<string, Input>): string => Array.from(map).map(([id, rel]) => \`\${id}=\${rel.type}/\${rel.mode}/\${rel.id ?? '-'}\`).join();
+const parse = (text: string): Rel[] => text.split(' ').map(id => ({ id, type: id.toUpperCase(), mode: id === 'a' ? 'External' : 'Internal' }));
+export function main(): string {
+  const rels = parse('a b a');
+  return build(new Map(rels.map(item => [item.id, item]))) + build(new Map([['x', { type: 'T', mode: 'Internal' }]])) + build(new Map(rels.map(item => [item.id, item] as const)));
+}
+`, []);
+});

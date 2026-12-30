@@ -14455,6 +14455,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       + 'with supported values: ' + unsupportedType(type));
   }
 
+  // [key, value] pairs for a Map of a wider value type (`new Map(rows.map(row => [row.id, row]))` as
+  // a `Map<string, Pick<Row, 'name'>>`): pairs holding the wider value.
+  function widerPairs(input, fields, value, node) {
+    const found = fields[1].type;
+    const widens = canWidenRecord(found, value) || definedOf(value) === found || unionAt(value)?.members.includes(found);
+    if (!widens) return undefined;
+    const pair = tupleFromFields([{ name: '_0', type: fields[0].type }, { name: '_1', type: value }]);
+    const name = '__tsr_pair' + chainCount++;
+    const read = field => ({ type: field.type, ir: recordRead(field, { kind: 'variable', name }) });
+    return { kind: 'arraycallback', op: 'map', input: input.ir, callback: { type: pair, element: name,
+      body: [{ kind: 'return', value: recordLiteral(pair, [read(fields[0]).ir, coerce(read(fields[1]), value, node)]) }] } };
+  }
+
   // `new Map()`, `new Map([[k, v], ...])`, `new Map(map)`, `new Set()`, `new Set(iterable)`.
   function newCollection(node, locals) {
     const constructor = node.expression.text;
@@ -14492,6 +14505,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const fits = fields ? fields[0].type === key && fields[1].type === value
         : sharedElement ? elementOf(sharedElement.sharedCollection) === key && key === value
         : element && elementOf(element) === key && key === value;
+      const wider = !fits && fields?.[0].type === key && widerPairs(input, fields, value, node.arguments[0]);
+      if (wider) return { type, ir: { kind: 'mapfrompairs', type, input: wider } };
       if (!fits) fail(source, `new Map pairs of ${input.type} do not match ${type}`);
       let pairsIr = input.ir;
       if (sharedElement) {
