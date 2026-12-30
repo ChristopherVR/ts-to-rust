@@ -71,6 +71,31 @@ test('does not confuse a package declaration with a complete runtime dependency'
     [['node_modules/fixture-dep/index.d.ts', 'runtime-declaration-only']]);
 });
 
+// The project's program is lowered as it stands; a file refused that way is converted alone, with
+// the rewrites and packages of an ordinary conversion.
+test('the source sweep converts what a conversion of the file converts', t => {
+  const root = fixture(t, {
+    'tsconfig.json': { include: ['src/**/*'], compilerOptions: { ...compilerOptions, noUncheckedIndexedAccess: true } },
+    'src/writes.ts': `export function place(at: number): string {
+      const seen: number[] = [1, 2];
+      const held = { seen };
+      held.seen[at] = 5;
+      return held.seen.join();
+    }`,
+    'src/shapes.ts': 'import { area } from "shapes"; export function size(w: number): number { return area(w, 2); }',
+    'node_modules/shapes/package.json': { name: 'shapes', version: '1.0.0', main: 'index.js', types: 'index.d.ts' },
+    'node_modules/shapes/index.js': 'exports.area = function (w, h) { return w * h; };',
+    'node_modules/shapes/index.d.ts': 'export declare function area(w: number, h: number): number;',
+  });
+  const config = [join(root, 'tsconfig.json')];
+  const statuses = report => Object.fromEntries(report.sources.filter(source => source.root).map(source => [source.path, source.status]));
+  const without = auditProjects(config, fakeEmit);
+  assert.deepEqual(statuses(without), { 'src/shapes.ts': 'unsupported', 'src/writes.ts': 'converted' });
+  const report = auditProjects(config, fakeEmit, { packages: { compilePackages: ['shapes'] } });
+  assert.equal(report.status, 'passed', JSON.stringify(report));
+  assert.deepEqual(statuses(report), { 'src/shapes.ts': 'converted', 'src/writes.ts': 'converted' });
+});
+
 test('CLI writes only a report on a blocked mixed project', t => {
   const root = fixture(t, {
     'tsconfig.json': { include: ['*.ts'], compilerOptions },

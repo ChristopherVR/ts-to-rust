@@ -2,6 +2,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
+import { workspaceRoot } from './workspace-root.mjs';
 
 const packageName = /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_][a-z0-9_.-]*$/u;
 const safeConditions = /^(?:[a-zA-Z0-9_-]+)$/u;
@@ -127,6 +128,8 @@ export function allowlistedPackages(program, project, allowPackages) {
   const packageFiles = new Map();
   const manifests = new Map();
   const root = project && realpathSync.native(dirname(project));
+  // Packages of a workspace may be installed at its root.
+  const installRoot = project && workspaceRoot(dirname(project));
 
   function resolutionProfile(option, file, specifier, fail) {
     if (!root) fail(option + ' requires --project to declare the resolution context.');
@@ -151,7 +154,7 @@ export function allowlistedPackages(program, project, allowPackages) {
   function descriptor(manifest, fail) {
     if (manifests.has(manifest)) return manifests.get(manifest);
     const folder = realpathSync.native(dirname(manifest));
-    if (!insideDirectory(root, folder)) fail('package resolves outside the selected project');
+    if (!insideDirectory(installRoot, folder)) fail('package resolves outside the selected project');
     const realManifest = checkedFile(manifest, 'package metadata', fail);
     if (!insideDirectory(folder, realManifest)) fail('package metadata escapes its package directory');
     const data = JSON.parse(readFileSync(realManifest, 'utf8'));
@@ -243,7 +246,7 @@ export function allowlistedPackages(program, project, allowPackages) {
     if (!self) {
       // External redirects resolve from the imports map, direct imports from the caller.
       const from = specifier.text.startsWith('#') ? scope.manifest : source.fileName;
-      scope = descriptor(locateManifest(realpathSync.native(from), root, spec.name, fail), fail);
+      scope = descriptor(locateManifest(realpathSync.native(from), installRoot, spec.name, fail), fail);
     }
     const { folder, data } = scope;
     checkFormat(data, commonjs, fail);

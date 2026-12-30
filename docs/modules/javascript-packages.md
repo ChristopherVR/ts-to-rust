@@ -12,7 +12,7 @@ title: JavaScript packages
 node bin/ts-to-rust.mjs --project tsconfig.json --compile-package shapes --input entry.ts --output entry.rs
 ```
 
-Nothing in the package is run or ported. The compiler loads the package entry (`exports` with the Node.js `require` conditions, or `main`; a package that only offers `import` conditions is entered through those) and every module it reaches through static `require` calls and `import` declarations. The package is found in `node_modules` from the input's directory up to the project's directory. Any TypeScript module of the program, and any TypeScript package compiled from source (`--package-source`), may import it (not only the input): declarations are kept for the names every importing module imports.
+Nothing in the package is run or ported. The compiler loads the package entry (`exports` with the Node.js `require` conditions, or `main`; a package that only offers `import` conditions is entered through those) and every module it reaches through static `require` calls and `import` declarations. The package is found in `node_modules` from the input's directory up to the project's directory, or up to the root of the workspace the project belongs to: the nearest directory above it whose `package.json` (`workspaces`) or `pnpm-workspace.yaml` (`packages`) includes the project, where npm, Yarn, bun and pnpm hoist packages. Any TypeScript module of the program, and any TypeScript package compiled from source (`--package-source`), may import it (not only the input): declarations are kept for the names every importing module imports.
 
 ### Dependencies and the Node build
 

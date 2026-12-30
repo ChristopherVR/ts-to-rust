@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import ts from 'typescript';
+import { splitPackage } from './package-resolution.mjs';
 import { analyzeFile, analyzeSource } from './transpile.mjs';
 
 const sourceExtensions = ['.ts', '.mts', '.cts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'];
@@ -74,6 +75,8 @@ export function auditProjects(configPaths, emit, { allowPackages = [], root, inv
   const configured = new Set();
   const emitted = new Map();
   let blocked = false;
+  // Packages the audit converts with the sources that import them (not left as declarations).
+  const selected = new Set([packages.compilePackages, packages.packageSources, packages.interopPackages].flatMap(names => names ?? []));
 
   function addDiagnostic(project, diagnostic) {
     if (diagnostic.category !== ts.DiagnosticCategory.Error) return;
@@ -135,7 +138,8 @@ export function auditProjects(configPaths, emit, { allowPackages = [], root, inv
         const item = { project, from: path, specifier: edge.specifier, kind: edge.kind, to,
           status: !edge.literal ? 'non-static' : !to ? 'unresolved' : 'resolved' };
         const externalDeclaration = edge.target && /\.d\.(?:ts|mts|cts)$/u.test(edge.target);
-        if (!source.isDeclarationFile && edge.kind !== 'type' && edge.kind !== 'reference' && externalDeclaration) {
+        if (!source.isDeclarationFile && edge.kind !== 'type' && edge.kind !== 'reference' && externalDeclaration
+            && !selected.has(splitPackage(edge.specifier)?.name)) {
           item.status = 'runtime-declaration-only';
         }
         if (edge.target && !program.getSourceFile(edge.target) && item.status === 'resolved'
@@ -153,8 +157,15 @@ export function auditProjects(configPaths, emit, { allowPackages = [], root, inv
         try {
           ir = analyzeSource(source, entryProgram(source), config, { allowPackages, browser: target === 'browser' });
         } catch (error) {
-          record.status = 'unsupported';
-          record.diagnostic = tidy(error.message);
+          // The project's program is lowered as it is. What a conversion of the file alone does
+          // for a program refused that way (rewrites, records held as dynamic values, packages)
+          // decides the outcome, so the audit says what `ts-to-rust --input` would.
+          try {
+            ir = analyzeFile(source.fileName, config ?? undefined, { allowPackages, ...packages, target });
+          } catch (failure) {
+            record.status = 'unsupported';
+            record.diagnostic = tidy(failure.message || error.message);
+          }
         }
         if (ir) {
           const key = createHash('sha256').update(JSON.stringify(ir)).digest('hex');

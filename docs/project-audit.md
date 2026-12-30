@@ -21,7 +21,7 @@ The versioned report contains project roots and references, all audited sources 
 
 ## Package entry points
 
-The sweep checks each source with the project's own settings, so a source that imports a JavaScript package compiled from source (`--compile-package`) or a TypeScript package (`--package-source`) is blocked there. To check what a separately deployed library exports, name its entry points:
+The sweep converts each source as `ts-to-rust --input` would, with the project's own settings and the selected packages (`--compile-package`, `--package-source`, `--interop-package`); a source that imports a package you did not select is blocked. To check what a separately deployed library exports, name its entry points:
 
 ```sh
 node bin/ts-to-rust.mjs project --project tsconfig.json --report audit.json --entries-only \

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { loadPackage } from '../src/js-packages.mjs';
+import { analyzeFile } from '../src/transpile.mjs';
+import { workspaceRoot } from '../src/workspace-root.mjs';
 
 test('CommonJS packages resolve installed siblings from an aliased project root', t => {
   const root = mkdtempSync(join(tmpdir(), 'ts-rust-aliased-project-'));
@@ -57,4 +59,50 @@ test('a package linked from a store finds its dependencies beside it', t => {
   writePackage(join(root, 'node_modules', 'far'), 'far', 'exports.value = 2;');
   writePackage(decoder, 'decoder', "module.exports = require('far');");
   assert.throws(() => loadPackage('decoder', workspace, workspace), /far: package is not installed/u);
+});
+
+// npm, Yarn, bun and pnpm hoist the packages of a workspace's members to its root.
+test('a member of a workspace finds the packages installed at the workspace root', t => {
+  const root = mkdtempSync(join(tmpdir(), 'ts-rust-workspace-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const real = realpathSync.native(root);
+  const directory = path => {
+    mkdirSync(join(root, path), { recursive: true });
+    return join(root, path);
+  };
+  const manifest = (path, data) => writeFileSync(join(directory(path), 'package.json'), JSON.stringify(data));
+  const pnpm = text => writeFileSync(join(root, 'pnpm-workspace.yaml'), text);
+  for (const path of ['src/core', 'packages/a', 'packages/deep/b', 'packages/old', 'other']) manifest(path, { name: path.replaceAll('/', '-') });
+  directory('src/core/xml');
+  directory('packages/loose/c');
+
+  // An ancestor that declares no workspaces, or none that include the project, is not searched.
+  assert.equal(workspaceRoot(join(root, 'src/core')), join(real, 'src', 'core'));
+  manifest('.', { workspaces: ['src/core', './packages/*', '!packages/old'] });
+  assert.equal(workspaceRoot(join(root, 'src/core')), real);
+  assert.equal(workspaceRoot(join(root, 'src/core/xml')), real);
+  assert.equal(workspaceRoot(join(root, 'packages/a')), real);
+  for (const path of ['packages/deep/b', 'packages/old', 'other', 'packages/loose/c']) {
+    assert.equal(workspaceRoot(join(root, path)), realpathSync.native(join(root, path)), path);
+  }
+  manifest('.', { workspaces: { packages: ['packages/**'] } });
+  assert.equal(workspaceRoot(join(root, 'packages/deep/b')), real);
+  assert.equal(workspaceRoot(join(root, 'src/core')), join(real, 'src', 'core'));
+  pnpm("# members\npackages:\n  - 'src/*' # the library\n  - \"!other\"\ncatalog:\n  - packages/a\n");
+  assert.equal(workspaceRoot(join(root, 'src/core')), real);
+  assert.equal(workspaceRoot(join(root, 'packages/a')), join(real, 'packages', 'a'));
+  pnpm('packages: ["packages/*", other]\n');
+  assert.equal(workspaceRoot(join(root, 'other')), real);
+
+  manifest('node_modules/shapes', { name: 'shapes', main: 'index.js', types: 'index.d.ts' });
+  writeFileSync(join(root, 'node_modules/shapes/index.js'), 'exports.area = function (w, h) { return w * h; };');
+  writeFileSync(join(root, 'node_modules/shapes/index.d.ts'), 'export declare function area(w: number, h: number): number;');
+  writeFileSync(join(root, 'other/tsconfig.json'), JSON.stringify({ include: ['*.ts'],
+    compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', strict: true } }));
+  const entry = join(root, 'other/entry.ts');
+  writeFileSync(entry, "import { area } from 'shapes'; export function size(w: number): number { return area(w, 2); }");
+  const convert = () => analyzeFile(entry, join(root, 'other/tsconfig.json'), { compilePackages: ['shapes'] });
+  assert.equal(convert().version, 1);
+  pnpm('packages: ["packages/*"]\n');
+  assert.throws(convert, /shapes: package is not installed within the selected project/u);
 });

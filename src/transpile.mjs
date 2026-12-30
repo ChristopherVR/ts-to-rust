@@ -4,6 +4,7 @@ import ts from 'typescript';
 import { argumentReader } from './arguments.mjs';
 import vm from 'node:vm';
 import { consumerFiles, originalCalleeText, lowerPackages, originOf, packageHost } from './js-lane.mjs';
+import { workspaceRoot } from './workspace-root.mjs';
 import { domTypeEdits, domTypeNote, receiverAssertions, XMLDOM } from './dom-types.mjs';
 import { JsError } from './js-model.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
@@ -510,7 +511,7 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
       // lib.dom's node types name the compiled xmldom classes (see src/dom-types.mjs).
       dom = compilePackages.includes(XMLDOM) ? domTypeEdits(callers, programFiles) : undefined;
       if (dom && !dom.edits.size) dom = undefined;
-      lowered = lowerPackages(input, project && dirname(project), compilePackages, sources, { builtinPackages, callers,
+      lowered = lowerPackages(input, project && workspaceRoot(dirname(project)), compilePackages, sources, { builtinPackages, callers,
         programEdits: dom?.edits, programImports: dom && new Map([[XMLDOM, dom.classes]]) });
       if (dom) dom.callers = callers;
     } catch (error) {
@@ -1187,7 +1188,7 @@ function rememberTypes(checker, stale) {
   return remembering;
 }
 
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven, state: loadState, identityRequest, heldTypes = new Set(), erasedTypes = new Set() } = {},
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, heldTypes = new Set(), erasedTypes = new Set() } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // A primitive (or undefined) thrown or rejected with in this lowering, and whether a claimed
   // Error read was lowered as a plain string before one was (see `claimedErrorRead`).

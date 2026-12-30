@@ -5,6 +5,11 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- `--compile-package` and `--allow-package` find packages hoisted to the root of the npm, Yarn, bun or
+  pnpm workspace the project belongs to.
+- `ts-to-rust project` converts each source as `ts-to-rust --input` does, with its rewrites and the
+  selected packages. It reported some sources that convert as unsupported, or failed on them with
+  `ctx.unproven is not a function`.
 - Added `node:child_process` (`execFileSync` and `spawnSync` with `{ cwd?, input?, encoding? }` and
   `SpawnSyncReturns<T>`).
 - Added `fs.chmodSync`/`fs.promises.chmod` and `fs.utimesSync`/`fs.promises.utimes` (`node:fs`,
