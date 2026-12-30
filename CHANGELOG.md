@@ -26,6 +26,9 @@ release workflow uses it as the GitHub release notes.
 - Functions, methods and `instanceof` branches that no run of the program reaches no longer stop the
   conversion when they are unsupported.
 - `['a', 'b'][index]` reads a literal in programs that share arrays of its kind.
+- Generic functions declared in a function are compiled for the types their calls give, arrays of
+  several element types spread into an array of their union, and exports, constants and locals can
+  have names that are Rust keywords.
 - Fixed missing elements and keys that became `null` instead of `undefined` where `null` was possible
   too (`c ? null : xs[i]`, without `noUncheckedIndexedAccess`). A declared `T | null` that would take
   such a read is refused unless the read is proved to find a value.

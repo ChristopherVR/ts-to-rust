@@ -51,8 +51,14 @@ export function specializeGenerics(program, entry, host, errorsOf, keys = false,
       for (const plan of chosen) for (const { file, ...edit } of plan.edits) edits.set(file, [...edits.get(file) ?? [], edit]);
       const evaluated = new Map(evaluatedTextsOf(base) ?? []);
       for (const file of edits.keys()) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
-      const next = rebuild(base, host, edits, evaluated);
-      const errors = errorsOf(next);
+      let next = rebuild(base, host, edits, evaluated);
+      let errors = errorsOf(next);
+      const unreached = errors.length && unreachedReads(next, errors);
+      if (unreached) {
+        const without = rebuild(next, host, unreached, evaluated);
+        const left = errorsOf(without);
+        if (!left.length) [next, errors] = [without, left];
+      }
       if (errors.length && process.env.TS_TO_RUST_TRACE_GAPS) {
         console.error(`specialized (${chosen.map(plan => plan.id.split('\0').slice(1).join(' ')).join(', ')}): ${ts.flattenDiagnosticMessageText(errors[0].messageText, ' ')}`);
       }
@@ -74,6 +80,25 @@ export function specializeGenerics(program, entry, host, errorsOf, keys = false,
     } else refused.add(chosen[0].id);
   }
   return trial ? trial.from : current;
+}
+
+// With a type in place of a parameter, a branch for another type has nothing left to read from
+// (`typeof entry === 'string' ? entry : entry.phrase` for strings), which TypeScript reports. Such
+// reads never run: they are written as a throw. Returns undefined when there are other errors.
+function unreachedReads(program, errors) {
+  const edits = new Map();
+  for (const error of errors) {
+    if (error.code !== 2339 || !error.file || !/'never'\.$/u.test(ts.flattenDiagnosticMessageText(error.messageText, ' '))) return undefined;
+    let node = ts.getTokenAtPosition(error.file, error.start).parent;
+    if (!ts.isPropertyAccessExpression(node) || node.name.getStart() !== error.start) return undefined;
+    while ((ts.isPropertyAccessExpression(node.parent) || ts.isElementAccessExpression(node.parent) || ts.isCallExpression(node.parent)
+        || ts.isNonNullExpression(node.parent)) && node.parent.expression === node) node = node.parent;
+    const file = edits.get(error.file) ?? [];
+    edits.set(error.file, file);
+    const edit = { start: node.getStart(), end: node.end, text: "((): never => { throw new TypeError('unreachable'); })()" };
+    if (!file.some(other => other.start < edit.end && edit.start < other.end)) file.push(edit);
+  }
+  return edits;
 }
 
 const overlap = (a, b) => a.edits.some(x => b.edits.some(y => x.file === y.file && x.start < y.end && y.start < x.end

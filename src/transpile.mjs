@@ -953,6 +953,8 @@ function lowerToFixpoint(source, program, project, options) {
   // Properties records keep beyond their declared types (see `keepHiddenFields`), by the
   // record's declared structure: each restart adds some the last lowering found dropped.
   const hiddenFields = new Map();
+  // Function parameters several closures of their function call at once: they hold owned function
+  // values, which any number of closures may hold, instead of borrowing the caller's.
   // The failure the owned model reported where the program was tried with views instead
   // (`views.otherwise`): it is what a program the view model cannot follow either reports.
   let owned = null;
@@ -4397,6 +4399,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!match) return Boolean(definedOf(field.type) || nullishOf(field.type) || field.type === 'unit');
       if (match.type === field.type || definedOf(field.type) === match.type || field.hidden) return true;
       if (canWidenRecord(match.type, field.type, seen)) return true;
+      // (Members with different types for the field: it holds a union.)
+      if (!isCollection(match.type) && unionAt(field.type)?.members.includes(match.type)) return true;
       if (elementOf(match.type) && elementOf(field.type) && canWidenRecord(elementOf(match.type), elementOf(field.type), seen)) return true;
       return false;
     });
@@ -14399,9 +14403,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               && !exactCopy(part, item.expression)) {
             failShared(item, shareableKind(source), 'inserting elements of a collection array would share them in JavaScript');
           }
-          if (source && part.type !== type && (definedOf(element) === source || source === DYN)) {
+          if (source && part.type !== type && (definedOf(element) === source || source === DYN || !isCollection(source))) {
             const name = '__tsr_item' + chainCount++;
-            const value = coerce({ type: source, ir: { kind: 'variable', name } }, element, item);
+            let value;
+            try {
+              value = coerce({ type: source, ir: { kind: 'variable', name } }, element, item);
+            } catch (error) {
+              if (source === DYN || Object.keys(error).length) throw error;
+              fail(item, `spread of ${part.type} into ${type} is unsupported`);
+            }
             parts.push({ kind: 'arraycallback', op: 'map', input: part.ir,
               callback: { type: element, element: name, body: [{ kind: 'return', value }] } });
             continue;
@@ -15957,6 +15967,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // store each returned primitive as a dynamic value.
     const referenceResult = (type, ir) => {
       if (type === result || sameHandle(type, result)) return ir;
+      if (spread && sharedCollectionOf(type)?.sharedCollection === result) return consumeShared({ type, ir }).ir;
       if (result === DYN && dynamic.unboxable(type)) return coerce({ type, ir }, result, fnNode);
       fail(fnNode, 'callback result type does not match');
     };
@@ -17460,7 +17471,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
     }
-    const name = nameOf(nameNode);
+    const name = nameNode.text;
     const start = Math.max(fnNode.end, movedAfter.get(fnNode) ?? 0);
     (function scan(node) {
       if (node === fnNode) return;
@@ -17491,6 +17502,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { kind: 'let', name: binding.name, type: value.type, mutable: captures.writes.size > 0, value: value.ir };
   }
 
+  // Two arguments would borrow `symbol` at once: a function parameter is an owned function value then.
+  function failBorrowed(node, symbol, local, message) {
+    const declaration = symbol?.valueDeclaration;
+    if (local && fnOf(definedOf(local.type) ?? local.type) && declaration && ts.isParameter(declaration)) failOwned(node, declaration, message);
+    fail(node, message);
+  }
+
   // A closure passed as an argument borrows what it captures for the call: the call's other
   // arguments cannot use what it changes, nor change or move what it reads.
   function checkClosureArguments(node, args, locals) {
@@ -17505,7 +17523,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           if (position === index) return;
           (function scan(child) {
             if (ts.isIdentifier(child) && referenced(child) === symbol) {
-              fail(other, 'a function value passed as an argument cannot also be used in another argument');
+              failBorrowed(other, symbol, local, 'a function value passed as an argument cannot also be used in another argument');
             }
             ts.forEachChild(child, scan);
           })(other);
@@ -17521,7 +17539,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             const symbol = referenced(child);
             // (A change through a handle is seen by the other argument, as in JavaScript.)
             if (captures.writes.has(symbol) && !sharedRecordOf(locals.get(symbol)?.type)) {
-              fail(other, 'a closure that changes a local cannot be passed with another argument that uses it');
+              failBorrowed(other, symbol, locals.get(symbol), 'a closure that changes a local cannot be passed with another argument that uses it');
             }
             if (captures.reads.has(symbol)) {
               const local = locals.get(symbol);
@@ -34333,6 +34351,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // A value about to be returned: a collection read from a field would be shared in JavaScript.
   function returned(value, node) {
+    // (A flatMap callback's shared array is read for its elements at once.)
+    if (spreadReturn && elementOf(sharedCollectionOf(value.type)?.sharedCollection ?? '')) return consumeShared(value);
     ownData(value, node);
     if (!sharedRead(value) && isCollection(definedOf(value.type) ?? value.type ?? '') && !unsharedFieldReturn(node)
         && !frozenStateReturn(node)) for (const part of [...heldReads(node), ...heldLocals(node)]) exactHeld(value.type, part, spreadReturn);
@@ -34858,8 +34878,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const valueNames = availableValueNames(source);
   if (moduleSymbol) {
     for (const element of checker.getExportsOfModule(moduleSymbol)) {
-      const name = element.name;
-      if (exposed.has(name) || !valueNames.has(name)) continue;
+      // (A Rust keyword gets a trailing underscore, as a function's own name does.)
+      const reserved = RESERVED.has(element.name) && NAME.test(element.name) && element.name !== '_';
+      const name = reserved ? element.name + '_' : element.name;
+      if (reserved && valueNames.has(name)) fail(source, `the exports ${element.name} and ${name} have one Rust name: ${name}`);
+      if (exposed.has(name) || !valueNames.has(element.name)) continue;
       const actual = canonical(element);
       if (!actual || !(actual.flags & ts.SymbolFlags.Value)) continue;
       // A const enum or a declared enum has no object: its members are inlined where read.
