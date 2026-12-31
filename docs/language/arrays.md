@@ -205,6 +205,7 @@ The compiler then gives the elements a type that includes the gap, in every decl
 - A write is a value (`return cache[n] = v`, `groups[k] ?? (groups[k] = [])`, `a[i]++`), `a[i] ||= v` and `a[i] &&= v` read and write one element, and `const [first, second = 0, ...rest] = a` reads elements by position, also in a parameter, a `for...of` variable or a nested pattern.
 - Elements can have a type declared inside a function, or a type parameter's type: `function put<T>(xs: T[], i: number, v: T) { xs[i] = v; }` and `class Grid<T>` leave gaps as JavaScript does.
 - When the program stores `undefined` in such an array (a spread copy `[...a]` has `undefined` where `a` had a gap), and uses it in a way that tells the two apart, those positions are remembered beside the array.
+- Elements can admit `undefined` themselves: `const line: (Cell | undefined)[] = new Array(columns); line[entry.col + k] = entry;` leaves gaps in `line`, and an `undefined` written, pushed, passed as a rest argument or listed in a literal is an element that `forEach` and the like visit. A `None` that Rust code passes in is a gap.
 - When a write's index may be negative, fractional or `NaN` and the program may read such an index, the write sets a plain property, held beside the array. It does not count for `length`, iteration or `JSON.stringify`, and a copy does not have it, as in JavaScript.
 - Elements can be numbers, booleans, strings, records, class instances, other arrays, and values that may be `null` (a board of `string | null` cells).
 
@@ -212,7 +213,7 @@ The whole program must use such arrays in ways that stay exact. Its arrays stay 
 
 - stores one, or an object holding one, in a place that takes a dynamic value (`unknown`, `any`). Passing one to a function whose `unknown` parameter is only shown, serialized or tested works;
 - passes a type that may be `undefined` to generic code that writes such arrays (`put<number | undefined>(xs, i, v)`), as generic code could not tell its stored `undefined` from a gap;
-- sorts one whose elements may be `null`, or calls a method such as `forEach` or `sort` on one whose own elements may be `undefined`;
+- sorts one whose elements may be `null`, or uses `unshift`, `splice`, `fill` or `with` to store a value that may be `undefined` in one;
 - joins arrays with spread arguments (`a.concat(...rows)`) or a value that may or may not be an array, or turns one of objects into text;
 - loops with `for...in` over one while the loop calls functions or methods that may take elements out;
 - takes elements apart by position with a default that runs code inside a parameter or a nested pattern, or in a declaration of several variables;

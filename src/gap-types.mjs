@@ -151,9 +151,23 @@ export function createTypes(checker, isLibrary) {
     // (The order TypeScript lists members in depends on what it saw first.)
     return own.length > 1 ? own.sort().join(' | ') : own[0];
   }
+  // The type with the gap in place of `undefined`. (An alias of a union with `undefined` is written
+  // out: its name would bring the `undefined` back.)
+  function withGap(type, at) {
+    return parts(type).some(part => part.flags & F.Undefined) ? `${dense(type, at)} | ${GAP}` : `${text(type, at, true)} | ${GAP}`;
+  }
+  // The type without `undefined` or the gap.
+  function dense(type, at) {
+    if (!parts(type).some(part => part.flags & F.Undefined)) return text(type, at);
+    const own = parts(type).filter(part => !(part.flags & (F.Undefined | F.Void)));
+    // (`boolean` is `false | true` here.)
+    const both = own.filter(part => part.flags & F.BooleanLiteral).length === 2;
+    const names = own.filter(part => !(both && part.flags & F.BooleanLiteral)).map(part => text(part, at));
+    return [...new Set(both ? [...names, 'boolean'] : names)].sort().join(' | ');
+  }
   // The type with a gap added at a path.
   function textAt(type, path, at) {
-    if (!path.length) return `${text(type, at, true)} | ${GAP}`;
+    if (!path.length) return withGap(type, at);
     const [step, ...rest] = path;
     const empty = parts(type).filter(part => part.flags & EMPTY);
     const [inner, more] = members(type);
@@ -175,7 +189,7 @@ export function createTypes(checker, isLibrary) {
     }
     return stop(at, 'a type that may have gaps cannot be written here');
   }
-  return { isArray, elementOf, gapped, holdsGaps, inner, missing, text, textAt, members, isLibraryType };
+  return { isArray, elementOf, gapped, holdsGaps, inner, missing, text, textAt, withGap, dense, members, isLibraryType };
 }
 
 // Writes the gap into the source: `changes` receives `{ start, end, edits, file }`.

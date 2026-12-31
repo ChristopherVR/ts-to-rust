@@ -5,6 +5,11 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Arrays whose elements may be `undefined` themselves (`(Cell | undefined)[]`) can be written past
+  their end wherever they are held or returned: the gap this leaves is told from a stored `undefined`,
+  as in JavaScript.
+- A project that imports its own package by name compiles the source a tsconfig `paths` alias gives,
+  where the package's `exports` name the JavaScript its build makes.
 - `--compile-package` and `--allow-package` find packages hoisted to the root of the npm, Yarn, bun or
   pnpm workspace the project belongs to.
 - `ts-to-rust project` converts each source as `ts-to-rust --input` does, with its rewrites and the
