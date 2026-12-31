@@ -147,7 +147,11 @@ pub mod __tsr_host_views {
 
         /// The view, which the program says is one of `kind`.
         pub fn expected(self, kind: &str) -> Self {
-            assert!(self.0.kind.name() == kind, "expected a {kind}, got a {}", self.0.kind.name());
+            assert!(
+                self.0.kind.name() == kind,
+                "expected a {kind}, got a {}",
+                self.0.kind.name()
+            );
             self
         }
 
@@ -182,10 +186,42 @@ pub mod __tsr_host_views {
         /// Whether `%TypedArray%.prototype` or its own prototype has the property.
         pub fn inherits(&self, key: &[u16]) -> bool {
             [
-                "length", "byteLength", "byteOffset", "buffer", "BYTES_PER_ELEMENT", "at", "copyWithin", "entries",
-                "every", "fill", "filter", "find", "findIndex", "findLast", "findLastIndex", "forEach", "includes",
-                "indexOf", "join", "keys", "lastIndexOf", "map", "reduce", "reduceRight", "reverse", "set", "slice",
-                "some", "sort", "subarray", "toLocaleString", "toReversed", "toSorted", "toString", "values", "with",
+                "length",
+                "byteLength",
+                "byteOffset",
+                "buffer",
+                "BYTES_PER_ELEMENT",
+                "at",
+                "copyWithin",
+                "entries",
+                "every",
+                "fill",
+                "filter",
+                "find",
+                "findIndex",
+                "findLast",
+                "findLastIndex",
+                "forEach",
+                "includes",
+                "indexOf",
+                "join",
+                "keys",
+                "lastIndexOf",
+                "map",
+                "reduce",
+                "reduceRight",
+                "reverse",
+                "set",
+                "slice",
+                "some",
+                "sort",
+                "subarray",
+                "toLocaleString",
+                "toReversed",
+                "toSorted",
+                "toString",
+                "values",
+                "with",
             ]
             .iter()
             .any(|name| name.encode_utf16().eq(key.iter().copied()))
@@ -193,7 +229,10 @@ pub mod __tsr_host_views {
 
         /// `String(view)`: the elements joined with commas.
         pub fn text(&self) -> Vec<u16> {
-            assert!(self.extent().is_some(), "converting a typed array of a detached ArrayBuffer to a string is unsupported");
+            assert!(
+                self.extent().is_some(),
+                "converting a typed array of a detached ArrayBuffer to a string is unsupported"
+            );
             let texts: Vec<String> = numbers(self).into_iter().map(number_text).collect();
             texts.join(",").encode_utf16().collect()
         }
@@ -205,7 +244,9 @@ pub mod __tsr_host_views {
             return None;
         }
         key.iter().try_fold(0.0, |value, &unit| {
-            (48..=57).contains(&unit).then(|| value * 10.0 + f64::from(unit - 48))
+            (48..=57)
+                .contains(&unit)
+                .then(|| value * 10.0 + f64::from(unit - 48))
         })
     }
 

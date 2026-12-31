@@ -622,7 +622,18 @@ impl Emitter<'_> {
             }
             D::Text => (
                 Scalar::Text,
-                self.dyn_throwing(format!("{}.{}()", receiver()?, if name == Some("String") { "string" } else { "to_text" }), propagate),
+                self.dyn_throwing(
+                    format!(
+                        "{}.{}()",
+                        receiver()?,
+                        if name == Some("String") {
+                            "string"
+                        } else {
+                            "to_text"
+                        }
+                    ),
+                    propagate,
+                ),
             ),
             D::Number => (
                 Scalar::F64,

@@ -116,11 +116,12 @@ impl Emitter<'_> {
         if opaque {
             parts.opaque_object();
         }
-        let address = if ty == Scalar::date() || matches!(host.kind, HostKind::Function | HostKind::Typed) {
-            "self.identity()"
-        } else {
-            "self.address()"
-        };
+        let address =
+            if ty == Scalar::date() || matches!(host.kind, HostKind::Function | HostKind::Typed) {
+                "self.identity()"
+            } else {
+                "self.address()"
+            };
         let Parts {
             constructor,
             readable,
