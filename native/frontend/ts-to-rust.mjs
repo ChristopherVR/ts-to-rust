@@ -16949,10 +16949,14 @@ function callerArguments(program, sources) {
     const declarations3 = checker.getSymbolAtLocation(node)?.declarations;
     return Boolean(declarations3?.length) && declarations3.every((decl) => (!decl.getSourceFile().isDeclarationFile || program.isSourceFileDefaultLibrary(decl.getSourceFile())) && !decl.questionToken);
   }
+  const packageDeclares = (decl) => Boolean(decl?.getSourceFile().isDeclarationFile) && !program.isSourceFileDefaultLibrary(decl.getSourceFile());
+  const builtinDeclares = (decl) => Boolean(decl) && program.isSourceFileDefaultLibrary(decl.getSourceFile()) && !/^lib\.(?:dom|webworker)/u.test(decl.getSourceFile().fileName.split(/[\\/]/u).pop());
   function visit(node) {
     if ((typescript_default.isIdentifier(node) || typescript_default.isStringLiteralLike(node)) && !(typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name === node && typescript_default.isCallExpression(node.parent.parent) && node.parent.parent.expression === node.parent) && !namesVariable(node) && !namesOwnMember(node)) calls.valueNames.add(node.text);
     if (typescript_default.isCallExpression(node) || typescript_default.isNewExpression(node)) {
       const decl = checker.getResolvedSignature(node)?.declaration;
+      const callee = strip2(node.expression);
+      if (typescript_default.isPropertyAccessExpression(callee) && !packageDeclares(decl) && !builtinDeclares(decl)) calls.valueNames.add(callee.name.text);
       if (decl?.getSourceFile().isDeclarationFile && !program.isSourceFileDefaultLibrary(decl.getSourceFile())) {
         const key = signatureKey(decl);
         if (!calls.has(key)) calls.set(key, { params: /* @__PURE__ */ new Map(), sites: [], props: /* @__PURE__ */ new Map(), fns: /* @__PURE__ */ new Set(), texts: /* @__PURE__ */ new Map(), propTexts: /* @__PURE__ */ new Map(), given: /* @__PURE__ */ new Map() });

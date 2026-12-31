@@ -188,11 +188,19 @@ export function callerArguments(program, sources) {
     return Boolean(declarations?.length) && declarations.every(decl => (!decl.getSourceFile().isDeclarationFile
       || program.isSourceFileDefaultLibrary(decl.getSourceFile())) && !decl.questionToken);
   }
+  const packageDeclares = decl => Boolean(decl?.getSourceFile().isDeclarationFile) && !program.isSourceFileDefaultLibrary(decl.getSourceFile());
+  // (A method of JavaScript's own types, such as `Map` and `Array`, which no such object is.)
+  const builtinDeclares = decl => Boolean(decl) && program.isSourceFileDefaultLibrary(decl.getSourceFile())
+    && !/^lib\.(?:dom|webworker)/u.test(decl.getSourceFile().fileName.split(/[\\/]/u).pop());
   function visit(node) {
     if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node
         && ts.isCallExpression(node.parent.parent) && node.parent.parent.expression === node.parent) && !namesVariable(node) && !namesOwnMember(node)) calls.valueNames.add(node.text);
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = checker.getResolvedSignature(node)?.declaration;
+      // A method called through another type than the package's (lib.dom's `Element` for xmldom's,
+      // an interface of the program): an object of the package may be behind it.
+      const callee = strip(node.expression);
+      if (ts.isPropertyAccessExpression(callee) && !packageDeclares(decl) && !builtinDeclares(decl)) calls.valueNames.add(callee.name.text);
       if (decl?.getSourceFile().isDeclarationFile && !program.isSourceFileDefaultLibrary(decl.getSourceFile())) {
         const key = signatureKey(decl);
         if (!calls.has(key)) calls.set(key, { params: new Map(), sites: [], props: new Map(), fns: new Set(), texts: new Map(), propTexts: new Map(), given: new Map() });
