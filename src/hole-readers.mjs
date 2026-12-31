@@ -2,6 +2,7 @@
 // nothing in it can, `new Array(n)` is `n` elements that are `undefined`: element reads, `length`,
 // `join`, `for...of`, spreads and `JSON.stringify` see the same in both.
 import ts from 'typescript';
+import { instanceCopy } from './instance-copies.mjs';
 
 const K = ts.SyntaxKind;
 // The methods that skip holes (`sort` puts them after the `undefined` elements, which reads the same).
@@ -59,7 +60,9 @@ export function createHoleReaders({ checker, sourceFiles }) {
           const symbol = name && checker.getSymbolAtLocation(ts.isPropertyAccessExpression(callee) ? callee.name : callee);
           const own = symbol?.declarations?.some(declaration => !declaration.getSourceFile().isDeclarationFile
             && !ts.isImportSpecifier(declaration) && !ts.isImportClause(declaration));
-          if (!own && (KEYED.has(name) && [...node.arguments, ...ts.isPropertyAccessExpression(callee) ? [callee.expression] : []].some(arg => open(at(arg)))
+          // (The copy of an object with its prototype reads that object's keys.)
+          const copied = !own && name === 'assign' && instanceCopy(node, checker);
+          if (!own && (KEYED.has(name) && [...copied ? [copied] : node.arguments, ...ts.isPropertyAccessExpression(callee) ? [callee.expression] : []].some(arg => open(at(arg)))
                 || SHOWING.has(name) && node.arguments.some(arg => reaches(at(arg))))) found = node;
         }
         ts.forEachChild(node, scan);

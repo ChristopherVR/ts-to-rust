@@ -106,6 +106,27 @@ export async function names(): Promise<string> {
 `, ['--compile-package', 'jszip']);
 });
 
+test('an entry copied through its prototype goes into another archive with its compressed data', async t => {
+  const data = await archive({ compression: 'DEFLATE' });
+  await matchesNode(t, installed, `
+import JSZip from 'jszip';
+const renamed = (item: JSZip.JSZipObject, name: string): JSZip.JSZipObject =>
+  Object.assign(Object.create(Object.getPrototypeOf(item) as object), item, { name });
+export async function main(): Promise<string> {
+  const zip = await JSZip.loadAsync(new Uint8Array(Buffer.from('${data}', 'base64')));
+  const out = new JSZip();
+  const take = (from: string, path = from) => { out.files[path] = renamed(zip.files[from]!, path); };
+  take('a.txt'); take('dir/b.xml', 'c.xml'); take('bin.dat', 'd.dat');
+  const moved = out.files['c.xml']!;
+  const bytes = await out.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+  const read = await JSZip.loadAsync(bytes);
+  return [moved.name, zip.files['dir/b.xml']!.name, moved === zip.files['dir/b.xml'], Object.keys(read.files).join(),
+    (await moved.async('string')).length, await read.file('a.txt')!.async('string'),
+    (await read.file('d.dat')!.async('uint8array')).join(), Buffer.from(bytes).toString('base64')].join('|');
+}
+`, ['--compile-package', 'jszip']);
+});
+
 test('files are removed, listed, filtered and put in folders as in Node.js', t => matchesNode(t, installed, `
 import JSZip from 'jszip';
 const date = new Date(Date.UTC(2020, 1, 3, 4, 5, 6));

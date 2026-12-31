@@ -43,6 +43,7 @@ import { rewriteGapArrays } from './gap-arrays.mjs';
 import { createGapExtras, readsGaps } from './gap-extras.mjs';
 import { liftsIndexRefusal, rewriteIndexWrites } from './index-writes.mjs';
 import { rewriteEverydayForms } from './everyday-forms.mjs';
+import { instanceCopy } from './instance-copies.mjs';
 import { withoutUnreachedCode } from './unreached-code.mjs';
 import { rewriteAssertedForms, rewriteLateLocals } from './late-forms.mjs';
 import { specializeGenerics } from './specialize.mjs';
@@ -13261,6 +13262,49 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     return { type, ir: { kind: 'bind', name, value: input.ir, then } };
   }
 
+  // `Object.assign(Object.create(Object.getPrototypeOf(x)), x)` of an instance of a class: a new
+  // object of the class `x` has, with the values of its fields (src/instance-copies.mjs).
+  function copyInstance(node, source, locals) {
+    const input = expression(source, locals);
+    const seen = typeAt(source);
+    const info = classInstance(seen.isThisType ? checker.getBaseConstraintOfType(seen) : seen);
+    if (!info?.node || definedOf(input.type) || classOf(input.type) !== info.root.name) {
+      fail(source, 'copying an object with its prototype is supported for an instance of one of the program\'s classes');
+    }
+    const name = '__tsr_copied' + chainCount++;
+    const object = { kind: 'variable', name };
+    const make = current => {
+      const chain = [];
+      for (let link = current; link; link = link.base) chain.unshift(link);
+      const builtinBase = chain.find(link => !link.node || !ts.isClassLike(link.node))
+        ?? (chain[0].node.heritageClauses?.some(clause => clause.token === K.ExtendsKeyword) ? chain[0] : undefined);
+      if (builtinBase) fail(source, `copying an instance of ${current.name}, whose base is not a class of the program, is unsupported`);
+      const fields = chain.flatMap(link => link.fields);
+      const hidden = fields.find(field => field.key.startsWith('#'));
+      if (hidden) fail(source, `copying an instance of ${current.name} leaves out its private name ${hidden.key}, which is unsupported`);
+      for (const field of fields) {
+        const type = definedOf(field.type) ?? nullishOf(field.type) ?? field.type;
+        // (Both objects have the same array afterwards: exact while nothing changes or compares it.)
+        const kinds = [...unionOf(type) ?? [type]].filter(isCollection);
+        for (const kind of kinds) {
+          if (!aliasesOf().fieldConstant(field.key)) {
+            failShared(node, shareableKind(kind), `the copy would share the ${typeName(kind)} in field ${field.key}, which is changed or compared`);
+          }
+          const inner = heldKinds(kind).at(-1);
+          if (inner && !aliasesOf().heldConstant()) failShared(node, shareableKind(inner), `the copy would share what field ${field.key} holds, which is changed or compared`);
+        }
+      }
+      return { kind: 'objnew', class: current.name, fields: fields.map(field => ({ kind: 'load', target: { kind: 'field', object, field: field.ir } })) };
+    };
+    const abstract = current => current.node.modifiers?.some(modifier => modifier.kind === K.AbstractKeyword);
+    const below = classList.filter(other => other !== info && extendsClass(other, info) && !abstract(other)).sort((a, b) => a.depth - b.depth);
+    if (abstract(info) && !below.length) fail(source, `no class extends the abstract class ${info.name}`);
+    let then = make(abstract(info) ? below.shift() : info);
+    // (The deepest class it is an instance of is its own.)
+    for (const child of below) then = { kind: 'conditional', test: { kind: 'instanceof', value: object, class: child.name }, yes: make(child), no: then };
+    return { type: input.type, ir: { kind: 'bind', name, value: input.ir, then } };
+  }
+
   // Bind the argument once, even for keys or a record with only symbols. Order the
   // array after lowering, once all creation sites for the record are known.
   // `Object.keys(x)` of a union of object types held as objects: of the member the object is.
@@ -15600,6 +15644,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     }
     if (ts.isIdentifier(target.expression) && target.expression.text === 'Object' && builtin(target.expression)
         && target.name.text === 'assign') {
+      const copied = instanceCopy(node, checker);
+      if (copied) return copyInstance(node, copied, locals);
       if (node.arguments.length < 1 || node.arguments.some(ts.isSpreadElement)) {
         fail(node, 'Object.assign requires a target and source dictionaries');
       }

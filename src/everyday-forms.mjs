@@ -35,6 +35,7 @@ import { evaluatedTextsOf } from './const-eval.mjs';
 import { projectModules } from './class-rewrite.mjs';
 import { rebuild } from './binding-rewrite.mjs';
 import { applyEdits } from './source-edits.mjs';
+import { copiedInstances } from './instance-copies.mjs';
 
 const K = ts.SyntaxKind;
 const bare = node => {
@@ -50,7 +51,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [listedProperties, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
+const FORMS = [copiedInstances, listedProperties, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
 
 export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;

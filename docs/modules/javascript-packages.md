@@ -422,6 +422,7 @@ A program may load the package on demand (`const { default: Zip } = await import
 - `JSZip.loadAsync(bytes)`, `Object.keys(zip.files)`, `zip.file(name)` and `entry.async(type)` for `'string'`, `'uint8array'`, `'arraybuffer'` and `'base64'`, for stored and deflated entries.
 - `zip.forEach`, `zip.filter`, `zip.remove`, `zip.folder` and the type name `JSZip.JSZipObject`. A list `zip.filter` returns is read as an array; copy it (`[...list]`) to pass it to a function that takes one.
 - `zip.file(regexp)`, setting `entry.date` and `entry.options.compression`, and results read through an optional call (`zip.file(name)?.async('string')`).
+- A copy of an entry through its prototype ([copies](../language/classes.md#copies-that-keep-the-class)) put into another archive, which keeps its compressed data.
 - `await import('jszip')` where the package is first needed.
 - `new JSZip()`, `zip.file(name, data, options)` with a string or a `Uint8Array`, and `zip.generateAsync({ type: 'uint8array' })`, stored or with `compression: 'DEFLATE'`; also `type: 'base64'` and text given with `base64: true`. The bytes are those Node.js gives for the same dates.
 

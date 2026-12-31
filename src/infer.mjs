@@ -198,6 +198,22 @@ export function callerArguments(program, sources) {
     return Boolean(declarations?.length) && declarations.every(decl => (!decl.getSourceFile().isDeclarationFile
       || program.isSourceFileDefaultLibrary(decl.getSourceFile())) && (optional || !decl.questionToken));
   }
+  // A name no method can be called through: the declaration of an optional member (its reads are
+  // looked at themselves), what `typeof x.name` tests, and a key read from a dictionary of data.
+  function neverCalls(node) {
+    const { parent } = node;
+    if ((ts.isPropertySignature(parent) || ts.isPropertyDeclaration(parent)) && parent.name === node) return true;
+    let read = ts.isPropertyAccessExpression(parent) && parent.name === node || ts.isElementAccessExpression(parent) && parent.argumentExpression === node
+      ? parent : undefined;
+    if (!read) return false;
+    if (ts.isElementAccessExpression(read) && !checker.getSymbolAtLocation(node)) {
+      const type = checker.getTypeAtLocation(read);
+      const parts = type.isUnion() ? type.types : [type];
+      if (parts.every(part => part.flags & (F.StringLike | F.NumberLike | F.BooleanLike | F.Undefined | F.Null))) return true;
+    }
+    while (ts.isParenthesizedExpression(read.parent)) read = read.parent;
+    return ts.isTypeOfExpression(read.parent);
+  }
   const packageDeclares = decl => Boolean(decl?.getSourceFile().isDeclarationFile) && !program.isSourceFileDefaultLibrary(decl.getSourceFile());
   // (A method of JavaScript's own types, such as `Map` and `Array`, which no such object is.)
   const builtinDeclares = decl => Boolean(decl) && program.isSourceFileDefaultLibrary(decl.getSourceFile())
@@ -205,7 +221,7 @@ export function callerArguments(program, sources) {
   function visit(node) {
     if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node
         && ts.isCallExpression(node.parent.parent) && node.parent.parent.expression === node.parent) && !namesVariable(node)) {
-      if (!namesOwnMember(node)) calls.valueNames.add(node.text);
+      if (!namesOwnMember(node) && !neverCalls(node)) calls.valueNames.add(node.text);
       if (!namesOwnMember(node, true)) calls.memberNames.add(node.text);
     }
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {

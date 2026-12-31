@@ -62,6 +62,12 @@ An object's own properties are the fields its class and base classes declare, in
 
 Fail at conversion: these operations on a class with an index signature, a computed field name, or objects that stand for classes; a `toJSON` that takes a parameter, is not a method, may return `undefined`, `null`, a `Date` or a class instance, or assigns a property or changes a collection it did not make (the value being written could change under it); `toJSON` that can throw; and `Object.values` or `entries` where a field holds an array, `Map`, `Set`, dictionary or function, which the list would have to share.
 
+### Copies that keep the class
+
+`Object.assign(Object.create(Object.getPrototypeOf(item)), item)` makes an object of the class `item` has when it runs, with the values of its own fields: its methods are the class's, and the constructor does not run. A third argument written as an object literal (`{ name, size: 3 }`) assigns its properties afterwards, through a setter where the class has one. `item` is a name, or `this` (a `clone()` method). The two objects share their collections, as in JavaScript.
+
+A class with `#private` names (which JavaScript leaves out, so methods of the copy would throw), one with a built-in base class, and other uses of `Object.create` and `Object.getPrototypeOf` fail at conversion.
+
 ## Generic classes
 
 A generic class is compiled once per distinct list of type arguments, like a generic function: `Box<number>` and `Box<string>` are the classes `BoxOfF64` and `BoxOfText`, each with its own fields, methods and constructor. Instantiations are found where the program names them with concrete types (`new Box(1)`, `Box<string>` in a signature, `extends Converter<number>`) and inside generic code as each instance of the generic function or class is lowered. A generic class can extend a class or `Error`, and a class can extend an instantiation of a generic class (`class NumberConverter extends Converter<number>`), so overriding and dispatch work as for other classes. As with generic functions, the instantiations of an exported generic class are not exposed.

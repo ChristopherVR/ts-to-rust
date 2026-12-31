@@ -5,6 +5,9 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- `Object.assign(Object.create(Object.getPrototypeOf(item)), item, { name })` makes a copy of a class
+  instance: an object of the same class with its fields, then the given properties. Classes with
+  private names (`#x`), which JavaScript does not copy, and with a built-in base fail at conversion.
 - A package compiled from JavaScript, or a module of the program, that only an `import()` loads
   converts in programs whose modules run in `init()`, where its load code only makes values of its own
   modules. An import whose name only a class's `extends` uses counts in when an `import()` settles.
