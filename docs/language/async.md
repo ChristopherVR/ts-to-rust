@@ -180,7 +180,7 @@ Async functions are functions returning a promise whose body is a Rust `async` b
 
 - A `throw` (or a failing call) rejects its promise.
 - `try`/`catch`/`finally` work across `await`.
-- `await p` of a `Promise<T> | undefined` (an optional field, `static failed?: Promise<void>`) awaits the promise when it is set, so its rejection throws at the `await`, and gives `undefined` otherwise; both take one job, as in Node.js. A `Promise<T> | T` of a plain `T` is awaited the same way: a value takes one job.
+- `await p` of a `Promise<T> | undefined` (an optional field, `static failed?: Promise<void>`) awaits the promise when it is set, so its rejection throws at the `await`, and gives `undefined` otherwise; both take one job, as in Node.js. `p?.then(f)`, `find(name)?.read().catch(f)` and returning such a chain from an async function or a handler work too. A `Promise<T> | T` of a plain `T` is awaited the same way: a value takes one job.
 - A body that returns promises adopts them (`return other()`), with the spec's ticks.
 
 ## Running a program

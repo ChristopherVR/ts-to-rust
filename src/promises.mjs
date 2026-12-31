@@ -265,6 +265,19 @@ export function createPromiseLowering(ctx) {
     // `Promise.reject(error)` is a promise of any type.
     if (value.ir?.kind === 'promisereject') return { ...value.ir, type: target };
     if (promisedOf(value.type)) return adoptedReturns.has(node) ? promiseView(value, target, node) : undefined;
+    // `return find(name)?.text()`: the promise, or one that holds `undefined`.
+    const pending = ctx.definedOf(value.type);
+    if (promisedOf(pending ?? '') && adoptedReturns.has(node) && !(checker.getTypeAtLocation(node).types ?? []).some(part => part.flags & ts.TypeFlags.Null)
+        && (inner === 'void' || ctx.definedOf(inner) || ctx.nullishOf(inner))) {
+      const name = ctx.receiverName();
+      const input = { kind: 'variable', name };
+      const given = { type: pending, ir: { kind: 'unwrap', value: input } };
+      const set = pending === target ? given.ir : promiseView(given, target, node);
+      if (set) {
+        return { kind: 'bind', name, value: value.ir, then: { kind: 'conditional', test: { kind: 'isundefined', value: input, negate: false },
+          yes: { kind: 'promisevalue', value: inner === 'void' ? { kind: 'void' } : { kind: 'undefined', type: inner, annotated: true } }, no: set } };
+      }
+    }
     if (inner === 'void') {
       if (value.ir?.kind !== 'void' && !(value.type === 'undefined' && !value.null) && value.type !== 'unit') {
         fail(node, `expected ${target}, got ${value.type}`);
@@ -542,7 +555,7 @@ export function createPromiseLowering(ctx) {
     if (settled.length) return [...settled, { kind: 'return', value: ctx.coerce(ctx.returned(ctx.expression(body, scope), body), result, body) }];
     const adopted = returnedThenable(body, scope, result);
     if (adopted) return [{ kind: 'return', value: adopted }];
-    if (promisedOf(result) === 'void' && !isPromiseType(ctx.typeAt(body))) {
+    if (promisedOf(result) === 'void' && !isPromiseType(ctx.typeAt(body)) && !eitherPromise(ctx.typeAt(body))) {
       return [...ctx.updateIr(body, scope), { kind: 'return', value: { kind: 'promisevalue', value: { kind: 'void' } } }];
     }
     return [{ kind: 'return', value: ctx.coerce(ctx.returned(ctx.expression(body, scope), body), result, body) }];
@@ -2103,12 +2116,14 @@ export function createPromiseLowering(ctx) {
         const name = ctx.receiverName();
         const input = { kind: 'variable', name };
         const awaited = { kind: 'await', value: { kind: 'unwrap', value: input }, fresh: false };
-        const type = held === 'void' ? 'void' : ctx.optionalOf(held);
+        // (A promise that itself may give `undefined` gives the same type.)
+        const missing = (ctx.definedOf(held) || ctx.nullishOf(held)) && ctx.valueType(ctx.typeAt(node)) === held;
+        const type = held === 'void' ? 'void' : missing ? held : ctx.optionalOf(held);
         const empty = held === 'void' ? { kind: 'await', value: { kind: 'void' }, fresh: true }
-          : { kind: 'await', value: { kind: 'undefined', type }, fresh: true };
+          : { kind: 'await', value: { kind: 'undefined', type, annotated: missing }, fresh: true };
         return { type, ir: { kind: 'bind', name, value: value.ir, then: { kind: 'conditional',
           test: { kind: 'isundefined', value: input, negate: false }, yes: empty,
-          no: held === 'void' ? awaited : { kind: 'some', value: awaited } } } };
+          no: held === 'void' || missing ? awaited : { kind: 'some', value: awaited } } } };
       }
       const inner = promisedOf(value.type);
       const fresh = assimilated.has(value)
@@ -2163,7 +2178,7 @@ export function createPromiseLowering(ctx) {
     }
     if (ts.isPropertyAccessExpression(callee) && isPromiseGlobal(callee.expression)) return promiseStatic(node, locals);
     if (ts.isPropertyAccessExpression(callee) && ['then', 'catch', 'finally'].includes(callee.name.text)
-        && !callee.questionDotToken) {
+        && !ctx.optionalLink(callee)) {
       const receiver = ctx.typeAt(callee.expression);
       if (isPromiseType(receiver) || callee.name.text === 'then' && ctx.promiseOnly?.(receiver)) return promiseMethod(node, locals);
       if (callee.name.text === 'then' && isThenable(receiver) && !ctx.thenBinding(callee.expression)) {

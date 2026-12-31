@@ -15,6 +15,12 @@ release workflow uses it as the GitHub release notes.
 - In programs whose modules run in `init()`, a module that an `import()` loads may use constants of a
   module another `import()` loads too, where nothing in the program changes them. Functions it only makes
   as it loads (`new Map([['sha1', verifier('sha1')]])`) may use anything of such a module.
+- `then`, `catch` and `finally` work through an optional chain, on a promise that may be missing
+  (`await find(name)?.read().catch(() => undefined)`), and an async function can return such a chain.
+  A `Promise<void>` returned that way by an arrow or a `then` handler is now waited for: what followed
+  ran too early, and its rejection was not passed on.
+- Class fields can hold a `WeakMap` or `WeakSet` keyed by typed arrays, arrays and collections, as
+  variables could (`seen = new WeakMap<Uint8Array, Image>()`).
 - Modules that only `import()` loads can use the forms the compiler rewrites first, such as classes
   extending `Map`; until now those worked only in statically imported modules.
 - A module can be loaded by its own `import()` and by that of a module importing it: which one runs

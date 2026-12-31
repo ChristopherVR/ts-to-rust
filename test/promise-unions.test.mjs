@@ -113,3 +113,62 @@ export async function f(g: () => number | Promise<number>): Promise<string> { co
 async function h(g: () => string | Promise<string>): Promise<string> { const r = g(); const t = typeof r; const v = await r; return t + v; }
 export async function main(): Promise<string> { return [await f(() => 1), await f(async () => 2), await h(() => 'a'), await h(() => Promise.resolve('b'))].join(); }
 `, ['main']));
+
+test('then, catch and finally of a promise that may be missing', t => compareAwaited(t, `
+class E { constructor(readonly n: string) {} async text(): Promise<string> { if (this.n === 'bad') throw new Error('no'); return this.n; } async maybe(): Promise<string | undefined> { return this.n === 'u' ? undefined : this.n; }
+  async nil(): Promise<string | null> { return this.n === 'u' ? null : this.n; } async num(): Promise<number | null | undefined> { return this.n === 'u' ? null : this.n === 'v' ? undefined : 2; } bytes(): Promise<Uint8Array | undefined> { return Promise.resolve(this.n === 'u' ? undefined : new Uint8Array(3)); } }
+function find(n: string): E | undefined { return n ? new E(n) : undefined; }
+async function text(n: string): Promise<string | undefined> { return find(n)?.text().catch(() => undefined); }
+async function plain(n: string): Promise<string | undefined> { return find(n)?.maybe(); }
+export async function run(): Promise<string> {
+  const out: unknown[] = [];
+  for (const n of ['a', 'bad', 'u', 'v', '']) {
+    out.push(await find(n)?.text().catch(() => undefined), await find(n)?.maybe(), await text(n), await plain(n), await find(n)?.num());
+    const p: Promise<string> | undefined = find(n)?.text();
+    out.push(await p?.then(t => t.length, () => -1), await p?.catch(() => 'c').finally(() => { out.push('f'); }), await Promise.resolve(n).then(m => find(m)?.text().then(t => t + '!').catch(() => undefined)));
+    const bytes = await find(n)?.bytes(); const size = bytes && bytes.length; out.push(size, bytes?.length ?? 'none');
+    p?.then(() => out.push('late'), () => out.push('failed'));
+    out.push(typeof (p?.catch(() => 1)), (await p?.catch(() => '')) === undefined);
+    out.push('|');
+  }
+  const order: string[] = [];
+  const race = async (n: string, tag: string) => { await find(n)?.maybe(); order.push(tag); await find(n)?.text().catch(() => undefined); order.push(tag + 2); };
+  await Promise.all([race('a', 'x'), race('', 'y'), (async () => { for (let i = 0; i < 6; i++) { await 0; order.push(String(i)); } })()]);
+  return out.map(String).join() + order.join('');
+}
+`, ['run']));
+
+test('a promise that may be missing, returned, settles in the jobs Node.js takes', t => compareAwaited(t, `
+class E { constructor(readonly n: string) {} async text(): Promise<string> { return this.n; } async maybe(): Promise<string | undefined> { return this.n === 'u' ? undefined : this.n; } async go(): Promise<void> { await 0; } async nil(): Promise<string | null> { return null; } }
+function find(n: string): E | undefined { return n ? new E(n) : undefined; }
+async function text(n: string): Promise<string | undefined> { return find(n)?.text(); }
+async function maybe(n: string): Promise<string | undefined> { return find(n)?.maybe(); }
+async function caught(n: string): Promise<string | undefined> { return find(n)?.text().catch(() => undefined); }
+async function go(n: string): Promise<void> { return find(n)?.go(); }
+const arrow = async (n: string): Promise<string | undefined> => find(n)?.maybe();
+export async function run(): Promise<string> {
+  const order: string[] = [];
+  const count = async () => { for (let i = 0; i < 9; i++) { await 0; order.push(String(i)); } };
+  const steps: [string, (n: string) => Promise<string | undefined>][] = [['t', text], ['m', maybe], ['c', caught], ['a', arrow]];
+  for (const [tag, step] of steps) for (const n of ['x', '', 'u']) {
+    order.push(tag + n + ':');
+    await Promise.all([step(n).then(v => order.push('=' + String(v))), Promise.resolve(n).then(m => find(m)?.maybe()).then(v => order.push('~' + String(v))),
+      Promise.resolve(n).then(m => find(m)?.go()).then(() => order.push('^')), go(n).then(() => order.push('g')), (async () => { await find(n)?.go(); order.push('w'); })(), count()]);
+  }
+  return order.join('');
+}
+`, ['run']));
+
+test('an arrow and a handler adopt a promise of nothing that may be missing', t => compareAwaited(t, `
+class E { async go(): Promise<void> { await 0; await 0; } async bad(): Promise<void> { throw new Error('bad'); } }
+function find(n: string): E | undefined { return n ? new E() : undefined; }
+const arrow = async (n: string): Promise<void> => find(n)?.go();
+export async function run(): Promise<string> {
+  const order: string[] = [];
+  const count = async () => { for (let i = 0; i < 9; i++) { await 0; order.push(String(i)); } };
+  await Promise.all([Promise.resolve('x').then(m => find(m)?.go()).then(() => order.push('^')), arrow('x').then(() => order.push('a')), arrow('').then(() => order.push('b')),
+    Promise.resolve('').then(m => find(m)?.go()).then(() => order.push('$')), count()]);
+  await Promise.resolve('x').then(m => find(m)?.bad()).then(() => { order.push('ok'); }, () => { order.push('caught'); });
+  return order.join('');
+}
+`, ['run']));

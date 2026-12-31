@@ -287,6 +287,28 @@ export async function main(): Promise<string> {
 }
 `, ['--compile-package', 'jszip']));
 
+test('the result of async is caught and chained where the file may be missing', t => matchesNode(t, installed, `
+import type JSZip from 'jszip';
+function size(bytes: Uint8Array): number { return bytes.length; }
+async function text(zip: JSZip, name: string): Promise<string | undefined> { return zip.file(name)?.async('string').catch(() => undefined); }
+export async function run(): Promise<string> {
+  const { default: Zip } = await import('jszip');
+  const zip = new Zip();
+  zip.file('a', 'one');
+  const out: unknown[] = [];
+  for (const name of ['a', 'c']) {
+    const bytes = await zip
+      .file(name)
+      ?.async('uint8array')
+      .catch(() => undefined);
+    out.push(bytes && size(bytes), await text(zip, name), await zip.file(name)?.async('string').then(t => t.toUpperCase()).catch(() => 'failed'),
+      await Promise.resolve(name).then(n => zip.file(n)?.async('string').then(t => t.length, () => -1)),
+      await zip.file(name)?.async('string').catch(() => 'x').finally(() => { out.push('f'); }));
+  }
+  return out.map(String).join();
+}
+`, ['--compile-package', 'jszip']));
+
 test('entries are taken apart in loops and callbacks, and copied beside promises', t => matchesNode(t, installed, `
 import JSZip from 'jszip';
 const renamed = (item: JSZip.JSZipObject, name: string): JSZip.JSZipObject =>

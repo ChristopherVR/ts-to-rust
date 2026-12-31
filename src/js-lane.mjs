@@ -243,13 +243,18 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
     for (const { node, decl, text } of argumentsAt?.selected ?? []) {
       if (!pkg.types || resolve(decl.getSourceFile().fileName) !== resolve(pkg.types)) continue;
       const source = node.getSourceFile();
-      // (Parentheses would end an optional chain that goes on after the call.)
+      // (Parentheses end an optional chain. Where it goes on after the call, `file?.async('string').catch(f)`,
+      // the call is all that can be missing: it gives a promise.)
       const optional = ts.isOptionalChain(node);
-      if (optional && ts.isOptionalChain(node.parent) && node.parent.expression === node) continue;
+      const goesOn = optional && ts.isOptionalChain(node.parent) && node.parent.expression === node;
+      const dot = goesOn && ts.isPropertyAccessExpression(node.parent) && !node.parent.questionDotToken
+        && node.parent.getChildren(source).find(child => child.kind === ts.SyntaxKind.DotToken);
+      if (goesOn && !dot) continue;
       if (!edits.has(source)) edits.set(source, []);
       const start = node.getStart(source);
       edits.get(source).push({ start, end: start, text: (startsStatement(node) ? ';' : '') + '(' },
         { start: node.end, end: node.end, text: ` as ${SELECTED} ${text}${optional ? ' | undefined' : ''})` });
+      if (dot) edits.get(source).push({ start: dot.getStart(source), end: dot.getStart(source), text: '?' });
     }
     for (const [arg, parameters] of selectedCallbacks(argumentsAt, pkg)) {
       const source = arg.getSourceFile();

@@ -1984,6 +1984,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   };
   const holeReaders = createHoleReaders({ checker, sourceFiles: () => program.getSourceFiles() });
   const promises = createPromiseLowering({ needsViews: (node, kinds, message) => views.unsupported(node, kinds, message), assignedParameter, nullishOf, unionOf,
+    // (`p?.then(f)`: the chain has tested `p` where this no longer holds.)
+    optionalLink: node => q(node),
     sourceFiles: () => [...modules.keys()], isCollection: type => isCollection(type),
     isErrorOptions: type => isErrorOptions(type),
     classMembers,
