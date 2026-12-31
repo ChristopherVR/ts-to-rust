@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
-import { rejects, success, workspace } from './support/compare.mjs';
+import { compareAwaited, rejects, success, workspace } from './support/compare.mjs';
 
 // `import('...')` settles when Node.js 24 settles it: 8 jobs after the call for a module the
 // program already loaded, `11 + 2 * height` for a module's first load. Each trace interleaves a
@@ -992,12 +992,11 @@ test('import() of modules whose loading order is unknown fails at conversion', a
     'a.ts': "import { B } from './b.js';\nexport const A = B + 1;\n",
     'b.ts': 'export const B = 1;\n',
   }, /import\(\) of b\.ts, which import\(\) of a\.ts also loads, is unsupported/u);
-  // Top-level code runs when the import loads the module.
-  check({
-    'entry.ts': "export async function f(): Promise<number> { const { A } = await import('./a.js'); return A.length; }\n",
-    'a.ts': 'export const A: number[] = [];\nfor (let i = 0; i < 3; i++) A.push(i);\n',
-    'b.ts': '',
-  }, /top-level code of a module that import\(\) loads is unsupported/u);
+});
+
+test('a loop that fills the array of a module only import() loads matches Node', async t => {
+  await compareAwaited(t, "export async function run(): Promise<string> { const { A } = await import('./a.js'); A.push(9); return A.join(); }\n",
+    ['run'], { 'a.ts': 'export const A: number[] = [];\nfor (let i = 0; i < 3; i++) A.push(i);\n' });
 });
 
 // In a program whose modules run in init(), a module only import() loads runs there too where

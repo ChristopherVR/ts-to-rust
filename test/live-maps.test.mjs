@@ -84,3 +84,23 @@ export function main(): string { const b = new Box(); const alias = b.items; ret
   assert.notEqual(stopped.status, 0, stopped.stdout);
   assert.match(stopped.stderr, /the callback of map removed elements of the array it reads/u);
 });
+
+test('stored functions search a shared array they may change', t => compareStrings(t, `
+interface Item { id: number; tags: string[] }
+class Box {
+  constructor(public list: Item[], readonly pick: (item: Item) => boolean, readonly maybe: (item: Item | undefined) => boolean) {}
+  first(): Item | undefined { return this.list.find(this.pick); }
+  at(): string { return [this.list.findIndex(this.pick), this.list.find(this.pick)?.id].join(); }
+  loose(): number { return this.list.findIndex(this.maybe); }
+}
+export function run(): string {
+  const items: Item[] = [{ id: 1, tags: [] }, { id: 2, tags: [] }, { id: 3, tags: [] }]; let seen = '';
+  const b = new Box(items, i => { seen += i.id; if (i.id === 1 && items.length < 5) items.push({ id: 9, tags: [] }); return i.id > 1; }, i => { seen += i ? i.id : 'u'; if (i?.id === 1) { items.splice(1); } return false; });
+  const f = b.first(); f!.tags.push('x'); return [f === items[1], items[1]!.tags.join(), b.at(), b.loose(), items.length, seen].join('|');
+}
+`, ['run']));
+
+test('functions held by parameter properties are callbacks', t => compareStrings(t, `
+class Rules { constructor(private readonly keep: (n: number) => boolean, readonly show: (n: number) => string) {} run(xs: number[]): string { return xs.filter(this.keep).map(this.show).join(); } }
+export function run(): string { return new Rules(n => n > 1, n => \`<\${n}>\`).run([1, 2, 3]) + [5].map(new Rules(() => true, n => 'q' + n).show).join(); }
+`, ['run']));

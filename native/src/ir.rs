@@ -846,6 +846,10 @@ pub(crate) struct Callback {
     /// The second element in a sort comparator or the collection passed to its callback.
     #[serde(default)]
     pub other: Option<String>,
+    /// A live find passes only elements the array still has, and stops the program where it
+    /// would pass `undefined`.
+    #[serde(default)]
+    pub present: bool,
     #[serde(rename = "type")]
     pub result: Scalar,
     pub body: Vec<Stmt>,

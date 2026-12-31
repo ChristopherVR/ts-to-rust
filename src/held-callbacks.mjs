@@ -49,7 +49,8 @@ export function createHeldCallbacks({ checker, expression, funcOf, chainValues, 
     if (!declarations) return checker.getIndexInfosOfType(checker.getNonNullableType(checker.getTypeAtLocation(node.expression))).length > 0;
     return declarations.length > 0 && declarations.every(declaration => !declaration.getSourceFile().isDeclarationFile
       && (ts.isPropertySignature(declaration) || ts.isPropertyDeclaration(declaration)
-        || ts.isPropertyAssignment(declaration) || ts.isShorthandPropertyAssignment(declaration)));
+        || ts.isPropertyAssignment(declaration) || ts.isShorthandPropertyAssignment(declaration)
+        || ts.isParameterPropertyDeclaration(declaration, declaration.parent)));
   }
 
   // Whether the receiver is still the same array after evaluating an argument that runs code:

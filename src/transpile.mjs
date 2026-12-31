@@ -9366,7 +9366,15 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         const dense = method === 'map' && ts.isCallExpression(call) && call.expression === node.parent && !holes.liveMap(call);
         if (dense) denseMaps.add(call);
         else denseMaps.delete(call);
-        const allowed = method === 'map' ? dense || holes.liveMap(call)
+        // (A function value that takes no `undefined` is called for each element that is there: the
+        // program stops where JavaScript would pass `undefined`.)
+        const byValue = method !== 'map' && callback && !ts.isArrowFunction(callback) && !ts.isFunctionExpression(callback);
+        const takes = byValue && typeAt(callback).getCallSignatures()[0]?.parameters[0];
+        const present = byValue && !(takes && checker.getTypeOfSymbolAtLocation(takes, callback).isUnion()
+          && checker.getTypeOfSymbolAtLocation(takes, callback).types.some(part => part.flags & ts.TypeFlags.Undefined));
+        if (present) presentFinds.add(call);
+        else presentFinds.delete(call);
+        const allowed = method === 'map' ? dense || holes.liveMap(call) : byValue ? present || !elementOf(info.items.type).startsWith('optional')
           : callback && (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) && !elementOf(info.items.type).startsWith('optional')
             && (!element || ts.isIdentifier(element.name) && checker.getTypeAtLocation(element.name).isUnion()
               && checker.getTypeAtLocation(element.name).types.some(part => part.flags & ts.TypeFlags.Undefined));
@@ -9386,8 +9394,10 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     return consumeShared(value, info);
   }
 
-  // Calls of `map` whose result holds no holes (see readShared).
+  // Calls of `map` whose result holds no holes, and of the find family whose callback takes no
+  // `undefined` (see readShared).
   const denseMaps = new WeakSet();
+  const presentFinds = new WeakSet();
   // Whether a loop call's callback takes the collection it iterates: the handle, which it
   // may change, so the collection is read live.
   function takesCollection(call) {
@@ -16697,7 +16707,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     }
     const snapshot = input.ir.kind === 'dyn' && input.ir.op === 'snapshot';
     // A live find reads each element when its turn comes: `undefined` once removed.
-    const liveFind = liveLoops.has(node) && ['find', 'findindex', 'findlast', 'findlastindex'].includes(op);
+    const present = presentFinds.has(node) && liveLoops.has(node);
+    const liveFind = !present && liveLoops.has(node) && ['find', 'findindex', 'findlast', 'findlastindex'].includes(op);
     // A callback changing the local array it iterates: `forEach` over numbers, booleans or
     // strings reads it in place (the emitter's index loop); other methods, an element shared by
     // reference and a callback taking the array as an argument fail at its change.
@@ -16727,6 +16738,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       // its turn comes, skipping indices past the current end, as JavaScript's methods do.
       liveLoops.delete(node);
       passHandle(callback, node, live, locals, 'array');
+      if (present) callback.present = true;
       const ir = { kind: op === 'foreach' ? 'foreach' : 'arraycallback', input: consumeShared(live).ir, callback, live: true };
       if (op === 'foreach') return { type: 'void', ir };
       ir.op = op;

@@ -4485,7 +4485,7 @@ impl<'m> Emitter<'m> {
                 };
                 // An optional element is the result itself (a found `undefined` is `undefined`),
                 // as is the element a live find reads (`undefined` once removed).
-                let wrap = !live && (nullable || !ty.flattens_element());
+                let wrap = (!live || callback.present) && (nullable || !ty.flattens_element());
                 (
                     format!("let mut {out}: {optional} = ::core::option::Option::None;"),
                     optional,
@@ -6037,6 +6037,7 @@ impl<'m> Emitter<'m> {
         };
         // A live find reads each element when its turn comes: `undefined` once removed.
         let live_find = live_handle
+            && !callback.present
             && matches!(
                 op,
                 Some(
@@ -6366,6 +6367,10 @@ impl<'m> Emitter<'m> {
             } else if op == Some(CallbackOp::Map) {
                 format!(
                     "let ::core::option::Option::Some({slot}) = {live}.with(|o| o.ref_{field}().get({position}).cloned()) else {{ __tsr_out_{label}.push(::core::option::Option::None); continue; }};"
+                )
+            } else if callback.present {
+                format!(
+                    "let ::core::option::Option::Some({slot}) = {live}.with(|o| o.ref_{field}().get({position}).cloned()) else {{ ::core::panic!(\"the callback of a find method removed elements of the array it reads: JavaScript would pass it undefined, which it does not take\"); }};"
                 )
             } else if op == Some(CallbackOp::MapDense) {
                 format!(

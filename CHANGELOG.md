@@ -1391,6 +1391,9 @@ Host APIs:
   apart, and object rest (`const { text, ...rest } = child; next = rest as Child`).
 - `JSON.stringify`, `Object.keys` and the like of objects made by literals with conditional, optional or
   later spreads of optional properties: each object keeps the order in which its keys were written.
+- `find`, `findIndex` and their `Last` forms with a stored function search an array that the function may
+  change as it is; the program stops where JavaScript would pass `undefined` for a removed element.
+- A function a constructor parameter property holds is a callback (`xs.filter(this.keep)`).
 
 ## 0.1.0
 
