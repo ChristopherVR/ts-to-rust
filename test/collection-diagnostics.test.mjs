@@ -6,8 +6,8 @@ test('unsupported Map and Set types name their key or value', async t => {
   await rejects(t, [
     ['a value', 'const M = new Map<number, TextEncoder>();\nexport function f(): number { return M.size; }',
       /Map<number, TextEncoder> \(value TextEncoder \(method encodeInto: .*\(result TextEncoderEncodeIntoResult\)/u],
-    ['a key', 'export function f(s: Set<object>): number { return s.size; }',
-      /Set<object> \(key object: only numbers, strings, booleans, symbols and class instances, and unions of numbers, strings and booleans\)/u],
+    ['a key', 'export function f(s: Set<unknown>): number { return s.size; }',
+      /Set<unknown> \(key unknown: only numbers, strings, booleans, symbols and class instances, and unions of numbers, strings and booleans\)/u],
   ]);
 });
 
@@ -15,9 +15,9 @@ test('unsupported Map and Set types name their key or value', async t => {
 // result of a method.
 test('unsupported object types name the failing member', async t => {
   await rejects(t, [
-    ['a method parameter', 'export interface Store { size: number; find(path: Set<object>): number }\n'
+    ['a method parameter', 'export interface Store { size: number; find(path: Set<unknown>): number }\n'
       + 'export function f(s: Store): number { return s.size; }',
-      /Store \(method find: \(path: Set<object>\) => number \(parameter path: Set<object>/u],
+      /Store \(method find: \(path: Set<unknown>\) => number \(parameter path: Set<unknown>/u],
     ['a method result', 'export interface Store { size: number; open(): WeakMap<object, number[]> }\n'
       + 'export function f(s: Store): number { return s.size; }',
       /Store \(method open: \(\) => WeakMap<object, number\[\]> \(result WeakMap<object, number\[\]>/u],
