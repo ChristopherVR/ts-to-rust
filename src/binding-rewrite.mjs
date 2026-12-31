@@ -9,7 +9,7 @@
 // (TypeScript checks it) and compiles that program; diagnostics point at the source as written.
 import { resolve } from 'node:path';
 import ts from 'typescript';
-import { serveAddedModules } from './node-streams-shared.mjs';
+import { serveAddedModules, sourceFilesOf } from './node-streams-shared.mjs';
 import { evaluatedTextsOf, setEvaluatedTexts } from './const-eval.mjs';
 import { projectModules } from './class-rewrite.mjs';
 import { mapPosition } from './js-emit.mjs';
@@ -213,16 +213,17 @@ export function rebuild(program, host, edits, evaluated) {
     texts.set(resolve(file.fileName), { ...applyEdits(file.text, list), source: file, origin: file.fileName });
   }
   if (process.env.TS_TO_RUST_DUMP_REWRITE) for (const item of texts.values()) process.stderr.write(`--- ${item.origin}\n${item.text}\n`);
+  const sourceFile = sourceFilesOf(program);
   const rewrittenHost = Object.create(host);
   rewrittenHost.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
     const rewritten = texts.get(resolve(fileName));
-    if (!rewritten) return program.getSourceFile(fileName) ?? host.getSourceFile(fileName, languageVersion, onError, shouldCreate);
+    if (!rewritten) return sourceFile(fileName) ?? host.getSourceFile(fileName, languageVersion, onError, shouldCreate);
     rewritten.sourceFile ??= ts.createSourceFile(fileName, rewritten.text, languageVersion, true, ts.ScriptKind.TS);
     setRewrittenOrigin(rewritten.sourceFile, rewritten);
     return rewritten.sourceFile;
   };
-  rewrittenHost.readFile = fileName => texts.get(resolve(fileName))?.text ?? program.getSourceFile(fileName)?.text ?? host.readFile(fileName);
-  rewrittenHost.fileExists = fileName => texts.has(resolve(fileName)) || Boolean(program.getSourceFile(fileName)) || host.fileExists(fileName);
+  rewrittenHost.readFile = fileName => texts.get(resolve(fileName))?.text ?? sourceFile(fileName)?.text ?? host.readFile(fileName);
+  rewrittenHost.fileExists = fileName => texts.has(resolve(fileName)) || Boolean(sourceFile(fileName)) || host.fileExists(fileName);
   serveAddedModules(rewrittenHost, host, texts, program);
   const options = { ...program.getCompilerOptions(), noUnusedLocals: false, noUnusedParameters: false };
   const rewritten = ts.createProgram({ rootNames: program.getRootFileNames(), options, host: rewrittenHost, oldProgram: program });

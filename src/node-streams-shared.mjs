@@ -90,6 +90,16 @@ export function shareRuntime({ entry, users, runtime, edits }) {
 // text of the program's.
 export const addedModule = path => parse(path.replaceAll('\\', '/'), '');
 
+// The source files of a program by name, as its `getSourceFile` finds them. A host made for a
+// rewritten program reads through this and not through the program it came from: that would keep
+// every earlier program, with all the types its checker made, for as long as the last one.
+export function sourceFilesOf(program) {
+  const canonical = ts.createGetCanonicalFileName(ts.sys.useCaseSensitiveFileNames);
+  const directory = program.getCurrentDirectory();
+  const files = new Map(program.getSourceFiles().map(file => [file.path, file]));
+  return fileName => files.get(ts.toPath(fileName, directory, canonical));
+}
+
 // Has a rebuilt program resolve imports of the modules rewrites added (`__tsr_...`), which no file
 // system has: the hosts under `rewritten` resolve modules against the files that exist.
 export function serveAddedModules(rewritten, host, texts, program) {
@@ -100,8 +110,9 @@ export function serveAddedModules(rewritten, host, texts, program) {
   if (!added.size) return;
   const inner = host.resolveModuleNameLiterals?.bind(host) ?? ((literals, containingFile, redirected, options) =>
     literals.map(literal => ts.resolveModuleName(literal.text, containingFile, options, host, undefined, redirected)));
-  const exists = rewritten.fileExists;
-  rewritten.fileExists = fileName => texts.has(resolve(fileName)) || (program ? exists(fileName) : host.fileExists(fileName));
+  // (The functions below do not name the program, which would keep it.)
+  const exists = program ? rewritten.fileExists : name => host.fileExists(name);
+  rewritten.fileExists = fileName => texts.has(resolve(fileName)) || exists(fileName);
   rewritten.resolveModuleNameLiterals = (literals, containingFile, ...rest) => {
     const found = inner(literals, containingFile, ...rest);
     return literals.map((literal, index) => added.has(basename(literal.text))

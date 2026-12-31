@@ -17,7 +17,7 @@ import { hasDateSubclasses, lowerDateSubclasses } from './date-subclasses.mjs';
 import { hasStreams, lowerStreams } from './streams.mjs';
 import { hasNodeUtil, lowerNodeUtil } from './node-util.mjs';
 import { hasNodeStreams, lowerNodeStreams } from './node-streams.mjs';
-import { serveAddedModules } from './node-streams-shared.mjs';
+import { serveAddedModules, sourceFilesOf } from './node-streams-shared.mjs';
 import { hasNodeModules, lowerNodeModules } from './node-modules-rewrite.mjs';
 import { lowerConstructorValues } from './constructor-values.mjs';
 import { setRewrittenOrigin } from './js-lane.mjs';
@@ -961,18 +961,19 @@ function rebuild(program, host, edits, evaluationExtras, originals) {
     if (list.length) texts.set(resolve(file.fileName), { ...applyEdits(file.text, list), source: file, origin: file.fileName });
   }
   if (process.env.TS_TO_RUST_DUMP_REWRITE) for (const item of texts.values()) process.stderr.write(`--- ${item.origin}\n${item.text}\n`);
+  const sourceFile = sourceFilesOf(program);
   const rewrittenHost = Object.create(host);
   rewrittenHost.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
     const rewritten = texts.get(resolve(fileName));
     // (An earlier rewrite may have changed the file: the program has it, not the disk.)
-    if (!rewritten) return program.getSourceFile(fileName) ?? host.getSourceFile(fileName, languageVersion, onError, shouldCreate);
+    if (!rewritten) return sourceFile(fileName) ?? host.getSourceFile(fileName, languageVersion, onError, shouldCreate);
     rewritten.sourceFile ??= ts.createSourceFile(fileName, rewritten.text, languageVersion, true, ts.ScriptKind.TS);
     setRewrittenOrigin(rewritten.sourceFile, rewritten);
     return rewritten.sourceFile;
   };
-  rewrittenHost.readFile = fileName => texts.get(resolve(fileName))?.text ?? program.getSourceFile(fileName)?.text ?? host.readFile(fileName);
+  rewrittenHost.readFile = fileName => texts.get(resolve(fileName))?.text ?? sourceFile(fileName)?.text ?? host.readFile(fileName);
   // A rewrite may add a module (src/node-streams-shared.mjs).
-  rewrittenHost.fileExists = fileName => texts.has(resolve(fileName)) || Boolean(program.getSourceFile(fileName)) || host.fileExists(fileName);
+  rewrittenHost.fileExists = fileName => texts.has(resolve(fileName)) || Boolean(sourceFile(fileName)) || host.fileExists(fileName);
   serveAddedModules(rewrittenHost, host, texts, program);
   const options = { ...program.getCompilerOptions(), noUnusedLocals: false, noUnusedParameters: false };
   const rewritten = ts.createProgram({ rootNames: program.getRootFileNames(), options, host: rewrittenHost, oldProgram: program });

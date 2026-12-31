@@ -12,6 +12,8 @@ release workflow uses it as the GitHub release notes.
   properties exist on only some objects; they listed all of them.
 - A program that needs a package it has no code of (`bare dependency requires ...`) is refused for it.
   A large one was written in every other way first, which could end the converter out of memory.
+- Converting a large program takes much less memory: each step that rewrites it kept the program before
+  it, with all its types, until the end. One that ran out of memory at 12 GB now stays under 5 GB.
 - In programs whose modules run in `init()`, a module that an `import()` loads may use constants of a
   module another `import()` loads too, where nothing in the program changes them. Functions it only makes
   as it loads (`new Map([['sha1', verifier('sha1')]])`) may use anything of such a module.

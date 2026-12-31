@@ -661,21 +661,28 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
       ? ` (lib.dom's node types name the ${XMLDOM} classes compiled from source, whose members the program must use as they are typed)` : '';
     throw new Error(diagnostics.map(diagnostic => formatDiagnostic(diagnostic) + note(diagnostic)).join('\n'));
   }
-  // Modules that only give the program types are kept as their declarations.
-  if (!units) {
-    const surfaces = typeOnlySurfaces(program, host, source, errorsOf, types.apart);
-    if (surfaces.program !== program) {
-      ({ program, host } = surfaces);
+  // (Nothing reads the program as its packages' declarations type it from here on.)
+  written = undefined;
+  // Goes on with the program a rewrite made, if it made one. No step names its program: every name
+  // would keep one, with all the types its checker made, until this function returns, and a large
+  // program has dozens of steps.
+  const follow = ({ program: next, host: nextHost, ...rest }) => {
+    const changed = next !== program;
+    if (changed) {
+      program = next;
+      host = nextHost;
       source = program.getSourceFile(input);
     }
+    return { ...rest, changed };
+  };
+  const rewrite = next => void (next && follow({ program: next, host }));
+  // Modules that only give the program types are kept as their declarations.
+  if (!units) {
+    const surfaces = follow(typeOnlySurfaces(program, host, source, errorsOf, types.apart));
     const given = [...allowPackages, ...compilePackages, ...interopPackages];
     types.skipped = surfaces.skipped;
     types.possible = Boolean(surfaces.skipped) || namesPackageTypes(program, source, given);
-    const shaped = types.apart ? rewritePackageTypes(program, source, host, errorsOf, given, surfaces.erased, fail) : undefined;
-    if (shaped) {
-      program = shaped;
-      source = program.getSourceFile(input);
-    }
+    rewrite(types.apart ? rewritePackageTypes(program, source, host, errorsOf, given, surfaces.erased, fail) : undefined);
   }
   if (isolatedExports) {
     ({ program, host } = isolateExports(program, source, host, fail));
@@ -683,195 +690,81 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
     const errors = errorsOf(program);
     if (errors.length) throw new Error(errors.map(formatDiagnostic).join('\n'));
   }
-  const linked = linkConstantImports(program, host, fail);
-  if (linked.program !== program) {
-    ({ program, host } = linked);
-    source = program.getSourceFile(input);
+  if (follow(linkConstantImports(program, host, fail)).changed) {
     const errors = errorsOf(program);
     if (errors.length) throw new Error(errors.map(formatDiagnostic).join('\n'));
   }
   // Names taken off `process` are written as its members (src/process-aliases.mjs).
-  const aliased = rewriteProcessAliases(program, source, host, errorsOf);
-  if (aliased) {
-    program = aliased;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteProcessAliases(program, source, host, errorsOf));
   // The global object read through a type of the program's (src/global-casts.mjs).
-  const globals = target === 'browser' ? undefined : rewriteGlobalCasts(program, source, host, errorsOf);
-  if (globals) {
-    program = globals;
-    source = program.getSourceFile(input);
-  }
+  rewrite(target === 'browser' ? undefined : rewriteGlobalCasts(program, source, host, errorsOf));
   // Timer handles kept as values of no known type (src/timer-objects.mjs).
-  const timed = rewriteTimerObjects(program, source, host, errorsOf);
-  if (timed) {
-    program = timed;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteTimerObjects(program, source, host, errorsOf));
   // Bytes of files are written as Buffers where Node.js shows one, and changes of `process.argv`
   // that another read of it would miss fail (src/host-copies.mjs).
-  const shown = rewriteHostCopies(program, source, host, errorsOf, fail);
-  if (shown) {
-    program = shown;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteHostCopies(program, source, host, errorsOf, fail));
   // Namespaces with values are written as module-level declarations (src/namespaces.mjs).
   // The names JavaScript gives classes and functions the rewrites declare under other names (a
   // namespace member, a mixin applied in a module-level const), by file and declared name.
   const classNames = new Map();
-  const unwrapped = rewriteNamespaces(program, source, host, errorsOf, fail, classNames);
-  if (unwrapped) {
-    program = unwrapped;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteNamespaces(program, source, host, errorsOf, fail, classNames));
   // `undefined as T` arguments, and results typed as less than the object they are (src/late-forms.mjs).
-  const asserted = rewriteAssertedForms(program, source, host, errorsOf);
-  if (asserted) {
-    program = asserted;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteAssertedForms(program, source, host, errorsOf));
   // Object literals with getters and setters are written as classes (src/literal-classes.mjs).
-  const literals = rewriteLiteralClasses(program, source, host, errorsOf);
-  if (literals) {
-    program = literals;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteLiteralClasses(program, source, host, errorsOf));
   // An interface with data members or generic methods passed class instances is their union
   // (src/interface-classes.mjs): before classes are given for its constructor types, and after
   // class expressions are declared.
-  const unified = rewriteInterfaceClasses(program, source, host, errorsOf);
-  if (unified) {
-    program = unified;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteInterfaceClasses(program, source, host, errorsOf));
   // Decorated classes, `accessor` fields and mixins are written another way first (see
   // src/class-rewrite.mjs); the rewritten program must check too.
-  const rewritten = rewriteClasses(program, source, host, fail, undefined, undefined, classNames);
-  if (rewritten) {
-    program = rewritten;
-    source = program.getSourceFile(input);
+  if (follow({ program: rewriteClasses(program, source, host, fail, undefined, undefined, classNames) ?? program, host }).changed) {
     const errors = errorsOf(program);
     if (errors.length) {
       throw new Error(errors.map(error => formatDiagnostic(error) + ' (in the class as the compiler rewrote it for its decorators or mixins)').join('\n'));
     }
   }
-  const implemented = rewriteInterfaceClasses(program, source, host, errorsOf);
-  if (implemented) {
-    program = implemented;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteInterfaceClasses(program, source, host, errorsOf));
   // Computed member names and access of classes are written with their names (src/computed-members.mjs).
-  const computed = rewriteComputedMembers(program, source, host, errorsOf);
-  if (computed) {
-    program = computed;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteComputedMembers(program, source, host, errorsOf));
   // `this` in static members of extended classes is the class each call names (src/static-this.mjs).
-  const statics = rewriteStaticThis(program, source, host, errorsOf);
-  if (statics) {
-    program = statics;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteStaticThis(program, source, host, errorsOf));
   // `var` declarations, destructuring assignments and loop heads assigning existing targets are
   // written as the forms the lowering takes (see src/binding-rewrite.mjs).
-  const bound = rewriteBindings(program, source, host, errorsOf, fail);
-  if (bound) {
-    program = bound;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteBindings(program, source, host, errorsOf, fail));
   // Compound writes of tuple elements, `let` patterns in loop heads and rest tuples spread
   // before a rest parameter (src/tuple-forms.mjs).
-  const tupleForms = rewriteTupleForms(program, source, host, errorsOf);
-  if (tupleForms) {
-    program = tupleForms;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteTupleForms(program, source, host, errorsOf));
   // `items![i] = value` whose assertion says nothing is `items[i] = value` (src/redundant-assertions.mjs).
-  const unasserted = rewriteRedundantAssertions(program, source, host, errorsOf);
-  if (unasserted) {
-    program = unasserted;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteRedundantAssertions(program, source, host, errorsOf));
   // `obj.m.call(obj, ...)` and `super.m.call(this, ...)` are the calls they make (src/method-applications.mjs).
-  const applied = rewriteMethodApplications(program, source, host, errorsOf);
-  if (applied) {
-    program = applied;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteMethodApplications(program, source, host, errorsOf));
   // Generic functions held in plain objects are named where the object's members are read
   // (src/generic-holders.mjs).
-  const held = rewriteGenericHolders(program, source, host, errorsOf, classNames);
-  if (held) {
-    program = held;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteGenericHolders(program, source, host, errorsOf, classNames));
   // Constants naming generic functions are written as the functions (src/generic-aliases.mjs).
-  const unaliased = rewriteGenericAliases(program, source, host, errorsOf);
-  if (unaliased) {
-    program = unaliased;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteGenericAliases(program, source, host, errorsOf));
   // Generic methods of interfaces are written per list of type arguments (src/generic-members.mjs).
-  const monomorphic = rewriteGenericMembers(program, source, host, errorsOf);
-  if (monomorphic) {
-    program = monomorphic;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteGenericMembers(program, source, host, errorsOf));
   // Defaults, patterns and promise lists over iterables (src/everyday-forms.mjs).
-  const everyday = rewriteEverydayForms(program, source, host, errorsOf);
-  if (everyday) {
-    program = everyday;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteEverydayForms(program, source, host, errorsOf));
   // Object destructuring of class instances is written as property reads (src/destructuring-forms.mjs).
-  const unpacked = rewriteDestructuring(program, source, host, errorsOf);
-  if (unpacked) {
-    program = unpacked;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteDestructuring(program, source, host, errorsOf));
   // Object literal methods using `this` become closures over their object (src/object-methods.mjs).
-  const receivers = rewriteObjectMethods(program, source, host, errorsOf);
-  if (receivers) {
-    program = receivers;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteObjectMethods(program, source, host, errorsOf));
   // Intl options held in a variable are written where they are passed (src/intl-options-inline.mjs).
-  const intlOptions = rewriteIntlOptions(program, source, host, errorsOf);
-  if (intlOptions) {
-    program = intlOptions;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteIntlOptions(program, source, host, errorsOf));
   // Calls that copy the properties of a literal that are not `undefined` (src/defined-copies.mjs).
-  const copies = rewriteDefinedCopies(program, source, host, errorsOf);
-  if (copies) {
-    program = copies;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteDefinedCopies(program, source, host, errorsOf));
   // Calls that copy plain data with everything in it (src/tree-copies.mjs).
-  const trees = rewriteTreeCopies(program, source, host, errorsOf);
-  if (trees) {
-    program = trees;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteTreeCopies(program, source, host, errorsOf));
   // Array literals whose elements are cast where they are read (src/cast-elements.mjs).
-  const casts = rewriteCastElements(program, source, host, errorsOf);
-  if (casts) {
-    program = casts;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteCastElements(program, source, host, errorsOf));
   // Names given to console methods (src/console-aliases.mjs).
-  const consoles = rewriteConsoleAliases(program, source, host, errorsOf);
-  if (consoles) {
-    program = consoles;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteConsoleAliases(program, source, host, errorsOf));
   // Methods passed as callbacks without their object, and the `name` and `length` of declared
   // functions, are written as the forms the lowering takes (see src/method-values.mjs).
-  const methods = rewriteMethodValues(program, source, host, errorsOf, fail, classNames);
-  if (methods) {
-    program = methods;
-    source = program.getSourceFile(input);
-  }
+  rewrite(rewriteMethodValues(program, source, host, errorsOf, fail, classNames));
 
   // Whether the program has an element write not shown to land inside its array or at its end.
   let unproven = false;
