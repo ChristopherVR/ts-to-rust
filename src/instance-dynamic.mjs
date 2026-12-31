@@ -300,6 +300,11 @@ export function createDynamicHosts(ctx) {
         ctx.boxedRecord(shape.id);
         for (const field of ctx.recordFields(type)) {
           const property = checker.getPropertyOfType(tsType, field.name);
+          // (Refused here, the program is lowered again with these objects kept dynamic.)
+          const held = ctx.nullishOf(field.type) ?? ctx.definedOf(field.type) ?? field.type;
+          if (ctx.sharedCollectionOf(held) && !kindOf(held)) {
+            fail(host.node, `a ${type} value cannot become a dynamically typed value: its property ${field.name} is an array or dictionary the program shares`);
+          }
           register(field.type, property && checker.getTypeOfSymbolAtLocation(property, host.node), host.node,
             { share: false });
         }

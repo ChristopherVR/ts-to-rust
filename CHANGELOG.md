@@ -1427,6 +1427,8 @@ Host APIs:
   program changes it.
 - Fixed: `Object.keys`, `in`, spreads and rests of an object still had a property that was deleted through
   another type of the object, where its own type requires the property (`p: number | undefined`).
+- Objects made as `Record<string, unknown>` and given a type with arrays (`out as unknown as Config`) keep
+  those arrays shared, also where the program changes them later.
 
 ## 0.1.0
 

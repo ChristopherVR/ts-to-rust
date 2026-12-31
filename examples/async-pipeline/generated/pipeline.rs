@@ -3747,6 +3747,20 @@ pub mod __tsr_async {
             }
         }
 
+        /// Whether the function that gave this promise returned a value, not a promise.
+        pub fn is_direct(&self) -> bool {
+            match self.source() {
+                Some(source) => source.direct().is_some(),
+                None => lock(&self.0).direct,
+            }
+        }
+
+        /// The value it returned, where `is_direct` holds.
+        pub fn returned_value(&self) -> T {
+            self.direct_value()
+                .unwrap_or_else(|| unreachable!("the function returned a promise"))
+        }
+
         /// `promise` seen as a promise of a wider type (`Promise<number>` where a
         /// `Promise<number | undefined>` is expected): the same promise, so it settles and
         /// runs reactions as `promise` does and equals it, each reaction seeing the value

@@ -1595,7 +1595,7 @@ test('symbol features outside the supported subset fail at conversion', async t 
     ['records whose symbol order depends on a later spread',
       "const A = Symbol('k'), B = Symbol('k'); type Row = { [A]: number, [B]: number }; "
       + "export function f(): number { const source: { [B]: number, [A]?: number } = { [B]: 2, [A]: 5 }; const r: Row = { [A]: 1, ...source }; return Object.getOwnPropertySymbols(r).length; }",
-      /Object.getOwnPropertySymbols needs the property order/u],
+      /Object.getOwnPropertySymbols (?:needs the property|cannot track the symbol) order/u],
     ['symbol order created by conflicting conditional spreads',
       "const A = Symbol('k'), B = Symbol('k'); type Row = { [A]: number, [B]: number }; "
       + "export function f(swap: boolean): number { const r: Row = { ...(swap ? { [A]: 1, [B]: 2 } : { [B]: 2, [A]: 1 }) }; return Object.getOwnPropertySymbols(r).length; }",

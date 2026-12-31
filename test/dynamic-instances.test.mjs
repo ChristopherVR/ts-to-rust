@@ -184,3 +184,15 @@ export function compared(): string {
     deepEqual({}, {}), deepEqual({ a: {} }, { a: [] })].join();
 }
 `, ['compared']));
+
+test('an object made as a dictionary of anything shares its arrays under the type it is given', t => compareStrings(t, `
+interface Config { tags: string[]; name: string; next?: Config }
+function make(n: number): Config { const out: Record<string, unknown> = { name: 'x' + n }; out['tags'] = ['a', 'b']; return out as unknown as Config; }
+export function run(): string { const c = make(1); const t = c.tags; t.push('z'); return String(c.tags.length); }
+`, ['run']));
+
+test('such an object is spread, and changed afterwards', t => compareStrings(t, `
+interface Config { tags: string[]; name: string; next?: Config }
+function make(n: number): Config { const out: Record<string, unknown> = { name: 'x' + n }; out['tags'] = ['a', 'b']; return out as unknown as Config; }
+export function run(): string { const c = make(1); const d: Config = { ...c, name: 'd' }; c.tags.push('z'); return JSON.stringify(d); }
+`, ['run']));

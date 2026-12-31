@@ -42353,7 +42353,7 @@ pub mod __tsr_dyn {
                 Self::Object(object) if read(object).bare => return Err(not_function(callee)),
                 // Object.prototype.toString, whatever own `valueOf` the object has.
                 Self::Object(_) => units("[object Object]"),
-                _ => self.to_text()?,
+                _ => self.string()?,
             })
         }
 
@@ -42956,6 +42956,12 @@ pub mod __tsr_dyn {
             Ok(out)
         }
 
+        /// `String(value)` and `value.toString()`: a symbol gives its description, where every other
+        /// conversion of one throws.
+        pub fn string(&self) -> Result<Vec<u16>, Thrown> {
+            if self.type_of() == "symbol" { Ok(self.primitive_text()) } else { self.to_text() }
+        }
+
         /// The text of the primitive a plain object converts to (OrdinaryToPrimitive): its
         /// inherited `toString` gives `[object Object]` and its inherited `valueOf` the object
         /// itself; an own data property of either name is not callable and is passed over, so
@@ -43010,6 +43016,7 @@ pub mod __tsr_dyn {
                     out.extend(units(&::std::format!("function {}() {{ [native code] }}", BUILTINS[*row as usize].3)));
                 }
                 Self::Host(object) => out.extend(object.text()),
+                Self::Reason(_) if self.type_of() == "symbol" => return Err(type_error(units("Cannot convert a Symbol value to a string"))),
                 _ => out.extend(self.primitive_text()),
             }
             Ok(())
@@ -46011,6 +46018,20 @@ pub mod __tsr_async {
                 State::Fulfilled(value) if inner.direct => Some(value.clone()),
                 _ => None,
             }
+        }
+
+        /// Whether the function that gave this promise returned a value, not a promise.
+        pub fn is_direct(&self) -> bool {
+            match self.source() {
+                Some(source) => source.direct().is_some(),
+                None => lock(&self.0).direct,
+            }
+        }
+
+        /// The value it returned, where `is_direct` holds.
+        pub fn returned_value(&self) -> T {
+            self.direct_value()
+                .unwrap_or_else(|| unreachable!("the function returned a promise"))
         }
 
         /// `promise` seen as a promise of a wider type (`Promise<number>` where a
