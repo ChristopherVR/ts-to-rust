@@ -1054,8 +1054,6 @@ test('shared Maps, Sets and arrays a loop or callback changes are read live', as
 
 test('callback methods that cannot read a changing shared array live fail closed', async t => {
   await rejects(t, [
-    ['map', 'export function f(): string { const a = [1, 2]; const b = a; return a.map((x) => { b.pop(); return x; }).join(); }',
-      /map of a shared array its callback may change cannot read it live/u],
     ['find', 'export function f(): string { const a = [1, 2]; const b = a; return String(a.find((x) => { b.pop(); return x > 5; })); }',
       /find of a shared array its callback may change cannot read it live/u],
   ]);

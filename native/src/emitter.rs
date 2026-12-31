@@ -4362,7 +4362,10 @@ impl<'m> Emitter<'m> {
                     }),
                 )
             }
-            CallbackOp::Map | CallbackOp::FromIterator => {
+            CallbackOp::MapDense if !live => {
+                return invalid("a dense live map reads the array of a shared handle");
+            }
+            CallbackOp::Map | CallbackOp::MapDense | CallbackOp::FromIterator => {
                 let Some(array) = Scalar::array(result) else {
                     return invalid("map callback result cannot be stored in an array");
                 };
@@ -6363,6 +6366,10 @@ impl<'m> Emitter<'m> {
             } else if op == Some(CallbackOp::Map) {
                 format!(
                     "let ::core::option::Option::Some({slot}) = {live}.with(|o| o.ref_{field}().get({position}).cloned()) else {{ __tsr_out_{label}.push(::core::option::Option::None); continue; }};"
+                )
+            } else if op == Some(CallbackOp::MapDense) {
+                format!(
+                    "let ::core::option::Option::Some({slot}) = {live}.with(|o| o.ref_{field}().get({position}).cloned()) else {{ ::core::panic!(\"the callback of map removed elements of the array it reads: JavaScript would leave holes in the result, which this program cannot hold\"); }};"
                 )
             } else {
                 format!(

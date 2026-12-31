@@ -807,6 +807,9 @@ pub(crate) enum UnionOp {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CallbackOp {
     Map,
+    /// `map` of a shared array its callback may change (`live`), whose result holds no holes: it
+    /// stops the program where the callback made the array shorter than the index it is at.
+    MapDense,
     FromIterator,
     DynMap,
     Filter,

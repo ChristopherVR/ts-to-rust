@@ -1,0 +1,86 @@
+// map over a shared array its callback changes, where the result cannot hold holes.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { compareStrings } from './support/compare.mjs';
+import { dependencies, runRust, workspace } from './support/host.mjs';
+
+test('elements added and replaced by a function parameter, returned at once', t => compareStrings(t, `
+class Box { items: string[] = ['a', 'b', 'c']; }
+interface P { id: string; n?: number }
+function each(box: Box, f: (s: string, i: number) => string): string[] { return box.items.map(f); }
+const wrap = (box: Box, f: (s: string) => string | undefined): (string | undefined)[] => { const made = box.items.map(s => f(s)); return made; };
+function twice(list: P[], f: (p: P) => P): { list: P[]; n: number } { return { list: list.map(p => f(f(p))), n: list.length }; }
+export function main(): string {
+  const b = new Box(); const alias = b.items; const out: string[] = [];
+  out.push(each(b, (s, i) => { if (i === 0) { alias.push('late'); alias[1] = 'B'; } return s + i + alias.length; }).join());
+  out.push(wrap(b, s => { alias.pop(); alias.push('p' + alias.length); return s === 'b' ? undefined : s; }).map(String).join());
+  const all: { ps: P[] } = { ps: [{ id: 'x' }, { id: 'y', n: 1 }] }; const ps = all.ps;
+  const made = twice(all.ps, p => { if (all.ps.length < 5) all.ps.push(p); p.id += '!'; return p; });
+  out.push(JSON.stringify(made), JSON.stringify(ps), String(made.list[0] === ps[0]), String(made.list.length));
+  out.push(each(b, s => s).length + alias.join());
+  return out.join('\\n');
+}
+`, ['main']));
+
+test('a function passed by name to map and filter that changes the array', t => compareStrings(t, `
+class Bag { list: number[] = [3, 1, 2]; twice = (n: number): number => { this.list.push(n); return n * 2; }; grow(): number[] { return this.list.map(this.twice); } }
+const store: { list: string[] } = { list: ['a', 'b'] };
+function change(s: string): string { store.list[1] = 'z'; return s + '1'; }
+const odd = (s: string): boolean => { store.list.push(s); return s !== 'z'; };
+export function main(): string {
+  const bag = new Bag(); const same = bag.list;
+  const first = bag.grow();
+  const got = store.list.map(s => change(s)); const held = store.list; const kept = store.list.filter(odd);
+  return [first.join(), same.join(), got.join(), held.join(), kept.join()].join('|');
+}
+`, ['main']));
+
+test('results stored in objects, looked up by identity', t => compareStrings(t, `
+type Node = { kind: 'a'; id: string; kids: Node[] } | { kind: 'b'; n: number; kids: Node[] };
+interface Cell { items: Node[]; source?: Node[] }
+const change = (nodes: Node[], f: (n: Node) => Node): Node[] => {
+  const cells: Cell[] = [{ items: nodes, source: [...nodes] }];
+  const made = cells.map(cell => { const items = cell.items.map(f); if (!cell.source) return { ...cell, items };
+    const byId = new Map(cell.items.map((item, i) => [item.kind === 'a' ? item.id : '', items[i]!])); const source = cell.source.map(n => n.kind === 'a' ? (byId.get(n.id) ?? n) : [n].map(f)[0]!); return { ...cell, items, source }; });
+  return made.flatMap(c => [...c.items, ...(c.source ?? [])]);
+};
+export function main(): string {
+  const root: Node = { kind: 'a', id: 'r', kids: [] }; const list: Node[] = [root, { kind: 'b', n: 1, kids: [root] }];
+  let c = 0; const out = change(list, n => { if (c++ < 1) list[1] = { kind: 'b', n: 9, kids: [] }; n.kids.push(root); return n.kind === 'a' ? { ...n, id: n.id + '!' } : n; });
+  return out.map(n => (n.kind === 'a' ? n.id : 'b' + n.n) + n.kids.length).join() + list.length + (out[1] === list[1]);
+}
+`, ['main']));
+
+test('blocks of nested cells mapped with a function parameter', t => compareStrings(t, `
+interface Run { text: string; mark?: string }
+interface Para { type: 'p'; id: string; runs: Run[] }
+interface Cell { paragraphs: Para[]; source?: Block[] }
+interface Tab { type: 't'; rows: Cell[][] }
+type Block = Para | Tab;
+function mapP(blocks: Block[], map: (p: Para) => Para): Block[] {
+  return blocks.map(block => block.type === 'p' ? map(block) : { ...block, rows: block.rows.map(row => row.map(cell => ({ ...cell, paragraphs: cell.paragraphs.map(map), ...(cell.source ? { source: mapP(cell.source, map) } : {}) }))) });
+}
+function eachRun(blocks: Block[], visit: (run: Run) => void): void { mapP(blocks, p => { p.runs.forEach(visit); return p; }); }
+export function main(): string {
+  const p: Para = { type: 'p', id: 'a', runs: [{ text: 'x' }] };
+  const blocks: Block[] = [p, { type: 't', rows: [[{ paragraphs: [p, { type: 'p', id: 'b', runs: [] }], source: [p] }]] }];
+  let n = 0; eachRun(blocks, r => { n++; r.mark = 'm' + n; });
+  const copy = mapP(structuredClone(blocks), q => { n++; return { ...q, id: q.id + '2' }; });
+  const same = mapP(blocks, q => q);
+  return n + JSON.stringify(copy) + JSON.stringify(blocks) + (same[0] === blocks[0]);
+}
+`, ['main']));
+
+test('a callback that removes elements map has yet to reach stops the program', t => {
+  const space = workspace(t);
+  space.write('entry.ts', `
+class Box { items: string[] = ['a', 'b', 'c']; }
+function each(box: Box, f: (s: string) => string): string[] { return box.items.map(f); }
+export function main(): string { const b = new Box(); const alias = b.items; return each(b, s => { alias.pop(); return s; }).join() + alias.join(); }
+`);
+  const { status, stderr } = space.compile();
+  assert.equal(status, 0, stderr);
+  const stopped = runRust(space.read('generated.rs'), dependencies(space), ['main']);
+  assert.notEqual(stopped.status, 0, stopped.stdout);
+  assert.match(stopped.stderr, /the callback of map removed elements of the array it reads/u);
+});

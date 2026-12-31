@@ -139,7 +139,19 @@ export function createHoles(ctx) {
     return info;
   }
 
+  // (The result of a live `map` that is used where holes cannot be held stays an array without
+  // them: `map` then stops the program where it would leave one, see mapdense.)
   function analyze(decl) {
+    const found = {};
+    try {
+      return analyzed(decl, found);
+    } catch (error) {
+      if (found.reason !== LIVE_MAP) throw error;
+      return undefined;
+    }
+  }
+
+  function analyzed(decl, found) {
     if (!ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || !decl.initializer) return undefined;
     const list = decl.parent;
     if (!ts.isVariableDeclarationList(list) || !(list.flags & ts.NodeFlags.BlockScoped) || list.flags & ts.NodeFlags.Using) return undefined;
@@ -208,6 +220,10 @@ export function createHoles(ctx) {
       }
     }
     if (!reason) return undefined;
+    found.reason = reason;
+    if (reason === LIVE_MAP && (function stored(node) {
+      return ts.isShorthandPropertyAssignment(node) && checker.getShorthandAssignmentValueSymbol(node) === symbol || ts.forEachChild(node, stored);
+    })(owner.body)) return undefined;
     const element = elementOf(ctx.unshared(ctx.valueType(declaredType)));
     // `None` is a hole: the elements must not be stored `undefined`. TypeScript gives a
     // literal with holes the type `(T | undefined)[]`; that is exact while the program never

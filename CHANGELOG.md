@@ -24,6 +24,11 @@ release workflow uses it as the GitHub release notes.
 - `{ size: 1, ...options }` has a known property order where `options` may have `size` too.
 - A project that imports its own package by name compiles the source a tsconfig `paths` alias gives,
   where the package's `exports` name the JavaScript its build makes.
+- `items.map(change)` over a shared array compiles in any place when the callback may change the array.
+  A callback that removes elements `map` has yet to reach stops the program where JavaScript would
+  leave holes in a result that cannot hold them.
+- Fixed a callback passed by name to a built-in method (`items.map(change)`, `items.filter(this.keep)`)
+  that changes the shared array it runs over: the method read the elements as they were before.
 - `Object.values` and `Object.entries` of an object of an interface give values of the declared property
   types, also where TypeScript types them `any` (`Object.values(slots ?? {}).flatMap(...)`).
 - `--compile-package` and `--allow-package` find packages hoisted to the root of the npm, Yarn, bun or

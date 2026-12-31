@@ -9345,20 +9345,22 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       const method = !target && elementOf(info.items.type) && ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node
         && ['map', 'find', 'findIndex', 'findLast', 'findLastIndex'].includes(node.parent.name.text) ? node.parent.name.text : undefined;
       if (method) {
-        // `map` leaves holes for elements removed meanwhile: its result must be a local that
-        // can hold them (src/holes.mjs). The find family passes `undefined` for them: its
+        // `map` leaves holes for elements removed meanwhile, which a local can hold (src/holes.mjs). The find family passes `undefined` for them: its
         // callback's element parameter must accept it.
         const call = node.parent.parent;
         const callback = ts.isCallExpression(call) && call.expression === node.parent && call.arguments.length === 1 && stripParens(call.arguments[0]);
         const element = callback && (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) && callback.parameters[0];
-        const allowed = method === 'map' ? holes.liveMap(call)
+        // (Any other place takes the result without holes: the program stops where there would be one.)
+        const dense = method === 'map' && ts.isCallExpression(call) && call.expression === node.parent && !holes.liveMap(call);
+        if (dense) denseMaps.add(call);
+        else denseMaps.delete(call);
+        const allowed = method === 'map' ? dense || holes.liveMap(call)
           : callback && (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) && !elementOf(info.items.type).startsWith('optional')
             && (!element || ts.isIdentifier(element.name) && checker.getTypeAtLocation(element.name).isUnion()
               && checker.getTypeAtLocation(element.name).types.some(part => part.flags & ts.TypeFlags.Undefined));
         if (!allowed) {
           fail(node, `${method} of a shared array its callback may change cannot read it live: JavaScript would `
-            + (method === 'map' ? 'leave holes in the result for elements removed meanwhile (bind the result to a local const to keep them)'
-              : 'pass undefined for elements removed meanwhile (type the element parameter `T | undefined` to accept it)')
+            + 'pass undefined for elements removed meanwhile (type the element parameter `T | undefined` to accept it)'
             + '; copy the array first (`[...items]`) or change it after the call');
         }
         liveLoops.set(call, value);
@@ -9372,6 +9374,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     return consumeShared(value, info);
   }
 
+  // Calls of `map` whose result holds no holes (see readShared).
+  const denseMaps = new WeakSet();
   // Whether a loop call's callback takes the collection it iterates: the handle, which it
   // may change, so the collection is read live.
   function takesCollection(call) {
@@ -10639,14 +10643,14 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       if (spreadUnion) return spreadUnion;
       if (forced?.type) type = forced.type;
       if (!recordOf(type)) type = literalMember(node, contextual) ?? valueType(checker.getTypeAtLocation(node));
-      const fields = recordFields(type);
-      if (!fields && node.properties.some(property => property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
-          && property.name.text === 'then')) {
       if (!recordOf(type)) {
         // (A literal nothing gives a type, of the properties of a member: an object of it.)
         const part = unionPart(checker.getTypeAtLocation(node));
         if (part?.root.unionRoot && classType(part.root) === type) type = `record<${part.name}>`;
       }
+      const fields = recordFields(type);
+      if (!fields && node.properties.some(property => property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
+          && property.name.text === 'then')) {
         // A thenable literal with a key the compiler cannot name: the key could be then itself.
         const unnamed = node.properties.find(property => property.name && ts.isComputedPropertyName(property.name)
           && !checker.getTypeAtLocation(property.name.expression).isStringLiteral());
@@ -13284,9 +13288,6 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const sparse = fields.some(optional);
     let type = paired ? arrayOf(tupleFromFields([{ name: '_0', type: 'symbol' }, { name: '_1', type: DYN }]))
       : keysOnly ? arrayOf(symbols ? 'symbol' : 'text') : valueType(checker.getTypeAtLocation(node));
-    // A direct literal with a symbol key can select the fallback any[] overload.
-    // Recover the concrete element type from its visible fields.
-    if (!elementOf(type)) {
     // (`Object.values(slots) as Slot[]`, which TypeScript gives `any[]`; see `listedProperties` of
     // src/everyday-forms.mjs.)
     if (!elementOf(type) && ts.isAsExpression(node.parent)) {
@@ -13302,6 +13303,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       };
       if (listed && (mayBeUndefined(listed) || fields.every(field => field.type === listed || !mayBeUndefined(field.type) || !holdsUndefined(field)))) type = claimed;
     }
+    // A direct literal with a symbol key can select the fallback any[] overload.
+    // Recover the concrete element type from its visible fields.
+    if (!elementOf(type)) {
       const types = [...new Set(fields.map(field => field.type))];
       const fieldType = types.length > 1 ? unionType(types) : types[0] ?? 'text';
       if (types.length > 1 && !unionOf(fieldType)) held.needing([input.type, ...types], () => fail(node, operation + ' needs a supported union of field types'));
@@ -14191,21 +14195,18 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   // The shape (`shapeOf`: `jsonShape` or `inspectShape`) of a value of a union of object types held
   // as objects: that of the member its class stands for.
   function objectVariants(type, irType, node, shapeOf) {
-    const root = unionRoots.find(root => classType(root) === irType);
-    if (root && viewed(type)) return variantShapes(root, heldMembers(type).map(({ part }) => part), node, shapeOf);
-    const only = root && unionPart(type);
     if (ownShape === irType) {
       ownShape = undefined;
       return undefined;
     }
     // (A type made before its record was a member of the union names the record.)
     irType = rooted(irType);
+    const root = unionRoots.find(root => classType(root) === irType);
+    if (root && viewed(type)) return variantShapes(root, heldMembers(type).map(({ part }) => part), node, shapeOf);
+    const only = root && unionPart(type);
     if (only && only.root === root && sharedRecords.has(only.name)) return memberShape(type, only, node, shapeOf);
     return root && type.isUnion() ? variantShapes(root, viewedMembers.size && heldUnion(type) ? heldMembers(type).map(({ part }) => part) : type.types, node, shapeOf) : undefined;
   }
-  function variantShapes(root, types, node, shapeOf) {
-    const type = types[0];
-    const parts = types.map(part => [unionPart(part), part]);
   // The shape of the objects of the member `info`, and not of the ones taken for it.
   let ownShape;
   function memberShape(type, info, node, shapeOf) {
@@ -14216,6 +14217,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       ownShape = undefined;
     }
   }
+  function variantShapes(root, types, node, shapeOf) {
+    const type = types[0];
+    const parts = types.map(part => [unionPart(part), part]);
     if (!parts.length || !parts.every(([info]) => info?.root === root && sharedRecords.has(info.name))) return undefined;
     const members = [];
     for (const [info, part] of parts) {
@@ -16660,6 +16664,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       if (writeGuard) iterating.delete(receiverSymbol);
     }
     const live = liveLoops.get(node);
+    let filtered;
     if (live) {
       // A shared array the callback may change: the length is read once and each element when
       // its turn comes, skipping indices past the current end, as JavaScript's methods do.
@@ -16670,12 +16675,15 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       ir.op = op;
       if (reduce) ir.initial = coerce(owned(expression(node.arguments[1], locals), node.arguments[1]), result, node.arguments[1]);
       // A live map leaves holes for the indices the array no longer has.
+      if (denseMaps.has(node)) return { type: arrayOf(result), ir: { ...ir, op: 'mapdense' } };
       if (op === 'map') return { type: arrayOf(optionalOf(result)), ir };
       if (op === 'find' || op === 'findlast') return { type: optionalOf(element), ir };
-      return { type: callType, ir };
+      if (op !== 'filter') return { type: callType, ir };
+      // (What the elements a filter keeps are read as is the same for a copy.)
+      filtered = ir;
     }
     if (op === 'foreach') return { type: 'void', ir: { kind: 'foreach', input: input.ir, callback } };
-    const ir = { kind: 'arraycallback', op, input: input.ir, callback };
+    const ir = filtered ?? { kind: 'arraycallback', op, input: input.ir, callback };
     // A dynamic result can retain missing slots separately from explicit undefined.
     if (dynamicMap) {
       return { type: DYN, ir: { ...ir, op: 'dynmap' } };
@@ -34539,6 +34547,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   // call of an unknown function value) and the functions, methods, accessors and class
   // constructions it calls.
   // `done`: a subtree that has run before the point the effects are asked about.
+  const LATER_CALLS = new Set(['then', 'catch', 'finally', 'setTimeout', 'setInterval', 'queueMicrotask']);
   function scanEffects(root, into, done) {
     // A callback that runs as a later job (`p.then(cb)`, `setTimeout(cb)`) runs after `root`
     // unless `root` awaits or yields in between.
@@ -34554,7 +34563,76 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       const callee = stripParens(node.parent.expression);
       const name = ts.isPropertyAccessExpression(callee) ? callee.name : ts.isIdentifier(callee) ? callee : undefined;
       return Boolean(name) && isLibrary(checker.getSymbolAtLocation(name))
-        && ['then', 'catch', 'finally', 'setTimeout', 'setInterval', 'queueMicrotask'].includes(name.text);
+        && LATER_CALLS.has(name.text);
+    };
+    // What calling the function `callee` names changes.
+    const runs = (callee, known) => {
+      const fn = funcs.get(targetSymbol(callee));
+      if (fn) {
+        if (!readsGaps(fn.declaration)) into.callees.add(fn.declaration);
+        known = true;
+      }
+      // A local `const f = (...) => ...` (or conditional over known functions) changes what its body changes.
+      const local = !known && ts.isIdentifier(callee) && checker.getSymbolAtLocation(callee)?.valueDeclaration;
+      if (local && ts.isVariableDeclaration(local) && local.initializer && ts.isVariableDeclarationList(local.parent)
+          && local.parent.flags & ts.NodeFlags.Const) {
+        const found = [];
+        const collectLocalCallees = expr => {
+          const body = stripParens(expr);
+          if (ts.isArrowFunction(body) || ts.isFunctionExpression(body)) { found.push(body); return true; }
+          if (ts.isConditionalExpression(body)) return collectLocalCallees(body.whenTrue) && collectLocalCallees(body.whenFalse);
+          if (ts.isIdentifier(body) && funcs.get(targetSymbol(body))) { found.push(funcs.get(targetSymbol(body)).declaration); return true; }
+          return false;
+        };
+        if (collectLocalCallees(local.initializer)) {
+          found.forEach(c => into.callees.add(c));
+          known = true;
+        }
+      }
+      // A parameter of a non-exported module function: its effects are the union of
+      // the callback arguments passed at every call site of that function.
+      if (!known && local && ts.isParameter(local) && ts.isFunctionDeclaration(local.parent) && local.parent.name) {
+        const ownerSym = canonical(checker.getSymbolAtLocation(local.parent.name));
+        const ownerFn = ownerSym && funcs.get(ownerSym);
+        if (ownerFn && !ownerFn.exported) {
+          const paramIndex = local.parent.parameters.indexOf(local);
+          let allKnown = true;
+          const argCallees = [];
+          for (const mod of modules.keys()) {
+            (function findCalls(n) {
+              if (!allKnown) return;
+              if (ts.isIdentifier(n) && n !== local.parent.name && targetSymbol(n) === ownerSym) {
+                if (ts.isCallExpression(n.parent) && n.parent.expression === n && !n.parent.arguments.some(ts.isSpreadElement)) {
+                  const arg = n.parent.arguments[paramIndex] && stripParens(n.parent.arguments[paramIndex]);
+                  if (arg && (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg))) argCallees.push(arg);
+                  else if (arg && ts.isIdentifier(arg) && funcs.get(targetSymbol(arg))) argCallees.push(funcs.get(targetSymbol(arg)).declaration);
+                  else allKnown = false;
+                } else allKnown = false;
+              }
+              ts.forEachChild(n, findCalls);
+            })(mod);
+          }
+          if (allKnown) {
+            argCallees.forEach(c => into.callees.add(c));
+            known = true;
+          }
+        }
+      }
+      if (!known) {
+        const symbol = ts.isIdentifier(callee) ? checker.getSymbolAtLocation(callee)
+          : ts.isPropertyAccessExpression(callee) ? checker.getSymbolAtLocation(callee.name) : undefined;
+        const type = safeValueType(typeAt(callee));
+        if (!isLibrary(symbol) && fnOf(definedOf(type) ?? type ?? '')) into.direct.add(ALL_FIELDS);
+      }
+    };
+    // What the functions among the arguments of a built-in function change; one written there is scanned in its place.
+    const handed = args => {
+      for (const arg of args) {
+        const value = stripAssertions(arg);
+        if (ts.isArrowFunction(value) || ts.isFunctionExpression(value) || !typeAt(value).getCallSignatures().length) continue;
+        if (ts.isConditionalExpression(value)) handed([value.whenTrue, value.whenFalse]);
+        else runs(value, false);
+      }
     };
     (function scan(node) {
       if (node === done || laterJob(node)) return;
@@ -34585,65 +34663,13 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
             known = true;
           }
         }
-        const fn = funcs.get(targetSymbol(callee));
-        if (fn) {
-          if (!readsGaps(fn.declaration)) into.callees.add(fn.declaration);
-          known = true;
-        }
-        // A local `const f = (...) => ...` (or conditional over known functions) changes what its body changes.
-        const local = !known && ts.isIdentifier(callee) && checker.getSymbolAtLocation(callee)?.valueDeclaration;
-        if (local && ts.isVariableDeclaration(local) && local.initializer && ts.isVariableDeclarationList(local.parent)
-            && local.parent.flags & ts.NodeFlags.Const) {
-          const found = [];
-          const collectLocalCallees = expr => {
-            const body = stripParens(expr);
-            if (ts.isArrowFunction(body) || ts.isFunctionExpression(body)) { found.push(body); return true; }
-            if (ts.isConditionalExpression(body)) return collectLocalCallees(body.whenTrue) && collectLocalCallees(body.whenFalse);
-            if (ts.isIdentifier(body) && funcs.get(targetSymbol(body))) { found.push(funcs.get(targetSymbol(body)).declaration); return true; }
-            return false;
-          };
-          if (collectLocalCallees(local.initializer)) {
-            found.forEach(c => into.callees.add(c));
-            known = true;
-          }
-        }
-        // A parameter of a non-exported module function: its effects are the union of
-        // the callback arguments passed at every call site of that function.
-        if (!known && local && ts.isParameter(local) && ts.isFunctionDeclaration(local.parent) && local.parent.name) {
-          const ownerSym = canonical(checker.getSymbolAtLocation(local.parent.name));
-          const ownerFn = ownerSym && funcs.get(ownerSym);
-          if (ownerFn && !ownerFn.exported) {
-            const paramIndex = local.parent.parameters.indexOf(local);
-            let allKnown = true;
-            const argCallees = [];
-            for (const mod of modules.keys()) {
-              (function findCalls(n) {
-                if (!allKnown) return;
-                if (ts.isIdentifier(n) && n !== local.parent.name && targetSymbol(n) === ownerSym) {
-                  if (ts.isCallExpression(n.parent) && n.parent.expression === n && !n.parent.arguments.some(ts.isSpreadElement)) {
-                    const arg = n.parent.arguments[paramIndex] && stripParens(n.parent.arguments[paramIndex]);
-                    if (arg && (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg))) argCallees.push(arg);
-                    else if (arg && ts.isIdentifier(arg) && funcs.get(targetSymbol(arg))) argCallees.push(funcs.get(targetSymbol(arg)).declaration);
-                    else allKnown = false;
-                  } else allKnown = false;
-                }
-                ts.forEachChild(n, findCalls);
-              })(mod);
-            }
-            if (allKnown) {
-              argCallees.forEach(c => into.callees.add(c));
-              known = true;
-            }
-          }
-        }
-        if (!known) {
-          const symbol = ts.isIdentifier(callee) ? checker.getSymbolAtLocation(callee)
-            : ts.isPropertyAccessExpression(callee) ? checker.getSymbolAtLocation(callee.name) : undefined;
-          const type = valueType(typeAt(callee));
-          if (!isLibrary(symbol) && fnOf(definedOf(type) ?? type ?? '')) into.direct.add(ALL_FIELDS);
-        }
+        runs(callee, known);
+        // A function handed to a built-in one by name (`items.map(change)`) may run in it.
+        const name = ts.isPropertyAccessExpression(callee) ? callee.name : callee;
+        if (ts.isIdentifier(name) && isLibrary(checker.getSymbolAtLocation(name)) && !(!suspends && LATER_CALLS.has(name.text))) handed(node.arguments);
       }
       if (ts.isNewExpression(node)) {
+        if (ts.isIdentifier(node.expression) && isLibrary(checker.getSymbolAtLocation(node.expression))) handed(node.arguments ?? []);
         const info = (ts.isIdentifier(node.expression) || ts.isPropertyAccessExpression(node.expression))
           && classBySymbol.get(targetSymbol(node.expression));
         if (info) into.callees.add(info);
@@ -36695,12 +36721,12 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   // An assignment through any alias can turn a missing field into an
   // explicitly undefined property. The synthetic class tracks each write.
   for (const [name, info] of sharedRecords) {
+    // (A property only some objects have, which no type gives `undefined`, is there or missing.)
+    const never = new Set(recordFields(`record<${name}>`).filter(field => field.hidden && !mayHoldUndefined(field)).map(field => field.name));
     for (const field of info.members.values()) {
       if (mayBeUndefined(field.type)) notePresence(name + '.' + field.key, { facts: never.has(field.key) ? ['missing'] : ['missing', 'undefined'], edges: [] });
     }
   }
-    // (A property only some objects have, which no type gives `undefined`, is there or missing.)
-    const never = new Set(recordFields(`record<${name}>`).filter(field => field.hidden && !mayHoldUndefined(field)).map(field => field.name));
   for (const record of boundaryRecords) {
     for (const field of record.fields) {
       if (!field.optional) continue;
