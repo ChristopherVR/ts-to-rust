@@ -119,7 +119,7 @@ export function typeOnlySurfaces(program, host, entry, errorsOf, any = false) {
   }
   const erasable = [...reached].filter(file => !runs.has(file));
   if (!erasable.length) return same;
-  if (!any && erasable.reduce((size, file) => size + file.text.length, 0) < WORTHWHILE) return { ...same, skipped: true };
+  if (!any && erasable.reduce((size, file) => size + file.text.length, 0) < WORTHWHILE) return { ...same, skipped: new Set(erasable.map(file => resolve(file.fileName))) };
   const surfaces = new Map();
   for (const file of erasable) {
     let text;

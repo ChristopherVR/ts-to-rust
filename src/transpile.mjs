@@ -538,7 +538,8 @@ export function analyzeFile(input, project, options = {}) {
   try {
     return analyzeProgram(input, project, options, types);
   } catch (error) {
-    if (!types.possible) throw error;
+    // (An import() of a package in a module that runs stays one.)
+    if (!types.possible || error?.unlinked?.dynamic && !types.skipped?.has(error.unlinked.file)) throw error;
     if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('refused with its types: ' + error.message);
     return analyzeProgram(input, project, { ...options, onChecked: undefined }, { apart: true });
   }
@@ -668,6 +669,7 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
       source = program.getSourceFile(input);
     }
     const given = [...allowPackages, ...compilePackages, ...interopPackages];
+    types.skipped = surfaces.skipped;
     types.possible = Boolean(surfaces.skipped) || namesPackageTypes(program, source, given);
     const shaped = types.apart ? rewritePackageTypes(program, source, host, errorsOf, given, surfaces.erased, fail) : undefined;
     if (shaped) {
@@ -912,6 +914,7 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
       return stops && holdAll(source, program) || lowered;
     } catch (error) {
       if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('refused: ' + error.message);
+      if (error?.unlinked) throw error;
       // Element writes at an index not shown to be an array index are written with a test first
       // (src/index-writes.mjs), only for a program that is refused for one.
       const guarded = liftsIndexRefusal(error) && rewriteIndexWrites(program, source, host, errorsOf);
@@ -977,6 +980,8 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
       program = reached;
       source = program.getSourceFile(input);
     }
+    // No other way to write the program gives it the code of a package.
+    if (error?.unlinked) throw error;
     // Functions used before they are declared (src/early-functions.mjs), tests of whether a function
     // returned a promise (src/direct-results.mjs), and locals that closures
     // mention before they have a value (src/late-forms.mjs).

@@ -457,7 +457,13 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     } else if (!(relative && packages.contains(specifier, target, reject))
         && !packages.claim(specifier, target, reject, aliased(name))) {
       if (!relative && !aliased(name)) {
-        reject('bare dependency requires an explicit tsconfig paths alias, --allow-package or --compile-package');
+        try {
+          reject('bare dependency requires an explicit tsconfig paths alias, --allow-package or --compile-package');
+        } catch (error) {
+          // (What src/transpile.mjs tells apart: no other way to write the program lifts this.)
+          error.unlinked = { file: resolve(owner.getSourceFile().fileName), dynamic };
+          throw error;
+        }
       }
       if (!target || target.isDeclarationFile || !/\.(?:ts|mts|cts)$/u.test(target.fileName)
           || target.fileName.split(/[\\/]/u).includes('node_modules')) {

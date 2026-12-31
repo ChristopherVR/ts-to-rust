@@ -10,6 +10,8 @@ release workflow uses it as the GitHub release notes.
   can be replaced: later calls on that object, also those inside the package, run the replacement.
   `Object.keys` and the like of an object of a package's class are now refused where some of its
   properties exist on only some objects; they listed all of them.
+- A program that needs a package it has no code of (`bare dependency requires ...`) is refused for it.
+  A large one was written in every other way first, which could end the converter out of memory.
 - In programs whose modules run in `init()`, a module that an `import()` loads may use constants of a
   module another `import()` loads too, where nothing in the program changes them.
 - Modules that only `import()` loads can use the forms the compiler rewrites first, such as classes
