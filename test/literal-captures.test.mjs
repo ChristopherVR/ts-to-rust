@@ -109,6 +109,33 @@ export function main(): string {
 }
 `, ['main']));
 
+test('a getter that fills a variable of its function shares the binding with it, one for each call', t => compareStrings(t, `
+interface Cell { col: number; span: number }
+interface Grid { columns: number; readonly cover: (Cell | undefined)[][] }
+let filled = 0;
+function make(rows: Cell[][], columns: number): { grid: Grid; reset: () => void; peek: () => number; put: (line: Cell[]) => void; held: () => (Cell | undefined)[][] | undefined } {
+  let cover: (Cell | undefined)[][] | undefined;
+  const grid: Grid = { columns, get cover() {
+    cover ??= rows.map(cells => { filled++; const line: (Cell | undefined)[] = []; for (const c of cells) line.push(c, undefined); return line; });
+    return cover;
+  } };
+  return { grid, reset: () => { cover = undefined; }, peek: () => cover?.length ?? -1, put: line => { cover = [line]; }, held: () => cover };
+}
+export function main(): string {
+  const rows: Cell[][] = [[{ col: 0, span: 2 }], []];
+  const a = make(rows, 4), b = make([[]], 1);
+  const out: string[] = [String(a.peek()), a.grid.cover.map(l => l.length).join(), String(a.grid.cover === a.grid.cover), String(a.held() === a.grid.cover), String(b.peek()), String(filled)];
+  const first = a.grid.cover;
+  first.push([]);
+  out.push(String(a.peek()), String(first[0]![0] === rows[0]![0]));
+  a.reset();
+  out.push(String(a.peek()), String(a.grid.cover === first), String(a.grid.cover.length), String(first.length), String(filled));
+  b.put([{ col: 7, span: 1 }]);
+  out.push(String(b.grid.cover[0]![0]!.col), String(b.grid.cover === b.held()), String(b.grid.cover === a.grid.cover), String(a.grid.columns + b.grid.columns), String(filled));
+  return out.join('|');
+}
+`, ['main']));
+
 test('classes in functions use functions, objects and changing collections of the function', t => compareStrings(t, `
 interface Item { id: number; tags: string[] }
 function make(items: Item[], pick: (item: Item) => boolean, seed: Item) {
