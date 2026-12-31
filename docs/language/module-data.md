@@ -36,6 +36,7 @@ export function run(): number {
 - An error thrown at load fails `init()` and every export with that error ([Module code that fails](#module-code-that-fails)).
 - Top-level `await` (also on file I/O, `fetch` and timers) runs the event loop inside `init()` until the module code finishes.
 - Programs that do not need any of this have the same output as before: no `init()`.
+- A module the program only takes types from (`import type { Allocator }`) does not run in Node.js, but a caller that has an `Allocator` has loaded it. Its code runs in `init()` after the program's own, provided it only computes data of its own: conversion fails if it uses a host API, reads the clock or may change data of a module that runs.
 
 These fail at conversion:
 

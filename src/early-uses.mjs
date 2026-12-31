@@ -56,7 +56,9 @@ export function findEarlyUses({ modules, checker, position }) {
     const file = declaration.getSourceFile();
     const own = running.getSourceFile();
     if (file === own) return declaration.end <= running.pos;
-    if (position) return position.has(file) && position.has(own) && position.get(file) < position.get(own);
+    // (A module the program only takes types from has no position: it runs where a caller loads it,
+    // after those it imports.)
+    if (position?.has(file) && position.has(own)) return position.get(file) < position.get(own);
     return reaches(own, file) && !reaches(file, own);
   };
 

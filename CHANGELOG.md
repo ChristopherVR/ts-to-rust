@@ -33,6 +33,8 @@ release workflow uses it as the GitHub release notes.
 - `{ size: 1, ...options }` has a known property order where `options` may have `size` too.
 - A project that imports its own package by name compiles the source a tsconfig `paths` alias gives,
   where the package's `exports` name the JavaScript its build makes.
+- A program whose modules run in `init()` compiles when it only takes the type of a class from a module
+  that computes data as it loads (`import type { Allocator }`).
 - `const view = item as unknown as Record<string, unknown>`, read and written by names the type of `item`
   declares (`view[key] = other[key]` for the keys of a constant list), works on objects that are members
   of a union: the view is the object.

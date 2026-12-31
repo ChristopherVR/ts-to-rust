@@ -29,7 +29,7 @@ import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { createLoadEffects } from './load-effects.mjs';
-import { closedImports, createLoadPlan, findLoadEffect, findLoadLeftover, literalInitializer, loadCode, LOAD, loadSetter, scriptEntry, splitLoad } from './load-init.mjs';
+import { closedImports, createLoadPlan, findCallerModules, findLoadEffect, findLoadLeftover, literalInitializer, loadCode, LOAD, loadSetter, scriptEntry, splitLoad } from './load-init.mjs';
 import { findLoadWrites } from './load-writes.mjs';
 import { jsonHost } from './json-modules.mjs';
 import { createInstanceViews } from './instance-views.mjs';
@@ -1719,6 +1719,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     program, project, allowPackages, fail, compilePackages, units, interop, isHostModule);
   // The load code run by `init()` (src/load-init.mjs), or undefined when it runs at compile time.
   let load;
+  let loadOrder;
   if (runtimeLoad) {
     const imports = module => module.statements.map(statement => (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
       && statement.moduleSpecifier && dependencies.get(statement.moduleSpecifier)).filter(Boolean);
@@ -1732,9 +1733,13 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         if (!known.has(target)) known.set(target, createModuleEvaluator(program, checker, target, files)(target, undefined));
         return known.get(target);
       } }) : [];
-    load = createLoadPlan({ modules, order: runOrder(), imported, imports, waiting: asyncStatements, commonjs, fail });
+    const effects = createLoadEffects({ checker, modules, canonical });
+    loadOrder = runOrder();
+    loadOrder.push(...findCallerModules({ modules, order: [...loadOrder, ...imported], imports, checker, canonical, effects,
+      loadedLater: module => dynamicImports.size > 0 || module.statements.some(statement => asyncStatements.has(statement)) }) ?? []);
+    load = createLoadPlan({ modules, order: loadOrder, imported, imports, waiting: asyncStatements, commonjs, fail });
     if (!scriptEntry(source, checker)) {
-      const left = findLoadLeftover({ modules, checker, canonical, effects: createLoadEffects({ checker, modules, canonical }) });
+      const left = findLoadLeftover({ modules, checker, canonical, effects });
       if (left) {
         fail(left.node, `${left.what}: Node.js runs work the module code leaves pending after the code that imports the module, `
           + 'which init() cannot; await it, or start it in an exported function');
@@ -8333,7 +8338,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   let loadsEarly = false;
   // (Load code runs in the order `init()` runs it, requires included.)
   const earlyUses = findEarlyUses({ modules: modules.keys(), checker,
-    position: load ? new Map([...runOrder(), ...load.imported].map((module, index) => [module, index])) : position });
+    position: load ? new Map([...loadOrder, ...load.imported].map((module, index) => [module, index])) : position });
   if (load && earlyUses.size) {
     const [{ node }] = earlyUses.values();
     fail(node, 'code that runs while the modules load may use this binding before its declaration has run; declare it before that code');

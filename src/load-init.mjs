@@ -92,7 +92,7 @@ export function loadCode(module) {
  * `all`: every module that code may run (`modules`: those whose own code to follow).
  * `errors: false`: an Error a module binding holds is no such effect (`init()` makes it).
  */
-export function findLoadEffect({ modules, all = modules, checker, effects, canonical, errors = true }) {
+export function findLoadEffect({ modules, all = modules, checker, effects, canonical, errors = true, only = modules.keys() }) {
   const isGlobal = identifier => {
     let symbol = checker.getSymbolAtLocation(identifier);
     if (ts.isShorthandPropertyAssignment(identifier.parent) && identifier.parent.name === identifier) {
@@ -134,7 +134,7 @@ export function findLoadEffect({ modules, all = modules, checker, effects, canon
     else if (ambientCall(node, isGlobal) || ts.isThrowStatement(node) && ts.isSourceFile(node.parent)) found = node;
   };
   const seen = new Set();
-  for (const module of modules.keys()) {
+  for (const module of only) {
     for (const code of loadCode(module)) {
       const { asynchronous } = effects.reach(code, visit, undefined, seen);
       scheduled ??= asynchronous;
@@ -142,6 +142,33 @@ export function findLoadEffect({ modules, all = modules, checker, effects, canon
     }
   }
   return scheduled && { node: scheduled, scheduling: true };
+}
+
+/**
+ * The modules the program only takes types from (`import type { C }`), each after those it
+ * imports: Node.js runs none of them, unless a caller that has a `C` loaded its module. Their code
+ * can run in `init()` after the program's own where that cannot be told: it only computes data of
+ * these modules. Undefined where it may do something else. `order`: the modules that run.
+ */
+export function findCallerModules({ modules, order, imports, loadedLater, checker, effects, canonical }) {
+  const seen = new Set(order);
+  const extra = [];
+  const add = module => {
+    if (seen.has(module)) return;
+    seen.add(module);
+    imports(module).forEach(add);
+    extra.push(module);
+  };
+  [...modules.keys()].forEach(add);
+  if (!extra.some(module => loadCode(module).length)) return [];
+  if (extra.some(loadedLater) || findLoadEffect({ modules, checker, effects, canonical, only: extra })) return undefined;
+  const own = new Set(extra);
+  for (const code of extra.flatMap(loadCode)) {
+    for (const [declaration, kind] of effects.reach(code).references) {
+      if (!own.has(declaration.getSourceFile()) && !['copy', 'read'].includes(kind)) return undefined;
+    }
+  }
+  return extra;
 }
 
 /**
