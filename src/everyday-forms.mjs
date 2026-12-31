@@ -25,6 +25,7 @@
 //   list.forEach((x, i) => (out[i] = x))  list.forEach((x, i) => { out[i] = x; })
 //   delete dictionary.key                 delete dictionary['key']
 //   Object.values(slots)                  (Object.values(slots) as Slot[]), which TypeScript types any[] of an interface
+//   const v = o as unknown as Record<string, unknown>; v[k] = w[k];  const v = o; if (k === 'a') v['a'] = w['a']; else v['b'] = w['b'];
 //   typeof Intl.X === 'function' ? a : b  a
 //   const s: { f(x: T): U } = new Intl.X()  const s = new Intl.X()
 //
@@ -51,7 +52,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [copiedInstances, listedProperties, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
+const FORMS = [copiedInstances, listedProperties, recordViews, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
 
 export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
@@ -153,6 +154,99 @@ function listedProperties(node, list, { checker, isLibrary, exact }) {
   });
   list.push({ start: node.getStart(), end: node.getStart(), text: '(' },
     { start: node.end, end: node.end, text: ` as ${node.expression.name.text === 'values' ? element : `[string, ${element}]`}[])` });
+}
+
+// `const view = item as unknown as Record<string, unknown>` in a list of statements, where every use reads
+// or writes a property `item` declares, by its name or by a key of known names (`view[key] = other[key]`):
+// `item` itself, with a branch for each key. The view is the object, so it is seen to change through both.
+function recordViews(node, list, { checker }) {
+  if (!ts.isBlock(node) && !ts.isSourceFile(node) && !ts.isCaseOrDefaultClause(node)) return;
+  const views = new Map();
+  for (const statement of node.statements) {
+    if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)
+        || statement.modifiers?.length) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      let value = declaration.initializer && strip(declaration.initializer);
+      if (!value || !ts.isIdentifier(declaration.name) || declaration.type || !ts.isAsExpression(value)) continue;
+      const type = checker.getTypeAtLocation(declaration.name);
+      const index = checker.getIndexInfoOfType(type, ts.IndexKind.String);
+      if (!index || !(index.type.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any)) || checker.getPropertiesOfType(type).length) continue;
+      while (ts.isAsExpression(value) || ts.isParenthesizedExpression(value)) value = value.expression;
+      const own = checker.getTypeAtLocation(value);
+      const parts = own.isUnion() ? own.types : [own];
+      if (!parts.every(part => part.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection) && !checker.getIndexInfosOfType(part).length
+          && !checker.isArrayLikeType(part) && !part.getCallSignatures().length)) continue;
+      const symbol = checker.getSymbolAtLocation(declaration.name);
+      views.set(symbol, { declaration, value, uses: [],
+        names: new Set(checker.getPropertiesOfType(own).filter(property => !(property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor))).map(property => property.name)) });
+    }
+  }
+  if (!views.size) return;
+  (function scan(child) {
+    const view = ts.isIdentifier(child) && views.get(ts.isShorthandPropertyAssignment(child.parent) ? checker.getShorthandAssignmentValueSymbol(child.parent) : checker.getSymbolAtLocation(child));
+    if (view && child !== view.declaration.name) view.uses.push(child);
+    ts.forEachChild(child, scan);
+  })(node);
+  // Each use, with the names its key can have.
+  const read = (view, use) => {
+    const access = use.parent;
+    if (ts.isPropertyAccessExpression(access) && access.expression === use) return view.names.has(access.name.text) ? { access } : undefined;
+    if (!ts.isElementAccessExpression(access) || access.expression !== use) return undefined;
+    const key = strip(access.argumentExpression);
+    if (ts.isStringLiteralLike(key)) return view.names.has(key.text) ? { access, names: [key.text] } : undefined;
+    const names = ts.isIdentifier(key) && constantName(key, checker) && literalKeys(key, checker);
+    return names?.length && names.every(name => view.names.has(name)) ? { access, key, names } : undefined;
+  };
+  for (const [symbol, view] of views) {
+    view.uses = view.uses.map(use => read(view, use));
+    if (!view.uses.every(Boolean)) views.delete(symbol);
+  }
+  const outermost = use => {
+    let outer;
+    for (let at = use.access; at !== node; at = at.parent) if (wholes.has(at)) outer = at;
+    return outer;
+  };
+  // The statements that read by a key, the outer ones of those inside each other.
+  const wholes = new Map();
+  const keyed = [...views.values()].flatMap(view => view.uses.filter(use => use.key));
+  const loops = new Map();
+  for (const use of keyed) {
+    let at = use.access;
+    while (!ts.isStatement(at)) at = at.parent;
+    // (Where several statements of a loop use its key, a branch has them all: a test in one tells
+    // the next what the property holds.)
+    const list = checker.getSymbolAtLocation(use.key)?.valueDeclaration?.parent;
+    const loop = list && ts.isVariableDeclarationList(list) && ts.isForOfStatement(list.parent) && list.parent.statement;
+    if (loop) {
+      if (loops.has(loop) && loops.get(loop) !== at) wholes.set(loop, []);
+      loops.set(loop, at);
+    }
+    wholes.set(at, []);
+  }
+  for (const use of keyed) {
+    wholes.get(outermost(use)).push(use);
+  }
+  const edits = [...views.values()].map(({ declaration, value }) => ({ start: declaration.initializer.getStart(), end: declaration.initializer.end, text: value.getText() }));
+  const literal = [...views.values()].flatMap(view => view.uses.filter(use => use.names && !use.key));
+  const named = (access, name, from) => ({ start: access.expression.end - from, end: access.end - from,
+    text: /^[\w$]+$/u.test(name) && !/^\d/u.test(name) ? '.' + name : `[${JSON.stringify(name)}]` });
+  for (const use of literal) if (!outermost(use)) edits.push(named(use.access, use.names[0], 0));
+  for (const [whole, uses] of wholes) {
+    if (!uses.length) continue;
+    const inside = literal.filter(use => outermost(use) === whole);
+    const key = checker.getSymbolAtLocation(uses[0].key);
+    const declared = key?.valueDeclaration;
+    if (uses.some(use => checker.getSymbolAtLocation(use.key) !== key) || declared.pos >= whole.pos && declared.end <= whole.end) return;
+    if (ts.isVariableStatement(whole) || [...views.values()].some(view => view.declaration.pos >= whole.pos && view.declaration.end <= whole.end)) return;
+    const names = [...new Set(uses.flatMap(use => use.names))];
+    const from = whole.getStart();
+    const branch = name => applyEdits(whole.getText(), [...uses.map(use => named(use.access, name, from)),
+      ...inside.map(use => named(use.access, use.names[0], from))]).text;
+    if (names.length > VIEW_KEYS || whole.getText().length * names.length > BRANCH_TEXT) return;
+    edits.push({ start: from, end: whole.end,
+      text: names.map((name, index) => `${index < names.length - 1 ? `if (${uses[0].key.text} === ${JSON.stringify(name)}) ` : ''}{ ${branch(name)} }`).join(' else ') });
+  }
+  list.push(...edits);
 }
 
 // `set ?? []` where it is iterated: the empty collection of the same kind gives as little.
@@ -637,6 +731,7 @@ function dictionaryRests(node, list, { checker }) {
 
 const quotedKey = text => `'${JSON.stringify(text).slice(1, -1).replaceAll('\\"', '"').replaceAll("'", "\\'")}'`;
 const KEY_BRANCHES = 16;
+const VIEW_KEYS = 64;
 const BRANCH_TEXT = 40_000;
 
 // The parts of `Object.assign(target, { a: v, [key]: w })` as a statement: properties whose names

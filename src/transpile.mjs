@@ -339,6 +339,8 @@ const isCollectionKey = key => collectionKeys.has(key) || key === 'weakkey' || i
   || key === 'error';
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
+// Reads whose value is only tested (see `condition`).
+const testedReads = new WeakSet();
 // Built-in functions that call the function they are given as a later job.
 const LATER_CALLS = new Set(['then', 'catch', 'finally', 'setTimeout', 'setInterval', 'queueMicrotask']);
 // Calls of `map` whose result holds no holes (see readShared).
@@ -10190,6 +10192,13 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         || ts.isNonNullExpression(node)) {
       const chained = optionalChain(node, locals);
       if (chained) return chained;
+    }
+    // `if (catalog?.styles[name])`, where each member of a union holds other values: whether the
+    // value is truthy, asked of each.
+    const split = testedReads.has(node) && splitRead(node);
+    if (split) {
+      const tested = unionDispatch(node, split, locals, () => condition(node, locals));
+      if (tested) return tested;
     }
     if (settledLogical.has(node) && ts.isIdentifier(stripParens(node.left))) {
       // `(x ??= v)` of a local or module state whose statements already ran: it is set now.
@@ -23592,6 +23601,19 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     return { type: 'bool', ir };
   }
 
+  // The property read inside the read `node` that gives a value of another type for each class of
+  // a union (`catalog.styles` of `catalog.styles[name]`).
+  function splitRead(node) {
+    for (let at = node; ts.isPropertyAccessExpression(at) || ts.isElementAccessExpression(at);) {
+      at = stripParens(at.expression);
+      while (ts.isNonNullExpression(at)) at = stripParens(at.expression);
+      if (!ts.isPropertyAccessExpression(at) || forcedMember?.node === at) continue;
+      const choices = unionMember(at);
+      if (choices && new Set(choices.map(choice => choice.member.type)).size > 1) return at;
+    }
+    return undefined;
+  }
+
   function condition(node, locals) {
     while (ts.isParenthesizedExpression(node)) node = node.expression;
     // A global the target does not have (see `hostTypeof`) tests false; a host function or
@@ -23631,7 +23653,14 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       if (type && (classOf(type) || recordOf(type) || elementOf(type) || dictOf(type))) return { type: 'bool', ir: TRUE };
       if (type === 'unit' || type === 'nullunit') return { type: 'bool', ir: FALSE };
     }
-    const value = expression(node, locals);
+    const reads = (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !testedReads.has(node) && splitRead(node);
+    if (reads) testedReads.add(node);
+    let value;
+    try {
+      value = expression(node, locals);
+    } finally {
+      if (reads) testedReads.delete(node);
+    }
     if (value.type === 'unit' || value.type === 'nullunit') {
       return { type: 'bool', ir: constantAfter(FALSE, value.ir) };
     }

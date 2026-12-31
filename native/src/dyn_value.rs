@@ -809,6 +809,19 @@ pub mod __tsr_dyn {
                     Self::Object(copy)
                 }
                 Self::Function(_) => panic!("a function held by a dynamic value cannot be cloned"),
+                // A record of the program: a plain object of its properties.
+                Self::Host(host) if host.constructor() == "Object" && host.readable() => {
+                    if let Some(copy) = copies.get(&host.address()) {
+                        return copy.clone();
+                    }
+                    let copy = Arc::new(RwLock::new(Object::default()));
+                    copies.insert(host.address(), Self::Object(Arc::clone(&copy)));
+                    for key in host.keys() {
+                        let value = host.property(&key).unwrap_or(Self::Undefined).structured_clone(copies);
+                        write(&copy).insert(&key, value);
+                    }
+                    Self::Object(copy)
+                }
                 Self::Host(_) => panic!("copying an object of the program held by a dynamic value is unsupported"),
                 Self::Reason(_) if self.type_of() == "object" => panic!("copying an Error held by a dynamic value is unsupported"),
                 other => other.clone(),

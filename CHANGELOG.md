@@ -33,6 +33,13 @@ release workflow uses it as the GitHub release notes.
 - `{ size: 1, ...options }` has a known property order where `options` may have `size` too.
 - A project that imports its own package by name compiles the source a tsconfig `paths` alias gives,
   where the package's `exports` name the JavaScript its build makes.
+- `const view = item as unknown as Record<string, unknown>`, read and written by names the type of `item`
+  declares (`view[key] = other[key]` for the keys of a constant list), works on objects that are members
+  of a union: the view is the object.
+- `structuredClone` copies dynamic values (`unknown`, `Record<string, unknown>`) that objects hold, and the
+  records of the program those hold.
+- A dynamic value can hold a record with a field named like a word the generated code reserves (`box`).
+- A test of `catalog?.styles[name]` compiles where each member of the union of `catalog` holds other values.
 - `Map<object, V>` and `Set<object>` take objects of any kind as keys, by identity, and `Map.delete` and
   `Set.delete` of a shared collection held in a field give their result.
 - A conditional that keeps or drops a property (`part = line ? { ...rest, line } : rest`) makes objects of

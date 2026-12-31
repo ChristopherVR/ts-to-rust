@@ -390,7 +390,8 @@ impl Emitter<'_> {
         let mut property = String::new();
         let mut assign = String::new();
         for item in order {
-            let (ty, rust, _) = self.class_field(&root, &item.field)?;
+            let ir = item.ir.as_deref().unwrap_or(&item.field);
+            let (ty, rust, _) = self.class_field(&root, ir)?;
             // The test for the property being present.
             let present = if let Some(bit) = &item.presence {
                 let (flag_ty, flag, _) = self.class_field(&root, bit)?;
