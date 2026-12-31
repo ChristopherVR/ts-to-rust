@@ -69,6 +69,7 @@ import { staleNarrowing } from './stale-narrowing.mjs';
 import { createArrayConcat } from './array-concat.mjs';
 import { rewriteCastElements } from './cast-elements.mjs';
 import { rewriteDefinedCopies } from './defined-copies.mjs';
+import { rewriteTreeCopies } from './tree-copies.mjs';
 import { rewriteSingleOverloads } from './single-overloads.mjs';
 import { createDictLogical } from './dict-logical.mjs';
 import { rewriteStaticThis } from './static-this.mjs';
@@ -774,6 +775,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     program = copies;
     source = program.getSourceFile(input);
   }
+  // Calls that copy plain data with everything in it (src/tree-copies.mjs).
+  const trees = rewriteTreeCopies(program, source, host, errorsOf);
+  if (trees) {
+    program = trees;
+    source = program.getSourceFile(input);
+  }
   // Array literals whose elements are cast where they are read (src/cast-elements.mjs).
   const casts = rewriteCastElements(program, source, host, errorsOf);
   if (casts) {
@@ -1433,9 +1440,11 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     inspectShape: (type, irType, node) => inspectShape(type, irType, node),
     gapped: type => gaps.holdsGaps(type) && gaps.keepsExtras(),
     // `structuredClone`, which copies the shared handles that stand for plain arrays and objects.
-    cloneCall: value => {
+    // `tree`: the call, of a function that copies an object reached twice twice (src/tree-copies.mjs).
+    cloneCall: (value, tree) => {
       const classes = [...sharedCollections.values(), ...sharedRecords.values()].map(info => info.name);
-      return classes.length ? { kind: 'weakcall', op: gaps.keepsExtras() ? 'gapclone' : 'clone', args: [value.ir], classes } : undefined;
+      if (tree && gaps.keepsExtras()) fail(tree, 'copies of plain data are unsupported in a program whose arrays have gaps or properties');
+      return classes.length || tree ? { kind: 'weakcall', op: tree ? 'treeclone' : gaps.keepsExtras() ? 'gapclone' : 'clone', args: [value.ir], classes } : undefined;
     },
     inspectHazards: shape => inspectHazards(shape),
     errorString: (node, value) => errorSubclasses.formatted(node, value),

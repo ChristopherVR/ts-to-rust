@@ -10,6 +10,7 @@
 // (`typeof globalThis.crypto`, `crypto?.getRandomValues`) folds to present, while other
 // non-ECMAScript globals stay absent (see `hostTypeof` in transpile.mjs).
 import { dirname, resolve } from 'node:path';
+import { TREE } from './tree-copies.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { ENCODINGS, FIRST_SINGLE_BYTE, encodingOfLabel } from './host-encoding.mjs';
@@ -3943,7 +3944,8 @@ export function createHost(ctx) {
       if (node.arguments.length === 2 && !noTransfer(node.arguments[1])) return ctx.transferClone(node, locals);
       if (node.arguments.length !== 1 && node.arguments.length !== 2) fail(node, 'structuredClone takes a value and optional options');
       const value = ctx.expression(strip(node.arguments[0]), locals);
-      return { type: value.type, ir: ctx.cloneCall(value) ?? { kind: 'host', op: 'structuredClone', args: [value.ir] } };
+      const tree = node.getSourceFile().text.slice(node.expression.end, node.arguments.pos).includes(TREE);
+      return { type: value.type, ir: ctx.cloneCall(value, tree && node) ?? { kind: 'host', op: 'structuredClone', args: [value.ir] } };
     }
     const target = node.expression;
     if (!ts.isPropertyAccessExpression(target)) return undefined;

@@ -12437,7 +12437,10 @@ impl<'m> Emitter<'m> {
                 (ty, wrap(rust))
             }
             Expr::WeakCall {
-                op: op @ (crate::ir::WeakOp::Clone | crate::ir::WeakOp::GapClone),
+                op:
+                    op @ (crate::ir::WeakOp::Clone
+                    | crate::ir::WeakOp::GapClone
+                    | crate::ir::WeakOp::TreeClone),
                 args,
                 classes,
                 ..
@@ -14460,7 +14463,7 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::Undefined { .. }
             | Expr::Js { .. }
             | Expr::Host { .. }
-            | Expr::WeakCall { op: crate::ir::WeakOp::GapKeys | crate::ir::WeakOp::GapMarks | crate::ir::WeakOp::GapClone | crate::ir::WeakOp::Clone, .. }
+            | Expr::WeakCall { op: crate::ir::WeakOp::GapKeys | crate::ir::WeakOp::GapMarks | crate::ir::WeakOp::GapClone | crate::ir::WeakOp::Clone | crate::ir::WeakOp::TreeClone, .. }
             | Expr::RegexCall { .. }
             | Expr::RegExpLiteral { .. }
             | Expr::RegExpNew { .. }

@@ -15,6 +15,9 @@ release workflow uses it as the GitHub release notes.
   with its types.
 - `for...in` and `Object.prototype.hasOwnProperty.call` take dynamic values, and conditional spreads
   bring fields typed `T | null`.
+- Functions that copy plain data with everything in it (`clonePlain(model)`: primitives as they are, arrays and
+  objects copied by calling itself) convert, for data of any plain type.
+- `structuredClone` copies dates and `unknown` values inside objects.
 - A function value can be called as one of another type (`(listener as (payload: Events[K]) => void)(payload)`),
   and a cast one kept in a local. Typed event emitters that store listeners as `(payload: never) => void`
   pass them errors, arrays, `null` and shared objects as they are.

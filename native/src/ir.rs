@@ -1058,6 +1058,8 @@ pub(crate) enum WeakOp {
     /// `structuredClone` of a value holding shared handles, with the extras of its arrays or not.
     GapClone,
     Clone,
+    /// The same, where an object reached twice is copied twice.
+    TreeClone,
 }
 
 /// The numeric fields in a resolved Gregorian Date format.

@@ -89,7 +89,7 @@ test('optional stored callbacks preserve absence and propagate exceptions throug
 test('function values called without their required parameters fail closed', async t => {
   await rejects(t, [
     ['missing required', 'type F = (a: number, b?: number) => number;\nfunction call(f: F): number { return (f as unknown as (a?: number) => number)(); }\nexport function g(): number { return call((a, b = 1) => a + b); }',
-      /required parameters|unsupported/u],
+      /required parameters|exactly its declared parameters|unsupported/u],
   ]);
 });
 

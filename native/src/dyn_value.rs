@@ -810,7 +810,33 @@ pub mod __tsr_dyn {
                 }
                 Self::Function(_) => panic!("a function held by a dynamic value cannot be cloned"),
                 Self::Host(_) => panic!("copying an object of the program held by a dynamic value is unsupported"),
+                Self::Reason(_) if self.type_of() == "object" => panic!("copying an Error held by a dynamic value is unsupported"),
                 other => other.clone(),
+            }
+        }
+
+        /// The copy a function that copies plain data with everything in it makes
+        /// (src/tree-copies.mjs): an object reached twice is copied twice, gaps are filled and
+        /// functions and symbols stay what they are.
+        pub fn tree_clone(&self) -> Self {
+            match self {
+                Self::Array(array) => {
+                    let slots = read(&array.slots).clone();
+                    Self::slots(slots.iter().map(|slot| Some(slot.as_ref().map_or(Self::Undefined, Self::tree_clone))).collect())
+                }
+                Self::Object(object) => {
+                    let (keys, values, bare) = {
+                        let object = read(object);
+                        (object.keys.clone(), object.values.clone(), object.bare)
+                    };
+                    let mut copy = Object { bare, ..Object::default() };
+                    for (key, value) in keys.iter().zip(&values) {
+                        copy.insert(key, value.tree_clone());
+                    }
+                    Self::Object(Arc::new(RwLock::new(copy)))
+                }
+                Self::Function(_) => self.clone(),
+                other => other.structured_clone(&mut ::std::collections::HashMap::new()),
             }
         }
 

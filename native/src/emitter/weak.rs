@@ -87,7 +87,7 @@ impl Emitter<'_> {
             | WeakOp::GapUnmark
             | WeakOp::GapMarked
             | WeakOp::GapMarks => return self.gap_call(op, args, scope),
-            WeakOp::Clone | WeakOp::GapClone => {
+            WeakOp::Clone | WeakOp::GapClone | WeakOp::TreeClone => {
                 return invalid("structuredClone is not a weak operation");
             }
             WeakOp::Register => 3..=4,
@@ -443,6 +443,7 @@ impl Emitter<'_> {
             | WeakOp::GapMarked
             | WeakOp::GapMarks
             | WeakOp::Clone
+            | WeakOp::TreeClone
             | WeakOp::GapClone => unreachable!("lowered by gap_call or clone_call"),
         })
     }

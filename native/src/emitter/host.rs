@@ -8499,6 +8499,10 @@ impl Emitter<'_> {
             ));
         }
         if !self.clonable_value(ty) {
+            // (Dates inside it: each is copied once.)
+            if self.holds_handle(ty, 0)? {
+                return self.clone_call(crate::ir::WeakOp::Clone, args, &[], scope);
+            }
             return invalid(format!("structuredClone cannot copy {ty}"));
         }
         if let Some((place, ty)) = self.place(value, scope)? {

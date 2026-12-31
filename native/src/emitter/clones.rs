@@ -14,6 +14,8 @@ use crate::types::Scalar;
 struct Plain<'a> {
     classes: &'a [String],
     extras: bool,
+    /// Whether an object reached twice is copied twice.
+    tree: bool,
     /// The functions copying the objects of a hierarchy that can hold each other, by its root.
     functions: RefCell<BTreeMap<String, String>>,
 }
@@ -39,6 +41,7 @@ impl Emitter<'_> {
         let plain = Plain {
             classes,
             extras: op == WeakOp::GapClone,
+            tree: op == WeakOp::TreeClone,
             functions: RefCell::default(),
         };
         let (from, ty) = if let Some((place, ty)) = self.place(value, scope)? {
@@ -77,14 +80,14 @@ impl Emitter<'_> {
         ))
     }
 
-    /// Whether a value of the type holds a handle.
-    fn holds_handle(&self, ty: Scalar, depth: usize) -> Result<bool> {
+    /// Whether a value of the type holds a handle: a shared object, a Date or a dynamic value.
+    pub(super) fn holds_handle(&self, ty: Scalar, depth: usize) -> Result<bool> {
         if depth > 64 {
             return invalid(format!(
                 "structuredClone cannot copy {ty}, which holds itself"
             ));
         }
-        if ty.class_name().is_some() {
+        if ty.class_name().is_some() || ty == Scalar::date() || ty == Scalar::dynamic() {
             return Ok(true);
         }
         if let Some(inner) = ty
@@ -133,6 +136,43 @@ impl Emitter<'_> {
         if depth > 64 {
             return invalid(format!(
                 "structuredClone cannot copy {ty}, which holds itself"
+            ));
+        }
+        if ty == Scalar::date() {
+            return Ok(if plain.tree {
+                format!("{from}.copy()")
+            } else {
+                format!(
+                    "{{ let __tsr_known_{depth} = __tsr_clones.get(&{from}.identity()).and_then(|known| known.downcast_ref::<{ty}>()).cloned(); if let ::core::option::Option::Some(__tsr_known) = __tsr_known_{depth} {{ __tsr_known }} else {{ let __tsr_made_{depth} = {from}.copy(); __tsr_clones.insert({from}.identity(), ::std::boxed::Box::new(__tsr_made_{depth}.clone())); __tsr_made_{depth} }} }}"
+                )
+            });
+        }
+        if ty == Scalar::dynamic() {
+            // (Dynamic values keep the copies made of them in a map of their own.)
+            return Ok(if plain.tree {
+                format!("{from}.tree_clone()")
+            } else {
+                format!(
+                    "match __tsr_clones.entry(0).or_insert_with(|| ::std::boxed::Box::new(::std::collections::HashMap::<usize, {ty}>::new())).downcast_mut::<::std::collections::HashMap<usize, {ty}>>() {{ ::core::option::Option::Some(__tsr_values) => {from}.structured_clone(__tsr_values), ::core::option::Option::None => unreachable!() }}"
+                )
+            });
+        }
+        // `structuredClone` copies a Map or a Set in a tree, with what it holds.
+        if plain.tree && ty.map_key().is_some() {
+            let shared = Plain {
+                classes: plain.classes,
+                extras: false,
+                tree: false,
+                functions: RefCell::default(),
+            };
+            let made = self.clone_of(ty, from, &shared, depth)?;
+            let functions = shared
+                .functions
+                .into_inner()
+                .into_values()
+                .collect::<String>();
+            return Ok(format!(
+                "{{ {functions}let __tsr_clones: &mut {CLONES} = &mut ::std::collections::HashMap::new(); let _ = &__tsr_clones; {made} }}"
             ));
         }
         let next = format!("__tsr_part_{depth}");
@@ -224,6 +264,12 @@ impl Emitter<'_> {
             let part = format!("__tsr_part_{depth}");
             let made = self.clone_of(field.ty, &part, plain, depth + 1)?;
             values.push(format!("{emitted}: {{ let {part} = &{held}; {made} }}"));
+        }
+        if plain.tree {
+            return Ok(format!(
+                "{{ let __tsr_handle_{depth}: {root} = {from}.clone(); {reads}let __tsr_made_{depth}: {root} = self::__tsr_object::Handle::new({root}TsrObject::{root} {{ {} }}); __tsr_made_{depth} }}",
+                values.join(", ")
+            ));
         }
         let mut extras = String::new();
         if plain.extras
@@ -321,11 +367,21 @@ impl Emitter<'_> {
             }
         }
         let name = root.to_lowercase();
+        // (A copy of a tree looks no object up and notes none.)
+        let (known, note) = if plain.tree {
+            (String::new(), "")
+        } else {
+            (
+                format!(
+                    "if let ::core::option::Option::Some(__tsr_known) = __tsr_clones.get(&__tsr_from.address()).and_then(|known| known.downcast_ref::<{root}>()) {{ return __tsr_known.clone(); }} "
+                ),
+                "__tsr_clones.insert(__tsr_from.address(), ::std::boxed::Box::new(__tsr_made.clone())); ",
+            )
+        };
         let text = format!(
-            "fn __tsr_clone_{name}(__tsr_from: &{root}, __tsr_clones: &mut {CLONES}) -> {root} {{ \
-             if let ::core::option::Option::Some(__tsr_known) = __tsr_clones.get(&__tsr_from.address()).and_then(|known| known.downcast_ref::<{root}>()) {{ return __tsr_known.clone(); }} \
+            "fn __tsr_clone_{name}(__tsr_from: &{root}, __tsr_clones: &mut {CLONES}) -> {root} {{ {known}\
              let __tsr_made: {root} = self::__tsr_object::Handle::new(__tsr_from.with(|o| match o {{ {made}}})); \
-             __tsr_clones.insert(__tsr_from.address(), ::std::boxed::Box::new(__tsr_made.clone())); {parts}__tsr_made }} "
+             {note}{parts}__tsr_made }} "
         );
         plain.functions.borrow_mut().insert(root.to_owned(), text);
         Ok(())
