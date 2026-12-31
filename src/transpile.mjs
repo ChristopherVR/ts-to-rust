@@ -71,6 +71,7 @@ import { rewriteConsoleAliases } from './console-aliases.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
 import { rewriteLiteralClasses } from './literal-classes.mjs';
 import { typeOnlySurfaces } from './type-only-modules.mjs';
+import { namesPackageTypes, rewritePackageTypes } from './package-types.mjs';
 import { fieldRead, inspectedProperty, isLiteralClass, literalProperties } from './literal-properties.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
 import { createArrayConcat } from './array-concat.mjs';
@@ -507,9 +508,23 @@ function isCommonJsEntry(source, options) {
   return options.module === ts.ModuleKind.CommonJS;
 }
 
+// A program refused for what it only names as types (code of modules it takes types from, classes
+// of packages it has no code of) is converted without them: src/type-only-modules.mjs and
+// src/package-types.mjs.
+export function analyzeFile(input, project, options = {}) {
+  const types = { apart: false, possible: false };
+  try {
+    return analyzeProgram(input, project, options, types);
+  } catch (error) {
+    if (!types.possible) throw error;
+    if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('refused with its types: ' + error.message);
+    return analyzeProgram(input, project, { ...options, onChecked: undefined }, { apart: true });
+  }
+}
+
 // `onChecked(program, errors)`, if given, is called once TypeScript has checked the program as
 // written, before any rewriting or lowering (the playground times the stages with it).
-export function analyzeFile(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [], isolatedExports = false, target = 'node', onChecked } = {}) {
+function analyzeProgram(input, project, { allowPackages = [], compilePackages = [], packageSources = [], interopPackages = [], builtinPackages = [], isolatedExports = false, target = 'node', onChecked }, types) {
   if (target !== 'node' && target !== 'browser') throw new Error(`--target ${target}: the target is node or browser`);
   checkInteropPackages(interopPackages);
   const both = interopPackages.find(name => compilePackages.includes(name));
@@ -619,9 +634,16 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   }
   // Modules that only give the program types are kept as their declarations.
   if (!units) {
-    const surfaces = typeOnlySurfaces(program, host, source, errorsOf);
+    const surfaces = typeOnlySurfaces(program, host, source, errorsOf, types.apart);
     if (surfaces.program !== program) {
       ({ program, host } = surfaces);
+      source = program.getSourceFile(input);
+    }
+    const given = [...allowPackages, ...compilePackages, ...interopPackages];
+    types.possible = Boolean(surfaces.skipped) || namesPackageTypes(program, source, given);
+    const shaped = types.apart ? rewritePackageTypes(program, source, host, errorsOf, given, surfaces.erased, fail) : undefined;
+    if (shaped) {
+      program = shaped;
       source = program.getSourceFile(input);
     }
   }
@@ -17369,8 +17391,16 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         no: ownedFunction({ type: value.type, ir: value.ir.no }, type, node) };
     }
     if (value.ir.kind !== 'closure') {
-      fail(node, 'only an arrow function, a function expression or a module function can be stored as a function value'
-        + ' (a function-typed parameter or local closure is borrowed)');
+      const message = 'only an arrow function, a function expression or a module function can be stored as a function value'
+        + ' (a function-typed parameter or local closure is borrowed)';
+      // (Where it is borrowed only because no other use keeps it: lowered again, owned.)
+      const named = node && stripParens(node);
+      const declaration = named && ts.isIdentifier(named) ? checker.getSymbolAtLocation(named)?.valueDeclaration : undefined;
+      const held = declaration && (ts.isParameter(declaration) ? declaration
+        : ts.isVariableDeclaration(declaration) && declaration.initializer && isFunctionValue(stripParens(declaration.initializer)) ? stripParens(declaration.initializer)
+          : ts.isFunctionDeclaration(declaration) ? declaration : undefined);
+      if (held && !held.getSourceFile().isDeclarationFile) failOwned(node, held, message);
+      fail(node, message);
     }
     const fnNode = closureNodes.get(value.ir);
     const captures = fnNode && closureInfo.get(fnNode);
@@ -22653,7 +22683,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     if (value.type === 'host<buffer>') return host.bufferText(value);
     if (value.type === 'host<blob>') return { kind: 'bind', name: '__tsr_blob' + chainCount++, value: value.ir,
       then: { kind: 'textliteral', units: Array.from('[object Blob]', c => c.charCodeAt(0)) } };
-    if (value.type === DYN) return dynamic.text(value);
+    // (Only `String(value)` converts a symbol.)
+    if (value.type === DYN) return dynamic.text(value, node && (ts.isIdentifier(node) && node.text === 'String'
+      || ts.isCallExpression(node.parent) && ts.isIdentifier(node.parent.expression) && node.parent.expression.text === 'String' && builtin(node.parent.expression)));
     // A module namespace object has a null prototype and no toString or valueOf, so converting
     // one to a string throws a TypeError in Node.js (Object.prototype.toString.call gives its tag).
     if (holdsNamespace(value.type)) {

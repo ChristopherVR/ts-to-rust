@@ -622,7 +622,7 @@ impl Emitter<'_> {
             }
             D::Text => (
                 Scalar::Text,
-                self.dyn_throwing(format!("{}.to_text()", receiver()?), propagate),
+                self.dyn_throwing(format!("{}.{}()", receiver()?, if name == Some("String") { "string" } else { "to_text" }), propagate),
             ),
             D::Number => (
                 Scalar::F64,
@@ -892,6 +892,10 @@ impl Emitter<'_> {
             _ if ty == Scalar::unit() => {
                 format!("{{ let _: () = {value}; {module}::Value::{empty} }}")
             }
+            // (Held as a caught one is: by its id.)
+            _ if ty == Scalar::symbol() => format!(
+                "{{ let __tsr_symbol = {value}; {module}::Value::Reason(::std::sync::Arc::new(self::__tsr_error::Error::primitive(self::__tsr_error::Primitive::Symbol(__tsr_symbol.id()), __tsr_symbol.text()))) }}"
+            ),
             // The object itself (see `host_objects`).
             _ if ty == Scalar::date()
                 || ty.class_name().is_some()

@@ -66,7 +66,8 @@ function imported(program, checker, file) {
 
 // The program with those modules replaced, as { program, host }, or the given one where that
 // saves nothing, or where the declarations do not check as the modules did.
-export function typeOnlySurfaces(program, host, entry, errorsOf) {
+// (`any` replaces them whatever that saves: a program refused for what they hold is tried so.)
+export function typeOnlySurfaces(program, host, entry, errorsOf, any = false) {
   const same = { program, host };
   const checker = program.getTypeChecker();
   const uses = new Map();
@@ -117,7 +118,8 @@ export function typeOnlySurfaces(program, host, entry, errorsOf) {
     imports(file);
   }
   const erasable = [...reached].filter(file => !runs.has(file));
-  if (erasable.reduce((size, file) => size + file.text.length, 0) < WORTHWHILE) return same;
+  if (!erasable.length) return same;
+  if (!any && erasable.reduce((size, file) => size + file.text.length, 0) < WORTHWHILE) return { ...same, skipped: true };
   const surfaces = new Map();
   for (const file of erasable) {
     let text;
@@ -134,5 +136,5 @@ export function typeOnlySurfaces(program, host, entry, errorsOf) {
     return surface.file ??= ts.createSourceFile(name, surface.text, version, true, ts.ScriptKind.TS);
   };
   const next = ts.createProgram({ rootNames: program.getRootFileNames(), options: program.getCompilerOptions(), host: surfaceHost });
-  return errorsOf(next).length ? same : { program: next, host: surfaceHost };
+  return errorsOf(next).length ? same : { program: next, host: surfaceHost, erased: new Set(surfaces.keys()) };
 }

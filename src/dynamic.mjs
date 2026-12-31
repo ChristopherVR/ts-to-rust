@@ -290,7 +290,7 @@ export function createDynamic(ctx) {
     return Boolean(ctx.unionOf(type)?.every(member => PRIMITIVES.includes(member)));
   }
   function boxable(type) {
-    if (type === DYN || PRIMITIVES.includes(type) || type === 'unit' || type === 'nullunit') return true;
+    if (type === DYN || PRIMITIVES.includes(type) || type === 'unit' || type === 'nullunit' || type === 'symbol') return true;
     const inner = ctx.nullishOf(type) ?? ctx.definedOf(type);
     if (inner) return boxable(inner);
     const members = ctx.unionOf(type);
@@ -718,7 +718,7 @@ export function createDynamic(ctx) {
       const value = lower(one(), locals);
       if (value.type !== DYN) return undefined;
       const op = { String: 'text', Number: 'number', Boolean: 'truthy' }[callee.text];
-      return { type: { text: 'text', number: 'f64', truthy: 'bool' }[op], ir: dyn(op, [value.ir]) };
+      return { type: { text: 'text', number: 'f64', truthy: 'bool' }[op], ir: dyn(op, [value.ir], op === 'text' ? { name: 'String' } : {}) };
     }
     if ((ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) && dynamicIn(callee.expression, locals)) {
       const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
@@ -1004,7 +1004,7 @@ export function createDynamic(ctx) {
           // (An object a dynamic value holds as it is compares by identity.)
           const members = ctx.unionOf(side.type) ?? [ctx.definedOf(side.type) ?? ctx.nullishOf(side.type) ?? side.type];
           if (side.type !== DYN && side.type !== 'undefined' && side.type !== 'error' && !unboxable(side.type) && !ctx.boxedError({ type: side.type })
-              && !members.every(member => PRIMITIVES.includes(member) || COMPARED.includes(ctx.hosts.kindOf(member)) || /^(?:bytes$|typed<)/u.test(member))) {
+              && !members.every(member => PRIMITIVES.includes(member) || member === 'symbol' || COMPARED.includes(ctx.hosts.kindOf(member)) || /^(?:bytes$|typed<)/u.test(member))) {
             // (A record without identity: the program is lowered again with one.)
             ctx.wantIdentity(side.type, checker.getTypeAtLocation(sideNode));
             fail(sideNode, `comparing a dynamically typed value with ${side.type} is unsupported`);
@@ -1415,5 +1415,5 @@ export function createDynamic(ctx) {
   return { gather, objectPattern, arrayPattern, patternSource, sameValue, boxable, boxedPrimitive, viewable: target => target !== DYN && !unboxable(target) && !/^fn</u.test(target), snapshot, anyArray, compoundAssign, checkedReceiver, elements, isDynamic, isDynamicNode, mark: symbol => marked.add(symbol), markMissing: symbol => missing.add(symbol), box, unbox, narrow, unboxable, expression, typeofTest, update, deletion, forOf,
     dataReason, calleeText,
     fromOptional: ir => dyn('fromoptional', [ir]), truthy: value => ({ type: 'bool', ir: dyn('truthy', [value.ir]) }),
-    text: value => dyn('text', [value.ir]), parse: (text, reviver) => ({ type: DYN, ir: dyn('parse', reviver ? [text.ir, reviver] : [text.ir]) }) };
+    text: (value, string) => dyn('text', [value.ir], string ? { name: 'String' } : {}), parse: (text, reviver) => ({ type: DYN, ir: dyn('parse', reviver ? [text.ir, reviver] : [text.ir]) }) };
 }

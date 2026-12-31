@@ -1410,6 +1410,16 @@ Host APIs:
 - Values of no known type (`unknown`, `Record<string, unknown>`) hold typed arrays, tell them apart
   with `instanceof`, compare and convert them, and are read back as them, also after a predicate for
   a union (`value is string | Uint8Array`).
+- Classes and interfaces of a package that a program only imports as types (`import type { Doc } from
+  'yjs'`) need no `--compile-package`: they are converted as structs of the members the program uses,
+  which its caller provides. The same holds for interfaces of modules whose code the program does not
+  run.
+- Symbols can be kept in values of no known type. Fixed: a caught symbol in a template or a
+  concatenation gave its text where JavaScript throws a `TypeError`.
+- Fixed: the conversion stopped with "Maximum call stack size exceeded" for exported types that lead
+  to ever larger ones of themselves (`map(): List<List<T>>`).
+- A function parameter or local function can be given to a function property or method that takes one
+  (`emitter.on('change', listener)`).
 - Callbacks of promises can use an options parameter of the function around them where nothing in the
   program changes it.
 

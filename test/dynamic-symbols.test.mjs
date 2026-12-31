@@ -51,3 +51,21 @@ function first(o: any): string { return String(o?.[A]); }
 function pick(n: number): Row | undefined { return n ? { name: 'x', [A]: n } : undefined; }
 export function main(): string { return first(pick(1)) + first(pick(0)); }
 `, ['main']));
+
+test('symbols themselves are held, compared and converted', t => compareStrings(t, `
+const L: unique symbol = Symbol('x:local');
+const bad = (f: () => unknown): string => { try { return String(f()); } catch (e) { return (e as Error).message; } };
+export function main(): string {
+  const seen: unknown[] = [];
+  const emit = (o: unknown): void => { seen.push(o); };
+  emit(L); emit('a'); emit(Symbol('x:local')); emit(Symbol.for('q')); emit(L);
+  let thrown = ''; try { thrown = \`\${seen[0]}\`; } catch (e) { thrown = String(e); }
+  return seen.map(o => String(o === L) + typeof o + String(o)).join() + JSON.stringify(seen) + JSON.stringify({ a: seen[0], b: 1 }) + String(seen[0] === seen[4]) + thrown + Boolean(seen[0]) + [seen[2], 1].map(String).join('-') + bad(() => seen.join()) + bad(() => 'a' + (seen[0] as any)) + bad(() => Number(seen[0])) + bad(() => String([seen[0]]));
+}
+`, ['main']));
+test('a caught symbol converts only through String', t => compareStrings(t, `
+const bad = (f: () => unknown): string => { try { return String(f()); } catch (e) { return e instanceof Error ? e.message : 'other'; } };
+export function main(): string {
+  try { throw Symbol('s'); } catch (e) { return String(e) + bad(() => \`\${e}\`) + bad(() => 'a' + (e as any)) + typeof e; }
+}
+`, ['main']));

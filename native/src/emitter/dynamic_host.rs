@@ -192,6 +192,7 @@ impl Emitter<'_> {
                 || ty == Scalar::unit()
                 || ty == Scalar::dynamic()
                 || ty == Scalar::date()
+                || ty == Scalar::symbol()
                 || ty.view_name().is_some()
                 || ty.class_name().is_some() && ty.record_name().is_none()
         }

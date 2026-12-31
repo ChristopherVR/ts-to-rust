@@ -227,19 +227,35 @@ function testedClasses(node, checker, classOf) {
   return [{ tested, held: parts.length && held.every(Boolean) ? held : [tested] }];
 }
 
+// The types of one declaration that are looked into as they are (see `exportedClasses`).
+const INSTANTIATIONS = 100;
+
 // The classes whose instances (or which themselves) a caller of the entry's exports can hold.
 function exportedClasses(program, checker, entry) {
   const found = new Set();
   const seen = new Set();
+  // Types still to look into, and how many of each declaration's have been. (A generic type can
+  // lead to ever larger ones of itself, `map(): List<List<T>>`: what its later ones hold, the
+  // declaration's own type and their type arguments show.)
+  const pending = [];
+  const made = new Map();
   const visit = type => {
     if (!type || seen.has(type)) return;
     seen.add(type);
+    pending.push(type);
+  };
+  const look = type => {
     if (type.isUnionOrIntersection()) return type.types.forEach(visit);
     if (type.objectFlags & ts.ObjectFlags.Reference) checker.getTypeArguments(type).forEach(visit);
     type.aliasTypeArguments?.forEach(visit);
     const declarations = type.symbol?.declarations ?? [];
     for (const declaration of declarations) if (ts.isClassLike(declaration)) found.add(declaration);
     if (declarations.some(declaration => program.isSourceFileDefaultLibrary(declaration.getSourceFile()))) return undefined;
+    if (type.symbol) {
+      const count = made.get(type.symbol) ?? 0;
+      made.set(type.symbol, count + 1);
+      if (count >= INSTANTIATIONS) return type.target && visit(type.target);
+    }
     for (const signature of [...type.getCallSignatures(), ...type.getConstructSignatures()]) {
       for (const parameter of signature.getParameters()) visit(checker.getTypeOfSymbol(parameter));
       visit(checker.getReturnTypeOfSignature(signature));
@@ -255,5 +271,6 @@ function exportedClasses(program, checker, entry) {
     visit(target.flags & ts.SymbolFlags.Value ? checker.getTypeOfSymbol(target) : undefined);
     if (target.flags & (ts.SymbolFlags.Class | ts.SymbolFlags.Interface | ts.SymbolFlags.TypeAlias)) visit(checker.getDeclaredTypeOfSymbol(target));
   }
+  while (pending.length) look(pending.pop());
   return found;
 }
