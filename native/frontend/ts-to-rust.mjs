@@ -28834,6 +28834,22 @@ function analyzePackage(pkg, errors, imported2, argumentsAt, memberNames) {
   }, imported: imported2 });
   return { model, types };
 }
+function typedPackage(pkg, names2, argumentsAt, inputs, memberNames) {
+  const typed = (called) => {
+    const { model, types } = analyzePackage(pkg, void 0, names2, argumentsAt, called);
+    const used3 = types.consumerMethods.size ? new Set(inputs.flatMap((input) => [...usedNames(input, types.consumerMethods)])) : memberNames;
+    return { model, types, files: emitPackage(model, types, names2, { memberNames: used3 }) };
+  };
+  try {
+    return typed(memberNames);
+  } catch (error) {
+    try {
+      return typed(void 0);
+    } catch {
+      throw error;
+    }
+  }
+}
 function lowerPackages(input, projectRoot, names2, sources = [input], { builtinPackages = [], callers, programEdits, programImports } = {}) {
   const builtins2 = builtinPackageMap(builtinPackages);
   const packages = names2.map((name) => loadPackage(name, dirname8(input), projectRoot, { builtinPackages: builtins2 }));
@@ -28855,7 +28871,7 @@ function lowerPackages(input, projectRoot, names2, sources = [input], { builtinP
   for (const pkg of packages) {
     const imported2 = sources.map((file) => importedNames(file, pkg.name));
     const names3 = imported2.includes(void 0) ? void 0 : /* @__PURE__ */ new Set([...imported2.flatMap((set) => [...set]), ...programImports?.get(pkg.name) ?? []]);
-    const { model, types } = analyzePackage(pkg, void 0, names3, argumentsAt, memberNames);
+    const { model, types, files } = typedPackage(pkg, names3, argumentsAt, inputs, memberNames);
     for (const [name, text2] of types.consumerMethods) {
       const source = name.getSourceFile();
       if (!edits.has(source)) edits.set(source, []);
@@ -28874,8 +28890,6 @@ function lowerPackages(input, projectRoot, names2, sources = [input], { builtinP
       );
     }
     environment.push(...model.environment);
-    const used3 = types.consumerMethods.size ? new Set(inputs.flatMap((input2) => [...usedNames(input2, types.consumerMethods)])) : memberNames;
-    const files = emitPackage(model, types, names3, { memberNames: used3 });
     for (const file of files.values()) virtual.set(resolve6(file.path), file);
     if (process.env.TS_TO_RUST_DUMP_PACKAGE) for (const file of files.values()) process.stderr.write(`--- ${file.path}
 ${file.text}

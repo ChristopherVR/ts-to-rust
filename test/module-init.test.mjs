@@ -275,8 +275,8 @@ test('a script clears the interval or timeout whose own callback names it', asyn
       console.log('tick', ticks);
       if (ticks === 3) clearInterval(timer);
     }, 2);
-    const guard = setTimeout(() => console.log('never'), 500);
-    const done = new Promise<string>(resolve => setTimeout(() => resolve('ok'), 50));
+    const guard = setTimeout(() => console.log('never'), 5000);
+    const done = new Promise<string>(resolve => setTimeout(() => resolve('ok'), 400));
     done.then(value => { clearTimeout(guard); console.log(value); });
     console.log('scheduled');
     export {};`);

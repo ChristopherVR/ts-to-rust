@@ -160,6 +160,28 @@ function analyzePackage(pkg, errors, imported, argumentsAt, memberNames) {
   return { model, types };
 }
 
+// A package's analysis and typed modules, first without the methods nothing calls. What those
+// say may be all there is to know of code that is kept (a function only they call, held in a
+// property the constructor sets): a package that cannot be typed so is typed with all of them.
+function typedPackage(pkg, names, argumentsAt, inputs, memberNames) {
+  const typed = called => {
+    const { model, types } = analyzePackage(pkg, undefined, names, argumentsAt, called);
+    const used = types.consumerMethods.size
+      ? new Set(inputs.flatMap(input => [...usedNames(input, types.consumerMethods)]))
+      : memberNames;
+    return { model, types, files: emitPackage(model, types, names, { memberNames: used }) };
+  };
+  try {
+    return typed(memberNames);
+  } catch (error) {
+    try {
+      return typed(undefined);
+    } catch {
+      throw error;
+    }
+  }
+}
+
 // Analyze the packages and return the typed modules that replace their JavaScript. `sources`
 // are the program's TypeScript modules (the input and every module it reaches): a package
 // imported by a dependency of the input keeps what that dependency imports and names.
@@ -191,7 +213,7 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
     const imported = sources.map(file => importedNames(file, pkg.name));
     const names = imported.includes(undefined) ? undefined
       : new Set([...imported.flatMap(set => [...set]), ...programImports?.get(pkg.name) ?? []]);
-    const { model, types } = analyzePackage(pkg, undefined, names, argumentsAt, memberNames);
+    const { model, types, files } = typedPackage(pkg, names, argumentsAt, inputs, memberNames);
     for (const [name, text] of types.consumerMethods) {
       const source = name.getSourceFile();
       if (!edits.has(source)) edits.set(source, []);
@@ -209,10 +231,6 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
         { start: node.end, end: node.end, text: ` as ${SELECTED} ${text}${optional ? ' | undefined' : ''})` });
     }
     environment.push(...model.environment);
-    const used = types.consumerMethods.size
-      ? new Set(inputs.flatMap(input => [...usedNames(input, types.consumerMethods)]))
-      : memberNames;
-    const files = emitPackage(model, types, names, { memberNames: used });
     for (const file of files.values()) virtual.set(resolve(file.path), file);
     if (process.env.TS_TO_RUST_DUMP_PACKAGE) for (const file of files.values()) process.stderr.write(`--- ${file.path}\n${file.text}\n`);
     for (const file of files.values()) {

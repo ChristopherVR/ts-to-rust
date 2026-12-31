@@ -248,3 +248,14 @@ test('a module naming xmldom classes through the alias of another module compile
   const { status, stdout, stderr } = compile(...FLAGS);
   assert.equal(status, 0, stderr || stdout);
 });
+
+// A module that only names DOM types makes no parser: xmldom's own code that nothing calls says
+// what the parser's properties hold.
+test('a module naming DOM types and making no parser compiles', t => {
+  const { write, compile } = workspace(t, XMLDOM);
+  write('entry.ts', `export const seen = new WeakSet<Node>();
+export const forget = (root: Element): Element => { seen.delete(root.ownerDocument as unknown as Node); return root; };
+`);
+  const { status, stdout, stderr } = compile(...FLAGS);
+  assert.equal(status, 0, stderr || stdout);
+});
