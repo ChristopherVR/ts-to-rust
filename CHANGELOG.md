@@ -1425,6 +1425,8 @@ Host APIs:
   (`emitter.on('change', listener)`).
 - Callbacks of promises can use an options parameter of the function around them where nothing in the
   program changes it.
+- Fixed: `Object.keys`, `in`, spreads and rests of an object still had a property that was deleted through
+  another type of the object, where its own type requires the property (`p: number | undefined`).
 
 ## 0.1.0
 

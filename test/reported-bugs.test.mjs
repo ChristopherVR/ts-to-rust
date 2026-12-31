@@ -195,11 +195,6 @@ export function f(): string {
 class Dog { name = 'rex'; }
 function kennel() { return new Dog(); }
 export function f(): string { console.log([kennel(), Dog]); return ''; }`, /a union of a class value and other values is unsupported/u],
-    ['map whose callback changes the array it maps', `
-export function f(): string {
-  const xs = [1, 2, 3];
-  return xs.map((x, i) => { xs[i] = 0; return x; }).join(',');
-}`, /an array cannot change while for...of iterates it/u],
     ['comparing a function value chosen at run time', `
 function f(x: number): number { return x + 1; }
 function g(x: number): number { return x + 2; }
@@ -391,3 +386,10 @@ export function f(): string { return String([kennel('!'), Dog].length); }`,
     /a class in a function used as a value can only be constructed/u],
   ]);
 });
+
+test('map whose callback changes the array it maps', t => compareStrings(t, `
+export function run(): string {
+  const xs = [1, 2, 3];
+  return xs.map((x, i) => { xs[i] = 0; return x; }).join(',') + xs.map((x, i) => { xs[2] = 7; return x + i; }).join(',') + xs.join();
+}
+`, ['run']));

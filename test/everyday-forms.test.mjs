@@ -178,9 +178,6 @@ test('an awaited value and a promise are stored in an entry and given', t => com
 test('forms that would differ from Node.js fail at conversion', t => rejects(t, [
   ['a value that replaces the dictionary', `class C { c: Record<string, number> = {}; reset(): number { this.c = {}; return 5; } go(): number { return (this.c['a'] = this.reset()); } }
 export function run(): string { const x = new C(); const old = x.c; const v = x.go(); return v + JSON.stringify(x.c) + JSON.stringify(old); }`, /cannot replace the dictionary/u],
-  ['a spread that brings a key the type leaves out', `interface U { a: number; b: number } interface X extends U { z: number }
-const up = (u: U, p: Partial<U>): U => ({ ...u, ...p });
-export function run(): string { const x: X = { z: 9, a: 5, b: 6 }; return JSON.stringify(up({ a: 1, b: 2 }, x)); }`, /property order/u],
   ['flat over tuples', `export function run(): string { const a: [string, number][] = [['a', 1], ['b', 2]]; return String(a.flat().length); }`, /only sometimes arrays/u],
 ]));
 
@@ -294,3 +291,9 @@ export function g(bytes: Uint8Array): string { return String.fromCharCode(...byt
 export function f(): string { return g(new Uint8Array([65, 66, 67, 68, 69, 70, 71])); }
 `, ['f']);
 });
+
+test('a spread brings a key its type leaves out', t => compareStrings(t, `
+interface U { a: number; b: number } interface X extends U { z: number }
+const up = (u: U, p: Partial<U>): U => ({ ...u, ...p });
+export function run(): string { const x: X = { z: 9, a: 5, b: 6 }; return JSON.stringify(up({ a: 1, b: 2 }, x)); }
+`, ['run']));

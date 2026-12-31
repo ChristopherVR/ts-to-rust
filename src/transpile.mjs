@@ -3451,6 +3451,11 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       }
     }
   }
+  // Whether an object may lack the property a type declares: an optional one, or one that may be
+  // `undefined`, which another type of the object can declare optional and delete.
+  function canLack(property, field) {
+    return Boolean(property.flags & ts.SymbolFlags.Optional) || mayBeUndefined(field.type);
+  }
   function notePresence(key, origin) {
     if (!presence.has(key)) presence.set(key, { facts: new Set(), edges: new Set() });
     const entry = presence.get(key);
@@ -11056,7 +11061,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
             // A required property is always present: the spread copies it, `undefined` or not.
             // (A literal spread here has the type expected of the whole object, which may list more.)
             const checked = recordProperty(sourceType, sourceField.name);
-            const optional = sourceField.hidden || !checked || Boolean(checked.flags & ts.SymbolFlags.Optional);
+            const optional = sourceField.hidden || !checked || canLack(checked, sourceField);
             const own = () => optional ? ownField(input.type, sourceField, input.ir) : TRUE;
             // An absent field leaves the earlier value: a missing `T | null | undefined` one, not one holding `null`.
             const mayLack = optional && Boolean(definedOf(sourceField.type) || nullishOf(sourceField.type));
@@ -13058,7 +13063,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       const offset = next();
       for (const field of recordFields(input.type)) {
         if (field.name === table.key) continue;
-        const optional = recordProperty(checked, field.name)?.flags & ts.SymbolFlags.Optional;
+        const property = recordProperty(checked, field.name);
+        const optional = property && canLack(property, field);
         const copied = optional ? bind(both(guard, ownField(input.type, field, held))) : guard;
         const rank = { ...initialRank };
         reads.push({ name, field: field.name, input: held, rank });
@@ -13174,7 +13180,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     // record, also where one has a property only beyond its type.)
     const lacks = (field, type) => {
       const property = recordProperty(type, field.name);
-      return Boolean(field.hidden || (property ? property.flags & ts.SymbolFlags.Optional : mayBeUndefined(field.type)));
+      return Boolean(field.hidden || (property ? canLack(property, field) : mayBeUndefined(field.type)));
     };
     // The keys written over a leading spread whose object may lack them, with the number of new keys before each.
     const rewritten = new Map();
@@ -13437,7 +13443,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const optional = field => {
       if (field.hidden || variantOnly(field)) return true;
       const property = recordProperty(source, field.name);
-      return property ? Boolean(property.flags & ts.SymbolFlags.Optional) : Boolean(definedOf(field.type));
+      return property ? canLack(property, field) : Boolean(definedOf(field.type));
     };
     const sparse = fields.some(optional);
     let type = paired ? arrayOf(tupleFromFields([{ name: '_0', type: 'symbol' }, { name: '_1', type: DYN }]))
@@ -14763,7 +14769,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       // A field of only some variants of a union record (no property of the union) is present
       // when it holds a value, as an optional property is.
       const property = recordProperty(source, field.name);
-      if (property && !(property.flags & ts.SymbolFlags.Optional)) return matches;
+      if (property && !canLack(property, field)) return matches;
       return { kind: 'binary', op: '&&', left: matches,
         right: ownField(object.type, field, { kind: 'variable', name }) };
     });

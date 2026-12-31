@@ -45,3 +45,26 @@ test("deletes seen through another type and while enumerating keys", t => progra
      return [Object.keys(b).join(), JSON.stringify(b), Object.values(b).length, 'p' in b, JSON.stringify(new K().clear()), seen.join()].join('|'); }
   `,
 }));
+
+test('a property deleted through another type is missing where its own type requires it', t => compareStrings(t, `
+interface A { p?: number | undefined; q?: string }
+interface B { p: number | undefined; q?: string }
+export function run(): string { const b: B = { p: 3, q: 'k' }; const a: A = b; delete a.p; return [Object.keys(b).join(), 'p' in b].join('|'); }
+`, ['run']));
+
+test('spreads and rests of an object lack its deleted properties', t => compareStrings(t, `
+interface A { p?: number | undefined; q?: string }
+interface B { p: number | undefined; q?: string }
+export function run(): string { const b: B = { p: 3, q: 'k' }; const a: A = b; delete a.p; const c = { ...b }; const d = { z: 1, ...b, r: 2 }; const { q, ...rest } = b; b.p = 4; return [Object.keys(c).join(), Object.keys(d).join(), Object.keys(rest).join(), Object.keys(b).join(), Object.hasOwn(b, 'p'), String(q), Object.entries(b).length, 'p' in c].join('|'); }
+`, ['run']));
+
+test('an object without a property its type requires lacks it', t => compareStrings(t, `
+interface B { p: number | undefined; q?: string }
+export function run(): string { const b = { q: 'k' } as B; const c: B = { p: undefined, q: 'z' }; return [Object.keys(b).join(), 'p' in b, Object.keys(c).join(), 'p' in c, JSON.stringify(Object.entries(c))].join('|'); }
+`, ['run']));
+
+test('a spread brings a property holding undefined', t => compareStrings(t, `
+interface B { p: number | undefined; q?: string }
+export function run(): string { const b: B = { p: undefined, q: 'k' }; const o: B = { p: 1, q: 'a' }; const c = { ...o, ...b }; const d = { ...b, p: 5 }; const e: B = { ...c, p: undefined };
+  return [JSON.stringify(c), Object.keys(c).join(), String(c.p), Object.keys(d).join(), Object.keys(e).join(), 'p' in e].join('|'); }
+`, ['run']));

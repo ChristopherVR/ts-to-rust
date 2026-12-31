@@ -134,16 +134,6 @@ test('a later spread adds its keys in the order its one source has', async t => 
 `, ['main']);
 });
 
-test('record enumeration rejects ambiguous order', async t => {
-  await rejects(t, [
-    ['later spread', `export function f(flip: boolean): string {
-      const p: { a: number; b: number } = flip ? { b: 2, a: 1 } : { a: 1, b: 2 };
-      const q = { c: 3, ...p };
-      return Object.keys(q).join();
-    }`, /needs the property order|cannot track the property order/u],
-  ]);
-});
-
 test('record fields evaluate in source order regardless of the declared shape', async t => {
   await compareStrings(t, `
 const key = Symbol('key');
@@ -214,3 +204,12 @@ export function read(): number {
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /noUncheckedIndexedAccess is off/u);
 });
+
+test('record enumeration follows an object spread after other keys', t => compareStrings(t, `
+function f(flip: boolean): string {
+      const p: { a: number; b: number } = flip ? { b: 2, a: 1 } : { a: 1, b: 2 };
+      const q = { c: 3, ...p };
+      return Object.keys(q).join() + JSON.stringify(q);
+}
+export function run(): string { return f(true) + f(false); }
+`, ['run']));

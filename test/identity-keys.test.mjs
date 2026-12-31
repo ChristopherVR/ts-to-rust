@@ -232,10 +232,6 @@ test('plain errors as keys and in searches', async t => {
 
 test('keys that need one object seen as two record types stay refused', async t => {
   await rejects(t, [
-    ['a narrower record key', `interface Named { name: string }
-interface User { name: string; age: number }
-export function f(): boolean { const u: User = { name: 'a', age: 1 }; const s = new Set<Named>(); s.add(u); return s.has(u); }
-`, /expected record<Named>, got record<User>/u],
     ['a union of record types as a key', `interface Dog { kind: 'dog' }
 interface Cat { kind: 'cat' }
 export function f(): number { const s = new Set<Dog | Cat>(); return s.size; }
@@ -244,3 +240,9 @@ export function f(): number { const s = new Set<Dog | Cat>(); return s.size; }
 `, /WeakSet keys and targets must be/u],
   ]);
 });
+
+test('an object is found in a Set of a narrower type', t => compareStrings(t, `
+interface Named { name: string }
+interface User { name: string; age: number }
+export function run(): string { const u: User = { name: 'a', age: 1 }; const s = new Set<Named>(); s.add(u); return String(s.has(u)) + JSON.stringify([...s]); }
+`, ['run']));
