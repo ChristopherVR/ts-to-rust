@@ -53,6 +53,38 @@ export function main(): string {
 }
 `, ['main']));
 
+test('in switch clauses, branches and loops, with names that shadow others', t => compareStrings(t, `
+interface C { n: number; tag?: string }
+interface S { a?: C; b?: C }
+const tag = 'outer', x = 'X';
+function pick(kind: number, s: S): S {
+  switch (kind) {
+    case 1: { return s; }
+    case 2: const tag = 'inner'; return Object.fromEntries(Object.entries(s).map(([k, v]) => [k, { ...v, tag }])) as S;
+    default: if (kind > 5) return Object.fromEntries(Object.entries(s).map(([k, v]) => [k, { ...v, tag: tag2() + k }])) as S;
+  }
+  return Object.fromEntries(Object.entries(Object.fromEntries(Object.entries(s).map(([k, v]) => [k, { ...v, n: v.n * 10 }])) as S).map(([k, v]) => [k, { ...v, n: v.n + 1 }])) as S;
+}
+function tag2(): string { return tag; }
+export function main(): string {
+  const s: S = { b: { n: 1 }, a: { n: 2, tag: 't' } };
+  const out = [1, 2, 9, 3].map(kind => pick(kind, s));
+  for (const x of ['p', 'q']) { out.push(Object.fromEntries(Object.entries(s).map(([k, v]) => [k, { ...v, tag: x }])) as S); }
+  return JSON.stringify(out) + (out[0] === s) + x;
+}
+`, ['main']));
+
+test('as the only statement of a loop', t => compareStrings(t, `
+interface C { n: number; tag?: string }
+interface S { a?: C; b?: C }
+const x = 'X';
+export function main(): string {
+  const s: S = { b: { n: 1 }, a: { n: 2, tag: 't' } }; const out: S[] = [];
+  for (const x of ['p', 'q']) out.push(Object.fromEntries(Object.entries(s).map(([k, v]) => [k, { ...v, tag: x }])) as S);
+  return JSON.stringify(out) + x;
+}
+`, ['main']));
+
 test('an object with properties its type does not declare is refused', t => {
   const { write, compile } = workspace(t);
   write('entry.ts', `interface Item { n: number }

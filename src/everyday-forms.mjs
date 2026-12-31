@@ -273,10 +273,12 @@ function mappedProperties(node, list, context) {
       || !checker.isTypeAssignableTo(type, result) || !checker.isTypeAssignableTo(result, type)) return;
   // The function that makes it stands before the statement, where all that the callback names is known.
   let place = node;
-  while (!(ts.isStatement(place) && place.parent && (ts.isBlock(place.parent) || ts.isSourceFile(place.parent)))) {
+  const alone = part => ts.isIterationStatement(part.parent, false) || ts.isIfStatement(part.parent);
+  while (!(ts.isStatement(place) && (ts.isBlock(place.parent) || ts.isSourceFile(place.parent) || ts.isCaseOrDefaultClause(place.parent) || alone(place)))) {
     if (ts.isArrowFunction(place.parent) && place.parent.body === place) break;
     place = place.parent;
-    if (!place || ts.isClassElement(place) || ts.isParameter(place)) return;
+    // (A loop declares names that mean something else before it.)
+    if (!place || ts.isClassElement(place) || ts.isParameter(place) || ts.isIterationStatement(place, false)) return;
   }
   // (One at a time before one statement: the next pass takes another.)
   context.hoisted ??= new Set();
@@ -284,7 +286,8 @@ function mappedProperties(node, list, context) {
   context.hoisted.add(place);
   const path = part => ts.isIdentifier(part) || ts.isPropertyAccessExpression(part) && ts.isIdentifier(part.name) && path(part.expression);
   const from = path(source) ? `NonNullable<typeof ${source.getText()}>` : printed(checker, type, node);
-  const name = `__mapped${node.getStart()}`;
+  let name = `__mapped${node.getStart()}`;
+  while (node.getSourceFile().text.includes(name)) name += '_';
   const value = pair.elements[1];
   const present = checker.getTypeAtLocation(held);
   // (Under `exactOptionalPropertyTypes` a property that is there holds no `undefined` its type does not name.)
@@ -297,7 +300,8 @@ function mappedProperties(node, list, context) {
   const maker = [{ text: `const ${name} = (__from: ${from}) => { const __to = { ...__from }; for (const ${key.text} of Object.keys(__to) as (keyof typeof __to)[]) { `
     + `const ${held.text} = __to[${key.text}]${mayMiss ? '' : '!'}; const __made: (typeof __to)[keyof typeof __to] | undefined = ` },
     { text: value.getText(), origin: value.getStart(), verbatim: true }, { text: `;\n// @ts-ignore\n__to[${key.text}] = __made; } return __to; };\n` }];
-  if (ts.isStatement(place)) list.push({ start: place.getStart(), end: place.getStart(), parts: maker });
+  if (ts.isStatement(place) && alone(place)) list.push({ start: place.getStart(), end: place.getStart(), parts: [{ text: '{ ' }, ...maker] }, { start: place.end, end: place.end, text: ' }' });
+  else if (ts.isStatement(place)) list.push({ start: place.getStart(), end: place.getStart(), parts: maker });
   else list.push({ start: place.getStart(), end: place.getStart(), parts: [{ text: '{ ' }, ...maker, { text: 'return ' }] }, { start: place.end, end: place.end, text: '; }' });
   list.push({ start: node.getStart(), end: node.end, text: `${name}(${source.getText()})` });
 }
