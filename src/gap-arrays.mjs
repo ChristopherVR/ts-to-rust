@@ -1000,10 +1000,10 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
       || !KEEPING.has(name);
   }
   // Whether `xs.map(f)` stores an element for each of an array without gaps: a callback that runs no
-  // other code leaves none in it.
+  // other code leaves none in it. (Where the result is read at once, `join` or a loop, either reads the same.)
   function fills(node, callee) {
     const fn = inline(node.arguments[0]);
-    if (!fn || !types.members(typeAt(callee.expression)).every(part => types.isArray(part) && !types.gapped(part))) return false;
+    if (!fn || readAtOnce(node) || !types.members(typeAt(callee.expression)).every(part => types.isArray(part) && !types.gapped(part))) return false;
     let shrinks = false;
     (function visit(at) {
       if (ts.isDeleteExpression(at) || ts.isBinaryExpression(at) && ts.isAssignmentOperator(at.operatorToken.kind)
