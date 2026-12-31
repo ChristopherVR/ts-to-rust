@@ -158,9 +158,7 @@ export async function main(): Promise<string> {
   return log.join();
 }
 `, ['main']));
-test('a result that is not a promise in every branch stays refused', t => rejects(t, [
-  ['typeof of the result', 'export async function f(g: () => number | Promise<number>): Promise<string> { const r = g(); return typeof r; }',
-    /a call whose result is a value or a promise of it must be awaited directly/],
+test('a typed timer handle given to an unknown parameter stays refused', t => rejects(t, [
   ['a typed handle given to an unknown parameter', 'export function f(): string { const h: unknown = setTimeout(() => {}, 1); const t = setTimeout(() => {}, 1); const k = (x: unknown): string => String(x === h); return k(t); }',
     /a timer handle given to code that does not know its type is unsupported/],
 ]));

@@ -255,6 +255,12 @@ export function createPromiseLowering(ctx) {
   // promise already resolved with it.
   function coerce(value, target, node) {
     const inner = promisedOf(target);
+    const union = ctx.unionAt(ctx.definedOf(value.type) ?? value.type);
+    if (union && node && !ts.isFunctionLike(node) && union.members.some(promisedOf) && eitherPromise(ctx.typeAt(node))) {
+      // A value or a promise of one, where only one of them would do.
+      if (inner) return eitherAdopted(value, union, target, node);
+      if (!ctx.unionAt(ctx.definedOf(target) ?? target)?.members.some(promisedOf) && target !== 'dyn') fail(node, `a value that may be a promise used as ${target}`);
+    }
     if (!inner) return undefined;
     // `Promise.reject(error)` is a promise of any type.
     if (value.ir?.kind === 'promisereject') return { ...value.ir, type: target };
@@ -396,6 +402,35 @@ export function createPromiseLowering(ctx) {
     return all;
   }
 
+  // Whether a type is a value or a promise (`number | Promise<number>`).
+  function eitherPromise(type) {
+    return Boolean(type?.isUnion?.()) && type.types.some(isPromiseType) && !type.types.every(isPromiseType);
+  }
+
+  // Such a value, returned where promises are adopted: its promise, or one that holds the value
+  // and takes no job more than the value would.
+  function eitherAdopted(value, union, target, node) {
+    const name = ctx.receiverName();
+    const input = { kind: 'variable', name };
+    const optional = value.type !== union.type;
+    const held = optional ? { kind: 'unwrap', value: input } : input;
+    const arm = type => {
+      const ir = { kind: 'union', op: 'get', value: held, type };
+      if (!promisedOf(type)) return { kind: 'promisevalue', value: ctx.coerce({ type, ir }, promisedOf(target), node) };
+      return type === target ? ir : promiseView({ type, ir }, target, node) ?? fail(node, `returning a value that may be a promise as ${target} is unsupported`);
+    };
+    let then = union.members.slice(0, -1).reduceRight((no, type) => ({ kind: 'conditional',
+      test: { kind: 'union', op: 'is', value: held, type }, yes: arm(type), no }), arm(union.members.at(-1)));
+    if (optional) {
+      if (value.type !== `optional<${union.type}>` || ctx.definedOf(promisedOf(target)) === undefined) {
+        fail(node, `returning a value that may be a promise as ${target} is unsupported`);
+      }
+      then = { kind: 'conditional', test: { kind: 'isundefined', value: input, negate: false },
+        yes: { kind: 'promisevalue', value: { kind: 'undefined', type: promisedOf(target) } }, no: then };
+    }
+    return { kind: 'bind', name, value: value.ir, then };
+  }
+
   // The values a `then` or `catch` handler returns where the derived promise holds a wider
   // value than they promise: only adopted, so a view of them (`promiseView`) is returned.
   const adoptedReturns = new WeakSet();
@@ -471,7 +506,7 @@ export function createPromiseLowering(ctx) {
     const promised = node => {
       node = ctx.stripParens(node);
       if (ts.isConditionalExpression(node) && isAsync(fnNode)) return promised(node.whenTrue) || promised(node.whenFalse);
-      return isPromiseType(ctx.typeAt(node)) || isThenable(ctx.typeAt(node));
+      return isPromiseType(ctx.typeAt(node)) || isThenable(ctx.typeAt(node)) || eitherPromise(ctx.typeAt(node));
     };
     if (!ts.isBlock(fnNode.body)) return promised(fnNode.body);
     return returnsOf(fnNode.body).some(statement => statement.expression && promised(statement.expression));

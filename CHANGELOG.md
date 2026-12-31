@@ -1478,6 +1478,8 @@ Host APIs:
   another type of the object, where its own type requires the property (`p: number | undefined`).
 - Objects made as `Record<string, unknown>` and given a type with arrays (`out as unknown as Config`) keep
   those arrays shared, also where the program changes them later.
+- A call that returns a value or a promise of it can be kept, passed on, tested with `typeof` and returned
+  from async functions, with the jobs JavaScript takes.
 
 ## 0.1.0
 

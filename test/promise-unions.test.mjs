@@ -61,3 +61,55 @@ test('Object.prototype.toString names a promise', t => compareAwaited(t, `
 function tag(v: string | Promise<string>): string { return Object.prototype.toString.call(v); }
 export async function run(): Promise<string> { return tag('a') + tag(Promise.resolve('b')) + Object.prototype.toString.call(Promise.resolve(1)); }
 `, ['run']));
+
+test('results that may be promises are passed on, kept and tested', t => compareAwaited(t, `
+type M<T> = T | Promise<T>;
+const log: string[] = [];
+function pick(n: number): M<number> { return n % 2 ? n : Promise.resolve(n * 10); }
+function name(n: number): M<string | null> { return n > 2 ? null : n % 2 ? 'n' + n : new Promise(ok => setTimeout(() => ok(n ? 'late' : null), 1)); }
+function pass(n: number): M<number> { return pick(n); }
+async function adopt(n: number): Promise<number> { log.push('in' + n); return pick(n); }
+function list(n: number): M<string[]> { const a = ['x' + n]; kept.push(a); return n % 2 ? a : Promise.resolve(a); }
+const kept: string[][] = [];
+function kind(v: M<number>): string { return typeof v === 'number' ? 'v' + v : v instanceof Promise ? 'p' : '?'; }
+async function ticks(tag: string, n: number): Promise<void> { for (let i = 0; i < n; i++) { log.push(tag + i); await null; } }
+export async function main(): Promise<string> {
+  const out: string[] = [kind(pick(1)), kind(pick(2)), kind(pass(3)), kind(pass(4))]; const held = pick(5); const late = pick(6);
+  out.push(typeof held, typeof late, String((await held) + (await late)));
+  const t = ticks('t', 6); const a = adopt(1).then(v => { log.push('a' + v); }); const b = adopt(2).then(v => { log.push('b' + v); }); await Promise.all([t, a, b]);
+  for (const n of [0, 1, 2, 3]) { const r = name(n); out.push(r === null ? 'null' : typeof r === 'string' ? r : 'P' + await r); }
+  const l1 = list(1); if (!(l1 instanceof Promise)) l1.push('more'); const l2 = list(2); if (l2 instanceof Promise) (await l2).push('later'); out.push(JSON.stringify(kept));
+  const box = { v: pick(8), w: pick(9) }; out.push(kind(box.v) + kind(box.w)); pick(10); const arr = [pick(1), pick(2)]; out.push(arr.map(kind).join('/'));
+  return out.join() + '|' + log.join();
+}
+`, ['main']));
+
+test('async functions and handlers return values that may be promises', t => compareAwaited(t, `
+type M<T> = T | Promise<T>;
+const log: string[] = [];
+class Item { constructor(public n: number) {} }
+function pick(n: number): M<number> { return n % 2 ? n : Promise.resolve(n * 10); }
+function name(n: number): M<string | null> { return n > 2 ? null : n % 2 ? 'n' + n : new Promise(ok => setTimeout(() => ok(n ? 'late' : null), 1)); }
+function item(n: number): M<Item> { const i = new Item(n); return n % 2 ? i : Promise.resolve(i); }
+async function adopt(n: number): Promise<number> { log.push('in' + n); return pick(n); }
+async function adoptName(n: number): Promise<string | null> { return name(n); }
+async function adoptItem(n: number): Promise<Item> { return item(n); }
+async function mixed(n: number): Promise<number> { if (n > 5) return n; if (n > 3) return pick(n); return Promise.resolve(-n); }
+const arrow = async (n: number): Promise<number> => pick(n);
+async function ticks(tag: string, n: number): Promise<void> { for (let i = 0; i < n; i++) { log.push(tag + i); await null; } }
+async function fails(n: number): Promise<number> { const no = (): M<number> => { if (n % 2) throw new Error('now'); return Promise.reject(new Error('later')); }; return no(); }
+export async function main(): Promise<string> {
+  const note = (tag: string, p: Promise<unknown>): Promise<void> => p.then(v => { log.push(tag + (v instanceof Item ? 'i' + v.n : String(v))); }, (e: Error) => { log.push(tag + e.message); });
+  await Promise.all([ticks('t', 8), note('a', adopt(1)), note('b', adopt(2)), note('c', arrow(3)), note('d', arrow(4)), note('e', mixed(6)), note('f', mixed(4)), note('g', mixed(5)), note('h', mixed(1))]);
+  log.push('|'); await Promise.all([ticks('u', 8), note('i', adoptItem(1)), note('j', adoptItem(2)), note('k', fails(1)), note('l', fails(2)),
+    note('m', Promise.resolve(1).then(v => pick(v))), note('n', Promise.resolve(2).then(v => pick(v))), note('o', Promise.reject<number>(new Error('x')).catch(() => pick(2)))]);
+  for (const n of [0, 1, 2, 3]) log.push(String(await adoptName(n)));
+  return log.join();
+}
+`, ['main']));
+
+test('typeof of a result that may be a promise', t => compareAwaited(t, `
+export async function f(g: () => number | Promise<number>): Promise<string> { const r = g(); return typeof r; }
+async function h(g: () => string | Promise<string>): Promise<string> { const r = g(); const t = typeof r; const v = await r; return t + v; }
+export async function main(): Promise<string> { return [await f(() => 1), await f(async () => 2), await h(() => 'a'), await h(() => Promise.resolve('b'))].join(); }
+`, ['main']));

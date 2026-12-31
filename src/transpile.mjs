@@ -9359,7 +9359,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     if (member_) return member_;
     const listed = namespaceKeys(node, locals);
     if (listed) return listed;
-    if (ts.isCallExpression(node)) awaitedResult(node);
+    const either = ts.isCallExpression(node) && awaitedResult(node, locals);
+    if (either) return either;
     const member = ts.isCallExpression(node) || ts.isNewExpression(node) ? stripParens(node.expression) : node;
     const keyed = namespaceKeyRead(node, member, locals);
     if (keyed) return keyed;
@@ -17450,11 +17451,13 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   // resolved at once with a value the function returns. Calls await it directly (see
   // `awaitedResult`), where both take one job.
   function awaitableResult(type) {
-    // (A union the compiler holds as it is, such as `Item | Promise<Item>`, keeps that type.)
-    if (!type.isUnion?.() || valueType(type)) return undefined;
+    if (!type.isUnion?.()) return undefined;
     const pending = type.types.filter(promises.isPromiseType);
     const values = type.types.filter(part => !promises.isPromiseType(part));
     if (pending.length !== 1 || !values.length) return undefined;
+    // (A union the compiler holds as it is, such as `Item | Promise<Item>` of a class, keeps that type.)
+    const instance = part => part.symbol?.flags & ts.SymbolFlags.Class && !part.symbol.declarations.some(item => isDefaultLibrary(item.getSourceFile()));
+    if (values.every(instance) && valueType(type)) return undefined;
     // TypeScript flattens the union: `R | Promise<R>` with `R = A | B` is `A | B | Promise<R>`.
     const [settled] = checker.getTypeArguments(pending[0]);
     const members = settled?.isUnion() ? settled.types : [settled];
@@ -17465,8 +17468,11 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   // A call whose result is a value or a promise of it is settled where it is made: awaited, or
   // given to `Promise.resolve` or as an item to `Promise.race`, `all`, `allSettled` or `any`.
   // There a value and the fulfilled promise holding it take the same jobs; elsewhere they do not
-  // (an async function returning a promise adopts it two jobs later).
-  function awaitedResult(node) {
+  // (an async function returning a promise adopts it two jobs later): there it is taken apart into
+  // the union of the value and the promise, where the compiler can hold one.
+  const resultsTaken = new WeakSet();
+  function awaitedResult(node, locals) {
+    if (resultsTaken.has(node)) return undefined;
     const signature = checker.getResolvedSignature(node);
     if (!signature || !awaitableResult(checker.getReturnTypeOfSignature(signature))) return;
     const outer = use => {
@@ -17482,7 +17488,25 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       || ts.isArrayLiteralExpression(use.parent) && promiseCall(outer(use.parent).parent, ['race', 'all', 'allSettled', 'any']);
     // (What a rewritten test asks about: src/direct-results.mjs.)
     const held = ts.isVariableDeclaration(use.parent) && ts.isIdentifier(use.parent.name) && use.parent.name.text.startsWith(HELD_RESULT);
-    if (!settled && !held) fail(node, 'a call whose result is a value or a promise of it must be awaited directly');
+    if (settled || held) return undefined;
+    const target = valueType(checker.getTypeAtLocation(node));
+    const union = target && unionAt(definedOf(target) ?? target);
+    const refuse = () => fail(node, 'a call whose result is a value or a promise of it must be awaited directly');
+    if (!union?.members.some(promisedOf)) refuse();
+    resultsTaken.add(node);
+    let result;
+    try {
+      result = expression(node, locals);
+    } finally {
+      resultsTaken.delete(node);
+    }
+    // (A declared function returns the union itself.)
+    if (unionAt(definedOf(result.type) ?? result.type)?.members.some(promisedOf)) return result;
+    if (!promisedOf(result.type)) refuse();
+    const input = { kind: 'variable', name: '__tsr_result' + chainCount++ };
+    const direct = take => ({ kind: 'promisedirect', value: input, take });
+    return { type: target, ir: { kind: 'bind', name: input.name, value: result.ir, then: { kind: 'conditional', test: direct(false),
+      yes: coerce({ type: promisedOf(result.type), ir: direct(true) }, target, node), no: coerce({ type: result.type, ir: input }, target, node) } } };
   }
 
   // Wrap numeric Math defaults in a closure matching the parameter's signature.
