@@ -1081,6 +1081,34 @@ const place: { at: number; now: number } = row.cells.length > 1 ? { at: 1, now: 
 export const ROW = String(place.now) + names.now + row.cells.map(cell => cell + '!').join('');
 ` }, ['run'], ['run: 2ca!b!truetrue1']));
 
+test('modules only import() loads get the rewrites those imported statically get', t => traces(t, `
+export async function run(): Promise<string> {
+  const { Registry, count } = await import('./lazy.js');
+  const registry = new Registry();
+  registry.set('a', 1).set('b', 2);
+  registry.set('a', 3);
+  return registry.lookup('A') + ':' + [...registry.keys()].join('') + registry.size + count(registry) + (registry instanceof Registry);
+}
+`, { 'lazy.ts': `
+import { total } from './deep.js';
+export class Registry extends Map<string, number> {
+  #folded: Map<string, number> | undefined;
+  override set(key: string, value: number): this { this.#folded = undefined; return super.set(key, value); }
+  lookup(key: string): number | undefined {
+    let folded = this.#folded;
+    if (!folded) {
+      folded = new Map<string, number>();
+      for (const [name, value] of this) folded.set(name.toUpperCase(), value);
+      this.#folded = folded;
+    }
+    return folded.get(key);
+  }
+}
+export const count = (items: Map<string, number>): number => total([...items.values()]);
+`, 'deep.ts': `
+export const total = (values: number[]): number => { const step = { at: 0, get next() { return this.at++; } }; for (const _ of values) step.next; return step.at; };
+` }, ['run'], ['run: 3:ab22true']));
+
 const LAZY = 'export const started = Date.now();\nexport async function f(): Promise<number> { return (await import(\'./lazy.js\')).N; }\n';
 test('code of a module only import() loads that something outside it can see fails at conversion', t => rejects(t, [
   ['output', LAZY, /does something the outside can see/u, { 'lazy.ts': "console.log('loaded');\nexport const N = [1].length;" }],

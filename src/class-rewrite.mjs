@@ -27,20 +27,46 @@ import { afterImports, createImporter } from './rewrite-imports.mjs';
 
 const K = ts.SyntaxKind;
 
-// The project modules `entry` imports, directly or not (no declaration files or packages).
+// The names of the modules the `import()` calls of a file load: a string each, or those of the
+// type src/modules.mjs links the alternatives of a computed one with.
+const dynamicSpecifiers = new WeakMap();
+function dynamicImportsOf(file) {
+  if (!dynamicSpecifiers.has(file)) {
+    const found = [];
+    if (/\bimport\s*(?:\(|\/[/*])/u.test(file.text)) {
+      (function visit(node, linked) {
+        if (ts.isCallExpression(node) && node.expression.kind === K.ImportKeyword && node.arguments[0]
+            && ts.isStringLiteralLike(node.arguments[0])) found.push(node.arguments[0]);
+        if (linked && ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) found.push(node.argument.literal);
+        const links = linked || ts.isTypeAliasDeclaration(node) && node.name.text.startsWith('__tsr_import_paths');
+        ts.forEachChild(node, child => visit(child, links));
+      })(file, false);
+    }
+    dynamicSpecifiers.set(file, found);
+  }
+  return dynamicSpecifiers.get(file);
+}
+
+// The project modules `entry` imports, directly or not (no declaration files or packages): those
+// it imports statically, then those only an `import()` loads.
 export function projectModules(program, checker, entry) {
   const files = new Set();
-  (function visit(file) {
+  const follow = specifier => {
+    const target = checker.getSymbolAtLocation(specifier)?.valueDeclaration;
+    if (target && ts.isSourceFile(target) && !target.isDeclarationFile && !program.isSourceFileFromExternalLibrary(target)
+        && !target.fileName.split(/[\\/]/u).includes('node_modules')) visit(target);
+  };
+  function visit(file) {
     if (files.has(file)) return;
     files.add(file);
     for (const statement of file.statements) {
       const specifier = (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) && statement.moduleSpecifier;
-      if (!specifier || !ts.isStringLiteral(specifier)) continue;
-      const target = checker.getSymbolAtLocation(specifier)?.valueDeclaration;
-      if (target && ts.isSourceFile(target) && !target.isDeclarationFile && !program.isSourceFileFromExternalLibrary(target)
-          && !target.fileName.split(/[\\/]/u).includes('node_modules')) visit(target);
+      if (specifier && ts.isStringLiteral(specifier)) follow(specifier);
     }
-  })(entry);
+  }
+  visit(entry);
+  // (A Set's iteration also reaches the files added while it runs.)
+  for (const file of files) dynamicImportsOf(file).forEach(follow);
   return files;
 }
 
