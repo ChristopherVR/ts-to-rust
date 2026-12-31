@@ -399,8 +399,11 @@ import Shelf from 'shelf';
 const kinds = ['external', 'own'];
 export function run(): string {
   const made = new Shelf().add('a', 'x');
-  return kinds.filter(kind => kind === 'external').join() + Object.keys(made.items).join();
+  return kinds.filter(kind => kind === 'external').join() + Object.keys(made.items).join() + told('external');
 }
+type Reason = 'limit' | 'external';
+const REASONS: Record<Reason, string> = { limit: 'too large', external: 'outside' };
+function told(reason: Reason): string { return REASONS[reason]; }
 `, ['--compile-package', 'shelf']));
 
 test('a string that is a key of a package class reads the static', t => refuses(t, [SHELF], ['--compile-package', 'shelf'], [

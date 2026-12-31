@@ -244,6 +244,14 @@ export function callerArguments(program, sources) {
   // (A method of JavaScript's own types, such as `Map` and `Array`, which no such object is.)
   const builtinDeclares = decl => Boolean(decl) && program.isSourceFileDefaultLibrary(decl.getSourceFile())
     && !/^lib\.(?:dom|webworker)/u.test(decl.getSourceFile().fileName.split(/[\\/]/u).pop());
+  // Whether `name` is a member of an object of the program's own type, `REASONS[reason]` with
+  // `const REASONS: Record<Reason, string>` included (whose members have no declaration).
+  function keyOfOwn(object, name) {
+    const type = checker.getTypeAtLocation(object);
+    if (!(type.flags & F.Object) || type.getConstructSignatures().length) return false;
+    const symbol = checker.getPropertyOfType(type, name);
+    return Boolean(symbol) && (ownMember(symbol, true) || !symbol.declarations?.length && !checker.getIndexInfosOfType(type).length);
+  }
   // The expressions a node reads a member by the name of: `x[key]`, `key in x`, `{ [key]: x }`, and what
   // is given to a function of `Object` or `Reflect` or beside a class (`pick(Store, key)`).
   function keysAt(node) {
@@ -265,7 +273,9 @@ export function callerArguments(program, sources) {
     // (A string names a member where it is a key, not in a list or a comparison of the program's.)
     for (const key of keysAt(node)) {
       const type = checker.getTypeAtLocation(key);
-      for (const part of type.isUnion() ? type.types : [type]) if (part.isStringLiteral()) calls.memberNames.add(part.value);
+      for (const part of type.isUnion() ? type.types : [type]) {
+        if (part.isStringLiteral() && !(ts.isElementAccessExpression(node) && keyOfOwn(node.expression, part.value))) calls.memberNames.add(part.value);
+      }
     }
     // (`x[key]`: the names its type lists. Lowering refuses to call a method by a key that is only
     // known when the program runs, so another string the program has names no method.)
