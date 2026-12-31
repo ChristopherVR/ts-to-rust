@@ -186,7 +186,7 @@ function namedTarget(program, type) {
       || ts.isFunctionDeclaration(owner) || ts.isArrowFunction(owner) || ts.isMethodDeclaration(owner))) {
     return { type, declaration };
   }
-  if (!declaration || !ts.isSourceFile(declaration.parent)) return { unsupported: true };
+  if (!declaration?.parent || !ts.isSourceFile(declaration.parent)) return { unsupported: true };
   if (ts.isInterfaceDeclaration(declaration) && extendsInterfaces(program, declaration)
       || ts.isTypeAliasDeclaration(declaration) && !declaration.typeParameters && ts.isTypeLiteralNode(declaration.type)) {
     return { type, declaration };

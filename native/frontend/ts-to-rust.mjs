@@ -60341,7 +60341,7 @@ function namedTarget(program, type) {
   if (owner && owner.type === declaration && (typescript_default.isParameter(owner) || typescript_default.isVariableDeclaration(owner) || typescript_default.isFunctionDeclaration(owner) || typescript_default.isArrowFunction(owner) || typescript_default.isMethodDeclaration(owner))) {
     return { type, declaration };
   }
-  if (!declaration || !typescript_default.isSourceFile(declaration.parent)) return { unsupported: true };
+  if (!declaration?.parent || !typescript_default.isSourceFile(declaration.parent)) return { unsupported: true };
   if (typescript_default.isInterfaceDeclaration(declaration) && extendsInterfaces(program, declaration) || typescript_default.isTypeAliasDeclaration(declaration) && !declaration.typeParameters && typescript_default.isTypeLiteralNode(declaration.type)) {
     return { type, declaration };
   }

@@ -311,3 +311,13 @@ export function f(): string { return JSON.stringify(b); }`, /getter can throw/u]
       /method|spread/u],
   ], prefix);
 });
+
+test('a module passed where another is expected, in a program with accessor objects', t => compareStrings(t, `
+import * as a from './a.js';
+import * as b from './b.js';
+function use(module: typeof import('./a.js')): number { return module.one(); }
+export function main(): string {
+  let reads = 0;
+  const counted = { get size(): number { reads++; return a.one(); } };
+  return String(counted.size + use(b)) + reads;
+}`, ['main'], { 'a.ts': 'export function one(): number { return 1; }', 'b.ts': 'export function one(): number { return 2; }' }));

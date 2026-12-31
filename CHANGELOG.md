@@ -40,6 +40,7 @@ release workflow uses it as the GitHub release notes.
 - Fixed a stack overflow in programs that make many large tables while their modules load.
 - Lookup tables filled by loops while modules load are computed at compile time in programs whose typed
   arrays share buffers too, instead of in `init()`, which brought in the event loop.
+- Fixed a compiler crash on a module passed where another module's type is expected.
 - Fixed programs with `ArrayBuffer` views not compiling for wasm32.
 - Synchronous exports that take callbacks no longer run the event loop when only the program's exported
   async functions start asynchronous work.
