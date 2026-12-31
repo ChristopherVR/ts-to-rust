@@ -10330,6 +10330,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       if (lowered) return lowered;
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InstanceOfKeyword) return instanceOfIr(node, locals);
+    const keyed = ts.isElementAccessExpression(node) && !q(node) && keyedMemberRead(node, locals);
+    if (keyed) return keyed;
     if (ts.isElementAccessExpression(node) && !q(node) && objectOf(valueType(typeAt(node.expression)))
         && !sharedCollectionAt(node.expression) && !sharedCollectionOf(valueType(typeAt(node.expression))) && !arrayClassAt(node.expression)) {
       const object = expression(node.expression, locals);
@@ -13022,6 +13024,49 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       }
     }
     fail(node, 'unsupported expression: ' + K[node.kind]);
+  }
+
+  // `parts[key]` of an object of a union held as objects, by a key that is one of the names of its
+  // properties: the property of that name, of the class the object is of.
+  function keyedMemberRead(node, locals) {
+    const holder = checker.getNonNullableType(typeAt(node.expression));
+    const own = !holder.isUnion() && unionPart(holder);
+    if (!own && !(holder.isUnion() && holder.types.every(unionPart))) return undefined;
+    const written = substituted(checker.getTypeAtLocation(stripParens(node.argumentExpression)));
+    const parts = written.isUnion() ? written.types : [written];
+    if (!parts.every(part => part.isStringLiteral())) return undefined;
+    const names = parts.map(part => part.value);
+    const choices = names.map(name => {
+      const found = unionMember(node, name);
+      if (found || !own) return found;
+      for (let info = own; info; info = info.base) if (info.members.has(name)) return [{ info: own, member: info.members.get(name) }];
+      return undefined;
+    });
+    const type = valueType(checker.getTypeAtLocation(node));
+    const fields = choices.flatMap(found => found ?? [undefined]).map(choice => choice?.member);
+    if (!type || !fields.every(field => field?.kind === 'field' && field.type === fields[0].type)) return undefined;
+    const core = definedOf(fields[0].type) ?? nullishOf(fields[0].type) ?? fields[0].type;
+    if (isCollection(core)) failShared(node, shareableKind(core), 'reading a collection by a key that names one of several properties copies it, which JavaScript would share');
+    const object = expression(node.expression, locals);
+    if (definedOf(object.type) || nullishOf(object.type)) return undefined;
+    const name = '__tsr_lookup' + chainCount++;
+    const held = { kind: 'variable', name }, key = { kind: 'variable', name: name + '_key' };
+    const index = expression(node.argumentExpression, locals);
+    if (index.type !== 'text') return undefined;
+    const load = ({ member }) => ({ kind: 'load', target: { kind: 'field', object: held, field: member.ir } });
+    const read = found => {
+      const ir = found.slice(0, -1).reduceRight((rest, choice) => ({ kind: 'conditional',
+        test: { kind: 'instanceof', value: held, class: choice.info.name }, yes: load(choice), no: rest }), load(found.at(-1)));
+      return coerce(narrowRead({ type: fields[0].type, ir }, node), type, node);
+    };
+    const is = at => ({ kind: 'binary', op: '===', left: key, right: recordKeyIr(names[at], locals) });
+    let ir = read(choices.at(-1));
+    if (mayBeOtherKey(node, index.ir)) {
+      ir = { kind: 'conditional', test: { kind: 'conditional', test: is(names.length - 1), yes: TRUE, no: unknownKey('bool') }, yes: ir,
+        no: definedOf(type) || nullishOf(type) ? { kind: 'undefined', type } : unknownKey(type) };
+    }
+    for (let at = names.length - 2; at >= 0; at--) ir = { kind: 'conditional', test: is(at), yes: read(choices[at]), no: ir };
+    return { type, ir: { kind: 'bind', name, value: object.ir, then: { kind: 'bind', name: key.name, value: index.ir, then: ir } } };
   }
 
   // The key type bounds the choice of fields, even when a call selects a symbol at runtime.
@@ -32012,14 +32057,13 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
 
   // A member that `node` (`x.m`, of a union of classes from merged hierarchies) names in each
   // class of the union: the classes, in the union's order, with the member each one has.
-  function unionMember(node) {
+  function unionMember(node, key = node.name?.text ?? symbolAccess(node)) {
     const type = checker.getNonNullableType(typeAt(node.expression));
     if (!type.isUnion() && !viewed(type)) return undefined;
     const parts = (type.isUnion() ? type.types : [type]).map(part => classInstance(part) ?? unionPart(part));
     const views = viewedMembers.size && parts.every(Boolean) ? heldMembers(type, node.expression).filter(choice => choice.as) : [];
     parts.push(...views.map(choice => choice.info));
     if (parts.length < 2 && !viewed(type) || !parts.every(Boolean) || new Set(parts.map(info => info.root)).size !== 1) return undefined;
-    const key = node.name?.text ?? symbolAccess(node);
     const members = parts.map(info => {
       for (let current = info; current; current = current.base) {
         const member = current.members.get(key);

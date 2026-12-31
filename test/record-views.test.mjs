@@ -127,3 +127,46 @@ export function main(): string {
   return JSON.stringify(out) + JSON.stringify(note) + seen + (out[0] === kept) + (note.blocks === alias);
 }
 `, ['main']));
+
+test('members of a union read by a key that names one of several properties', t => compareStrings(t, `
+interface Para { type: 'p'; id: string; before?: number; after?: number } interface Tab { type: 't'; id: string; rows: Block[][]; before?: number; after?: number } type Block = Para | Tab;
+const SIDE = { top: 'before', bottom: 'after' } as const; let log = '';
+const get = (b: Block, s: 'top' | 'bottom'): number | undefined => b[SIDE[s]];
+const para = (p: Para, k: 'before' | 'after'): number => p[k] ?? -1;
+function next(list: Block[]): Block { log += 'o'; const b = list.shift()!; list.push(b); return b; }
+function name(): 'id' | 'type' { log += 'k'; return log.length % 3 ? 'id' : 'type'; }
+export function main(): string {
+  const blocks: Block[] = [{ type: 'p', id: 'a', after: 2 }, { type: 't', id: 'b', rows: [], before: 5 }];
+  const alias = blocks[0]!; alias.before = 9; const out: (string | number | undefined)[] = [];
+  for (const b of blocks) { for (const s of ['top', 'bottom'] as const) out.push(get(b, s)); if (b.type === 'p') out.push(para(b, 'after')); else b.rows.push([alias]); }
+  for (let i = 0; i < 4; i++) out.push(next(blocks)[name()]);
+  return JSON.stringify(out) + log + JSON.stringify(blocks);
+}
+`, ['main']));
+
+test('arrays read by such a key are the ones the objects hold', t => compareStrings(t, `
+interface Para { type: 'p'; a: number[]; b: number[] } interface Tab { type: 't'; a: number[]; b: number[]; rows: Block[] } type Block = Para | Tab;
+const add = (b: Block, k: 'a' | 'b', n: number): number => { b[k].push(n); return b[k].length; };
+const sum = (b: Block, k: 'a' | 'b'): number => b[k].reduce((x, y) => x + y, 0);
+export function main(): string {
+  const p: Para = { type: 'p', a: [1], b: [] }; const t: Block = { type: 't', a: [], b: [4], rows: [p] }; const held = p.b;
+  const n = [add(p, 'a', 2), add(p, 'b', 3), add(t, 'b', 5), sum(p, 'a'), sum(t, 'b')]; p.a = []; const list: Block[] = [p, t];
+  return JSON.stringify([n]) + JSON.stringify(list) + held.length + (held === list[0]!.b);
+}
+`, ['main']));
+
+test('parts of a document read by key', t => compareStrings(t, `
+interface Note { id: string; blocks: string[] }
+interface Doc { blocks: string[]; styles?: { a: string }; content?: { story: string }[]; footnotes?: Note[]; endnotes?: Note[]; tag?: string }
+type Parts = Pick<Doc, 'footnotes' | 'endnotes'>;
+const KEY = { footnote: 'footnotes', endnote: 'endnotes' } as const;
+interface Plan { footnotes: Note[]; endnotes: Note[]; moved: Map<string, string> }
+type Styles = Pick<Doc, 'styles'>;
+function plan(p: Parts, st: Styles & Pick<Doc, 'content'> = {}): Plan { const out: Plan = { footnotes: [], endnotes: [], moved: new Map() };
+  for (const from of ['footnote', 'endnote'] as const) for (const note of p[KEY[from]] ?? []) { if (note.id === '2' || st.content?.some(({ story }) => story === from + note.id) || st.styles?.a === note.id) { out.moved.set(from, note.id); continue; } out[KEY[from]].push(note); } return out; }
+function convert(m: Doc): { model: Doc; plan: Plan } { const p = plan(m, m); if (!p.moved.size) return { model: m, plan: p }; return { model: { ...m, footnotes: p.footnotes, endnotes: p.endnotes }, plan: p }; }
+export function main(): string {
+  const a: Doc = { blocks: ['a'], footnotes: [{ id: '1', blocks: [] }, { id: '2', blocks: [] }] }, b: Doc = { blocks: [], endnotes: [{ id: '3', blocks: [] }] };
+  return [a, b].map(d => { const { model, plan: p } = convert(d); model.tag = 'x'; return JSON.stringify(model) + (model === d) + p.moved.size + (p.endnotes[0] === b.endnotes![0]); }).join() + JSON.stringify([a, b]);
+}
+`, ['main']));
