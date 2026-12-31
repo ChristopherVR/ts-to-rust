@@ -297,7 +297,9 @@ function results(node, checker, inferred, seen = new Set()) {
   }
   if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return node.type ? [] : returns(node).flatMap(inner);
   if (ts.isIdentifier(node)) {
-    const made = inferredConstant(node, checker);
+    // (A constant of one node or string is asserted where it is read: one that is missing stops
+    // JavaScript only there, where a catch clause may see it.)
+    const made = !plainValue(checker.getTypeAtLocation(node)) && inferredConstant(node, checker);
     return made ? [node, ...infers(made)] : [node];
   }
   if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && ['Set', 'Map'].includes(node.expression.text)
@@ -357,6 +359,10 @@ function inferredConstant(name, checker) {
 }
 
 const members = type => type.isUnion() ? type.types : [type];
+const EMPTY = ts.TypeFlags.Null | ts.TypeFlags.Undefined;
+// Whether a type is of nodes or strings (or missing ones), not of something that holds them.
+const plainValue = type => members(type).every(part => part.flags & (EMPTY | ts.TypeFlags.StringLike)
+  || [...CLASSES.values()].includes(part.symbol?.escapedName.toString())) && members(type).some(part => !(part.flags & EMPTY));
 const allows = (type, flag) => members(type).some(part => part.flags & (flag | ts.TypeFlags.Any | ts.TypeFlags.Unknown));
 
 // The type of an expression where it is used (a shorthand property's name: of the property).

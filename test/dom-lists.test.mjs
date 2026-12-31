@@ -259,3 +259,26 @@ export const forget = (root: Element): Element => { seen.delete(root.ownerDocume
   const { status, stdout, stderr } = compile(...FLAGS);
   assert.equal(status, 0, stderr || stdout);
 });
+
+// JavaScript throws where a missing root is read, not where a constant takes it.
+test('a missing node held in a constant throws where it is read', async t => {
+  await matchesNode(t, XMLDOM, `${PARSE.replace('DOMParser,', 'DOMImplementation, DOMParser,')}
+const none = (): Document => new DOMImplementation().createDocument(null, '', null) as unknown as Document;
+const attempt = (make: () => Document): string => {
+  try {
+    const document = make();
+    const root = document.documentElement;
+    return \`\${root.nodeName} \${root.childNodes.length} \${root.getAttribute('k') ?? 'none'}\`;
+  } catch (error) {
+    return error instanceof Error ? error.name + ': ' + error.message : 'other';
+  }
+};
+const unread = (read: boolean): string => {
+  const root = none().documentElement;
+  return read ? root.nodeName : 'not read';
+};
+export function roots(): string {
+  return [attempt(() => parse('<a k="1">x<b/></a>')), attempt(none), unread(false)].join('\\n');
+}
+`, FLAGS);
+});

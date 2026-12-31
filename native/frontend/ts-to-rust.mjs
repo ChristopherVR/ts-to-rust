@@ -29240,7 +29240,7 @@ function results(node, checker, inferred, seen = /* @__PURE__ */ new Set()) {
   }
   if (typescript_default.isArrowFunction(node) || typescript_default.isFunctionExpression(node)) return node.type ? [] : returns(node).flatMap(inner2);
   if (typescript_default.isIdentifier(node)) {
-    const made2 = inferredConstant(node, checker);
+    const made2 = !plainValue(checker.getTypeAtLocation(node)) && inferredConstant(node, checker);
     return made2 ? [node, ...infers(made2)] : [node];
   }
   if (typescript_default.isNewExpression(node) && typescript_default.isIdentifier(node.expression) && ["Set", "Map"].includes(node.expression.text) && !node.typeArguments && node.arguments?.length === 1) return infers(node.arguments[0]);
@@ -29285,6 +29285,8 @@ function inferredConstant(name, checker) {
   return declaration && typescript_default.isVariableDeclaration(declaration) && !declaration.type && typescript_default.isVariableDeclarationList(declaration.parent) && declaration.parent.flags & typescript_default.NodeFlags.Const && !declaration.getSourceFile().isDeclarationFile ? declaration.initializer : void 0;
 }
 var members = (type) => type.isUnion() ? type.types : [type];
+var EMPTY = typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Undefined;
+var plainValue = (type) => members(type).every((part) => part.flags & (EMPTY | typescript_default.TypeFlags.StringLike) || [...CLASSES.values()].includes(part.symbol?.escapedName.toString())) && members(type).some((part) => !(part.flags & EMPTY));
 var allows = (type, flag) => members(type).some((part) => part.flags & (flag | typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown));
 function typeAt(checker, node) {
   return checker.getTypeAtLocation(typescript_default.isShorthandPropertyAssignment(node.parent) ? node.parent : node);
@@ -42554,18 +42556,18 @@ function lowerAssert({ program, checker, files, file, fail: fail3, override, tex
   };
   const typeText = (type, at) => checker.typeToString(type, at, typescript_default.TypeFormatFlags.NoTruncation | typescript_default.TypeFormatFlags.UseFullyQualifiedType);
   const parts3 = (type) => type.isUnion() ? type.types : [type];
-  const EMPTY4 = typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Void;
-  const PRIMITIVE5 = typescript_default.TypeFlags.StringLike | typescript_default.TypeFlags.NumberLike | typescript_default.TypeFlags.BooleanLike | typescript_default.TypeFlags.BigIntLike | typescript_default.TypeFlags.ESSymbolLike | EMPTY4;
+  const EMPTY5 = typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Void;
+  const PRIMITIVE5 = typescript_default.TypeFlags.StringLike | typescript_default.TypeFlags.NumberLike | typescript_default.TypeFlags.BooleanLike | typescript_default.TypeFlags.BigIntLike | typescript_default.TypeFlags.ESSymbolLike | EMPTY5;
   const shape = (type, at) => {
     if (type.flags & (typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.Never)) fail3(at, "give the compared value a type");
     const all = parts3(type);
     const objects = all.filter((part) => !(part.flags & PRIMITIVE5));
-    if (objects.length && all.some((part) => part.flags & PRIMITIVE5 && !(part.flags & EMPTY4))) {
+    if (objects.length && all.some((part) => part.flags & PRIMITIVE5 && !(part.flags & EMPTY5))) {
       fail3(at, `comparing a value of type ${typeText(type, at)}, which may be an object or a primitive, is unsupported`);
     }
     return {
       object: objects.length > 0,
-      nullable: all.some((part) => part.flags & EMPTY4),
+      nullable: all.some((part) => part.flags & EMPTY5),
       undefinedToo: all.some((part) => part.flags & typescript_default.TypeFlags.Undefined),
       nullToo: all.some((part) => part.flags & typescript_default.TypeFlags.Null),
       strings: all.every((part) => part.flags & typescript_default.TypeFlags.StringLike),
@@ -42688,7 +42690,7 @@ function lowerAssert({ program, checker, files, file, fail: fail3, override, tex
       case "ifError": {
         if (args.length !== 1) fail3(node, "assert.ifError takes a value");
         const type = checker.getTypeAtLocation(args[0]);
-        const found = parts3(type).filter((part) => !(part.flags & EMPTY4));
+        const found = parts3(type).filter((part) => !(part.flags & EMPTY5));
         if (!found.every(isError)) fail3(args[0], "assert.ifError of values other than Errors, null and undefined is unsupported");
         return block(() => found.length ? `const __tsrValue = ${textOf(args[0])}; if (__tsrValue) { throw __tsrAssertionError('ifError got unwanted exception: ' + (__tsrValue.message.length === 0 ? __tsrValue.name : __tsrValue.message)); }` : `void ${textOf(args[0])};`);
       }
@@ -54967,7 +54969,7 @@ var outermost2 = (node) => {
 };
 var parts = (type) => type.isUnion() ? type.types : [type];
 var hasGap = (type) => type.isUnion() && type.types.some((part) => part.flags & F3.Void);
-var EMPTY = F3.Undefined | F3.Null | F3.Void;
+var EMPTY2 = F3.Undefined | F3.Null | F3.Void;
 function splitUnion(text2) {
   const found = [];
   let depth = 0;
@@ -54994,7 +54996,7 @@ function createTypes(checker, isLibrary2) {
   const elementOf2 = (type) => isArray(type) ? checker.getTypeArguments(type)[0] : void 0;
   const isReference2 = (type) => Boolean(type.flags & F3.Object && type.objectFlags & typescript_default.ObjectFlags.Reference);
   const isLibraryType = (type) => Boolean(type.symbol?.declarations?.length && type.symbol.declarations.every((d) => isLibrary2(d.getSourceFile())));
-  const members2 = (type) => parts(type).filter((part) => !(part.flags & EMPTY));
+  const members2 = (type) => parts(type).filter((part) => !(part.flags & EMPTY2));
   const gapped = (type) => members2(type).map(elementOf2).find((element) => element && hasGap(element));
   const held = /* @__PURE__ */ new Map();
   function holdsGaps(type) {
@@ -55075,7 +55077,7 @@ function createTypes(checker, isLibrary2) {
   function textAt(type, path, at) {
     if (!path.length) return `${text2(type, at, true)} | ${GAP}`;
     const [step, ...rest] = path;
-    const empty = parts(type).filter((part) => part.flags & EMPTY);
+    const empty = parts(type).filter((part) => part.flags & EMPTY2);
     const [inner3, more] = members2(type);
     if (!inner3 || more) stop(at, "a union of arrays may have gaps");
     const suffix = empty.map((part) => " | " + (part.flags & F3.Null ? "null" : part.flags & F3.Void ? GAP : "undefined")).join("");
@@ -55129,7 +55131,7 @@ function createWidener({ checker, types, isLibrary: isLibrary2, change, copy }) 
     }
     const [step, ...rest] = path;
     if (typescript_default.isUnionTypeNode(type)) {
-      const inner2 = type.types.filter((part) => !(checker.getTypeFromTypeNode(part).flags & EMPTY));
+      const inner2 = type.types.filter((part) => !(checker.getTypeFromTypeNode(part).flags & EMPTY2));
       if (inner2.length !== 1) stop(type, "a union of arrays may have gaps");
       return node(inner2[0], path);
     }
@@ -59557,7 +59559,7 @@ function rewriteDestructuring(program, entry, host, errorsOf) {
 
 // src/redundant-assertions.mjs
 var K59 = typescript_default.SyntaxKind;
-var EMPTY2 = typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Void | typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.TypeParameter;
+var EMPTY3 = typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Void | typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.TypeParameter;
 function rewriteRedundantAssertions(program, entry, host, errorsOf) {
   const checker = program.getTypeChecker();
   const files = [...projectModules(program, checker, program.getSourceFile(entry.fileName))].filter((file) => /!\)*\[|new Array\b/u.test(file.text));
@@ -59579,7 +59581,7 @@ function rewriteRedundantAssertions(program, entry, host, errorsOf) {
     (function visit(node) {
       if (typescript_default.isElementAccessExpression(node) && typescript_default.isNonNullExpression(node.expression) && typescript_default.isIdentifier(node.expression.expression) && written3(node)) {
         const type = checker.getTypeAtLocation(node.expression.expression);
-        if (!(type.isUnion() ? type.types : [type]).some((part) => part.flags & EMPTY2)) {
+        if (!(type.isUnion() ? type.types : [type]).some((part) => part.flags & EMPTY3)) {
           list.push({ start: node.expression.expression.end, end: node.expression.end, text: "" });
         }
       }
@@ -62528,8 +62530,8 @@ var EQUALITY4 = /* @__PURE__ */ new Set([
   K69.ExclamationEqualsToken
 ]);
 var LOGICAL2 = /* @__PURE__ */ new Set([K69.AmpersandAmpersandToken, K69.BarBarToken, K69.QuestionQuestionToken]);
-var EMPTY3 = typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null;
-var PRIMITIVE2 = typescript_default.TypeFlags.StringLike | typescript_default.TypeFlags.NumberLike | typescript_default.TypeFlags.BooleanLike | typescript_default.TypeFlags.BigIntLike | typescript_default.TypeFlags.ESSymbolLike | EMPTY3;
+var EMPTY4 = typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null;
+var PRIMITIVE2 = typescript_default.TypeFlags.StringLike | typescript_default.TypeFlags.NumberLike | typescript_default.TypeFlags.BooleanLike | typescript_default.TypeFlags.BigIntLike | typescript_default.TypeFlags.ESSymbolLike | EMPTY4;
 var OPAQUE = typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.TypeParameter | typescript_default.TypeFlags.Void;
 var BUFFERS = /^(?:Shared)?ArrayBuffer$|^DataView$|^(?:Big)?(?:Int|Uint|Float)\d+(?:Clamped)?Array$/u;
 var buffers = (declared4) => declared4?.isUnion() && declared4.types.some((part) => BUFFERS.test(part.symbol?.name)) && declared4.types.every((part) => part.flags & PRIMITIVE2 || BUFFERS.test(part.symbol?.name) && part.symbol.declarations?.every((declaration) => declaration.getSourceFile().isDeclarationFile));
@@ -62623,7 +62625,7 @@ function staleNarrowing(checker, program) {
     if (property2 ? !symbol.declarations?.some((declaration) => written3.properties.has(declaration)) : !written3.variables.has(symbol.valueDeclaration)) return void 0;
     const declared4 = checker.getTypeOfSymbol(symbol);
     if (!declared4.isUnion() || declared4.flags & OPAQUE || declared4.types.some((part) => part.flags & OPAQUE)) return void 0;
-    if (!declared4.types.some((part) => part.flags & EMPTY3) && !buffers(declared4) && !declared4.types.every((part) => part.flags & PRIMITIVE2)) return void 0;
+    if (!declared4.types.some((part) => part.flags & EMPTY4) && !buffers(declared4) && !declared4.types.every((part) => part.flags & PRIMITIVE2)) return void 0;
     return observed(checker, node, declared4) || takesDeclared(checker, node, declared4) ? declared4 : void 0;
   };
 }
@@ -79148,7 +79150,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const writtenUndefined = (node) => isUndefined(node) && !(checker.getTypeAtLocation(node).flags & typescript_default.TypeFlags.Null);
   function readProperty(node) {
     let use = node;
-    while (typescript_default.isParenthesizedExpression(use.parent)) use = use.parent;
+    while (typescript_default.isParenthesizedExpression(use.parent) || typescript_default.isAsExpression(use.parent) || typescript_default.isSatisfiesExpression(use.parent)) use = use.parent;
     const parent = use.parent;
     if (typescript_default.isPropertyAccessExpression(parent) && parent.expression === use && !parent.questionDotToken) return parent.name.text;
     if (typescript_default.isElementAccessExpression(parent) && parent.expression === use && !parent.questionDotToken && typescript_default.isStringLiteral(parent.argumentExpression)) return parent.argumentExpression.text;
@@ -82650,7 +82652,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         current.delete(name);
         current.set(name, value);
       };
-      const plainValue = (property2) => {
+      const plainValue2 = (property2) => {
         if (typescript_default.isMethodDeclaration(property2)) {
           if (property2.asteriskToken || property2.questionToken || property2.modifiers?.length && !(property2.modifiers.length === 1 && property2.modifiers[0].kind === K89.AsyncKeyword)) {
             fail2(property2, "object literal methods must be plain (not async, generator or optional)");
@@ -82698,7 +82700,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return property2.name.text;
       };
       if (table && node.properties.some(typescript_default.isSpreadAssignment)) {
-        return indexedSpread(node, type, fields, table, locals, plainName3, plainValue);
+        return indexedSpread(node, type, fields, table, locals, plainName3, plainValue2);
       }
       const written4 = (value, node2) => ({ facts: mayBeUndefined(value.type) && !emptyIsNull(value, node2) ? ["undefined"] : [], edges: [] });
       const MISSING = { facts: ["missing"], edges: [] };
@@ -82759,7 +82761,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
                 const found = branch?.properties.find((candidate) => plainName3(candidate) === name2);
                 if (found) {
                   flags.push(() => TRUE);
-                  const { value: value2 } = plainValue(found);
+                  const { value: value2 } = plainValue2(found);
                   origins2.push(written4(value2, typescript_default.isPropertyAssignment(found) ? found.initializer : void 0));
                   return coerce(value2, field2.type, found);
                 }
@@ -82925,7 +82927,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         seen.add(name);
         const field = fieldOf(name);
         if (!field) fail2(property2, "property is not part of the record type");
-        const { value, pure } = plainValue(property2);
+        const { value, pure } = plainValue2(property2);
         const ir3 = coerce(value, field.type, property2);
         assign(name, {
           ir: table ? capture(ir3) : ir3,
@@ -84581,7 +84583,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function unknownKey(type) {
     return { kind: "unwrap", value: { kind: "undefined", type: optionalOf2(type) } };
   }
-  function indexedSpread(node, type, fields, table, locals, plainName3, plainValue) {
+  function indexedSpread(node, type, fields, table, locals, plainName3, plainValue2) {
     const facts = orderFacts(recordOf(type));
     facts.dynamicNames = true;
     const bindings = [], parts3 = [], reads2 = [];
@@ -84674,7 +84676,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }] }, guard);
         return;
       }
-      const { value } = plainValue(property2);
+      const { value } = plainValue2(property2);
       write(plainName3(property2), value, guard, { facts: mayBeUndefined(value.type) ? ["undefined"] : [], edges: [] }, next(), property2);
     }
     for (const property2 of node.properties) propertyAt(property2, TRUE);

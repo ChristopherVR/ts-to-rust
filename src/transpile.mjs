@@ -6369,9 +6369,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const writtenUndefined = node => isUndefined(node) && !(checker.getTypeAtLocation(node).flags & ts.TypeFlags.Null);
 
   // The property name `x!.f` (or `x!['f']`) reads of the asserted value, if that is its use.
+  // (`(x! as T).f` reads it too: a cast does nothing as the program runs.)
   function readProperty(node) {
     let use = node;
-    while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+    while (ts.isParenthesizedExpression(use.parent) || ts.isAsExpression(use.parent) || ts.isSatisfiesExpression(use.parent)) use = use.parent;
     const parent = use.parent;
     if (ts.isPropertyAccessExpression(parent) && parent.expression === use && !parent.questionDotToken) return parent.name.text;
     if (ts.isElementAccessExpression(parent) && parent.expression === use && !parent.questionDotToken
