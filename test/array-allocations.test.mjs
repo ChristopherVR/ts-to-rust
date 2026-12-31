@@ -1,6 +1,7 @@
 // Arrays allocated by length, and elements written while the array may be another.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { compareStrings } from './support/compare.mjs';
 import { matchesNode, workspace } from './support/host.mjs';
 
 // Each program's `run`, all in one crate.
@@ -57,6 +58,11 @@ function both(d: number[] | null, at: number): void { if (d) d![at] = 9; }
 export function run(): string { const h = [1, 2, 3]; set(h, 2); const l = [1, 2, 3]; l![0] = 7; both(h, 0); const k = h; l![1]!--; return h.join() + '/' + l.join() + k.length; }`,
 }));
 
+test('forEach skips the gaps of an array a function made with new Array(n)', t => compareStrings(t, `class Box { list: (number | undefined)[] = []; }
+function link(b: Box, c: Box): void { c.list = b.list; c.list.push(3); }
+function make(n: number): (number | undefined)[] { const t: (number | undefined)[] = new Array(n); t[1] = n; return t; } export function run(): string { const a = new Box(), b = new Box(); link(a, b); a.list = make(3); let n = 0; a.list.forEach(() => { n++; }); return a.list.join() + b.list.join() + n; }
+`, ['run']));
+
 test('new Array(n) whose holes the program could tell from undefined is refused', t => {
   const refused = (source, message) => {
     const space = workspace(t);
@@ -68,9 +74,6 @@ test('new Array(n) whose holes the program could tell from undefined is refused'
   refused(`class Box { list: (number | undefined)[] = []; }
 function link(b: Box, c: Box): void { c.list = b.list; c.list.push(3); }
 export function run(): string { const a = new Box(), b = new Box(); link(a, b); const t: (number | undefined)[] = new Array(3); a.list = t; t[0] = 9; return a.list.join() + b.list.join(); }`, /holes?/u);
-  refused(`class Box { list: (number | undefined)[] = []; }
-function link(b: Box, c: Box): void { c.list = b.list; c.list.push(3); }
-function make(n: number): (number | undefined)[] { const t: (number | undefined)[] = new Array(n); t[1] = n; return t; } export function run(): string { const a = new Box(), b = new Box(); link(a, b); a.list = make(3); let n = 0; a.list.forEach(() => { n++; }); return a.list.join() + b.list.join() + n; }`, /holes?/u);
   refused(`class H { extra: (number | undefined)[] | null = null; n = 3; }
 export function run(): string { const h = new H(); if (!h.extra) { h.extra = new Array<number | undefined>(h.n); } h.extra[1] = 4; h.extra.forEach(x => x); return h.extra.length + ':' + h.extra.join(); }`, /holes?/u);
 });
