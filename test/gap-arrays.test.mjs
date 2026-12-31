@@ -669,3 +669,38 @@ import type { Ruby } from './ruby';
 export interface Run { text: string; bold?: boolean; ruby?: Ruby; sizes?: readonly number[] }
 export interface Paragraph { id: number; runs: Run[] }
 ` }));
+
+test('callbacks give arrays with gaps where a type of the program writes their result', t => compareAwaited(t, `
+interface Block { id: number; text: string }
+interface Model { blocks: Block[]; notes?: { blocks: Block[] }[] }
+type Mapper = (blocks: Block[], story: string) => Block[];
+interface Later { map(blocks: Block[]): Promise<Block[]>; pick?: (blocks: Block[]) => Block[] | undefined }
+function mapAll(model: Model, fn: Mapper): Model {
+  const blocks = fn(model.blocks, 'body');
+  const notes = model.notes?.map(n => { const b = fn(n.blocks, 'note'); return b === n.blocks ? n : { ...n, blocks: b }; });
+  return blocks === model.blocks && !notes ? model : { ...model, blocks, ...(notes && { notes }) };
+}
+function put(blocks: Block[], at: number, text: string): void { blocks[at] = { id: at, text }; }
+function join(model: Model, ids: Set<number>): Model {
+  return mapAll(model, (blocks) => {
+    if (!blocks.some((block) => ids.has(block.id))) return blocks;
+    const result: Block[] = [];
+    for (const block of blocks) if (block && !ids.has(block.id)) result.push(block);
+    return result;
+  });
+}
+const show = (m: Model): string => JSON.stringify(m) + m.blocks.length;
+async function run(l: Later, blocks: Block[]): Promise<string> { const r = await l.map(blocks); const p = l.pick ? l.pick(blocks) : undefined; const n = p ? p.length : -1; return JSON.stringify(r) + n; }
+export async function main(): Promise<string> {
+  const m: Model = { blocks: [{ id: 0, text: 'a' }], notes: [{ blocks: [{ id: 7, text: 'n' }] }] };
+  put(m.blocks, 1, 'b');
+  const out = [show(join(m, new Set([1]))), show(join(m, new Set([9])))];
+  const same = mapAll({ blocks: m.blocks }, (b) => b); out.push(String(same.blocks === m.blocks));
+  put(m.blocks, 4, 'far');
+  out.push(show(mapAll(m, (b, s) => s === 'body' ? b : b.slice(1))));
+  out.push(await run({ map: async (b) => b, pick: (b) => b.length > 3 ? b : undefined }, m.blocks));
+  out.push(await run({ map: async (b) => b.slice(0, 1) }, m.blocks));
+  try { join(m, new Set([4])); } catch (e) { out.push(String(e)); }
+  return out.join('\\n');
+}
+`, ['main']));

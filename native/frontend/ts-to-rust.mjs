@@ -50918,8 +50918,8 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
   }
   function importedOrder() {
     const targets = /* @__PURE__ */ new Map();
-    for (const [call, imported2] of dynamicImports) {
-      for (const { target } of imported2.choices ?? [imported2]) {
+    for (const [call, imported3] of dynamicImports) {
+      for (const { target } of imported3.choices ?? [imported3]) {
         if (targets.has(target) || staticModules?.has(target)) continue;
         const order = [];
         evaluateInto(order, /* @__PURE__ */ new Set(), target);
@@ -50944,29 +50944,37 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
     if (evaluated !== void 0) return evaluated;
     evaluated = null;
     if (asyncModules.size) return evaluated;
-    const position2 = /* @__PURE__ */ new Map();
-    const runtime = (statement) => !typeOnlyStatement(statement) && !typescript_default.isFunctionDeclaration(statement) && !(typescript_default.isModuleDeclaration(statement) && statement.modifiers?.some((modifier2) => modifier2.kind === K44.DeclareKeyword)) && !(typescript_default.isImportDeclaration(statement) || typescript_default.isImportEqualsDeclaration(statement) || typescript_default.isExportDeclaration(statement));
     const order = [];
-    const seen = /* @__PURE__ */ new Set();
-    let ordered = true;
-    (function evaluate(module) {
-      if (seen.has(module)) return;
-      seen.add(module);
-      let code = false;
-      for (const statement of module.statements) {
-        if (runtime(statement)) code = true;
-        if (typescript_default.isImportEqualsDeclaration(statement) && !statement.isTypeOnly) ordered = false;
-        const specifier = typescript_default.isImportDeclaration(statement) || typescript_default.isExportDeclaration(statement) ? statement.moduleSpecifier : void 0;
-        const target = specifier && requested(statement) && dependencies2.get(specifier);
-        if (!target) continue;
-        if (code) ordered = false;
-        evaluate(target);
-      }
-      position2.set(module, order.length);
-      order.push(module);
-    })(source);
-    if (ordered) evaluated = position2;
+    evaluateInto(order, /* @__PURE__ */ new Set(), source);
+    if (order.every(importsFirst)) evaluated = new Map(order.map((module, i) => [module, i]));
     return evaluated;
+  }
+  function importsFirst(module) {
+    const runtime = (statement) => !typeOnlyStatement(statement) && !typescript_default.isFunctionDeclaration(statement) && !(typescript_default.isModuleDeclaration(statement) && statement.modifiers?.some((modifier2) => modifier2.kind === K44.DeclareKeyword)) && !(typescript_default.isImportDeclaration(statement) || typescript_default.isImportEqualsDeclaration(statement) || typescript_default.isExportDeclaration(statement));
+    let code = false;
+    for (const statement of module.statements) {
+      if (runtime(statement)) code = true;
+      if (typescript_default.isImportEqualsDeclaration(statement) && !statement.isTypeOnly) return false;
+      const specifier = typescript_default.isImportDeclaration(statement) || typescript_default.isExportDeclaration(statement) ? statement.moduleSpecifier : void 0;
+      if (code && specifier && requested(statement) && dependencies2.get(specifier)) return false;
+    }
+    return true;
+  }
+  let imported2;
+  function importedPositions() {
+    return imported2 ??= [...new Set([...dynamicImports.values()].flatMap((entry) => (entry.choices ?? [entry]).map(({ target }) => target)))].filter((target) => target && !evaluationOrder()?.has(target)).map((target) => {
+      const order = [];
+      evaluateInto(order, /* @__PURE__ */ new Set(), target);
+      return order.every(importsFirst) ? new Map(order.map((module, i) => [module, i])) : /* @__PURE__ */ new Map();
+    });
+  }
+  function ranBefore(target, module) {
+    const position2 = evaluationOrder();
+    if (!position2) return false;
+    if (position2.has(module)) return position2.has(target) && position2.get(target) < position2.get(module);
+    if (position2.has(target)) return true;
+    const orders = importedPositions().filter((order) => !order.size || order.has(module));
+    return orders.length > 0 && orders.every((order) => order.has(target) && order.get(target) < order.get(module));
   }
   function requested(statement) {
     if (typescript_default.isImportDeclaration(statement)) {
@@ -50995,7 +51003,7 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
   }
   function checkCycle(module, members2) {
     const position2 = evaluationOrder();
-    const before = (target) => position2?.has(target) && position2.has(module) && position2.get(target) < position2.get(module);
+    const before = (target) => ranBefore(target, module);
     const seen = /* @__PURE__ */ new Set();
     const importedFrom = (symbol) => {
       const declaration = symbol?.declarations?.[0];
@@ -51200,8 +51208,8 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
   visit(source);
   const calledDynamicExports = /* @__PURE__ */ new Set();
   const dynamicExportUses = /* @__PURE__ */ new Map();
-  function recordCalledDynamicExports(caller, imported2) {
-    if (imported2.commonJs) return;
+  function recordCalledDynamicExports(caller, imported3) {
+    if (imported3.commonJs) return;
     function matches2(receiver) {
       receiver = typescript_default.skipParentheses(receiver);
       const seen = /* @__PURE__ */ new Set();
@@ -51209,7 +51217,7 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
         const symbol = checker.getSymbolAtLocation(receiver);
         if (namespaceImports.has(symbol)) {
           const target2 = namespaceImports.get(symbol);
-          return target2 === imported2 || Boolean(target2 && target2 === imported2.symbol);
+          return target2 === imported3 || Boolean(target2 && target2 === imported3.symbol);
         }
         const decl = symbol?.valueDeclaration;
         if (!decl || seen.has(symbol) || !typescript_default.isVariableDeclaration(decl) || !typescript_default.isIdentifier(decl.name) || !(decl.parent.flags & typescript_default.NodeFlags.Const) || !decl.initializer) return false;
@@ -51218,15 +51226,15 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
       }
       if (typescript_default.isAwaitExpression(receiver)) {
         const operand = typescript_default.skipParentheses(receiver.expression);
-        return dynamicImports.get(storedImports.get(operand) ?? operand) === imported2;
+        return dynamicImports.get(storedImports.get(operand) ?? operand) === imported3;
       }
       const target = namespaceImports.get(receiver);
-      return target === imported2 || Boolean(target && target === imported2.symbol);
+      return target === imported3 || Boolean(target && target === imported3.symbol);
     }
     function record(node, key) {
       if (key === void 0) return;
       const targets = [];
-      for (const { symbol } of imported2.choices ?? [imported2]) {
+      for (const { symbol } of imported3.choices ?? [imported3]) {
         if (!symbol) continue;
         const entry = checker.getExportsOfModule(symbol).find((item) => item.name === key);
         const called = entry?.flags & typescript_default.SymbolFlags.Alias ? checker.getAliasedSymbol(entry) : entry;
@@ -51305,9 +51313,9 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
       link(argument);
     } else if (typescript_default.isStringLiteralLike(argument)) {
       const commonJs = dynamicUse(call);
-      const imported2 = { ...link(argument), commonJs };
-      dynamicImports.set(call, imported2);
-      recordCalledDynamicExports(call.getSourceFile(), imported2);
+      const imported3 = { ...link(argument), commonJs };
+      dynamicImports.set(call, imported3);
+      recordCalledDynamicExports(call.getSourceFile(), imported3);
     } else {
       const paths2 = importChoices(checker, argument);
       if (!paths2) fail3(call, "dynamic import() needs one string literal specifier or a finite union of string literals");
@@ -51323,10 +51331,10 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
         return choice;
       });
       if (!choices.length) fail3(argument, "every alternative of this import() names a missing module: import one that exists");
-      const imported2 = missing2.length ? { choices, missing: missing2 } : { choices };
-      dynamicImports.set(call, imported2);
+      const imported3 = missing2.length ? { choices, missing: missing2 } : { choices };
+      dynamicImports.set(call, imported3);
       dynamicUse(call);
-      recordCalledDynamicExports(call.getSourceFile(), imported2);
+      recordCalledDynamicExports(call.getSourceFile(), imported3);
     }
   }
   for (const [module, members2] of component) checkCycle(module, members2);
@@ -51593,15 +51601,15 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
       for (const next of isCommonJs(module) ? required(module) : requests(module)) evaluate(next);
     })(source);
     const targets = /* @__PURE__ */ new Map();
-    for (const [call, imported2] of dynamicImports) {
-      for (const entry of imported2.choices ?? [imported2]) {
+    for (const [call, imported3] of dynamicImports) {
+      for (const entry of imported3.choices ?? [imported3]) {
         if (!targets.has(entry.target)) targets.set(entry.target, call);
         entry.loaded = loaded.has(entry.target);
         entry.height = entry.loaded ? 0 : height(entry.target);
       }
     }
-    for (const imported2 of dynamicImports.values()) {
-      for (const entry of imported2.choices ?? [imported2]) {
+    for (const imported3 of dynamicImports.values()) {
+      for (const entry of imported3.choices ?? [imported3]) {
         entry.graph = entry.loaded ? [] : [...closure2(entry.target)].filter((module) => module !== entry.target && targets.has(module) && !loaded.has(module));
       }
     }
@@ -58512,9 +58520,13 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
       steps = [0];
       if (typeAt2(value2).symbol?.name === "Promise") return;
     }
-    flow(value2, type, (path) => fn.type ? widener.node(fn.type, [...steps, ...path]) : contextualResult(fn, path));
+    flow(value2, type, (path) => fn.type ? widener.node(fn.type, [...steps, ...path]) : contextualResult(fn, [...steps, ...path]));
   }
   function contextualResult(fn, path) {
+    const contextual = checker.getContextualType(fn);
+    const signatures = contextual ? checker.getSignaturesOfType(checker.getNonNullableType(contextual), typescript_default.SignatureKind.Call) : [];
+    const declared4 = signatures.length === 1 ? signatures[0].declaration : void 0;
+    if (path.length && declared4?.type && !declared4.typeParameters && !outside(declared4.getSourceFile())) return widener.node(declared4.type, path);
     if (path.length) stop(fn, "a callback giving an array that may have gaps");
     stop(fn, "a callback giving a value that may be a gap");
   }

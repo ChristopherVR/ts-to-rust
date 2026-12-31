@@ -469,10 +469,15 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
       steps = [0];
       if (typeAt(value).symbol?.name === 'Promise') return;
     }
-    flow(value, type, path => fn.type ? widener.node(fn.type, [...steps, ...path]) : contextualResult(fn, path));
+    flow(value, type, path => fn.type ? widener.node(fn.type, [...steps, ...path]) : contextualResult(fn, [...steps, ...path]));
   }
-  // The result a callback must give is part of a type written elsewhere (or inferred: nothing to do).
+  // The result a callback must give is part of a type written elsewhere: of the program's own, where
+  // `(rows: Row[]) => Row[]` writes the array, or not to be changed.
   function contextualResult(fn, path) {
+    const contextual = checker.getContextualType(fn);
+    const signatures = contextual ? checker.getSignaturesOfType(checker.getNonNullableType(contextual), ts.SignatureKind.Call) : [];
+    const declared = signatures.length === 1 ? signatures[0].declaration : undefined;
+    if (path.length && declared?.type && !declared.typeParameters && !outside(declared.getSourceFile())) return widener.node(declared.type, path);
     if (path.length) stop(fn, 'a callback giving an array that may have gaps');
     stop(fn, 'a callback giving a value that may be a gap');
   }
