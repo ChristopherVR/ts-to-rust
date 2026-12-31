@@ -24,6 +24,8 @@ release workflow uses it as the GitHub release notes.
 - `{ size: 1, ...options }` has a known property order where `options` may have `size` too.
 - A project that imports its own package by name compiles the source a tsconfig `paths` alias gives,
   where the package's `exports` name the JavaScript its build makes.
+- `Object.values` and `Object.entries` of an object of an interface give values of the declared property
+  types, also where TypeScript types them `any` (`Object.values(slots ?? {}).flatMap(...)`).
 - `--compile-package` and `--allow-package` find packages hoisted to the root of the npm, Yarn, bun or
   pnpm workspace the project belongs to.
 - `ts-to-rust project` converts each source as `ts-to-rust --input` does, with its rewrites and the

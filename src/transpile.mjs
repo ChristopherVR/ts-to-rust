@@ -10642,6 +10642,11 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       const fields = recordFields(type);
       if (!fields && node.properties.some(property => property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
           && property.name.text === 'then')) {
+      if (!recordOf(type)) {
+        // (A literal nothing gives a type, of the properties of a member: an object of it.)
+        const part = unionPart(checker.getTypeAtLocation(node));
+        if (part?.root.unionRoot && classType(part.root) === type) type = `record<${part.name}>`;
+      }
         // A thenable literal with a key the compiler cannot name: the key could be then itself.
         const unnamed = node.properties.find(property => property.name && ts.isComputedPropertyName(property.name)
           && !checker.getTypeAtLocation(property.name.expression).isStringLiteral());
@@ -10927,7 +10932,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
             if (!field || !field.hidden && overwritten(field.name)) continue;
             const read = { type: sourceField.type, ir: recordRead(sourceField, input.ir) };
             if (field.hidden && sourceField.type !== field.type) read.ir = hiddenValue(read, sourceField, field, spread), read.type = field.type;
-            if (sourceField.hidden && !field.hidden && (definedOf(sourceField.type) !== field.type && sourceField.type !== field.type
+            if (sourceField.hidden && !field.hidden && (rooted(definedOf(sourceField.type)) !== rooted(field.type) && rooted(sourceField.type) !== rooted(field.type)
                 || !there && !current.has(field.name) && !definedOf(field.type))) {
               // The copied value has another type than the property.
               fail(spread, `the object spread here can have a property ${field.name} its type does not declare, of another type; give the type that property`);
@@ -13282,6 +13287,21 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     // A direct literal with a symbol key can select the fallback any[] overload.
     // Recover the concrete element type from its visible fields.
     if (!elementOf(type)) {
+    // (`Object.values(slots) as Slot[]`, which TypeScript gives `any[]`; see `listedProperties` of
+    // src/everyday-forms.mjs.)
+    if (!elementOf(type) && ts.isAsExpression(node.parent)) {
+      const claimed = valueType(checker.getTypeAtLocation(node.parent));
+      const item = elementOf(claimed ?? '');
+      const listed = method === 'values' ? item : tupleOf(item ?? '')?.[1]?.type;
+      const exact = optionsAt(node).exactOptionalPropertyTypes;
+      const holdsUndefined = field => {
+        const property = recordProperty(source, field.name);
+        const written = property?.valueDeclaration?.type;
+        return !exact || !written || !(property.flags & ts.SymbolFlags.Optional)
+          || (type => (type.isUnion() ? type.types : [type]).some(part => part.flags & ts.TypeFlags.Undefined))(checker.getTypeFromTypeNode(written));
+      };
+      if (listed && (mayBeUndefined(listed) || fields.every(field => field.type === listed || !mayBeUndefined(field.type) || !holdsUndefined(field)))) type = claimed;
+    }
       const types = [...new Set(fields.map(field => field.type))];
       const fieldType = types.length > 1 ? unionType(types) : types[0] ?? 'text';
       if (types.length > 1 && !unionOf(fieldType)) held.needing([input.type, ...types], () => fail(node, operation + ' needs a supported union of field types'));
@@ -14174,17 +14194,33 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const root = unionRoots.find(root => classType(root) === irType);
     if (root && viewed(type)) return variantShapes(root, heldMembers(type).map(({ part }) => part), node, shapeOf);
     const only = root && unionPart(type);
-    if (only && only.root === root && sharedRecords.has(only.name)) return shapeOf(type, `record<${only.name}>`, node);
+    if (ownShape === irType) {
+      ownShape = undefined;
+      return undefined;
+    }
+    // (A type made before its record was a member of the union names the record.)
+    irType = rooted(irType);
+    if (only && only.root === root && sharedRecords.has(only.name)) return memberShape(type, only, node, shapeOf);
     return root && type.isUnion() ? variantShapes(root, viewedMembers.size && heldUnion(type) ? heldMembers(type).map(({ part }) => part) : type.types, node, shapeOf) : undefined;
   }
   function variantShapes(root, types, node, shapeOf) {
     const type = types[0];
     const parts = types.map(part => [unionPart(part), part]);
+  // The shape of the objects of the member `info`, and not of the ones taken for it.
+  let ownShape;
+  function memberShape(type, info, node, shapeOf) {
+    ownShape = `record<${info.name}>`;
+    try {
+      return shapeOf(type, ownShape, node);
+    } finally {
+      ownShape = undefined;
+    }
+  }
     if (!parts.length || !parts.every(([info]) => info?.root === root && sharedRecords.has(info.name))) return undefined;
     const members = [];
     for (const [info, part] of parts) {
       const known = members.find(member => member.class === info.name);
-      const v = shapeOf(part, `record<${info.name}>`, node);
+      const v = memberShape(part, info, node, shapeOf);
       if (known && !sameShape(known.v, v, shapeOf === jsonShape ? jsonTable : inspectTable)) {
         fail(node, `objects of a union with ${typeName(type)} that compile to one type and hold different ones cannot be told apart here`);
       }
@@ -31630,7 +31666,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     if (readsOnly && branches.every(branch => branch && !Array.isArray(branch) && branch.type !== 'void')
         && new Set(branches.map(branch => branch.type)).size > 1 && branches.every(branch => branch.type !== DYN)) {
       // (`id?: string` in one member and `id: string` in another.)
-      const type = ownedType(typeAt(node));
+      // (`child.picture?.transform`: the property may be missing also where the object is there.)
+      const type = ownedType(chainValues.size && inChain(node) ? checker.getTypeAtLocation(node) : typeAt(node));
       // (What reads it goes by TypeScript's type.)
       const given = (definedOf(type) ?? type) === 'unit' && choices.find((choice, index) => (definedOf(branches[index].type) ?? branches[index].type) !== 'unit');
       if (given) fail(node, `${(node.name ?? node.argumentExpression).getText()} is undefined for TypeScript here, but an object of ${given.info.tsName} that is taken for this member can have it; read it before the test that rules it out`);
@@ -36659,9 +36696,11 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   // explicitly undefined property. The synthetic class tracks each write.
   for (const [name, info] of sharedRecords) {
     for (const field of info.members.values()) {
-      if (mayBeUndefined(field.type)) notePresence(name + '.' + field.key, { facts: ['missing', 'undefined'], edges: [] });
+      if (mayBeUndefined(field.type)) notePresence(name + '.' + field.key, { facts: never.has(field.key) ? ['missing'] : ['missing', 'undefined'], edges: [] });
     }
   }
+    // (A property only some objects have, which no type gives `undefined`, is there or missing.)
+    const never = new Set(recordFields(`record<${name}>`).filter(field => field.hidden && !mayHoldUndefined(field)).map(field => field.name));
   for (const record of boundaryRecords) {
     for (const field of record.fields) {
       if (!field.optional) continue;

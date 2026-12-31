@@ -24,10 +24,12 @@
 //   const { a, ...rest } = dictionary;    const d = dictionary, a = d['a'], rest = { ...d }; delete rest['a'];
 //   list.forEach((x, i) => (out[i] = x))  list.forEach((x, i) => { out[i] = x; })
 //   delete dictionary.key                 delete dictionary['key']
+//   Object.values(slots)                  (Object.values(slots) as Slot[]), which TypeScript types any[] of an interface
 //   typeof Intl.X === 'function' ? a : b  a
 //   const s: { f(x: T): U } = new Intl.X()  const s = new Intl.X()
 //
 // The program written must check as TypeScript; a form that does not is left as it was.
+import { dirname, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { evaluatedTextsOf } from './const-eval.mjs';
 import { projectModules } from './class-rewrite.mjs';
@@ -48,7 +50,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
+const FORMS = [listedProperties, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
 
 export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
@@ -58,7 +60,8 @@ export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FOR
     // Whether the program has code that runs with an error it caught.
     const catches = () => base.getSourceFiles().some(file => !file.isDeclarationFile
       && /\bcatch\b|\ballSettled\b|\.then\s*\(|\bPromise\.any\b|\buncaughtException\b|\bunhandledRejection\b/u.test(file.text));
-    const context = { checker, catches, isLibrary: file => base.isSourceFileDefaultLibrary(file) };
+    const context = { checker, catches, isLibrary: file => base.isSourceFileDefaultLibrary(file),
+      exact: base.getCompilerOptions().exactOptionalPropertyTypes };
     // The edits of each expression.
     const places = [];
     for (const file of projectModules(base, checker, base.getSourceFile(entry.fileName))) {
@@ -101,6 +104,54 @@ function iterated(node) {
   if (ts.isSpreadElement(parent)) return true;
   if (ts.isNewExpression(parent)) return parent.arguments?.[0] === at && ts.isIdentifier(parent.expression) && ['Set', 'Map'].includes(parent.expression.text);
   return ts.isCallExpression(parent) && parent.arguments[0] === at && parent.expression.getText() === 'Array.from';
+}
+
+// `Object.values(slots)` and `Object.entries(slots)` of an interface, whose lists TypeScript gives `any`
+// values: they are of the types its properties have. (Under `exactOptionalPropertyTypes` a property that
+// is there holds no `undefined` its type does not name.)
+function listedProperties(node, list, { checker, isLibrary, exact }) {
+  if (!ts.isCallExpression(node) || node.arguments.length !== 1 || !ts.isPropertyAccessExpression(node.expression)
+      || node.typeArguments || !['values', 'entries'].includes(node.expression.name.text)
+      || !ts.isIdentifier(node.expression.expression) || node.expression.expression.text !== 'Object') return;
+  if (!checker.getSymbolAtLocation(node.expression.expression)?.declarations?.some(declaration => isLibrary(declaration.getSourceFile()))) return;
+  const listed = checker.getTypeArguments(checker.getTypeAtLocation(node))?.[0];
+  const values = node.expression.name.text === 'values' ? listed : listed && checker.isTupleType(listed) && checker.getTypeArguments(listed)[1];
+  if (!values || !(values.flags & ts.TypeFlags.Any)) return;
+  const type = checker.getNonNullableType(checker.getTypeAtLocation(node.arguments[0]));
+  const parts = type.isUnion() ? type.types : [type];
+  if (!parts.every(part => part.flags & ts.TypeFlags.Object && !part.isClass() && !checker.getIndexInfosOfType(part).length
+      && !part.getCallSignatures().length && !checker.isArrayLikeType(part))) return;
+  // (`typeof slots` names the types of its properties also where their own names are not in scope.)
+  let source = strip(node.arguments[0]);
+  if (ts.isBinaryExpression(source) && source.operatorToken.kind === K.QuestionQuestionToken
+      && ts.isObjectLiteralExpression(strip(source.right)) && !strip(source.right).properties.length) source = strip(source.left);
+  const entity = item => ts.isIdentifier(item) || ts.isPropertyAccessExpression(item) && !item.questionDotToken && ts.isIdentifier(item.name) && entity(item.expression);
+  const query = entity(source) && parts.filter(part => checker.getPropertiesOfType(part).length).length === 1 && `NonNullable<typeof ${source.getText()}>`;
+  const names = new Set();
+  for (const property of parts.flatMap(part => checker.getPropertiesOfType(part))) {
+    const optional = property.flags & ts.SymbolFlags.Optional;
+    if (property.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor) || property.name.startsWith('__@')) return;
+    const own = checker.getTypeOfSymbol(property);
+    const written = property.valueDeclaration?.type && checker.getTypeFromTypeNode(property.valueDeclaration.type);
+    if (own.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return;
+    const named = part => Boolean(part.flags & ts.TypeFlags.Undefined);
+    const present = optional && exact && written && !(written.isUnion() ? written.types.some(named) : named(written));
+    if (query) {
+      const item = `${query}[${JSON.stringify(property.name)}]`;
+      names.add(present ? `Exclude<${item}, undefined>` : item);
+      continue;
+    }
+    for (const part of own.isUnion() && present ? [checker.getNonNullableType(own), ...own.types.filter(part => part.flags & ts.TypeFlags.Null)] : [own]) {
+      names.add(checker.typeToString(part, node, ts.TypeFormatFlags.NoTruncation));
+    }
+  }
+  if (!names.size) return;
+  const element = `(${[...names].join(' | ')})`.replace(/import\("([^"]+)"\)/gu, (_, path) => {
+    const from = /^(?:[a-z]:)?\//iu.test(path) ? relative(dirname(resolve(node.getSourceFile().fileName)), resolve(path)).replace(/\\/gu, '/') + '.js' : path;
+    return `import(${JSON.stringify(from === path || from.startsWith('.') ? from : './' + from)})`;
+  });
+  list.push({ start: node.getStart(), end: node.getStart(), text: '(' },
+    { start: node.end, end: node.end, text: ` as ${node.expression.name.text === 'values' ? element : `[string, ${element}]`}[])` });
 }
 
 // `set ?? []` where it is iterated: the empty collection of the same kind gives as little.

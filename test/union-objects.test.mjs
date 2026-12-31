@@ -174,6 +174,48 @@ export function main(): string {
 }
 `, ['main']));
 
+test('properties made from what a member or its optional part holds', t => compareStrings(t, `
+interface Turn { rotation?: number; flipH?: boolean; flipV?: boolean }
+interface Spec extends Turn { w: number; text?: string[]; kids?: Child[] }
+interface Pic { src: string; transform?: Turn }
+type Child = { x: number } & ({ shape: Spec; picture?: never } | { picture: Pic; shape?: never } | { chart: string; shape?: never; picture?: never });
+interface Change { transform?: Turn; text?: string[] }
+export function turnOf(child: Child): Turn {
+  const source = child.shape ?? child.picture?.transform ?? {};
+  return { ...(source.rotation ? { rotation: source.rotation } : {}), ...(source.flipH ? { flipH: true } : {}) };
+}
+function changed(child: Child, change: Change): Child {
+  let next: Child = { ...child };
+  const turn = change.transform && {
+    ...(change.transform.rotation && ((change.transform.rotation % 360) + 360) % 360 ? { rotation: ((change.transform.rotation % 360) + 360) % 360 } : {}),
+    ...(change.transform.flipH ? { flipH: true } : {}),
+    ...(change.transform.flipV ? { flipV: true } : {}),
+  };
+  if (next.shape) {
+    let spec: Spec = { ...next.shape };
+    if (turn) { const { rotation: _r, flipH: _h, flipV: _v, ...rest } = spec; spec = { ...rest, ...turn }; }
+    if (change.text) { const { text: _o, ...rest } = spec; spec = change.text.length ? { ...rest, text: change.text } : rest; }
+    return { ...next, shape: spec } as Child;
+  }
+  if (next.picture) {
+    let picture = { ...next.picture };
+    if (turn) {
+      const { rotation: _r, flipH: _h, flipV: _v, ...rest } = picture.transform ?? {};
+      const transform = { ...rest, ...turn };
+      const { transform: _old, ...plain } = picture;
+      picture = Object.keys(transform).length ? { ...plain, transform } : plain;
+    }
+    return { ...next, picture } as Child;
+  }
+  return next;
+}
+export function main(): string {
+  const cs: Child[] = [{ x: 1, shape: { w: 1, rotation: 5, text: ['q'] } }, { x: 2, picture: { src: 's', transform: { flipH: true } } }, { x: 3, picture: { src: 't' } }, { x: 4, chart: 'c' }, { x: 5, shape: { flipV: true, w: 0, flipH: true, kids: [{ x: 9, chart: 'z' }] } }];
+  const changes: Change[] = [{}, { transform: {} }, { transform: { flipV: true, rotation: -30 } }, { transform: { flipH: true, rotation: 720 }, text: [] }, { text: ['n'] }];
+  return cs.map(c => JSON.stringify(turnOf(c))).join() + cs.flatMap(c => changes.map(d => JSON.stringify(changed(c, d)))).join('\\n') + JSON.stringify(cs);
+}
+`, ['main']));
+
 test('reading a property that the member never has from an object that may have it fails', t => rejects(t, [
   ['after the test that rules it out', `
 type Item = { id: string } & ({ shape: { w: number; kids?: Item[] }; pic?: never } | { pic: { src: string }; shape?: never });
