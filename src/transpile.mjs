@@ -93,7 +93,7 @@ import { createCaughtCalls } from './caught-calls.mjs';
 import { readsCertainGroup } from './regex-groups.mjs';
 import { createUncheckedReads } from './unchecked-reads.mjs';
 import { createCatchReach, DATA as DATA_REACHES, INSTANCE as INSTANCE_REACHES, PRIMITIVE as PRIMITIVE_REACHES } from './catch-reach.mjs';
-import { createBufferViews, viewKindOf } from './buffer-views.mjs';
+import { VIEW_HANDLES, createBufferViews, viewKindOf } from './buffer-views.mjs';
 import { streamViewKinds } from './streams.mjs';
 import { zoneLabels } from './date-zone-labels.mjs';
 import { createIntlStatic } from './intl-static.mjs';
@@ -214,7 +214,7 @@ const recordOf = type => /^record<(.*)>$/u.exec(type ?? '')?.[1];
 // most one ordinary array, optionally alongside numeric typed arrays and Buffer.
 // A class handle or a Date can accompany primitives on its own.
 const UNION_PRIMITIVES = ['f64', 'bool', 'text', 'bigint', 'symbol'];
-const UNION_ORDER = [...UNION_PRIMITIVES, 'module', 'date', 'host<buffer>',
+const UNION_ORDER = [...UNION_PRIMITIVES, 'module', 'date', 'host<buffer>', ...VIEW_HANDLES,
   ...['u8', 'u8c', 'i8', 'u16', 'i16', 'u32', 'i32', 'f16', 'f32', 'f64'].map(kind => `typed<${kind}>`)];
 // The members a union with a module namespace member (`typeof ns | number`) may have.
 const UNION_NAMESPACE = ['f64', 'bool', 'text', 'module'];
@@ -271,10 +271,12 @@ const unionOf = type => {
   if (extra.length === 2 && extra[0].startsWith('array<') && heldObject(extra[0]) && /^(class|record)</u.test(extra[1])
       && !members.includes('date') && !typed.length && !members.includes('host<buffer>')) return members;
   if (members.length < 2 || extra.length > 1
-      || (members.includes('host<buffer>') || typed.length || extra.length) && members.includes('date')) return undefined;
+      || (members.includes('host<buffer>') || typed.length || extra.length || members.some(bufferHandle)) && members.includes('date')) return undefined;
   if (extra.length && (members.at(-1) !== extra[0] || !heldObject(extra[0]))) return undefined;
   return members;
 };
+// An ArrayBuffer or a view of one in a program whose buffers are shared (src/buffer-views.mjs).
+const bufferHandle = type => VIEW_HANDLES.includes(type);
 // A namespace (a number at run time) is wrapped as the union's namespace member.
 const unionWrapOp = member => member === 'module' ? 'wrapmodule' : 'wrap';
 const unionType = members => {
@@ -981,8 +983,11 @@ function lowerToFixpoint(source, program, project, options) {
     const wanted = new Set();
     const wantedUnions = new Set();
     const pairs = [];
+    // The typed array kinds in unions of ArrayBuffers and views (`Uint8Array | ArrayBuffer`): the
+    // owned model follows few uses of one, and a program it refuses is tried with views.
+    const bufferUnions = new Set();
     try {
-      return analyzeSharing(source, program, project, { ...options, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, identityRequest: { known: identities, wanted } },
+      return analyzeSharing(source, program, project, { ...options, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, identityRequest: { known: identities, wanted } },
         new Set(shared.keys()), reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds);
     } catch (error) {
       if (error?.lowered) lowered ??= error;
@@ -1072,7 +1077,7 @@ function lowerToFixpoint(source, program, project, options) {
           continue;
         }
         // Sharing typed arrays is a part of JavaScript's model of them; views are all of it.
-        const fallback = [...error?.viewFallback ?? [], ...shared.keys(), ...kind ? [kind] : []]
+        const fallback = [...error?.viewFallback ?? [], ...bufferUnions, ...shared.keys(), ...kind ? [kind] : []]
           .filter(kind => /^typed<\w+>$/u.test(kind) && !viewKinds.has(kind));
         if (error instanceof Error && fallback.length) {
           if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`views instead of ${error.message}`);
@@ -1257,7 +1262,7 @@ function rememberTypes(checker, stale) {
   return remembering;
 }
 
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, unionRequest = { members: new Set(), joined: [], wanted: new Set(), pairs: [] }, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set() } = {},
+function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, unionRequest = { members: new Set(), joined: [], wanted: new Set(), pairs: [] }, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set(), bufferUnions = new Set() } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // A primitive (or undefined) thrown or rejected with in this lowering, and whether a claimed
   // Error read was lowered as a plain string before one was (see `claimedErrorRead`).
@@ -1374,6 +1379,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const views = createBufferViews({ ts, checker, fail, viewKinds, isDefaultLibrary,
     expression: (node, locals) => expression(node, locals), builtin: identifier => builtin(identifier),
     ownedTyped: (node, locals) => newTyped(node, locals), coerce: (value, target, node) => coerce(value, target, node),
+    unionOf, definedOf, typedOf, read: (value, members, read) => numericUnionRead(value, members, read),
+    lengthOf: value => valueLength(value), heldType: type => safeValueType(type),
     condition: (node, locals) => condition(node, locals), insideCaughtBlock: node => insideCaughtBlock(node),
     comparator: (node, locals, element) => lowerCallback(node, locals, { element, result: 'f64', owner: 'sort' }),
     randomFillTarget: node => host.randomFillTarget(node),
@@ -3583,7 +3590,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const empty = defined.length !== type.types.length;
       const libraryType = (part, name) => part.symbol?.name === name
         && part.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()));
-      const mixedBytes = defined.some(part => libraryType(part, 'Uint8Array')) && defined.some(isArrayBuffer);
+      // (In a program whose buffers are shared, an ArrayBuffer is a handle of its own type.)
+      for (const kind of views.unionKinds(type)) bufferUnions.add(kind);
+      const mixedBytes = !viewKinds.size && defined.some(part => libraryType(part, 'Uint8Array')) && defined.some(isArrayBuffer);
       const instances = defined.map(part => classInstance(part) ?? unionPart(part) ?? pendingPart(part));
       if (unionsShared && defined.length > 1) joinPart(defined, instances);
       if (defined.length > 1 && defined.some(part => part.getCallSignatures().length)) {
@@ -3652,7 +3661,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // `(A | B) & { extra?: T }` into `(A & { extra?: T }) | (B & { extra?: T })`.)
       const objectMember = part => part.flags & F.Object && !checker.isArrayType(part)
         && !checker.isTupleType(part) && !(TYPED_ARRAYS.has(part.symbol?.name) && libraryType(part, part.symbol.name))
-        && host.valueType(part) !== 'host<buffer>';
+        && host.valueType(part) !== 'host<buffer>' && !views.kindOfType(part);
       if (defined.length > 1 && defined.every(part => objectMember(part) || part.isIntersection()
           && part.types.every(piece => objectMember(piece) && !piece.getCallSignatures().length
             && !piece.getConstructSignatures().length && !checker.getIndexInfosOfType(piece).length))) {
@@ -4054,6 +4063,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return held === input.ir ? result : { kind: 'bind', name, value: input.ir, then: result };
   }
 
+  // The `length` of a member of a union: a string, an array or a typed array.
+  function valueLength({ type, ir }) {
+    if (type === 'text') return { kind: 'textlength', input: ir };
+    if (type === 'host<buffer>') return { kind: 'host', op: 'buffer.length', args: [ir] };
+    return elementOf(type) || numericTyped(type) ? { kind: 'arraylength', input: ir } : undefined;
+  }
+
   function numericUnionElements(input) {
     const members = unionOf(input.type);
     if (!members?.every(numericSequence)) return undefined;
@@ -4285,6 +4301,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && isArrayBuffer(checker.getNonNullableType(typeAt(ts.isPropertyAssignment(node) ? node.initializer : node)))) {
       const bytes = value.type === 'bytes' ? coerce(value, 'typed<u8>', node) : owned(value, node).ir;
       value = { type: rawBufferMember(), ir: { kind: 'objnew', class: rawBufferName, fields: [bytes] } };
+    }
+    // New bytes the owned model made, kept in a union of buffers and views: the handle of its type.
+    if (union && typedOf(value.type) && !union.members.includes(value.type) && node) {
+      const held = safeValueType(checker.getNonNullableType(typeAt(ts.isPropertyAssignment(node) ? node.initializer : node)));
+      const made = bufferHandle(held) && union.members.includes(held) && views.coerce(value, held, node);
+      if (made) value = { type: held, ir: made };
     }
     if (union && sharedCollections.has(value.type)) {
       const type = classType(sharedCollections.get(value.type));
@@ -11478,8 +11500,22 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (strictEquality.has(operator) && (unionAt(left.type) || unionAt(right.type))) {
         // Both sides as the union (optional when either side may be undefined): `===` compares
         // the member held and its value.
-        const union = unionAt(left.type) ?? unionAt(right.type);
+        let union = unionAt(left.type) ?? unionAt(right.type);
+        // (Buffers and views of different unions: the union of both.)
+        const other = unionAt(right.type);
+        if (other && other.type !== union.type && [...union.members, ...other.members].every(member => bufferHandle(member)
+            || ['f64', 'bool', 'text'].includes(member))) {
+          const type = unionType([...new Set([...union.members, ...other.members])]);
+          union = { type, members: unionOf(type) };
+        }
         const optional = [left.type, right.type].some(type => definedOf(type) || type === 'undefined');
+        // Buffers and views, one side possibly `null` or `undefined`.
+        const empty = [left.type, right.type].find(type => nullishOf(type));
+        if (empty && union.members.some(bufferHandle) && !unionArray(union.type)) {
+          const type = `nullish<${union.type}>`;
+          return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
+            left: coerce(left, type, node.left), right: coerce(right, type, node.right) } };
+        }
         // An array compares by identity, which the enum (a value) cannot: one side must be a
         // primitive (or `undefined`).
         const primitive = type => type === 'undefined' || ['f64', 'bool', 'text', 'date'].includes(definedOf(type) ?? type);
@@ -11487,10 +11523,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (array && !primitive(left.type) && !primitive(right.type) && shareableKind(array) && !numericTyped(array)) {
           failShared(node, shareableKind(array), 'comparing arrays by identity needs a shared array');
         }
-        if ([left.type, right.type].some(type => nullishOf(type) || unionAt(type) && unionAt(type).type !== union.type
+        if ([left.type, right.type].some(type => nullishOf(type)
+            || unionAt(type) && !unionAt(type).members.every(member => union.members.includes(member))
             || !unionAt(type) && type !== 'undefined' && !union.members.includes(definedOf(type) ?? type))
             || array && !primitive(left.type) && !primitive(right.type)) {
-          fail(node, 'unsupported operand types for ' + strictEquality.get(operator));
+          views.unsupported(node, [left, right].flatMap(side => unionAt(side.type)?.members ?? [side.type]).map(typedOf),
+            'unsupported operand types for ' + strictEquality.get(operator));
         }
         const type = optional ? optionalOf(union.type) : union.type;
         return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
@@ -11499,7 +11537,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (strictEquality.has(operator) && (nullishOf(left.type) || nullishOf(right.type))) {
         // Both sides as `T | null | undefined`, which compares the empty values apart.
         const type = nullishOf(left.type) ? left.type : right.type;
-        if (!['f64', 'bool', 'text', 'symbol', 'module'].includes(nullishOf(type)) && !handleOf(nullishOf(type))) {
+        if (!['f64', 'bool', 'text', 'symbol', 'module'].includes(nullishOf(type)) && !handleOf(nullishOf(type)) && !bufferHandle(nullishOf(type))) {
           fail(node, 'unsupported operand types for ' + strictEquality.get(operator));
         }
         return { type: 'bool', ir: { kind: 'binary', op: strictEquality.get(operator),
@@ -11882,6 +11920,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (decoder) {
           if (node.arguments.length !== 1) fail(node, 'expected a byte input for the one-shot decoder');
           let input = host.copyBuffer(expression(node.arguments[0], locals));
+          input = views.viewBytes(input) ?? input;
           if (input.type === 'typed<u8>') input = { type: 'bytes', ir: coerce(input, 'bytes', node.arguments[0]) };
           if (input.type !== 'bytes') fail(node, 'TextDecoder input must be a Uint8Array');
           if (decoder.single !== undefined) return host.decodeSingleByte(decoder.single, decoder.fatal, input.ir);
@@ -16732,7 +16771,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return ['f64', 'text', 'bool', 'bigint', 'symbol', 'error', 'date', 'regexp', DYN].includes(inner)
       || Boolean(unionOf(inner)?.every(cellable))
       || Boolean(classOf(inner)) || Boolean(funcOf(inner)) || Boolean(promisedOf(inner))
-      || Boolean(sharedRecordOf(inner)) || Boolean(recordOf(inner));
+      || Boolean(sharedRecordOf(inner)) || Boolean(recordOf(inner)) || bufferHandle(inner);
   }
 
   // JavaScript reads the old value before the RHS, which can itself assign
@@ -17871,6 +17910,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: 'bool', ir: { kind: 'bytefallback', left: { kind: 'optionalchain', input: some.ir, name,
           then: other.type === 'f64' ? { kind: 'samevalue', left: held, right: other.ir } : { kind: 'binary', op: '===', left: held, right: other.ir } },
         right: FALSE } };
+      }
+      // Buffers and views, one of them (or both) of a union: compared by identity, as `===` does.
+      const buffers = [...new Set(values.flatMap(value => unionAt(value.type)?.members ?? [definedOf(value.type) ?? value.type]))];
+      if (buffers.every(bufferHandle)) {
+        const union = buffers.length > 1 ? unionType(buffers) : buffers[0];
+        const type = values.some(value => definedOf(value.type)) ? optionalOf(union) : union;
+        const [one, two] = values.map((value, index) => coerce(value, type, node.arguments[index]));
+        return { type: 'bool', ir: { kind: 'binary', op: '===', left: one, right: two } };
       }
       if (left.type !== right.type) fail(node, 'Object.is requires compatible types');
       if (left.type === 'f64') return { type: 'bool', ir: { kind: 'samevalue', left: left.ir, right: right.ir } };
@@ -21819,6 +21866,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (value.type === 'symbol') return { kind: 'symbolcall', op: 'text', args: [value.ir] };
     // A union with an array, object or Date member: the text of the member held.
     const members = unionOf(definedOf(value.type) ?? value.type);
+    if (members?.some(bufferHandle)) fail(node, 'converting a union with an ArrayBuffer or a view of one to a string is unsupported; narrow it first');
     const mixed = members?.some(member => member === 'date' || elementOf(member) || /^(class|record)</u.test(member))
       && !holdsNamespace(value.type);
     if (mixed && unionOf(value.type)) return unionMemberText(value, node, empty);
@@ -28289,6 +28337,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         // A string iterates its code points, each a string (computed once: strings are values).
         if (input.type === 'text') input = { type: arrayOf('text'), ir: { kind: 'textop', op: 'codepoints', input: input.ir, args: [] } };
+        if (unionOf(input.type)?.some(bufferHandle)) input = views.snapshot(input, node.expression);
         input = numericUnionElements(input) ?? input;
         const element = input.type === 'bytes' || numericTyped(input.type) ? 'f64' : bigTyped(input.type) ? 'bigint' : elementOf(input.type);
         if (!element) fail(node.expression, 'for...of requires an array, a typed array or a string');
@@ -31876,6 +31925,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const matches = member => {
       member = unshared(member);
       if (isRawBufferMember(member) || rawBytes && heldMember(member) === 'typed<u8>') return name === 'ArrayBuffer';
+      if (member === 'host<arraybuffer>') return name === 'ArrayBuffer' || name === 'SharedArrayBuffer';
+      if (viewKindOf(member)) return name === 'ArrayBufferView' || viewKindOf(member) === (name === 'DataView' ? 'view' : target);
       if (name === 'ArrayBufferView') return member === 'host<buffer>' || member === 'dataview' || typedOf(heldMember(member));
       if (name === 'Date') return member === 'date';
       if (name === 'DataView') return member === 'typed<view>' || member === 'dataview';
@@ -31892,6 +31943,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const selected = (members ?? [base]).filter(matches);
     const test = ir => {
       if (!selected.length) return FALSE;
+      // The handle of a buffer tells whether it is shared.
+      if (selected[0] === 'host<arraybuffer>') {
+        const shared = { kind: 'host', op: 'views.is_shared', args: [members ? { kind: 'union', op: 'get', value: ir, type: selected[0] } : ir] };
+        const kind = name === 'SharedArrayBuffer' ? shared : { kind: 'unary', op: '!', value: shared };
+        return members ? { kind: 'binary', op: '&&', left: { kind: 'union', op: 'is', value: ir, type: selected[0] }, right: kind } : kind;
+      }
       if (!members || selected.length === members.length) return TRUE;
       return selected.map(type => ({ kind: 'union', op: 'is', value: ir, type }))
         .reduce((left, right) => ({ kind: 'binary', op: '||', left, right }));
@@ -32014,7 +32071,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return presentTest(value, value.type, test);
     }
     if (host.isBlobConstructor(right)) return builtinInstanceTest(node.left, 'Blob', locals);
-    if (ts.isIdentifier(right) && (['Date', 'RegExp', 'Map', 'Set', 'Array', 'ArrayBuffer', 'DataView', 'Promise'].includes(right.text)
+    if (ts.isIdentifier(right) && (['Date', 'RegExp', 'Map', 'Set', 'Array', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'Promise'].includes(right.text)
         || TYPED_ARRAYS.has(right.text)) && builtin(right)) return builtinInstanceTest(node.left, right.text, locals);
     let info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
     if (!info && ts.isIdentifier(right) && right.text === 'Error' && builtin(right) && errorRoot) info = errorRoot;
@@ -35080,7 +35137,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (local && isCell(symbol)) {
         // A parameter shared with closures that change it: a cell holding its value.
         if (!cellable(local.type)) {
-          fail(param, 'a parameter shared with a closure that changes it must hold a number, string, boolean or optional of one');
+          failShared(param, shareableKind(local.type), 'a parameter shared with a closure that changes it must hold a number, string, boolean or optional of one');
         }
         const entry = params[index + (fn.thisType ? 1 : 0)];
         entry.name = `__tsr_in_${local.name}`;

@@ -190,7 +190,7 @@ export function counter(): () => number {
 }
 ```
 
-A local closure that changes a local read between its calls, or reads one changed while it can be called, shares a cell the same way. So do a closure and the code around it that both call another local closure changing what it captures (`const flush = () => { ... }`, called in a callback and after it). So does a function value a library method stores rather than calls (`fns.push(() => i)`, `handlers.set(key, () => label)`): a later change of the local shows through it. Numbers, strings, booleans, class instances, dynamic values, unions of these and optional ones can be cells.
+A local closure that changes a local read between its calls, or reads one changed while it can be called, shares a cell the same way. So do a closure and the code around it that both call another local closure changing what it captures (`const flush = () => { ... }`, called in a callback and after it). So does a function value a library method stores rather than calls (`fns.push(() => i)`, `handlers.set(key, () => label)`): a later change of the local shows through it. Numbers, strings, booleans, class instances, dynamic values, views and buffers of [shared ArrayBuffers](bytes.md#shared-arraybuffers), unions of these and optional ones can be cells, in locals and in parameters of functions and methods.
 
 ### Not supported
 

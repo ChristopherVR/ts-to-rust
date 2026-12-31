@@ -527,3 +527,238 @@ class M {
 export function f(): string { const m = new M(new Uint8Array([1, 2, 3])); const n = new M(undefined); return [m.code, m.at(1), m.long(1), n.code, n.at(0), n.long(0)].join(); }
 `, ['f']);
 });
+
+// `Uint8Array | ArrayBuffer`: a union of handles, whose member `instanceof` tells apart.
+test('a union of a Uint8Array and an ArrayBuffer views the buffer it is given', async t => {
+  await compareStrings(t, `
+const total = (data: Uint8Array): number => { let sum = 0; for (const byte of data) sum += byte; return sum; };
+export function read(bytes: Uint8Array | ArrayBuffer): string {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  return \`\${data.length}:\${total(data)}\`;
+}
+export function f(): string { const list = new Uint8Array([1, 2, 3]); return read(list) + read(list.buffer) + read(new Uint8Array(list.buffer, 1)); }
+`, ['f']);
+});
+
+test('unions of a view and a buffer in locals, fields and results keep their identity', async t => {
+  await compareStrings(t, `
+type Input = Uint8Array | ArrayBuffer;
+interface Held { source: Input; other?: Input; none: Input | null }
+const tag = (value: unknown): string => Object.prototype.toString.call(value);
+const kind = (value: Input): string => value instanceof ArrayBuffer ? 'buffer' : 'view';
+function size(value: Input | undefined): number { return value?.byteLength ?? -1; }
+function same(value: Input): Input { return value; }
+class Box { constructor(public data: Input, private readonly last: Input | undefined) {} swap(next: Input): Input { const old = this.data; this.data = next; return old; } get end(): number { return this.last === undefined ? 0 : this.last.byteLength; } }
+export function f(): string {
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+  const buffer = bytes.buffer as ArrayBuffer;
+  const out: unknown[] = [];
+  let input: Input = bytes;
+  out.push(kind(input), size(input), ArrayBuffer.isView(input), Object.prototype.toString.call(input), input === bytes);
+  input = buffer;
+  out.push(kind(input), size(input), ArrayBuffer.isView(input), Object.prototype.toString.call(input), input === buffer, size(undefined));
+  const held: Held = { source: bytes, none: null };
+  held.other = buffer;
+  out.push(held.source === bytes, held.other === buffer, held.other === held.source, held.none === null, held.source === same(bytes));
+  held.none = bytes.subarray(1);
+  out.push(held.none instanceof Uint8Array ? held.none[0] : 'no', size(held.none));
+  const box = new Box(bytes, buffer);
+  const old = box.swap(buffer);
+  out.push(old === bytes, box.data === buffer, box.end);
+  const view = box.data instanceof Uint8Array ? box.data : new Uint8Array(box.data);
+  view[0] = 9;
+  out.push(bytes[0], old instanceof Uint8Array ? old[0] : -1);
+  const copy = new Uint8Array(old); copy[0] = 5;
+  out.push(bytes[0], copy[0]);
+  const over = new Uint8Array(box.data as Input); over[1] = 8;
+  out.push(bytes[1], typeof input, input ? 'yes' : 'no');
+  const list: Input[] = [bytes, buffer];
+  out.push(list.map(kind).join('/'), list[1] === buffer, list.length);
+  return out.map(String).join();
+}
+`, ['f']);
+});
+
+test('unions with DataViews, other typed arrays and strings', async t => {
+  await compareStrings(t, `
+type Any = Uint8Array | DataView | ArrayBuffer | Float32Array;
+function bytesOf(value: Any): Uint8Array {
+  if (value instanceof Uint8Array) return value;
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  return new Uint8Array(value);
+}
+const text = (value: string | Uint8Array | ArrayBuffer): string => typeof value === 'string' ? 's' + value.length
+  : value instanceof ArrayBuffer ? 'b' + value.byteLength : 'v' + value[0];
+const lengthOf = (value: string | Uint8Array | number[]): number => value.length;
+const first = (value: Uint8Array | Uint16Array): number | undefined => value[0];
+export function f(): string {
+  const store = new ArrayBuffer(16);
+  const floats = new Float32Array(store, 4, 2);
+  floats[0] = 1.5;
+  const data = new DataView(store, 6, 4);
+  const out: string[] = [];
+  for (const value of [store, floats, data, new Uint8Array(store, 7, 1)] as Any[]) {
+    const bytes = bytesOf(value);
+    out.push(\`\${bytes.length}:\${bytes.byteOffset}:\${bytes.join(' ')}:\${bytes === value}:\${bytes.buffer === store}:\${value instanceof DataView}\`);
+  }
+  bytesOf(data)[0] = 65;
+  out.push(String(floats[0]), text('abc'), text(store), text(new Uint8Array(store, 6)), String(lengthOf('ab')), String(lengthOf(new Uint8Array(store))), String(lengthOf([1])));
+  out.push(String(first(new Uint16Array(store, 6))), String(first(new Uint8Array(0))));
+  return out.join('|');
+}
+`, ['f']);
+});
+
+test('unions tell an ArrayBuffer, a SharedArrayBuffer and a view apart', async t => {
+  await compareStrings(t, `
+const isShared = (value: ArrayBufferLike | Uint8Array): string => value instanceof ArrayBuffer ? 'plain' : value instanceof SharedArrayBuffer ? 'shared' : 'view';
+export function f(): string {
+  const shared = new SharedArrayBuffer(4), plain = new ArrayBuffer(4);
+  const view = new Uint8Array(shared);
+  const map = new Map<string, Uint8Array | ArrayBuffer>([['a', view], ['b', plain]]);
+  const got = map.get('b');
+  return [isShared(shared), isShared(plain), isShared(view), isShared(view.buffer), plain instanceof ArrayBuffer, view instanceof Uint8Array, view.buffer instanceof ArrayBuffer,
+    got === plain, map.get('a') === view, map.get('zz')?.byteLength, got && got.byteLength, view instanceof DataView].map(String).join();
+}
+`, ['f']);
+});
+
+test('unions of a view and a buffer that may be null or undefined', async t => {
+  await compareStrings(t, `
+interface Options { data?: ArrayBuffer | Uint8Array | null; name: string }
+const measure = (value?: ArrayBuffer | Uint8Array | null): string => value === null ? 'null' : value === undefined ? 'none' : value instanceof ArrayBuffer ? 'b' + value.byteLength : 'v' + value.length;
+const view = (value: ArrayBuffer | Uint8Array | null | undefined): Uint8Array => { if (!value) return new Uint8Array(0); return value instanceof Uint8Array ? value : new Uint8Array(value); };
+const pick = (o: Options, fallback: ArrayBuffer): ArrayBuffer | Uint8Array => o.data ?? fallback;
+export function f(): string {
+  const buffer = new ArrayBuffer(3), bytes = new Uint8Array(buffer, 1);
+  const { data, name } = { data: bytes, name: 'n' } as Options;
+  const copy: Options = { ...{ data: buffer, name: 'c' }, name: 'd' };
+  const seen: string[] = [];
+  [buffer, bytes].forEach(value => { seen.push(measure(value)); });
+  view(data)[0] = 4;
+  return [measure(), measure(null), measure(data), name, measure(copy.data), pick({ name: '' }, buffer) === buffer, pick(copy, buffer) === copy.data, pick({ data: bytes, name: '' }, buffer) === bytes,
+    seen.join('/'), new Uint8Array(buffer).join(''), view(null).length, view(buffer) === view(buffer), view(bytes) === bytes, data === bytes, data != null].map(String).join();
+}
+`, ['f']);
+});
+
+test('host functions, generators and closures take a union of a view and a buffer', async t => {
+  await compareStrings(t, `
+const tag = (value: Uint8Array | ArrayBuffer): string => Object.prototype.toString.call(value);
+const same = (a: Uint8Array | ArrayBuffer, b: ArrayBufferLike | DataView): boolean => a === b;
+const decode = (value: Uint8Array | ArrayBuffer): string => new TextDecoder().decode(value);
+function* parts(value: Uint8Array | ArrayBuffer): Generator<Uint8Array | ArrayBuffer> { yield value; yield value instanceof ArrayBuffer ? value.slice(1) : value.subarray(1); }
+export function f(): string {
+  const bytes = new Uint8Array([104, 105, 33]);
+  const out = [decode(bytes), decode(bytes.buffer)];
+  for (const part of parts(bytes)) out.push(String(part.byteLength));
+  for (const part of parts(bytes.buffer)) out.push(decode(part));
+  const items = [...parts(bytes)];
+  bytes[1] = 111;
+  out.push(items.map(decode).join('+'), String(items[0] === bytes));
+  let current: Uint8Array | ArrayBuffer = bytes;
+  const change = (next: Uint8Array | ArrayBuffer): void => { current = next; };
+  change(bytes.buffer);
+  out.push(tag(current), String(same(current, bytes.buffer)));
+  return out.join();
+}
+
+`, ['f']);
+});
+
+test('for...of over a union of a view and an array of numbers', async t => {
+  await compareStrings(t, `
+const sum = (value: Uint8Array | number[] | ArrayBuffer): number => { if (value instanceof ArrayBuffer) return value.byteLength; let s = 0; for (const x of value) s += x; return s; };
+export function f(): string { const b = new Uint8Array([3, 4]); return [sum(b), sum([1, 2]), sum(b.buffer)].join(); }
+`, ['f']);
+});
+
+test('unions of views and buffers in module data, unions of objects, rest parameters and getters', async t => {
+  await compareStrings(t, `
+const cache = new Map<string, Uint8Array | ArrayBuffer>();
+type Source = { kind: 'bytes'; data: Uint8Array | ArrayBuffer } | { kind: 'text'; text: string };
+const load = (source: Source): Uint8Array | ArrayBuffer => source.kind === 'text' ? new TextEncoder().encode(source.text) : source.data;
+abstract class Part { abstract get body(): Uint8Array | ArrayBuffer; size(): number { return this.body.byteLength; } }
+class Raw extends Part { constructor(private readonly given: Uint8Array | ArrayBuffer) { super(); } get body(): Uint8Array | ArrayBuffer { return this.given; } }
+class Text extends Part { get body(): Uint8Array { return new Uint8Array([1, 2, 3]); } }
+const all = (...parts: (Uint8Array | ArrayBuffer)[]): Uint8Array => {
+  const out = new Uint8Array(parts.reduce((n, part) => n + part.byteLength, 0));
+  let at = 0;
+  for (const part of parts) { out.set(part instanceof Uint8Array ? part : new Uint8Array(part), at); at += part.byteLength; }
+  return out;
+};
+const generic = <T extends Uint8Array | ArrayBuffer>(value: T): T => value;
+export function f(): string {
+  const bytes = new Uint8Array([1, 2, 3]);
+  cache.set('a', bytes); cache.set('b', bytes.buffer);
+  const latest = cache.get('b');
+  const seen = [2, latest === bytes.buffer, cache.get('a') === bytes, load({ kind: 'text', text: 'héy' }).byteLength, load({ kind: 'bytes', data: bytes }) === bytes];
+  const parts: Part[] = [new Raw(bytes), new Raw(new ArrayBuffer(9)), new Text()];
+  const joined = all(bytes, bytes.buffer, new Uint8Array(bytes.buffer, 1));
+  const g = generic(bytes), h = generic<Uint8Array | ArrayBuffer>(bytes.buffer);
+  if (!(h instanceof Uint8Array)) new Uint8Array(h)[0] = 200;
+  let tail: Uint8Array | ArrayBuffer | null = null;
+  for (const item of [bytes, new ArrayBuffer(1)]) { if (tail === null || tail.byteLength > item.byteLength) tail = item; }
+  return [...seen, parts.map(p => p.size()).join('/'), joined.join(''), g === bytes, g[0], tail && tail.byteLength].map(String).join();
+}
+`, ['f']);
+});
+
+test('Object.is, optional chains, destructuring and switches of unions of views and buffers', async t => {
+  await compareStrings(t, `
+type In = Uint8Array | ArrayBuffer | SharedArrayBuffer;
+const either = (flag: boolean, a: Uint8Array, b: ArrayBuffer) => flag ? a : b;
+const label = (v: In | null | undefined): string => v === null ? 'null' : v === undefined ? 'undefined' : v instanceof Uint8Array ? 'u8' : v instanceof ArrayBuffer ? 'ab' : 'sab';
+const len = (v?: In | null): number | undefined => v?.byteLength;
+export function f(): string {
+  const s = new SharedArrayBuffer(4), a = new ArrayBuffer(4), u = new Uint8Array(a, 1, 2);
+  const e = either(true, u, a), g = either(false, u, a);
+  const pair: [In, string] = [u, 'x'];
+  const [first] = pair;
+  const { held, other = a }: { held: In; other?: In } = { held: s };
+  let last: In | null = null;
+  const out: unknown[] = [label(s), label(a), label(u), label(null), label(undefined), len(), len(null), len(u), e === u, g === a, Object.is(e, u), Object.is(g, e), first === u, held === s, other === a];
+  last = u;
+  while (last && last.byteLength > 1) last = last.byteLength === 2 ? new Uint8Array(1) : null;
+  out.push(label(last), new Uint8Array(held).length, u.buffer === other, Object.is(u, u), Object.is(a, u.buffer), Object.is(a, new ArrayBuffer(4)));
+  switch (true) { case e instanceof Uint8Array: out.push('sw'); }
+  const o: Record<string, In> = { u, a }; out.push(o['u'] === u, Object.values(o).map(v => label(v)).join('+'), 'z' in o);
+  
+  return out.map(String).join();
+}
+`, ['f']);
+});
+
+test('a parameter holding a view that a closure replaces', async t => {
+  await compareStrings(t, `
+const fill = (buf: Uint8Array, n: number): Uint8Array => {
+    const grow = (l: number): void => { if (l > buf.length) { const next = new Uint8Array(l); next.set(buf); buf = next; } };
+    for (let i = 0; i < n; i++) { grow(i + 1); buf[i] = i + 1; }
+    return buf;
+  };
+export function f(): string {
+  const src = new ArrayBuffer(8);
+  const a = new Uint8Array(src, 0, 2);
+  const out = fill(a, 4), same = fill(a, 2);
+  let view = new Uint8Array(src);
+  const change = (): void => { view = new Uint8Array(src, 4); };
+  const before = view; change(); view[0] = 6;
+  return [out.join(''), a.join(''), out === a, same === a, before.join(''), view.byteOffset, before === view].join();
+}
+`, ['f']);
+});
+
+test('uses of a union of a view and a buffer that are not exact fail at conversion', async t => {
+  await rejects(t, [
+    ['a template', `const show = (v: Uint8Array | ArrayBuffer): string => \`\${v}\`; export function f(): string { const s = new ArrayBuffer(4); const u = new Uint8Array(s, 1); return show(s) + show(u); }`, /converting a union/u],
+    ['console.log', `export function f(): number { const u = new Uint8Array(4); const v: { d: Uint8Array | ArrayBuffer } = { d: u }; console.log(v.d); return u.length; }`, /console output and util\.inspect of this/u],
+    ['a write while iterating', `const sum = (value: Uint8Array | number[] | ArrayBuffer): number => { if (value instanceof ArrayBuffer) return 0; let s = 0; for (const x of value) { s += x; value[1] = 0; } return s; };
+export function f(): string { return String(sum([1, 2])) + sum(new Uint8Array([1, 2])); }
+`, /narrow it first|unsupported parameter type/u],
+    ['a loop that yields while iterating', `function* g(v: Uint8Array | number[] | ArrayBuffer): Generator<number> { if (v instanceof ArrayBuffer) return; for (const x of v) yield x; }
+export function f(): string { const s = new ArrayBuffer(4); const u = new Uint8Array(s); const out: number[] = []; for (const x of g(u)) { out.push(x); u.fill(x + 1); } return out.join() + [...g([1])].join() + [...g(s)].length; }
+`, /narrow it first|unsupported parameter type/u],
+    ['a Date in the union', `const w = (v: Uint8Array | ArrayBuffer | Date): number => v instanceof Date ? 0 : v.byteLength; export function f(): number { const s = new ArrayBuffer(4); const u = new Uint8Array(s, 1); return w(s) + w(u); }`, /unsupported parameter type/u],
+    ['an element write', `const w = (v: Uint8Array | Uint16Array): void => { v[0] = 300; }; export function f(): number { const s = new ArrayBuffer(4); const a = new Uint8Array(s), b = new Uint16Array(s, 2); w(a); w(b); return a[0]!; }`, /assignment requires/u],
+  ]);
+});

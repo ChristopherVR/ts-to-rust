@@ -267,3 +267,12 @@ export function literal(): string {
 }
 `, ['literal']);
 });
+
+test('a field that can only be undefined reads as undefined whether it is set or not', async t => {
+  await compareStrings(t, `
+interface O { a?: undefined; b: number }
+const use = (n: number, x?: undefined): string => n + ':' + (x === undefined);
+const g = (o?: O): string => { const x = o && o.a; const v = o?.a; return use(o ? o.b : 0, x) + (v === undefined) + String(x); };
+export function f(): string { return g() + g({ b: 1 }) + g({ b: 2, a: undefined }); }
+`, ['f']);
+});

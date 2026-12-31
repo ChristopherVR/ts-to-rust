@@ -2470,7 +2470,12 @@ impl<'m> Emitter<'m> {
             let name = self.fresh_pattern_name("__tsr_test");
             format!("{{ let {name}: bool = {test}; if {name} {{ {yes} }} else {{ {no} }} }}")
         } else {
-            let value = format!("if {test} {{ {yes} }} else {{ {no} }}");
+            // (`()` as the whole of an `else` is what leaving it out gives.)
+            let value = if no == "()" {
+                format!("if {test} {{ {yes} }}")
+            } else {
+                format!("if {test} {{ {yes} }} else {{ {no} }}")
+            };
             if parenthesize {
                 format!("({value})")
             } else {
@@ -7618,6 +7623,7 @@ impl<'m> Emitter<'m> {
             (true, _)
                 if member.union_object_element().is_some()
                     || member.union_handle()
+                    || member.view_variant().is_some()
                     || member == Scalar::bigint()
                     || member.func_signature().is_some()
                     || member.promised().is_some() =>
@@ -7710,6 +7716,7 @@ impl<'m> Emitter<'m> {
                             _ if ty.func_signature().is_some() => "a function",
                             _ if ty.is_class() => "an object",
                             _ if ty == Scalar::date() => "a Date",
+                            _ if ty.view_variant() == Some("SharedBuffer") => "an ArrayBuffer",
                             _ => "an array",
                         }
                     ),
@@ -7722,7 +7729,9 @@ impl<'m> Emitter<'m> {
                     || members.last().is_some_and(|member| member.is_class())
                     || members.contains(&Scalar::host(crate::types::Host::Buffer))
                     || members.contains(&Scalar::date())
-                    || members.iter().any(|member| member.is_module())
+                    || members
+                        .iter()
+                        .any(|member| member.is_module() || member.view_variant().is_some())
                 {
                     // (A Date converts to its local time string; a namespace throws.)
                     return invalid(format!("{union_type} has no string conversion"));
@@ -10517,7 +10526,9 @@ impl<'m> Emitter<'m> {
                     } else {
                         "let _ = "
                     };
-                    text.push_str(&format!(" {discard}{};", effect.rust));
+                    if effect.rust != "()" {
+                        text.push_str(&format!(" {discard}{};", effect.rust));
+                    }
                 }
                 let result = self.expression(then, &inner)?;
                 // A function pointer cast in tail position needs no parentheses.
@@ -11274,16 +11285,28 @@ impl<'m> Emitter<'m> {
             Expr::IsUndefined { value, negate } => {
                 let method = if *negate { "is_some" } else { "is_none" };
                 if let Some((place, ty)) = self.place(value, scope)?
-                    && ty.defined().is_some()
+                    && let Some(defined) = ty.defined()
                 {
+                    // (An optional `undefined` is `undefined` whether it is set or not.)
+                    let rust = if defined == Scalar::unit() {
+                        format!("{{ let _ = &{place}; {} }}", !negate)
+                    } else {
+                        format!("{place}.{method}()")
+                    };
                     return Ok(Rendered {
                         ty: Scalar::Bool,
-                        rust: format!("{place}.{method}()"),
+                        rust,
                     });
                 }
                 let value = self.render_expression(value, scope, true)?;
-                if value.ty.defined().is_none() {
+                let Some(defined) = value.ty.defined() else {
                     return invalid("only optional values can be compared with undefined");
+                };
+                if defined == Scalar::unit() {
+                    return Ok(Rendered {
+                        ty: Scalar::Bool,
+                        rust: format!("{{ let _ = {}; {} }}", value.rust, !negate),
+                    });
                 }
                 let method = if *negate { "is_some" } else { "is_none" };
                 (Scalar::Bool, format!("{}.{method}()", value.rust))
@@ -11305,6 +11328,9 @@ impl<'m> Emitter<'m> {
                 } else if defined == Scalar::unit() && read_only(value_ir) {
                     // `undefined` is the only value of an optional `undefined`.
                     (defined, String::from("()"))
+                } else if defined == Scalar::unit() {
+                    // (Not set, it reads as the same value.)
+                    (defined, format!("{}.unwrap_or_default()", value.rust))
                 } else {
                     (defined, format!("{}.expect({UNWRAP_MESSAGE})", value.rust))
                 }
@@ -12546,6 +12572,7 @@ fn is_data(ty: Scalar) -> bool {
         || ty == Scalar::host(crate::types::Host::TextDecoder)
         || ty == Scalar::host(crate::types::Host::Blob)
         || ty == Scalar::host(crate::types::Host::Buffer)
+        || ty.view_variant().is_some()
         || ty.defined().is_some()
         || ty == Scalar::symbol()
         || ty == Scalar::regexp()
@@ -12892,6 +12919,84 @@ fn union_path(union: Scalar) -> String {
     }
 }
 
+/// The enums with a member that is an ArrayBuffer or a view of one (native/src/host/views.rs):
+/// those are handles, compared by identity as a Buffer and a class handle are. An owned array
+/// equals nothing.
+fn view_unions(output: &str) -> String {
+    let mut names: Vec<_> = output
+        .split("self::__tsr_union::")
+        .skip(1)
+        .filter_map(|tail| {
+            tail.split(|next: char| !next.is_ascii_alphanumeric())
+                .next()
+        })
+        .filter(|name| {
+            name.split("Or")
+                .any(|variant| variant == "SharedBuffer" || variant.starts_with("View"))
+        })
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut module = String::new();
+    for name in names {
+        let mut params = Vec::new();
+        let mut bounds = Vec::new();
+        let mut equal = String::new();
+        let mut variants = String::new();
+        for variant in name.split("Or") {
+            let handle = |first: &str| variant.replace("Object", "O").replace("Buffer", first);
+            let (ty, compared) = match variant {
+                "Number" => ("f64".to_owned(), true),
+                "Boolean" => ("bool".to_owned(), true),
+                "String" => ("::std::vec::Vec<u16>".to_owned(), true),
+                "SharedBuffer" => ("super::__tsr_host_views::ArrayBuffer".to_owned(), true),
+                _ if variant.starts_with("View") => {
+                    ("super::__tsr_host_views::View".to_owned(), true)
+                }
+                "Buffer" => (handle("B"), true),
+                _ if variant.starts_with("Object") => (handle("B"), true),
+                "List" => ("::std::vec::Vec<T>".to_owned(), false),
+                _ => (
+                    format!("::std::vec::Vec<{}>", variant.replace("Array", "A")),
+                    false,
+                ),
+            };
+            let param = match variant {
+                "List" => Some("T".to_owned()),
+                _ if variant.starts_with("Array") => Some(variant.replace("Array", "A")),
+                _ if variant == "Buffer" || variant.starts_with("Object") => Some(ty.clone()),
+                _ => None,
+            };
+            if let Some(param) = param {
+                bounds.push(if compared {
+                    format!("{param}: PartialEq")
+                } else {
+                    param.clone()
+                });
+                params.push(param);
+            }
+            variants.push_str(&format!("        {variant}({ty}),\n"));
+            if compared {
+                equal.push_str(&format!(
+                    "                (Self::{variant}(a), Self::{variant}(b)) => a == b,\n"
+                ));
+            }
+        }
+        if params.is_empty() {
+            module.push_str(&format!(
+                "\n    #[derive(Clone, Debug, PartialEq)]\n    pub enum {name} {{\n{variants}    }}\n"
+            ));
+            continue;
+        }
+        let params = params.join(", ");
+        let bounds = bounds.join(", ");
+        module.push_str(&format!(
+            "\n    #[derive(Clone, Debug)]\n    pub enum {name}<{params}> {{\n{variants}    }}\n\n    impl<{bounds}> PartialEq for {name}<{params}> {{\n        fn eq(&self, other: &Self) -> bool {{\n            match (self, other) {{\n{equal}                _ => false,\n            }}\n        }}\n    }}\n"
+        ));
+    }
+    module
+}
+
 /// `output` is the program's code: an enum with an object member is emitted only when it
 /// names one, and the enums with a Date member only when it has one.
 fn union_module(output: &str) -> String {
@@ -12996,6 +13101,7 @@ fn union_module(output: &str) -> String {
             bound = bounds
         ));
     }
+    module.push_str(&view_unions(output));
     if dates {
         // Unions of primitives and a Date (`Date | string | number`), when the program has one;
         // the Date is the shared handle of self::__tsr_date::Date. (The comment written below

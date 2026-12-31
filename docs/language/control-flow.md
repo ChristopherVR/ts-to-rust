@@ -68,7 +68,7 @@ A union may also have one array member (`string | readonly string[]`, `number | 
 
 - A narrowed read can borrow the array in place. An indexed write through a narrowed local uses shared storage so aliases see the update. A union holding both a shared typed array and a class instance keeps a separate tag for each.
 - An array flows into such a union as the array does into any value: a fresh array, or a local at its last use (`f(xs)` followed by `xs.length` fails, since JavaScript would share it).
-- `===` compares arrays in such a union by identity, as JavaScript does (the array's kind becomes [shared](sharing.md)); typed arrays in a union still cannot be compared with each other. `String()`, template literals and `+` of such a union give the member's own string (an array joins with commas).
+- `===` compares arrays in such a union by identity, as JavaScript does (the array's kind becomes [shared](sharing.md)); typed arrays compare by identity too in a union of typed arrays, `DataView`s, `ArrayBuffer`s and primitives, as [views of shared buffers](bytes.md#unions-of-views-and-buffers). `String()`, template literals and `+` of such a union give the member's own string (an array joins with commas).
 
 A union of one array and one class or record member (`Item | Item[]`, also with primitives) is such an enum too: `Array.isArray` tells them apart. Returning the array such a union holds (`Array.isArray(v) ? v : [v]`, or `return v` after narrowing) returns the caller's own array, as in JavaScript: the array's kind becomes [shared](sharing.md).
 

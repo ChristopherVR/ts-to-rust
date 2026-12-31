@@ -1023,11 +1023,11 @@ export function createHost(ctx) {
       const contains = at => at.pos <= declaration.pos && declaration.end <= at.end;
       for (let at = node.parent; at && !contains(at); at = at.parent) {
         if (ts.isIterationStatement(at, false) || ts.isFunctionLike(at)) {
-          fail(source, 'a view of an ArrayBuffer made in a loop or closure would share its memory; view it once');
+          ctx.viewsOnly(source, 'a view of an ArrayBuffer made in a loop or closure would share its memory; view it once');
         }
       }
     } else if (!ts.isCallExpression(source) && !ts.isAwaitExpression(source)) {
-      fail(source, 'a view of an ArrayBuffer needs a fresh buffer or a local read once');
+      ctx.viewsOnly(source, 'a view of an ArrayBuffer needs a fresh buffer or a local read once');
     }
     const bytes = lower(source, locals, 'typed<u8>', 'the buffer');
     if (ctx.insideCaughtBlock(node)) fail(node, 'a view of an ArrayBuffer with an offset (a RangeError out of bounds) inside a try block with a catch clause is unsupported');

@@ -399,6 +399,25 @@ impl Host {
     }
 }
 
+/// The handles of shared ArrayBuffers a union may hold, and their variants in its enum.
+/// Keep the order of UNION_ORDER in transpile.mjs.
+pub(crate) const VIEW_HANDLES: [(Host, &str); 14] = [
+    (Host::ArrayBuffer, "SharedBuffer"),
+    (Host::View(Typed::U8), "ViewU8"),
+    (Host::View(Typed::U8Clamped), "ViewU8Clamped"),
+    (Host::View(Typed::I8), "ViewI8"),
+    (Host::View(Typed::U16), "ViewU16"),
+    (Host::View(Typed::I16), "ViewI16"),
+    (Host::View(Typed::U32), "ViewU32"),
+    (Host::View(Typed::I32), "ViewI32"),
+    (Host::View(Typed::F16), "ViewF16"),
+    (Host::View(Typed::F32), "ViewF32"),
+    (Host::View(Typed::F64), "ViewF64"),
+    (Host::View(Typed::I64), "ViewI64"),
+    (Host::View(Typed::U64), "ViewU64"),
+    (Host::View(Typed::View), "ViewData"),
+];
+
 /// The element kind of an owned typed array.
 /// Keep the numeric kinds in the same order as UNION_ORDER in transpile.mjs.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -840,6 +859,16 @@ impl Scalar {
                 .into_iter()
                 .filter(|member| members.contains(member)),
         );
+        // An ArrayBuffer and the views of shared ArrayBuffers: handles compared by identity.
+        let handles: Vec<_> = VIEW_HANDLES
+            .iter()
+            .map(|(host, _)| Self::host(*host))
+            .filter(|handle| members.contains(handle))
+            .collect();
+        if !handles.is_empty() && members.contains(&date) {
+            return None;
+        }
+        ordered.extend(handles);
         ordered.extend(typed.iter().copied().map(Self::typed_of));
         let rest: Vec<_> = members
             .iter()
@@ -913,6 +942,17 @@ impl Scalar {
         }
     }
 
+    /// The variant of an ArrayBuffer or a view of one in a union.
+    pub(crate) fn view_variant(self) -> Option<&'static str> {
+        let Def::Host(host) = self.def() else {
+            return None;
+        };
+        VIEW_HANDLES
+            .iter()
+            .find(|(handle, _)| *handle == host)
+            .map(|(_, variant)| *variant)
+    }
+
     /// In a mixed union, Array, Array2, ... hold typed arrays and List the ordinary array.
     /// A lone array keeps its original Array variant.
     pub(crate) fn union_variant(self, member: Self) -> Option<String> {
@@ -967,6 +1007,9 @@ impl Scalar {
                 .filter(|ty| ty.is_class())
                 .position(|ty| *ty == member)?;
             return Some(Self::object_variant(index));
+        }
+        if let Some(variant) = member.view_variant() {
+            return Some(variant.to_owned());
         }
         match member {
             Self::F64 => Some("Number"),

@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const SOURCE = `
 export function clamped(): string {
@@ -88,10 +88,14 @@ export function run(): string {
 }
 `, ['run']));
 
-test('typed array unions still reject equality that would compare vector contents', t => rejects(t, [
-  ['array identity', 'type A = Int16Array | Float32Array; export function f(a: A, b: A): boolean { return a === b; }',
-    /unsupported operand types for ===/u],
-]));
+test('typed array unions compare by identity, not contents', t => compareStrings(t, `
+type A = Int16Array | Float32Array;
+const same = (a: A, b: A): boolean => a === b;
+export function f(): string {
+  const a = new Int16Array([1]), b = new Float32Array([1]);
+  return [same(a, a), same(a, new Int16Array([1])), same(a, b), same(b, b), same(a, new Int16Array(a.buffer))].join();
+}
+`, ['f']));
 
 test('all ten numeric typed array tags can coexist with an ordinary array', t => {
   const kinds = ['Uint8', 'Uint8Clamped', 'Int8', 'Uint16', 'Int16', 'Uint32', 'Int32', 'Float16', 'Float32', 'Float64'];

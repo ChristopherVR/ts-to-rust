@@ -43,6 +43,10 @@ export const viewKindOf = type => {
   return match && (match[1] === 'data' ? 'view' : match[1]);
 };
 
+// The handles a union may hold (`Uint8Array | ArrayBuffer`), in the order of its members (the same
+// as VIEW_HANDLES in native/src/types.rs).
+export const VIEW_HANDLES = [BUFFER, ...['u8', 'u8c', 'i8', 'u16', 'i16', 'u32', 'i32', 'f16', 'f32', 'f64', 'i64', 'u64', 'view'].map(viewType)];
+
 export function createBufferViews(ctx) {
   const { ts, checker, fail, viewKinds } = ctx;
   const K = ts.SyntaxKind;
@@ -113,6 +117,64 @@ export function createBufferViews(ctx) {
     const kind = kindOfType(type);
     if (kind === 'buffer') return BUFFER;
     return isView(kind) ? viewType(kind) : undefined;
+  }
+
+  // The kinds to make views for a union of several of ArrayBuffer, typed arrays and DataView,
+  // as sharing names them.
+  function unionKinds(type) {
+    const kinds = type?.isUnion?.() ? type.types.map(part => kindOfType(part)).filter(Boolean) : [];
+    return kinds.length > 1 && kinds.some(kind => kind === 'buffer' || kind === 'view') ? kinds.map(kind => viewKindName(kind === 'buffer' ? 'u8' : kind)) : [];
+  }
+  // The members of a union that holds buffers or views, as its value type names them.
+  const handles = type => {
+    const members = ctx.unionOf(type);
+    return members?.some(member => VIEW_HANDLES.includes(member)) ? members : undefined;
+  };
+  // A value of a union, read by the member it holds: one of `members`, where a guard left only those.
+  const byMember = (value, type, read, members = handles(value.type)) => ({ type, ir: ctx.read(value, members, read) });
+  // The value of a union of `members` that an expression has where TypeScript narrowed it to them.
+  function unionValue(node, locals, members) {
+    const value = ctx.expression(node, locals);
+    const inner = ctx.definedOf(value.type);
+    const held = inner && handles(inner) ? { type: inner, ir: { kind: 'unwrap', value: value.ir } } : value;
+    if (!members.every(member => handles(held.type)?.includes(member))) {
+      fail(node, `a union of ArrayBuffers and views of them is read as ${held.type} here, which is unsupported`);
+    }
+    return held;
+  }
+
+  // `u.byteLength`, `u.byteOffset`, `u.buffer`, `u.length` and `u[i]` of a union of buffers and
+  // views (`Uint8Array | ArrayBuffer`), where every member has the property.
+  function unionRead(node, locals) {
+    const link = node.questionDotToken && ctx.plainLink?.(node);
+    if (node.questionDotToken && !link) return undefined;
+    const type = checker.getTypeAtLocation(node.expression);
+    const members = handles(ctx.heldType(link ? checker.getNonNullableType(type) : type));
+    if (!members) return undefined;
+    // (A typed array beside a view: a view too.)
+    const owned = members.map(member => ctx.typedOf(member)).filter(Boolean);
+    if (owned.length) request(node, owned, 'a union of views of shared ArrayBuffers and other typed arrays needs those to be views');
+    const every = test => members.every(test);
+    if (ts.isElementAccessExpression(node)) {
+      if (!every(member => viewKindOf(member) && viewKindOf(member) !== 'view' && !BIG.has(viewKindOf(member)))) return undefined;
+      const bindings = [];
+      const value = unionValue(node.expression, locals, members);
+      const view = { type: value.type, ir: bind(bindings, value.ir) };
+      const key = bind(bindings, number(node.argumentExpression, locals, 'a typed array index'));
+      const read = byMember(view, 'optionalnumber', member => host('views.get', [member.ir, key], 'optionalnumber').ir, members);
+      return { type: read.type, ir: wrap(bindings, read.ir) };
+    }
+    const member = node.name.text;
+    const views = every(viewKindOf);
+    const read = member === 'byteLength' && every(part => VIEW_HANDLES.includes(part))
+      ? ['f64', part => host(part.type === BUFFER ? 'views.buffer_length' : 'views.byte_length', [part.ir], 'f64').ir]
+      : member === 'byteOffset' && views ? ['f64', part => host('views.byte_offset', [part.ir], 'f64').ir]
+        : member === 'buffer' && views ? [BUFFER, part => host('views.buffer', [part.ir], BUFFER).ir]
+          : member === 'length' && every(part => viewKindOf(part) ? viewKindOf(part) !== 'view'
+            : part !== BUFFER && ctx.lengthOf({ type: part })) ? ['f64', part => viewKindOf(part.type)
+              ? host('views.length', [part.ir], 'f64').ir : ctx.lengthOf(part)] : undefined;
+    if (!read) return undefined;
+    return byMember(unionValue(node.expression, locals, members), ...read, members);
   }
 
   const number = (node, locals, what) => {
@@ -211,6 +273,16 @@ export function createBufferViews(ctx) {
     if (checker.getTypeAtLocation(args[0]).flags & ts.TypeFlags.NumberLike) {
       return host('views.alloc:' + kind, [number(args[0], locals, 'a typed array length')], viewType(kind));
     }
+    // A union of a buffer and views or arrays (`Uint8Array | ArrayBuffer`): the buffer is viewed,
+    // the elements of the others copied.
+    const members = handles(ctx.heldType(checker.getTypeAtLocation(args[0])));
+    if (members) {
+      const value = unionValue(args[0], locals, members);
+      const read = member => member.type === BUFFER ? host('views.over:' + kind, [member.ir, none(), none()], viewType(kind))
+        : fromValue(kind, member, args[0]);
+      if (!members.every(type => read({ type, ir: none() }))) fail(args[0], `${name} of a union takes numbers, typed arrays and ArrayBuffers`);
+      return byMember(value, viewType(kind), member => read(member).ir, members);
+    }
     if (first && first !== 'buffer') {
       const value = ctx.expression(args[0], locals);
       const made = fromValue(kind, value, args[0]);
@@ -276,7 +348,8 @@ export function createBufferViews(ctx) {
   // elements when nothing can write them between the copy and the read. A callback method
   // whose callback may write reads each element when its turn comes instead.
   function snapshot(value, node) {
-    const kind = value.type === BUFFER ? 'buffer' : viewKindOf(value.type);
+    // (A union of them is read only as bytes, by a host function.)
+    const kind = value.type === BUFFER ? 'buffer' : viewKindOf(value.type) ?? (handles(value.type) && 'union');
     if (!kind) return value;
     let at = node;
     while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent) || ts.isAsExpression(at.parent)) at = at.parent;
@@ -297,7 +370,7 @@ export function createBufferViews(ctx) {
     let operation = 'values';
     let method;
     // `for (const x of view)` reads the view live (see `forOf`).
-    if (ts.isForOfStatement(parent) && parent.expression === at && !parent.awaitModifier && kind !== 'buffer' && kind !== 'view'
+    if (ts.isForOfStatement(parent) && parent.expression === at && !parent.awaitModifier && !['buffer', 'view', 'union'].includes(kind)
         && ts.isVariableDeclarationList(parent.initializer) && parent.initializer.declarations.length === 1
         && ts.isIdentifier(parent.initializer.declarations[0].name)) return value;
     if (ts.isForOfStatement(parent) && parent.expression === at) later = [parent.statement];
@@ -322,7 +395,8 @@ export function createBufferViews(ctx) {
     if (!later) return value;
     // A host function's byte argument (a `BufferSource`): the bytes the view covers.
     const bytes = call && takesBytes(at);
-    if (!bytes && (kind === 'buffer' || kind === 'view')) return value;
+    if (kind === 'union' && !bytes && operation === 'values' && !method && !call) return numbersOf(value, node, later);
+    if (!bytes && ['buffer', 'view', 'union'].includes(kind)) return value;
     if (later.some(mayWrite) || call && callWrites(call)) {
       if (method && CALLBACKS.has(method) && !bytes) {
         if (canShrink()) {
@@ -335,9 +409,41 @@ export function createBufferViews(ctx) {
       fail(node, 'reading a typed array that shares its ArrayBuffer copies its elements, and this statement may write them'
         + ' (through a view, a changing method or the program\'s own functions); read the elements one at a time');
     }
-    if (bytes) return host(kind === 'buffer' ? 'views.buffer_bytes' : 'views.bytes', [value.ir], 'typed<u8>');
+    if (bytes) return viewBytes(value) ?? value;
     const check = !operation ? '' : operation === 'Construct' ? '|Construct' : `|%TypedArray%.prototype.${operation}`;
     return host(`views.copy:${kind}${check}`, [value.ir], `typed<${kind}>`);
+  }
+
+  // Whether running `root` may change an array of numbers: an element or its length assigned, or a
+  // method that changes one.
+  function mayChangeArray(root) {
+    if (ts.isDeleteExpression(root) || ts.isBinaryExpression(root) && ts.isAssignmentOperator(root.operatorToken.kind) && !ts.isIdentifier(strip(root.left))
+        || (ts.isPrefixUnaryExpression(root) || ts.isPostfixUnaryExpression(root)) && !ts.isIdentifier(strip(root.operand))
+          && (root.operator === K.PlusPlusToken || root.operator === K.MinusMinusToken)
+        || ts.isCallExpression(root) && ts.isPropertyAccessExpression(strip(root.expression))
+          && ['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin'].includes(strip(root.expression).name.text)) return true;
+    return Boolean(ts.forEachChild(root, mayChangeArray));
+  }
+
+  // Whether `root` waits, and other code runs meanwhile.
+  function suspends(root) {
+    return ts.isAwaitExpression(root) || ts.isYieldExpression(root) || ts.isForOfStatement(root) && Boolean(root.awaitModifier)
+      || Boolean(ts.forEachChild(root, suspends));
+  }
+
+  // The numbers of a union of views and arrays of numbers (`Uint8Array | number[]`), iterated or
+  // spread: a copy, where nothing can write them meanwhile.
+  function numbersOf(value, node, later) {
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
+    const members = handles(ctx.heldType(type));
+    if (!members?.every(member => viewKindOf(member) && viewKindOf(member) !== 'view' && !BIG.has(viewKindOf(member))
+        || member === 'array<f64>')) return value;
+    if (later.some(root => mayWrite(root) || suspends(root) || members.includes('array<f64>') && mayChangeArray(root))) {
+      fail(node, 'iterating a union of typed arrays that share their ArrayBuffers copies the elements, and this statement may write them'
+        + '; narrow it first, or read the elements one at a time');
+    }
+    return byMember(value, 'array<f64>', member => member.type === 'array<f64>' ? member.ir
+      : host('views.numbers:%TypedArray%.prototype.values', [member.ir], 'array<f64>').ir, members);
   }
 
   // Whether a call argument is declared as bytes of any view (`BufferSource`,
@@ -524,6 +630,10 @@ export function createBufferViews(ctx) {
       }
       return undefined;
     }
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const read = unionRead(node, locals);
+      if (read) return read;
+    }
     // A link of an optional chain whose base the chain has proved defined (`v?.byteLength`).
     const chained = ts.isPropertyAccessExpression(node) && node.questionDotToken && ctx.plainLink?.(node);
     if (ts.isPropertyAccessExpression(node) && (!node.questionDotToken || chained)) {
@@ -687,13 +797,12 @@ export function createBufferViews(ctx) {
     if (kind && value.type === `typed<${kind}>`) return fromValue(kind, value, node).ir;
     // An ArrayBuffer a host function returned (Web Crypto's) is its bytes: a new buffer of them.
     if (target === BUFFER && value.type === 'typed<u8>') return host('views.buffer_from', [value.ir], BUFFER).ir;
-    if ((target === 'bytes' || target === 'typed<u8>') && (value.type === BUFFER || viewKindOf(value.type))) {
+    if ((target === 'bytes' || target === 'typed<u8>') && viewBytes(value)) {
       const call = node && ts.findAncestor(node, ancestor => ts.isCallExpression(ancestor) || ts.isNewExpression(ancestor));
       if (!call || mayWrite(call)) {
         fail(node ?? call, 'the bytes of a view or ArrayBuffer are read as a copy here, and the program may write them meanwhile');
       }
-      const bytes = value.type === BUFFER ? host('views.buffer_bytes', [value.ir], 'typed<u8>')
-        : host('views.bytes', [value.ir], 'typed<u8>');
+      const bytes = viewBytes(value);
       return target === 'bytes' ? ctx.coerce(bytes, 'bytes', node) : bytes.ir;
     }
     return undefined;
@@ -730,9 +839,10 @@ export function createBufferViews(ctx) {
 
   // A copy of the bytes of a view or ArrayBuffer handle, or nothing for another value.
   function viewBytes(value) {
+    if (handles(value.type)?.every(member => VIEW_HANDLES.includes(member))) return byMember(value, 'typed<u8>', member => viewBytes(member).ir);
     const kind = value.type === BUFFER ? 'buffer' : viewKindOf(value.type);
     return kind && host(kind === 'buffer' ? 'views.buffer_bytes' : 'views.bytes', [value.ir], 'typed<u8>');
   }
 
-  return { valueType, expression, statement, coerce, snapshot, viewBytes, kindOfType, kindAt, request, otherwise, unsupported, forOf };
+  return { valueType, unionKinds, expression, statement, coerce, snapshot, viewBytes, kindOfType, kindAt, request, otherwise, unsupported, forOf };
 }

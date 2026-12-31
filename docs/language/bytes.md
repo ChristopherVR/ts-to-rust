@@ -18,7 +18,7 @@ Required parameters typed as the built-in `Uint8Array` accept Rust byte slices (
 
 ## Unions of typed arrays
 
-All ten numeric typed array kinds can appear together. For example, a parameter typed as `Int8Array | Uint16Array | Float32Array` supports numeric indexing, `.length`, `.byteLength`, `for...of`, spread, `Array.from`, numeric typed array constructors and their `from` methods. Each read uses the selected array’s element type. A `Float16Array` still counts two bytes per element when the same union also admits a `Float32Array`. Comparing two such unions by identity remains unsupported.
+All ten numeric typed array kinds can appear together. For example, a parameter typed as `Int8Array | Uint16Array | Float32Array` supports numeric indexing, `.length`, `.byteLength`, `for...of`, spread, `Array.from`, numeric typed array constructors and their `from` methods. Each read uses the selected array’s element type. A `Float16Array` still counts two bytes per element when the same union also admits a `Float32Array`. Comparing two such unions with `===` compares identity: the program then uses [views of shared ArrayBuffers](#unions-of-views-and-buffers).
 
 ## Owned typed arrays
 
@@ -101,7 +101,7 @@ An `ArrayBuffer` is its bytes: owned bytes (`Vec<u8>`) where a value keeps it (l
 - `x.buffer.slice(x.byteOffset, x.byteOffset + x.byteLength)` is a copy of the bytes `x` views.
 - A type assertion of owned bytes (`as ArrayBuffer`, `as Uint8Array`) keeps them owned.
 
-`ArrayBuffer | Uint8Array` uses a tagged union with owned bytes. `instanceof`, `ArrayBuffer.isView` and `Object.prototype.toString.call` distinguish the two members. Both support `byteLength`. Use `x instanceof Uint8Array ? x : new Uint8Array(x)` to read either as bytes.
+`ArrayBuffer | Uint8Array` uses a tagged union with owned bytes. `instanceof`, `ArrayBuffer.isView` and `Object.prototype.toString.call` distinguish the two members. Both support `byteLength`. Use `x instanceof Uint8Array ? x : new Uint8Array(x)` to read either as bytes. Where this is not enough (the union is kept and its bytes change, or it is compared by identity), and for unions with other typed arrays or a `DataView`, the program uses shared ArrayBuffers, whose [unions](#unions-of-views-and-buffers) hold handles.
 
 Passing two views of one buffer to a call that changes them, and keeping a view of a buffer that is used again beyond the [views that share their typed array](#views-that-share-their-typed-array), are beyond this owned model, so such a program uses [shared ArrayBuffers](#shared-arraybuffers).
 
@@ -133,6 +133,19 @@ Supported on views:
 - Views and buffers kept in fields, arrays and results, passed to functions and compared with `===`, also when one side may be `undefined` (`h.views[0] === first`): they are handles, so every holder sees the same bytes.
 - `Object.prototype.toString.call(x)` of a view or buffer gives its tag (`[object SharedArrayBuffer]` for a shared one).
 - Host functions that read bytes (`TextDecoder.decode`, `crypto.subtle.digest`, ...) get a copy of a view's or a buffer's bytes, when nothing else in the call can write them first.
+
+#### Unions of views and buffers
+
+A union of views and buffers (`Uint8Array | ArrayBuffer`, `DataView | Float32Array`, also with `null`, `undefined`, strings, numbers, booleans, arrays or class instances) holds the handle itself, in parameters, locals, fields, array elements, Map values and results. A write through the value is seen by every other view of the buffer.
+
+- `x instanceof Uint8Array` (or another typed array, `DataView`, `ArrayBuffer`, `SharedArrayBuffer`), `ArrayBuffer.isView(x)`, `typeof x`, truthiness and `Object.prototype.toString.call(x)` test the value held.
+- `x.byteLength`, `x.byteOffset`, `x.buffer`, `x.length` and `x[i]` read the member held, where every member TypeScript leaves has the property. `x?.byteLength` works too.
+- `===`, `!==` and `Object.is` compare the handles, also with a value of one member type or of another such union.
+- `new Uint8Array(x)` views an `ArrayBuffer` and copies a typed array.
+- `for...of` over a union of typed arrays and arrays of numbers reads the elements before the first step, so conversion fails when the body may write one, awaits, yields or calls the program's own functions.
+- Host functions that read bytes take the union like its members.
+
+These fail at conversion: writing an element of the union or calling a method of it before narrowing it, converting it to a string, `console.log` and `JSON.stringify` of it, `indexOf` and `includes` in an array of them, such a union as a Map or Set key, a `Date` in the union, and passing it as `unknown`. Narrow it with `instanceof` first.
 
 #### Resizable buffers and views out of bounds
 

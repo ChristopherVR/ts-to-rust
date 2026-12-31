@@ -18,6 +18,12 @@ const PRIMITIVE = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFla
 // A declared type the lowering represents another way: narrowing it converts the value.
 const OPAQUE = ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter | ts.TypeFlags.Void;
 
+// An ArrayBuffer, a typed array or a DataView, which `instanceof` tells apart.
+const BUFFERS = /^(?:Shared)?ArrayBuffer$|^DataView$|^(?:Big)?(?:Int|Uint|Float)\d+(?:Clamped)?Array$/u;
+const buffers = declared => declared?.isUnion() && declared.types.some(part => BUFFERS.test(part.symbol?.name))
+  && declared.types.every(part => part.flags & PRIMITIVE || BUFFERS.test(part.symbol?.name)
+    && part.symbol.declarations?.every(declaration => declaration.getSourceFile().isDeclarationFile));
+
 const skipUp = node => {
   while (node.parent && ts.isParenthesizedExpression(node.parent)) node = node.parent;
   return node;
@@ -39,6 +45,7 @@ function observed(checker, node, declared) {
   if (ts.isBinaryExpression(parent)) {
     const operator = parent.operatorToken.kind;
     if (EQUALITY.has(operator)) return true;
+    if (operator === K.InstanceOfKeyword) return parent.left === use && buffers(declared);
     // A condition tests each operand; a value keeps one of them.
     if (LOGICAL.has(operator)) return observed(checker, parent) || parent.left === use && fallsBack(checker, parent, declared);
     return false;
@@ -50,6 +57,8 @@ function observed(checker, node, declared) {
   if (ts.isConditionalExpression(parent)) return parent.condition === use || observed(checker, parent, declared);
   if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent) || ts.isCallExpression(parent))
       && parent.expression === use) return Boolean(parent.questionDotToken);
+  if (ts.isCallExpression(parent) && parent.arguments[0] === use && buffers(declared)
+      && ['Object.prototype.toString.call', 'ArrayBuffer.isView'].includes(parent.expression.getText())) return true;
   return ts.isTemplateSpan(parent) && !ts.isTaggedTemplateExpression(parent.parent.parent)
     || ts.isCallExpression(parent) && ts.isIdentifier(parent.expression)
       && ['String', 'Boolean'].includes(parent.expression.text) && parent.arguments[0] === use;
@@ -132,8 +141,8 @@ export function staleNarrowing(checker, program) {
     const declared = checker.getTypeOfSymbol(symbol);
     if (!declared.isUnion() || declared.flags & OPAQUE || declared.types.some(part => part.flags & OPAQUE)) return undefined;
     // Only unions whose members are told apart at run time: ones that may be empty, and unions
-    // of primitives. A union of objects stays as TypeScript narrows it.
-    if (!declared.types.some(part => part.flags & EMPTY) && !declared.types.every(part => part.flags & PRIMITIVE)) return undefined;
+    // of primitives, ArrayBuffers and views. Another union of objects stays as TypeScript narrows it.
+    if (!declared.types.some(part => part.flags & EMPTY) && !buffers(declared) && !declared.types.every(part => part.flags & PRIMITIVE)) return undefined;
     return observed(checker, node, declared) || takesDeclared(checker, node, declared) ? declared : undefined;
   };
 }
