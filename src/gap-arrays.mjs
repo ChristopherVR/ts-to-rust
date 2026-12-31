@@ -161,7 +161,18 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
       const wanted = checker.getContextualType(node);
       return wanted && types.gapped(wanted) && (ts.isArrayLiteralExpression(node) || collected(node)) ? undefined : stop(node, 'an array that stores undefined among arrays that may have gaps');
     }
-    return replace(node, call(kindOf(element, node), 'Widen', node, node.getText()));
+    let kind;
+    try {
+      kind = kindOf(element, node);
+    } catch (error) {
+      // (`item.runs = runs.map(run => ({ ...run, id }))`: objects whose type has no text, new in an
+      // array nothing else holds, are of the type of their place.)
+      const place = error instanceof GapProblem && checker.getContextualType(node);
+      const given = place && types.members(place).map(types.elementOf).find(Boolean);
+      if (!given || !fresh(node) && !collected(node) && !mapped(node)) throw error;
+      kind = kindOf(given, node);
+    }
+    return replace(node, call(kind, 'Widen', node, node.getText()));
   } });
   const { symbolOf, libraryName } = widener;
   const typeAt = node => checker.getTypeAtLocation(node);
@@ -481,6 +492,17 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
       }
     });
   }
+  // Whether the elements of a tuple, `run(...args)` with `args: Parameters<typeof run>`, have the types
+  // of the parameters they are given to, gaps included.
+  function given(type, parameters) {
+    if (!checker.isTupleType(type) || type.target.hasRestElement) return false;
+    return checker.getTypeArguments(type).every((have, i) => {
+      const parameter = parameters[i];
+      if (!parameter || parameter.dotDotDotToken) return false;
+      const wanted = parameter.type ? checker.getTypeFromTypeNode(parameter.type) : typeAt(parameter);
+      return !types.missing(have, wanted).length && !types.missing(wanted, have).length;
+    });
+  }
   // The arguments of a call.
   function passed(node) {
     const signature = checker.getResolvedSignature(node);
@@ -506,6 +528,7 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
           if (element) flow(value, element, path => widener.declaration(parameter, [0, ...path]));
           return;
         }
+        if (spread && !rest && i === node.arguments.length - 1 && given(typeAt(value), target.parameters.slice(i))) return;
         if (spread && !rest) { if (types.gapped(typeAt(value)) || types.holdsGaps(typeAt(value))) stop(argument, 'spread arguments'); return; }
         // (A helper takes any array that may have gaps.)
         if (ts.isFunctionDeclaration(target) && target.name?.text.startsWith('__tsr')) return;
@@ -592,6 +615,13 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
   // `new Array(n)`, `Array(n)`.
   const makes = node => ts.isNewExpression(node) || ts.isCallExpression(node) && ts.isIdentifier(node.expression)
     && node.expression.text === 'Array' && libraryName(node.expression);
+  // `xs.map(x => ({ ... }))`: a new array of new objects.
+  const mapped = node => {
+    const callee = ts.isCallExpression(strip(node)) && strip(strip(node).expression);
+    const fn = callee && ts.isPropertyAccessExpression(callee) && callee.name.text === 'map' && types.members(typeAt(callee.expression)).every(types.isArray)
+      && inline(strip(node).arguments[0]);
+    return Boolean(fn) && !ts.isBlock(fn.body) && ts.isObjectLiteralExpression(strip(fn.body));
+  };
   // An expression that makes a new array nothing else holds.
   function fresh(node) {
     node = strip(node);

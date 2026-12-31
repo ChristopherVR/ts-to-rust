@@ -644,3 +644,28 @@ export function main(): string {
   return made.map(p => p.id + ':' + p.runs.map(r => r?.text + String(r?.bold) + String(r?.ruby?.base)).join('+') + p.runs.length).join('/') + n;
 }
 `, ['main']));
+
+// (The type of the new objects names one no module of theirs imports: it has no text there.)
+test('arrays with gaps in the arguments a function passes on, and beside mapped objects', t => compareAwaited(t, `
+import type { Paragraph, Run } from './run';
+interface Seen { id: number; count: number }
+function put(runs: Run[], at: number): void { runs[at] = { text: 'far' }; }
+function mark(p: Paragraph, base: Run): void {
+  const { sizes: _s, ...rest } = base;
+  p.runs = p.runs.map((run) => ({ ...run, ...rest, text: run.text + '!' }));
+}
+function fill(p: Paragraph, at: number, seen?: Seen): Paragraph { put(p.runs, at); if (seen) seen.count++; return p; }
+async function later(...args: Parameters<typeof fill>): Promise<Paragraph> { await 0; return fill(...args); }
+export async function main(): Promise<string> {
+  const p: Paragraph = { id: 1, runs: [{ text: 'a' }, { text: 'b', bold: false }] };
+  mark(p, { text: 'z', bold: true, sizes: [1] });
+  const seen: Seen = { id: 2, count: 0 };
+  const q = await later(p, 5, seen);
+  let n = 0; q.runs.forEach(() => { n++; });
+  return q.runs.map(r => r ? r.text + String(r.bold) : '-').join('/') + q.runs.length + n + seen.count + (await later(p, 6)).runs.length;
+}
+`, ['main'], { 'ruby.ts': 'export interface Ruby { base: string; size?: number }\n', 'run.ts': `
+import type { Ruby } from './ruby';
+export interface Run { text: string; bold?: boolean; ruby?: Ruby; sizes?: readonly number[] }
+export interface Paragraph { id: number; runs: Run[] }
+` }));
