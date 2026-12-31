@@ -337,3 +337,58 @@ export function run(): string {
   return out.join();
 }
 `, ['--compile-package', 'emitter']));
+
+const DEPOT = { depot: {
+  'package.json': JSON.stringify({ name: 'depot', main: 'index.js', types: 'index.d.ts' }),
+  'index.js': `function Block(text) { this.text = text; }
+function kindOf(data) {
+  if (typeof data === 'string') return 'string';
+  var tag = Object.prototype.toString.call(data);
+  if (tag === '[object Uint8Array]') return 'bytes';
+}
+function prepare(name, data) {
+  return Promise.resolve(data).then(function (value) {
+    var kind = kindOf(value);
+    if (!kind) return Promise.reject(new Error('cannot read ' + name));
+    return kind === 'string' ? value : 'bytes ' + value.length;
+  });
+}
+function Depot() { this.items = {}; }
+Depot.prototype.put = function (name, data) {
+  var kind = kindOf(data);
+  this.items[name] = { kind: kind || 'later', content: data instanceof Block || !data || data.length === 0 ? Promise.resolve('none') : prepare(name, data) };
+  return this;
+};
+Depot.prototype.kind = function (name) { return this.items[name].kind; };
+Depot.prototype.read = function (name) { return this.items[name].content; };
+Depot.prototype.find = function (key) { var items = this.items; return key instanceof RegExp ? Object.keys(items).filter(function (name) { return key.test(name); }) : items[key] ? this : null; };
+Depot.prototype.block = function (name) { return this.put(name, new Block('b')); };
+module.exports = Depot;
+`,
+  'index.d.ts': `declare class Depot {
+  put(name: string, data: string | Uint8Array | Promise<string | Uint8Array>): this;
+  block(name: string): this;
+  find(key: string): Depot | null;
+  find(key: RegExp): string[];
+  kind(name: string): string;
+  read(name: string): Promise<string>;
+}
+export = Depot;
+`,
+} };
+
+test('a method of a package takes a value or a promise of one', t => matchesNode(t, [DEPOT], `
+import Depot from 'depot';
+async function bytes(size: number): Promise<Uint8Array> { await 0; return new Uint8Array(size); }
+// (The name of a method of the package that nothing calls, whose overloads differ in a RegExp.)
+export function find(): number { const find = 1; return find; }
+export async function read(): Promise<string> {
+  const depot = new Depot().put('a', 'text').put('b', new Uint8Array(2)).put('c', bytes(3)).put('d', '').block('e');
+  depot.put('f', Promise.reject<Uint8Array>(new Error('gone')));
+  const out: string[] = [];
+  for (const name of ['a', 'b', 'c', 'd', 'e', 'f']) {
+    try { out.push(depot.kind(name) + ':' + (await depot.read(name))); } catch (error) { out.push(error instanceof Error ? error.message : 'other'); }
+  }
+  return out.join();
+}
+`, ['--compile-package', 'depot']));

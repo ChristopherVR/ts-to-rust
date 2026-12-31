@@ -435,9 +435,9 @@ A class with a property that only some of its objects have (a replaced method, a
 - A copy of an entry through its prototype ([copies](../language/classes.md#copies-that-keep-the-class)) put into another archive, which keeps its compressed data.
 - `await import('jszip')` where the package is first needed.
 - [Members the declarations leave out](#members-the-declarations-leave-out): `_data` sizes, `unsafeOriginalName`, `internalStream('uint8array')` with its `on`, `pause` and `resume`, and an `async` replaced on an entry, so that a program can limit what an untrusted archive inflates to.
-- `new JSZip()`, `zip.file(name, data, options)` with a string or a `Uint8Array`, and `zip.generateAsync({ type: 'uint8array' })`, stored or with `compression: 'DEFLATE'`; also `type: 'base64'` and text given with `base64: true`. The bytes are those Node.js gives for the same dates.
+- `new JSZip()`, `zip.file(name, data, options)` with a string, a `Uint8Array` or a `Promise` of one, and `zip.generateAsync({ type: 'uint8array' })`, stored or with `compression: 'DEFLATE'`; also `type: 'base64'` and text given with `base64: true`. The bytes are those Node.js gives for the same dates.
 
-Still refused: an `ArrayBuffer`, a `Promise` or a stream as the data of `zip.file`, and `Blob` and stream output.
+Still refused: an `ArrayBuffer` or a stream as the data of `zip.file`, and `Blob` and stream output.
 
 The Rust passes Clippy. Conversion takes up to a minute.
 

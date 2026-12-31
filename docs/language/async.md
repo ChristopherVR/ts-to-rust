@@ -26,7 +26,7 @@ A thread-local loop with a microtask queue (promise jobs, `queueMicrotask`), a t
 - A caught error can be passed to a function taking `unknown`, which can keep it, compare it and reject a promise with it.
 - Resolving a promise with a `Uint8Array` retains the array. Writes through the original binding or a previous `await` are visible on the next `await`.
 
-A value of type `Item | Promise<Item>` can hold a compiled class instance or a promise. Storing or reading the value leaves the promise pending if it was pending. Use `instanceof Item` to select the direct object. `Promise.resolve(value)` preserves an existing promise's identity, and `await value` suspends even for a direct object. Narrow away null and undefined before settling a union. If the promise fulfills with a different type, narrow first before calling `Promise.resolve`.
+A value of type `Item | Promise<Item>` can hold a compiled class instance or a promise. Storing or reading the value leaves the promise pending if it was pending. Use `instanceof Item` to select the direct object. `Promise.resolve(value)` preserves an existing promise's identity, and `await value` suspends even for a direct object. Narrow away null and undefined before settling a union. The other alternatives can also be numbers, strings, booleans, `Uint8Array`s and other typed arrays, a `Buffer`, one array type or instances of one class hierarchy (`string | Uint8Array | Promise<Uint8Array>`), with one promise type among them. `typeof`, `instanceof` and `===` tell the values apart, `Promise.resolve` of a promise that fulfills with one of several kinds is that promise, and `Promise.all` of such values is refused: await them, or pass each through `Promise.resolve`.
 
 ### Custom thenables
 
@@ -180,7 +180,7 @@ Async functions are functions returning a promise whose body is a Rust `async` b
 
 - A `throw` (or a failing call) rejects its promise.
 - `try`/`catch`/`finally` work across `await`.
-- `await p` of a `Promise<T> | undefined` (an optional field, `static failed?: Promise<void>`) awaits the promise when it is set, so its rejection throws at the `await`, and gives `undefined` otherwise; both take one job, as in Node.js. A `Promise<T> | T` of a plain `T` fails at conversion (its type is unsupported).
+- `await p` of a `Promise<T> | undefined` (an optional field, `static failed?: Promise<void>`) awaits the promise when it is set, so its rejection throws at the `await`, and gives `undefined` otherwise; both take one job, as in Node.js. A `Promise<T> | T` of a plain `T` is awaited the same way: a value takes one job.
 - A body that returns promises adopts them (`return other()`), with the spec's ticks.
 
 ## Running a program

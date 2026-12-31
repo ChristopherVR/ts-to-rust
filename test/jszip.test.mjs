@@ -266,6 +266,25 @@ export async function main(): Promise<string> {
 `, ['--compile-package', 'jszip']);
 });
 
+test('promises are the data of files', t => matchesNode(t, installed, `
+import JSZip from 'jszip';
+export async function main(): Promise<string> {
+  const zip = new JSZip();
+  const source = new JSZip();
+  source.file('s.txt', 'from source');
+  zip.file('a.txt', 'text');
+  zip.file('b.txt', source.file('s.txt')!.async('uint8array'));
+  zip.file('c.txt', Promise.resolve(new Uint8Array([65, 66])));
+  const bytes = await zip.generateAsync({ type: 'uint8array' });
+  const back = await JSZip.loadAsync(bytes);
+  const out: string[] = [];
+  for (const name of Object.keys(back.files)) out.push(name + (await back.file(name)!.async('string')));
+  zip.file('d.txt', Promise.reject<Uint8Array>(new Error('gone')));
+  try { await zip.generateAsync({ type: 'uint8array' }); } catch (e) { out.push(e instanceof Error ? e.message : 'x'); }
+  return out.join();
+}
+`, ['--compile-package', 'jszip']));
+
 test('files are removed, listed, filtered and put in folders as in Node.js', t => matchesNode(t, installed, `
 import JSZip from 'jszip';
 const date = new Date(Date.UTC(2020, 1, 3, 4, 5, 6));

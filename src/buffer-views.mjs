@@ -99,7 +99,9 @@ export function createBufferViews(ctx) {
       if (parts.length && parts.every(part => isBufferName(part.symbol?.name) && library(part))) {
         return parts.length === type.types.length ? 'buffer' : undefined;
       }
-      return undefined;
+      // (`Uint8Array<ArrayBuffer> | Uint8Array<ArrayBufferLike>`: one kind.)
+      const [kind, ...others] = new Set(type.types.map(part => kindOfType(part)));
+      return others.length ? undefined : kind;
     }
     const name = type.symbol?.name;
     if (!library(type)) return undefined;

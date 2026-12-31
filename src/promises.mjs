@@ -284,8 +284,9 @@ export function createPromiseLowering(ctx) {
     // converts them once, so each reaction receives the same object.
     // (A union whose every member is a primitive or an object held by a handle.)
     const present = ctx.nullishOf(from) ?? ctx.definedOf(from) ?? from;
-    const handles = ctx.unionOf(present)?.every(member => plain(member) || /^(?:class<[^<>]*>|date|host<(?:buffer|arraybuffer|view_\w+)>)$/u.test(member));
-    const once = !(plain(from) || /^class<[^<>]*>$/u.test(from) || optional || handles);
+    const handle = member => /^(?:class<[^<>]*>|date|host<(?:buffer|arraybuffer|view_\w+)>)$/u.test(member);
+    const handles = ctx.unionOf(present)?.every(member => plain(member) || handle(member));
+    const once = !(plain(from) || handle(from) || optional || handles);
     if (once && !selected && !(node && freshPromise(node))) return undefined;
     // (A result chosen by a type parameter may be an array the package keeps: a shared handle.)
     if (selected && ctx.isCollection(to)) {
@@ -1592,18 +1593,30 @@ export function createPromiseLowering(ctx) {
     if (!pending) return;
     if (union.type !== value.type) fail(node, 'narrow a nullable promise union before settling it');
     const result = ctx.valueType(ctx.typeAt(node));
-    if (!result || !awaiting && result !== pending) fail(node, 'unsupported promise union fulfillment type');
+    if (!result || !awaiting && !promisedOf(result)) fail(node, 'unsupported promise union fulfillment type');
+    // (What tests before this leave of the value: `if (data instanceof Packed) return; await data`.)
+    const operand = awaiting ? node.expression : node.arguments[0];
+    const left = ctx.valueType(ctx.typeAt(operand));
+    const kinds = ctx.unionAt(left)?.members ?? [left === 'bytes' ? 'typed<u8>' : left];
+    const members = kinds.length && kinds.every(type => union.members.includes(type)) ? kinds : union.members;
+    // (The bytes themselves come out, not a copy.)
+    const owned = members.map(type => /^typed<(.*)>$/u.exec(type)?.[1]).filter(Boolean);
+    if (owned.length) ctx.needsViews(node, owned, 'a value or a promise of one that can be a typed array is unsupported here');
     const name = ctx.receiverName();
     const input = { kind: 'variable', name };
     const branch = type => {
       const ir = { kind: 'union', op: 'get', value: input, type };
-      if (!awaiting) return type === pending ? ir : { kind: 'promiseof', value: ctx.coerce({ type, ir }, promisedOf(result), node) };
+      // (The same promise, seen as one of all the values the result can hold.)
+      if (!awaiting && type === pending) {
+        return result === pending ? ir : seenAs({ type, ir }, result, node) ?? fail(node, 'unsupported promise union fulfillment type');
+      }
+      if (!awaiting) return { kind: 'promiseof', value: ctx.coerce({ type, ir }, promisedOf(result), node) };
       return ctx.coerce({ type: promisedOf(type) ?? type, ir: { kind: 'await', value: ir, fresh: false } }, result, node);
     };
     // A saved then getter may include several ordinary alternatives. Await
     // exactly the selected value and preserve all other handles unchanged.
-    const then = union.members.slice(0, -1).reduceRight((no, type) => ({ kind: 'conditional',
-      test: { kind: 'union', op: 'is', value: input, type }, yes: branch(type), no }), branch(union.members.at(-1)));
+    const then = members.slice(0, -1).reduceRight((no, type) => ({ kind: 'conditional',
+      test: { kind: 'union', op: 'is', value: input, type }, yes: branch(type), no }), branch(members.at(-1)));
     return { type: result, ir: { kind: 'bind', name, value: value.ir, then } };
   }
 

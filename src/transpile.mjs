@@ -272,7 +272,14 @@ const unionOf = type => {
     const classes = objects.every(member => /^class<[^<>]*>$/u.test(member));
     return classes && !(objects.length && extra.includes('date')) && new Set(members).size === members.length ? members : undefined;
   }
-  if (members.length >= 2 && promisedOf(members[0]) && members.slice(1).every(member => member.startsWith('class<'))) return members;
+  if (members.length >= 2 && promisedOf(members[0])) {
+    // A PromiseLike value, or a value or a promise of one (`string | Uint8Array | Promise<Uint8Array>`).
+    const rest = members.slice(1);
+    const held = member => ['f64', 'bool', 'text', 'host<buffer>', ...VIEW_HANDLES].includes(member) || numericTyped(member)
+      || heldObject(member) && !recordOf(member);
+    return rest.every(member => member.startsWith('class<')) || rest.every(held) && (rest.length === 1 || unionOf(`union<${rest.join(';')}>`))
+      ? members : undefined;
+  }
   if (members.some(member => member.startsWith('func<'))) {
     const extra = members.filter(member => !UNION_PRIMITIVES.includes(member));
     if (members.length < 2 || !extra[0].startsWith('func<')
@@ -300,6 +307,12 @@ const bufferHandle = type => VIEW_HANDLES.includes(type);
 const unionWrapOp = member => member === 'module' ? 'wrapmodule' : 'wrap';
 const unionType = members => {
   const order = members.some(member => member?.startsWith('func<')) ? UNION_PRIMITIVES : UNION_ORDER;
+  // (A promise first, where no function is.)
+  const promise = order === UNION_ORDER && members.length > 1 && members.find(promisedOf);
+  if (promise) {
+    const others = members.filter(member => member !== promise);
+    return `union<${promise};${others.length > 1 ? unionType(others).slice(6, -1) : others[0]}>`;
+  }
   const rest = members.filter(member => !order.includes(member));
   // (The array before the object.)
   if (rest.length === 2 && rest[1].startsWith('array<')) rest.reverse();
@@ -1964,7 +1977,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     return found;
   };
   const holeReaders = createHoleReaders({ checker, sourceFiles: () => program.getSourceFiles() });
-  const promises = createPromiseLowering({ assignedParameter, nullishOf, unionOf,
+  const promises = createPromiseLowering({ needsViews: (node, kinds, message) => views.unsupported(node, kinds, message), assignedParameter, nullishOf, unionOf,
     sourceFiles: () => [...modules.keys()], isCollection: type => isCollection(type),
     isErrorOptions: type => isErrorOptions(type),
     classMembers,
@@ -3924,10 +3937,16 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       if (defined.length > 1 && defined.some(promises.isPromiseType)) {
         const pending = defined.filter(promises.isPromiseType);
         const classes = instances.filter(Boolean);
-        if (pending.length !== 1 || classes.length !== defined.length - 1
-            || new Set(classes.map(info => info.root)).size !== 1) return undefined;
-        const promise = promises.valueType(pending[0]);
+        const promise = pending.length === 1 && promises.valueType(pending[0]);
         if (!promise) return undefined;
+        if (classes.length !== defined.length - 1) {
+          // `string | Uint8Array | Promise<Uint8Array>`: a value or a promise of one.
+          const others = checker.getUnionType?.(defined.filter(part => part !== pending[0]));
+          const other = others && valueType(others);
+          const union = other && !definedOf(other) && !nullishOf(other) && unionType([promise, ...(unionOf(other) ?? [heldMember(other)])]);
+          return !unionOf(union) ? undefined : !empty ? union : optionalOf(union);
+        }
+        if (new Set(classes.map(info => info.root)).size !== 1) return undefined;
         const union = unionType([promise, classType(classes[0])]);
         return !empty ? union : optionalOf(union);
       }
@@ -4685,6 +4704,11 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       if (widened) value = { type: unshared(list), ir: widened };
       if (widened && unshared(list) !== list) value = { type: list, ir: { kind: 'objnew', class: sharedCollectionOf(list).name, fields: [widened] } };
     }
+    if (union && promisedOf(value.type) && !union.members.includes(value.type) && union.members.some(promisedOf)) {
+      // The union's promise, which holds more than this one.
+      const type = union.members.find(promisedOf);
+      value = { type, ir: coerce(value, type, node) };
+    }
     if (value.type === 'bytes' && union?.members.includes('typed<u8>')) {
       // The union owns its byte member. Apply the same sharing check as
       // storing the borrowed window directly in an owned Uint8Array.
@@ -4860,7 +4884,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       if (seen) return seen;
       // A compiled promise holds values of one type: seeing it as a promise of another would make
       // a new promise, which settles a job later and is not the same object.
-      fail(node, `a ${checker.typeToString(checker.getTypeAtLocation(node))} used where a promise of a wider type is expected`
+      // (Views of buffers are handles, which such a view of the promise can hold.)
+      const typed = [value.type, target].flatMap(type => unionOf(promisedOf(type)) ?? [promisedOf(type)]).map(type => typedOf(definedOf(type) ?? type)).filter(Boolean);
+      views.unsupported(node, typed, `a ${checker.typeToString(checker.getTypeAtLocation(node))} used where a promise of a wider type is expected`
         + ` (${target} rather than ${value.type}) is unsupported: converting it would make another promise, one job later;`
         + ' make the promise hold the wider type (an async function, or Promise.resolve<T>(...) with the wider T)');
     }
@@ -12204,6 +12230,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         // An array compares by identity, which the enum (a value) cannot: one side must be a
         // primitive (or `undefined`).
         const primitive = type => type === 'undefined' || ['f64', 'bool', 'text', 'date'].includes(definedOf(type) ?? type)
+          || promisedOf(definedOf(type) ?? type)
           || /^host<(?:view_\w+|arraybuffer)>$/u.test(definedOf(type) ?? type);
         const array = unionArray(union.type);
         if (array && !primitive(left.type) && !primitive(right.type) && shareableKind(array) && !numericTyped(array)) {
@@ -23293,6 +23320,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         return word([...TYPED_ARRAYS].find(([, kind]) => kind === typedOf(type))[0]);
       }
       if (elementOf(type) || tupleOf(type)) return word('Array');
+      if (promisedOf(type)) return word('Promise');
       if (fnOf(type) || funcOf(type)) return word('Function');
       if (keyOf(type)) return word(mapOf(type) ? 'Map' : 'Set');
       if (recordOf(type) || dictOf(type) || sharedRecordOf(type)) return word('Object');
@@ -33480,6 +33508,13 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     // (`undefined` and `null` are no instances.)
     if (plain !== value.type && objectOf(plain) && !info.generic) {
       return presentTest(value, value.type, ir => info.root.name === objectOf(plain) ? { kind: 'instanceof', value: ir, class: info.name } : FALSE);
+    }
+    // (Nor are the values of a union that holds no object, bytes and a promise included, of a
+    // class with no built-in base.)
+    if (union?.members.every(type => ['f64', 'bool', 'text', 'date', 'host<buffer>', ...VIEW_HANDLES].includes(type)
+        || promisedOf(type) || /^(?:array|typed)</u.test(type))
+        && !info.root.node?.heritageClauses?.some(clause => clause.token === K.ExtendsKeyword)) {
+      return presentTest(value, value.type, () => FALSE);
     }
     if (!objectOf(value.type)) fail(node.left, 'instanceof requires an object of a compiled class');
     if (info.generic) {

@@ -807,6 +807,31 @@ impl Scalar {
         {
             return Some(Self::intern(Def::Union(members.to_vec())));
         }
+        // A value or a promise of one (`string | Uint8Array | Promise<Uint8Array>`): the promise
+        // first, and the others as they are ordered without it.
+        if let [promise, rest @ ..] = members
+            && promise.promised().is_some()
+            && !rest.is_empty()
+        {
+            let plain = |member: &Self| {
+                matches!(*member, Self::F64 | Self::Bool | Self::Text)
+                    || *member == Self::host(Host::Buffer)
+                    || member.view_variant().is_some()
+                    || member.typed().is_some_and(|kind| kind != Typed::View)
+                    || member.element().is_some()
+                    || member.is_class()
+            };
+            if !rest.iter().all(plain) {
+                return None;
+            }
+            let rest = match rest {
+                [one] => vec![*one],
+                several => Self::union(several)?.union_members()?,
+            };
+            return Some(Self::intern(Def::Union(
+                [*promise].into_iter().chain(rest).collect(),
+            )));
+        }
         let mut ordered: Vec<Self> = [
             Self::F64,
             Self::Bool,

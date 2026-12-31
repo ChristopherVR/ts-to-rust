@@ -13008,8 +13008,12 @@ fn view_unions(output: &str) -> String {
                 .next()
         })
         .filter(|name| {
-            name.split("Or")
-                .any(|variant| variant == "SharedBuffer" || variant.starts_with("View"))
+            // (A value or a promise of one; a promise or an object is written below.)
+            name.strip_prefix("PromiseOr")
+                .is_some_and(|rest| !rest.split("Or").all(|part| part.starts_with("Object")))
+                || name
+                    .split("Or")
+                    .any(|variant| variant == "SharedBuffer" || variant.starts_with("View"))
         })
         .collect();
     names.sort_unstable();
@@ -13031,6 +13035,7 @@ fn view_unions(output: &str) -> String {
                     ("super::__tsr_host_views::View".to_owned(), true)
                 }
                 "Buffer" => (handle("B"), true),
+                "Promise" => ("P".to_owned(), true),
                 _ if variant.starts_with("Object") => (handle("B"), true),
                 "List" => ("::std::vec::Vec<T>".to_owned(), false),
                 _ => (
@@ -13041,7 +13046,9 @@ fn view_unions(output: &str) -> String {
             let param = match variant {
                 "List" => Some("T".to_owned()),
                 _ if variant.starts_with("Array") => Some(variant.replace("Array", "A")),
-                _ if variant == "Buffer" || variant.starts_with("Object") => Some(ty.clone()),
+                _ if ["Buffer", "Promise"].contains(&variant) || variant.starts_with("Object") => {
+                    Some(ty.clone())
+                }
                 _ => None,
             };
             if let Some(param) = param {
@@ -13215,7 +13222,10 @@ fn union_module(output: &str) -> String {
     // (`PromiseOrObjectOrObject2<P, O, O2>`).
     let mut promised: Vec<_> = used
         .iter()
-        .filter(|name| name.starts_with("PromiseOrObject"))
+        .filter(|name| {
+            name.strip_prefix("PromiseOr")
+                .is_some_and(|rest| rest.split("Or").all(|part| part.starts_with("Object")))
+        })
         .collect();
     promised.sort_unstable();
     for name in promised {

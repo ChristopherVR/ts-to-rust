@@ -1679,6 +1679,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           if (given.kinds.has('array')) holder('array', given.elements);
           if (given.kinds.has('promise')) holder('promise', given.promised);
         }
+        // `data: string | Promise<string>`: a promise the program's calls pass.
+        const later = !given && declared.isUnion() && caller && declared.types.find(isPromiseType);
+        const passes = later && caller.given.get(index);
+        if (later && (passes === null || passes?.kinds.has('promise'))) facts = withTexts([...facts, ...declaredPromise(later, paramSlot(js, suffix), info) ?? []], facts.texts);
         const actual = signature.declaration && seeds.argumentsAt?.get(signatureKey(signature.declaration))?.params.get(index);
         // Only specialize mixed declarations that conflict in this lane.
         // Package-internal calls still contribute their own argument facts,
@@ -1794,12 +1798,16 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           && signatures.some(signature => signature.getParameters().length >= count && firstObject(signature) === null);
       };
       const selectsCount = node => countRead(node, fn) || ts.forEachChild(node, selectsCount);
+      // (`find(name: string)` and `find(name: RegExp)`, which the program never names: what the two
+      // take and give is no evidence.)
+      const unnamed = seeds.argumentsAt && !seeds.argumentsAt.valueNames.has(key) && signatures.every(signature => !sites(signature).length)
+        && signatures.some(firstObject) && signatures.some(signature => firstObject(signature) === null);
       if (!seeds.argumentsAt || signatures.length < 2 || !ts.isFunctionExpression(fn)
           || fn.parameters.some(p => p.initializer || p.dotDotDotToken || !ts.isIdentifier(p.name))
           || signatures.some(sig => !sig.declaration || sig.getParameters().length > fn.parameters.length
             || sig.declaration.parameters.some(p => p.dotDotDotToken))
           || info.base || [...classes.values()].some(other => other.base === info)
-          || !selectsCount(fn.body) && !signatures.some(signature => objects(signature.getParameters().length))) return seedOverloads(signatures, fn, info);
+          || !selectsCount(fn.body) && !signatures.some(signature => objects(signature.getParameters().length)) && !unnamed) return seedOverloads(signatures, fn, info);
       const copies = new Map();
       const supplied = new Set(signatures.flatMap(signature => sites(signature).map(site => site.count)));
       // A number of arguments the program never passes, of a method it only calls (or never names): the overloads
@@ -5186,7 +5194,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     const facts = typeOf(arg, context);
     return facts.length && facts.every(fact => {
       if (isEmpty(fact)) return true;
-      const name = primitiveTags.get(fact) ?? (fact === 'lib:Uint8Array' ? 'Uint8Array' : undefined);
+      const name = primitiveTags.get(fact) ?? (fact === 'lib:Uint8Array' ? 'Uint8Array' : fact.startsWith('promise:') ? 'Promise' : undefined);
       const receiver = name && libraryType(name);
       const key = access.name.text;
       if (fact === 'lib:Uint8Array') {
@@ -5629,13 +5637,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       result.push(...list);
     };
     let matched = false;
-    // A plain package instance with no length member reads undefined.
+    // A plain package instance with no length member, and a promise, read undefined.
     // Keep the length of a string or of bytes distinct from the absent class property.
     const viewFact = fact => fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4));
     if (key === 'length' && ts.isIdentifier(node.expression) && !writes(node) && !node.questionDotToken
-        && receiver.some(fact => textFact(fact) || viewFact(fact)) && receiver.every(fact => textFact(fact) || viewFact(fact) || fact.startsWith('class:'))) {
+        && receiver.some(fact => textFact(fact) || viewFact(fact)) && receiver.every(fact => textFact(fact) || viewFact(fact) || fact.startsWith('class:') || fact.startsWith('promise:'))) {
       const classes = classesOf(receiver);
-      if (classes.length && classes.every(info => [info, ...subclassesOf(info)].every(candidate =>
+      if ((classes.length || receiver.some(fact => fact.startsWith('promise:'))) && classes.every(info => [info, ...subclassesOf(info)].every(candidate =>
         !model.findMember(candidate, key) && !declaringClass(candidate, key)))) {
         const views = librariesOf(receiver).filter(name => name !== 'Buffer' || !librariesOf(receiver).includes('Uint8Array'));
         textLengths.set(nodeId(node) + sfx(node, context), { text: receiver.some(textFact), views: [...new Set(views)].sort() });
@@ -7872,11 +7880,11 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     for (const key of keys) checkResetField(info, key, propertySlot(info, key));
   }
   const typeCache = new Map();
-  function typeOfSlot(id, classRef, stack = new Set(), extra = [], items = false) {
+  function typeOfSlot(id, classRef, stack = new Set(), extra = [], items = false, settled = false) {
     id = find(id);
     if (stack.has(id)) return { error: 'recursive array type' };
     const reset = resetFields.has(id);
-    const stored = reset ? read(id).filter(fact => !fact.startsWith('array:')) : read(id);
+    const stored = (reset ? read(id).filter(fact => !fact.startsWith('array:')) : read(id)).filter(fact => !settled || !fact.startsWith('promise:'));
     const list = [...new Set([...stored, ...extra].map(fact => fact === 'false' && falseAsNull.has(id) ? 'null' : fact))];
     const has = fact => list.includes(fact);
     const empty = list.filter(fact => fact === 'null' || fact === 'undefined');
@@ -7926,6 +7934,17 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const union = parts.join(' | ');
       if (both) return { text: union + ' | null | undefined', nullable: 'both' };
       return { text: empty.length ? `${union} | ${empty[0]}` : union, nullable: empty[0] };
+    }
+    // A value or a promise of one (`data: string | Uint8Array | Promise<Uint8Array>`).
+    if (kinds.has('promise') && kinds.size > 1 && [...kinds].every(kind => ['promise', 'lib', 'class', ...PRIMITIVES].includes(kind))
+        && !(kinds.size === 2 && kinds.has('class')) && !reset) {
+      const now = typeOfSlot(id, classRef, stack, extra, items, true);
+      if (now.error) return now;
+      stack.add(id);
+      const later = typeOfSlot(Number(rest.find(fact => fact.startsWith('promise:')).slice(8)), classRef, stack);
+      stack.delete(id);
+      if (later.error) return { error: 'promise fulfillment: ' + later.error };
+      return { text: `Promise<${later.text === 'undefined' ? 'void' : later.text}> | ${now.text}`, nullable: now.nullable };
     }
     const promisedClass = kinds.size === 2 && kinds.has('promise') && kinds.has('class');
     if (!mixedRecord && !promisedClass && (kinds.size > 1 || rest.filter(fact => PRIMITIVES.includes(fact)).length > 1)) {

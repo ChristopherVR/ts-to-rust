@@ -12,6 +12,8 @@ release workflow uses it as the GitHub release notes.
   properties exist on only some objects; they listed all of them.
 - JavaScript packages: a loop over listeners whose call takes the list away throws JavaScript's
   `TypeError`, which the package can catch, instead of stopping the program.
+- Values of a type such as `string | Uint8Array | Promise<Uint8Array>` can be stored, told apart,
+  compared and awaited, also as an argument of a method of a compiled JavaScript package.
 - Stored function values can call local functions that change what they capture, a local declared
   `(() => void) | undefined` can hold functions that change, and `??=`, `||=` and `&&=` work on locals
   shared with a closure.

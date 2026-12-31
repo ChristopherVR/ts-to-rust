@@ -3571,9 +3571,9 @@ export function createHost(ctx) {
         if (ctx.unionOf(input.type)?.includes(type)) {
           return { type: 'bool', ir: { kind: 'union', op: 'is', value: input.ir, type } };
         }
-        // A view of a shared ArrayBuffer is not a Buffer, nor is an ArrayBuffer.
+        // A view of a shared ArrayBuffer is not a Buffer, nor is an ArrayBuffer or a promise.
         if (ctx.isPure(arg) && [present ?? input.type].flatMap(held => ctx.unionOf(held) ?? [held])
-          .every(held => /^host<(?:view_\w+|arraybuffer)>$/u.test(held) || ['text', 'bool', 'f64'].includes(held) || /^class</u.test(held))) {
+          .every(held => /^host<(?:view_\w+|arraybuffer)>$/u.test(held) || ['text', 'bool', 'f64'].includes(held) || /^(?:class|promise)</u.test(held))) {
           return { type: 'bool', ir: { kind: 'literal', type: 'bool', value: 'false' } };
         }
         if (input.type === 'typed<u8>' || input.type === 'bytes') {
