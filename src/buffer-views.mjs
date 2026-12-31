@@ -839,6 +839,13 @@ export function createBufferViews(ctx) {
     };
   }
 
+  // The element of a typed array (`const [first, second] = bytes`), `undefined` past its end.
+  function elementAt(value, index) {
+    const kind = viewKindOf(value.type);
+    if (!kind || kind === 'view' || BIG.has(kind)) return undefined;
+    return host('views.get', [value.ir, { kind: 'literal', type: 'f64', value: String(index) }], 'optionalnumber');
+  }
+
   // A copy of the bytes of a view or ArrayBuffer handle, or nothing for another value.
   function viewBytes(value) {
     if (handles(value.type)?.every(member => VIEW_HANDLES.includes(member))) return byMember(value, 'typed<u8>', member => viewBytes(member).ir);
@@ -846,5 +853,5 @@ export function createBufferViews(ctx) {
     return kind && host(kind === 'buffer' ? 'views.buffer_bytes' : 'views.bytes', [value.ir], 'typed<u8>');
   }
 
-  return { valueType, unionKinds, expression, statement, coerce, snapshot, viewBytes, kindOfType, kindAt, request, otherwise, unsupported, forOf };
+  return { valueType, unionKinds, elementAt, expression, statement, coerce, snapshot, viewBytes, kindOfType, kindAt, request, otherwise, unsupported, forOf };
 }

@@ -740,8 +740,10 @@ impl<'m> Emitter<'m> {
             )
             .expect("writing to a String");
             if *borrowed {
-                // An array is borrowed as a slice; an object, record, dictionary or Map is not.
-                let deref = if ty.element().is_some() { "*" } else { "" };
+                // (Only slice-backed values deref after `ToOwned`; see `func_value`.)
+                let slice =
+                    matches!(*ty, Scalar::Bytes | Scalar::DataView) || ty.element().is_some();
+                let deref = if slice { "*" } else { "" };
                 write!(reads, "let {emitted} = &{deref}{emitted}; ").expect("writing to a String");
             }
             if let Some(lines) = self.trace_value(

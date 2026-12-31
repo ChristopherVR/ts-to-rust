@@ -1128,7 +1128,11 @@ function lowerToFixpoint(source, program, project, options) {
   // A view is a handle already: its kind needs no sharing.
   const addViews = kinds => {
     for (const kind of kinds) viewKinds.add(kind);
-    for (const kind of viewKinds) shared.delete(kind);
+    let removed = false;
+    for (const kind of viewKinds) removed = shared.delete(kind) || removed;
+    // (A kind holding handles, `array<class<SharedTyped2>>`, names them by their place in the
+    // list, which this moves: the program asks for it again.)
+    if (removed) for (const kind of [...shared.keys()]) if (/\bShared(?:Array|Dict|Map|Set|Typed)\d/u.test(kind)) shared.delete(kind);
   };
   const explain = error => {
     // A failure after sharing names why each kind was shared: that is often the change to make.
@@ -17486,6 +17490,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       if (local && !local.cell && !sharedRecordOf(local.type)) {
         const kind = shareableKind(local.type);
         if (kind) failShared(node, kind, `the function value changes ${local.name}, which it captures`);
+        // (A local function it calls that changes what it captures: an owned function value then.)
+        if (local.closure) failOwned(node, local.closure, `the function value captures the borrowed function value ${local.name}`);
         fail(node, `the function value changes ${local.name}, which it captures; this is unsupported`);
       }
     }
@@ -17493,6 +17499,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       const local = captures.locals?.get(symbol);
       if (!local || local.cell) continue;
       if (fnOf(definedOf(local.type) ?? local.type)) {
+        if (local.closure) failOwned(node, local.closure, `the function value captures the borrowed function value ${local.name}`);
         fail(node, `the function value captures the borrowed function value ${local.name}`);
       }
       // A shared collection changed in place, or an object whose fields change, is the one the
@@ -17660,9 +17667,16 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   }
 
   // `x = v`, `x += v`, ... of a cell local.
-  function cellAssignment(local, op, right, left, locals) {
-    if (!op) fail(left, 'unsupported assignment of a local shared with a closure');
+  function cellAssignment(local, op, right, left, locals, operator) {
     const cell = { kind: 'variable', name: local.name };
+    // `x ??= v` (`||=`, `&&=`): `v` runs, and is assigned, only where the value read asks for it.
+    if (!op && LOGICAL_ASSIGNMENTS.has(operator)) {
+      const test = logicalCondition(operator, { type: local.type, ir: { kind: 'cellget', cell } }, left);
+      if (constantOf(test) === false) return [];
+      const assign = cellAssignment(local, '=', right, left, locals);
+      return constantOf(test) === true ? assign : [{ kind: 'if', test, yes: assign }];
+    }
+    if (!op) fail(left, 'unsupported assignment of a local shared with a closure');
     const expr = expression(right, locals);
     const value = op === '=' ? coerce(expr, local.type, right)
       : compoundValue(local.type, op, { kind: 'cellget', cell }, expr, right);
@@ -25548,7 +25562,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         // `undefined`, in which case it starts as `undefined` (also an optional collection, as
         // `let pair: [number, number] | undefined = undefined` would).
         const checked = checker.getTypeAtLocation(decl.name);
-        const type = valueType(checked);
+        let type = valueType(checked);
+        // `let wake: (() => void) | undefined;`: the local owns the function each assignment gives it.
+        if (type && definedOf(type) && fnOf(definedOf(type)) && toFunc(type)) type = toFunc(type);
         // `let list: Uint16Array;` of an array, typed array, dictionary, Map or Set: TypeScript
         // proves an assignment comes before every read, and each assignment gives the local a new
         // value whole (see collectionAssignment).
@@ -25733,7 +25749,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       if (ts.isObjectBindingPattern(decl.name) && expr.type === 'host<readresult>') return readResultPattern(decl.name, expr, mutable, locals);
       if (ts.isObjectBindingPattern(decl.name) && expr.type === 'host<cryptokeypair>') return keyPairPattern(decl.name, expr, mutable, locals);
       if (ts.isArrayBindingPattern(decl.name)) {
-        if (mutable || decl.type || expr.type !== 'bytes' || !ts.isIdentifier(decl.initializer))
+        const viewed = views.elementAt(expr, 0);
+        if (mutable || decl.type || expr.type !== 'bytes' && !viewed || !ts.isIdentifier(decl.initializer))
           fail(decl, 'only const destructuring of a Uint8Array binding is supported');
         return decl.name.elements.flatMap((item, index) => {
           if (ts.isOmittedExpression(item)) return [];
@@ -25741,7 +25758,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
             fail(item, 'unsupported Uint8Array binding element');
           const local = bindLocal(item.name, { type: 'optionalnumber', mutable: false }, locals);
           return [{ kind: 'let', name: local.name, type: local.type, mutable: false,
-            value: { kind: 'byteat', input: expr.ir, index: { kind: 'literal', type: 'f64', value: String(index) } } }];
+            value: viewed ? views.elementAt(expr, index).ir
+              : { kind: 'byteat', input: expr.ir, index: { kind: 'literal', type: 'f64', value: String(index) } } }];
         });
       }
       if (expr.type === 'bytes' && mutable) fail(decl, 'mutable Uint8Array bindings are not supported');
@@ -25896,6 +25914,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       // A dynamic value declared as a record or array type stays dynamic (see `dynamic.view`).
       if (expr.type === DYN && (!type || dynamic.viewable(type))) type = DYN;
       if (!type) fail(decl, 'unsupported local type: ' + typeName(checker.getTypeAtLocation(decl.name)));
+      // (As one declared without an initializer.)
+      if (mutable && definedOf(type) && fnOf(definedOf(type)) && toFunc(type)) type = toFunc(type);
       if (hasFn(type)) {
         if (mutable || !fnOf(definedOf(type) ?? type)) fail(decl, 'a function value local must be a const holding one function');
         if (expr.ir.kind === 'variable') fail(decl, 'a function value cannot be copied into another local');
@@ -26517,7 +26537,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       return [local.cell ? { kind: 'expr', value: { kind: 'cellset', cell: { kind: 'variable', name: local.name }, value } }
         : { kind: 'assign', name: local.name, op: '=', value }];
     }
-    if (local?.cell) return cellAssignment(local, op, right, left, locals);
+    if (local?.cell) return cellAssignment(local, op, right, left, locals, operatorToken.kind);
     if (op && op !== '=' && local?.mutable && ['f64', 'bigint', 'text'].includes(local.type)
         && assignedIn(checker.getSymbolAtLocation(left), right)) {
       return [{ kind: 'assign', name: local.name, op: '=', value: compoundLocal(local, op, right, locals) }];
@@ -27519,8 +27539,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     }
     // An `Error | null` local (a node:zlib callback's error) where TypeScript proved it set.
     const optional = ts.isIdentifier(node) && locals.get(checker.getSymbolAtLocation(node));
-    if (optional?.type === 'optional<error>' && !optional.cell && !mayBeEmpty(checker.getTypeAtLocation(node))) {
-      return { kind: 'unwrap', value: { kind: 'variable', name: optional.name } };
+    if (optional?.type === 'optional<error>' && !mayBeEmpty(checker.getTypeAtLocation(node))) {
+      return { kind: 'unwrap', value: localRead(optional) };
     }
     if (host.isSignalReason(node)) return host.signalReason(node, locals);
     // A field holding an Error (`h.err`, also an `Error | null` field TypeScript proved set).
@@ -33242,6 +33262,14 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       || ts.isVariableDeclaration(parent) && parent.initializer === node || ts.isReturnStatement(parent));
     if (!receiver && !passed) return undefined;
     const type = safeValueType(checker.getTypeAtLocation(node));
+    // (`e instanceof Error` held: the Error itself, passed on or kept as one.)
+    if (type === 'error' && passed && !receiver) {
+      const symbol = checker.getSymbolAtLocation(node);
+      const declared = ts.isIdentifier(node) && symbol && checker.getTypeOfSymbol(symbol);
+      const expected = checker.getContextualType(node);
+      if (!declared || !(declared.flags & ts.TypeFlags.Unknown) || !expected || safeValueType(expected) !== type) return undefined;
+      return value.ir ? { type, ir: { kind: 'primitivereason', value: value.ir } } : { type };
+    }
     const info = classOf(type) && [...(errorRoot ? [errorRoot] : []), ...classList].find(info => classType(info) === type);
     if (!info || !(info.root === errorRoot || instanceReasons?.has(THROWN_CLASS + info.root.name))) return undefined;
     // (Declared `unknown`: an assertion claims what `instanceof` has not shown.)

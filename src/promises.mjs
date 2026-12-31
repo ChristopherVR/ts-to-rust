@@ -797,6 +797,17 @@ export function createPromiseLowering(ctx) {
           no: errorValue(bare.whenFalse, locals, operation) };
       }
     }
+    // `throw wrap?.(error) ?? error`: the Error, or where there is none the other reason.
+    if (ts.isBinaryExpression(bare) && bare.operatorToken.kind === K.QuestionQuestionToken
+        && ctx.definedOf(ctx.valueType(ctx.typeAt(bare.left)) ?? '') === 'error' && !ctx.nullishOf(ctx.valueType(ctx.typeAt(bare.left)))) {
+      const left = ctx.expression(bare.left, locals);
+      if (ctx.definedOf(left.type) === 'error' && !ctx.nullishOf(left.type)) {
+        const name = ctx.receiverName();
+        const held = { kind: 'variable', name };
+        return { kind: 'bind', name, value: left.ir, then: { kind: 'conditional', test: { kind: 'isundefined', value: held, negate: false },
+          yes: errorValue(bare.right, locals, operation), no: { kind: 'unwrap', value: held } } };
+      }
+    }
     const forwarded = ctx.rejectionReason(bare, locals);
     if (forwarded) return forwarded;
     const dom = ctx.domException?.(bare, locals);
@@ -804,7 +815,11 @@ export function createPromiseLowering(ctx) {
     const built = newError(bare, locals);
     if (built) return built;
     const type = ctx.valueType(ctx.typeAt(bare));
-    if (type === 'error') return ctx.expression(bare, locals).ir;
+    if (type === 'error') {
+      const value = ctx.expression(bare, locals);
+      // (`e as Error` of an `unknown` value: the reason is the value itself, whatever it is.)
+      return value.type === 'dyn' ? primitiveReason(value.type, value.ir) : value.ir;
+    }
     // `Error | undefined` (or `| null`) given where a reason is: the Error, or the empty value.
     const optional = ctx.optionalError(bare, locals);
     if (optional) return optional;

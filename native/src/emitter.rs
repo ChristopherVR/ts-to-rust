@@ -10459,8 +10459,17 @@ impl<'m> Emitter<'m> {
                 let call = if let Some(message) = missing {
                     let inputs = self.fresh_local_name("__tsr_inputs", scope);
                     let handler = self.fresh_local_name("__tsr_handler", scope);
-                    let names = (0..args.len())
-                        .map(|i| format!("{inputs}.{i}"))
+                    // (A parameter that is always `undefined` is passed as the unit value itself.)
+                    let names = params
+                        .iter()
+                        .enumerate()
+                        .map(|(i, param)| {
+                            if *param == Scalar::unit() {
+                                "()".to_owned()
+                            } else {
+                                format!("{inputs}.{i}")
+                            }
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     let tuple = args
@@ -10468,7 +10477,7 @@ impl<'m> Emitter<'m> {
                         .map(|value| format!("{value},"))
                         .collect::<String>();
                     // (Matched together, so the temporaries an argument borrows live through the call.)
-                    let bound = if args.is_empty() {
+                    let bound = if params.iter().all(|param| *param == Scalar::unit()) {
                         "_"
                     } else {
                         inputs.as_str()
