@@ -10932,7 +10932,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
             branches.forEach((branch, index) => {
               for (const inner of branch?.properties ?? []) steps?.key(plainName(inner), index === 0 ? test.ir : { kind: 'unary', op: '!', value: test.ir });
             });
-            const named = new Set(branches.flatMap(branch => branch?.properties.map(plainName) ?? []));
+            const named = branchOrder(branches, plainName, property);
             // (Where a branch does not name a property, its value so far is read, and evaluated, before.)
             if ([...current].some(([name, value]) => named.has(name) && !value.pure)) settle();
             const replaced = new Set(node.properties.slice(node.properties.indexOf(property) + 1)
@@ -10974,6 +10974,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
                 if (left === FALSE && right === TRUE) return { kind: 'unary', op: '!', value: test.ir };
                 return { kind: 'conditional', test: test.ir, yes: left, no: right };
               };
+              // (It is evaluated here, after the properties written before it.)
+              current.delete(name);
               current.set(name, { ir, pure: false, origin: joinOrigins(...origins), own });
             }
             continue;
@@ -31786,6 +31788,25 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const at = reason && ts.getLineAndCharacterOfPosition(reason.getSourceFile(), reason.getStart());
     fail(node, `${key} may be missing here: ${at ? `the ${ts.isFunctionLike(reason) ? 'type guard' : ts.isBinaryExpression(reason) ? 'write' : 'type assertion'} on line ${at.line + 1} of ${reason.getSourceFile().fileName}` : 'the program'}`
       + ` can take an object of ${info.tsName} for one of ${as.tsName}, which always has it`);
+  }
+  // The properties that the two literals of a conditional spread name, in an order that evaluates the
+  // values of either in its own.
+  function branchOrder(branches, plainName, node) {
+    const lists = branches.map(branch => branch?.properties ?? []);
+    const fixed = property => ts.isPropertyAssignment(property) && (ts.isLiteralExpression(property.initializer)
+      || isFunctionValue(property.initializer)) || ts.isMethodDeclaration(property);
+    const runs = lists.map(list => list.some(property => ts.isPropertyAssignment(property) && !isPure(property.initializer)));
+    const orders = lists.map((list, index) => runs[index] ? list.filter(property => !fixed(property)).map(plainName) : []);
+    const left = new Set(lists.flatMap(list => list.map(plainName)));
+    const named = new Set();
+    while (left.size) {
+      const next = [...left].find(name => orders.every(order => !order.includes(name)
+        || order.slice(0, order.indexOf(name)).every(earlier => named.has(earlier))));
+      if (next === undefined) fail(node, 'a conditional spread whose two literals compute the same properties in another order is unsupported; write them in one order');
+      named.add(next);
+      left.delete(next);
+    }
+    return named;
   }
   // The value of `branches`, one for each of the classes `infos`, that the class of `object` picks:
   // of their one type, or of the compiler type of `declared` where they differ.
