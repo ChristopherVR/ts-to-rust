@@ -971,6 +971,8 @@ pub(crate) enum DynOp {
     Array,
     /// An object literal: key/value pairs interleaved with spreads.
     Object,
+    /// `Object.create(null)`: an empty object without a prototype.
+    Bare,
     /// Literal entries only. A spread holds an array of dynamic elements or a dynamic object source.
     Hole,
     Spread,

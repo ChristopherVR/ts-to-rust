@@ -80687,6 +80687,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (mapOf(type)?.[0] === "symbol" && symbolIndex(checker.getNonNullableType(contextual))) {
         return { type, ir: { kind: "mapliteral", type, entries: [] } };
       }
+      if (type === DYN || !contextual && checker.getTypeAtLocation(node.parent).flags & typescript_default.TypeFlags.Any) {
+        return { type: DYN, ir: { kind: "dyn", op: "bare", args: [] } };
+      }
       if (!dictOf(type)) fail2(node, "Object.create(null) must be typed as a dictionary (Record<string, T>)");
       return { type, ir: { kind: "dictliteral", type, entries: [] } };
     }
@@ -91580,6 +91583,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     if (recordOf(value.type) && checker.getTypeAtLocation(node).flags & typescript_default.TypeFlags.Never && !recordFields(value.type).some((field) => ["toString", "valueOf"].includes(field.name))) {
       return constantAfter({ kind: "textliteral", units: Array.from("[object Object]", (char) => char.charCodeAt(0)) }, value.ir);
+    }
+    const left = checker.getTypeAtLocation(node);
+    const parts2 = left.isUnion() ? left.types : [left];
+    if ((definedOf(value.type) || nullishOf(value.type)) && parts2.every((part) => part.flags & (typescript_default.TypeFlags.Null | typescript_default.TypeFlags.Undefined))) {
+      const text2 = (word) => ({ kind: "textliteral", units: Array.from(word, (char) => char.charCodeAt(0)) });
+      const isNull = (part) => Boolean(part.flags & typescript_default.TypeFlags.Null);
+      if (parts2.every(isNull) || !parts2.some(isNull)) return constantAfter(text2(isNull(parts2[0]) ? "null" : "undefined"), value.ir);
+      if (nullishOf(value.type)) {
+        return { kind: "conditional", test: { kind: "isundefined", value: value.ir, negate: false }, yes: text2("undefined"), no: text2("null") };
+      }
     }
     fail2(node, "only strings, numbers and booleans convert to strings here");
   }

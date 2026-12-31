@@ -1065,7 +1065,7 @@ pub mod __tsr_host_console {
                 } else {
                     Value::Object(Object {
                         id,
-                        class: None,
+                        class: value.is_bare().then_some("[Object: null prototype]"),
                         fields: entries
                             .into_iter()
                             .map(|(key, item)| (key.into(), dynamic_value(&item, path, error)))
@@ -1268,6 +1268,8 @@ pub mod __tsr_host_console {
                 }
                 out
             }
+            // (An object without a prototype has no string.)
+            Value::Object(object) if object.class == Some("[Object: null prototype]") => return None,
             Value::Object(_) | Value::Circular(_) => units("[object Object]"),
             Value::Map(_) => units("[object Map]"),
             Value::Set(_) => units("[object Set]"),

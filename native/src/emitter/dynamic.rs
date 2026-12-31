@@ -168,7 +168,7 @@ impl Emitter<'_> {
         let module = self.dyn_runtime();
         let value = Scalar::dynamic();
         let arity = match op {
-            D::Undefined | D::Null => 0..=0,
+            D::Undefined | D::Null | D::Bare => 0..=0,
             D::Array | D::Object => 0..=usize::MAX,
             D::Concat => 1..=usize::MAX,
             D::Box | D::Join => 1..=2,
@@ -616,6 +616,7 @@ impl Emitter<'_> {
             D::IsNan => (Scalar::Bool, format!("{}.is_nan()", receiver()?)),
             D::Array => (value, self.dyn_array_literal(args, scope)?),
             D::Hole | D::Spread => return invalid("unexpected literal entry"),
+            D::Bare => (value, format!("{module}::Object::without_prototype()")),
             D::Object => {
                 if args.is_empty() {
                     return Ok((value, format!("{module}::Object::default().finish()")));

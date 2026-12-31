@@ -46,6 +46,9 @@ release workflow uses it as the GitHub release notes.
   checked. A file whose `import type` brought in 1,600 modules used to run out of memory.
 - Object rest (`const { a, ...rest } = item`) of an object whose fields change may hold functions and
   objects that do not change.
+- `Object.create(null)` typed as a recursive tree of objects or `any`: it inherits nothing, and
+  `__proto__` is an ordinary key of it.
+- `String(value)` and `'' + value` where the tests before leave only `null` or `undefined`.
 - The message for a module exporting only generic code names it and says how it is compiled.
 - Fixed a compiler crash on a module passed where another module's type is expected.
 - Fixed programs with `ArrayBuffer` views not compiling for wasm32.
