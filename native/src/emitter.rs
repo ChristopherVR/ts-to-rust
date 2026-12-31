@@ -810,6 +810,9 @@ impl<'m> Emitter<'m> {
             || emitter.interop.is_some()
             || dynamic_values
             || host_runtimes.contains("super::__tsr_error::")
+            // (The event loop, embedded below for these too, holds errors.)
+            || host_runtimes.contains("super::__tsr_async::")
+            || module.processevents
             || emitter.output.borrow().contains("self::__tsr_error::")
             || emitter.output.borrow().contains("self::__tsr_async::")
             || emitter.output.borrow().contains("self::__tsr_func::")
@@ -1534,7 +1537,8 @@ impl<'m> Emitter<'m> {
                 ..
             } => {
                 self.check_type(*ty, &mut Vec::new())?;
-                self.loaded_item(name, *ty, false, *exported);
+                let public = *exported || self.reexported_constants.contains(name.as_str());
+                self.loaded_item(name, *ty, false, public);
                 self.export_alias(name, *exported);
                 return Ok(());
             }
@@ -1720,7 +1724,11 @@ impl<'m> Emitter<'m> {
                 }
                 let mut signature = Vec::with_capacity(params.len());
                 let mut defaults = Vec::new();
-                let used = crate::effects::used_names(body);
+                let mut used = crate::effects::used_names(body);
+                // A default can read the parameters before it (`end = start`).
+                for default in params.iter().filter_map(|param| param.default.as_ref()) {
+                    used.extend(crate::effects::expression_names(default));
+                }
                 let function_uses = crate::effects::function_value_uses(body);
                 self.declares.set(false);
                 self.redundant_comparisons.set(false);
@@ -1864,9 +1872,15 @@ impl<'m> Emitter<'m> {
                             let empty = empty
                                 || parameter.ty.defined().is_some()
                                     && value == "::core::option::Option::None";
+                            // A default nothing reads still runs, for what it does.
+                            let target = if used.contains(parameter.name.as_str()) {
+                                emitted.to_owned()
+                            } else {
+                                format!("_{emitted}")
+                            };
                             defaults.push(if empty {
                                 format!(
-                                    "let {emitted}: {} = {emitted}.unwrap_or_default();",
+                                    "let {target}: {} = {emitted}.unwrap_or_default();",
                                     parameter.ty
                                 )
                             } else if matches!(default, Expr::Literal { .. })
@@ -1877,12 +1891,12 @@ impl<'m> Emitter<'m> {
                                 )
                             {
                                 format!(
-                                    "let {emitted}: {} = {emitted}.unwrap_or({value});",
+                                    "let {target}: {} = {emitted}.unwrap_or({value});",
                                     parameter.ty
                                 )
                             } else {
                                 format!(
-                                    "let {emitted}: {} = match {emitted} {{ ::core::option::Option::Some(value) => value, ::core::option::Option::None => {value} }};",
+                                    "let {target}: {} = match {emitted} {{ ::core::option::Option::Some(value) => value, ::core::option::Option::None => {value} }};",
                                     parameter.ty
                                 )
                             });
@@ -7021,7 +7035,8 @@ impl<'m> Emitter<'m> {
                     && self.current_fallible.get()
                     && crate::effects::code_points_throw(args)
             }
-            Expr::DecodeText { fatal, .. } => *fatal,
+            // (Its own error is the function's unless the module has the general one.)
+            Expr::DecodeText { fatal, .. } => *fatal && (self.catches || !self.throws),
             // A direct return can reuse the read's Result only when the function
             // also returns ReadError. Otherwise propagate through From<ReadError>.
             Expr::DataViewRead { .. } => !self.throws,

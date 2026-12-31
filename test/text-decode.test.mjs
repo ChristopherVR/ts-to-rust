@@ -362,3 +362,20 @@ export { utf8 as renamed };
 export const loose = new TextDecoder();
 ` });
 });
+
+test('fatal decoders are returned from functions beside a decoder whose encoding is chosen at run time', async t => {
+  await compareStrings(t, `const UTF8 = new TextDecoder('utf-8', { fatal: true });
+const UTF16 = new TextDecoder('utf-16le', { fatal: true });
+function strict(bytes: Uint8Array): string {
+  if (bytes.length === 4) return UTF16.decode(bytes);
+  return UTF8.decode(bytes);
+}
+function lenient(bytes: Uint8Array): string {
+  const label: 'utf-8' | 'utf-16be' = bytes[0] === 0 ? 'utf-16be' : 'utf-8';
+  return new TextDecoder(label).decode(bytes);
+}
+export function main(): string {
+  return [strict(Uint8Array.of(104, 105)), strict(Uint8Array.of(104, 0, 105, 0)), lenient(Uint8Array.of(0, 104)),
+    lenient(Uint8Array.of(255, 104))].join('|');
+}`, ['main']);
+});

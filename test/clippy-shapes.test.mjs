@@ -89,3 +89,17 @@ export function run(): string {
 }
 `, ['run']);
 });
+
+test('defaults of parameters nothing reads run for their effects, and later defaults read earlier parameters', async t => {
+  await compareStrings(t, `interface Options { deep?: boolean }
+let calls = 0;
+function next(): number { calls += 1; return calls; }
+function plain(text: string, lenient = true): string { return text; }
+function record(text: string, options: Options = {}): string { return text; }
+function effect(text: string, at: number = next()): string { return text + String(calls); }
+function span(start: number, end: number = start): number { return end; }
+export function main(): string {
+  return [plain('a'), plain('b', false), record('c'), record('d', { deep: true }), effect('e'), effect('f', 9),
+    effect('g'), String(span(3)), String(span(3, 4))].join('|');
+}`, ['main']);
+});

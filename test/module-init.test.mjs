@@ -472,3 +472,23 @@ test('destructuring with rest and defaults in module code that runs at load', t 
       return JSON.stringify(connection) + String(debug) + primary + others.join() + sum + JSON.stringify(tail) + a + n + m;
     }`,
 }, ['run']));
+
+test('a constant set while loading is exported again by another module, and reading it loads the program', async t => {
+  const space = workspace(t);
+  space.write('table.ts', `export const COUNT = Math.floor(performance.now() * 0) + 3;
+    export const LIST: readonly number[] = [COUNT, 2];`);
+  space.write('entry.ts', `import { LIST } from './table.js';
+    export * from './table.js';
+    export { COUNT as total } from './table.js';
+    export function sum(): number { return LIST.reduce((sum, value) => sum + value, 0); }`);
+  success(space.compile());
+  const main = [
+    '#![deny(warnings)]',
+    'mod generated;',
+    'fn main() {',
+    '    println!("{} {} {}", *generated::COUNT, *generated::total, generated::LIST.len());',
+    '    println!("{}", generated::sum());',
+    '}',
+  ].join('\n');
+  assert.equal(success(runRustMain(space.read('generated.rs'), dependencies(space), main, space.root)), '3 3 2\n5\n');
+});
