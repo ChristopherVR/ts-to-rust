@@ -19477,6 +19477,13 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const owned = ownedType(defined);
     return !owned || !isCollection(definedOf(owned) ?? owned) || recordOf(owned) !== undefined;
   }
+  // Refuses a field of a type without a Rust one. (A weak collection may only lack the identity of its
+  // keys or values, which the next lowering gives them: `seen = new WeakMap<Uint8Array, Image>()`.)
+  function fieldProblem(node, type) {
+    const held = checker.getNonNullableType(type);
+    if (WEAK_TYPES.has(held.symbol?.name) && held.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) weakProblem(node, held);
+    fail(node, 'unsupported field type: ' + unsupportedType(type));
+  }
   function weakProblem(node, type) {
     const name = type.symbol?.name ?? type.aliasSymbol?.name;
     const [first, second] = checker.getTypeArguments(type);
@@ -32539,7 +32546,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         }
         type ??= ownedType(declared);
         if (type && member.questionToken && !definedOf(type) && !nullishOf(type)) type = optionalOf(type);
-        if (!type) fail(member, 'unsupported field type: ' + unsupportedType(declared));
+        if (!type) fieldProblem(member, declared);
         type = toFunc(type);
         if (!type || hasFn(type)) fail(member, 'a function-valued field needs an owned signature');
         if (type === 'bytes' || type === 'dataview') fail(member, 'fields holding a Uint8Array or DataView are unsupported');
@@ -32643,7 +32650,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       const property = symbols.find(symbol => symbol.flags & ts.SymbolFlags.Property) ?? symbols[1];
       let type = property && ownedType(checker.getTypeOfSymbol(property));
       if (type && param.questionToken && !definedOf(type) && !nullishOf(type)) type = optionalOf(type);
-      if (!type) fail(param, 'unsupported field type: ' + unsupportedType(checker.getTypeAtLocation(param)));
+      if (!type) fieldProblem(param, checker.getTypeAtLocation(param));
       type = toFunc(type);
       if (!type || hasFn(type)) fail(param, 'a function-valued field needs an owned signature');
       if (type === 'bytes' || type === 'dataview') fail(param, 'fields holding a Uint8Array or DataView are unsupported');
@@ -32759,7 +32766,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
           : which === 'get' ? { params: [], defaults: [], optional: [], rest: false, result: declaredType }
             : { params: [declaredType], defaults: [false], optional: [false], rest: false, result: 'void' };
         if (!signature.result || ['bytes', 'dataview'].includes(signature.result) || hasFn(signature.result)) {
-          fail(decl, 'unsupported field type: ' + unsupportedType(checker.getTypeAtLocation(decl)));
+          fieldProblem(decl, checker.getTypeAtLocation(decl));
         }
         member[which + 'Binding'] = { name: memberFnName(joinName(`${prefix}${member.static ? '_static' : ''}_${which}`, snake(member.key))),
           module: info.node.getSourceFile(), declaration: decl, ...signature, thisType: member.static ? undefined : thisType, ofClass: info.base && info.name,

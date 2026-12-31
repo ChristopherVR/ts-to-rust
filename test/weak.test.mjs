@@ -607,3 +607,36 @@ function add(x: unknown): boolean { const o = x as object; const h = held.has(o)
 export function f(): string { const d = new Date(0); const e = new Date(0); return [add(d), add(e), add(d), held.has(d), held.has(new Date(0)), add(new Map<string, number>()), add([1])].join(); }
 `);
 });
+
+test('class fields hold weak collections keyed by typed arrays, arrays and records', async t => {
+  await matchesNode(t, `
+interface Image { name: string; size: number }
+class Pictures {
+  private readonly seen = new WeakMap<Uint8Array, Image>();
+  readonly parts = new WeakMap<Image, Uint8Array>();
+  private maybe?: WeakSet<number[]>;
+  #lists = new WeakMap<string[], Map<string, number>>();
+  constructor(readonly known: WeakSet<Uint8Array>) {}
+  count = 0;
+  image(bytes: Uint8Array): Image {
+    const existing = this.seen.get(bytes);
+    if (existing) return existing;
+    const image = { name: 'p' + this.count++, size: bytes.length };
+    this.seen.set(bytes, image); this.parts.set(image, bytes); this.known.add(bytes);
+    return image;
+  }
+  note(list: number[]): boolean { const had = this.maybe?.has(list) ?? false; (this.maybe ??= new WeakSet()).add(list); return had; }
+  counts(list: string[]): Map<string, number> { let made = this.#lists.get(list); if (!made) this.#lists.set(list, made = new Map()); return made; }
+}
+async function later(p: Pictures, bytes: Uint8Array): Promise<Image> { await 0; return p.image(bytes); }
+export async function run(): Promise<string> {
+  const p = new Pictures(new WeakSet()); const a = new Uint8Array([1]); const b = new Uint8Array([1]); const out: unknown[] = [];
+  const first = p.image(a); first.size = 9; p.parts.get(first)![0] = 7;
+  out.push(first.name, p.image(a).size, p.image(b).name, p.image(b).size, a[0], p.known.has(a), p.known.has(new Uint8Array([1])));
+  out.push(p.image(a) === first, (await later(p, b)) === p.image(b), await Promise.resolve(a).then(x => p.image(x)).then(i => i.size));
+  const list = [1]; out.push(p.note(list), p.note(list), p.note([1]));
+  const names = ['x']; p.counts(names).set('k', 2); p.counts(names).set('j', 3); out.push(p.counts(names).size, p.counts(['x']).size);
+  return out.map(String).join();
+}
+`);
+});
