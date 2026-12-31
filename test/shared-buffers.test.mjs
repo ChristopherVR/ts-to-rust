@@ -1,6 +1,7 @@
+import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { compareStrings, rejects } from './support/compare.mjs';
-import { matchesNode } from './support/host.mjs';
+import { matchesNode, success, workspace } from './support/host.mjs';
 
 // A program that views one ArrayBuffer through typed arrays of several kinds (or part of a
 // buffer, or transfers one) makes those kinds views of shared buffers: elements are native-endian
@@ -761,4 +762,30 @@ export function f(): string { const s = new ArrayBuffer(4); const u = new Uint8A
     ['a Date in the union', `const w = (v: Uint8Array | ArrayBuffer | Date): number => v instanceof Date ? 0 : v.byteLength; export function f(): number { const s = new ArrayBuffer(4); const u = new Uint8Array(s, 1); return w(s) + w(u); }`, /unsupported parameter type/u],
     ['an element write', `const w = (v: Uint8Array | Uint16Array): void => { v[0] = 300; }; export function f(): number { const s = new ArrayBuffer(4); const a = new Uint8Array(s), b = new Uint16Array(s, 2); w(a); w(b); return a[0]!; }`, /assignment requires/u],
   ]);
+});
+
+test('tables filled while the modules load are computed at compile time in a program with views', async t => {
+  const source = `const TABLE = new Uint8Array(6);
+for (let i = 0; i < TABLE.length; i++) TABLE[i] = i * 3;
+const WIDE = new Uint16Array(4);
+for (let i = 0; i < 4; i++) WIDE[i] = 300 + i;
+interface Part { raw: Uint8Array; at: number }
+function words(bytes: Uint8Array): string {
+  if ((bytes.byteOffset & 3) !== 0) return 'unaligned';
+  return String(new Uint32Array(bytes.buffer, bytes.byteOffset, 1)[0]!);
+}
+export function main(): string {
+  const parts = new Map<string, Part>();
+  const all = new Uint8Array(12);
+  for (let i = 0; i < 12; i++) all[i] = TABLE[i % 6]! + (WIDE[i & 3]! & 3);
+  parts.set('a', { raw: all.subarray(4, 10), at: 1 });
+  parts.set('b', { raw: all.subarray(1), at: 2 });
+  all[4] = 77;
+  return [all.join(), words(parts.get('a')!.raw), words(parts.get('b')!.raw), TABLE.join(), WIDE.join()].join('|');
+}`;
+  await compareStrings(t, source, ['main']);
+  const space = workspace(t);
+  space.write('entry.ts', source);
+  success(space.compile());
+  assert.doesNotMatch(space.read('generated.rs'), /pub fn init\(/u);
 });

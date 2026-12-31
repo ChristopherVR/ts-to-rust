@@ -33,6 +33,8 @@ struct Runtime {
     methods: HashSet<String>,
     /// Methods that run a generator's body.
     generators: HashSet<String>,
+    /// No function value the program can call leaves work for the event loop.
+    quiet_values: bool,
 }
 
 /// The name of the closure a function value the host calls runs in the event loop.
@@ -142,9 +144,23 @@ fn items(output: &str) -> Vec<Part<'_>> {
         .enumerate()
         .map(|(index, &(name, start))| Part {
             name,
-            text: &output[start..parts.get(index + 1).map_or(output.len(), |next| next.1)],
+            text: without_next(
+                &output[start..parts.get(index + 1).map_or(output.len(), |next| next.1)],
+            ),
         })
         .collect()
+}
+
+/// `text` without the comments and attributes at its end, which are the next item's.
+fn without_next(mut text: &str) -> &str {
+    loop {
+        text = text.trim_end();
+        let last = text.rfind('\n').map_or(0, |at| at + 1);
+        if last == 0 || !text[last..].starts_with(['/', '#']) {
+            return text;
+        }
+        text = &text[..last];
+    }
 }
 
 /// The functions of a runtime module, at any depth. (The runtimes are formatted by rustfmt.)
@@ -252,7 +268,12 @@ impl Runtime {
                 "__tsr_async" | "__tsr_agen" => runtime.methods.extend(
                     functions(item.text)
                         .iter()
-                        .filter(|function| takes_self(function.text))
+                        // (The module's own methods are not the program's to call: a
+                        // `take()` there is an `Option`'s.)
+                        .filter(|function| {
+                            function.text.trim_start().starts_with("pub")
+                                && takes_self(function.text)
+                        })
                         .map(|function| function.name.to_owned()),
                 ),
                 "__tsr_gen" => {
@@ -336,6 +357,9 @@ impl Runtime {
     /// Whether program code may run code its text does not name: a function value's, a
     /// generator's, or a member's of an object behind a dynamic value.
     fn calls_unknown(&self, text: &str, names: &HashSet<String>) -> bool {
+        if self.quiet_values {
+            return false;
+        }
         if text.contains(".0)(") {
             return true;
         }
@@ -356,6 +380,99 @@ impl Runtime {
                             && !names.contains(word))
         })
     }
+
+    /// Whether some function value of the program may leave work for the event loop: one made
+    /// by code that does so itself, or one of the host's that deals in promises or can call a
+    /// synchronous export back that does (its work then waits for the call in progress to end).
+    /// An export returning a promise runs the loop until the promise settles, wherever the host
+    /// calls it.
+    fn values_start_work(&self, items: &[Part<'_>]) -> bool {
+        let code: Vec<&Part<'_>> = items
+            .iter()
+            .filter(|item| {
+                declared(item.text, &["mod"]).is_none() && !item.text.starts_with("pub use ")
+            })
+            .collect();
+        let mut named: Vec<bool> = code.iter().map(|item| self.queues(item.text)).collect();
+        let mut names: HashSet<&str> = HashSet::new();
+        loop {
+            let before = names.len();
+            names.extend(
+                code.iter()
+                    .zip(&named)
+                    .filter(|(item, named)| **named && !item.name.is_empty())
+                    .map(|(item, _)| item.name),
+            );
+            if names.len() == before {
+                break;
+            }
+            for (item, named) in code.iter().zip(&mut named) {
+                *named = *named || words(item.text).any(|(_, word, _)| names.contains(word));
+            }
+        }
+        code.iter().zip(&named).any(|(item, named)| {
+            *named
+                && (item.text.starts_with("impl")
+                    || synchronous_export(item.text)
+                    || self.makes_values(item.text, &names))
+                || item.text.contains("dyn Fn")
+                    && words(item.text)
+                        .any(|(_, word, _)| matches!(word, "__tsr_async" | "__tsr_agen"))
+        })
+    }
+
+    /// Whether code that leaves work for the event loop may make a function value (or an object
+    /// or a generator) that does: it writes a closure, names such a type, or names a function
+    /// without calling it.
+    fn makes_values(&self, text: &str, names: &HashSet<&str>) -> bool {
+        text.lines()
+            // (The closure an export's wrapper runs at once.)
+            .filter(|line| !line.trim_start().starts_with("self::__tsr_async::run_"))
+            .any(|line| {
+                line.contains('|')
+                    || words(line).any(|(_, word, after)| {
+                        word.starts_with("__TsrFn")
+                            || matches!(
+                                word,
+                                "dyn"
+                                    | "__tsr_func"
+                                    | "__tsr_dyn"
+                                    | "__tsr_gen"
+                                    | "__tsr_agen"
+                                    | "__tsr_weak"
+                            )
+                            || (names.contains(word)
+                                || names_loop(word, after)
+                                || self.names_host(word, after))
+                                && !calls(after)
+                    })
+            })
+    }
+}
+
+/// Whether an item is a function the host can call that is not the wrapper of one returning a
+/// promise.
+fn synchronous_export(text: &str) -> bool {
+    text.starts_with("pub ")
+        && declared(text, &["fn"]).is_some()
+        && !text.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix("self::__tsr_async::run_")
+                .is_some_and(|rest| !rest.starts_with("sync"))
+        })
+}
+
+/// Whether the path that goes on with `after` is called.
+fn calls(after: &str) -> bool {
+    let mut rest = after;
+    while let Some(next) = rest.strip_prefix("::") {
+        if next.starts_with('<') {
+            // The type arguments of a call: `(` follows the bracket that closes them.
+            return next.contains(">(");
+        }
+        rest = next.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    }
+    rest.starts_with('(')
 }
 
 /// Which runtime value a type the host sees is looked through for.
@@ -472,7 +589,8 @@ impl LoopUse {
             return None;
         }
         let items = items(output);
-        let runtime = Runtime::new(&items);
+        let mut runtime = Runtime::new(&items);
+        runtime.quiet_values = !runtime.values_start_work(&items);
         let program: Vec<&Part<'_>> = items
             .iter()
             .filter(|item| {
@@ -596,6 +714,9 @@ pub mod __tsr_async {
         pub fn resolve(&self, value: T) {
             enqueue(value);
         }
+        fn take(&self) -> T {
+            self.0.take()
+        }
     }
 }
 ";
@@ -630,9 +751,13 @@ fn helper() {
 pub fn pure() -> f64 {
     self::__tsr_host_time::now()
 }
+
+pub fn next(items: &mut [Option<f64>]) -> Option<f64> {
+    items[0].take()
+}
 ";
         assert_eq!(
-            reaching(program, &["main", "helper", "pure"]),
+            reaching(program, &["main", "helper", "pure", "next"]),
             ["helper", "main"]
         );
     }
@@ -689,6 +814,60 @@ pub fn size(this: &Bus) -> f64 {
         assert_eq!(
             reaching(program, &["install", "fire", "each", "settle", "size"]),
             ["each", "fire", "install", "settle"]
+        );
+    }
+
+    #[test]
+    fn callbacks_of_a_program_whose_function_values_start_no_work() {
+        let program = |work: &str| {
+            format!(
+                "fn work() {{
+    {work}
+}}
+pub use self::work as doWork;
+
+/// What `work` does, for every item.
+#[allow(dead_code)]
+pub fn each(items: &[f64], visit: &mut dyn FnMut(f64)) {{
+    visit(items[0]);
+}}
+"
+            )
+        };
+        let call = "self::__tsr_async::set_timeout(1_f64);";
+        assert_eq!(reaching(&program(call), &["work", "each"]), ["work"]);
+        // One that may be handed on, as a closure or by name, may be the one called.
+        let closure = "keep(&mut |n| self::__tsr_async::set_timeout(n));";
+        assert_eq!(
+            reaching(&program(closure), &["work", "each", "keep"]),
+            ["each", "work"]
+        );
+        let named = format!("{call}\n    keep(work);");
+        assert_eq!(
+            reaching(&program(&named), &["work", "each", "keep"]),
+            ["each", "work"]
+        );
+        // A callback of the host's may call an export back: one that starts work leaves it to
+        // the call in progress, one returning a promise runs it itself.
+        let exported =
+            |body: &str| format!("{}\npub fn start() {{\n    {body}\n}}\n", program(call));
+        assert_eq!(
+            reaching(&exported("work();"), &["work", "each", "start"]),
+            ["each", "start", "work"]
+        );
+        let run = "self::__tsr_async::run_in(self::__tsr_async::Entry::PromiseJob, || work())";
+        assert_eq!(
+            reaching(&exported(run), &["work", "each", "start"]),
+            ["start", "work"]
+        );
+        // The host's own functions may hand the program promises.
+        let promised = format!(
+            "{}\npub fn wait(f: &mut dyn FnMut() -> self::__tsr_async::Promise<f64>) {{\n    f();\n}}\n",
+            program(call)
+        );
+        assert_eq!(
+            reaching(&promised, &["work", "each", "wait"]),
+            ["each", "wait", "work"]
         );
     }
 

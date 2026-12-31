@@ -358,3 +358,20 @@ export function read(): string { return readFileSync('a.txt', 'utf8'); }`);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /node:fs is not available with --target browser, which has no file system/u);
 });
+
+test('wasm32: array buffers, their views and random bytes', async t => {
+  await compareWasm(t, `/// <reference lib="es2024" />
+function failure(run: () => number): string {
+  try { run(); return 'none'; } catch (error) { return error instanceof Error ? error.name + ': ' + error.message : 'other'; }
+}
+export async function run(): Promise<string> {
+  const buffer = new ArrayBuffer(8, { maxByteLength: 16 });
+  const bytes = new Uint8Array(buffer);
+  new DataView(buffer).setUint32(2, 0x01020304);
+  buffer.resize(12);
+  const random = crypto.getRandomValues(new Uint8Array(buffer, 8, 4));
+  return [bytes.subarray(0, 8).join(), bytes.length, buffer.maxByteLength, random.length,
+    failure(() => new ArrayBuffer(2 ** 50).byteLength), failure(() => new ArrayBuffer(0, { maxByteLength: 2 ** 50 }).byteLength)].join(' ');
+}
+`, 'run');
+});

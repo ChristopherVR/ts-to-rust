@@ -72633,6 +72633,20 @@ var DATA_REASONS = /* @__PURE__ */ Symbol("data reasons");
 var HIDDEN_FIELDS = /* @__PURE__ */ Symbol("hidden fields");
 var PRIMITIVE_REASONS = /* @__PURE__ */ Symbol("primitive reasons");
 var NEEDS_LOAD = /* @__PURE__ */ Symbol("module code with load-time effects");
+var VIEW_ARRAYS = {
+  u8: "Uint8Array",
+  u8c: "Uint8ClampedArray",
+  i8: "Int8Array",
+  u16: "Uint16Array",
+  i16: "Int16Array",
+  u32: "Uint32Array",
+  i32: "Int32Array",
+  f16: "Float16Array",
+  f32: "Float32Array",
+  f64: "Float64Array",
+  i64: "BigInt64Array",
+  u64: "BigUint64Array"
+};
 function failShared(node, kind, message) {
   try {
     fail2(node, message);
@@ -73370,6 +73384,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const methodRecordHelpers = /* @__PURE__ */ new Map();
   let classByConstructor;
   const materializedObjects = /* @__PURE__ */ new Map();
+  const materializedBuffers = /* @__PURE__ */ new Set();
   const materializing = /* @__PURE__ */ new Set();
   const reassignedLets = /* @__PURE__ */ new Map();
   const genericTemplates = [];
@@ -103458,6 +103473,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (tag !== expected || value.byteOffset !== 0 || value.byteLength !== value.buffer.byteLength) return void 0;
       const numbers = materialize2(Array.from(value), arrayOf("f64"), node, depth + 1);
       return numbers && { kind: "typednew", type, source: numbers };
+    }
+    const view = viewKindOf(type);
+    if (view && view !== "view") {
+      const known = materializedObjects.get(value);
+      if (known) return { kind: "load", target: { kind: "static", name: known.name } };
+      const array = VIEW_ARRAYS[view];
+      if (tag !== `[object ${array}]` || Object.getPrototypeOf(value).constructor.name !== array || Object.prototype.toString.call(value.buffer) !== "[object ArrayBuffer]" || value.buffer.resizable || value.byteOffset !== 0 || value.byteLength !== value.buffer.byteLength || materializedBuffers.has(value.buffer)) return void 0;
+      const items = materialize2(Array.from(value), arrayOf(view === "i64" || view === "u64" ? "bigint" : "f64"), node, depth + 1);
+      if (!items) return void 0;
+      materializedBuffers.add(value.buffer);
+      const name = `__tsr_module_object_${materializedObjects.size}`;
+      materializedObjects.set(value, { name, type, value: { kind: "host", op: "views.from:" + view, args: [items] } });
+      return { kind: "load", target: { kind: "static", name } };
     }
     return void 0;
   }

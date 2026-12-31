@@ -1118,6 +1118,9 @@ const HIDDEN_FIELDS = Symbol('hidden fields');
 const PRIMITIVE_REASONS = Symbol('primitive reasons');
 // Module code with effects compile-time evaluation cannot reproduce: it runs in `init()`.
 const NEEDS_LOAD = Symbol('module code with load-time effects');
+// The constructor of a view of each kind (src/buffer-views.mjs).
+const VIEW_ARRAYS = { u8: 'Uint8Array', u8c: 'Uint8ClampedArray', i8: 'Int8Array', u16: 'Uint16Array', i16: 'Int16Array', u32: 'Uint32Array',
+  i32: 'Int32Array', f16: 'Float16Array', f32: 'Float32Array', f64: 'Float64Array', i64: 'BigInt64Array', u64: 'BigUint64Array' };
 
 // An ownership failure that sharing values of `kind` (a collection type) would resolve.
 function failShared(node, kind, message) {
@@ -1675,6 +1678,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Objects made while the modules load (see `materialize`): object -> its hidden static, and
   // the objects being rebuilt (one reached again from inside itself is a cycle).
   const materializedObjects = new Map();
+  // The buffers of the views among them.
+  const materializedBuffers = new Set();
   const materializing = new Set();
   // Module-level `let` declarations, by whether code assigns them again (see `moduleLetReassigned`).
   const reassignedLets = new Map();
@@ -35665,6 +35670,23 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (tag !== expected || value.byteOffset !== 0 || value.byteLength !== value.buffer.byteLength) return undefined;
       const numbers = materialize(Array.from(value), arrayOf('f64'), node, depth + 1);
       return numbers && { kind: 'typednew', type, source: numbers };
+    }
+    const view = viewKindOf(type);
+    if (view && view !== 'view') {
+      // Rebuilt once, as an object is. Two views of one buffer, a window and a buffer something
+      // else could hold with its own length are left to the program's own load.
+      const known = materializedObjects.get(value);
+      if (known) return { kind: 'load', target: { kind: 'static', name: known.name } };
+      const array = VIEW_ARRAYS[view];
+      if (tag !== `[object ${array}]` || Object.getPrototypeOf(value).constructor.name !== array
+        || Object.prototype.toString.call(value.buffer) !== '[object ArrayBuffer]' || value.buffer.resizable
+        || value.byteOffset !== 0 || value.byteLength !== value.buffer.byteLength || materializedBuffers.has(value.buffer)) return undefined;
+      const items = materialize(Array.from(value), arrayOf(view === 'i64' || view === 'u64' ? 'bigint' : 'f64'), node, depth + 1);
+      if (!items) return undefined;
+      materializedBuffers.add(value.buffer);
+      const name = `__tsr_module_object_${materializedObjects.size}`;
+      materializedObjects.set(value, { name, type, value: { kind: 'host', op: 'views.from:' + view, args: [items] } });
+      return { kind: 'load', target: { kind: 'static', name } };
     }
     return undefined;
   }

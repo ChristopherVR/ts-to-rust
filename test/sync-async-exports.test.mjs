@@ -431,3 +431,25 @@ test('programs that start nothing keep plain exports', async t => {
   const generated = space.read('generated.rs');
   assert.doesNotMatch(generated, /mod __tsr_async|fn __tsr_async|__tsr_body/u);
 });
+
+test('exports calling a callback stay plain when only exported async functions start work', async t => {
+  const each = 'export function each(names: string[], visit: (name: string) => void): number { for (const name of names) visit(name); return names.length; }';
+  const main = calls => HOST + `fn main() {
+    let text = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+    let names = [text("a"), text("b")];
+    ${calls}
+  }`;
+  const { space } = await converted(t, `${each}
+    export async function load(name: string): Promise<string> { await null; return name + '!'; }`);
+  const generated = space.read('generated.rs');
+  assert.doesNotMatch(generated, /^\s*self::__tsr_async::run_sync_in|fn __tsr_async_each/mu);
+  const plain = built(space, main('generated::each(&names, &mut |name: Vec<u16>| generated::load(name).show("load")).show("each");'))();
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.deepEqual(lines(plain.stdout).trim().split('\n'), ['load: a!', 'load: b!', 'each: 2']);
+  // A synchronous export the callback may call leaves its work to the call in progress.
+  const other = await converted(t, `${each}
+    export function start(name: string): void { console.log('start', name); void Promise.resolve().then(() => console.log('job', name)); }`);
+  const nested = built(other.space, main('generated::each(&names, &mut |name: Vec<u16>| generated::start(name)).show("each");'))();
+  assert.equal(nested.status, 0, nested.stderr);
+  assert.deepEqual(lines(nested.stdout).trim().split('\n'), ['start a', 'start b', 'job a', 'job b', 'each: 2']);
+});

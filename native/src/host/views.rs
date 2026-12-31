@@ -185,11 +185,11 @@ pub mod __tsr_host_views {
 
     const MAX_INDEX: f64 = 9_007_199_254_740_991.0;
     /// The most bytes Node.js allocates for one buffer.
-    const MAX_BYTES: usize = 0x1_0000_0000_0000;
+    const MAX_BYTES: u64 = 0x1_0000_0000_0000;
     /// The largest `maxByteLength` V8 accepts, and the reservation it cannot make (the
     /// 47-bit address space of x86-64 and AArch64 user programs).
     const MAX_RESERVATION: f64 = 9_007_199_254_675_456.0;
-    const MAX_RESERVED: usize = 0x8000_0000_0000;
+    const MAX_RESERVED: u64 = 0x8000_0000_0000;
 
     /// ECMAScript ToIntegerOrInfinity.
     fn integer(value: f64) -> f64 {
@@ -241,7 +241,9 @@ pub mod __tsr_host_views {
                 _ => return Err(error("RangeError", "Invalid array buffer max length")),
             },
         };
-        if length > MAX_BYTES || max.is_some_and(|max| max >= MAX_RESERVED) {
+        // (`to_index` gives `usize::MAX` for what a 32-bit address space cannot hold.)
+        let reserved = |max: usize| max as u64 >= MAX_RESERVED || max == usize::MAX;
+        if length as u64 > MAX_BYTES || max.is_some_and(reserved) {
             return Err(error("RangeError", "Array buffer allocation failed"));
         }
         Ok(buffer_with(allocate(length)?, max, shared))
@@ -429,7 +431,7 @@ pub mod __tsr_host_views {
         };
         let Some(size) = count
             .checked_mul(kind.size())
-            .filter(|size| *size <= MAX_BYTES)
+            .filter(|size| *size as u64 <= MAX_BYTES)
         else {
             return Err(error("RangeError", "Array buffer allocation failed"));
         };
