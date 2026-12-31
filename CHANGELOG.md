@@ -3,6 +3,26 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.166
+
+- Let callbacks give arrays with gaps where the program writes their result type (5eb0f686)
+- Order the modules only import() loads in checks of import cycles (23f92f8e)
+- Bundle the front end (66588333)
+- Pass on arguments with gaps by a spread tuple, and give mapped objects the type of their place (0d5aee2a)
+- Release the programs a rewrite started from (e92ba63c)
+- Write an array literal beside an array with gaps as the type of their place (2c523a26)
+- Mark no stored undefined in a mapped array that is read at once (ea89208c)
+- Take the source of a built private import from a paths alias (a80f5cbc)
+- Tell the undefined elements an array is mapped to from its gaps (80719e86)
+- Chain and return promises that may be missing (5af7e1d6)
+- Hold weak collections keyed by typed arrays, arrays and collections in class fields (4c87d707)
+- Read no static of a package by a key of the program's own objects (cdc96313)
+- Let on-demand modules make functions that use state of other modules (e90d7542)
+- Count a string as a read of a package's static only where it is a key (b30ae2ff)
+- Refuse a program for a package it has no code of without trying other rewrites (6722abea)
+
+Built from main commit 5eb0f6863f77cbe6c0e17c7ea771c6c843e07b09.
+
 ## Unreleased
 
 - JavaScript packages: members the package's declarations leave out can be read and called through a
