@@ -285,11 +285,6 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
   const { write, compile } = workspace(t);
   const map = 'const m = new Map<string, number>([["a", 1]]);';
   for (const [source, message] of [
-    ['export function f(): number { const m = new WeakMap<object, number>(); return m.has({}) ? 1 : 0; }', /a dynamic value \(from unknown, object or JSON.parse\) as a weak key or target is unsupported/u],
-    // A module-level Map that functions change is module state (test/module-state.test.mjs); a
-    // read in a statement that may change it fails closed (conservatively, even under a spread).
-    ['const CACHE = new Map<string, number>();\nexport function f(k: string): number { CACHE.set(k, 1); return [...CACHE.keys()].map(key => { CACHE.delete(key); return 1; }).length; }',
-      /surrounding statement may change/u],
     [`export function f(): number { ${map} const r = m.set("b", 2); return r.size; }`, /Map\.set must be a statement/u],
     [`export function f(): number { ${map} return Array.from(m, pair => m.delete(pair[0])).length; }`, /cannot use the collection it reads/u],
     [`function g(x: ReadonlyMap<string, number>, ok: boolean): number { return ok ? x.size : 0; }\nexport function f(): number { ${map} return g(m, m.delete("a")); }`,
@@ -301,6 +296,15 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
     assert.notEqual(result.status, 0, source);
     assert.match(result.stderr, message, source);
   }
+});
+
+test('a module Map changed while a copy of its keys is mapped matches JavaScript', async t => {
+  await compareStrings(t, `
+const CACHE = new Map<string, number>();
+export function f(k: string): number { CACHE.set(k, 1); return [...CACHE.keys()].map(key => { CACHE.delete(key); return 1; }).length; }
+export function g(): string { CACHE.set('a', 1); CACHE.set('b', 2); return [...CACHE.keys()].map(key => { CACHE.delete('b'); CACHE.set(key + key, 3); return key + CACHE.size; }).join() + [...CACHE.keys()].join(); }
+export function main(): string { return \`\${f('x')} \${CACHE.size} \${g()} \${f('y')} \${CACHE.size}\`; }
+`, ['main']);
 });
 
 test('Set and Map delete as an arrow body matches JavaScript', async t => {

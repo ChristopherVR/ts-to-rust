@@ -108,24 +108,81 @@ export function createLoadEffects({ checker, modules, canonical }) {
   // 'read' or 'copy') and `asynchronous`, the first async function it may run.
   // `inspect`, if given, sees every node the walk visits. `made`, if given (`madeFunctions()`),
   // collects the functions the code only makes (src/made-functions.mjs), which are not followed.
-  function reach(root, inspect, made) {
-    const references = new Map();
+  // `seen`, if given, holds what earlier walks with the same `inspect` followed, which this one
+  // leaves out.
+  function reach(root, inspect, made, seen) {
+    if (!inspect && !made) return reachOf(root);
+    const found = { references: new Map() };
+    seen ??= new Set();
+    walk(root, inspect, made, found, (key, body) => {
+      if (seen.has(key)) return;
+      seen.add(key);
+      body(found);
+    });
+    return { references: found.references, asynchronous: found.asynchronous };
+  }
+
+  // What a function reaches is the same whoever calls it: each is walked once, for what it refers
+  // to itself and the functions it may run, and a root follows those.
+  const parts = new Map();
+  function reachOf(root) {
+    const partOf = fill => {
+      const part = { references: new Map(), next: new Map() };
+      fill(part, (key, body, from) => from.next.set(key, body));
+      return part;
+    };
+    const first = partOf((part, enter) => walk(root, undefined, undefined, part, enter));
+    const references = new Map(first.references);
+    let { asynchronous } = first;
     const seen = new Set();
-    let asynchronous;
-    const note = (declaration, kind) => {
-      if (RANK[kind] > (RANK[references.get(declaration)] ?? 0)) references.set(declaration, kind);
+    const pending = [first];
+    while (pending.length) {
+      for (const [key, body] of pending.pop().next) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (!parts.has(key)) parts.set(key, partOf(part => body(part)));
+        const part = parts.get(key);
+        for (const [declaration, kind] of part.references) noteIn(references, declaration, kind);
+        asynchronous ??= part.asynchronous;
+        pending.push(part);
+      }
+    }
+    return { references, asynchronous };
+  }
+
+  function noteIn(references, declaration, kind) {
+    if (RANK[kind] > (RANK[references.get(declaration)] ?? 0)) references.set(declaration, kind);
+  }
+
+  // Walks `root`, adding what it refers to to `into`. The bodies it may run are given to
+  // `enter(key, body, into)`: `body(into)` walks one, adding to the `into` it is given.
+  const constructions = new Map();
+  function walk(root, inspect, made, into, enter) {
+    const within = (part, action) => {
+      const outer = into;
+      into = part;
+      try {
+        action();
+      } finally {
+        into = outer;
+      }
     };
     function run(node) {
-      if (!node || seen.has(node) || !modules.has(node.getSourceFile())) return;
-      seen.add(node);
-      if (isAsync(node)) asynchronous ??= node;
-      visit(node, false);
+      if (!node || !modules.has(node.getSourceFile())) return;
+      enter(node, part => within(part, () => {
+        if (isAsync(node)) into.asynchronous ??= node;
+        visit(node, false);
+      }), into);
     }
     // Constructing a class runs its constructor, field initializers and base classes, and the
     // methods the language calls on its own.
     function construct(node) {
-      if (seen.has(node) || !modules.has(node.getSourceFile())) return;
-      seen.add(node);
+      if (!modules.has(node.getSourceFile())) return;
+      // (A class expression is also run as the value it is.)
+      if (!constructions.has(node)) constructions.set(node, { constructs: node });
+      enter(constructions.get(node), part => within(part, () => constructed(node)), into);
+    }
+    function constructed(node) {
       for (const clause of node.heritageClauses ?? []) {
         if (clause.token !== K.ExtendsKeyword) continue;
         for (const type of clause.types) {
@@ -155,7 +212,7 @@ export function createLoadEffects({ checker, modules, canonical }) {
         run(declaration.initializer);
       } else if (ts.isShorthandPropertyAssignment(declaration)) {
         const symbol = canonical(checker.getShorthandAssignmentValueSymbol(declaration));
-        for (const value of symbol?.declarations ?? []) if (!seen.has(value) && modules.has(value.getSourceFile())) call(value);
+        for (const value of symbol?.declarations ?? []) if (modules.has(value.getSourceFile())) call(value);
       } else if (ts.isBindingElement(declaration)) {
         let holder = declaration;
         while (holder && !ts.isVariableDeclaration(holder) && !ts.isParameter(holder)) holder = holder.parent;
@@ -171,8 +228,8 @@ export function createLoadEffects({ checker, modules, canonical }) {
           || ts.isPropertyDeclaration(declaration) && isStatic(declaration);
         if (state) {
           const parent = node.parent;
-          const into = (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node;
-          note(declaration, !called && !into ? 'copy' : writeKind(node) ?? 'read');
+          const held = (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node;
+          noteIn(into.references, declaration, !called && !held ? 'copy' : writeKind(node) ?? 'read');
         }
         if (ts.isGetAccessorDeclaration(declaration) || ts.isSetAccessorDeclaration(declaration)) run(declaration);
         else if (called) call(declaration);
@@ -180,17 +237,20 @@ export function createLoadEffects({ checker, modules, canonical }) {
         const name = (ts.isClassElement(declaration) || ts.isTypeElement(declaration) || ts.isObjectLiteralElementLike(declaration))
           && memberName(declaration);
         if (name !== undefined && name !== false) {
-          for (const member of membersNamed(name)) {
-            if (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) run(member);
-            else if (called) call(member);
-          }
+          // (A table of data names the same few properties in every row.)
+          enter(`${called ? 'call' : 'read'} ${name}`, part => within(part, () => {
+            for (const member of membersNamed(name)) {
+              if (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) run(member);
+              else if (called) call(member);
+            }
+          }), into);
         }
       }
     }
     function visit(node, top) {
       if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return;
       if (top && node !== root && ts.isFunctionLike(node) && !underCall(node, root)) return;
-      if (!top && ts.isFunctionLike(node) && isAsync(node)) asynchronous ??= node;
+      if (!top && ts.isFunctionLike(node) && isAsync(node)) into.asynchronous ??= node;
       inspect?.(node);
       if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) {
         const parent = node.parent;
@@ -210,7 +270,6 @@ export function createLoadEffects({ checker, modules, canonical }) {
     }
     if (made?.runs(root)) run(root);
     else visit(root, true);
-    return { references, asynchronous };
   }
   return { reach };
 }

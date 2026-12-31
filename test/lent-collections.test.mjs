@@ -106,16 +106,24 @@ export function main(): number {
   return buf.length;
 }
 `, /lent to the closure and cannot be used in its arguments|closure/u],
-    ['the closure passed as a value', `
-function call(f: () => void): void { f(); }
-export function main(): number {
-  let buf = new Uint8Array(2);
-  const grow = (): void => { buf = new Uint8Array(buf.length * 2); };
-  call(grow);
-  return buf.length;
-}
-`, /closure|assigned again/u],
   ]);
+});
+
+test('a closure assigning a collection can be passed as a value', async t => {
+  await compareStrings(t, `
+function call(f: () => void): void { f(); }
+function twice(f: () => void): () => void { f(); return f; }
+export function main(): string {
+  let buf = new Uint8Array(2);
+  const grow = (): void => { buf = new Uint8Array(buf.length * 2); buf[0] = buf.length; };
+  call(grow);
+  const first = buf;
+  const again = twice(grow);
+  again();
+  first[1] = 9;
+  return [buf.length, buf[0]!, buf[1]!, first.length, first[0]!, first[1]!].map(String).join();
+}
+`, ['main']);
 });
 
 test('?? of a value that may be null or undefined matches JavaScript', async t => {

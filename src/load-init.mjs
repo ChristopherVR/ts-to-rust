@@ -126,9 +126,10 @@ export function findLoadEffect({ modules, checker, effects, canonical }) {
         && isGlobal(node.expression) && ts.isVariableDeclaration(node.parent) && ts.isSourceFile(node.parent.parent.parent.parent)) found = node;
     else if (ambientCall(node, isGlobal) || ts.isThrowStatement(node) && ts.isSourceFile(node.parent)) found = node;
   };
+  const seen = new Set();
   for (const module of modules.keys()) {
     for (const code of loadCode(module)) {
-      const { asynchronous } = effects.reach(code, visit);
+      const { asynchronous } = effects.reach(code, visit, undefined, seen);
       scheduled ??= asynchronous;
       if (found) return { node: found, scheduling: false };
     }
@@ -298,8 +299,9 @@ export function findLoadLeftover({ modules, checker, canonical, effects }) {
   // A function the load only makes (a method of an object a factory returns) leaves nothing.
   const made = madeFunctions({ checker, modules, canonical });
   const code = [...modules.keys()].flatMap(loadCode);
+  const seen = new Set();
   for (let next = code; next.length && !found; next = made.called()) {
-    for (const root of next) if (!found) effects.reach(root, visit, made);
+    for (const root of next) if (!found) effects.reach(root, visit, made, seen);
   }
   if (warning && listeners > 10) found ??= { node: warning, what: 'the warning about more than 10 listeners of an event leaves work pending' };
   return found;
