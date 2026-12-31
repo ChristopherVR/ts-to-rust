@@ -285,7 +285,33 @@ export class __TsrEventTarget {
 }`;
 }
 
+// Whether the events of the program all come from the browser: it only names the types, beside
+// others of the DOM (`(area: HTMLElement) => area.addEventListener('click', (event: Event) => ...)`),
+// and never makes, extends or tests for one. The types then stay the library's.
+function browserEvents(checker, files) {
+  let made = false, dom = false;
+  for (const file of files) {
+    if (!EVENT_TARGET_RE.test(file.text)) continue;
+    (function visit(node) {
+      if (made) return;
+      if (ts.isIdentifier(node) && VALUE_NAMES.has(node.text)) {
+        const parent = node.parent;
+        const type = ts.isTypeReferenceNode(parent) || ts.isExpressionWithTypeArguments(parent) && !(ts.isHeritageClause(parent.parent)
+          && parent.parent.token === K.ExtendsKeyword && ts.isClassLike(parent.parent.parent));
+        if (!type && !isDeclarationName(node) && isLibrarySymbol(checker.getSymbolAtLocation(node), node.text)) made = true;
+      } else if (ts.isTypeReferenceNode(node) && !dom) {
+        const type = checker.getTypeAtLocation(node);
+        dom = Boolean(type.isClassOrInterface?.()) && !EVENT_API.has(type.symbol?.name) && isEventTargetType(checker, type)
+          && isLibrarySymbol(type.symbol, type.symbol.name);
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
+  return dom && !made;
+}
+
 export function lowerEventTarget({ checker, files, context }) {
+  if (browserEvents(checker, files)) return;
   const rewrites = new Map(); // file -> [{ node, replacement }]
   let hasAbortSignal = false;
   let hasCustomEvent = false;

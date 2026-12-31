@@ -189,3 +189,20 @@ export function listen(target: EventTarget): void {
   const result = space.compile();
   assert.equal(result.status, 0, result.stderr);
 });
+
+test('a module whose events come from the browser keeps their types', t => {
+  const space = workspace(t);
+  space.write('drag.ts', `
+export function indexAfterDrop(from: number, slot: number): number { return slot > from ? slot - 1 : slot; }
+export function drag(area: HTMLElement): () => void {
+  const stop = (event: Event) => event.stopPropagation();
+  const down = (event: PointerEvent) => { (event.target as Element).closest?.<HTMLElement>('.tab')?.focus(); };
+  area.addEventListener('click', stop, { capture: true, once: true });
+  area.addEventListener('pointerdown', down);
+  return () => area.removeEventListener('click', stop, true);
+}
+`);
+  space.write('entry.ts', "export { indexAfterDrop } from './drag';\n");
+  const result = space.compile();
+  assert.equal(result.status, 0, result.stderr);
+});

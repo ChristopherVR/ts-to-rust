@@ -41823,7 +41823,27 @@ export class __TsrEventTarget {
   }
 }`;
 }
+function browserEvents(checker, files) {
+  let made = false, dom = false;
+  for (const file of files) {
+    if (!EVENT_TARGET_RE.test(file.text)) continue;
+    (function visit(node) {
+      if (made) return;
+      if (typescript_default.isIdentifier(node) && VALUE_NAMES.has(node.text)) {
+        const parent = node.parent;
+        const type = typescript_default.isTypeReferenceNode(parent) || typescript_default.isExpressionWithTypeArguments(parent) && !(typescript_default.isHeritageClause(parent.parent) && parent.parent.token === K28.ExtendsKeyword && typescript_default.isClassLike(parent.parent.parent));
+        if (!type && !isDeclarationName(node) && isLibrarySymbol(checker.getSymbolAtLocation(node), node.text)) made = true;
+      } else if (typescript_default.isTypeReferenceNode(node) && !dom) {
+        const type = checker.getTypeAtLocation(node);
+        dom = Boolean(type.isClassOrInterface?.()) && !EVENT_API.has(type.symbol?.name) && isEventTargetType(checker, type) && isLibrarySymbol(type.symbol, type.symbol.name);
+      }
+      typescript_default.forEachChild(node, visit);
+    })(file);
+  }
+  return dom && !made;
+}
 function lowerEventTarget({ checker, files, context }) {
+  if (browserEvents(checker, files)) return;
   const rewrites = /* @__PURE__ */ new Map();
   let hasAbortSignal = false;
   let hasCustomEvent = false;

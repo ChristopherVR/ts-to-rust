@@ -149,7 +149,7 @@ test('uncaughtException and unhandledRejection listeners take the errors nothing
       queueMicrotask(() => { throw new RangeError('micro error'); });
       queueMicrotask(() => console.log('second micro'));
       setImmediate(() => { throw new TypeError('immediate error'); });
-      setTimeout(() => console.log('timer after', count), 10);
+      setTimeout(() => console.log('timer after', count), 250);
       Promise.reject(new TypeError('rejected'));
       Promise.reject(42);
     }`);

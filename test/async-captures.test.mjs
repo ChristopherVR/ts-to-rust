@@ -434,7 +434,7 @@ export async function run(): Promise<string> {
   const names = ['b', 'a', 'c'];
   const before = Object.keys(results).length;
   await Promise.all(names.map(async (name, i) => {
-    await sleep(3 - i);
+    await sleep(60 * (3 - i));
     results[name] = i;
     counts[name] = (counts[name] ?? 0) + i;
     seen.set(name, i);

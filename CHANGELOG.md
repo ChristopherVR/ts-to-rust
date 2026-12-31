@@ -44,6 +44,8 @@ release workflow uses it as the GitHub release notes.
 - `{ b: 6, ...source }` keeps the 6 where `source` lacks a `b` that may also be null (it was lost).
 - Unions of ArrayBuffers, typed arrays and DataViews (`Uint8Array | ArrayBuffer`, also with `null`,
   `undefined`, strings, numbers and booleans) hold the shared view or buffer in programs that share buffers.
+- Modules that take their events from the browser (`area.addEventListener('click', (event: Event) => ...)`)
+  convert again where what is exported does not use them.
 - Programs with large tables of data computed as modules load convert in minutes instead of hours: what
   each function may reach is worked out once.
 - Properties and class fields of type `T | null | undefined` narrow as they are tested, start as
