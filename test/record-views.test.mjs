@@ -170,3 +170,9 @@ export function main(): string {
   return [a, b].map(d => { const { model, plan: p } = convert(d); model.tag = 'x'; return JSON.stringify(model) + (model === d) + p.moved.size + (p.endnotes[0] === b.endnotes![0]); }).join() + JSON.stringify([a, b]);
 }
 `, ['main']));
+
+test('members of a union written by such a key', t => compareStrings(t, `
+interface Para { type: 'p'; a: number; b: number } interface Tab { type: 't'; a: number; b: number; rows: Block[] } type Block = Para | Tab;
+const put = (b: Block, k: 'a' | 'b', n: number): void => { b[k] = n; };
+export function main(): string { const p: Para = { type: 'p', a: 1, b: 2 }; const t: Block = { type: 't', a: 3, b: 4, rows: [p] }; put(p, 'a', 9); put(t, 'b', 8); return JSON.stringify(t); }
+`, ['main']));

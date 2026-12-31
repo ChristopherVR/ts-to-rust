@@ -88,7 +88,7 @@ export function rename(blocks: Block[]): void {
 
 A member can hold the union again, unions that share a member are one, and an object type with the same fields as a member (`{ ...block }`) makes objects of it. Reads, writes, destructuring, `in` with a literal key, `Object.keys`, `values` and `entries`, spreads (`{ ...block, id }` makes an object of the member the source is), `JSON.stringify`, `structuredClone` and console output follow the member the object is. A property that members give different types reads as the union of them.
 
-A key that names one of several properties reads them where every member has each with one type (`block[SIDE[edge]]`); writing through such a key needs a member alone. An object given as a `Pick`, `Omit` or `Partial` of its type stays the same object, and `structuredClone` copies objects of a union as the members they are.
+A key that names one of several properties reads and writes them where every member has each with one type (`block[SIDE[edge]]`). An object given as a `Pick`, `Omit` or `Partial` of its type stays the same object, and `structuredClone` copies objects of a union as the members they are.
 
 `const view = item as unknown as Record<string, unknown>` of a record or of a member of such a union is the object itself where every use reads or writes a property its type declares, by name or by a key of known names (`for (const key of KEYS) if (from[key] !== undefined) to[key] = from[key];`): the statement is compiled once for each name (up to 64). Any other use makes it a [dynamic value](dynamic-values.md#objects-of-the-program), which members of a union cannot become.
 
