@@ -415,7 +415,7 @@ function allowlistedPackages(program, project, allowPackages) {
     if (packageScope) packageFiles.set(target, packageScope);
     return folder;
   }
-  function projectImport(specifier, target, fail3) {
+  function projectImport(specifier, target, fail3, aliased = false) {
     const source = specifier.getSourceFile();
     const { conditions, commonjs } = resolutionProfile("package imports", source, specifier, fail3);
     const scope = currentScope(source, fail3);
@@ -433,11 +433,13 @@ function allowlistedPackages(program, project, allowPackages) {
       if (!claimExport(spec, scope, specifier, target, fail3)) {
         fail3("private import requires --allow-package " + spec.name);
       }
-      return;
+      return true;
     }
-    proveExactTarget(folder, runtime, target, commonjs, fail3);
     const packageScope = packageFiles.get(source);
+    if (aliased && !packageScope && typeof runtime === "string" && /^\.\/[^\\]+\.(?:js|mjs|cjs)$/u.test(runtime)) return false;
+    proveExactTarget(folder, runtime, target, commonjs, fail3);
     if (packageScope) packageFiles.set(target, packageScope);
+    return true;
   }
   function contains(specifier, target, fail3) {
     const module = specifier.getSourceFile();
@@ -6193,7 +6195,7 @@ function loadCode(module) {
   }
   return code;
 }
-function findLoadEffect({ modules, all = modules, checker, effects, canonical, errors = true, only = modules.keys() }) {
+function findLoadEffect({ modules, all = modules, checker, effects, canonical, made: made2, errors = true, only = modules.keys() }) {
   const isGlobal = (identifier) => {
     let symbol = checker.getSymbolAtLocation(identifier);
     if (typescript_default.isShorthandPropertyAssignment(identifier.parent) && identifier.parent.name === identifier) {
@@ -6224,9 +6226,9 @@ function findLoadEffect({ modules, all = modules, checker, effects, canonical, e
     else if (ambientCall(node, isGlobal) || typescript_default.isThrowStatement(node) && typescript_default.isSourceFile(node.parent)) found = node;
   };
   const seen = /* @__PURE__ */ new Set();
-  for (const module of only) {
-    for (const code of loadCode(module)) {
-      const { asynchronous } = effects.reach(code, visit, void 0, seen);
+  for (let next = [...only].flatMap(loadCode); next.length; next = made2?.called() ?? []) {
+    for (const code of next) {
+      const { asynchronous } = effects.reach(code, visit, made2, seen);
       scheduled ??= asynchronous;
       if (found) return { node: found, scheduling: false };
     }
@@ -6504,7 +6506,15 @@ function closedImports({ targets, staticModules, checker, canonical, isLibrary: 
     if (!running.length) continue;
     const modules = new Map(list.map((module, index) => [module, index]));
     const effects = createLoadEffects({ checker, modules, canonical });
-    const effect = findLoadEffect({ modules: new Map(running.map((module) => [module, 0])), all: modules, checker, canonical, effects, errors: false });
+    const effect = findLoadEffect({
+      modules: new Map(running.map((module) => [module, 0])),
+      all: modules,
+      checker,
+      canonical,
+      effects,
+      made: madeFunctions({ checker, modules, canonical }),
+      errors: false
+    });
     if (effect) refuse(effect.node, "does something the outside can see (a host API, the clock, a random number, an error or asynchronous work)");
     for (const module of running) {
       const other = (owner) => owner !== module && modules.has(owner) && !sameLoad(owner, module);
@@ -6518,9 +6528,13 @@ function closedImports({ targets, staticModules, checker, canonical, isLibrary: 
           refuse(node, `uses ${element.name.getText()} of a module something else loads`);
         }
       };
-      for (const code of loadCode(module)) {
-        effects.reach(code, taken, void 0, seen);
-        for (const [declaration] of effects.reach(code).references) {
+      const made2 = madeFunctions({ checker, modules, canonical });
+      const runs = [];
+      for (let next = loadCode(module); next.length; next = made2.called()) {
+        for (const code of next) runs.push([code, effects.reach(code, taken, made2, seen).references]);
+      }
+      for (const [code, references] of runs) {
+        for (const [declaration] of references) {
           const owner = declaration.getSourceFile();
           if (typescript_default.isVariableDeclaration(declaration) && !typescript_default.isSourceFile(declaration.parent.parent.parent)) continue;
           const constant = typescript_default.isPropertyDeclaration(declaration) ? declaration.modifiers?.some((modifier2) => modifier2.kind === K10.ReadonlyKeyword) : (declaration.parent.flags & typescript_default.NodeFlags.BlockScoped) === typescript_default.NodeFlags.Const;
@@ -10879,6 +10893,12 @@ function shareRuntime({ entry, users, runtime, edits }) {
   }
 }
 var addedModule = (path) => parse(path.replaceAll("\\", "/"), "");
+function sourceFilesOf(program) {
+  const canonical = typescript_default.createGetCanonicalFileName(typescript_default.sys.useCaseSensitiveFileNames);
+  const directory = program.getCurrentDirectory();
+  const files = new Map(program.getSourceFiles().map((file) => [file.path, file]));
+  return (fileName) => files.get(typescript_default.toPath(fileName, directory, canonical));
+}
 function serveAddedModules(rewritten2, host, texts, program) {
   const added = /* @__PURE__ */ new Map();
   for (const path of [...program?.getSourceFiles().map((file) => file.fileName) ?? [], ...texts.keys()]) {
@@ -10886,8 +10906,8 @@ function serveAddedModules(rewritten2, host, texts, program) {
   }
   if (!added.size) return;
   const inner2 = host.resolveModuleNameLiterals?.bind(host) ?? ((literals2, containingFile, redirected, options) => literals2.map((literal) => typescript_default.resolveModuleName(literal.text, containingFile, options, host, void 0, redirected)));
-  const exists = rewritten2.fileExists;
-  rewritten2.fileExists = (fileName) => texts.has(resolve4(fileName)) || (program ? exists(fileName) : host.fileExists(fileName));
+  const exists = program ? rewritten2.fileExists : (name) => host.fileExists(name);
+  rewritten2.fileExists = (fileName) => texts.has(resolve4(fileName)) || exists(fileName);
   rewritten2.resolveModuleNameLiterals = (literals2, containingFile, ...rest) => {
     const found = inner2(literals2, containingFile, ...rest);
     return literals2.map((literal, index) => added.has(basename2(literal.text)) ? { resolvedModule: { resolvedFileName: added.get(basename2(literal.text)), extension: typescript_default.Extension.Ts, isExternalLibraryImport: false } } : found[index]);
@@ -15298,16 +15318,17 @@ function rebuild(program, host, edits, evaluated) {
   if (process.env.TS_TO_RUST_DUMP_REWRITE) for (const item of texts.values()) process.stderr.write(`--- ${item.origin}
 ${item.text}
 `);
+  const sourceFile = sourceFilesOf(program);
   const rewrittenHost = Object.create(host);
   rewrittenHost.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
     const rewritten3 = texts.get(resolve5(fileName));
-    if (!rewritten3) return program.getSourceFile(fileName) ?? host.getSourceFile(fileName, languageVersion, onError, shouldCreate);
+    if (!rewritten3) return sourceFile(fileName) ?? host.getSourceFile(fileName, languageVersion, onError, shouldCreate);
     rewritten3.sourceFile ??= typescript_default.createSourceFile(fileName, rewritten3.text, languageVersion, true, typescript_default.ScriptKind.TS);
     setRewrittenOrigin(rewritten3.sourceFile, rewritten3);
     return rewritten3.sourceFile;
   };
-  rewrittenHost.readFile = (fileName) => texts.get(resolve5(fileName))?.text ?? program.getSourceFile(fileName)?.text ?? host.readFile(fileName);
-  rewrittenHost.fileExists = (fileName) => texts.has(resolve5(fileName)) || Boolean(program.getSourceFile(fileName)) || host.fileExists(fileName);
+  rewrittenHost.readFile = (fileName) => texts.get(resolve5(fileName))?.text ?? sourceFile(fileName)?.text ?? host.readFile(fileName);
+  rewrittenHost.fileExists = (fileName) => texts.has(resolve5(fileName)) || Boolean(sourceFile(fileName)) || host.fileExists(fileName);
   serveAddedModules(rewrittenHost, host, texts, program);
   const options = { ...program.getCompilerOptions(), noUnusedLocals: false, noUnusedParameters: false };
   const rewritten2 = typescript_default.createProgram({ rootNames: program.getRootFileNames(), options, host: rewrittenHost, oldProgram: program });
@@ -28208,16 +28229,17 @@ function rebuild2(program, host, edits, evaluationExtras, originals) {
   if (process.env.TS_TO_RUST_DUMP_REWRITE) for (const item of texts.values()) process.stderr.write(`--- ${item.origin}
 ${item.text}
 `);
+  const sourceFile = sourceFilesOf(program);
   const rewrittenHost = Object.create(host);
   rewrittenHost.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
     const rewritten3 = texts.get(resolve6(fileName));
-    if (!rewritten3) return program.getSourceFile(fileName) ?? host.getSourceFile(fileName, languageVersion, onError, shouldCreate);
+    if (!rewritten3) return sourceFile(fileName) ?? host.getSourceFile(fileName, languageVersion, onError, shouldCreate);
     rewritten3.sourceFile ??= typescript_default.createSourceFile(fileName, rewritten3.text, languageVersion, true, typescript_default.ScriptKind.TS);
     setRewrittenOrigin(rewritten3.sourceFile, rewritten3);
     return rewritten3.sourceFile;
   };
-  rewrittenHost.readFile = (fileName) => texts.get(resolve6(fileName))?.text ?? program.getSourceFile(fileName)?.text ?? host.readFile(fileName);
-  rewrittenHost.fileExists = (fileName) => texts.has(resolve6(fileName)) || Boolean(program.getSourceFile(fileName)) || host.fileExists(fileName);
+  rewrittenHost.readFile = (fileName) => texts.get(resolve6(fileName))?.text ?? sourceFile(fileName)?.text ?? host.readFile(fileName);
+  rewrittenHost.fileExists = (fileName) => texts.has(resolve6(fileName)) || Boolean(sourceFile(fileName)) || host.fileExists(fileName);
   serveAddedModules(rewrittenHost, host, texts, program);
   const options = { ...program.getCompilerOptions(), noUnusedLocals: false, noUnusedParameters: false };
   const rewritten2 = typescript_default.createProgram({ rootNames: program.getRootFileNames(), options, host: rewrittenHost, oldProgram: program });
@@ -32258,6 +32280,21 @@ function createPromiseLowering(ctx) {
     if (!inner2) return void 0;
     if (value.ir?.kind === "promisereject") return { ...value.ir, type: target };
     if (promisedOf(value.type)) return adoptedReturns.has(node) ? promiseView(value, target, node) : void 0;
+    const pending = ctx.definedOf(value.type);
+    if (promisedOf(pending ?? "") && adoptedReturns.has(node) && !(checker.getTypeAtLocation(node).types ?? []).some((part) => part.flags & typescript_default.TypeFlags.Null) && (inner2 === "void" || ctx.definedOf(inner2) || ctx.nullishOf(inner2))) {
+      const name = ctx.receiverName();
+      const input = { kind: "variable", name };
+      const given = { type: pending, ir: { kind: "unwrap", value: input } };
+      const set = pending === target ? given.ir : promiseView(given, target, node);
+      if (set) {
+        return { kind: "bind", name, value: value.ir, then: {
+          kind: "conditional",
+          test: { kind: "isundefined", value: input, negate: false },
+          yes: { kind: "promisevalue", value: inner2 === "void" ? { kind: "void" } : { kind: "undefined", type: inner2, annotated: true } },
+          no: set
+        } };
+      }
+    }
     if (inner2 === "void") {
       if (value.ir?.kind !== "void" && !(value.type === "undefined" && !value.null) && value.type !== "unit") {
         fail3(node, `expected ${target}, got ${value.type}`);
@@ -32497,7 +32534,7 @@ function createPromiseLowering(ctx) {
     if (settled.length) return [...settled, { kind: "return", value: ctx.coerce(ctx.returned(ctx.expression(body, scope), body), result, body) }];
     const adopted = returnedThenable(body, scope, result);
     if (adopted) return [{ kind: "return", value: adopted }];
-    if (promisedOf(result) === "void" && !isPromiseType(ctx.typeAt(body))) {
+    if (promisedOf(result) === "void" && !isPromiseType(ctx.typeAt(body)) && !eitherPromise(ctx.typeAt(body))) {
       return [...ctx.updateIr(body, scope), { kind: "return", value: { kind: "promisevalue", value: { kind: "void" } } }];
     }
     return [{ kind: "return", value: ctx.coerce(ctx.returned(ctx.expression(body, scope), body), result, body) }];
@@ -33860,13 +33897,14 @@ function createPromiseLowering(ctx) {
         const name = ctx.receiverName();
         const input = { kind: "variable", name };
         const awaited = { kind: "await", value: { kind: "unwrap", value: input }, fresh: false };
-        const type = held === "void" ? "void" : ctx.optionalOf(held);
-        const empty = held === "void" ? { kind: "await", value: { kind: "void" }, fresh: true } : { kind: "await", value: { kind: "undefined", type }, fresh: true };
+        const missing2 = (ctx.definedOf(held) || ctx.nullishOf(held)) && ctx.valueType(ctx.typeAt(node)) === held;
+        const type = held === "void" ? "void" : missing2 ? held : ctx.optionalOf(held);
+        const empty = held === "void" ? { kind: "await", value: { kind: "void" }, fresh: true } : { kind: "await", value: { kind: "undefined", type, annotated: missing2 }, fresh: true };
         return { type, ir: { kind: "bind", name, value: value.ir, then: {
           kind: "conditional",
           test: { kind: "isundefined", value: input, negate: false },
           yes: empty,
-          no: held === "void" ? awaited : { kind: "some", value: awaited }
+          no: held === "void" || missing2 ? awaited : { kind: "some", value: awaited }
         } } };
       }
       const inner2 = promisedOf(value.type);
@@ -33922,7 +33960,7 @@ function createPromiseLowering(ctx) {
       }
     }
     if (typescript_default.isPropertyAccessExpression(callee) && isPromiseGlobal(callee.expression)) return promiseStatic(node, locals);
-    if (typescript_default.isPropertyAccessExpression(callee) && ["then", "catch", "finally"].includes(callee.name.text) && !callee.questionDotToken) {
+    if (typescript_default.isPropertyAccessExpression(callee) && ["then", "catch", "finally"].includes(callee.name.text) && !ctx.optionalLink(callee)) {
       const receiver = ctx.typeAt(callee.expression);
       if (isPromiseType(receiver) || callee.name.text === "then" && ctx.promiseOnly?.(receiver)) return promiseMethod(node, locals);
       if (callee.name.text === "then" && isThenable(receiver) && !ctx.thenBinding(callee.expression)) {
@@ -40613,10 +40651,31 @@ function callerArguments(program, sources) {
   }
   const packageDeclares = (decl) => Boolean(decl?.getSourceFile().isDeclarationFile) && !program.isSourceFileDefaultLibrary(decl.getSourceFile());
   const builtinDeclares = (decl) => Boolean(decl) && program.isSourceFileDefaultLibrary(decl.getSourceFile()) && !/^lib\.(?:dom|webworker)/u.test(decl.getSourceFile().fileName.split(/[\\/]/u).pop());
+  function keyOfOwn(object, name) {
+    const type = checker.getTypeAtLocation(object);
+    if (!(type.flags & F6.Object) || type.getConstructSignatures().length) return false;
+    const symbol = checker.getPropertyOfType(type, name);
+    return Boolean(symbol) && (ownMember(symbol, true) || !symbol.declarations?.length && !checker.getIndexInfosOfType(type).length);
+  }
+  function keysAt(node) {
+    if (typescript_default.isElementAccessExpression(node)) return [node.argumentExpression];
+    if (typescript_default.isComputedPropertyName(node)) return [node.expression];
+    if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind === K37.InKeyword) return [node.left];
+    if (!typescript_default.isCallExpression(node)) return [];
+    const callee = strip2(node.expression);
+    const asks = typescript_default.isPropertyAccessExpression(callee) && (typescript_default.isIdentifier(callee.expression) && ["Object", "Reflect"].includes(callee.expression.text) || ["hasOwnProperty", "propertyIsEnumerable", "call", "apply"].includes(callee.name.text));
+    return asks || node.arguments.some((argument) => checker.getTypeAtLocation(argument).getConstructSignatures().length) ? node.arguments : [];
+  }
   function visit(node) {
     if ((typescript_default.isIdentifier(node) || typescript_default.isStringLiteralLike(node)) && !(typescript_default.isPropertyAccessExpression(node.parent) && node.parent.name === node && typescript_default.isCallExpression(node.parent.parent) && node.parent.parent.expression === node.parent) && !namesVariable(node)) {
       if (typescript_default.isIdentifier(node) && !namesOwnMember(node) && !neverCalls(node)) calls.valueNames.add(node.text);
-      if (!namesOwnMember(node, true)) calls.memberNames.add(node.text);
+      if (typescript_default.isIdentifier(node) && !namesOwnMember(node, true)) calls.memberNames.add(node.text);
+    }
+    for (const key of keysAt(node)) {
+      const type = checker.getTypeAtLocation(key);
+      for (const part of type.isUnion() ? type.types : [type]) {
+        if (part.isStringLiteral() && !(typescript_default.isElementAccessExpression(node) && keyOfOwn(node.expression, part.value))) calls.memberNames.add(part.value);
+      }
     }
     if (typescript_default.isElementAccessExpression(node) && !(typescript_default.isStringLiteralLike(node.argumentExpression) && neverCalls(node.argumentExpression))) {
       const key = checker.getTypeAtLocation(node.argumentExpression);
@@ -48860,13 +48919,16 @@ function lowerPackages(input, projectRoot, names2, sources = [input], {
       if (!pkg.types || resolve11(decl.getSourceFile().fileName) !== resolve11(pkg.types)) continue;
       const source = node.getSourceFile();
       const optional = typescript_default.isOptionalChain(node);
-      if (optional && typescript_default.isOptionalChain(node.parent) && node.parent.expression === node) continue;
+      const goesOn = optional && typescript_default.isOptionalChain(node.parent) && node.parent.expression === node;
+      const dot = goesOn && typescript_default.isPropertyAccessExpression(node.parent) && !node.parent.questionDotToken && node.parent.getChildren(source).find((child) => child.kind === typescript_default.SyntaxKind.DotToken);
+      if (goesOn && !dot) continue;
       if (!edits.has(source)) edits.set(source, []);
       const start = node.getStart(source);
       edits.get(source).push(
         { start, end: start, text: (startsStatement(node) ? ";" : "") + "(" },
         { start: node.end, end: node.end, text: ` as ${SELECTED} ${text2}${optional ? " | undefined" : ""})` }
       );
+      if (dot) edits.get(source).push({ start: dot.getStart(source), end: dot.getStart(source), text: "?" });
     }
     for (const [arg, parameters] of selectedCallbacks(argumentsAt, pkg)) {
       const source = arg.getSourceFile();
@@ -50808,11 +50870,15 @@ function discoverModules(source, program, project, allowPackages, fail3, compile
       if (!(relative17 && isCompiledPackageFile(owner.getSourceFile())) && !compilePackages.includes(name)) {
         reject("compiled JavaScript packages are imported by their package name");
       }
-    } else if (name.startsWith("#")) {
-      packages.projectImport(specifier, target, reject);
+    } else if (name.startsWith("#") && packages.projectImport(specifier, target, reject, aliased(name))) {
     } else if (!(relative17 && packages.contains(specifier, target, reject)) && !packages.claim(specifier, target, reject, aliased(name))) {
       if (!relative17 && !aliased(name)) {
-        reject("bare dependency requires an explicit tsconfig paths alias, --allow-package or --compile-package");
+        try {
+          reject("bare dependency requires an explicit tsconfig paths alias, --allow-package or --compile-package");
+        } catch (error) {
+          error.unlinked = { file: resolve13(owner.getSourceFile().fileName), dynamic };
+          throw error;
+        }
       }
       if (!target || target.isDeclarationFile || !/\.(?:ts|mts|cts)$/u.test(target.fileName) || target.fileName.split(/[\\/]/u).includes("node_modules")) {
         reject("dependency must resolve to local TypeScript source");
@@ -57924,6 +57990,13 @@ function createWidener({ checker, types, isLibrary: isLibrary2, change, copy }) 
     if (typescript_default.isAsExpression(inner2)) return node(inner2.type, path);
     if (typescript_default.isArrayLiteralExpression(inner2) && path.length === 1 && path[0] === 0) {
       const contextual = checker.getContextualType(value);
+      const arm = outermost4(value);
+      const beside = typescript_default.isConditionalExpression(arm.parent) && arm.parent.condition !== arm || typescript_default.isBinaryExpression(arm.parent) && [K56.QuestionQuestionToken, K56.BarBarToken].includes(arm.parent.operatorToken.kind);
+      const place = beside && contextual && types.members(contextual).map(types.elementOf).find(Boolean);
+      const own = place && types.elementOf(checker.getTypeAtLocation(inner2));
+      if (own && !(own.flags & F8.Never) && !parts(own).some((part) => part.flags & F8.Undefined) && own !== place && inner2.elements.every(typescript_default.isObjectLiteralExpression) && parts(place).every((part) => part.flags & (F8.Object | F8.Void))) {
+        return insert(value, "(", ` as (${types.withGap(place, value)})[])`);
+      }
       return contextual && types.gapped(contextual) ? void 0 : copy(value);
     }
     if (!path.length) return insert(value, "((", `) as ${types.textAt(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(value)), path, value)})`);
@@ -58177,7 +58250,16 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
       const wanted2 = checker.getContextualType(node);
       return wanted2 && types.gapped(wanted2) && (typescript_default.isArrayLiteralExpression(node) || collected(node)) ? void 0 : stop(node, "an array that stores undefined among arrays that may have gaps");
     }
-    return replace(node, call(kindOf(element, node), "Widen", node, node.getText()));
+    let kind;
+    try {
+      kind = kindOf(element, node);
+    } catch (error) {
+      const place = error instanceof GapProblem && checker.getContextualType(node);
+      const given2 = place && types.members(place).map(types.elementOf).find(Boolean);
+      if (!given2 || !fresh2(node) && !collected(node) && !mapped(node)) throw error;
+      kind = kindOf(given2, node);
+    }
+    return replace(node, call(kind, "Widen", node, node.getText()));
   } });
   const { symbolOf: symbolOf4, libraryName } = widener;
   const typeAt2 = (node) => checker.getTypeAtLocation(node);
@@ -58440,15 +58522,24 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
     if (!fn.parameters.some((parameter) => parameter.type)) return;
     const contextual = checker.getContextualType(fn);
     const signature2 = contextual && checker.getSignaturesOfType(checker.getNonNullableType(contextual), typescript_default.SignatureKind.Call)[0];
-    signature2?.parameters.forEach((given, i) => {
+    signature2?.parameters.forEach((given2, i) => {
       const parameter = fn.parameters[i];
       if (!parameter?.type || parameter.dotDotDotToken) return;
-      const type = checker.getTypeOfSymbolAtLocation(given, fn);
+      const type = checker.getTypeOfSymbolAtLocation(given2, fn);
       for (const place of types.missing(type, checker.getTypeFromTypeNode(parameter.type))) {
         if (place.dynamic || place.optional) continue;
         if (place.base) widener.declaration(place.base, place.path);
         else widener.node(parameter.type, place.path);
       }
+    });
+  }
+  function given(type, parameters) {
+    if (!checker.isTupleType(type) || type.target.hasRestElement) return false;
+    return checker.getTypeArguments(type).every((have, i) => {
+      const parameter = parameters[i];
+      if (!parameter || parameter.dotDotDotToken) return false;
+      const wanted2 = parameter.type ? checker.getTypeFromTypeNode(parameter.type) : typeAt2(parameter);
+      return !types.missing(have, wanted2).length && !types.missing(wanted2, have).length;
     });
   }
   function passed(node) {
@@ -58475,6 +58566,7 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
           if (element) flow(value2, element, (path) => widener.declaration(parameter, [0, ...path]));
           return;
         }
+        if (spread2 && !rest2 && i === node.arguments.length - 1 && given(typeAt2(value2), target.parameters.slice(i))) return;
         if (spread2 && !rest2) {
           if (types.gapped(typeAt2(value2)) || types.holdsGaps(typeAt2(value2))) stop(argument, "spread arguments");
           return;
@@ -58545,6 +58637,11 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
   }
   const collected = (node) => typescript_default.isCallExpression(strip8(node)) && collects(strip8(node));
   const makes = (node) => typescript_default.isNewExpression(node) || typescript_default.isCallExpression(node) && typescript_default.isIdentifier(node.expression) && node.expression.text === "Array" && libraryName(node.expression);
+  const mapped = (node) => {
+    const callee = typescript_default.isCallExpression(strip8(node)) && strip8(strip8(node).expression);
+    const fn = callee && typescript_default.isPropertyAccessExpression(callee) && callee.name.text === "map" && types.members(typeAt2(callee.expression)).every(types.isArray) && inline2(strip8(node).arguments[0]);
+    return Boolean(fn) && !typescript_default.isBlock(fn.body) && typescript_default.isObjectLiteralExpression(strip8(fn.body));
+  };
   function fresh2(node) {
     node = strip8(node);
     if (typescript_default.isArrayLiteralExpression(node) || makes(node)) return true;
@@ -58631,8 +58728,8 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
   function defines(node) {
     const signature2 = checker.getResolvedSignature(node);
     if (!signature2?.declaration || outside(signature2.declaration.getSourceFile()) || signature2.declaration.name?.getText().startsWith("__tsr")) return;
-    const given = [...checker.getTypeArgumentsForResolvedSignature(signature2) ?? [], ...typescript_default.isNewExpression(node) && typeAt2(node).objectFlags & typescript_default.ObjectFlags.Reference ? checker.getTypeArguments(typeAt2(node)) : []];
-    if (given.some((type) => parts(type).some((part) => part.flags & (F9.Undefined | F9.Any | F9.Unknown)))) stop(node, "generic code with arrays that may have gaps, given a type that may be undefined");
+    const given2 = [...checker.getTypeArgumentsForResolvedSignature(signature2) ?? [], ...typescript_default.isNewExpression(node) && typeAt2(node).objectFlags & typescript_default.ObjectFlags.Reference ? checker.getTypeArguments(typeAt2(node)) : []];
+    if (given2.some((type) => parts(type).some((part) => part.flags & (F9.Undefined | F9.Any | F9.Unknown)))) stop(node, "generic code with arrays that may have gaps, given a type that may be undefined");
   }
   function unguarded(node) {
     for (let at = node.parent; at; at = at.parent) {
@@ -58897,8 +58994,20 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
     const callee = strip8(node.expression);
     const name = typescript_default.isPropertyAccessExpression(callee) ? callee.name.text : void 0;
     if (name === "flatMap" || name === "flat" || typescript_default.isIdentifier(callee) && callee.text === "structuredClone") return false;
-    if (["map", "filter"].includes(name) && solid(callee.expression)) return true;
+    if (["map", "filter"].includes(name) && solid(callee.expression) || name === "map" && fills(node, callee)) return true;
     return !name || typescript_default.isIdentifier(callee.expression) && libraryName(callee.expression) && !(callee.expression.text === "Object" && name === "freeze") || !KEEPING.has(name);
+  }
+  function fills(node, callee) {
+    const fn = inline2(node.arguments[0]);
+    if (!fn || readAtOnce(node) || !types.members(typeAt2(callee.expression)).every((part) => types.isArray(part) && !types.gapped(part))) return false;
+    let shrinks2 = false;
+    (function visit(at) {
+      if (typescript_default.isDeleteExpression(at) || typescript_default.isBinaryExpression(at) && typescript_default.isAssignmentOperator(at.operatorToken.kind) || typescript_default.isPrefixUnaryExpression(at) && [K57.PlusPlusToken, K57.MinusMinusToken].includes(at.operator) || typescript_default.isPostfixUnaryExpression(at)) {
+        shrinks2 ||= !typescript_default.isIdentifier(strip8(at.left ?? at.operand ?? at.expression));
+      }
+      typescript_default.forEachChild(at, visit);
+    })(fn.body);
+    return !shrinks2 && !runsCode(fn.body);
   }
   const marked = (site) => typescript_default.isCallExpression(site.parent) && typescript_default.isIdentifier(site.parent.expression) && /^__tsr(Mark|Sorted)/u.test(site.parent.expression.text);
   function stored(node, element) {
@@ -59131,8 +59240,8 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
         made2 = call(kind, "Concat", node, made2, kind.marks ? call(kind, "Mark", node, argument.getText()) : argument.getText());
         continue;
       }
-      const given = !arrays.length ? call(kind, "Widen", node, `[${argument.getText()}]`) : types.gapped(type) ? argument.getText() : call(kind, "Widen", node, argument.getText());
-      made2 = call(kind, "Concat", node, made2, given);
+      const given2 = !arrays.length ? call(kind, "Widen", node, `[${argument.getText()}]`) : types.gapped(type) ? argument.getText() : call(kind, "Widen", node, argument.getText());
+      made2 = call(kind, "Concat", node, made2, given2);
     }
     return replace(node, made2);
   }
@@ -59190,6 +59299,7 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
     if (mixed) return stop(node, `${name} of an array that stores undefined and may have gaps`);
     const kind = kindOf(element, array);
     const all = solid(array);
+    if (name === "map" && !all && marked(outermost4(node))) return stop(node, "map to values that may be undefined");
     if (!all) kind.tells = true;
     if (!callback) return stop(node, name);
     if (reduces && node.arguments.length >= 2 && fn && (all || !kind.marks) && !node.typeArguments && fn.parameters.length && !fn.parameters[0].type) {
@@ -64959,7 +65069,7 @@ function typeOnlySurfaces(program, host, entry, errorsOf, any = false) {
   }
   const erasable = [...reached].filter((file) => !runs.has(file));
   if (!erasable.length) return same;
-  if (!any && erasable.reduce((size, file) => size + file.text.length, 0) < WORTHWHILE) return { ...same, skipped: true };
+  if (!any && erasable.reduce((size, file) => size + file.text.length, 0) < WORTHWHILE) return { ...same, skipped: new Set(erasable.map((file) => resolve17(file.fileName))) };
   const surfaces = /* @__PURE__ */ new Map();
   for (const file of erasable) {
     let text2;
@@ -77158,7 +77268,7 @@ function analyzeFile(input, project, options = {}) {
   try {
     return analyzeProgram(input, project, options, types);
   } catch (error) {
-    if (!types.possible) throw error;
+    if (!types.possible || error?.unlinked?.dynamic && !types.skipped?.has(error.unlinked.file)) throw error;
     if (process.env.TS_TO_RUST_TRACE_GAPS) console.error("refused with its types: " + error.message);
     return analyzeProgram(input, project, { ...options, onChecked: void 0 }, { apart: true });
   }
@@ -77252,8 +77362,8 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
     }
     if (!changed) break;
     const edits = new Map(lowered.edits);
-    for (const [file, asserted2] of promised) {
-      const { edits: assertions, classes } = assertionEdits(file, asserted2);
+    for (const [file, asserted] of promised) {
+      const { edits: assertions, classes } = assertionEdits(file, asserted);
       edits.set(file, [...edits.get(file) ?? [], ...dom ? importEdit(classes, dom.named.get(file)) : [], ...assertions]);
     }
     for (const [file, ends] of collections) edits.set(file, [...edits.get(file) ?? [], ...collectionEdits(ends)]);
@@ -77268,19 +77378,23 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
     const note = (diagnostic) => dom && diagnostic.file && lowered.consumers.has(resolve19(diagnostic.file.fileName)) ? ` (lib.dom's node types name the ${XMLDOM} classes compiled from source, whose members the program must use as they are typed)` : "";
     throw new Error(diagnostics.map((diagnostic) => formatDiagnostic2(diagnostic) + note(diagnostic)).join("\n"));
   }
+  written3 = void 0;
+  const follow = ({ program: next, host: nextHost, ...rest }) => {
+    const changed = next !== program;
+    if (changed) {
+      program = next;
+      host = nextHost;
+      source = program.getSourceFile(input);
+    }
+    return { ...rest, changed };
+  };
+  const rewrite2 = (next) => void (next && follow({ program: next, host }));
   if (!units2) {
-    const surfaces = typeOnlySurfaces(program, host, source, errorsOf, types.apart);
-    if (surfaces.program !== program) {
-      ({ program, host } = surfaces);
-      source = program.getSourceFile(input);
-    }
+    const surfaces = follow(typeOnlySurfaces(program, host, source, errorsOf, types.apart));
     const given = [...allowPackages, ...compilePackages, ...interopPackages];
+    types.skipped = surfaces.skipped;
     types.possible = Boolean(surfaces.skipped) || namesPackageTypes(program, source, given);
-    const shaped = types.apart ? rewritePackageTypes(program, source, host, errorsOf, given, surfaces.erased, fail2) : void 0;
-    if (shaped) {
-      program = shaped;
-      source = program.getSourceFile(input);
-    }
+    rewrite2(types.apart ? rewritePackageTypes(program, source, host, errorsOf, given, surfaces.erased, fail2) : void 0);
   }
   if (isolatedExports) {
     ({ program, host } = isolateExports(program, source, host, fail2));
@@ -77288,158 +77402,44 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
     const errors = errorsOf(program);
     if (errors.length) throw new Error(errors.map(formatDiagnostic2).join("\n"));
   }
-  const linked = linkConstantImports(program, host, fail2);
-  if (linked.program !== program) {
-    ({ program, host } = linked);
-    source = program.getSourceFile(input);
+  if (follow(linkConstantImports(program, host, fail2)).changed) {
     const errors = errorsOf(program);
     if (errors.length) throw new Error(errors.map(formatDiagnostic2).join("\n"));
   }
-  const aliased = rewriteProcessAliases(program, source, host, errorsOf);
-  if (aliased) {
-    program = aliased;
-    source = program.getSourceFile(input);
-  }
-  const globals = target === "browser" ? void 0 : rewriteGlobalCasts(program, source, host, errorsOf);
-  if (globals) {
-    program = globals;
-    source = program.getSourceFile(input);
-  }
-  const timed = rewriteTimerObjects(program, source, host, errorsOf);
-  if (timed) {
-    program = timed;
-    source = program.getSourceFile(input);
-  }
-  const shown = rewriteHostCopies(program, source, host, errorsOf, fail2);
-  if (shown) {
-    program = shown;
-    source = program.getSourceFile(input);
-  }
+  rewrite2(rewriteProcessAliases(program, source, host, errorsOf));
+  rewrite2(target === "browser" ? void 0 : rewriteGlobalCasts(program, source, host, errorsOf));
+  rewrite2(rewriteTimerObjects(program, source, host, errorsOf));
+  rewrite2(rewriteHostCopies(program, source, host, errorsOf, fail2));
   const classNames = /* @__PURE__ */ new Map();
-  const unwrapped3 = rewriteNamespaces(program, source, host, errorsOf, fail2, classNames);
-  if (unwrapped3) {
-    program = unwrapped3;
-    source = program.getSourceFile(input);
-  }
-  const asserted = rewriteAssertedForms(program, source, host, errorsOf);
-  if (asserted) {
-    program = asserted;
-    source = program.getSourceFile(input);
-  }
-  const literals2 = rewriteLiteralClasses(program, source, host, errorsOf);
-  if (literals2) {
-    program = literals2;
-    source = program.getSourceFile(input);
-  }
-  const unified = rewriteInterfaceClasses(program, source, host, errorsOf);
-  if (unified) {
-    program = unified;
-    source = program.getSourceFile(input);
-  }
-  const rewritten2 = rewriteClasses(program, source, host, fail2, void 0, void 0, classNames);
-  if (rewritten2) {
-    program = rewritten2;
-    source = program.getSourceFile(input);
+  rewrite2(rewriteNamespaces(program, source, host, errorsOf, fail2, classNames));
+  rewrite2(rewriteAssertedForms(program, source, host, errorsOf));
+  rewrite2(rewriteLiteralClasses(program, source, host, errorsOf));
+  rewrite2(rewriteInterfaceClasses(program, source, host, errorsOf));
+  if (follow({ program: rewriteClasses(program, source, host, fail2, void 0, void 0, classNames) ?? program, host }).changed) {
     const errors = errorsOf(program);
     if (errors.length) {
       throw new Error(errors.map((error) => formatDiagnostic2(error) + " (in the class as the compiler rewrote it for its decorators or mixins)").join("\n"));
     }
   }
-  const implemented = rewriteInterfaceClasses(program, source, host, errorsOf);
-  if (implemented) {
-    program = implemented;
-    source = program.getSourceFile(input);
-  }
-  const computed = rewriteComputedMembers(program, source, host, errorsOf);
-  if (computed) {
-    program = computed;
-    source = program.getSourceFile(input);
-  }
-  const statics = rewriteStaticThis(program, source, host, errorsOf);
-  if (statics) {
-    program = statics;
-    source = program.getSourceFile(input);
-  }
-  const bound = rewriteBindings(program, source, host, errorsOf, fail2);
-  if (bound) {
-    program = bound;
-    source = program.getSourceFile(input);
-  }
-  const tupleForms = rewriteTupleForms(program, source, host, errorsOf);
-  if (tupleForms) {
-    program = tupleForms;
-    source = program.getSourceFile(input);
-  }
-  const unasserted = rewriteRedundantAssertions(program, source, host, errorsOf);
-  if (unasserted) {
-    program = unasserted;
-    source = program.getSourceFile(input);
-  }
-  const applied = rewriteMethodApplications(program, source, host, errorsOf);
-  if (applied) {
-    program = applied;
-    source = program.getSourceFile(input);
-  }
-  const held = rewriteGenericHolders(program, source, host, errorsOf, classNames);
-  if (held) {
-    program = held;
-    source = program.getSourceFile(input);
-  }
-  const unaliased = rewriteGenericAliases(program, source, host, errorsOf);
-  if (unaliased) {
-    program = unaliased;
-    source = program.getSourceFile(input);
-  }
-  const monomorphic = rewriteGenericMembers(program, source, host, errorsOf);
-  if (monomorphic) {
-    program = monomorphic;
-    source = program.getSourceFile(input);
-  }
-  const everyday = rewriteEverydayForms(program, source, host, errorsOf);
-  if (everyday) {
-    program = everyday;
-    source = program.getSourceFile(input);
-  }
-  const unpacked = rewriteDestructuring(program, source, host, errorsOf);
-  if (unpacked) {
-    program = unpacked;
-    source = program.getSourceFile(input);
-  }
-  const receivers = rewriteObjectMethods(program, source, host, errorsOf);
-  if (receivers) {
-    program = receivers;
-    source = program.getSourceFile(input);
-  }
-  const intlOptions = rewriteIntlOptions(program, source, host, errorsOf);
-  if (intlOptions) {
-    program = intlOptions;
-    source = program.getSourceFile(input);
-  }
-  const copies = rewriteDefinedCopies(program, source, host, errorsOf);
-  if (copies) {
-    program = copies;
-    source = program.getSourceFile(input);
-  }
-  const trees = rewriteTreeCopies(program, source, host, errorsOf);
-  if (trees) {
-    program = trees;
-    source = program.getSourceFile(input);
-  }
-  const casts = rewriteCastElements(program, source, host, errorsOf);
-  if (casts) {
-    program = casts;
-    source = program.getSourceFile(input);
-  }
-  const consoles = rewriteConsoleAliases(program, source, host, errorsOf);
-  if (consoles) {
-    program = consoles;
-    source = program.getSourceFile(input);
-  }
-  const methods = rewriteMethodValues(program, source, host, errorsOf, fail2, classNames);
-  if (methods) {
-    program = methods;
-    source = program.getSourceFile(input);
-  }
+  rewrite2(rewriteInterfaceClasses(program, source, host, errorsOf));
+  rewrite2(rewriteComputedMembers(program, source, host, errorsOf));
+  rewrite2(rewriteStaticThis(program, source, host, errorsOf));
+  rewrite2(rewriteBindings(program, source, host, errorsOf, fail2));
+  rewrite2(rewriteTupleForms(program, source, host, errorsOf));
+  rewrite2(rewriteRedundantAssertions(program, source, host, errorsOf));
+  rewrite2(rewriteMethodApplications(program, source, host, errorsOf));
+  rewrite2(rewriteGenericHolders(program, source, host, errorsOf, classNames));
+  rewrite2(rewriteGenericAliases(program, source, host, errorsOf));
+  rewrite2(rewriteGenericMembers(program, source, host, errorsOf));
+  rewrite2(rewriteEverydayForms(program, source, host, errorsOf));
+  rewrite2(rewriteDestructuring(program, source, host, errorsOf));
+  rewrite2(rewriteObjectMethods(program, source, host, errorsOf));
+  rewrite2(rewriteIntlOptions(program, source, host, errorsOf));
+  rewrite2(rewriteDefinedCopies(program, source, host, errorsOf));
+  rewrite2(rewriteTreeCopies(program, source, host, errorsOf));
+  rewrite2(rewriteCastElements(program, source, host, errorsOf));
+  rewrite2(rewriteConsoleAliases(program, source, host, errorsOf));
+  rewrite2(rewriteMethodValues(program, source, host, errorsOf, fail2, classNames));
   let unproven = false;
   let claims = false, stops = false;
   let narrowed = false;
@@ -77495,6 +77495,7 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
       return stops && holdAll(source2, program2) || lowered2;
     } catch (error) {
       if (process.env.TS_TO_RUST_TRACE_GAPS) console.error("refused: " + error.message);
+      if (error?.unlinked) throw error;
       const guarded = liftsIndexRefusal(error) && rewriteIndexWrites(program2, source2, host, errorsOf);
       if (guarded) {
         try {
@@ -77547,6 +77548,7 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
       program = reached;
       source = program.getSourceFile(input);
     }
+    if (error?.unlinked) throw error;
     const early = rewriteEarlyFunctions(program, source, host, errorsOf);
     const placed = early ?? program;
     const awaited = rewriteDirectResults(placed, placed.getSourceFile(input), host, errorsOf) ?? placed;
@@ -78686,6 +78688,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     assignedParameter,
     nullishOf,
     unionOf,
+    // (`p?.then(f)`: the chain has tested `p` where this no longer holds.)
+    optionalLink: (node) => q(node),
     sourceFiles: () => [...modules.keys()],
     isCollection: (type) => isCollection(type),
     isErrorOptions: (type) => isErrorOptions(type),
@@ -93809,6 +93813,11 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const owned2 = ownedType(defined);
     return !owned2 || !isCollection(definedOf(owned2) ?? owned2) || recordOf(owned2) !== void 0;
   }
+  function fieldProblem(node, type) {
+    const held2 = checker.getNonNullableType(type);
+    if (WEAK_TYPES.has(held2.symbol?.name) && held2.symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()))) weakProblem(node, held2);
+    fail2(node, "unsupported field type: " + unsupportedType(type));
+  }
   function weakProblem(node, type) {
     const name = type.symbol?.name ?? type.aliasSymbol?.name;
     const [first, second] = checker.getTypeArguments(type);
@@ -105631,7 +105640,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         }
         type ??= ownedType(declared4);
         if (type && member.questionToken && !definedOf(type) && !nullishOf(type)) type = optionalOf2(type);
-        if (!type) fail2(member, "unsupported field type: " + unsupportedType(declared4));
+        if (!type) fieldProblem(member, declared4);
         type = toFunc(type);
         if (!type || hasFn(type)) fail2(member, "a function-valued field needs an owned signature");
         if (type === "bytes" || type === "dataview") fail2(member, "fields holding a Uint8Array or DataView are unsupported");
@@ -105739,7 +105748,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       const property2 = symbols2.find((symbol) => symbol.flags & typescript_default.SymbolFlags.Property) ?? symbols2[1];
       let type = property2 && ownedType(checker.getTypeOfSymbol(property2));
       if (type && param.questionToken && !definedOf(type) && !nullishOf(type)) type = optionalOf2(type);
-      if (!type) fail2(param, "unsupported field type: " + unsupportedType(checker.getTypeAtLocation(param)));
+      if (!type) fieldProblem(param, checker.getTypeAtLocation(param));
       type = toFunc(type);
       if (!type || hasFn(type)) fail2(param, "a function-valued field needs an owned signature");
       if (type === "bytes" || type === "dataview") fail2(param, "fields holding a Uint8Array or DataView are unsupported");
@@ -105873,7 +105882,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         const declaredType2 = typescript_default.isPropertyDeclaration(decl) && ownedType(checker.getTypeAtLocation(decl));
         const signature2 = !typescript_default.isPropertyDeclaration(decl) ? signatureOf(decl) : which === "get" ? { params: [], defaults: [], optional: [], rest: false, result: declaredType2 } : { params: [declaredType2], defaults: [false], optional: [false], rest: false, result: "void" };
         if (!signature2.result || ["bytes", "dataview"].includes(signature2.result) || hasFn(signature2.result)) {
-          fail2(decl, "unsupported field type: " + unsupportedType(checker.getTypeAtLocation(decl)));
+          fieldProblem(decl, checker.getTypeAtLocation(decl));
         }
         member[which + "Binding"] = {
           name: memberFnName(joinName(`${prefix}${member.static ? "_static" : ""}_${which}`, snake(member.key))),
