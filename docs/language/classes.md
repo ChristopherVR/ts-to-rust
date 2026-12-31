@@ -378,6 +378,7 @@ Each class given for a constructor type is an object of a generated class standi
 - A generic class in a module-level object (`const registry = { Box }`) is constructed through its property as by its name: `new registry.Box(4)` is a `Box<number>`, and `x instanceof registry.Box` and `registry.Box.name` work. The program may use the object only to read its properties, unless `Object.freeze` made it.
 - A generic class can be given for a constructor type naming its type arguments (`Box` for `new (label: string) => Box<number>`): the value constructs `Box<number>`.
 - `new (...args: any[]) => T` takes the arguments the `new` expressions on such values pass. They must all pass the same types, and each class given must accept them.
+- A constructor type's parameters can be object types written in it (`new (room: string, options: { password?: string }) => Link`). Function types there fail at conversion.
 - A constructor type with several construct signatures (`{ new (): Shape; new (size: number): Shape }`) constructs through the one TypeScript chose for each `new`.
 - The classes may be declared in other modules than the functions taking them, also in modules that import each other: the generated classes are declared next to the classes, and the generic classes they extend in the module whose body runs first as the modules load.
 

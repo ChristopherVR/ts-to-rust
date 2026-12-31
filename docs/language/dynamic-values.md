@@ -76,6 +76,8 @@ Plain object and array literals can also hold these records as children. Local `
 
 Keep writes compatible with subsequent typed reads. Use plain literals without spreads for nested containers and for records that need shared storage for named field writes. Converting a record parameter or collection-valued symbol entries remains unsupported.
 
+A symbol can itself be held in an `unknown` or `any` value, compared with `===` and converted with `String(value)` or `value.toString()`. As in JavaScript, a template, a concatenation, `join` and `Number(value)` throw a `TypeError` for it, and `JSON.stringify` leaves it out.
+
 On plain objects and dynamic arrays, symbol reads, assignment, deletion, `in`, `Object.hasOwn`, `hasOwnProperty` and `Object.getOwnPropertySymbols` use symbol identity. Deleting a key and then assigning it again puts it last. String enumeration and JSON skip symbol entries. Inherited symbol protocols are unsupported.
 
 Array aliases share named and symbol properties. Keys such as `"01"`, `-1`, `1.5` and `"4294967295"` leave the length unchanged, as do `Symbol('0')` and `Symbol.for('length')`. Shortening an array preserves these properties. `Object.keys`, `Object.values`, `Object.entries` and object spread visit the indexed elements first and the named properties in insertion order. Object spread also copies symbols. Array JSON output and element copies such as `slice` ignore named and symbol properties. Direct array method calls assume the method has not been replaced.
