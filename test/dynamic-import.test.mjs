@@ -1134,6 +1134,27 @@ export const TEXT = [...FIRST].length + ':' + sum() + ':' + new Uint8Array(POWER
   'second.ts': "import { KINDS } from './kinds.js';\nexport const SECOND = [...KINDS.values()].map(value => value + '!').join('');\n",
 }, ['run'], ['run: a,b,p,true,false5:7:1-2-43/x!y!']));
 
+// (Making the Map calls `by`, but none of the functions it returns: `sum` runs after the load.)
+const METHODS = `import { sum } from './sum.js';
+type Check = (values: readonly number[]) => string;
+const by = (name: string) => (key: string): Check | undefined => key ? values => name + key + sum(values) : undefined;
+export const METHODS: ReadonlyMap<string, (key: string) => Check | undefined> = new Map([['a', by('A')], ['b', by('B')]]);
+`;
+const SUM = `const W = new Uint32Array(4);
+export function sum(values: readonly number[]): number { W.fill(0); values.forEach((value, at) => { W[at] = value; }); return W[0]! + W[1]! * 10; }
+`;
+const CHECKS = `
+export const started = Date.now();
+export async function run(): Promise<string> {
+  const { sum } = await import('./sum.js');
+  const { METHODS, FIRST } = await import('./methods.js');
+  return sum([1, 2]) + '/' + METHODS.get('b')!('xy')!([3, 4]) + FIRST;
+}
+`;
+test('a function that the code an import() loads only makes may use state of another module', t => traces(t, CHECKS, {
+  'sum.ts': SUM, 'methods.ts': METHODS + "export const FIRST = [...METHODS.keys()].join('');\n",
+}, ['run'], ['run: 21/Bxy43ab']));
+
 const LAZY = 'export const started = Date.now();\nexport async function f(): Promise<number> { return (await import(\'./lazy.js\')).N; }\n';
 test('code of a module only import() loads that something outside it can see fails at conversion', t => rejects(t, [
   ['output', LAZY, /does something the outside can see/u, { 'lazy.ts': "console.log('loaded');\nexport const N = [1].length;" }],
@@ -1156,6 +1177,8 @@ test('code of a module only import() loads that something outside it can see fai
   ['objects that change in a list', "import type {} from './lazy.js';\n" + LAZY + "export async function g(): Promise<void> { (await import('./other.js')).change(); }\n", /uses list of a module something else loads/u,
     { 'data.ts': "export const list = [{ n: 1 }];", 'other.ts': "import { list } from './data.js';\nexport function change(): void { for (const item of list) item.n++; }",
       'lazy.ts': "import { list } from './data.js';\nexport const N = [list[0]!.n].length;" }],
+  ['state a made function uses, called as the module loads', CHECKS, /uses W of a module something else loads/u,
+    { 'sum.ts': SUM, 'methods.ts': METHODS + "export const FIRST = METHODS.get('a')!('k')!([5, 6]);\n" }],
   ['an error', LAZY, /could not be shown to run without an error \(no\)/u,
     { 'lazy.ts': "function check(n: number): number { if (n > 1) throw new Error('no'); return n; }\nconst seen: number[] = [];\nseen.push(check(2));\nexport const N = seen.length;" }],
 ]));

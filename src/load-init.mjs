@@ -92,8 +92,9 @@ export function loadCode(module) {
  * evaluation may still follow, `{ node, scheduling: true }`. `effects`: src/load-effects.mjs.
  * `all`: every module that code may run (`modules`: those whose own code to follow).
  * `errors: false`: an Error a module binding holds is no such effect (`init()` makes it).
+ * `made` (src/made-functions.mjs), if given: a function the code only makes does nothing yet.
  */
-export function findLoadEffect({ modules, all = modules, checker, effects, canonical, errors = true, only = modules.keys() }) {
+export function findLoadEffect({ modules, all = modules, checker, effects, canonical, made, errors = true, only = modules.keys() }) {
   const isGlobal = identifier => {
     let symbol = checker.getSymbolAtLocation(identifier);
     if (ts.isShorthandPropertyAssignment(identifier.parent) && identifier.parent.name === identifier) {
@@ -135,9 +136,9 @@ export function findLoadEffect({ modules, all = modules, checker, effects, canon
     else if (ambientCall(node, isGlobal) || ts.isThrowStatement(node) && ts.isSourceFile(node.parent)) found = node;
   };
   const seen = new Set();
-  for (const module of only) {
-    for (const code of loadCode(module)) {
-      const { asynchronous } = effects.reach(code, visit, undefined, seen);
+  for (let next = [...only].flatMap(loadCode); next.length; next = made?.called() ?? []) {
+    for (const code of next) {
+      const { asynchronous } = effects.reach(code, visit, made, seen);
       scheduled ??= asynchronous;
       if (found) return { node: found, scheduling: false };
     }
@@ -490,7 +491,8 @@ export function closedImports({ targets, staticModules, checker, canonical, isLi
     // (Load code reaches the objects of the modules it imports alone.)
     const modules = new Map(list.map((module, index) => [module, index]));
     const effects = createLoadEffects({ checker, modules, canonical });
-    const effect = findLoadEffect({ modules: new Map(running.map(module => [module, 0])), all: modules, checker, canonical, effects, errors: false });
+    const effect = findLoadEffect({ modules: new Map(running.map(module => [module, 0])), all: modules, checker, canonical, effects,
+      made: madeFunctions({ checker, modules, canonical }), errors: false });
     if (effect) refuse(effect.node, 'does something the outside can see (a host API, the clock, a random number, an error or asynchronous work)');
     for (const module of running) {
       const other = owner => owner !== module && modules.has(owner) && !sameLoad(owner, module);
@@ -505,9 +507,14 @@ export function closedImports({ targets, staticModules, checker, canonical, isLi
           refuse(node, `uses ${element.name.getText()} of a module something else loads`);
         }
       };
-      for (const code of loadCode(module)) {
-        effects.reach(code, taken, undefined, seen);
-        for (const [declaration] of effects.reach(code).references) {
+      // (`new Map([['sha1', verifier('sha1')]])`: a function the code only makes uses nothing yet.)
+      const made = madeFunctions({ checker, modules, canonical });
+      const runs = [];
+      for (let next = loadCode(module); next.length; next = made.called()) {
+        for (const code of next) runs.push([code, effects.reach(code, taken, made, seen).references]);
+      }
+      for (const [code, references] of runs) {
+        for (const [declaration] of references) {
           const owner = declaration.getSourceFile();
           // (The locals of a function are new each time it runs.)
           if (ts.isVariableDeclaration(declaration) && !ts.isSourceFile(declaration.parent.parent.parent)) continue;

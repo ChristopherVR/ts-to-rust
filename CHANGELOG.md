@@ -13,13 +13,14 @@ release workflow uses it as the GitHub release notes.
 - A program that needs a package it has no code of (`bare dependency requires ...`) is refused for it.
   A large one was written in every other way first, which could end the converter out of memory.
 - In programs whose modules run in `init()`, a module that an `import()` loads may use constants of a
-  module another `import()` loads too, where nothing in the program changes them.
+  module another `import()` loads too, where nothing in the program changes them. Functions it only makes
+  as it loads (`new Map([['sha1', verifier('sha1')]])`) may use anything of such a module.
 - Modules that only `import()` loads can use the forms the compiler rewrites first, such as classes
   extending `Map`; until now those worked only in statically imported modules.
 - A module can be loaded by its own `import()` and by that of a module importing it: which one runs
   first decides when each settles, as in Node.js 24.
 - JavaScript packages: a string of the program that happens to be the name of a package's method
-  (`'on'`, `'end'`) no longer counts as a call of it, and loops and callbacks can take the objects of a
+  (`'on'`, `'end'`) no longer counts as a call of it, nor one that is the name of a static as a read, and loops and callbacks can take the objects of a
   package apart (`for (const { name } of Object.values(zip.files))`).
 - JavaScript packages: a loop over listeners whose call takes the list away throws JavaScript's
   `TypeError`, which the package can catch, instead of stopping the program.
