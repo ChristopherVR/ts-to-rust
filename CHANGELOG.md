@@ -46,6 +46,13 @@ release workflow uses it as the GitHub release notes.
   checked. A file whose `import type` brought in 1,600 modules used to run out of memory.
 - Object rest (`const { a, ...rest } = item`) of an object whose fields change may hold functions and
   objects that do not change.
+- Fixed the last fallback of a chain being dropped when the values are `any`: `a ?? b ?? 'c'` gave
+  `undefined` where both `a` and `b` were missing.
+- `Map` and `Set` keys may be a union of one object type and strings, numbers or booleans.
+- Record literals take a computed key of several known names (`{ ...model, [key]: value }`), and
+  reads by such a key take any object and key expression.
+- `x ?? {}` in `Object.keys`, `Object.values` and `Object.entries`, and `shape ?? transform` where
+  one record type has all the fields of the other.
 - Fixed symbol properties lost when a record is passed as `object`, `unknown` or `any`:
   `Object.getOwnPropertySymbols(value)` gave none and `value[key]` gave `undefined`.
 - `import type` of an alias or interface compiles the classes it holds, as an import of the class does.

@@ -306,8 +306,8 @@ const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string, boolean or symbol keys.
 // Objects (`class<Root>`: class instances and the objects standing for classes) are keys by
 // identity.
-const mapOf = type => /^map<(f64|bool|text|symbol|module|date|error|union<[\w;]+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
-const setOf = type => /^set<(f64|bool|text|symbol|module|date|error|union<[\w;]+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
+const mapOf = type => /^map<(f64|bool|text|symbol|module|date|error|union<(?:[\w;]|(?:class|record)<[\w$]+>)+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
+const setOf = type => /^set<(f64|bool|text|symbol|module|date|error|union<(?:[\w;]|(?:class|record)<[\w$]+>)+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
 // A module namespace value (its module's number) compares by identity, as a key must.
 const collectionKeys = new Set(['f64', 'bool', 'text', 'symbol', 'module', 'date']);
 // A union of numbers, strings and booleans, or one of them or such a union that may be
@@ -317,6 +317,11 @@ const isValueKey = key => {
   const union = type => Boolean(unionOf(type)?.every(primitive));
   const defined = definedOf(key) ?? nullishOf(key);
   return union(key) || Boolean(defined) && (primitive(definedOf(defined) ?? defined) || union(definedOf(defined) ?? defined));
+};
+// A union of those primitives and one object, which is compared by identity (`Set<Part | string>`).
+const objectKeyOf = key => {
+  const objects = unionOf(key)?.filter(member => !['f64', 'bool', 'text'].includes(member));
+  return objects?.length === 1 && (recordOf(objects[0]) || /^class<[\w$]+>$/u.test(objects[0])) ? objects[0] : undefined;
 };
 const isCollectionKey = key => collectionKeys.has(key) || isValueKey(key) || /^class<[\w$]+>$/u.test(key ?? '') || Boolean(funcOf(key))
   || key === 'error';
@@ -3633,8 +3638,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // will be shared: see `buildRecord`.)
       const itself = recordOf(key) && [...pendingRecords.values()].some(pending => pending.name === recordOf(key));
       if (itself) identityRecords.add(recordOf(key));
-      if (!isCollectionKey(key) && !itself && !(recordOf(key) && sharedRecords.has(recordOf(key)))) {
-        identityRequests.want(key, keyType);
+      const member = objectKeyOf(key);
+      if (!isCollectionKey(key) && !itself && !(recordOf(key) && sharedRecords.has(recordOf(key)))
+          && !(member && (!recordOf(member) || sharedRecords.has(recordOf(member))))) {
+        identityRequests.want(member ?? key, member ? undefined : keyType);
         return undefined;
       }
       if (type.symbol.name.endsWith('Set')) return `set<${key}>`;
@@ -5195,6 +5202,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   // A `T | null | undefined` that is empty here, as the same of another type.
   function emptyAs(value, type, node) {
+    // (`n ? null : undefined`: each arm is the empty value it names.)
+    const { ir } = value;
+    if (ir.kind === 'conditional') return { ...ir, yes: emptyAs({ ...value, ir: ir.yes }, type, node), no: emptyAs({ ...value, ir: ir.no }, type, node) };
+    if (ir.kind === 'undefined') return coerce({ type: 'undefined', ir: null }, type, node);
+    if (ir.kind === 'some' && ir.value.kind === 'undefined') return coerce({ type: 'undefined', ir: null, null: true }, type, node);
     return { kind: 'conditional', test: { kind: 'nullish', op: 'isnull', value: value.ir },
       yes: coerce({ type: 'undefined', ir: null, null: true }, type, node), no: coerce({ type: 'undefined', ir: null }, type, node) };
   }
@@ -11580,7 +11592,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const fallbackArray = emptyFallback && unshared(definedOf(left.type) ?? nullishOf(left.type) ?? left.type);
       const right = emptyFallback && elementOf(fallbackArray)
         ? { type: fallbackArray, ir: { kind: 'arrayliteral', type: fallbackArray, items: [] } }
-        : expression(node.right, locals);
+        : emptyRecordFallback(node, rhs, left.type, locals) ?? expression(node.right, locals);
       let operator = node.operatorToken.kind;
       // `==` / `!=` where one side is a number, string or boolean and the other one of the same
       // kind or empty: no conversion applies, so it is `===` / `!==`.
@@ -11694,6 +11706,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
       }
       // A left side that can never be undefined or null is the result; the right never runs.
+      // (A dynamic value can.)
+      if (operator === K.QuestionQuestionToken && left.type === DYN) {
+        return { type: DYN, ir: { kind: 'dyn', op: 'coalesce', args: [left.ir, dynamic.box(right, node.right).ir] } };
+      }
       if (operator === K.QuestionQuestionToken && !definedOf(left.type) && !nullishOf(left.type) && left.type !== 'undefined') return left;
       // `x ?? null` / `x ?? undefined` keeps the optional value as it is.
       // (So is a pure right side that is always `undefined`, such as an option field no caller sets.)
@@ -11716,6 +11732,15 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         const mixed = right.type !== defined && right.type !== left.type && mixedLogical.lower(node, left, right, locals);
         if (mixed) return mixed;
+        // `shape ?? transform` where every shape is a transform: the wider type, if it is the result's.
+        const wider = definedOf(right.type) ?? right.type;
+        const result = checker.getNonNullableType(checker.getTypeAtLocation(node));
+        if (recordOf(wider) && recordOf(defined) && wider !== defined && !result.isUnion() && valueType(result) === wider && canWidenRecord(defined, wider)) {
+          const name = '__tsr_coalesce' + chainCount++;
+          const held = { kind: 'variable', name };
+          return { type: right.type, ir: { kind: 'bind', name, value: left.ir, then: { kind: 'conditional', test: { kind: 'isundefined', value: held, negate: false },
+            yes: right.ir, no: coerce({ type: defined, ir: { kind: 'unwrap', value: held } }, right.type, node.left) } } };
+        }
         let fallback = coerce(right, defined, node.right);
         if (elementOf(defined) && fallback?.kind === 'variable' && dataRoot(node.right)) {
           fallback = { kind: 'arrayconcat', type: defined, parts: [fallback] };
@@ -12629,7 +12654,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // The key type bounds the choice of fields, even when a call selects a symbol at runtime.
   function recordKeyRead(node, input, index, locals) {
     const symbol = index.type === 'symbol';
-    if (!symbol && (!isPure(node.expression) || !isPure(node.argumentExpression))) return undefined;
+    // (An object or a key that some call or lookup gives is held once, the object first.)
+    const once = symbol || !isPure(node.expression) || !isPure(node.argumentExpression);
     const names = fieldKeys(node);
     if (!names) return undefined;
     const fields = recordFields(input.type);
@@ -12640,9 +12666,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // A field of an object whose fields change is read under its lock (see `findSharedRecords`).
     const shared = sharedRecordOf(input.type) && sharedRecords.get(sharedRecordOf(input.type));
     if (shared && definedOf(input.type)) return undefined;
-    const name = symbol && '__tsr_lookup' + chainCount++;
-    const object = symbol ? { kind: 'variable', name } : input.ir;
-    const key = symbol ? { kind: 'variable', name: name + '_key' } : index.ir;
+    const name = once && '__tsr_lookup' + chainCount++;
+    const object = once ? { kind: 'variable', name } : input.ir;
+    const key = once ? { kind: 'variable', name: name + '_key' } : index.ir;
     const read = field => coerce(narrowRead({ type: field.type, ir: shared
       ? { kind: 'load', target: { kind: 'field', object, field: shared.members.get(field.name).ir } }
       : recordRead(field, object) }, node), type, node);
@@ -12659,7 +12685,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const test = { kind: 'binary', op: '===', left: key, right: recordKeyIr(field.name, locals) };
       ir = { kind: 'conditional', test, yes: read(field), no: ir };
     }
-    if (symbol) ir = { kind: 'bind', name, value: input.ir,
+    if (once) ir = { kind: 'bind', name, value: input.ir,
       then: { kind: 'bind', name: key.name, value: index.ir, then: ir } };
     return { type, ir };
   }
@@ -31156,6 +31182,30 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 
   // The member of a union of object types held as objects that the object literal `node` makes, as a
   // record: the one its own type fits.
+  // `slots ?? {}` where nothing else types the literal (`Object.values(slots ?? {})`): the record
+  // the left side holds, when every field of it may be missing.
+  function emptyRecordFallback(node, literal, left, locals) {
+    if (![K.BarBarToken, K.QuestionQuestionToken].includes(node.operatorToken.kind)
+        || !ts.isObjectLiteralExpression(literal) || literal.properties.length) return undefined;
+    const held = definedOf(left) ?? nullishOf(left);
+    const contextual = checker.getContextualType(literal);
+    if (held && dictOf(unshared(held)) && !dictOf(unshared(valueType(contextual ?? checker.getTypeAtLocation(literal))) ?? '')) {
+      const type = unshared(held);
+      return { type: held, ir: coerce({ type, ir: { kind: 'dictliteral', type, entries: [] } }, held, literal) };
+    }
+    if (!held || !recordOf(held) || tupleOf(held)) return undefined;
+    if (contextual && recordOf(unshared(valueType(contextual)) ?? '') || recordOf(valueType(checker.getTypeAtLocation(literal)) ?? '')) return undefined;
+    const declared = checker.getNonNullableType(checker.getTypeAtLocation(node.left));
+    if (!checker.getPropertiesOfType(declared).every(property => property.flags & ts.SymbolFlags.Optional)) return undefined;
+    const saved = forcedLiteral;
+    forcedLiteral = { node: literal, type: held };
+    try {
+      return expression(literal, locals);
+    } finally {
+      forcedLiteral = saved;
+    }
+  }
+
   function literalMember(node, contextual) {
     const parts = (contextual?.isUnion() ? contextual.types : contextual ? [contextual] : []).filter(part => unionPart(part)?.root.unionRoot);
     if (!parts.length) return undefined;

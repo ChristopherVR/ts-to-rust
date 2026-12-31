@@ -52,19 +52,49 @@ pub enum __TsrPrimitiveSlot {
 }
 ";
 
-fn union_key(name: &str, variants: &[(&str, &str)]) -> String {
-    let path = format!("self::__tsr_union::{name}");
+/// A union of primitives and one object: the object is a key by its own identity.
+const OBJECT_SLOT: &str = "
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub enum __TsrObjectSlot<O> {
+    Primitive(self::__TsrPrimitiveSlot),
+    Object(O),
+}
+";
+
+/// The key implementation of the union of `variants` and, with `object`, one object.
+fn union_key(name: &str, variants: &[(&str, &str)], object: bool) -> String {
+    let path = format!(
+        "self::__tsr_union::{name}{}",
+        if object { "OrObject" } else { "" }
+    );
     let slots: String = variants
         .iter()
         .map(|(variant, ty)| {
             let slot = match *ty {
-                "f64" => "Self::Slot::Number(if value.is_nan() { f64::NAN.to_bits() } else if *value == 0.0 { 0 } else { value.to_bits() })",
-                "bool" => "Self::Slot::Boolean(*value)",
-                _ => "Self::Slot::String(value.clone())",
+                "f64" => "Number(if value.is_nan() { f64::NAN.to_bits() } else if *value == 0.0 { 0 } else { value.to_bits() })",
+                "bool" => "Boolean(*value)",
+                _ => "String(value.clone())",
+            };
+            let slot = if object {
+                format!("self::__TsrObjectSlot::Primitive(self::__TsrPrimitiveSlot::{slot})")
+            } else {
+                format!("Self::Slot::{slot}")
             };
             format!("            {path}::{variant}(value) => {slot},\n")
         })
+        .chain(object.then(|| {
+            format!("            {path}::Object(value) => self::__TsrObjectSlot::Object(self::__tsr_map::Key::slot(value)),\n")
+        }))
         .collect();
+    let (generics, ty, slot) = if object {
+        (
+            "<O: self::__tsr_map::Key>",
+            format!("{path}<O>"),
+            "self::__TsrObjectSlot<O::Slot>",
+        )
+    } else {
+        ("", path.clone(), "self::__TsrPrimitiveSlot")
+    };
     let normalized = if variants.iter().any(|(_, ty)| *ty == "f64") {
         "        match self {\n            Self::Number(value) => Self::Number(if value == 0.0 { 0.0 } else { value }),\n            other => other,\n        }"
     } else {
@@ -72,9 +102,9 @@ fn union_key(name: &str, variants: &[(&str, &str)]) -> String {
     };
     format!(
         "
-impl self::__tsr_map::Key for {path} {{
+impl{generics} self::__tsr_map::Key for {ty} {{
     type Query = Self;
-    type Slot = self::__TsrPrimitiveSlot;
+    type Slot = {slot};
     fn slot(&self) -> Self::Slot {{
         match self {{
 {slots}        }}
@@ -106,6 +136,7 @@ pub(super) fn keyed_by(output: &str, key: &str) -> bool {
 /// The key implementations the program's `Map`s and `Set`s need.
 pub(super) fn value_keys(output: &str, errors: bool, error_root: Option<&str>) -> String {
     let mut code = String::new();
+    let mut objects = false;
     let optional = keyed_by(output, "::core::option::Option<");
     for (name, variants) in UNIONS {
         let path = format!("self::__tsr_union::{name}");
@@ -116,8 +147,25 @@ pub(super) fn value_keys(output: &str, errors: bool, error_root: Option<&str>) -
                 &format!("::core::option::Option<::core::option::Option<{path}"),
             );
         if used {
-            code.push_str(&union_key(name, variants));
+            code.push_str(&union_key(name, variants, false));
         }
+        if keyed_by(output, &format!("{path}OrObject<")) {
+            objects = true;
+            code.push_str(&union_key(name, variants, true));
+        }
+    }
+    // (A union of one primitive and the object.)
+    for variant in [("Number", "f64"), ("Boolean", "bool"), ("String", "text")] {
+        if keyed_by(
+            output,
+            &format!("self::__tsr_union::{}OrObject<", variant.0),
+        ) {
+            objects = true;
+            code.push_str(&union_key(variant.0, &[variant], true));
+        }
+    }
+    if objects {
+        code.insert_str(0, OBJECT_SLOT);
     }
     if !code.is_empty() {
         code.insert_str(0, SLOT);

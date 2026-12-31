@@ -942,10 +942,19 @@ export function createDynamic(ctx) {
   }
 
   // `left op right` where a side is dynamic.
+  // Whether `a ?? b`, `a || b`, `a && b` or `c ? a : b` gives a dynamic value of one of its operands.
+  const CHOICES = [K.QuestionQuestionToken, K.BarBarToken, K.AmpersandAmpersandToken];
+  function choosesDynamic(node, locals) {
+    const bare = ctx.stripParens(node);
+    const arms = ts.isBinaryExpression(bare) && CHOICES.includes(bare.operatorToken.kind) ? [bare.left, bare.right]
+      : ts.isConditionalExpression(bare) ? [bare.whenTrue, bare.whenFalse] : [];
+    return anyLike(ctx.typeAt(bare)) && arms.some(arm => dynamicIn(arm, locals) || choosesDynamic(arm, locals));
+  }
+
   function binary(node, locals) {
     const op = node.operatorToken.kind;
-    const leftDynamic = dynamicIn(node.left, locals);
-    const rightDynamic = dynamicIn(node.right, locals);
+    const leftDynamic = dynamicIn(node.left, locals) || choosesDynamic(node.left, locals);
+    const rightDynamic = dynamicIn(node.right, locals) || choosesDynamic(node.right, locals);
     if (op === K.InKeyword && rightDynamic) {
       const object = lower(node.right, locals);
       if (object.type !== DYN) return undefined;

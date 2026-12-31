@@ -1167,10 +1167,23 @@ impl Scalar {
     fn is_map_key(self) -> bool {
         matches!(self, Self::F64 | Self::Bool | Self::Text)
             || self.is_value_key()
+            || self.is_object_union_key()
             || matches!(
                 self.def(),
                 Def::Symbol | Def::Class(_) | Def::Date | Def::Func(..) | Def::Error
             )
+    }
+
+    /// A union of numbers, strings and booleans with one object, which is compared by identity.
+    fn is_object_union_key(self) -> bool {
+        let Def::Union(members) = self.def() else {
+            return false;
+        };
+        let objects: Vec<_> = members
+            .iter()
+            .filter(|member| !matches!(**member, Self::F64 | Self::Bool | Self::Text))
+            .collect();
+        matches!(objects.as_slice(), [object] if matches!(object.def(), Def::Class(_)))
     }
 
     /// A union of numbers, strings and booleans, or one of them or such a union that may be

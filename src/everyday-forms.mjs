@@ -15,6 +15,7 @@
 //   const [first, last] = [xs[0], xs.at(-1)];  const first = xs[0], last = xs.at(-1);
 //   Object.assign(o, { a: f(), b });       { const v = f(); o.a = v; o.b = b; }
 //   for (const k of ks) Object.assign(o, { [k]: p[k] });  for (const k of ks) if (k === 'a') o[k] = p[k]; else o[k] = p[k];
+//   m = { ...m, [k]: v };                 m = k === 'a' ? { ...m, a: v } : { ...m, b: v };
 //   constructor(now = Date.now) {}        constructor(now = () => Date.now()) {}
 //   const [a, b] = this.f as [T, T];      const a = this.f[0]!, b = this.f[1]!;
 //   const [a, b] = s.split('=') as [T, U];  const t = s.split('='), a: T = t[0]!, b: U = t[1]!;
@@ -47,7 +48,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, keyBranches, assignedLiterals, intlTests, intlShapes];
+const FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
 
 export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
@@ -639,6 +640,39 @@ const literalKeys = (key, checker, type = checker.getTypeAtLocation(key)) => {
   const parts = type.isUnion() ? type.types : [type];
   return parts.every(part => part.isStringLiteral()) ? parts.map(part => part.value) : undefined;
 };
+
+// `{ ...o, [key]: value }` where a record is expected and the key names one of several of its
+// properties: a literal per key. (The key is a constant, so reading it again has no effect.)
+function namedLiterals(node, list, context) {
+  const { checker } = context;
+  if (ts.isComputedPropertyName(node) && ts.isPropertyAssignment(node.parent)) {
+    // `{ ['a']: value }` is `{ 'a': value }` (but for `__proto__`, which would set the prototype).
+    const text = strip(node.expression);
+    if (ts.isStringLiteral(text) && text.text !== '__proto__') list.push({ start: node.getStart(), end: node.end, text: text.getText() });
+    return;
+  }
+  if (!ts.isObjectLiteralExpression(node) || ts.isAssignmentTarget(node)) return;
+  const computed = node.properties.filter(property => property.name && ts.isComputedPropertyName(property.name));
+  if (computed.length !== 1 || !ts.isPropertyAssignment(computed[0])) return;
+  const { name } = computed[0];
+  const key = strip(name.expression);
+  if (!ts.isIdentifier(key) || !constantName(key, checker)) return;
+  const names = literalKeys(key, checker);
+  if (!names || names.length < 2 || names.length > KEY_BRANCHES || names.includes('__proto__')) return;
+  const contextual = checker.getContextualType(node);
+  const expected = contextual && checker.getNonNullableType(contextual);
+  if (!expected || expected.isUnion() || checker.getIndexInfosOfType(expected).length || !names.every(item => checker.getPropertyOfType(expected, item))) return;
+  const text = node.getText();
+  if (text.length * names.length > BRANCH_TEXT) return;
+  // (One inside another is written by the next pass.)
+  context.named ??= new Set();
+  if (node.properties.some(property => property.name && ts.isComputedPropertyName(property.name) && ts.isStringLiteral(strip(property.name.expression)))) return;
+  for (let at = node.parent; at; at = at.parent) if (context.named.has(at)) return;
+  context.named.add(node);
+  const from = node.getStart();
+  const literal = item => text.slice(0, name.getStart() - from) + JSON.stringify(item) + text.slice(name.end - from);
+  list.push({ start: from, end: node.end, text: `(${names.slice(0, -1).map(item => `${key.text} === ${JSON.stringify(item)} ? ${literal(item)} : `).join('')}${literal(names.at(-1))})` });
+}
 
 // `Object.assign(o, { [key]: p[key] })` where the key names one of several properties: a branch per
 // key, in each of which the key and what is read by it have one type. The branches hold the

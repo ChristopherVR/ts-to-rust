@@ -7378,10 +7378,16 @@ function createDynamic(ctx) {
     const result = arithmetic2(op.slice(0, -1), dyn("numeric", [held]), dyn("numeric", [given]));
     return local.type === DYN ? dyn("box", [result]) : result;
   }
+  const CHOICES = [K9.QuestionQuestionToken, K9.BarBarToken, K9.AmpersandAmpersandToken];
+  function choosesDynamic(node, locals) {
+    const bare3 = ctx.stripParens(node);
+    const arms = typescript_default.isBinaryExpression(bare3) && CHOICES.includes(bare3.operatorToken.kind) ? [bare3.left, bare3.right] : typescript_default.isConditionalExpression(bare3) ? [bare3.whenTrue, bare3.whenFalse] : [];
+    return anyLike(ctx.typeAt(bare3)) && arms.some((arm) => dynamicIn(arm, locals) || choosesDynamic(arm, locals));
+  }
   function binary2(node, locals) {
     const op = node.operatorToken.kind;
-    const leftDynamic = dynamicIn(node.left, locals);
-    const rightDynamic = dynamicIn(node.right, locals);
+    const leftDynamic = dynamicIn(node.left, locals) || choosesDynamic(node.left, locals);
+    const rightDynamic = dynamicIn(node.right, locals) || choosesDynamic(node.right, locals);
     if (op === K9.InKeyword && rightDynamic) {
       const object2 = lower(node.right, locals);
       if (object2.type !== DYN) return void 0;
@@ -57150,7 +57156,7 @@ var outermost4 = (node) => {
   while (typescript_default.isParenthesizedExpression(node.parent)) node = node.parent;
   return node;
 };
-var FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, keyBranches, assignedLiterals, intlTests, intlShapes];
+var FORMS = [emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
 function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
   for (const form of forms) {
@@ -57632,6 +57638,34 @@ var literalKeys2 = (key, checker, type = checker.getTypeAtLocation(key)) => {
   const parts3 = type.isUnion() ? type.types : [type];
   return parts3.every((part) => part.isStringLiteral()) ? parts3.map((part) => part.value) : void 0;
 };
+function namedLiterals(node, list, context) {
+  const { checker } = context;
+  if (typescript_default.isComputedPropertyName(node) && typescript_default.isPropertyAssignment(node.parent)) {
+    const text3 = strip7(node.expression);
+    if (typescript_default.isStringLiteral(text3) && text3.text !== "__proto__") list.push({ start: node.getStart(), end: node.end, text: text3.getText() });
+    return;
+  }
+  if (!typescript_default.isObjectLiteralExpression(node) || typescript_default.isAssignmentTarget(node)) return;
+  const computed = node.properties.filter((property2) => property2.name && typescript_default.isComputedPropertyName(property2.name));
+  if (computed.length !== 1 || !typescript_default.isPropertyAssignment(computed[0])) return;
+  const { name } = computed[0];
+  const key = strip7(name.expression);
+  if (!typescript_default.isIdentifier(key) || !constantName(key, checker)) return;
+  const names2 = literalKeys2(key, checker);
+  if (!names2 || names2.length < 2 || names2.length > KEY_BRANCHES || names2.includes("__proto__")) return;
+  const contextual = checker.getContextualType(node);
+  const expected = contextual && checker.getNonNullableType(contextual);
+  if (!expected || expected.isUnion() || checker.getIndexInfosOfType(expected).length || !names2.every((item) => checker.getPropertyOfType(expected, item))) return;
+  const text2 = node.getText();
+  if (text2.length * names2.length > BRANCH_TEXT) return;
+  context.named ??= /* @__PURE__ */ new Set();
+  if (node.properties.some((property2) => property2.name && typescript_default.isComputedPropertyName(property2.name) && typescript_default.isStringLiteral(strip7(property2.name.expression)))) return;
+  for (let at = node.parent; at; at = at.parent) if (context.named.has(at)) return;
+  context.named.add(node);
+  const from = node.getStart();
+  const literal = (item) => text2.slice(0, name.getStart() - from) + JSON.stringify(item) + text2.slice(name.end - from);
+  list.push({ start: from, end: node.end, text: `(${names2.slice(0, -1).map((item) => `${key.text} === ${JSON.stringify(item)} ? ${literal(item)} : `).join("")}${literal(names2.at(-1))})` });
+}
 function keyBranches(node, list, context) {
   const { checker } = context;
   const parts3 = assignedParts(node, context)?.parts;
@@ -73674,14 +73708,18 @@ var unionObject = (type) => unionOf(type)?.find((member) => member.startsWith("c
 var heldObject = (member) => elementOf(member) && !hasFn(member) || /^(class|record)<[^<>]*>$/u.test(member);
 var heldMember = (member) => member === "bytes" ? "typed<u8>" : member;
 var dictOf = (type) => /^dict<(.*)>$/u.exec(type ?? "")?.[1];
-var mapOf = (type) => /^map<(f64|bool|text|symbol|module|date|error|union<[\w;]+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? "")?.slice(1);
-var setOf = (type) => /^set<(f64|bool|text|symbol|module|date|error|union<[\w;]+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? "")?.[1];
+var mapOf = (type) => /^map<(f64|bool|text|symbol|module|date|error|union<(?:[\w;]|(?:class|record)<[\w$]+>)+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? "")?.slice(1);
+var setOf = (type) => /^set<(f64|bool|text|symbol|module|date|error|union<(?:[\w;]|(?:class|record)<[\w$]+>)+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? "")?.[1];
 var collectionKeys = /* @__PURE__ */ new Set(["f64", "bool", "text", "symbol", "module", "date"]);
 var isValueKey = (key) => {
   const primitive2 = (member) => ["f64", "bool", "text"].includes(member);
   const union2 = (type) => Boolean(unionOf(type)?.every(primitive2));
   const defined = definedOf(key) ?? nullishOf(key);
   return union2(key) || Boolean(defined) && (primitive2(definedOf(defined) ?? defined) || union2(definedOf(defined) ?? defined));
+};
+var objectKeyOf = (key) => {
+  const objects = unionOf(key)?.filter((member) => !["f64", "bool", "text"].includes(member));
+  return objects?.length === 1 && (recordOf(objects[0]) || /^class<[\w$]+>$/u.test(objects[0])) ? objects[0] : void 0;
 };
 var isCollectionKey = (key) => collectionKeys.has(key) || isValueKey(key) || /^class<[\w$]+>$/u.test(key ?? "") || Boolean(funcOf(key)) || key === "error";
 var keyOf2 = (type) => mapOf(type)?.[0] ?? setOf(type);
@@ -76844,8 +76882,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const key = keyType && toFunc(valueType(keyType));
       const itself = recordOf(key) && [...pendingRecords.values()].some((pending) => pending.name === recordOf(key));
       if (itself) identityRecords.add(recordOf(key));
-      if (!isCollectionKey(key) && !itself && !(recordOf(key) && sharedRecords.has(recordOf(key)))) {
-        identityRequests.want(key, keyType);
+      const member = objectKeyOf(key);
+      if (!isCollectionKey(key) && !itself && !(recordOf(key) && sharedRecords.has(recordOf(key))) && !(member && (!recordOf(member) || sharedRecords.has(recordOf(member))))) {
+        identityRequests.want(member ?? key, member ? void 0 : keyType);
         return void 0;
       }
       if (type.symbol.name.endsWith("Set")) return `set<${key}>`;
@@ -78117,6 +78156,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return nullTests.get(symbol);
   }
   function emptyAs(value, type, node) {
+    const { ir: ir2 } = value;
+    if (ir2.kind === "conditional") return { ...ir2, yes: emptyAs({ ...value, ir: ir2.yes }, type, node), no: emptyAs({ ...value, ir: ir2.no }, type, node) };
+    if (ir2.kind === "undefined") return coerce({ type: "undefined", ir: null }, type, node);
+    if (ir2.kind === "some" && ir2.value.kind === "undefined") return coerce({ type: "undefined", ir: null, null: true }, type, node);
     return {
       kind: "conditional",
       test: { kind: "nullish", op: "isnull", value: value.ir },
@@ -83502,7 +83545,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if ([K89.BarBarToken, K89.QuestionQuestionToken].includes(node.operatorToken.kind) && typescript_default.isObjectLiteralExpression(rhs) && recordOf(left.type) && typescript_default.isIdentifier(stripParens3(node.left)) && checker.getTypeAtLocation(node.left).flags & typescript_default.TypeFlags.Object) return left;
       const emptyFallback = [K89.QuestionQuestionToken, K89.BarBarToken].includes(node.operatorToken.kind) && typescript_default.isArrayLiteralExpression(rhs) && rhs.elements.length === 0 && !elementOf(unshared(valueType(checker.getContextualType(rhs) ?? checker.getTypeAtLocation(rhs))));
       const fallbackArray = emptyFallback && unshared(definedOf(left.type) ?? nullishOf(left.type) ?? left.type);
-      const right = emptyFallback && elementOf(fallbackArray) ? { type: fallbackArray, ir: { kind: "arrayliteral", type: fallbackArray, items: [] } } : expression(node.right, locals);
+      const right = emptyFallback && elementOf(fallbackArray) ? { type: fallbackArray, ir: { kind: "arrayliteral", type: fallbackArray, items: [] } } : emptyRecordFallback(node, rhs, left.type, locals) ?? expression(node.right, locals);
       let operator = node.operatorToken.kind;
       if ((operator === K89.EqualsEqualsToken || operator === K89.ExclamationEqualsToken) && ["f64", "text", "bool"].some((scalar) => [left.type, right.type].includes(scalar) && [left.type, right.type].every((type) => type === scalar || type === optionalOf2(scalar) || nullishOf(type) === scalar) || [left.type, right.type].every((type) => type === scalar || type === optionalOf2(scalar)) && ![node.left, node.right].some((side) => typeAt2(side).isUnion() && typeAt2(side).types.some((part) => part.flags & typescript_default.TypeFlags.Null)))) {
         operator = operator === K89.EqualsEqualsToken ? K89.EqualsEqualsEqualsToken : K89.ExclamationEqualsEqualsToken;
@@ -83591,6 +83634,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           return { type, ir: pure ? ir2 : { kind: "bind", name, value: left.ir, then: ir2 } };
         }
       }
+      if (operator === K89.QuestionQuestionToken && left.type === DYN) {
+        return { type: DYN, ir: { kind: "dyn", op: "coalesce", args: [left.ir, dynamic.box(right, node.right).ir] } };
+      }
       if (operator === K89.QuestionQuestionToken && !definedOf(left.type) && !nullishOf(left.type) && left.type !== "undefined") return left;
       if (operator === K89.QuestionQuestionToken && definedOf(left.type) && (right.type === "undefined" && valueType(checker.getTypeAtLocation(node)) === left.type || (right.type === "undefined" || right.type === "unit") && isPure(node.right))) return left;
       if (operator === K89.QuestionQuestionToken && definedOf(left.type) && right.type === left.type) {
@@ -83612,6 +83658,18 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         }
         const mixed = right.type !== defined && right.type !== left.type && mixedLogical.lower(node, left, right, locals);
         if (mixed) return mixed;
+        const wider = definedOf(right.type) ?? right.type;
+        const result = checker.getNonNullableType(checker.getTypeAtLocation(node));
+        if (recordOf(wider) && recordOf(defined) && wider !== defined && !result.isUnion() && valueType(result) === wider && canWidenRecord(defined, wider)) {
+          const name = "__tsr_coalesce" + chainCount++;
+          const held3 = { kind: "variable", name };
+          return { type: right.type, ir: { kind: "bind", name, value: left.ir, then: {
+            kind: "conditional",
+            test: { kind: "isundefined", value: held3, negate: false },
+            yes: right.ir,
+            no: coerce({ type: defined, ir: { kind: "unwrap", value: held3 } }, right.type, node.left)
+          } } };
+        }
         let fallback = coerce(right, defined, node.right);
         if (elementOf(defined) && fallback?.kind === "variable" && dataRoot(node.right)) {
           fallback = { kind: "arrayconcat", type: defined, parts: [fallback] };
@@ -84461,7 +84519,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   function recordKeyRead(node, input, index, locals) {
     const symbol = index.type === "symbol";
-    if (!symbol && (!isPure(node.expression) || !isPure(node.argumentExpression))) return void 0;
+    const once = symbol || !isPure(node.expression) || !isPure(node.argumentExpression);
     const names2 = fieldKeys(node);
     if (!names2) return void 0;
     const fields = recordFields(input.type);
@@ -84471,9 +84529,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (chosen.some((field) => funcOf(definedOf(field.type) ?? field.type))) type = toFunc(type) ?? type;
     const shared = sharedRecordOf(input.type) && sharedRecords.get(sharedRecordOf(input.type));
     if (shared && definedOf(input.type)) return void 0;
-    const name = symbol && "__tsr_lookup" + chainCount++;
-    const object = symbol ? { kind: "variable", name } : input.ir;
-    const key = symbol ? { kind: "variable", name: name + "_key" } : index.ir;
+    const name = once && "__tsr_lookup" + chainCount++;
+    const object = once ? { kind: "variable", name } : input.ir;
+    const key = once ? { kind: "variable", name: name + "_key" } : index.ir;
     const read3 = (field) => coerce(narrowRead({ type: field.type, ir: shared ? { kind: "load", target: { kind: "field", object, field: shared.members.get(field.name).ir } } : recordRead(field, object) }, node), type, node);
     let ir2 = read3(chosen.at(-1));
     if (!symbol && mayBeOtherKey(node, index.ir)) {
@@ -84491,7 +84549,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const test = { kind: "binary", op: "===", left: key, right: recordKeyIr(field.name, locals) };
       ir2 = { kind: "conditional", test, yes: read3(field), no: ir2 };
     }
-    if (symbol) ir2 = {
+    if (once) ir2 = {
       kind: "bind",
       name,
       value: input.ir,
@@ -101158,6 +101216,26 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     });
     const extra = (target) => [...made2.keys()].filter((name) => !checker.getPropertyOfType(target, name)).length;
     return targets.filter(fits).sort((a, b) => extra(a) - extra(b))[0];
+  }
+  function emptyRecordFallback(node, literal, left, locals) {
+    if (![K89.BarBarToken, K89.QuestionQuestionToken].includes(node.operatorToken.kind) || !typescript_default.isObjectLiteralExpression(literal) || literal.properties.length) return void 0;
+    const held2 = definedOf(left) ?? nullishOf(left);
+    const contextual = checker.getContextualType(literal);
+    if (held2 && dictOf(unshared(held2)) && !dictOf(unshared(valueType(contextual ?? checker.getTypeAtLocation(literal))) ?? "")) {
+      const type = unshared(held2);
+      return { type: held2, ir: coerce({ type, ir: { kind: "dictliteral", type, entries: [] } }, held2, literal) };
+    }
+    if (!held2 || !recordOf(held2) || tupleOf(held2)) return void 0;
+    if (contextual && recordOf(unshared(valueType(contextual)) ?? "") || recordOf(valueType(checker.getTypeAtLocation(literal)) ?? "")) return void 0;
+    const declared4 = checker.getNonNullableType(checker.getTypeAtLocation(node.left));
+    if (!checker.getPropertiesOfType(declared4).every((property2) => property2.flags & typescript_default.SymbolFlags.Optional)) return void 0;
+    const saved = forcedLiteral;
+    forcedLiteral = { node: literal, type: held2 };
+    try {
+      return expression(literal, locals);
+    } finally {
+      forcedLiteral = saved;
+    }
   }
   function literalMember(node, contextual) {
     const parts3 = (contextual?.isUnion() ? contextual.types : contextual ? [contextual] : []).filter((part) => unionPart(part)?.root.unionRoot);
