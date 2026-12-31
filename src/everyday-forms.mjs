@@ -26,6 +26,8 @@
 //   delete dictionary.key                 delete dictionary['key']
 //   Object.values(slots)                  (Object.values(slots) as Slot[]), which TypeScript types any[] of an interface
 //   const v = o as unknown as Record<string, unknown>; v[k] = w[k];  const v = o; if (k === 'a') v['a'] = w['a']; else v['b'] = w['b'];
+//   f(++o[k])                               f((k === 'a' ? ++o.a : ++o.b))
+//   new Set(maybe)                          new Set((maybe) ?? [])
 //   typeof Intl.X === 'function' ? a : b  a
 //   const s: { f(x: T): U } = new Intl.X()  const s = new Intl.X()
 //
@@ -52,7 +54,7 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [copiedInstances, listedProperties, recordViews, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
+const FORMS = [copiedInstances, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
 
 export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
@@ -154,6 +156,46 @@ function listedProperties(node, list, { checker, isLibrary, exact }) {
   });
   list.push({ start: node.getStart(), end: node.getStart(), text: '(' },
     { start: node.end, end: node.end, text: ` as ${node.expression.name.text === 'values' ? element : `[string, ${element}]`}[])` });
+}
+
+// `new Set(ids)` where `ids` may be missing: `new Set(ids ?? [])`, which is empty as JavaScript's is.
+function absentSources(node, list, { checker }) {
+  if (!ts.isNewExpression(node) || !ts.isIdentifier(node.expression) || node.arguments?.length !== 1
+      || !['Map', 'Set'].includes(node.expression.text) || ts.isSpreadElement(node.arguments[0])) return;
+  const symbol = checker.getSymbolAtLocation(node.expression);
+  if (!symbol?.declarations?.every(declaration => declaration.getSourceFile().isDeclarationFile)) return;
+  const [source] = node.arguments;
+  const type = checker.getTypeAtLocation(source);
+  const missing = part => Boolean(part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null));
+  // (An array that may be missing is lowered as it is written.)
+  if (!type.isUnion() || !type.types.some(missing) || type.types.every(missing)
+      || node.expression.text === 'Set' && checker.isArrayType(checker.getNonNullableType(type))) return;
+  list.push({ start: source.getStart(), end: source.end, text: `(${source.getText()}) ?? []` });
+}
+
+// `++counts[kind]` used as a value, where the key is one of the names of declared properties: the
+// update of each property.
+function keyedUpdates(node, list, { checker }) {
+  const step = (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+    && [K.PlusPlusToken, K.MinusMinusToken].includes(node.operator);
+  if (!step && !(ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind))) return;
+  const target = strip(step ? node.operand : node.left);
+  if (!ts.isElementAccessExpression(target)) return;
+  let use = node;
+  while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+  if (ts.isExpressionStatement(use.parent) || ts.isForStatement(use.parent) || ts.isVoidExpression(use.parent)) return;
+  const owner = strip(target.expression), key = strip(target.argumentExpression);
+  if (owner.kind !== K.ThisKeyword && !(ts.isIdentifier(owner) && constantName(owner, checker))) return;
+  if (!ts.isIdentifier(key) || !constantName(key, checker)) return;
+  const names = literalKeys(key, checker);
+  const type = checker.getTypeAtLocation(owner);
+  if (!names || names.length > KEY_BRANCHES || node.getText().length * names.length > BRANCH_TEXT || type.isUnion()
+      || checker.isArrayLikeType(type) || !names.every(name => /^[A-Za-z_$][\w$]*$/u.test(name)
+        && checker.getPropertyOfType(type, name)?.flags & ts.SymbolFlags.Property)) return;
+  const from = node.getStart();
+  const update = name => applyEdits(node.getText(), [{ start: target.getStart() - from, end: target.end - from, text: `${owner.getText()}.${name}` }]).text;
+  list.push({ start: from, end: node.end, text: `(${names.map((name, index) =>
+    `${index < names.length - 1 ? `${key.text} === '${name}' ? ` : ''}${step ? update(name) : `(${update(name)})`}`).join(' : ')})` });
 }
 
 // `const view = item as unknown as Record<string, unknown>` in a list of statements, where every use reads

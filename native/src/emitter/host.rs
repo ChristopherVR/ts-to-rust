@@ -7820,7 +7820,8 @@ fn clonable(ty: Scalar, records: &dyn Fn(&str) -> Option<Vec<Scalar>>, depth: us
     if matches!(ty, Scalar::F64 | Scalar::Bool | Scalar::Text) || ty.typed().is_some() {
         return true;
     }
-    if ty == Scalar::bigint() {
+    // (A property that only holds `undefined`, or never anything, is copied as it is.)
+    if ty == Scalar::bigint() || ty == Scalar::unit() {
         return true;
     }
     if let Some(inner) = ty.defined() {

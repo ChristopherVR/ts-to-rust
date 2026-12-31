@@ -25865,6 +25865,10 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       let type = !narrowed && !(checker.getTypeAtLocation(decl.name).flags & ts.TypeFlags.Never)
         && (decl.type || expr.type === 'undefined' || mutable && declared && definedOf(declared) === expr.type)
         ? declared : expr.type;
+      // A new collection there may be (`list?.map(...)`) of a kind the program shares: a handle to it.
+      if (type === expr.type && definedOf(type) && sharedCollections.has(definedOf(type)) && !typedOf(definedOf(type))) {
+        type = optionalOf(classType(sharedCollections.get(definedOf(type))));
+      }
       // A function read from a dictionary already owns its captured state.
       if (hasFn(type) && toFunc(type) === expr.type) type = expr.type;
       // A dynamic value declared as a record or array type stays dynamic (see `dynamic.view`).
@@ -31265,6 +31269,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     deferBases = true;
     for (const info of [...classList]) resolveBase(info);
     mergeClassUnions();
+    // (Those that hold objects of a union have their types from here on.)
+    identityRequests.apply();
     for (const info of [...classList]) placeClass(info);
     deferBases = false;
     for (const info of classList) info.deferredBase = false;
