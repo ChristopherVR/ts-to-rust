@@ -33,7 +33,7 @@ pub struct Tuple3 {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record4 {
-    pub ns: ::core::option::Option<::core::option::Option<SharedArray3>>,
+    pub ns: SharedArray3,
     pub tag: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
 }
 
@@ -200,6 +200,133 @@ impl JsErrorTsrObject {
 }
 
 impl self::__tsr_object::Object for JsErrorTsrObject {}
+
+/// A shared handle to an instance of a class in the `SharedArray3` hierarchy.
+pub type SharedArray3 = self::__tsr_object::Handle<SharedArray3TsrObject>;
+
+/// Instances of the `SharedArray3` hierarchy: one variant per concrete class, holding the
+/// fields of its chain from the root down.
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
+pub enum SharedArray3TsrObject {
+    SharedArray3 {
+        items: ::std::vec::Vec<Record>,
+    },
+}
+
+#[allow(dead_code, clippy::match_single_binding)]
+impl SharedArray3TsrObject {
+    pub fn ref_items(&self) -> &::std::vec::Vec<Record> {
+        match self {
+            Self::SharedArray3 { items, .. } => items,
+        }
+    }
+    pub fn mut_items(&mut self) -> &mut ::std::vec::Vec<Record> {
+        match self {
+            Self::SharedArray3 { items, .. } => items,
+        }
+    }
+}
+
+impl self::__tsr_object::Object for SharedArray3TsrObject {}
+
+/// A shared handle to an instance of a class in the `SharedArray1` hierarchy.
+pub type SharedArray1 = self::__tsr_object::Handle<SharedArray1TsrObject>;
+
+/// Instances of the `SharedArray1` hierarchy: one variant per concrete class, holding the
+/// fields of its chain from the root down.
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
+pub enum SharedArray1TsrObject {
+    SharedArray1 {
+        items: ::std::vec::Vec<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>,
+    },
+}
+
+#[allow(dead_code, clippy::match_single_binding)]
+impl SharedArray1TsrObject {
+    pub fn ref_items(&self) -> &::std::vec::Vec<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>> {
+        match self {
+            Self::SharedArray1 { items, .. } => items,
+        }
+    }
+    pub fn mut_items(&mut self) -> &mut ::std::vec::Vec<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>> {
+        match self {
+            Self::SharedArray1 { items, .. } => items,
+        }
+    }
+}
+
+impl self::__tsr_object::Object for SharedArray1TsrObject {}
+
+/// A shared handle to an instance of a class in the `SharedDict2` hierarchy.
+pub type SharedDict2 = self::__tsr_object::Handle<SharedDict2TsrObject>;
+
+/// Instances of the `SharedDict2` hierarchy: one variant per concrete class, holding the
+/// fields of its chain from the root down.
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
+pub enum SharedDict2TsrObject {
+    SharedDict2 {
+        items: self::__tsr_dict::Dict<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>,
+    },
+}
+
+#[allow(dead_code, clippy::match_single_binding)]
+impl SharedDict2TsrObject {
+    pub fn ref_items(&self) -> &self::__tsr_dict::Dict<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>> {
+        match self {
+            Self::SharedDict2 { items, .. } => items,
+        }
+    }
+    pub fn mut_items(&mut self) -> &mut self::__tsr_dict::Dict<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>> {
+        match self {
+            Self::SharedDict2 { items, .. } => items,
+        }
+    }
+}
+
+impl self::__tsr_object::Object for SharedDict2TsrObject {}
+
+/// A shared handle to an instance of a class in the `SharedDict1` hierarchy.
+pub type SharedDict1 = self::__tsr_object::Handle<SharedDict1TsrObject>;
+
+/// Instances of the `SharedDict1` hierarchy: one variant per concrete class, holding the
+/// fields of its chain from the root down.
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
+pub enum SharedDict1TsrObject {
+    SharedDict1 {
+        items: self::__tsr_dict::Dict<::core::option::Option<Node>>,
+    },
+}
+
+#[allow(dead_code, clippy::match_single_binding)]
+impl SharedDict1TsrObject {
+    pub fn ref_items(&self) -> &self::__tsr_dict::Dict<::core::option::Option<Node>> {
+        match self {
+            Self::SharedDict1 { items, .. } => items,
+        }
+    }
+    pub fn mut_items(&mut self) -> &mut self::__tsr_dict::Dict<::core::option::Option<Node>> {
+        match self {
+            Self::SharedDict1 { items, .. } => items,
+        }
+    }
+}
+
+impl self::__tsr_object::Object for SharedDict1TsrObject {
+    const CYCLIC: bool = true;
+
+    #[allow(clippy::single_match, clippy::collapsible_match, clippy::collapsible_if)]
+    fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {
+        match self {
+            Self::SharedDict1 { items: __tsr_f0, .. } => {
+                for __tsr_v0 in __tsr_f0.each() {
+                    if let Some(__tsr_v1) = __tsr_v0.as_ref() {
+                        __tsr_v1.trace(__tsr_tracer);
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// A shared handle to an instance of a class in the `NodeList` hierarchy.
 pub type NodeList = self::__tsr_object::Handle<NodeListTsrObject>;
@@ -397,13 +524,13 @@ pub enum NodeTsrObject {
         attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>>,
         node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         inc: ::core::option::Option<f64>,
-        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         ns_map: ::core::option::Option<SharedDict2>,
+        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         field_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         document_element: ::core::option::Option<::core::option::Option<Node>>,
         tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         owner_element: ::core::option::Option<::core::option::Option<Node>>,
@@ -434,13 +561,13 @@ pub enum NodeTsrObject {
         attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>>,
         node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         inc: ::core::option::Option<f64>,
-        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         ns_map: ::core::option::Option<SharedDict2>,
+        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         field_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         document_element: ::core::option::Option<::core::option::Option<Node>>,
         tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         owner_element: ::core::option::Option<::core::option::Option<Node>>,
@@ -464,7 +591,6 @@ pub enum NodeTsrObject {
         document_type_node: f64,
         document_fragment_node: f64,
         content_type: ::std::vec::Vec<::core::primitive::u16>,
-        guid: ::core::option::Option<f64>,
         implementation: ::core::option::Option<DOMImplementation>,
         doctype: ::core::option::Option<Node>,
     },
@@ -475,13 +601,13 @@ pub enum NodeTsrObject {
         attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>>,
         node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         inc: ::core::option::Option<f64>,
-        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         ns_map: ::core::option::Option<SharedDict2>,
+        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         field_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         document_element: ::core::option::Option<::core::option::Option<Node>>,
         tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         owner_element: ::core::option::Option<::core::option::Option<Node>>,
@@ -512,13 +638,13 @@ pub enum NodeTsrObject {
         attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>>,
         node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         inc: ::core::option::Option<f64>,
-        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         ns_map: ::core::option::Option<SharedDict2>,
+        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         field_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         document_element: ::core::option::Option<::core::option::Option<Node>>,
         tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         owner_element: ::core::option::Option<::core::option::Option<Node>>,
@@ -550,13 +676,13 @@ pub enum NodeTsrObject {
         attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>>,
         node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         inc: ::core::option::Option<f64>,
-        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         ns_map: ::core::option::Option<SharedDict2>,
+        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         field_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         document_element: ::core::option::Option<::core::option::Option<Node>>,
         tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         owner_element: ::core::option::Option<::core::option::Option<Node>>,
@@ -589,13 +715,13 @@ pub enum NodeTsrObject {
         attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>>,
         node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         inc: ::core::option::Option<f64>,
-        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         ns_map: ::core::option::Option<SharedDict2>,
+        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         field_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         document_element: ::core::option::Option<::core::option::Option<Node>>,
         tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         owner_element: ::core::option::Option<::core::option::Option<Node>>,
@@ -628,13 +754,13 @@ pub enum NodeTsrObject {
         attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>>,
         node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         inc: ::core::option::Option<f64>,
-        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         ns_map: ::core::option::Option<SharedDict2>,
+        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         field_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         document_element: ::core::option::Option<::core::option::Option<Node>>,
         tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         owner_element: ::core::option::Option<::core::option::Option<Node>>,
@@ -667,13 +793,13 @@ pub enum NodeTsrObject {
         attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>>,
         node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         inc: ::core::option::Option<f64>,
-        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         ns_map: ::core::option::Option<SharedDict2>,
+        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         field_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         document_element: ::core::option::Option<::core::option::Option<Node>>,
         tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         owner_element: ::core::option::Option<::core::option::Option<Node>>,
@@ -706,13 +832,13 @@ pub enum NodeTsrObject {
         attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>>,
         node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         inc: ::core::option::Option<f64>,
-        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         ns_map: ::core::option::Option<SharedDict2>,
+        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         field_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         document_element: ::core::option::Option<::core::option::Option<Node>>,
         tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         owner_element: ::core::option::Option<::core::option::Option<Node>>,
@@ -743,13 +869,13 @@ pub enum NodeTsrObject {
         attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>>,
         node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         inc: ::core::option::Option<f64>,
-        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         ns_map: ::core::option::Option<SharedDict2>,
+        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         field_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         document_element: ::core::option::Option<::core::option::Option<Node>>,
         tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         owner_element: ::core::option::Option<::core::option::Option<Node>>,
@@ -780,13 +906,13 @@ pub enum NodeTsrObject {
         attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>>,
         node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         inc: ::core::option::Option<f64>,
-        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
-        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         ns_map: ::core::option::Option<SharedDict2>,
+        name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         field_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         document_element: ::core::option::Option<::core::option::Option<Node>>,
         tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
+        system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>,
         owner_element: ::core::option::Option<::core::option::Option<Node>>,
@@ -876,36 +1002,6 @@ impl NodeTsrObject {
             Self::Node { inc, .. } | Self::Document { inc, .. } | Self::Element { inc, .. } | Self::Attr { inc, .. } | Self::CharacterData { inc, .. } | Self::Text { inc, .. } | Self::Comment { inc, .. } | Self::CDATASection { inc, .. } | Self::DocumentType { inc, .. } | Self::DocumentFragment { inc, .. } | Self::ProcessingInstruction { inc, .. } => inc,
         }
     }
-    pub fn ref_name(&self) -> &::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
-        match self {
-            Self::Node { name, .. } | Self::Document { name, .. } | Self::Element { name, .. } | Self::Attr { name, .. } | Self::CharacterData { name, .. } | Self::Text { name, .. } | Self::Comment { name, .. } | Self::CDATASection { name, .. } | Self::DocumentType { name, .. } | Self::DocumentFragment { name, .. } | Self::ProcessingInstruction { name, .. } => name,
-        }
-    }
-    pub fn mut_name(&mut self) -> &mut ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
-        match self {
-            Self::Node { name, .. } | Self::Document { name, .. } | Self::Element { name, .. } | Self::Attr { name, .. } | Self::CharacterData { name, .. } | Self::Text { name, .. } | Self::Comment { name, .. } | Self::CDATASection { name, .. } | Self::DocumentType { name, .. } | Self::DocumentFragment { name, .. } | Self::ProcessingInstruction { name, .. } => name,
-        }
-    }
-    pub fn ref_public_id(&self) -> &::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
-        match self {
-            Self::Node { public_id, .. } | Self::Document { public_id, .. } | Self::Element { public_id, .. } | Self::Attr { public_id, .. } | Self::CharacterData { public_id, .. } | Self::Text { public_id, .. } | Self::Comment { public_id, .. } | Self::CDATASection { public_id, .. } | Self::DocumentType { public_id, .. } | Self::DocumentFragment { public_id, .. } | Self::ProcessingInstruction { public_id, .. } => public_id,
-        }
-    }
-    pub fn mut_public_id(&mut self) -> &mut ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
-        match self {
-            Self::Node { public_id, .. } | Self::Document { public_id, .. } | Self::Element { public_id, .. } | Self::Attr { public_id, .. } | Self::CharacterData { public_id, .. } | Self::Text { public_id, .. } | Self::Comment { public_id, .. } | Self::CDATASection { public_id, .. } | Self::DocumentType { public_id, .. } | Self::DocumentFragment { public_id, .. } | Self::ProcessingInstruction { public_id, .. } => public_id,
-        }
-    }
-    pub fn ref_system_id(&self) -> &::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
-        match self {
-            Self::Node { system_id, .. } | Self::Document { system_id, .. } | Self::Element { system_id, .. } | Self::Attr { system_id, .. } | Self::CharacterData { system_id, .. } | Self::Text { system_id, .. } | Self::Comment { system_id, .. } | Self::CDATASection { system_id, .. } | Self::DocumentType { system_id, .. } | Self::DocumentFragment { system_id, .. } | Self::ProcessingInstruction { system_id, .. } => system_id,
-        }
-    }
-    pub fn mut_system_id(&mut self) -> &mut ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
-        match self {
-            Self::Node { system_id, .. } | Self::Document { system_id, .. } | Self::Element { system_id, .. } | Self::Attr { system_id, .. } | Self::CharacterData { system_id, .. } | Self::Text { system_id, .. } | Self::Comment { system_id, .. } | Self::CDATASection { system_id, .. } | Self::DocumentType { system_id, .. } | Self::DocumentFragment { system_id, .. } | Self::ProcessingInstruction { system_id, .. } => system_id,
-        }
-    }
     pub fn ref_ns_map(&self) -> &::core::option::Option<SharedDict2> {
         match self {
             Self::Node { ns_map, .. } | Self::Document { ns_map, .. } | Self::Element { ns_map, .. } | Self::Attr { ns_map, .. } | Self::CharacterData { ns_map, .. } | Self::Text { ns_map, .. } | Self::Comment { ns_map, .. } | Self::CDATASection { ns_map, .. } | Self::DocumentType { ns_map, .. } | Self::DocumentFragment { ns_map, .. } | Self::ProcessingInstruction { ns_map, .. } => ns_map,
@@ -914,6 +1010,16 @@ impl NodeTsrObject {
     pub fn mut_ns_map(&mut self) -> &mut ::core::option::Option<SharedDict2> {
         match self {
             Self::Node { ns_map, .. } | Self::Document { ns_map, .. } | Self::Element { ns_map, .. } | Self::Attr { ns_map, .. } | Self::CharacterData { ns_map, .. } | Self::Text { ns_map, .. } | Self::Comment { ns_map, .. } | Self::CDATASection { ns_map, .. } | Self::DocumentType { ns_map, .. } | Self::DocumentFragment { ns_map, .. } | Self::ProcessingInstruction { ns_map, .. } => ns_map,
+        }
+    }
+    pub fn ref_name(&self) -> &::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
+        match self {
+            Self::Node { name, .. } | Self::Document { name, .. } | Self::Element { name, .. } | Self::Attr { name, .. } | Self::CharacterData { name, .. } | Self::Text { name, .. } | Self::Comment { name, .. } | Self::CDATASection { name, .. } | Self::DocumentType { name, .. } | Self::DocumentFragment { name, .. } | Self::ProcessingInstruction { name, .. } => name,
+        }
+    }
+    pub fn mut_name(&mut self) -> &mut ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
+        match self {
+            Self::Node { name, .. } | Self::Document { name, .. } | Self::Element { name, .. } | Self::Attr { name, .. } | Self::CharacterData { name, .. } | Self::Text { name, .. } | Self::Comment { name, .. } | Self::CDATASection { name, .. } | Self::DocumentType { name, .. } | Self::DocumentFragment { name, .. } | Self::ProcessingInstruction { name, .. } => name,
         }
     }
     pub fn ref_field_type(&self) -> &::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
@@ -944,6 +1050,26 @@ impl NodeTsrObject {
     pub fn mut_tag_name(&mut self) -> &mut ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
         match self {
             Self::Node { tag_name, .. } | Self::Document { tag_name, .. } | Self::Element { tag_name, .. } | Self::Attr { tag_name, .. } | Self::CharacterData { tag_name, .. } | Self::Text { tag_name, .. } | Self::Comment { tag_name, .. } | Self::CDATASection { tag_name, .. } | Self::DocumentType { tag_name, .. } | Self::DocumentFragment { tag_name, .. } | Self::ProcessingInstruction { tag_name, .. } => tag_name,
+        }
+    }
+    pub fn ref_public_id(&self) -> &::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
+        match self {
+            Self::Node { public_id, .. } | Self::Document { public_id, .. } | Self::Element { public_id, .. } | Self::Attr { public_id, .. } | Self::CharacterData { public_id, .. } | Self::Text { public_id, .. } | Self::Comment { public_id, .. } | Self::CDATASection { public_id, .. } | Self::DocumentType { public_id, .. } | Self::DocumentFragment { public_id, .. } | Self::ProcessingInstruction { public_id, .. } => public_id,
+        }
+    }
+    pub fn mut_public_id(&mut self) -> &mut ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
+        match self {
+            Self::Node { public_id, .. } | Self::Document { public_id, .. } | Self::Element { public_id, .. } | Self::Attr { public_id, .. } | Self::CharacterData { public_id, .. } | Self::Text { public_id, .. } | Self::Comment { public_id, .. } | Self::CDATASection { public_id, .. } | Self::DocumentType { public_id, .. } | Self::DocumentFragment { public_id, .. } | Self::ProcessingInstruction { public_id, .. } => public_id,
+        }
+    }
+    pub fn ref_system_id(&self) -> &::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
+        match self {
+            Self::Node { system_id, .. } | Self::Document { system_id, .. } | Self::Element { system_id, .. } | Self::Attr { system_id, .. } | Self::CharacterData { system_id, .. } | Self::Text { system_id, .. } | Self::Comment { system_id, .. } | Self::CDATASection { system_id, .. } | Self::DocumentType { system_id, .. } | Self::DocumentFragment { system_id, .. } | Self::ProcessingInstruction { system_id, .. } => system_id,
+        }
+    }
+    pub fn mut_system_id(&mut self) -> &mut ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
+        match self {
+            Self::Node { system_id, .. } | Self::Document { system_id, .. } | Self::Element { system_id, .. } | Self::Attr { system_id, .. } | Self::CharacterData { system_id, .. } | Self::Text { system_id, .. } | Self::Comment { system_id, .. } | Self::CDATASection { system_id, .. } | Self::DocumentType { system_id, .. } | Self::DocumentFragment { system_id, .. } | Self::ProcessingInstruction { system_id, .. } => system_id,
         }
     }
     pub fn ref_internal_subset(&self) -> &::core::option::Option<::std::vec::Vec<::core::primitive::u16>> {
@@ -1178,18 +1304,6 @@ impl NodeTsrObject {
             _ => ::core::unreachable!("field contentType of another class"),
         }
     }
-    pub fn ref_guid(&self) -> &::core::option::Option<f64> {
-        match self {
-            Self::Document { guid, .. } => guid,
-            _ => &::core::option::Option::None,
-        }
-    }
-    pub fn mut_guid(&mut self) -> &mut ::core::option::Option<f64> {
-        match self {
-            Self::Document { guid, .. } => guid,
-            _ => ::core::unreachable!("field guid of another class"),
-        }
-    }
     pub fn ref_implementation(&self) -> &::core::option::Option<DOMImplementation> {
         match self {
             Self::Document { implementation, .. } => implementation,
@@ -1258,11 +1372,11 @@ impl self::__tsr_object::Object for NodeTsrObject {
     #[allow(clippy::single_match, clippy::collapsible_match, clippy::collapsible_if)]
     fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {
         match self {
-            Self::Node { attributes: __tsr_f3, document_element: __tsr_f11, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
+            Self::Node { attributes: __tsr_f3, document_element: __tsr_f9, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
                 if let Some(Some(__tsr_v0)) = __tsr_f3.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
-                if let Some(Some(__tsr_v0)) = __tsr_f11.as_ref() {
+                if let Some(Some(__tsr_v0)) = __tsr_f9.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
                 if let Some(Some(__tsr_v0)) = __tsr_f15.as_ref() {
@@ -1290,11 +1404,11 @@ impl self::__tsr_object::Object for NodeTsrObject {
                     __tsr_v0.trace(__tsr_tracer);
                 }
             }
-            Self::Document { attributes: __tsr_f3, document_element: __tsr_f11, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, doctype: __tsr_f38, .. } => {
+            Self::Document { attributes: __tsr_f3, document_element: __tsr_f9, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, doctype: __tsr_f37, .. } => {
                 if let Some(Some(__tsr_v0)) = __tsr_f3.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
-                if let Some(Some(__tsr_v0)) = __tsr_f11.as_ref() {
+                if let Some(Some(__tsr_v0)) = __tsr_f9.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
                 if let Some(Some(__tsr_v0)) = __tsr_f15.as_ref() {
@@ -1321,47 +1435,15 @@ impl self::__tsr_object::Object for NodeTsrObject {
                 if let Some(__tsr_v0) = __tsr_f22.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
-                if let Some(__tsr_v0) = __tsr_f38.as_ref() {
+                if let Some(__tsr_v0) = __tsr_f37.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
             }
-            Self::Element { attributes: __tsr_f3, document_element: __tsr_f11, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
+            Self::Element { attributes: __tsr_f3, document_element: __tsr_f9, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
                 if let Some(Some(__tsr_v0)) = __tsr_f3.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
-                if let Some(Some(__tsr_v0)) = __tsr_f11.as_ref() {
-                    __tsr_v0.trace(__tsr_tracer);
-                }
-                if let Some(Some(__tsr_v0)) = __tsr_f15.as_ref() {
-                    __tsr_v0.trace(__tsr_tracer);
-                }
-                if let Some(__tsr_v0) = __tsr_f16.as_ref() {
-                    __tsr_v0.trace(__tsr_tracer);
-                }
-                if let Some(__tsr_v0) = __tsr_f17.as_ref() {
-                    __tsr_v0.trace(__tsr_tracer);
-                }
-                if let Some(__tsr_v0) = __tsr_f18.as_ref() {
-                    __tsr_v0.trace(__tsr_tracer);
-                }
-                if let Some(__tsr_v0) = __tsr_f19.as_ref() {
-                    __tsr_v0.trace(__tsr_tracer);
-                }
-                if let Some(__tsr_v0) = __tsr_f20.as_ref() {
-                    __tsr_v0.trace(__tsr_tracer);
-                }
-                if let Some(__tsr_v0) = __tsr_f21.as_ref() {
-                    __tsr_v0.trace(__tsr_tracer);
-                }
-                if let Some(__tsr_v0) = __tsr_f22.as_ref() {
-                    __tsr_v0.trace(__tsr_tracer);
-                }
-            }
-            Self::Attr { attributes: __tsr_f3, document_element: __tsr_f11, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
-                if let Some(Some(__tsr_v0)) = __tsr_f3.as_ref() {
-                    __tsr_v0.trace(__tsr_tracer);
-                }
-                if let Some(Some(__tsr_v0)) = __tsr_f11.as_ref() {
+                if let Some(Some(__tsr_v0)) = __tsr_f9.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
                 if let Some(Some(__tsr_v0)) = __tsr_f15.as_ref() {
@@ -1389,11 +1471,11 @@ impl self::__tsr_object::Object for NodeTsrObject {
                     __tsr_v0.trace(__tsr_tracer);
                 }
             }
-            Self::CharacterData { attributes: __tsr_f3, document_element: __tsr_f11, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
+            Self::Attr { attributes: __tsr_f3, document_element: __tsr_f9, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
                 if let Some(Some(__tsr_v0)) = __tsr_f3.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
-                if let Some(Some(__tsr_v0)) = __tsr_f11.as_ref() {
+                if let Some(Some(__tsr_v0)) = __tsr_f9.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
                 if let Some(Some(__tsr_v0)) = __tsr_f15.as_ref() {
@@ -1421,11 +1503,11 @@ impl self::__tsr_object::Object for NodeTsrObject {
                     __tsr_v0.trace(__tsr_tracer);
                 }
             }
-            Self::Text { attributes: __tsr_f3, document_element: __tsr_f11, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
+            Self::CharacterData { attributes: __tsr_f3, document_element: __tsr_f9, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
                 if let Some(Some(__tsr_v0)) = __tsr_f3.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
-                if let Some(Some(__tsr_v0)) = __tsr_f11.as_ref() {
+                if let Some(Some(__tsr_v0)) = __tsr_f9.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
                 if let Some(Some(__tsr_v0)) = __tsr_f15.as_ref() {
@@ -1453,11 +1535,11 @@ impl self::__tsr_object::Object for NodeTsrObject {
                     __tsr_v0.trace(__tsr_tracer);
                 }
             }
-            Self::Comment { attributes: __tsr_f3, document_element: __tsr_f11, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
+            Self::Text { attributes: __tsr_f3, document_element: __tsr_f9, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
                 if let Some(Some(__tsr_v0)) = __tsr_f3.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
-                if let Some(Some(__tsr_v0)) = __tsr_f11.as_ref() {
+                if let Some(Some(__tsr_v0)) = __tsr_f9.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
                 if let Some(Some(__tsr_v0)) = __tsr_f15.as_ref() {
@@ -1485,11 +1567,11 @@ impl self::__tsr_object::Object for NodeTsrObject {
                     __tsr_v0.trace(__tsr_tracer);
                 }
             }
-            Self::CDATASection { attributes: __tsr_f3, document_element: __tsr_f11, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
+            Self::Comment { attributes: __tsr_f3, document_element: __tsr_f9, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
                 if let Some(Some(__tsr_v0)) = __tsr_f3.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
-                if let Some(Some(__tsr_v0)) = __tsr_f11.as_ref() {
+                if let Some(Some(__tsr_v0)) = __tsr_f9.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
                 if let Some(Some(__tsr_v0)) = __tsr_f15.as_ref() {
@@ -1517,11 +1599,11 @@ impl self::__tsr_object::Object for NodeTsrObject {
                     __tsr_v0.trace(__tsr_tracer);
                 }
             }
-            Self::DocumentType { attributes: __tsr_f3, document_element: __tsr_f11, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
+            Self::CDATASection { attributes: __tsr_f3, document_element: __tsr_f9, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
                 if let Some(Some(__tsr_v0)) = __tsr_f3.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
-                if let Some(Some(__tsr_v0)) = __tsr_f11.as_ref() {
+                if let Some(Some(__tsr_v0)) = __tsr_f9.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
                 if let Some(Some(__tsr_v0)) = __tsr_f15.as_ref() {
@@ -1549,11 +1631,11 @@ impl self::__tsr_object::Object for NodeTsrObject {
                     __tsr_v0.trace(__tsr_tracer);
                 }
             }
-            Self::DocumentFragment { attributes: __tsr_f3, document_element: __tsr_f11, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
+            Self::DocumentType { attributes: __tsr_f3, document_element: __tsr_f9, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
                 if let Some(Some(__tsr_v0)) = __tsr_f3.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
-                if let Some(Some(__tsr_v0)) = __tsr_f11.as_ref() {
+                if let Some(Some(__tsr_v0)) = __tsr_f9.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
                 if let Some(Some(__tsr_v0)) = __tsr_f15.as_ref() {
@@ -1581,11 +1663,43 @@ impl self::__tsr_object::Object for NodeTsrObject {
                     __tsr_v0.trace(__tsr_tracer);
                 }
             }
-            Self::ProcessingInstruction { attributes: __tsr_f3, document_element: __tsr_f11, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
+            Self::DocumentFragment { attributes: __tsr_f3, document_element: __tsr_f9, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
                 if let Some(Some(__tsr_v0)) = __tsr_f3.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
-                if let Some(Some(__tsr_v0)) = __tsr_f11.as_ref() {
+                if let Some(Some(__tsr_v0)) = __tsr_f9.as_ref() {
+                    __tsr_v0.trace(__tsr_tracer);
+                }
+                if let Some(Some(__tsr_v0)) = __tsr_f15.as_ref() {
+                    __tsr_v0.trace(__tsr_tracer);
+                }
+                if let Some(__tsr_v0) = __tsr_f16.as_ref() {
+                    __tsr_v0.trace(__tsr_tracer);
+                }
+                if let Some(__tsr_v0) = __tsr_f17.as_ref() {
+                    __tsr_v0.trace(__tsr_tracer);
+                }
+                if let Some(__tsr_v0) = __tsr_f18.as_ref() {
+                    __tsr_v0.trace(__tsr_tracer);
+                }
+                if let Some(__tsr_v0) = __tsr_f19.as_ref() {
+                    __tsr_v0.trace(__tsr_tracer);
+                }
+                if let Some(__tsr_v0) = __tsr_f20.as_ref() {
+                    __tsr_v0.trace(__tsr_tracer);
+                }
+                if let Some(__tsr_v0) = __tsr_f21.as_ref() {
+                    __tsr_v0.trace(__tsr_tracer);
+                }
+                if let Some(__tsr_v0) = __tsr_f22.as_ref() {
+                    __tsr_v0.trace(__tsr_tracer);
+                }
+            }
+            Self::ProcessingInstruction { attributes: __tsr_f3, document_element: __tsr_f9, owner_element: __tsr_f15, first_child: __tsr_f16, last_child: __tsr_f17, previous_sibling: __tsr_f18, next_sibling: __tsr_f19, parent_node: __tsr_f20, child_nodes: __tsr_f21, owner_document: __tsr_f22, .. } => {
+                if let Some(Some(__tsr_v0)) = __tsr_f3.as_ref() {
+                    __tsr_v0.trace(__tsr_tracer);
+                }
+                if let Some(Some(__tsr_v0)) = __tsr_f9.as_ref() {
                     __tsr_v0.trace(__tsr_tracer);
                 }
                 if let Some(Some(__tsr_v0)) = __tsr_f15.as_ref() {
@@ -1628,133 +1742,6 @@ pub enum XMLSerializerTsrObject {
 }
 
 impl self::__tsr_object::Object for XMLSerializerTsrObject {}
-
-/// A shared handle to an instance of a class in the `SharedArray3` hierarchy.
-pub type SharedArray3 = self::__tsr_object::Handle<SharedArray3TsrObject>;
-
-/// Instances of the `SharedArray3` hierarchy: one variant per concrete class, holding the
-/// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
-pub enum SharedArray3TsrObject {
-    SharedArray3 {
-        items: ::std::vec::Vec<Record>,
-    },
-}
-
-#[allow(dead_code, clippy::match_single_binding)]
-impl SharedArray3TsrObject {
-    pub fn ref_items(&self) -> &::std::vec::Vec<Record> {
-        match self {
-            Self::SharedArray3 { items, .. } => items,
-        }
-    }
-    pub fn mut_items(&mut self) -> &mut ::std::vec::Vec<Record> {
-        match self {
-            Self::SharedArray3 { items, .. } => items,
-        }
-    }
-}
-
-impl self::__tsr_object::Object for SharedArray3TsrObject {}
-
-/// A shared handle to an instance of a class in the `SharedArray1` hierarchy.
-pub type SharedArray1 = self::__tsr_object::Handle<SharedArray1TsrObject>;
-
-/// Instances of the `SharedArray1` hierarchy: one variant per concrete class, holding the
-/// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
-pub enum SharedArray1TsrObject {
-    SharedArray1 {
-        items: ::std::vec::Vec<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>,
-    },
-}
-
-#[allow(dead_code, clippy::match_single_binding)]
-impl SharedArray1TsrObject {
-    pub fn ref_items(&self) -> &::std::vec::Vec<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>> {
-        match self {
-            Self::SharedArray1 { items, .. } => items,
-        }
-    }
-    pub fn mut_items(&mut self) -> &mut ::std::vec::Vec<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>> {
-        match self {
-            Self::SharedArray1 { items, .. } => items,
-        }
-    }
-}
-
-impl self::__tsr_object::Object for SharedArray1TsrObject {}
-
-/// A shared handle to an instance of a class in the `SharedDict2` hierarchy.
-pub type SharedDict2 = self::__tsr_object::Handle<SharedDict2TsrObject>;
-
-/// Instances of the `SharedDict2` hierarchy: one variant per concrete class, holding the
-/// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
-pub enum SharedDict2TsrObject {
-    SharedDict2 {
-        items: self::__tsr_dict::Dict<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>,
-    },
-}
-
-#[allow(dead_code, clippy::match_single_binding)]
-impl SharedDict2TsrObject {
-    pub fn ref_items(&self) -> &self::__tsr_dict::Dict<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>> {
-        match self {
-            Self::SharedDict2 { items, .. } => items,
-        }
-    }
-    pub fn mut_items(&mut self) -> &mut self::__tsr_dict::Dict<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>> {
-        match self {
-            Self::SharedDict2 { items, .. } => items,
-        }
-    }
-}
-
-impl self::__tsr_object::Object for SharedDict2TsrObject {}
-
-/// A shared handle to an instance of a class in the `SharedDict1` hierarchy.
-pub type SharedDict1 = self::__tsr_object::Handle<SharedDict1TsrObject>;
-
-/// Instances of the `SharedDict1` hierarchy: one variant per concrete class, holding the
-/// fields of its chain from the root down.
-#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
-pub enum SharedDict1TsrObject {
-    SharedDict1 {
-        items: self::__tsr_dict::Dict<::core::option::Option<Node>>,
-    },
-}
-
-#[allow(dead_code, clippy::match_single_binding)]
-impl SharedDict1TsrObject {
-    pub fn ref_items(&self) -> &self::__tsr_dict::Dict<::core::option::Option<Node>> {
-        match self {
-            Self::SharedDict1 { items, .. } => items,
-        }
-    }
-    pub fn mut_items(&mut self) -> &mut self::__tsr_dict::Dict<::core::option::Option<Node>> {
-        match self {
-            Self::SharedDict1 { items, .. } => items,
-        }
-    }
-}
-
-impl self::__tsr_object::Object for SharedDict1TsrObject {
-    const CYCLIC: bool = true;
-
-    #[allow(clippy::single_match, clippy::collapsible_match, clippy::collapsible_if)]
-    fn trace(&self, __tsr_tracer: &mut self::__tsr_object::Tracer) {
-        match self {
-            Self::SharedDict1 { items: __tsr_f0, .. } => {
-                for __tsr_v0 in __tsr_f0.each() {
-                    if let Some(__tsr_v1) = __tsr_v0.as_ref() {
-                        __tsr_v1.trace(__tsr_tracer);
-                    }
-                }
-            }
-        }
-    }
-}
 
 const CONTENT_TYPES_NS: &[u16] = &[104, 116, 116, 112, 58, 47, 47, 115, 99, 104, 101, 109, 97, 115, 46, 111, 112, 101, 110, 120, 109, 108, 102, 111, 114, 109, 97, 116, 115, 46, 111, 114, 103, 47, 112, 97, 99, 107, 97, 103, 101, 47, 50, 48, 48, 54, 47, 99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101, 115];
 
@@ -1852,6 +1839,46 @@ pub fn document_part(paragraphs: f64) -> ::core::result::Result<::std::vec::Vec<
     ::core::result::Result::Ok(self::__tsr_text_ops::concat(DECLARATION.to_vec(), (xml_serializer_serialize_to_string(&xml_serializer_new(), &doc, ::core::option::Option::None)?).as_slice()))
 }
 pub use self::document_part as documentPart;
+
+#[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
+fn shared_array3_new(items: &[Record]) -> SharedArray3 {
+    let mut __tsr_field_items: ::std::vec::Vec<Record>;
+    __tsr_field_items = items.to_vec();
+    let this: SharedArray3 = self::__tsr_object::Handle::new(SharedArray3TsrObject::SharedArray3 { items: __tsr_field_items });
+    this
+}
+
+#[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
+fn shared_array1_new(items: &[::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>]) -> SharedArray1 {
+    let mut __tsr_field_items: ::std::vec::Vec<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>;
+    __tsr_field_items = items.to_vec();
+    let this: SharedArray1 = self::__tsr_object::Handle::new(SharedArray1TsrObject::SharedArray1 { items: __tsr_field_items });
+    this
+}
+
+fn shared_array1_to_string(this: &SharedArray1) -> ::std::vec::Vec<::core::primitive::u16> {
+    this.with(|o| o.ref_items().iter().map(|value| value.as_ref().and_then(|value| value.as_deref()).unwrap_or(&[])).collect::<::std::vec::Vec<&[u16]>>().join([44].as_slice()))
+}
+
+#[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
+fn shared_dict2_new(items: &self::__tsr_dict::Dict<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>) -> SharedDict2 {
+    let mut __tsr_field_items: self::__tsr_dict::Dict<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>;
+    __tsr_field_items = items.clone();
+    let this: SharedDict2 = self::__tsr_object::Handle::new(SharedDict2TsrObject::SharedDict2 { items: __tsr_field_items });
+    this
+}
+
+#[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
+#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
+fn shared_dict1_new(items: &self::__tsr_dict::Dict<::core::option::Option<Node>>) -> SharedDict1 {
+    let mut __tsr_field_items: self::__tsr_dict::Dict<::core::option::Option<Node>>;
+    __tsr_field_items = items.clone();
+    let this: SharedDict1 = self::__tsr_object::Handle::new(SharedDict1TsrObject::SharedDict1 { items: __tsr_field_items });
+    this
+}
 
 fn __tsr_m2_check_symbol(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>) -> ::core::result::Result<(), self::__tsr_error::Error> {
     if symbol != ::core::option::Option::Some(*__TSR_M2_PDC) {
@@ -1954,15 +1981,15 @@ fn named_node_map_item(this: &NamedNodeMap, index: f64) -> ::core::option::Optio
 
 #[allow(clippy::unnecessary_unwrap)]
 #[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::useless_let_if_seq, clippy::redundant_closure, clippy::redundant_closure_call, clippy::never_loop, clippy::while_immutable_condition)]
-fn named_node_map_get_named_item(this: &NamedNodeMap, __tsr_in_local_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) -> ::core::option::Option<::core::option::Option<Node>> {
-    let mut local_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = __tsr_in_local_name;
+fn named_node_map_get_named_item(this: &NamedNodeMap, __tsr_in_local_name: ::std::vec::Vec<::core::primitive::u16>) -> ::core::option::Option<::core::option::Option<Node>> {
+    let mut local_name: ::std::vec::Vec<::core::primitive::u16> = __tsr_in_local_name;
     if (this.with(|o| o.ref_owner_element().clone())).is_some() && element_u_is_in_html_document_and_namespace(&this.with(|o| o.ref_owner_element().clone()).expect("value is not undefined")) {
-        local_name = ::core::option::Option::Some(self::__tsr_text_ops::change_case(local_name.as_ref().expect("value is not undefined").as_slice(), false));
+        local_name = self::__tsr_text_ops::change_case(local_name.as_slice(), false);
     }
     let mut i: f64 = 0_f64;
     while i < this.with(|o| *o.ref_length()) {
         let attr: ::core::option::Option<Node> = self::__tsr_object::operand(i, |__tsr_key| this.with(|o| o.ref_tsr_index().get_number(__tsr_key, self::__tsr_int_ops::number_text))).flatten();
-        if attr.as_ref().expect("value is not undefined").with(|o| (*o.ref_node_name()).as_deref() == local_name.as_deref()) {
+        if attr.as_ref().expect("value is not undefined").with(|o| (*o.ref_node_name()).as_deref() == ::core::option::Option::Some(local_name.as_slice())) {
             return attr.map(::core::option::Option::Some);
         }
         i += 1_f64;
@@ -2089,13 +2116,13 @@ fn node_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_sk
     #[allow(unused_assignments)] let mut __tsr_field_attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_inc: ::core::option::Option<f64> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_ns_map: ::core::option::Option<SharedDict2> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_fieldu_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_document_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_owner_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
@@ -2124,13 +2151,13 @@ fn node_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_sk
     __tsr_field_attributes.take();
     __tsr_field_node_name.take();
     __tsr_field_u_inc.take();
-    __tsr_field_name.take();
-    __tsr_field_public_id.take();
-    __tsr_field_system_id.take();
     __tsr_field_u_ns_map.take();
+    __tsr_field_name.take();
     __tsr_field_fieldu_type.take();
     __tsr_field_document_element.take();
     __tsr_field_tag_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
     __tsr_field_internal_subset.take();
     __tsr_field_target.take();
     __tsr_field_owner_element.take();
@@ -2156,7 +2183,7 @@ fn node_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_sk
     if __tsr_skip_body.is_none() {
         __tsr_m2_check_symbol(symbol)?;
     }
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Node { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node) });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Node { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, ns_map: __tsr_field_u_ns_map, name: __tsr_field_name, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node) });
     ::core::result::Result::Ok(this)
 }
 
@@ -2177,7 +2204,7 @@ fn node_set_node_value(this: &Node, value: &::core::option::Option<::std::vec::V
 }
 
 fn node_insert_before(this: &Node, new_child: &Node, ref_child: ::core::option::Option<Node>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
-    __tsr_m2_u_insert_before(this, new_child, ref_child, ::core::option::Option::None)
+    __tsr_m2_u_insert_before(this, new_child, ref_child, ())
 }
 
 fn node_remove_child(this: &Node, old_child: &Node) -> ::core::result::Result<Node, self::__tsr_error::Error> {
@@ -2196,7 +2223,7 @@ fn node_lookup_prefix(this: &Node, namespace_uri: &::core::option::Option<::std:
         let map: ::core::option::Option<SharedDict2> = el.as_ref().expect("value is not undefined").with(|o| o.ref_ns_map().clone());
         if map.is_some() {
             for n in map.as_ref().expect("value is not undefined").with(|o| o.ref_items().keys()).as_slice().iter() {
-                if (map.as_ref().expect("value is not undefined").with(|o| o.ref_items().has(n.as_slice(), false))) && (__tsr_m3_has_own_3(map.as_ref().expect("value is not undefined"), &(::core::option::Option::Some(n.clone()))) && ((map.as_ref().expect("value is not undefined").with(|o| o.ref_items().get(n.as_slice())).flatten()).as_ref().map(|value| value.as_deref()) == ::core::option::Option::Some(namespace_uri.as_deref()))) {
+                if (map.as_ref().expect("value is not undefined").with(|o| o.ref_items().has(n.as_slice(), false))) && (__tsr_m3_has_own_3(map.as_ref().expect("value is not undefined"), n) && ((map.as_ref().expect("value is not undefined").with(|o| o.ref_items().get(n.as_slice())).flatten()).as_ref().map(|value| value.as_deref()) == ::core::option::Option::Some(namespace_uri.as_deref()))) {
                     return ::core::option::Option::Some(n.clone());
                 }
             }
@@ -2262,13 +2289,13 @@ fn document_new(symbol: self::__tsr_symbol::Symbol, options: ::core::option::Opt
     #[allow(unused_assignments)] let mut __tsr_field_attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_inc: ::core::option::Option<f64> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_ns_map: ::core::option::Option<SharedDict2> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_fieldu_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_document_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_owner_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
@@ -2292,7 +2319,6 @@ fn document_new(symbol: self::__tsr_symbol::Symbol, options: ::core::option::Opt
     let mut __tsr_field_documen_tu_typ_eu_node: i32;
     let mut __tsr_field_documen_tu_fragmen_tu_node: i32;
     let mut __tsr_field_content_type: ::std::vec::Vec<::core::primitive::u16>;
-    #[allow(unused_assignments)] let mut __tsr_field_guid: ::core::option::Option<f64> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_implementation: ::core::option::Option<DOMImplementation> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_doctype: ::core::option::Option<Node> = ::core::option::Option::None;
     let symbol_1: ::core::option::Option<self::__tsr_symbol::Symbol> = ::core::option::Option::None;
@@ -2303,13 +2329,13 @@ fn document_new(symbol: self::__tsr_symbol::Symbol, options: ::core::option::Opt
     __tsr_field_attributes.take();
     __tsr_field_node_name.take();
     __tsr_field_u_inc.take();
-    __tsr_field_name.take();
-    __tsr_field_public_id.take();
-    __tsr_field_system_id.take();
     __tsr_field_u_ns_map.take();
+    __tsr_field_name.take();
     __tsr_field_fieldu_type.take();
     __tsr_field_document_element.take();
     __tsr_field_tag_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
     __tsr_field_internal_subset.take();
     __tsr_field_target.take();
     __tsr_field_owner_element.take();
@@ -2335,7 +2361,6 @@ fn document_new(symbol: self::__tsr_symbol::Symbol, options: ::core::option::Opt
     if __tsr_skip_body_1.is_none() {
         __tsr_m2_check_symbol(symbol_1)?;
     }
-    __tsr_field_guid.take();
     __tsr_field_implementation.take();
     __tsr_field_doctype.take();
     __tsr_field_node_name = ::core::option::Option::Some(::std::vec![35, 100, 111, 99, 117, 109, 101, 110, 116]);
@@ -2345,7 +2370,7 @@ fn document_new(symbol: self::__tsr_symbol::Symbol, options: ::core::option::Opt
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
     let opt: Record3 = { let __tsr_byte_optional = options.clone(); match __tsr_byte_optional { ::core::option::Option::Some(__tsr_byte_value) => __tsr_byte_value, ::core::option::Option::None => Record3 { content_type: ::core::option::Option::None } } };
     __tsr_field_content_type = ::std::vec![];
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Document { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), content_type: __tsr_field_content_type, guid: __tsr_field_guid, implementation: __tsr_field_implementation, doctype: __tsr_field_doctype });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Document { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, ns_map: __tsr_field_u_ns_map, name: __tsr_field_name, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), content_type: __tsr_field_content_type, implementation: __tsr_field_implementation, doctype: __tsr_field_doctype });
     this.with_mut(|o| {
         { let __tsr_value = ::core::option::Option::Some(this.clone()); *o.mut_owner_document() = __tsr_value; }
         { let __tsr_value = match opt.content_type.clone() { ::core::option::Option::Some(__tsr_choice) if !__tsr_choice.is_empty() => __tsr_choice, _ => __TSR_M3_MIME_TYPE.xml_application.clone() }; *o.mut_content_type() = __tsr_value; }
@@ -2369,7 +2394,7 @@ fn document_insert_before(this: &Node, new_child: &Node, ref_child: ::core::opti
         }
         return ::core::result::Result::Ok(new_child.clone());
     }
-    __tsr_m2_u_insert_before(this, new_child, ref_child.clone(), ::core::option::Option::None)?;
+    __tsr_m2_u_insert_before(this, new_child, ref_child.clone(), ())?;
     { let __tsr_value = ::core::option::Option::Some(this.clone()); new_child.with_mut(|o| *o.mut_owner_document() = __tsr_value); }
     if this.with(|o| o.ref_document_element().clone()).expect("value is not undefined").is_none() && new_child.with(|o| (*o.ref_node_type() == ::core::option::Option::Some(1_f64)) && ::core::matches!(o, NodeTsrObject::Element { .. })) {
         { let __tsr_value = ::core::option::Option::Some(::core::option::Option::Some(new_child.clone())); this.with_mut(|o| *o.mut_document_element() = __tsr_value); }
@@ -2556,6 +2581,11 @@ fn __tsr_m2_is_element_node(node: ::core::option::Option<Node>) -> ::core::optio
     if node.is_some() { ::core::option::Option::Some((node.as_ref().expect("value is not undefined").with(|o| *o.ref_node_type()) == ::core::option::Option::Some(NODE_ELEMENT_NODE)) && node.as_ref().expect("value is not undefined").with(|o| ::core::matches!(o, NodeTsrObject::Element { .. }))) } else { ::core::option::Option::None }
 }
 
+#[allow(clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::nonminimal_bool, clippy::overly_complex_bool_expr)]
+fn __tsr_m2_is_element_node_2(node: &Node) -> bool {
+    node.with(|o| (*o.ref_node_type() == ::core::option::Option::Some(NODE_ELEMENT_NODE)) && ::core::matches!(o, NodeTsrObject::Element { .. }))
+}
+
 #[allow(clippy::unnecessary_unwrap)]
 #[allow(clippy::nonminimal_bool, clippy::overly_complex_bool_expr, clippy::bad_bit_mask, clippy::ineffective_bit_mask)]
 fn __tsr_m2_is_text_node(node: ::core::option::Option<Node>) -> ::core::option::Option<bool> {
@@ -2602,7 +2632,7 @@ fn __tsr_m2_assert_pre_insertion_validity_in_document(parent: &Node, node: &Node
             return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![69, 108, 101, 109, 101, 110, 116, 32, 105, 110, 32, 102, 114, 97, 103, 109, 101, 110, 116, 32, 99, 97, 110, 32, 110, 111, 116, 32, 98, 101, 32, 105, 110, 115, 101, 114, 116, 101, 100, 32, 98, 101, 102, 111, 114, 101, 32, 100, 111, 99, 116, 121, 112, 101]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
         }
     }
-    if (((__tsr_m2_is_element_node(::core::option::Option::Some(node.clone()))) == ::core::option::Option::Some(true)) && node.with(|o| ::core::matches!(o, NodeTsrObject::Element { .. }))) && (!__tsr_m2_is_element_insertion_possible(parent, child.clone())) {
+    if (__tsr_m2_is_element_node_2(node) && node.with(|o| ::core::matches!(o, NodeTsrObject::Element { .. }))) && (!__tsr_m2_is_element_insertion_possible(parent, child.clone())) {
         return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::Number(DOM_EXCEPTION_HIERARCHY_REQUEST_ERR)), &(::core::option::Option::Some(::std::vec![79, 110, 108, 121, 32, 111, 110, 101, 32, 101, 108, 101, 109, 101, 110, 116, 32, 99, 97, 110, 32, 98, 101, 32, 97, 100, 100, 101, 100, 32, 97, 110, 100, 32, 111, 110, 108, 121, 32, 97, 102, 116, 101, 114, 32, 100, 111, 99, 116, 121, 112, 101]))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
     }
     if ((__tsr_m2_is_doc_type_node_2(::core::option::Option::Some(::core::option::Option::Some(node.clone())))).map(|__tsr_chain17| (__tsr_chain17) == ::core::option::Option::Some(true))).unwrap_or(false) && node.with(|o| ::core::matches!(o, NodeTsrObject::DocumentType { .. })) {
@@ -2621,17 +2651,13 @@ fn __tsr_m2_assert_pre_insertion_validity_in_document(parent: &Node, node: &Node
 }
 
 #[allow(clippy::unnecessary_unwrap)]
-#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::collapsible_if, clippy::collapsible_else_if, clippy::useless_let_if_seq, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, unreachable_patterns, clippy::single_match, clippy::single_match_else, clippy::match_single_binding, clippy::match_same_arms, clippy::match_bool, clippy::match_like_matches_macro, clippy::collapsible_match, clippy::redundant_pattern_matching, path_statements, clippy::no_effect, clippy::unnecessary_operation, clippy::needless_bool, clippy::needless_bool_assign, clippy::never_loop, clippy::while_immutable_condition)]
-fn __tsr_m2_u_insert_before(parent: &Node, node: &Node, child: ::core::option::Option<Node>, _in_document_assertion: ::core::option::Option<self::__TsrFn71>) -> ::core::result::Result<Node, self::__tsr_error::Error> {
+#[allow(unused_assignments, unused_variables, unused_mut, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_unit_value, clippy::unit_arg, clippy::unit_cmp, clippy::useless_let_if_seq, clippy::nonminimal_bool, clippy::overly_complex_bool_expr, path_statements, clippy::no_effect, clippy::unnecessary_operation, clippy::needless_bool, clippy::needless_bool_assign, clippy::never_loop, clippy::while_immutable_condition)]
+fn __tsr_m2_u_insert_before(parent: &Node, node: &Node, child: ::core::option::Option<Node>, __in_document_assertion: ()) -> ::core::result::Result<Node, self::__tsr_error::Error> {
     #[allow(unused_assignments)] let mut new_first: ::core::option::Option<Node> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut new_last: ::core::option::Option<Node> = ::core::option::Option::None;
     __tsr_m2_assert_pre_insertion_validity1to5(parent, node, child.clone())?;
     if parent.with(|o| (*o.ref_node_type() == ::core::option::Option::Some(NODE_DOCUMENT_NODE)) && ::core::matches!(o, NodeTsrObject::Document { .. })) {
-        if (_in_document_assertion.clone()).is_some() {
-            { let __tsr_callee = _in_document_assertion.clone(); match (__tsr_callee, (parent,node,::core::option::Option::Some(child.clone()),)) { (::core::option::Option::Some(__tsr_handler), __tsr_inputs) => (__tsr_handler.0)(__tsr_inputs.0, __tsr_inputs.1, __tsr_inputs.2), (::core::option::Option::None, _) => ::core::result::Result::Err(self::__tsr_error::Error::new("TypeError", "(_inDocumentAssertion || assertPreInsertionValidityInDocument) is not a function".encode_utf16().collect())) }? };
-        } else {
-            __tsr_m2_assert_pre_insertion_validity_in_document(parent, node, ::core::option::Option::Some(child.clone()))?;
-        }
+        __tsr_m2_assert_pre_insertion_validity_in_document(parent, node, ::core::option::Option::Some(child.clone()))?;
     }
     let cp: ::core::option::Option<Node> = node.with(|o| o.ref_parent_node().clone());
     if cp.is_some() {
@@ -2690,13 +2716,13 @@ fn element_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
     #[allow(unused_assignments)] let mut __tsr_field_attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_inc: ::core::option::Option<f64> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_ns_map: ::core::option::Option<SharedDict2> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_fieldu_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_document_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_owner_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
@@ -2727,13 +2753,13 @@ fn element_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
     __tsr_field_attributes.take();
     __tsr_field_node_name.take();
     __tsr_field_u_inc.take();
-    __tsr_field_name.take();
-    __tsr_field_public_id.take();
-    __tsr_field_system_id.take();
     __tsr_field_u_ns_map.take();
+    __tsr_field_name.take();
     __tsr_field_fieldu_type.take();
     __tsr_field_document_element.take();
     __tsr_field_tag_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
     __tsr_field_internal_subset.take();
     __tsr_field_target.take();
     __tsr_field_owner_element.take();
@@ -2763,7 +2789,7 @@ fn element_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
     __tsr_field_attributes = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
     __tsr_field_u_ns_map = ::core::option::Option::Some(shared_dict2_new(&self::__tsr_dict::Dict::<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>::from_entries(::std::vec::Vec::new())));
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Element { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node) });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Element { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, ns_map: __tsr_field_u_ns_map, name: __tsr_field_name, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node) });
     ::core::result::Result::Ok(this)
 }
 
@@ -2786,7 +2812,7 @@ fn element_get_attribute_node(this: &Node, __tsr_in_name: ::std::vec::Vec<::core
     if element_u_is_in_html_document_and_namespace(this) {
         name = self::__tsr_text_ops::change_case(name.as_slice(), false);
     }
-    named_node_map_get_named_item(&this.with(|o| o.ref_attributes().clone()).expect("value is not undefined").expect("value is not undefined"), ::core::option::Option::Some(name))
+    named_node_map_get_named_item(&this.with(|o| o.ref_attributes().clone()).expect("value is not undefined").expect("value is not undefined"), name)
 }
 
 #[allow(clippy::ptr_arg)]
@@ -2832,13 +2858,13 @@ fn attr_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, 
     #[allow(unused_assignments)] let mut __tsr_field_attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_inc: ::core::option::Option<f64> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_ns_map: ::core::option::Option<SharedDict2> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_fieldu_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_document_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_owner_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
@@ -2870,13 +2896,13 @@ fn attr_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, 
     __tsr_field_attributes.take();
     __tsr_field_node_name.take();
     __tsr_field_u_inc.take();
-    __tsr_field_name.take();
-    __tsr_field_public_id.take();
-    __tsr_field_system_id.take();
     __tsr_field_u_ns_map.take();
+    __tsr_field_name.take();
     __tsr_field_fieldu_type.take();
     __tsr_field_document_element.take();
     __tsr_field_tag_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
     __tsr_field_internal_subset.take();
     __tsr_field_target.take();
     __tsr_field_owner_element.take();
@@ -2908,7 +2934,7 @@ fn attr_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Node, 
     __tsr_field_namespace_uri.take();
     __tsr_field_prefix = ::core::option::Option::Some(::core::option::Option::None);
     __tsr_field_owner_element = ::core::option::Option::Some(::core::option::Option::None);
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Attr { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), specified: __tsr_field_specified });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Attr { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, ns_map: __tsr_field_u_ns_map, name: __tsr_field_name, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), specified: __tsr_field_specified });
     ::core::result::Result::Ok(this)
 }
 
@@ -2921,13 +2947,13 @@ fn character_data_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>
     #[allow(unused_assignments)] let mut __tsr_field_attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_inc: ::core::option::Option<f64> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_ns_map: ::core::option::Option<SharedDict2> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_fieldu_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_document_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_owner_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
@@ -2960,13 +2986,13 @@ fn character_data_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>
     __tsr_field_attributes.take();
     __tsr_field_node_name.take();
     __tsr_field_u_inc.take();
-    __tsr_field_name.take();
-    __tsr_field_public_id.take();
-    __tsr_field_system_id.take();
     __tsr_field_u_ns_map.take();
+    __tsr_field_name.take();
     __tsr_field_fieldu_type.take();
     __tsr_field_document_element.take();
     __tsr_field_tag_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
     __tsr_field_internal_subset.take();
     __tsr_field_target.take();
     __tsr_field_owner_element.take();
@@ -2997,7 +3023,7 @@ fn character_data_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>
     if __tsr_skip_body.is_none() {
         __tsr_m2_check_symbol(symbol)?;
     }
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::CharacterData { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::CharacterData { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, ns_map: __tsr_field_u_ns_map, name: __tsr_field_name, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
     ::core::result::Result::Ok(this)
 }
 
@@ -3057,13 +3083,13 @@ fn text_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_sk
     #[allow(unused_assignments)] let mut __tsr_field_attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_inc: ::core::option::Option<f64> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_ns_map: ::core::option::Option<SharedDict2> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_fieldu_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_document_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_owner_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
@@ -3098,13 +3124,13 @@ fn text_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_sk
     __tsr_field_attributes.take();
     __tsr_field_node_name.take();
     __tsr_field_u_inc.take();
-    __tsr_field_name.take();
-    __tsr_field_public_id.take();
-    __tsr_field_system_id.take();
     __tsr_field_u_ns_map.take();
+    __tsr_field_name.take();
     __tsr_field_fieldu_type.take();
     __tsr_field_document_element.take();
     __tsr_field_tag_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
     __tsr_field_internal_subset.take();
     __tsr_field_target.take();
     __tsr_field_owner_element.take();
@@ -3140,7 +3166,7 @@ fn text_new(symbol: ::core::option::Option<self::__tsr_symbol::Symbol>, __tsr_sk
     if __tsr_skip_body.is_none() {
         __tsr_m2_check_symbol(symbol)?;
     }
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Text { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Text { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, ns_map: __tsr_field_u_ns_map, name: __tsr_field_name, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
     ::core::result::Result::Ok(this)
 }
 
@@ -3153,13 +3179,13 @@ fn comment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
     #[allow(unused_assignments)] let mut __tsr_field_attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_inc: ::core::option::Option<f64> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_ns_map: ::core::option::Option<SharedDict2> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_fieldu_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_document_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_owner_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
@@ -3194,13 +3220,13 @@ fn comment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
     __tsr_field_attributes.take();
     __tsr_field_node_name.take();
     __tsr_field_u_inc.take();
-    __tsr_field_name.take();
-    __tsr_field_public_id.take();
-    __tsr_field_system_id.take();
     __tsr_field_u_ns_map.take();
+    __tsr_field_name.take();
     __tsr_field_fieldu_type.take();
     __tsr_field_document_element.take();
     __tsr_field_tag_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
     __tsr_field_internal_subset.take();
     __tsr_field_target.take();
     __tsr_field_owner_element.take();
@@ -3234,7 +3260,7 @@ fn comment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Result<Nod
     __tsr_field_node_name = ::core::option::Option::Some(::std::vec![35, 99, 111, 109, 109, 101, 110, 116]);
     __tsr_field_node_type = ::core::option::Option::Some(8_f64);
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Comment { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::Comment { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, ns_map: __tsr_field_u_ns_map, name: __tsr_field_name, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
     ::core::result::Result::Ok(this)
 }
 
@@ -3247,13 +3273,13 @@ fn cdata_section_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
     #[allow(unused_assignments)] let mut __tsr_field_attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_inc: ::core::option::Option<f64> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_ns_map: ::core::option::Option<SharedDict2> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_fieldu_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_document_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_owner_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
@@ -3290,13 +3316,13 @@ fn cdata_section_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
     __tsr_field_attributes.take();
     __tsr_field_node_name.take();
     __tsr_field_u_inc.take();
-    __tsr_field_name.take();
-    __tsr_field_public_id.take();
-    __tsr_field_system_id.take();
     __tsr_field_u_ns_map.take();
+    __tsr_field_name.take();
     __tsr_field_fieldu_type.take();
     __tsr_field_document_element.take();
     __tsr_field_tag_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
     __tsr_field_internal_subset.take();
     __tsr_field_target.take();
     __tsr_field_owner_element.take();
@@ -3335,7 +3361,7 @@ fn cdata_section_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
     __tsr_field_node_name = ::core::option::Option::Some(::std::vec![35, 99, 100, 97, 116, 97, 45, 115, 101, 99, 116, 105, 111, 110]);
     __tsr_field_node_type = ::core::option::Option::Some(4_f64);
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::CDATASection { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::CDATASection { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, ns_map: __tsr_field_u_ns_map, name: __tsr_field_name, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
     ::core::result::Result::Ok(this)
 }
 
@@ -3348,13 +3374,13 @@ fn document_type_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
     #[allow(unused_assignments)] let mut __tsr_field_attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_inc: ::core::option::Option<f64> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_ns_map: ::core::option::Option<SharedDict2> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_fieldu_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_document_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_owner_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
@@ -3385,13 +3411,13 @@ fn document_type_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
     __tsr_field_attributes.take();
     __tsr_field_node_name.take();
     __tsr_field_u_inc.take();
-    __tsr_field_name.take();
-    __tsr_field_public_id.take();
-    __tsr_field_system_id.take();
     __tsr_field_u_ns_map.take();
+    __tsr_field_name.take();
     __tsr_field_fieldu_type.take();
     __tsr_field_document_element.take();
     __tsr_field_tag_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
     __tsr_field_internal_subset.take();
     __tsr_field_target.take();
     __tsr_field_owner_element.take();
@@ -3419,7 +3445,7 @@ fn document_type_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::Resu
     }
     __tsr_field_node_type = ::core::option::Option::Some(10_f64);
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::DocumentType { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node) });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::DocumentType { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, ns_map: __tsr_field_u_ns_map, name: __tsr_field_name, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node) });
     ::core::result::Result::Ok(this)
 }
 
@@ -3432,13 +3458,13 @@ fn document_fragment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::
     #[allow(unused_assignments)] let mut __tsr_field_attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_inc: ::core::option::Option<f64> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_ns_map: ::core::option::Option<SharedDict2> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_fieldu_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_document_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_owner_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
@@ -3469,13 +3495,13 @@ fn document_fragment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::
     __tsr_field_attributes.take();
     __tsr_field_node_name.take();
     __tsr_field_u_inc.take();
-    __tsr_field_name.take();
-    __tsr_field_public_id.take();
-    __tsr_field_system_id.take();
     __tsr_field_u_ns_map.take();
+    __tsr_field_name.take();
     __tsr_field_fieldu_type.take();
     __tsr_field_document_element.take();
     __tsr_field_tag_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
     __tsr_field_internal_subset.take();
     __tsr_field_target.take();
     __tsr_field_owner_element.take();
@@ -3504,7 +3530,7 @@ fn document_fragment_new(symbol: self::__tsr_symbol::Symbol) -> ::core::result::
     __tsr_field_node_name = ::core::option::Option::Some(::std::vec![35, 100, 111, 99, 117, 109, 101, 110, 116, 45, 102, 114, 97, 103, 109, 101, 110, 116]);
     __tsr_field_node_type = ::core::option::Option::Some(11_f64);
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::DocumentFragment { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node) });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::DocumentFragment { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, ns_map: __tsr_field_u_ns_map, name: __tsr_field_name, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node) });
     ::core::result::Result::Ok(this)
 }
 
@@ -3517,13 +3543,13 @@ fn processing_instruction_new(symbol: self::__tsr_symbol::Symbol) -> ::core::res
     #[allow(unused_assignments)] let mut __tsr_field_attributes: ::core::option::Option<::core::option::Option<NamedNodeMap>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_node_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_inc: ::core::option::Option<f64> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
-    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_u_ns_map: ::core::option::Option<SharedDict2> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_fieldu_type: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_document_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_tag_name: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_public_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
+    #[allow(unused_assignments)] let mut __tsr_field_system_id: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_internal_subset: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_target: ::core::option::Option<::std::vec::Vec<::core::primitive::u16>> = ::core::option::Option::None;
     #[allow(unused_assignments)] let mut __tsr_field_owner_element: ::core::option::Option<::core::option::Option<Node>> = ::core::option::Option::None;
@@ -3558,13 +3584,13 @@ fn processing_instruction_new(symbol: self::__tsr_symbol::Symbol) -> ::core::res
     __tsr_field_attributes.take();
     __tsr_field_node_name.take();
     __tsr_field_u_inc.take();
-    __tsr_field_name.take();
-    __tsr_field_public_id.take();
-    __tsr_field_system_id.take();
     __tsr_field_u_ns_map.take();
+    __tsr_field_name.take();
     __tsr_field_fieldu_type.take();
     __tsr_field_document_element.take();
     __tsr_field_tag_name.take();
+    __tsr_field_public_id.take();
+    __tsr_field_system_id.take();
     __tsr_field_internal_subset.take();
     __tsr_field_target.take();
     __tsr_field_owner_element.take();
@@ -3597,7 +3623,7 @@ fn processing_instruction_new(symbol: self::__tsr_symbol::Symbol) -> ::core::res
     }
     __tsr_field_node_type = ::core::option::Option::Some(7_f64);
     __tsr_m2_check_symbol(::core::option::Option::Some(symbol))?;
-    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::ProcessingInstruction { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, name: __tsr_field_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, ns_map: __tsr_field_u_ns_map, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
+    let this: Node = self::__tsr_object::Handle::new(NodeTsrObject::ProcessingInstruction { tsr_data: __tsr_field_u_u_tsru_data, value: __tsr_field_value, node_type: __tsr_field_node_type, attributes: __tsr_field_attributes, node_name: __tsr_field_node_name, inc: __tsr_field_u_inc, ns_map: __tsr_field_u_ns_map, name: __tsr_field_name, field_type: __tsr_field_fieldu_type, document_element: __tsr_field_document_element, tag_name: __tsr_field_tag_name, public_id: __tsr_field_public_id, system_id: __tsr_field_system_id, internal_subset: __tsr_field_internal_subset, target: __tsr_field_target, owner_element: __tsr_field_owner_element, first_child: __tsr_field_first_child, last_child: __tsr_field_last_child, previous_sibling: __tsr_field_previous_sibling, next_sibling: __tsr_field_next_sibling, parent_node: __tsr_field_parent_node, child_nodes: __tsr_field_child_nodes, owner_document: __tsr_field_owner_document, tsr_node_value: __tsr_field_u_u_tsru_node_value, namespace_uri: __tsr_field_namespace_uri, prefix: __tsr_field_prefix, local_name: __tsr_field_local_name, element_node: f64::from(__tsr_field_elemen_tu_node), text_node: f64::from(__tsr_field_tex_tu_node), cdata_section_node: f64::from(__tsr_field_cdat_au_sectio_nu_node), processing_instruction_node: f64::from(__tsr_field_processin_gu_instructio_nu_node), comment_node: f64::from(__tsr_field_commen_tu_node), document_node: f64::from(__tsr_field_documen_tu_node), document_type_node: f64::from(__tsr_field_documen_tu_typ_eu_node), document_fragment_node: f64::from(__tsr_field_documen_tu_fragmen_tu_node), data: __tsr_field_u_data, length: __tsr_field_length });
     ::core::result::Result::Ok(this)
 }
 
@@ -3681,8 +3707,8 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
     let split_cdata_sections: bool = opts.as_ref().expect("value is not undefined").split_cdata_sections;
     let doc: ::core::option::Option<Node> = if (node.as_ref().expect("value is not undefined").with(|o| *o.ref_node_type()) == ::core::option::Option::Some(9_f64)) && (node.is_some() && node.as_ref().expect("value is not undefined").with(|o| ::core::matches!(o, NodeTsrObject::Document { .. }))) { ::core::option::Option::Some(node.clone().expect("value is not undefined")) } else { node.as_ref().expect("value is not undefined").with(|o| o.ref_owner_document().clone()) };
     let is_html: bool = (doc.as_ref().expect("value is not undefined").with(|o| o.ref_field_type().clone()).expect("value is not undefined")).as_slice() == [104, 116, 109, 108].as_slice();
-    __tsr_m2_walk_dom(node.as_ref().expect("value is not undefined"), &Record4 { ns: ::core::option::Option::Some(::core::option::Option::Some(visible_namespaces.clone().expect("value is not undefined").expect("value is not undefined"))), tag: ::core::option::Option::None }, &mut |n: &Node, ctx: ::core::option::Option<Record4>| -> ::core::result::Result<::core::option::Option<Record4>, self::__tsr_error::Error> {
-    let namespaces: ::core::option::Option<::core::option::Option<SharedArray3>> = ctx.as_ref().expect("value is not undefined").ns.clone();
+    __tsr_m2_walk_dom(node.as_ref().expect("value is not undefined"), &Record4 { ns: visible_namespaces.clone().expect("value is not undefined").expect("value is not undefined"), tag: ::core::option::Option::None }, &mut |n: &Node, ctx: ::core::option::Option<Record4>| -> ::core::result::Result<::core::option::Option<Record4>, self::__tsr_error::Error> {
+    let namespaces: SharedArray3 = ctx.as_ref().expect("value is not undefined").ns.clone();
     let __tsr_switch26: ::core::option::Option<f64> = n.with(|o| *o.ref_node_type());
     if __tsr_switch26 == ::core::option::Option::Some(1_f64) {
         let attrs: ::core::option::Option<::core::option::Option<NamedNodeMap>> = n.with(|o| o.ref_attributes().clone());
@@ -3703,11 +3729,11 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
             }
             if !((default_ns.as_ref()).map(|__tsr_chain32| __tsr_chain32.as_deref().is_some_and(|text| !text.is_empty()))).unwrap_or(false) {
                 {
-                    let mut nsi: i64 = namespaces.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| o.ref_items().len() as i64) - 1_i64;
+                    let mut nsi: i64 = namespaces.with(|o| o.ref_items().len() as i64) - 1_i64;
                     while nsi >= 0_i64 {
                         let __tsr_at_ns_entry: f64 = nsi as f64;
-                        if (namespaces.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| self::__tsr_array_ops::at_ref((o.ref_items()).as_slice(), __tsr_at_ns_entry).expect("value is not undefined").prefix.as_ref().map(|value| value.as_deref()) == ::core::option::Option::Some(::core::option::Option::Some([].as_slice())))) && ((namespaces.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| self::__tsr_array_ops::at_ref((o.ref_items()).as_slice(), __tsr_at_ns_entry).expect("value is not undefined").namespace.clone())).as_ref().map(|value| value.as_deref()) == ::core::option::Option::Some((n.with(|o| o.ref_namespace_uri().clone())).as_deref())) {
-                            default_ns = ::core::option::Option::Some(::core::option::Option::Some(namespaces.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| self::__tsr_array_ops::at_ref((o.ref_items()).as_slice(), __tsr_at_ns_entry).expect("value is not undefined").namespace.clone()).expect("value is not undefined").expect("value is not undefined")));
+                        if (namespaces.with(|o| self::__tsr_array_ops::at_ref((o.ref_items()).as_slice(), __tsr_at_ns_entry).expect("value is not undefined").prefix.as_ref().map(|value| value.as_deref()) == ::core::option::Option::Some(::core::option::Option::Some([].as_slice())))) && ((namespaces.with(|o| self::__tsr_array_ops::at_ref((o.ref_items()).as_slice(), __tsr_at_ns_entry).expect("value is not undefined").namespace.clone())).as_ref().map(|value| value.as_deref()) == ::core::option::Option::Some((n.with(|o| o.ref_namespace_uri().clone())).as_deref())) {
+                            default_ns = ::core::option::Option::Some(::core::option::Option::Some(namespaces.with(|o| self::__tsr_array_ops::at_ref((o.ref_items()).as_slice(), __tsr_at_ns_entry).expect("value is not undefined").namespace.clone()).expect("value is not undefined").expect("value is not undefined")));
                             break;
                         }
                         nsi -= 1_i64;
@@ -3716,9 +3742,9 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
             }
             if n.with(|o| default_ns.as_ref().map(|value| value.as_deref()) != ::core::option::Option::Some((*o.ref_namespace_uri()).as_deref())) {
                 {
-                    let mut nsi: i64 = namespaces.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| o.ref_items().len() as i64) - 1_i64;
+                    let mut nsi: i64 = namespaces.with(|o| o.ref_items().len() as i64) - 1_i64;
                     while nsi >= 0_i64 {
-                        let ns_entry: ::core::option::Option<Record> = { let __tsr_index = nsi as f64; namespaces.as_ref().expect("value is not undefined").as_ref().expect("value is not undefined").with(|o| self::__tsr_array_ops::at(o.ref_items().as_slice(), __tsr_index)) };
+                        let ns_entry: ::core::option::Option<Record> = { let __tsr_index = nsi as f64; namespaces.with(|o| self::__tsr_array_ops::at(o.ref_items().as_slice(), __tsr_index)) };
                         if n.with(|o| ns_entry.as_ref().expect("value is not undefined").namespace.as_ref().map(|value| value.as_deref()) == ::core::option::Option::Some((*o.ref_namespace_uri()).as_deref())) {
                             if ((ns_entry.as_ref().expect("value is not undefined").prefix.as_ref()).map(|__tsr_chain33| __tsr_chain33.as_deref().is_some_and(|text| !text.is_empty()))).unwrap_or(false) {
                                 prefixed_node_name = ::core::option::Option::Some(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(ns_entry.as_ref().expect("value is not undefined").prefix.clone().expect("value is not undefined").expect("value is not undefined"), [58].as_slice()), node_name.as_deref().unwrap_or([117, 110, 100, 101, 102, 105, 110, 101, 100].as_slice())));
@@ -3734,7 +3760,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
             return ::core::result::Result::Err({ let __tsr_thrown = dom_exception_new(::core::option::Option::Some(self::__tsr_union::NumberOrString::String(self::__tsr_text_ops::concat(self::__tsr_text_ops::concat(::std::vec![84, 104, 101, 32, 101, 108, 101, 109, 101, 110, 116, 32, 110, 97, 109, 101, 32, 34], prefixed_node_name.as_deref().unwrap_or([117, 110, 100, 101, 102, 105, 110, 101, 100].as_slice())), [34, 32, 105, 115, 32, 110, 111, 116, 32, 97, 32, 118, 97, 108, 105, 100, 32, 88, 77, 76, 32, 81, 78, 97, 109, 101].as_slice()))), &(::core::option::Option::Some(__TSR_M5_DOM_EXCEPTION_NAME.invalid_state_error.clone()))); let __tsr_cause = __tsr_thrown.with(|o| o.ref_tsr_cause().clone()); let __tsr_error = self::__tsr_error::Error::object(__tsr_thrown.with(|o| o.ref_name().clone()), __tsr_thrown.with(|o| o.ref_message().clone()), __tsr_thrown); match __tsr_cause { ::core::option::Option::Some(cause) => __tsr_error.with_cause(cause), ::core::option::Option::None => __tsr_error } });
         }
         { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![60])); let __tsr_arg1 = prefixed_node_name.clone().map(::core::option::Option::Some); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1])) };
-        let child_namespaces: SharedArray3 = __tsr_m2_tsr_reader3(&__tsr_m2_tsr_reader3_receiver(namespaces.clone())?);
+        let child_namespaces: SharedArray3 = shared_array3_new(self::__tsr_object::operand((0_f64, ::core::primitive::f64::INFINITY,), |(__tsr_start, __tsr_end,)| namespaces.with(|o| self::__tsr_array_ops::slice(o.ref_items().as_slice(), __tsr_start, __tsr_end))).as_slice());
         {
             let mut i: f64 = 0_f64;
             while i < len {
@@ -3794,7 +3820,7 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
             { let __tsr_arg0 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![60, 47])); let __tsr_arg1 = prefixed_node_name.clone().map(::core::option::Option::Some); let __tsr_arg2 = ::core::option::Option::Some(::core::option::Option::Some(::std::vec![62])); buf.with_mut(|o| o.mut_items().extend([__tsr_arg0, __tsr_arg1, __tsr_arg2])) };
             return ::core::result::Result::Ok(::core::option::Option::None);
         }
-        ::core::result::Result::Ok(::core::option::Option::Some(Record4 { ns: ::core::option::Option::Some(::core::option::Option::Some(child_namespaces.clone())), tag: prefixed_node_name.clone() }))
+        ::core::result::Result::Ok(::core::option::Option::Some(Record4 { ns: child_namespaces.clone(), tag: prefixed_node_name.clone() }))
     } else {
         if (__tsr_switch26 == ::core::option::Option::Some(9_f64)) || (__tsr_switch26 == ::core::option::Option::Some(11_f64)) {
             if (require_well_formed && ((n.with(|o| *o.ref_node_type()).expect("value is not undefined") == 9_f64) && n.with(|o| ::core::matches!(o, NodeTsrObject::Document { .. })))) && n.with(|o| o.ref_document_element().clone()).expect("value is not undefined").is_none() {
@@ -3913,42 +3939,6 @@ fn __tsr_m2_serialize_to_string(node: ::core::option::Option<Node>, buf: &Shared
     ::core::result::Result::Ok(())
 }
 
-#[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
-fn shared_array3_new(items: &[Record]) -> SharedArray3 {
-    let mut __tsr_field_items: ::std::vec::Vec<Record>;
-    __tsr_field_items = items.to_vec();
-    let this: SharedArray3 = self::__tsr_object::Handle::new(SharedArray3TsrObject::SharedArray3 { items: __tsr_field_items });
-    this
-}
-
-#[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
-fn shared_array1_new(items: &[::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>]) -> SharedArray1 {
-    let mut __tsr_field_items: ::std::vec::Vec<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>;
-    __tsr_field_items = items.to_vec();
-    let this: SharedArray1 = self::__tsr_object::Handle::new(SharedArray1TsrObject::SharedArray1 { items: __tsr_field_items });
-    this
-}
-
-#[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
-fn shared_dict2_new(items: &self::__tsr_dict::Dict<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>) -> SharedDict2 {
-    let mut __tsr_field_items: self::__tsr_dict::Dict<::core::option::Option<::core::option::Option<::std::vec::Vec<::core::primitive::u16>>>>;
-    __tsr_field_items = items.clone();
-    let this: SharedDict2 = self::__tsr_object::Handle::new(SharedDict2TsrObject::SharedDict2 { items: __tsr_field_items });
-    this
-}
-
-#[allow(unused_mut, unused_assignments, clippy::needless_late_init)]
-#[allow(unused_variables, clippy::self_assignment, clippy::assign_op_pattern, clippy::misrefactored_assign_op, clippy::manual_swap, clippy::almost_swapped, clippy::let_and_return)]
-fn shared_dict1_new(items: &self::__tsr_dict::Dict<::core::option::Option<Node>>) -> SharedDict1 {
-    let mut __tsr_field_items: self::__tsr_dict::Dict<::core::option::Option<Node>>;
-    __tsr_field_items = items.clone();
-    let this: SharedDict1 = self::__tsr_object::Handle::new(SharedDict1TsrObject::SharedDict1 { items: __tsr_field_items });
-    this
-}
-
 #[allow(clippy::type_complexity)]
 #[allow(clippy::redundant_closure, clippy::redundant_closure_call, clippy::while_immutable_condition)]
 fn __tsr_m2_filter_node_list_builtin1(list: &NodeList, predicate: &mut dyn FnMut(::core::option::Option<Node>) -> ::core::option::Option<bool>) -> ::std::vec::Vec<::core::option::Option<Node>> {
@@ -3984,21 +3974,6 @@ fn __tsr_m2_index_of_node_list_builtin2(list: &NodeList, item: ::core::option::O
     -1_f64
 }
 
-#[allow(clippy::unnecessary_unwrap)]
-fn __tsr_m2_tsr_reader3_receiver(value: ::core::option::Option<::core::option::Option<SharedArray3>>) -> ::core::result::Result<SharedArray3, self::__tsr_error::Error> {
-    if ::core::matches!(value, ::core::option::Option::Some(::core::option::Option::None)) {
-        return ::core::result::Result::Err(self::__tsr_error::Error::new("TypeError", ::std::vec![67, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100, 32, 112, 114, 111, 112, 101, 114, 116, 105, 101, 115, 32, 111, 102, 32, 110, 117, 108, 108, 32, 40, 114, 101, 97, 100, 105, 110, 103, 32, 39, 115, 108, 105, 99, 101, 39, 41]));
-    }
-    if value.clone().flatten().is_none() {
-        return ::core::result::Result::Err(self::__tsr_error::Error::new("TypeError", ::std::vec![67, 97, 110, 110, 111, 116, 32, 114, 101, 97, 100, 32, 112, 114, 111, 112, 101, 114, 116, 105, 101, 115, 32, 111, 102, 32, 117, 110, 100, 101, 102, 105, 110, 101, 100, 32, 40, 114, 101, 97, 100, 105, 110, 103, 32, 39, 115, 108, 105, 99, 101, 39, 41]));
-    }
-    ::core::result::Result::Ok(value.expect("value is not undefined").expect("value is not undefined"))
-}
-
-fn __tsr_m2_tsr_reader3(value: &SharedArray3) -> SharedArray3 {
-    shared_array3_new(self::__tsr_object::operand((0_f64, ::core::primitive::f64::INFINITY,), |(__tsr_start, __tsr_end,)| value.with(|o| self::__tsr_array_ops::slice(o.ref_items().as_slice(), __tsr_start, __tsr_end))).as_slice())
-}
-
 #[allow(clippy::type_complexity)]
 fn __tsr_m3_find(list: &NodeList, predicate: &mut dyn FnMut(::core::option::Option<Node>) -> ::core::option::Option<bool>, _ac: ()) -> ::core::option::Option<Node> {
     __tsr_m3_find_node_list_builtin0(list, predicate)
@@ -4015,9 +3990,9 @@ fn __tsr_m3_has_own_2(object: &self::__tsr_dict::Dict<::core::option::Option<boo
     object.has(key.as_slice(), false)
 }
 
-#[allow(clippy::redundant_closure, clippy::redundant_closure_call)]
-fn __tsr_m3_has_own_3(object: &SharedDict2, key: &::core::option::Option<::std::vec::Vec<::core::primitive::u16>>) -> bool {
-    self::__tsr_object::operand(key.as_deref().unwrap_or([110, 117, 108, 108].as_slice()), |__tsr_key| object.with(|o| o.ref_items().has(__tsr_key, false)))
+#[allow(clippy::ptr_arg)]
+fn __tsr_m3_has_own_3(object: &SharedDict2, key: &::std::vec::Vec<::core::primitive::u16>) -> bool {
+    object.with(|o| o.ref_items().has(key.as_slice(), false))
 }
 
 #[allow(clippy::unnecessary_unwrap)]
@@ -4145,58 +4120,6 @@ static __TSR_M3_HTML_VOID_ELEMENTS: ::std::sync::LazyLock<Record6> = ::std::sync
 static __TSR_M3_HTML_RAW_TEXT_ELEMENTS: ::std::sync::LazyLock<self::__tsr_dict::Dict<::core::option::Option<bool>>> = ::std::sync::LazyLock::new(|| self::__tsr_dict::Dict::<::core::option::Option<bool>>::from_entries(::std::vec![(::std::vec![115, 99, 114, 105, 112, 116], ::core::option::Option::Some(false)), (::std::vec![115, 116, 121, 108, 101], ::core::option::Option::Some(false)), (::std::vec![116, 101, 120, 116, 97, 114, 101, 97], ::core::option::Option::Some(true)), (::std::vec![116, 105, 116, 108, 101], ::core::option::Option::Some(true))]));
 
 static __TSR_M5_DOM_EXCEPTION_NAMES: ::std::sync::LazyLock<::std::vec::Vec<::std::vec::Vec<::core::primitive::u16>>> = ::std::sync::LazyLock::new(|| ::std::vec![::std::vec![69, 114, 114, 111, 114], ::std::vec![73, 110, 100, 101, 120, 83, 105, 122, 101, 69, 114, 114, 111, 114], ::std::vec![68, 111, 109, 115, 116, 114, 105, 110, 103, 83, 105, 122, 101, 69, 114, 114, 111, 114], ::std::vec![72, 105, 101, 114, 97, 114, 99, 104, 121, 82, 101, 113, 117, 101, 115, 116, 69, 114, 114, 111, 114], ::std::vec![87, 114, 111, 110, 103, 68, 111, 99, 117, 109, 101, 110, 116, 69, 114, 114, 111, 114], ::std::vec![73, 110, 118, 97, 108, 105, 100, 67, 104, 97, 114, 97, 99, 116, 101, 114, 69, 114, 114, 111, 114], ::std::vec![78, 111, 68, 97, 116, 97, 65, 108, 108, 111, 119, 101, 100, 69, 114, 114, 111, 114], ::std::vec![78, 111, 77, 111, 100, 105, 102, 105, 99, 97, 116, 105, 111, 110, 65, 108, 108, 111, 119, 101, 100, 69, 114, 114, 111, 114], ::std::vec![78, 111, 116, 70, 111, 117, 110, 100, 69, 114, 114, 111, 114], ::std::vec![78, 111, 116, 83, 117, 112, 112, 111, 114, 116, 101, 100, 69, 114, 114, 111, 114], ::std::vec![73, 110, 85, 115, 101, 65, 116, 116, 114, 105, 98, 117, 116, 101, 69, 114, 114, 111, 114], ::std::vec![73, 110, 118, 97, 108, 105, 100, 83, 116, 97, 116, 101, 69, 114, 114, 111, 114], ::std::vec![83, 121, 110, 116, 97, 120, 69, 114, 114, 111, 114], ::std::vec![73, 110, 118, 97, 108, 105, 100, 77, 111, 100, 105, 102, 105, 99, 97, 116, 105, 111, 110, 69, 114, 114, 111, 114], ::std::vec![78, 97, 109, 101, 115, 112, 97, 99, 101, 69, 114, 114, 111, 114], ::std::vec![73, 110, 118, 97, 108, 105, 100, 65, 99, 99, 101, 115, 115, 69, 114, 114, 111, 114], ::std::vec![86, 97, 108, 105, 100, 97, 116, 105, 111, 110, 69, 114, 114, 111, 114], ::std::vec![84, 121, 112, 101, 77, 105, 115, 109, 97, 116, 99, 104, 69, 114, 114, 111, 114], ::std::vec![83, 101, 99, 117, 114, 105, 116, 121, 69, 114, 114, 111, 114], ::std::vec![78, 101, 116, 119, 111, 114, 107, 69, 114, 114, 111, 114], ::std::vec![65, 98, 111, 114, 116, 69, 114, 114, 111, 114], ::std::vec![85, 82, 76, 77, 105, 115, 109, 97, 116, 99, 104, 69, 114, 114, 111, 114], ::std::vec![81, 117, 111, 116, 97, 69, 120, 99, 101, 101, 100, 101, 100, 69, 114, 114, 111, 114], ::std::vec![84, 105, 109, 101, 111, 117, 116, 69, 114, 114, 111, 114], ::std::vec![73, 110, 118, 97, 108, 105, 100, 78, 111, 100, 101, 84, 121, 112, 101, 69, 114, 114, 111, 114], ::std::vec![68, 97, 116, 97, 67, 108, 111, 110, 101, 69, 114, 114, 111, 114], ::std::vec![69, 110, 99, 111, 100, 105, 110, 103, 69, 114, 114, 111, 114], ::std::vec![78, 111, 116, 82, 101, 97, 100, 97, 98, 108, 101, 69, 114, 114, 111, 114], ::std::vec![85, 110, 107, 110, 111, 119, 110, 69, 114, 114, 111, 114], ::std::vec![67, 111, 110, 115, 116, 114, 97, 105, 110, 116, 69, 114, 114, 111, 114], ::std::vec![68, 97, 116, 97, 69, 114, 114, 111, 114], ::std::vec![84, 114, 97, 110, 115, 97, 99, 116, 105, 111, 110, 73, 110, 97, 99, 116, 105, 118, 101, 69, 114, 114, 111, 114], ::std::vec![82, 101, 97, 100, 79, 110, 108, 121, 69, 114, 114, 111, 114], ::std::vec![86, 101, 114, 115, 105, 111, 110, 69, 114, 114, 111, 114], ::std::vec![79, 112, 101, 114, 97, 116, 105, 111, 110, 69, 114, 114, 111, 114], ::std::vec![78, 111, 116, 65, 108, 108, 111, 119, 101, 100, 69, 114, 114, 111, 114], ::std::vec![79, 112, 116, 79, 117, 116, 69, 114, 114, 111, 114]]);
-
-pub type __TsrFn71 = self::__tsr_func::Func<dyn Fn(&Node, &Node, ::core::option::Option<::core::option::Option<Node>>) -> ::core::result::Result<::core::option::Option<Node>, self::__tsr_error::Error> + Send + Sync>;
-
-#[allow(dead_code)]
-pub mod __tsr_func {
-    /// The closure, its traced environment and the original function identity
-    /// for signature adapters. An adapter keeps its source alive by capturing it.
-    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub super::__tsr_object::Env, pub usize);
-
-    impl<F: ?Sized> Func<F> {
-        pub fn identity(&self) -> usize {
-            if self.2 == 0 { ::std::sync::Arc::as_ptr(&self.0).cast::<()>() as usize } else { self.2 }
-        }
-
-        /// The slot a closure that refers to itself reads its function value from, holding a
-        /// weak reference so the function value does not keep itself alive.
-        pub fn slot() -> ::std::sync::Arc<::std::sync::OnceLock<::std::sync::Weak<F>>> {
-            ::std::sync::Arc::new(::std::sync::OnceLock::new())
-        }
-
-        /// Fills `slot` with this function value, once it is made.
-        pub fn fill(self, slot: &::std::sync::OnceLock<::std::sync::Weak<F>>) -> Self {
-            let _ = slot.set(::std::sync::Arc::downgrade(&self.0));
-            self
-        }
-
-        /// The function value from its slot, read by its own closure (which runs only while it
-        /// is alive).
-        pub fn from_slot(slot: &::std::sync::OnceLock<::std::sync::Weak<F>>) -> Self {
-            let function = slot.get().and_then(::std::sync::Weak::upgrade).expect("a function value runs while it is alive");
-            Self(function, ::core::default::Default::default(), 0)
-        }
-    }
-
-    impl<F: ?Sized> Clone for Func<F> {
-        fn clone(&self) -> Self {
-            Self(::std::sync::Arc::clone(&self.0), self.1.clone(), self.2)
-        }
-    }
-
-    impl<F: ?Sized> PartialEq for Func<F> {
-        fn eq(&self, other: &Self) -> bool {
-            self.identity() == other.identity()
-        }
-    }
-
-    impl<F: ?Sized> ::core::fmt::Debug for Func<F> {
-        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-            f.write_str("[Function]")
-        }
-    }
-}
 
 pub mod __tsr_error {
     #![allow(dead_code)]

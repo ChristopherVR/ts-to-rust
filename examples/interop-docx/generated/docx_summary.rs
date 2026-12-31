@@ -40231,6 +40231,8 @@ pub mod __tsr_host_console {
                 }
                 out
             }
+            // (An object without a prototype has no string.)
+            Value::Object(object) if object.class == Some("[Object: null prototype]") => return None,
             Value::Object(_) | Value::Circular(_) => units("[object Object]"),
             Value::Map(_) => units("[object Map]"),
             Value::Set(_) => units("[object Set]"),
@@ -40936,6 +40938,8 @@ pub mod __tsr_dyn {
         // The program's symbol ids carry identity independently of their descriptions.
         // String enumeration and JSON serialization never visit this insertion order.
         symbols: Vec<(u64, Value)>,
+        // Made by `Object.create(null)`: it has no prototype and inherits nothing.
+        bare: bool,
     }
 
     fn insert_symbol(entries: &mut Vec<(u64, Value)>, id: u64, item: Value) {
@@ -40966,6 +40970,11 @@ pub mod __tsr_dyn {
                     self.define_symbol(*id, value.clone());
                 }
             }).expect("non-nullish spread source");
+        }
+
+        /// `Object.create(null)`.
+        pub fn without_prototype() -> Value {
+            Self { bare: true, ..Self::default() }.finish()
         }
 
         pub fn finish(self) -> Value {
@@ -41230,6 +41239,7 @@ pub mod __tsr_dyn {
             Value::Text(_) => &["String", "Object"],
             Value::Number(_) => &["Number", "Object"],
             Value::Bool(_) => &["Boolean", "Object"],
+            Value::Object(object) if read(object).bare => &[],
             Value::Object(_) | Value::Reason(_) | Value::Host(_) => &["Object"],
             Value::Undefined | Value::Null | Value::Function(_) => &[],
         }
@@ -41254,6 +41264,7 @@ pub mod __tsr_dyn {
                     || BUILTINS.iter().any(|row| row.0 == "Object" && is(key, row.1))
                     || is(key, "__proto__")
             }
+            Value::Object(object) if read(object).bare => false,
             _ => builtin(value, key).is_some() || is(key, "__proto__"),
         }
     }
@@ -41358,7 +41369,8 @@ pub mod __tsr_dyn {
                     .map(|(key, value)| Some((::std::borrow::Cow::Owned(key), shown_in(&value, stack)?)))
                     .collect::<Option<Vec<_>>>();
                 stack.pop();
-                Shown::Object(Object { id: 0, class: None, fields: fields?, accessors: &[] })
+                let class = value.is_bare().then_some("[Object: null prototype]");
+                Shown::Object(Object { id: 0, class, fields: fields?, accessors: &[] })
             }
             Value::Function(_) | Value::Reason(_) => return None,
             Value::Host(object) => *object.shown(stack)?.downcast::<Shown>().ok()?,
@@ -41712,7 +41724,7 @@ pub mod __tsr_dyn {
                     *write(&items.properties) = properties;
                 }
                 Self::Object(object) => {
-                    let mut next = Object::default();
+                    let mut next = Object { bare: read(object).bare, ..Object::default() };
                     for (key, item) in entries { next.insert(&key, item); }
                     *write(object) = next;
                 }
@@ -42039,7 +42051,7 @@ pub mod __tsr_dyn {
             match self {
                 Self::Object(object) => {
                     let mut object = write(object);
-                    if object.get(key).is_none() && is(key, "__proto__") {
+                    if object.get(key).is_none() && is(key, "__proto__") && !object.bare {
                         panic!("setting __proto__ of a dynamically typed object is unsupported");
                     }
                     object.insert(key, item);
@@ -42294,6 +42306,7 @@ pub mod __tsr_dyn {
                 Some(_) => return Err(not_function(callee)),
             }
             Ok(match self {
+                Self::Object(object) if read(object).bare => return Err(not_function(callee)),
                 // Object.prototype.toString, whatever own `valueOf` the object has.
                 Self::Object(_) => units("[object Object]"),
                 _ => self.to_text()?,
@@ -42311,6 +42324,7 @@ pub mod __tsr_dyn {
                 Self::Undefined | Self::Null => return self.get(&constructor),
                 Self::Object(object) => match read(object).get(&constructor).cloned() {
                     Some(own) => return own.get(&units("name")),
+                    None if read(object).bare => return Self::Undefined.get(&units("name")),
                     None => "Object",
                 },
                 Self::Array(array) => match read(&array.properties).get(&constructor).cloned() {
@@ -42902,6 +42916,11 @@ pub mod __tsr_dyn {
         /// inherited `toString` gives `[object Object]` and its inherited `valueOf` the object
         /// itself; an own data property of either name is not callable and is passed over, so
         /// an own `toString` leaves no primitive (whichever method is tried first).
+        /// Whether this is an object `Object.create(null)` made.
+        pub fn is_bare(&self) -> bool {
+            matches!(self, Self::Object(object) if read(object).bare)
+        }
+
         fn object_primitive(&self) -> Result<Vec<u16>, Thrown> {
             for name in ["toString", "valueOf"] {
                 if let Some(Value::Function(_)) = self.own_method(name) {
@@ -42910,7 +42929,7 @@ pub mod __tsr_dyn {
                     );
                 }
             }
-            if self.own_method("toString").is_some() {
+            if self.own_method("toString").is_some() || self.is_bare() {
                 return Err(not_primitive());
             }
             Ok(units("[object Object]"))
