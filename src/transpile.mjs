@@ -3,9 +3,10 @@ import { isDeepStrictEqual } from 'node:util';
 import ts from 'typescript';
 import { argumentReader } from './arguments.mjs';
 import vm from 'node:vm';
-import { consumerFiles, originalCalleeText, lowerPackages, omitsConversion, originOf, packageHost, SELECTED } from './js-lane.mjs';
+import { consumerFiles, loadPackages, originalCalleeText, lowerPackages, omitsConversion, originOf, packageHost, rewritePackageUses, SELECTED } from './js-lane.mjs';
 import { workspaceRoot } from './workspace-root.mjs';
 import { domTypeEdits, assertionEdits, domAssertions, domTypeNote, importEdit, XMLDOM } from './dom-types.mjs';
+import { SET_LATER } from './js-emit.mjs';
 import { JsError } from './js-model.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { instantiated, rewriteNamespaces } from './namespaces.mjs';
@@ -558,17 +559,23 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
       // The TypeScript modules that may import a compiled package: the program's own (before
       // the packages are typed, a package import resolves to its declarations) and those of
       // every package compiled from source.
-      const callers = ts.createProgram({ rootNames: hostRoots(input, options), options, host: createCompilerHost(options) });
-      written = callers;
-      const programFiles = callers.getSourceFiles()
+      let callers = ts.createProgram({ rootNames: hostRoots(input, options), options, host: createCompilerHost(options) });
+      const programFilesOf = made => made.getSourceFiles()
         .filter(file => !file.isDeclarationFile && !file.fileName.split(/[\\/]/u).includes('node_modules'));
-      const sources = [...new Set([...programFiles.map(file => resolve(file.fileName)),
+      const sources = [...new Set([...programFilesOf(callers).map(file => resolve(file.fileName)),
         ...packageSourceFiles(packageSources).map(file => resolve(file))])];
+      // Uses of the packages' objects their declarations leave out (see src/undeclared-members.mjs).
+      const projectRoot = project && workspaceRoot(dirname(project));
+      const packages = loadPackages(input, projectRoot, compilePackages, builtinPackages);
+      const beyond = rewritePackageUses(callers, sources, packages);
+      if (beyond) callers = beyond.program;
+      written = callers;
+      const programFiles = programFilesOf(callers);
       // lib.dom's node types name the compiled xmldom classes (see src/dom-types.mjs).
       dom = compilePackages.includes(XMLDOM) ? domTypeEdits(callers, programFiles) : undefined;
       if (dom && !dom.edits.size) dom = undefined;
-      lowered = lowerPackages(input, project && workspaceRoot(dirname(project)), compilePackages, sources, { builtinPackages, callers,
-        programEdits: dom?.edits,
+      lowered = lowerPackages(input, projectRoot, compilePackages, sources, { callers, packages,
+        programEdits: new Map([...beyond?.edits ?? [], ...dom?.edits ?? []]),
         // (A program that only names the types gets its nodes from a caller, made by these.)
         programImports: dom && new Map([[XMLDOM, new Set([...dom.classes, 'DOMImplementation', 'DOMParser'])]]) });
     } catch (error) {
@@ -1592,7 +1599,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   const instanceViews = createInstanceViews({ checker, fail, textUnits: text => textUnits(text), classList: () => classList,
     errorRoot: () => errorRoot, classInstance: type => classInstance(type), extendsClass: (info, other) => extendsClass(info, other),
     classType: info => classType(info), errorOwnFields: (info, node, own) => errorOwnFields(info, node, own),
-    ownFields: info => ownFields(info), instanceSnapshot: (info, object, node) => instanceSnapshot(info, object, node),
+    ownFields: (info, node) => ownFields(info, node), instanceSnapshot: (info, object, node) => instanceSnapshot(info, object, node),
     dataReasons: () => dataReasons, thrownClasses: () => thrownClasses(true), ownMembers: info => ownMembers(info),
     source: () => source,
     unboxable: type => dynamic.unboxable(type), recordFields: type => recordFields(type),
@@ -9295,6 +9302,28 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     return { type: 'f64', ir: numberIr('f64', Object.is(read.value, -0) ? '-0' : String(read.value)) };
   }
 
+  // `if (this.handlers.error) for (...; i < this.handlers.error.length; ...) { call(); }` in the code
+  // of a package: a call of the loop's body can take the list away, and JavaScript then throws a
+  // TypeError, which the package may catch.
+  function rereadInLoop(node, value) {
+    let inner = node;
+    let read = readProperty(inner);
+    // (The list a shared handle holds: `handlers.error.items.length`.)
+    if (read === 'items') {
+      inner = inner.parent;
+      while (ts.isParenthesizedExpression(inner)) inner = inner.parent;
+      read = readProperty(inner);
+    }
+    if (read !== 'length' || !originOf(node.getSourceFile(), node.getStart())) return value;
+    const loop = ts.findAncestor(node, parent => ts.isForStatement(parent) || ts.isWhileStatement(parent) || ts.isFunctionLike(parent));
+    const test = loop && (ts.isForStatement(loop) ? loop.condition : ts.isWhileStatement(loop) ? loop.expression : undefined);
+    const calls = child => ts.isCallExpression(child) || ts.isNewExpression(child) || ts.forEachChild(child, calls);
+    if (!test || node.pos < test.pos || node.end > test.end || !calls(loop.statement)) return value;
+    const declared = checker.getTypeOfSymbol(checker.getSymbolAtLocation(node.name));
+    if ((declared.isUnion() ? declared.types : [declared]).some(part => part.flags & ts.TypeFlags.Null)) return value;
+    return { ...value, ir: expectProperty(value.ir.value, node, read, 'undefined') };
+  }
+
   function expression(node, locals) {
     // The object of a union member read already evaluated into a temporary (see unionDispatch).
     if (forcedObject?.node === node) return forcedObject.value;
@@ -9321,6 +9350,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     if (claimed) return claimed;
     let value = lowerExpression(node, locals);
     if (ts.isElementAccessExpression(node)) value = tupleArrays.read(node, value);
+    if (value?.ir?.kind === 'unwrap' && ts.isPropertyAccessExpression(node)) value = rereadInLoop(node, value);
     missingAsNull(value, node);
     if (ts.isCallExpression(node)) liveUnsupported(node);
     if (erased.size && value?.type === DYN) value = widening.present(value, node);
@@ -14642,7 +14672,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         if (info.abstract) continue;
         const label = inspectedClassName(info);
         if (!label) unsupported('an object of an anonymous class');
-        let fields = ownFields(info).map(field => {
+        let fields = ownFields(info, node).map(field => {
           if (hasFn(field.type) || /^func</u.test(field.type)) unsupported(`an object with the function field ${field.key}`);
           const symbol = field.decl && (ts.isParameter(field.decl)
             ? checker.getSymbolsOfParameterPropertyDeclaration(field.decl, field.key).find(item => item.flags & ts.SymbolFlags.Property)
@@ -27863,7 +27893,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       const reason = (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) && unnarrowedReason(node.right, locals);
       if (!reason) return undefined;
       const found = info => {
-        if (OBJECT_PROTOTYPE_KEYS.has(key.text) || ownFields(info).some(field => field.key === key.text)) return true;
+        if (OBJECT_PROTOTYPE_KEYS.has(key.text) || ownFields(info, node).some(field => field.key === key.text)) return true;
         for (let current = info; current; current = current.base) if (current.members.has(key.text)) return true;
         if (info.root !== errorRoot) return false;
         // Error.prototype's members, and the own properties Error's constructor defines.
@@ -28213,7 +28243,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         fail(node, 'JSON.stringify of a caught value that may be an object of a class defining toJSON is unsupported; narrow it with instanceof first');
       }
     }
-    const fields = errorRoot && info.root === errorRoot ? errorOwnFields(info, node, own) : ownFields(info);
+    const fields = errorRoot && info.root === errorRoot ? errorOwnFields(info, node, own) : ownFields(info, node);
     // A property only some objects have: one snapshot with it, one without.
     const split = list => {
       const conditional = list.find(field => field.presence);
@@ -28346,11 +28376,27 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     return keys.filter(entry => own || !entry.hidden);
   }
 
+  // A property of a package's object that its constructor does not always set: some objects of the
+  // class do not have it, and those that do got it in an order of their own.
+  function laterField(info) {
+    for (let current = info; current; current = current.base) {
+      const later = current.fields.find(({ decl }) => decl && ts.isPropertyDeclaration(decl) && decl.initializer
+        && decl.getSourceFile().text.slice(decl.initializer.end, decl.end).includes(SET_LATER));
+      if (later) return later;
+    }
+    return undefined;
+  }
+
   // The own string-keyed fields of an object of the class `info`, in the order JavaScript defines
   // them: each class's parameter properties, then its declared fields, base classes first.
-  function ownFields(info) {
+  function ownFields(info, node) {
     const chain = [];
     for (let current = info; current; current = current.base) chain.unshift(current);
+    const later = laterField(info);
+    if (later) {
+      fail(node ?? later.decl, `the own properties of a ${info.tsName ?? info.name} of a compiled package are unsupported: `
+        + `${later.key.replace(/^(?:tsrOwn|__tsr)_/u, '')} is one that only some of them have`);
+    }
     return chain.flatMap(current => {
       const fields = current.fields.filter(field => !field.internal && !field.key.startsWith('#') && field.key !== '[index]'
         && !(field.decl?.name && ts.isComputedPropertyName(field.decl.name)));
@@ -28403,6 +28449,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
             if (!returned || !ts.isStringLiteral(returned) && !ts.isNoSubstitutionTemplateLiteral(returned)) return false;
             tag = returned.text;
           }
+          if (laterField(info)) return false;
           const fields = ownFields(info);
           const shown = [];
           for (const field of fields) {

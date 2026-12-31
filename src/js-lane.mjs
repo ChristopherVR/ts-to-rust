@@ -19,6 +19,7 @@ import { emitPackage, mapPosition, virtualPath } from './js-emit.mjs';
 import { refusedDestructured } from './js-rewrites.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { applyEdits } from './source-edits.mjs';
+import { rewriteUndeclaredMembers, unreadableView } from './undeclared-members.mjs';
 
 // Typed module source file -> its JavaScript origin, for diagnostics.
 const origins = new WeakMap();
@@ -111,6 +112,7 @@ function requireHost(pkg) {
   // A module read with its wrapper function blanked out (see unwrapModule in js-packages).
   const getSourceFile = host.getSourceFile.bind(host);
   host.getSourceFile = (fileName, languageVersion, ...rest) => {
+    if (pkg.typesText !== undefined && resolve(fileName) === resolve(pkg.types)) return ts.createSourceFile(fileName, pkg.typesText, languageVersion, true);
     const text = pkg.modules.get(resolve(fileName))?.text;
     return text === undefined ? getSourceFile(fileName, languageVersion, ...rest)
       : ts.createSourceFile(fileName, text, languageVersion, true, ts.ScriptKind.JS);
@@ -166,6 +168,10 @@ function analyzePackage(pkg, errors, imported, argumentsAt, memberNames) {
 function typedPackage(pkg, names, argumentsAt, inputs, memberNames) {
   const typed = called => {
     const { model, types } = analyzePackage(pkg, undefined, names, argumentsAt, called);
+    for (const view of pkg.views ?? []) {
+      const failure = unreadableView(view, types.heldValues(view.file, view.method));
+      if (failure) jsFail(view.node, `reading a property of a member the package's declarations leave out: ${failure}`);
+    }
     const used = types.consumerMethods.size
       ? new Set(inputs.flatMap(input => [...usedNames(input, types.consumerMethods)]))
       : memberNames;
@@ -182,15 +188,30 @@ function typedPackage(pkg, names, argumentsAt, inputs, memberNames) {
   }
 }
 
+export function loadPackages(input, projectRoot, names, builtinPackages) {
+  const builtins = builtinPackageMap(builtinPackages);
+  return names.map(name => loadPackage(name, dirname(input), projectRoot, { builtinPackages: builtins }));
+}
+
+// What the program does with the packages' objects beyond their declarations, written as ordinary
+// code (src/undeclared-members.mjs): the program to analyze in place of `callers`, with the edits
+// `lowerPackages` starts from (every module written anew), or undefined.
+export function rewritePackageUses(callers, sources, packages) {
+  const found = rewriteUndeclaredMembers(callers, sources, packages);
+  if (!found) return undefined;
+  for (const [source, file] of found.origins) setRewrittenOrigin(source, file);
+  for (const pkg of packages) pkg.views = found.views.filter(view => view.pkg === pkg);
+  return { program: found.program, edits: new Map([...found.origins.keys()].map(source => [source, []])) };
+}
+
 // Analyze the packages and return the typed modules that replace their JavaScript. `sources`
 // are the program's TypeScript modules (the input and every module it reaches): a package
 // imported by a dependency of the input keeps what that dependency imports and names.
 // `programEdits` (source file -> edits of its text) rewrite program modules before the packages'
 // consumer edits apply, and `programImports` (package name -> export names) are imported as
 // well as what the modules' own import declarations name (see src/dom-types.mjs).
-export function lowerPackages(input, projectRoot, names, sources = [input], { builtinPackages = [], callers, programEdits, programImports } = {}) {
-  const builtins = builtinPackageMap(builtinPackages);
-  const packages = names.map(name => loadPackage(name, dirname(input), projectRoot, { builtinPackages: builtins }));
+export function lowerPackages(input, projectRoot, names, sources = [input], { builtinPackages = [], callers, programEdits, programImports,
+  packages = loadPackages(input, projectRoot, names, builtinPackages) } = {}) {
   // Each package is analyzed with the packages it requires; one package's modules cannot be
   // analyzed twice (selected on its own and required by another, or required by two).
   const analyzedBy = new Map();
@@ -230,6 +251,11 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
       edits.get(source).push({ start, end: start, text: (startsStatement(node) ? ';' : '') + '(' },
         { start: node.end, end: node.end, text: ` as ${SELECTED} ${text}${optional ? ' | undefined' : ''})` });
     }
+    for (const [arg, parameters] of selectedCallbacks(argumentsAt, pkg)) {
+      const source = arg.getSourceFile();
+      if (!edits.has(source)) edits.set(source, []);
+      edits.get(source).push(...callbackEdits(arg, parameters));
+    }
     environment.push(...model.environment);
     for (const file of files.values()) virtual.set(resolve(file.path), file);
     if (process.env.TS_TO_RUST_DUMP_PACKAGE) for (const file of files.values()) process.stderr.write(`--- ${file.path}\n${file.text}\n`);
@@ -249,6 +275,56 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
 // Marks an assertion that gives a call the result its arguments select in the package's
 // declarations. The value is checked where it is read.
 export const SELECTED = '/*selected result*/';
+
+// The callbacks the program passes to a package whose parameters a type parameter types.
+function selectedCallbacks(argumentsAt, pkg) {
+  const found = new Map();
+  for (const item of argumentsAt?.selectedParameters ?? []) {
+    if (!pkg.types || resolve(item.decl.getSourceFile().fileName) !== resolve(pkg.types)) continue;
+    found.set(item.arg, [...found.get(item.arg) ?? [], item]);
+  }
+  return found;
+}
+
+// `on('data', chunk => use(chunk))` with the chunk asserted to be what the declarations say of it
+// (checked where it is read):
+//   on('data', chunk_ => { const chunk = chunk_ as Uint8Array; use(chunk); })
+function callbackEdits(arg, parameters) {
+  const source = arg.getSourceFile();
+  let fn = arg;
+  while (ts.isParenthesizedExpression(fn)) fn = fn.expression;
+  if (ts.isIdentifier(fn)) {
+    const names = Array.from({ length: parameters[0].count }, (_, i) => `tsrGiven${i}`);
+    const values = names.map((name, i) => { const item = parameters.find(({ index }) => index === i); return item ? `${name} as ${SELECTED} ${item.text}` : name; });
+    return [{ start: fn.getStart(source), end: fn.end, text: `(${names.join(', ')}) => ${fn.text}(${values.join(', ')})` }];
+  }
+  if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return [];
+  const edits = [], lines = [];
+  for (const { index, text, error } of parameters) {
+    const parameter = fn.parameters[index];
+    if (!parameter) continue;
+    if (!ts.isIdentifier(parameter.name) || parameter.initializer || parameter.dotDotDotToken) return [];
+    const { text: name } = parameter.name;
+    let assigned = false;
+    (function visit(node) {
+      if (ts.isIdentifier(node) && node.text === name && (ts.isPrefixUnaryExpression(node.parent) || ts.isPostfixUnaryExpression(node.parent)
+          || ts.isBinaryExpression(node.parent) && node.parent.left === node && ts.isAssignmentOperator(node.parent.operatorToken.kind))) assigned = true;
+      ts.forEachChild(node, visit);
+    })(fn.body);
+    edits.push({ start: parameter.name.getStart(source), end: parameter.end, text: `tsrGiven_${name}` });
+    // (What a package catches and passes on is `unknown` there; the program is told it is an Error.)
+    if (error) lines.push(`if (!(tsrGiven_${name} instanceof Error)) throw new TypeError('${name} is not an Error, as the declarations say');`);
+    lines.push(error ? `${assigned ? 'let' : 'const'} ${name}: ${text} = tsrGiven_${name};`
+      : `${assigned ? 'let' : 'const'} ${name} = tsrGiven_${name} as ${SELECTED} ${text};`);
+  }
+  if (!lines.length) return [];
+  if (ts.isBlock(fn.body)) edits.push({ start: fn.body.getStart(source) + 1, end: fn.body.getStart(source) + 1, text: ` ${lines.join(' ')}`, order: -1 });
+  else {
+    edits.push({ start: fn.body.getStart(source), end: fn.body.getStart(source), text: `{ ${lines.join(' ')} ${parameters[0].void ? '' : 'return '}`, order: -1 },
+      { start: fn.body.end, end: fn.body.end, text: '; }', order: 1 });
+  }
+  return edits;
+}
 
 // Whether a call starts a statement that an unfinished line precedes, which a parenthesis
 // before the call would continue.

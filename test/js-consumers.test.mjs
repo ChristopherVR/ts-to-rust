@@ -1,7 +1,7 @@
 // What a program may do with the objects of a JavaScript package compiled from source beyond what
 // the package's declarations say, and how it may load the package. (jszip: test/jszip.test.mjs.)
 import test from 'node:test';
-import { matchesNode } from './support/packages.mjs';
+import { matchesNode, refuses } from './support/packages.mjs';
 
 // A CommonJS package: a class with a table of functions, module data its code changes while
 // loading, and a static whose value cannot be a constant.
@@ -82,3 +82,258 @@ export function names(): string {
   return Object.keys(new Shelf().add('a', 'one').add('b', 'two').items).join();
 }
 `, ['--compile-package', 'shelf']));
+
+// A CommonJS package whose declarations leave out much of what its objects have: a property that
+// is an object of a class, text, bytes or a promise, another that is set for some objects only,
+// and a method that gives a stream. (jszip is made so.)
+const SPOOL = { spool: {
+  'package.json': JSON.stringify({ name: 'spool', main: 'index.js', types: 'index.d.ts' }),
+  'index.d.ts': `declare class Spool {
+  entries: { [name: string]: Spool.Entry };
+  put(name: string, data: string | Uint8Array): this;
+  pack(name: string, text: string, size: number): this;
+  get(name: string): Spool.Entry | null;
+  lengths(): Promise<string>;
+}
+declare namespace Spool {
+  interface Kinds { text: string; bytes: Uint8Array; length: number }
+  interface Entry { name: string; read<T extends keyof Kinds>(kind: T, note?: (text: string) => void): Promise<Kinds[T]> }
+  interface Source<T> {
+    on(event: 'data', callback: (chunk: T, at: number) => void): this;
+    on(event: 'end', callback: () => void): this;
+    on(event: 'error', callback: (error: Error) => void): this;
+    pause(): this;
+    resume(): this;
+  }
+}
+export = Spool;
+`,
+  'index.js': `'use strict';
+var Entry = require('./entry');
+var Packed = require('./packed');
+function Spool() { this.entries = Object.create(null); }
+Spool.prototype = {
+  put: function (name, data) { this.entries[name] = new Entry(name, data); return this; },
+  pack: function (name, text, size) {
+    var entry = new Entry(name, new Packed(text, size));
+    entry.rawName = '/' + name;
+    this.entries[name] = entry;
+    return this;
+  },
+  get: function (name) { return this.entries[name] || null; },
+  lengths: function () {
+    var entries = this.entries;
+    return Promise.all(Object.keys(entries).map(function (name) { return entries[name].read('length'); })).then(function (list) { return list.join('+'); });
+  }
+};
+module.exports = Spool;
+`,
+  'packed.js': `'use strict';
+function Packed(text, size) { this.text = text; this.size = size; }
+Packed.prototype = { open: function () { if (this.size < 0) throw new RangeError('bad size'); return this.text; } };
+module.exports = Packed;
+`,
+  'entry.js': `'use strict';
+var Packed = require('./packed');
+var Source = require('./source');
+function Entry(name, data) { this.name = name; this._data = data; }
+Entry.prototype = {
+  chunks: function (kind) {
+    if (!kind) throw new Error('no kind');
+    var data = this._data instanceof Packed ? null : this._data, packed = this._data instanceof Packed ? this._data : null;
+    return new Source(function () {
+      var value = packed ? packed.open() : data;
+      return typeof value === 'string' ? new Uint8Array(Buffer.from(value)) : value;
+    });
+  },
+  read: function (kind, note) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var parts = [];
+      if (note) note(self.name);
+      self.chunks(kind).on('data', function (chunk) { parts.push(chunk); }).on('error', function (error) { reject(error); }).on('end', function () {
+        var whole = Buffer.concat(parts);
+        resolve(kind === 'text' ? whole.toString() : kind === 'length' ? whole.length : new Uint8Array(whole));
+      }).resume();
+    });
+  }
+};
+module.exports = Entry;
+`,
+  'source.js': `'use strict';
+function Source(open) {
+  this.open = open; this.bytes = null; this.at = 0; this.paused = true; this.done = false;
+  this.listeners = { data: [], end: [], error: [] };
+}
+Source.prototype = {
+  on: function (event, callback) { this.listeners[event].push(callback); return this; },
+  emit: function (event, value, at) {
+    for (var i = 0; i < this.listeners[event].length; i++) this.listeners[event][i].call(this, value, at);
+  },
+  pause: function () { this.paused = true; return this; },
+  resume: function () {
+    var self = this;
+    this.paused = false;
+    setTimeout(function () { self.step(); }, 0);
+    return this;
+  },
+  step: function () {
+    if (this.paused || this.done) return;
+    try { if (!this.bytes) this.bytes = this.open(); } catch (error) { this.done = true; this.emit('error', error); return; }
+    if (this.at >= this.bytes.length) { this.done = true; this.emit('end'); return; }
+    var chunk = this.bytes.subarray(this.at, this.at + 4), at = this.at;
+    this.at += 4;
+    this.emit('data', chunk, at);
+    if (!this.paused) this.resume();
+  }
+};
+module.exports = Source;
+`,
+} };
+
+test('members the declarations leave out are read as JavaScript reads them', t => matchesNode(t, [SPOOL], `
+import Spool from 'spool';
+function sizeOf(entry: Spool.Entry): number {
+  const data = (entry as unknown as { _data?: { size?: unknown } })._data;
+  const size = Number(data?.size ?? -1);
+  return Number.isFinite(size) ? size : 0;
+}
+export function sizes(): string {
+  const spool = new Spool().put('a', 'text').put('b', new Uint8Array([1, 2])).pack('c', 'packed', 6).pack('d', '', 0);
+  const out: string[] = [];
+  for (const entry of Object.values(spool.entries)) {
+    const raw = (entry as unknown as { rawName?: string }).rawName;
+    out.push(entry.name + sizeOf(entry) + (raw === undefined ? 'none' : raw)
+      + String((entry as unknown as { _data?: { size?: number } })._data?.size));
+  }
+  return out.join();
+}
+`, ['--compile-package', 'spool']));
+
+test('a method the declarations leave out gives a stream of events', t => matchesNode(t, [SPOOL], `
+import Spool from 'spool';
+interface Chunks { chunks(kind: 'bytes'): Spool.Source<Uint8Array> }
+function collect(entry: Spool.Entry, limit: number): Promise<Uint8Array> {
+  const source = (entry as unknown as Chunks).chunks('bytes');
+  return new Promise((resolve, reject) => {
+    const parts: Uint8Array[] = [];
+    let size = 0;
+    let stopped = false;
+    const fail = (error: Error): void => { stopped = true; source.pause(); reject(error); };
+    source.on('data', (chunk, at) => {
+      if (stopped) return;
+      size += chunk.byteLength;
+      if (size > limit) { fail(new RangeError(entry.name + ' passes ' + limit + ' at ' + at)); return; }
+      parts.push(chunk);
+    });
+    source.on('error', error => fail(error));
+    source.on('end', () => {
+      const out = new Uint8Array(size);
+      let offset = 0;
+      for (const part of parts) { out.set(part, offset); offset += part.byteLength; }
+      resolve(out);
+    });
+    source.resume();
+  });
+}
+export async function read(): Promise<string> {
+  const spool = new Spool().put('a', 'some text').put('b', new Uint8Array([1, 2, 3, 4, 5])).pack('c', 'packed', 6).pack('d', '', -1);
+  const out: string[] = [];
+  for (const [name, limit] of [['a', 100], ['b', 100], ['c', 5], ['d', 100]] as [string, number][]) {
+    const entry = spool.get(name);
+    if (!entry) continue;
+    try { out.push((await collect(entry, limit)).join('+')); }
+    catch (error) { out.push((error as Error).name + ':' + (error as Error).message + String(error instanceof RangeError)); }
+  }
+  return out.join();
+}
+`, ['--compile-package', 'spool']));
+
+test('a method replaced on one object runs for it alone, also when the package calls it', t => matchesNode(t, [SPOOL], `
+import Spool from 'spool';
+function guard(entry: Spool.Entry, seen: string[]): void {
+  const original = entry.read.bind(entry) as (kind: string, note?: unknown) => Promise<unknown>;
+  (entry as unknown as { read: unknown }).read = async (kind: string, note?: unknown) => {
+    seen.push(entry.name + kind);
+    if (kind === 'text') return 'guarded ' + entry.name;
+    return original(kind, note);
+  };
+}
+export async function read(): Promise<string> {
+  const spool = new Spool().put('a', 'one').put('b', 'three').pack('c', 'seven', 5);
+  const seen: string[] = [];
+  guard(spool.get('a')!, seen);
+  const before = await spool.lengths();
+  guard(spool.get('b')!, seen);
+  guard(spool.get('b')!, seen);
+  const out = [before, await spool.lengths()];
+  for (const name of ['a', 'b', 'c']) out.push(await spool.get(name)!.read('text'));
+  out.push((await spool.get('b')!.read('bytes')).join('+'));
+  return out.concat(seen).join();
+}
+`, ['--compile-package', 'spool']));
+
+test('a program that loads the package on demand replaces methods and copies the object', t => matchesNode(t, [SPOOL], `
+import type Spool from 'spool';
+export async function read(): Promise<string> {
+  const { default: Store } = await import('spool');
+  const spool: Spool = new Store().put('a', 'one').pack('b', 'two', 3);
+  const entry = spool.get('a')!;
+  const original = entry.read.bind(entry) as (kind: string) => Promise<unknown>;
+  (entry as unknown as { read: unknown }).read = async (kind: string) => kind === 'text' ? 'mine' : original(kind);
+  const copy: Spool.Entry = Object.assign(Object.create(Object.getPrototypeOf(entry) as object), entry, { name: 'copy' });
+  return [copy.name, await copy.read('text'), entry.name, await entry.read('text'), await spool.get('b')!.read('text'), await spool.lengths()].join();
+}
+`, ['--compile-package', 'spool']));
+
+test('what is not known of a member the declarations leave out is refused', t => {
+  const program = body => `
+import Spool from 'spool';
+export async function read(): Promise<string> {
+  const spool = new Spool().put('a', 'one').pack('b', 'two', 3);
+  const a = spool.get('a')!;
+  ${body}
+}
+`;
+  const replaced = "(a as unknown as { read: unknown }).read = async (kind: string) => kind;";
+  refuses(t, [SPOOL], ['--compile-package', 'spool'], [
+    // A string has a length of its own, and a method is no data.
+    [program("return String((a as unknown as { _data?: { length?: number } })._data?.length);"), /_data can hold a string, which has a length of its own/u],
+    [program("return String((a as unknown as { _data?: { open?: unknown } })._data?.open);"), /open of the Packed that _data can hold is out of reach/u],
+    // The value itself, whose kind the declarations do not say.
+    [program("const data = (a as unknown as { _data?: { size?: number } })._data; return data ? 'some' : 'none';"), /cast through unknown/u],
+    [program("return String((a as unknown as { missing?: string }).missing);"), /Property 'missing' does not exist/u],
+    // A replaced method is a property of its own of that object only.
+    [program(replaced + " return Object.keys(a).join();"), /the own properties of a Entry of a compiled package are unsupported: read is one/u],
+    [program("return Object.keys(a).join();"), /the own properties of a Entry of a compiled package are unsupported: rawName is one/u],
+    [program("(a as unknown as { read: unknown }).read = async function (this: Spool.Entry) { return this.name; }; return a.read('text');"), /cast through unknown|unsupported/u],
+  ]);
+});
+
+const EMITTER = { emitter: {
+  'package.json': JSON.stringify({ name: 'emitter', main: 'index.js', types: 'index.d.ts' }),
+  'index.js': `function Emitter() { this.listeners = { data: [] }; }
+Emitter.prototype.on = function (name, fn) { this.listeners.data.push(fn); return this; };
+Emitter.prototype.emit = function (name, value) {
+  if (this.listeners.data) { for (var i = 0; i < this.listeners.data.length; i++) { this.listeners.data[i].call(this, value); } }
+};
+Emitter.prototype.clear = function () { this.listeners = {}; };
+Emitter.prototype.send = function (value) { try { this.emit('data', value); return 'sent'; } catch (e) { return name(e) + ''; } };
+function name(e) { return e instanceof TypeError ? e.message : 'other'; }
+module.exports = Emitter;
+`,
+  'index.d.ts': `declare class Emitter { on(name: 'data', fn: (value: string) => void): this; clear(): void; send(value: string): string; }
+export = Emitter;
+`,
+} };
+
+test('a listener that takes the list away ends the loop as in Node.js', t => matchesNode(t, [EMITTER], `
+import Emitter from 'emitter';
+export function run(): string {
+  const out: string[] = [];
+  const emitter = new Emitter();
+  emitter.on('data', value => { out.push(value); if (value === 'two') emitter.clear(); });
+  for (const value of ['one', 'two', 'three']) out.push(emitter.send(value));
+  return out.join();
+}
+`, ['--compile-package', 'emitter']));

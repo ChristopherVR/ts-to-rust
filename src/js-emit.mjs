@@ -12,6 +12,9 @@ import { JsError, jsFail, ownersOf, shuffledBinding, shuffledParameters, shuffle
 import { arrayPrototypeCall, isObjectCreate, isObjectCreateNull } from './infer.mjs';
 import { JsFunction } from './js-eval.mjs';
 
+// The mark of a field that only some objects of its class have (its initializer is not JavaScript's).
+export const SET_LATER = '/*set later*/';
+
 const K = ts.SyntaxKind;
 const isFunctionNode = node => ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isArrowFunction(node)
   || ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
@@ -1160,8 +1163,10 @@ ${text}}
         if (named.length) {
           // (Aliased outside it: inside, the name is the one declared there.)
           const aliases = named.map(([name, info]) => [`TsrNamed_${declaration.info.name}_${name}`, classRef(info)]);
+          // (The type parameters it is declared with, which the class does not have.)
+          const generic = count => count ? `<${Array.from({ length: count }, (_, i) => `_T${i} = unknown`).join(', ')}>` : '';
           out.add(aliases.map(([alias, type]) => `type ${alias} = ${type};\n`).join('')
-            + `export declare namespace ${declaration.info.name} { ${named.map(([name], i) => `export type ${name} = ${aliases[i][0]};`).join(' ')} }\n`,
+            + `export declare namespace ${declaration.info.name} { ${named.map(([name, , count], i) => `export type ${name}${generic(count)} = ${aliases[i][0]};`).join(' ')} }\n`,
           declaration.info.decl.getStart(source));
         }
       }
@@ -1666,11 +1671,11 @@ ${text}}
       const inferred = types.property(info, key, classRef);
       const type = typed(inferred, info.decl, `property ${info.name}.${key}`);
       if (!assigned.has(key) && overridden(key)) {
-        out.add(`  __tsr_${key}: ${type} = undefined;\n` + accessors(key, type), info.decl.getStart(source));
+        out.add(`  __tsr_${key}: ${type} = undefined ${SET_LATER};\n` + accessors(key, type), info.decl.getStart(source));
         continue;
       }
       out.add(assigned.has(key) ? `  ${ov(key)}${key}: ${type};\n`
-        : `  ${ov(key)}${key}: ${type} = ${type === 'number' ? '0' : 'undefined'};\n`, info.decl.getStart(source));
+        : `  ${ov(key)}${key}: ${type} = ${type === 'number' ? '0' : `undefined ${SET_LATER}`};\n`, info.decl.getStart(source));
     }
     // Prototype data of a field hoisted onto a base class is assigned by the constructor instead
     // (TypeScript classes cannot redeclare the field). That is the same value as long as no base

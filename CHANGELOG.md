@@ -5,6 +5,16 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- JavaScript packages: members the package's declarations leave out can be read and called through a
+  cast (`(entry as unknown as { _data?: { size?: number } })._data?.size`), and a method of one object
+  can be replaced: later calls on that object, also those inside the package, run the replacement.
+  `Object.keys` and the like of an object of a package's class are now refused where some of its
+  properties exist on only some objects; they listed all of them.
+- JavaScript packages: a loop over listeners whose call takes the list away throws JavaScript's
+  `TypeError`, which the package can catch, instead of stopping the program.
+- Stored function values can call local functions that change what they capture, a local declared
+  `(() => void) | undefined` can hold functions that change, and `??=`, `||=` and `&&=` work on locals
+  shared with a closure.
 - `Object.assign(Object.create(Object.getPrototypeOf(item)), item, { name })` makes a copy of a class
   instance: an object of the same class with its fields, then the given properties. Classes with
   private names (`#x`), which JavaScript does not copy, and with a built-in base fail at conversion.

@@ -4,6 +4,7 @@
 // itself, so each use of one reads through the handle, and a handle never goes where the program
 // would see an object instead of its collection.
 import ts from 'typescript';
+import { SELECTED } from './js-lane.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -109,6 +110,8 @@ export function readPackageCollections(program, { files, sourceOf, consumerOf, l
           return;
         }
       }
+      // (The kind of value the declarations give what a callback gets, tested where it is read.)
+      if (ts.isAsExpression(parent) && handle.mixed && file.text.slice(parent.expression.end, parent.type.getStart(file)).includes(SELECTED)) return;
       const expected = checker.getContextualType(whole);
       if (expected && !(expected.isUnion() ? expected.types : [expected]).some(isHandle)) {
         leak(whole, `cannot be used as ${checker.typeToString(expected)}`);

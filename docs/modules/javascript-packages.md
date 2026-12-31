@@ -415,6 +415,16 @@ See [Configuration reference](../configuration.md#ts-to-rust-infer-inference-cov
 
 A program may load the package on demand (`const { default: Zip } = await import('jszip')`), also when its other modules only import its types (`import type JSZip from 'jszip'`). The import settles as Node.js settles it ([timing](resolution.md#dynamic-import)). In a program whose modules run in [`init()`](../language/module-data.md#module-code-that-runs-in-init), the package's own load code runs there too: it must only make values of the package's modules, which nothing outside can tell from running it later.
 
+## Members the declarations leave out
+
+A program can reach a member of a package's object that the package's declarations do not name by a cast through `unknown`. The cast compiles where the object's declared type is a class or interface of the compiled package; the type written in it says only what the program expects, and what the package's source does decides.
+
+- **Data**: `(entry as unknown as { _data?: { size?: unknown } })._data?.size`. Each property read gives what JavaScript gives, `undefined` where the object held has none. The object itself is only read from, in the same expression or through a `const` whose reads run before any other code; it cannot be passed on, compared or tested. A value that can be a string, bytes or a promise as well is read the same way. A property those have themselves (`length` of a string) is refused.
+- **Methods**: `(entry as unknown as Internal).internalStream('uint8array')` calls the package's method, with the argument and result types of the cast. A result declared generically (`Helper<Uint8Array>`) is checked when its callbacks get a value: one of another kind stops the program, and an `'error'` argument that is not an `Error` throws a `TypeError`.
+- **Replacing a method of one object**: `(entry as unknown as { read: unknown }).read = async (kind: string) => ...`. Every later call on that object runs the replacement, also a call inside the package, and a [copy](../language/classes.md#copies-that-keep-the-class) of the object has it too; other objects keep the package's method. `entry.read.bind(entry) as (kind: string) => Promise<unknown>` keeps the original. The replacement is an arrow function. A result that is not what the package declares for the string given stops the program where it is used, and the kept original throws a `TypeError` for a string that no call of the program or the package names.
+
+A class with a property that only some of its objects have (a replaced method, a field a later method sets) has no fixed list of own properties: `Object.keys(entry)`, a spread, `Object.hasOwn` and the like of its objects are refused. A member the package does not have either stays the checker's error.
+
 ## Status: `jszip`
 
 `jszip` 3.10.2, with the pako, lie and setimmediate it requires, compiles from its published source for programs that read and write archives (`test/jszip.test.mjs`):
@@ -424,9 +434,10 @@ A program may load the package on demand (`const { default: Zip } = await import
 - `zip.file(regexp)`, setting `entry.date` and `entry.options.compression`, and results read through an optional call (`zip.file(name)?.async('string')`).
 - A copy of an entry through its prototype ([copies](../language/classes.md#copies-that-keep-the-class)) put into another archive, which keeps its compressed data.
 - `await import('jszip')` where the package is first needed.
+- [Members the declarations leave out](#members-the-declarations-leave-out): `_data` sizes, `unsafeOriginalName`, `internalStream('uint8array')` with its `on`, `pause` and `resume`, and an `async` replaced on an entry, so that a program can limit what an untrusted archive inflates to.
 - `new JSZip()`, `zip.file(name, data, options)` with a string or a `Uint8Array`, and `zip.generateAsync({ type: 'uint8array' })`, stored or with `compression: 'DEFLATE'`; also `type: 'base64'` and text given with `base64: true`. The bytes are those Node.js gives for the same dates.
 
-Still refused: an `ArrayBuffer`, a `Promise` or a stream as the data of `zip.file`, `Blob` and stream output, members the declarations leave out reached through a cast (`entry as unknown as { _data?: ... }`, `internalStream`), and replacing a method of an entry.
+Still refused: an `ArrayBuffer`, a `Promise` or a stream as the data of `zip.file`, and `Blob` and stream output.
 
 The Rust passes Clippy. Conversion takes up to a minute.
 

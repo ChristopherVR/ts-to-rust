@@ -127,6 +127,145 @@ export async function main(): Promise<string> {
 `, ['--compile-package', 'jszip']);
 });
 
+// A program that opens untrusted archives: declared sizes, which only the package's own objects
+// have, a stream the declarations leave out, and an `async` of each entry that checks both.
+const GUARD = `
+import JSZip from 'jszip';
+interface Internal { internalStream(type: 'uint8array'): JSZip.JSZipStreamHelper<Uint8Array> }
+function declared(entry: JSZip.JSZipObject): number {
+  const data = (entry as unknown as { _data?: { uncompressedSize?: unknown } })._data;
+  const size = Number(data?.uncompressedSize ?? 0);
+  return Number.isFinite(size) && size > 0 ? size : 0;
+}
+function inflate(entry: JSZip.JSZipObject, limit: number): Promise<Uint8Array> {
+  const stream = (entry as unknown as Internal).internalStream('uint8array');
+  return new Promise((resolve, reject) => {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    let stopped = false;
+    const fail = (error: Error): void => {
+      if (stopped) return;
+      stopped = true;
+      stream.pause();
+      reject(error);
+    };
+    stream.on('data', chunk => {
+      if (stopped) { stream.pause(); return; }
+      size += chunk.byteLength;
+      if (size > limit) { fail(new RangeError(entry.name + ' passes ' + limit)); return; }
+      chunks.push(chunk);
+    });
+    stream.on('error', error => fail(error));
+    stream.on('end', () => {
+      if (stopped) return;
+      const out = new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.byteLength; }
+      resolve(out);
+    });
+    stream.resume();
+  });
+}
+async function* chunksOf(entry: JSZip.JSZipObject): AsyncGenerator<Uint8Array, void, undefined> {
+  const stream = (entry as unknown as Internal).internalStream('uint8array');
+  const queue: Uint8Array[] = [];
+  let ended = false;
+  let failure: Error | undefined;
+  let wake: (() => void) | undefined;
+  stream.on('data', chunk => { queue.push(chunk); if (queue.length > 2) stream.pause(); wake?.(); });
+  stream.on('error', error => { failure ??= error; wake?.(); });
+  stream.on('end', () => { ended = true; wake?.(); });
+  stream.resume();
+  for (;;) {
+    if (failure) throw failure;
+    const chunk = queue.shift();
+    if (chunk) { yield chunk; continue; }
+    if (ended) return;
+    await new Promise<void>(resolve => { wake = resolve; stream.resume(); });
+    wake = undefined;
+  }
+}
+`;
+
+test('members of an entry the declarations leave out are read, and its stream', async t => {
+  const data = await archive({ compression: 'DEFLATE' });
+  const broken = Buffer.from(await archive({ compression: 'DEFLATE' }), 'base64');
+  // (A byte of the compressed data of dir/b.xml.)
+  broken[broken.indexOf('dir/b.xml') + 12] ^= 0xff;
+  await matchesNode(t, installed, `${GUARD}
+export async function sizes(): Promise<string> {
+  const zip = await JSZip.loadAsync(new Uint8Array(Buffer.from('${data}', 'base64')));
+  zip.file('new.txt', 'new text');
+  const out: string[] = [];
+  for (const entry of Object.values(zip.files)) {
+    const raw = (entry as unknown as { unsafeOriginalName?: string }).unsafeOriginalName;
+    out.push(entry.name + declared(entry) + (raw ?? 'none') + String((entry as unknown as { _data?: { compressedSize?: number } })._data?.compressedSize));
+  }
+  return out.join();
+}
+export async function streamed(): Promise<string> {
+  const out: string[] = [];
+  for (const text of ['${data}', '${broken.toString('base64')}']) {
+    const zip = await JSZip.loadAsync(new Uint8Array(Buffer.from(text, 'base64')));
+    for (const [name, limit] of [['a.txt', 100], ['dir/b.xml', 100000], ['dir/b.xml', 50], ['bin.dat', 300]] as [string, number][]) {
+      const entry = zip.file(name);
+      if (!entry) continue;
+      try {
+        const bytes = await inflate(entry, limit);
+        out.push(name + bytes.length + '/' + bytes[bytes.length - 1]);
+        let size = 0;
+        for await (const chunk of chunksOf(entry)) size += chunk.length;
+        out.push(String(size));
+      } catch (error) {
+        out.push(error instanceof Error ? error.name + ':' + error.message : 'other');
+      }
+    }
+  }
+  return out.join('|');
+}
+`, ['--compile-package', 'jszip']);
+});
+
+test('async of one entry is replaced, for every later call of it alone', async t => {
+  const data = await archive({ compression: 'DEFLATE' });
+  await matchesNode(t, installed, `${GUARD}
+function guard(zip: JSZip, limit: number, log: string[]): JSZip {
+  for (const entry of Object.values(zip.files)) {
+    if (entry.dir || entry.name === 'empty') continue;
+    const original = entry.async.bind(entry) as (type: string, onUpdate?: unknown) => Promise<unknown>;
+    (entry as unknown as { async: unknown }).async = async (type: string, onUpdate?: unknown) => {
+      log.push(entry.name + ':' + type);
+      if (declared(entry) > limit) throw new RangeError(entry.name + ' is too large');
+      const bytes = await inflate(entry, limit);
+      switch (type) {
+        case 'uint8array': return bytes;
+        case 'string': return 'guarded ' + new TextDecoder().decode(bytes);
+        case 'arraybuffer': return bytes.buffer;
+        default: return original(type, onUpdate);
+      }
+    };
+  }
+  return zip;
+}
+export async function main(): Promise<string> {
+  const log: string[] = [];
+  const zip = guard(await JSZip.loadAsync(new Uint8Array(Buffer.from('${data}', 'base64'))), 1000, log);
+  const out: string[] = [];
+  for (const name of ['a.txt', 'dir/b.xml', 'empty', 'bin.dat']) {
+    const entry = zip.file(name);
+    if (!entry) continue;
+    try { out.push((await entry.async('string')).length + '/' + (await entry.async('base64')).slice(0, 20)); }
+    catch (error) { out.push(error instanceof Error ? error.message : 'other'); }
+  }
+  const bytes = await zip.file('bin.dat')?.async('uint8array');
+  out.push(String(bytes?.length));
+  zip.file('a.txt', 'another');
+  out.push(await zip.file('a.txt')!.async('string'));
+  return out.concat(log).join('|');
+}
+`, ['--compile-package', 'jszip']);
+});
+
 test('files are removed, listed, filtered and put in folders as in Node.js', t => matchesNode(t, installed, `
 import JSZip from 'jszip';
 const date = new Date(Date.UTC(2020, 1, 3, 4, 5, 6));

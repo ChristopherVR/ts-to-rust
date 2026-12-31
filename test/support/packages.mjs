@@ -103,3 +103,14 @@ export async function matchesNode(t, packages, source, flags, modules = {}, exte
   assert.equal(output.stdout, lines.map(line => line + '\n').join(''));
   return readFileSync(join(root, 'generated.rs'), 'utf8');
 }
+
+// Programs over the packages that conversion refuses: each source with what the message says.
+export function refuses(t, packages, flags, cases) {
+  const { write, compile } = workspace(t, packages);
+  for (const [source, message] of cases) {
+    write('entry.ts', source);
+    const result = compile(...flags);
+    assert.notEqual(result.status, 0, source);
+    assert.match(result.stderr, message);
+  }
+}

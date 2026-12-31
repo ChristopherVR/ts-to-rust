@@ -52,7 +52,7 @@ export function createInstanceViews(ctx) {
     const root = ctx.errorRoot();
     // (Only `hasOwn` lists these here, which needs no values.)
     if (isLiteralClass(info)) return literalFields(info, ctx.ownFields(info));
-    return root && info.root === root ? ctx.errorOwnFields(info, node, own) : ctx.ownFields(info);
+    return root && info.root === root ? ctx.errorOwnFields(info, node, own) : ctx.ownFields(info, node);
   }
 
   const presenceTest = (field, object) => {

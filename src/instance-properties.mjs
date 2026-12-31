@@ -40,7 +40,7 @@ export function createInstanceProperties(ctx) {
   // The own string-keyed properties of an object of exactly the class `info`.
   function ownProperties(info, node) {
     if (isLiteralClass(info)) return literalFields(info, ctx.ownFields(info));
-    const fields = isErrorHierarchy(info, ctx.errorRoot()) ? ctx.errorOwnFields(info, node, false, false) : ctx.ownFields(info);
+    const fields = isErrorHierarchy(info, ctx.errorRoot()) ? ctx.errorOwnFields(info, node, false, false) : ctx.ownFields(info, node);
     // A redeclared field (`override x = 2`) keeps the position its base gave it.
     const seen = new Set();
     return fields.filter(field => !seen.has(field.key) && seen.add(field.key) && !field.key.startsWith('@@'));
