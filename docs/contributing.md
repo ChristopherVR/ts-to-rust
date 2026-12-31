@@ -79,11 +79,11 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-The `test` job runs the Node test files in four shards per system, each with a 45-minute timeout (`--shard 1/4` takes every fourth file):
+The `test` job runs the Node test files in six shards per system, each with a 45-minute timeout (`--shard 1/6` takes every sixth file):
 
 ```sh
 npm ci --ignore-scripts
-npm test -- --shard 1/4
+npm test -- --shard 1/6
 ```
 
 A `package` job on `ubuntu-24.04` lists the crates.io package (`cargo package --locked --list`) and builds it on its own (`cargo publish --dry-run --locked`), so a file the crate needs but the `include` list in `Cargo.toml` leaves out fails CI rather than the release.
