@@ -230,7 +230,15 @@ test('plain errors as keys and in searches', async t => {
 `, ['run']);
 });
 
-test('keys that need one object seen as two record types stay refused', async t => {
+test('an object of a wider type as a key of a narrower one', t => compareStrings(t, `
+interface Named { name: string }
+interface User { name: string; age: number }
+export function main(): string { const u: User = { name: 'a', age: 1 }; const v: Named = { name: 'v' }; const s = new Set<Named>(); s.add(u); s.add(v); s.add(u);
+  const m = new Map<Named, number>([[u, 1]]); for (const x of s) { x.name += '!'; m.set(x, (m.get(x) ?? 0) + 1); }
+  u.age = 7; const out = [String(s.has(u)), String(s.size), String(s.has({ name: 'a!' })), JSON.stringify([...s]), JSON.stringify(u), String(m.get(u)), Object.keys([...s][0]!).join(), String([...s].indexOf(u))]; return out.join(' '); }
+`, ['main']));
+
+test('keys of a union of record types and weak sets of errors stay refused', async t => {
   await rejects(t, [
     ['a union of record types as a key', `interface Dog { kind: 'dog' }
 interface Cat { kind: 'cat' }

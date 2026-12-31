@@ -216,6 +216,229 @@ export function main(): string {
 }
 `, ['main']));
 
+test('members of a drawing changed one property at a time, through conditionals that keep or drop it', t => compareStrings(t, `
+interface DrawingTransform { rotation?: number; flipH?: boolean; flipV?: boolean }
+type DrawingColor = { kind: 'scheme' | 'rgb'; value: string; transforms: { name: string; value?: number }[] };
+type DrawingFill = { kind: 'none' } | { kind: 'solid'; color: DrawingColor } | { kind: 'gradient'; stops: { at: number; color: DrawingColor }[]; angle?: number };
+interface DrawingLine { widthEmu?: number; fill?: DrawingFill; dash?: string }
+interface DrawingPath { d: string; fill?: boolean }
+interface TextBoxContent { paragraphs: Para[]; vertical?: boolean }
+interface Para { runs: { text: string }[]; image?: InlineImage; shapes?: ShapeSpec[] }
+interface InlineImage { relId: string; partName?: string; altText?: string; transform?: DrawingTransform; outline?: DrawingLine; widthPx: number }
+type GroupPicture = Pick<InlineImage, 'relId' | 'partName' | 'transform' | 'outline' | 'altText'> & { fillPaths?: DrawingPath[] };
+interface ShapeSpec {
+  preset: string; legacyVml?: true; vmlPaths?: DrawingPath[]; groupChildren?: GroupShapeChild[]; lockedCanvas?: true;
+  groupExtent?: { xPx: number; yPx: number; widthPx: number; heightPx: number }; adjustments?: Record<string, number>;
+  fill?: DrawingFill; fillRef?: { index: number; color?: DrawingColor }; line?: DrawingLine; text?: string[]; rotation?: number; flipH?: boolean; flipV?: boolean;
+}
+type GroupShapeChild = { xPx: number; yPx: number; widthPx: number; heightPx: number; identity?: { id: string; name: string }; sourceIndex?: number } & (
+  | { shape: ShapeSpec; textBoxContent?: TextBoxContent; chart?: never; picture?: never }
+  | { chart: { title: string; series: number[] }; graphicUri: 'a' | 'b'; altText?: string; shape?: never; textBoxContent?: never; picture?: never }
+  | { picture: GroupPicture; shape?: never; chart?: never; textBoxContent?: never });
+/** The size the group is drawn at, in pixels. */
+export interface GroupSize {
+  widthPx: number;
+  heightPx: number;
+}
+
+/** A box in the group's drawn pixels, from its top-left corner. */
+export interface GroupMemberBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface GroupMemberChange {
+  box?: GroupMemberBox;
+  /** The member's rotation (degrees clockwise) and flips. */
+  transform?: DrawingTransform;
+  /** A fill, or null for the shape style's. Shapes only. */
+  fill?: DrawingFill | null;
+  /** An outline, or null for none set (the style's for a shape, no border for a picture). */
+  line?: DrawingLine | null;
+  /** New plain text lines; they replace the text read from the file. Shapes only. */
+  text?: string[];
+}
+
+/**
+ * Whether a group's members can be selected one at a time: a group or drawing canvas read from
+ * the file, not turned or flipped as a whole, and not a locked canvas.
+ */
+export function hasEditableMembers(shape: ShapeSpec | undefined): boolean {
+  return Boolean(
+    shape?.groupChildren?.some((child) => child.sourceIndex !== undefined) &&
+    shape.groupExtent &&
+    !shape.legacyVml &&
+    !shape.lockedCanvas &&
+    !shape.rotation &&
+    !shape.flipH &&
+    !shape.flipV,
+  );
+}
+
+/** Whether the member at \`index\` can be selected on its own. */
+export function isEditableMember(shape: ShapeSpec | undefined, index: number): boolean {
+  const child = shape?.groupChildren?.[index];
+  return Boolean(child && child.sourceIndex !== undefined && hasEditableMembers(shape));
+}
+
+function scale(shape: ShapeSpec, { widthPx, heightPx }: GroupSize) {
+  const extent = shape.groupExtent!;
+  return { extent, sx: widthPx / extent.widthPx, sy: heightPx / extent.heightPx };
+}
+
+/** The member's box in the group's drawn pixels. */
+export function groupMemberBox(
+  shape: ShapeSpec,
+  index: number,
+  size: GroupSize,
+): GroupMemberBox | undefined {
+  const child = shape.groupChildren?.[index];
+  if (!child || !shape.groupExtent) return undefined;
+  const { extent, sx, sy } = scale(shape, size);
+  return {
+    x: (child.xPx - extent.xPx) * sx,
+    y: (child.yPx - extent.yPx) * sy,
+    width: child.widthPx * sx,
+    height: child.heightPx * sy,
+  };
+}
+
+/** The member's rotation and flips. */
+export function groupMemberTransform(child: GroupShapeChild): DrawingTransform {
+  const source = child.shape ?? child.picture?.transform ?? {};
+  return {
+    ...(source.rotation ? { rotation: source.rotation } : {}),
+    ...(source.flipH ? { flipH: true } : {}),
+    ...(source.flipV ? { flipV: true } : {}),
+  };
+}
+
+/** The topmost editable member under a point in the group's drawn pixels. */
+export function groupMemberAt(
+  shape: ShapeSpec,
+  point: { x: number; y: number },
+  size: GroupSize,
+): number | undefined {
+  const children = shape.groupChildren ?? [];
+  for (let index = children.length - 1; index >= 0; index--) {
+    if (!isEditableMember(shape, index)) continue;
+    const box = groupMemberBox(shape, index, size)!;
+    const centre = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    // The point turned back by the member's rotation, so a turned member is hit where it shows.
+    const angle = (-(groupMemberTransform(children[index]!).rotation ?? 0) * Math.PI) / 180;
+    const dx = point.x - centre.x;
+    const dy = point.y - centre.y;
+    const x = centre.x + dx * Math.cos(angle) - dy * Math.sin(angle);
+    const y = centre.y + dx * Math.sin(angle) + dy * Math.cos(angle);
+    if (x >= box.x && x <= box.x + box.width && y >= box.y && y <= box.y + box.height) return index;
+  }
+  return undefined;
+}
+
+function changedChild(
+  shape: ShapeSpec,
+  child: GroupShapeChild,
+  change: GroupMemberChange,
+  size: GroupSize,
+): GroupShapeChild {
+  let next: GroupShapeChild = { ...child };
+  if (change.box) {
+    const { extent, sx, sy } = scale(shape, size);
+    next = {
+      ...next,
+      xPx: extent.xPx + change.box.x / sx,
+      yPx: extent.yPx + change.box.y / sy,
+      widthPx: Math.max(1, change.box.width / sx),
+      heightPx: Math.max(1, change.box.height / sy),
+    };
+  }
+  const turn = change.transform && {
+    ...(change.transform.rotation && ((change.transform.rotation % 360) + 360) % 360
+      ? { rotation: ((change.transform.rotation % 360) + 360) % 360 }
+      : {}),
+    ...(change.transform.flipH ? { flipH: true } : {}),
+    ...(change.transform.flipV ? { flipV: true } : {}),
+  };
+  if (next.shape) {
+    let spec: ShapeSpec = { ...next.shape };
+    if (turn) {
+      const { rotation: _r, flipH: _h, flipV: _v, ...rest } = spec;
+      spec = { ...rest, ...turn };
+    }
+    if (change.fill !== undefined) {
+      const { fill: _old, ...rest } = spec;
+      spec = change.fill ? { ...rest, fill: change.fill } : rest;
+    }
+    if (change.line !== undefined) {
+      const { line: _old, ...rest } = spec;
+      spec = change.line ? { ...rest, line: change.line } : rest;
+    }
+    if (change.text) {
+      const { text: _old, ...rest } = spec;
+      spec = change.text.some(Boolean) ? { ...rest, text: change.text } : rest;
+      const { textBoxContent: _rich, ...plain } = next;
+      next = plain as GroupShapeChild;
+    }
+    return { ...next, shape: spec } as GroupShapeChild;
+  }
+  if (next.picture) {
+    let picture = { ...next.picture };
+    if (turn) {
+      const { rotation: _r, flipH: _h, flipV: _v, ...rest } = picture.transform ?? {};
+      const transform = { ...rest, ...turn };
+      const { transform: _old, ...plain } = picture;
+      picture = Object.keys(transform).length ? { ...plain, transform } : plain;
+    }
+    if (change.line !== undefined) {
+      const { outline: _old, ...rest } = picture;
+      picture = change.line ? { ...rest, outline: change.line } : rest;
+    }
+    return { ...next, picture } as GroupShapeChild;
+  }
+  return next;
+}
+
+/** The group \`shape\`, drawn at \`size\`, with the member at \`index\` changed. */
+export function editGroupMember(
+  shape: ShapeSpec,
+  size: GroupSize,
+  index: number,
+  change: GroupMemberChange,
+): ShapeSpec {
+  if (!isEditableMember(shape, index))
+    throw new Error('This member of the group cannot be edited on its own.');
+  const children = [...shape.groupChildren!];
+  children[index] = changedChild(shape, children[index]!, change, size);
+  return { ...shape, groupChildren: children };
+}
+
+/** The group \`shape\` without the member at \`index\`; undefined when no member would remain. */
+export function deleteGroupMember(shape: ShapeSpec, index: number): ShapeSpec | undefined {
+  if (!isEditableMember(shape, index))
+    throw new Error('This member of the group cannot be edited on its own.');
+  const children = shape.groupChildren!.filter((_, at) => at !== index);
+  if (!children.some((child) => child.sourceIndex !== undefined)) return undefined;
+  return { ...shape, groupChildren: children };
+}
+
+export function main(): string {
+  const at = { xPx: 1, yPx: 2, widthPx: 30, heightPx: 40 };
+  const inner: GroupShapeChild = { ...at, shape: { preset: 'rect', rotation: 90, text: ['a'], fill: { kind: 'none' }, adjustments: { adj: 5 } }, textBoxContent: { paragraphs: [{ runs: [{ text: 'rich' }] }] }, sourceIndex: 0 };
+  const group: ShapeSpec = { preset: 'group', groupExtent: { xPx: 0, yPx: 0, widthPx: 200, heightPx: 100 }, groupChildren: [inner,
+    { ...at, picture: { relId: 'r1', transform: { flipH: true }, outline: { widthEmu: 3 } }, sourceIndex: 1, xPx: 60 }, { ...at, chart: { title: 't', series: [1, 2] }, graphicUri: 'a' },
+    { sourceIndex: 3, ...at, picture: { relId: 'r2' } }] };
+  const size = { widthPx: 400, heightPx: 100 };
+  const changes: GroupMemberChange[] = [{}, { box: { x: 4, y: 5, width: 0, height: 6 } }, { transform: { rotation: -30, flipV: true } }, { transform: {} }, { fill: null }, { line: null, fill: { kind: 'solid', color: { kind: 'rgb', value: 'f00', transforms: [] } } },
+    { line: { dash: 'dot' }, text: ['x', 'y'] }, { text: [''] }, { transform: { flipH: true, rotation: 360 }, line: null }];
+  const out: string[] = [];
+  for (let i = 0; i < 4; i++) for (const change of changes) out.push(JSON.stringify(changedChild(group, group.groupChildren![i]!, change, size)));
+  out.push(JSON.stringify(group), JSON.stringify(groupMemberBox(group, 0, size)), String(groupMemberAt(group, { x: 20, y: 20 }, size)), String(groupMemberAt(group, { x: 399, y: 99 }, size)));
+  return out.join('\\n');
+}
+`, ['main']));
+
 test('reading a property that the member never has from an object that may have it fails', t => rejects(t, [
   ['after the test that rules it out', `
 type Item = { id: string } & ({ shape: { w: number; kids?: Item[] }; pic?: never } | { pic: { src: string }; shape?: never });

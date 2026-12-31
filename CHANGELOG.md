@@ -33,6 +33,10 @@ release workflow uses it as the GitHub release notes.
 - `{ size: 1, ...options }` has a known property order where `options` may have `size` too.
 - A project that imports its own package by name compiles the source a tsconfig `paths` alias gives,
   where the package's `exports` name the JavaScript its build makes.
+- `Map<object, V>` and `Set<object>` take objects of any kind as keys, by identity, and `Map.delete` and
+  `Set.delete` of a shared collection held in a field give their result.
+- A conditional that keeps or drops a property (`part = line ? { ...rest, line } : rest`) makes objects of
+  the type of the place it is assigned to.
 - `items.map(change)` over a shared array compiles in any place when the callback may change the array.
   A callback that removes elements `map` has yet to reach stops the program where JavaScript would
   leave holes in a result that cannot hold them.

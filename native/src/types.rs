@@ -1196,7 +1196,7 @@ impl Scalar {
             || self.is_object_union_key()
             || matches!(
                 self.def(),
-                Def::Symbol | Def::Class(_) | Def::Date | Def::Func(..) | Def::Error
+                Def::Symbol | Def::WeakKey | Def::Class(_) | Def::Date | Def::Func(..) | Def::Error
             )
     }
 

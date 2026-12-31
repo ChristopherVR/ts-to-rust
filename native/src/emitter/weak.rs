@@ -146,7 +146,9 @@ impl Emitter<'_> {
         };
         Ok(match op {
             WeakOp::ToKey => {
-                let value = object(&args[0], None)?;
+                // (A dynamic value is a key by the object it holds.)
+                let dynamic = self.expression_type(&args[0], scope)? == Scalar::dynamic();
+                let value = object(&args[0], dynamic.then(Scalar::dynamic))?;
                 (Scalar::mixed_key(), format!("{module}::Key::new({value})"))
             }
             WeakOp::KeyType => {

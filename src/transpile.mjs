@@ -318,8 +318,8 @@ const dictOf = type => /^dict<(.*)>$/u.exec(type ?? '')?.[1];
 // `map<K,V>` and `set<K>`: JavaScript Map and Set with number, string, boolean or symbol keys.
 // Objects (`class<Root>`: class instances and the objects standing for classes) are keys by
 // identity.
-const mapOf = type => /^map<(f64|bool|text|symbol|module|date|error|union<(?:[\w;]|(?:class|record)<[\w$]+>)+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
-const setOf = type => /^set<(f64|bool|text|symbol|module|date|error|union<(?:[\w;]|(?:class|record)<[\w$]+>)+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
+const mapOf = type => /^map<(f64|bool|text|symbol|module|date|error|weakkey|union<(?:[\w;]|(?:class|record)<[\w$]+>)+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>),(.*)>$/u.exec(type ?? '')?.slice(1);
+const setOf = type => /^set<(f64|bool|text|symbol|module|date|error|weakkey|union<(?:[\w;]|(?:class|record)<[\w$]+>)+>|optionalnumber|optionaltext|optional<(?:bool|optionalnumber|optionaltext|optional<bool>|union<[\w;]+>)>|nullish<(?:f64|text|bool)>|class<[\w$]+>|record<[\w$]+>|func<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)>$/u.exec(type ?? '')?.[1];
 // A module namespace value (its module's number) compares by identity, as a key must.
 const collectionKeys = new Set(['f64', 'bool', 'text', 'symbol', 'module', 'date']);
 // A union of numbers, strings and booleans, or one of them or such a union that may be
@@ -335,10 +335,16 @@ const objectKeyOf = key => {
   const objects = unionOf(key)?.filter(member => !['f64', 'bool', 'text'].includes(member));
   return objects?.length === 1 && (recordOf(objects[0]) || /^class<[\w$]+>$/u.test(objects[0])) ? objects[0] : undefined;
 };
-const isCollectionKey = key => collectionKeys.has(key) || isValueKey(key) || /^class<[\w$]+>$/u.test(key ?? '') || Boolean(funcOf(key))
+const isCollectionKey = key => collectionKeys.has(key) || key === 'weakkey' || isValueKey(key) || /^class<[\w$]+>$/u.test(key ?? '') || Boolean(funcOf(key))
   || key === 'error';
 const keyOf = type => mapOf(type)?.[0] ?? setOf(type);
 const COLLECTIONS = new Set(['Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
+// Built-in functions that call the function they are given as a later job.
+const LATER_CALLS = new Set(['then', 'catch', 'finally', 'setTimeout', 'setInterval', 'queueMicrotask']);
+// Calls of `map` whose result holds no holes (see readShared).
+const denseMaps = new WeakSet();
+// Calls of the find family whose callback takes no `undefined` (see readShared).
+const presentFinds = new WeakSet();
 // The weak collections and references, by their compiler type's name.
 const WEAK_TYPES = new Map([['WeakMap', 'weakmap'], ['WeakSet', 'weakset'], ['WeakRef', 'weakref'],
   ['FinalizationRegistry', 'finreg']]);
@@ -3806,7 +3812,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       decl => isDefaultLibrary(decl.getSourceFile()))) {
       // Keys compare with SameValueZero; object keys (reference identity) are unsupported.
       const [keyType, valueTypeArgument] = checker.getTypeArguments(type);
-      const key = keyType && toFunc(valueType(keyType));
+      // (`Map<object, V>`: objects of any kind, each found by its identity.)
+      const key = keyType && (keyType.flags & F.NonPrimitive ? 'weakkey' : toFunc(valueType(keyType)));
       // A record used as a key is an object with identity (see findSharedRecords).
       // (One that holds itself through the collection, `deps: Set<Subscriber>` of a `Subscriber`,
       // will be shared: see `buildRecord`.)
@@ -4456,10 +4463,16 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const hosted = host.coerce(value, target, node);
     if (hosted) return hosted;
     if ((definedOf(target) ?? target) === 'weakkey'
-        && (value.type === 'symbol' || value.type === 'weakkey' || objectOf(value.type) || sharedRecordOf(value.type))
+        && (value.type === 'symbol' || value.type === 'weakkey' || value.type === DYN || objectOf(value.type) || sharedRecordOf(value.type))
         && !definedOf(value.type)) {
       const key = value.type === 'weakkey' ? value.ir : { kind: 'weakcall', op: 'tokey', args: [value.ir] };
       return definedOf(target) ? { kind: 'some', value: key } : key;
+    }
+    if ((definedOf(target) ?? target) === 'weakkey' && !definedOf(value.type) && !nullishOf(value.type)) {
+      // An object that has no identity yet: a record, or a collection held by value.
+      if (identityRequests.want(value.type, node && checker.getTypeAtLocation(node))) {
+        failShared(node, shareableKind(value.type), 'an object used as a key of an object type is compared by identity, which this value does not have');
+      }
     }
     // A record in a union with classes is an object of the union's handle type (see
     // `shareUnionRecords`), so the union and the record are the same value.
@@ -9482,10 +9495,6 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     return consumeShared(value, info);
   }
 
-  // Calls of `map` whose result holds no holes, and of the find family whose callback takes no
-  // `undefined` (see readShared).
-  const denseMaps = new WeakSet();
-  const presentFinds = new WeakSet();
   // Whether a loop call's callback takes the collection it iterates: the handle, which it
   // may change, so the collection is read live.
   function takesCollection(call) {
@@ -12420,6 +12429,16 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         const undef = { kind: 'primitivereason', value: { kind: 'void' }, null: Boolean((yes.type === 'undefined' ? yes : no).null) };
         return { type: 'error', ir: { kind: 'conditional', test: test.ir,
           yes: yes.type === 'error' ? yes.ir : undef, no: no.type === 'error' ? no.ir : undef } };
+      }
+      // `part = c ? { ...rest, line } : rest`: objects of the type the place takes, not of a
+      // union of what the arms make.
+      const made = checker.getTypeAtLocation(node);
+      if (made.isUnion() && recordOf(yes.type) && recordOf(no.type) && made.types.every(part => part.flags & ts.TypeFlags.Object)) {
+        const wanted = valueContext(node);
+        const place = wanted && !wanted.isUnion() && wanted.flags & ts.TypeFlags.Object && recordOf(safeValueType(wanted)) && safeValueType(wanted);
+        if (place) {
+          return { type: place, ir: { kind: 'conditional', test: test.ir, yes: coerce(yes, place, node.whenTrue), no: coerce(no, place, node.whenFalse) } };
+        }
       }
       let type = valueType(checker.getTypeAtLocation(node));
       // An array that may have holes in one arm (src/holes.mjs): both arms hold holes.
@@ -17139,7 +17158,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       // types as a record or array is a view of it (see `dynamic.view`).
       const paramStatic = valueType(paramType);
       // (A guard types the settled results it keeps as one of their two variants.)
-      const declared = type === DYN && (paramType.flags & ts.TypeFlags.Any || !paramStatic || dynamic.viewable(paramStatic))
+      // (A key of a `Map<object, V>` is held by its identity alone.)
+      const declared = type === 'weakkey' && paramType.flags & ts.TypeFlags.NonPrimitive ? type
+        : type === DYN && (paramType.flags & ts.TypeFlags.Any || !paramStatic || dynamic.viewable(paramStatic))
         ? DYN : !paramStatic && settledTypes.has(type) && settledVariant(paramType) ? type : paramStatic;
       // A Uint8Array parameter spells a borrowed view; the element of an array of owned bytes is one.
       const borrows = declared === 'bytes' && type === 'typed<u8>' || declared === 'dataview' && type === 'typed<view>'
@@ -34376,6 +34397,14 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const member = memberAt(receiver, true);
     if (!member || (member.kind !== 'field' && member.kind !== 'static')) return undefined;
     const key = keyOf(member.type);
+    // (A field holding a shared handle: changed through it, as any handle is.)
+    const held = !key && sharedCollectionOf(member.type)?.items.type;
+    if (keyOf(held) && node.arguments.length === 1) {
+      const object = expression(receiver, locals);
+      const k = coerce(expression(node.arguments[0], locals), keyOf(held), node.arguments[0]);
+      return { type: 'bool', ir: { kind: 'mutate', target: { kind: 'field', object: object.ir, field: 'items' }, op: 'delete', args: [k] } };
+    }
+    if (!key) return undefined;
     if (node.arguments.length !== 1) fail(node, 'delete takes one key');
     const k = coerce(expression(node.arguments[0], locals), key, node.arguments[0]);
     if (ctorFieldLocal(receiver.expression, member)) fail(node, 'use delete on a field as a statement in a constructor');
@@ -34792,7 +34821,6 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   // call of an unknown function value) and the functions, methods, accessors and class
   // constructions it calls.
   // `done`: a subtree that has run before the point the effects are asked about.
-  const LATER_CALLS = new Set(['then', 'catch', 'finally', 'setTimeout', 'setInterval', 'queueMicrotask']);
   function scanEffects(root, into, done) {
     // A callback that runs as a later job (`p.then(cb)`, `setTimeout(cb)`) runs after `root`
     // unless `root` awaits or yields in between.

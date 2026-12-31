@@ -104,6 +104,11 @@ pub mod __tsr_weak {
 
     impl Key {
         pub fn new<T: Target>(value: &T) -> Self {
+            // (Only a cast can give a primitive where TypeScript asks for an object.)
+            assert!(
+                value.address() != Identity::Primitive,
+                "a primitive value was used where an object is needed as a key"
+            );
             Self(Arc::new(value.clone()))
         }
 

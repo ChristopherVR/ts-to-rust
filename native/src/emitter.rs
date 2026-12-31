@@ -1222,6 +1222,12 @@ impl<'m> Emitter<'m> {
                     .borrow_mut()
                     .push_str(include_str!("map_object_keys.rs"));
             }
+            if emitter.output.borrow().contains("self::__tsr_weak::Key") {
+                emitter
+                    .output
+                    .borrow_mut()
+                    .push_str(include_str!("map_mixed_keys.rs"));
+            }
         }
         // Function values are Map keys and Set elements by identity.
         let keyed_functions = {
