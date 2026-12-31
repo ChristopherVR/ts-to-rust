@@ -404,3 +404,31 @@ export function run(): string {
   return out.join();
 }
 `, ['--compile-package', 'spool']));
+
+test('results of these forms are returned from async functions and then handlers as in Node.js', t => matchesNode(t, [SPOOL], `
+import type Spool from 'spool';
+type Lengths = Pick<Spool, 'lengths'>;
+const named = (item: Spool.Entry, name: string): Spool.Entry =>
+  Object.assign(Object.create(Object.getPrototypeOf(item) as object), item, { name });
+async function copied(item: Spool.Entry): Promise<Spool.Entry> { return named(item, item.name + '2'); }
+async function size(item: Spool.Entry): Promise<unknown> { return (item as unknown as { _data?: { size?: number } })._data?.size; }
+async function raw(item: Spool.Entry): Promise<string | undefined> { return (item as unknown as { rawName?: string }).rawName; }
+async function text(item: Spool.Entry): Promise<string> { return item.read('text'); }
+async function lengths(spool: Lengths): Promise<string> { return spool.lengths(); }
+export async function run(): Promise<string> {
+  const { default: Store } = await import('spool');
+  const spool = new Store().put('a', 'one').pack('b', 'three', 5);
+  const a = spool.get('a')!;
+  const b = spool.get('b')!;
+  const out: string[] = [];
+  out.push((await copied(a)).name, await Promise.resolve(b).then(item => named(item, 'c')).then(item => item.read('text')));
+  out.push(String(await size(a)), String(await size(b)), String(await raw(a)), String(await raw(b)));
+  out.push(await Promise.resolve(b).then(item => (item as unknown as { rawName?: string }).rawName ?? 'none'));
+  out.push(String(await Promise.resolve(b).then(item => (item as unknown as { _data?: { size?: number } })._data?.size)));
+  const original = a.read.bind(a) as (kind: string) => Promise<unknown>;
+  let count = 0;
+  (a as unknown as { read: unknown }).read = async (kind: string) => { count++; return kind === 'text' ? 'new' : original(kind); };
+  out.push(await text(a), await Promise.resolve(a).then(item => item.read('text')), await lengths(spool), String(count));
+  return out.join();
+}
+`, ['--compile-package', 'spool']));

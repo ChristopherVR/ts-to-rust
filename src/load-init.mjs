@@ -5,6 +5,7 @@
 // module once, in the order Node.js evaluates them, and assigns each module binding where its
 // declaration stands. Every export runs it first (see docs/language/module-data.md).
 import ts from 'typescript';
+import { createUnchangedConstants } from './unchanged-constants.mjs';
 import { createLoadEffects } from './load-effects.mjs';
 import { madeFunctions } from './made-functions.mjs';
 
@@ -464,9 +465,10 @@ export function createLoadPlan({ modules, order, imported, imports, waiting, com
  * they can run in. Node.js runs their code when the first `import()` of them settles, and not at
  * all without one. `init()` runs it before everything else, which cannot be told apart where the
  * code only makes values of those modules: it uses no host API, clock or random number, throws
- * nothing, and touches no state of a module something else loads. Anything else fails.
+ * nothing, and of a module something else loads too it uses only what nothing changes
+ * (src/unchanged-constants.mjs). Anything else fails.
  */
-export function closedImports({ targets, staticModules, checker, canonical, evaluate, fail }) {
+export function closedImports({ targets, staticModules, checker, canonical, isLibrary, evaluate, fail }) {
   const order = [];
   const loadedBy = new Map();
   for (const { target, modules } of targets) {
@@ -479,6 +481,7 @@ export function closedImports({ targets, staticModules, checker, canonical, eval
   }
   const sameLoad = (one, other) => loadedBy.get(one)?.size === loadedBy.get(other)?.size
     && [...loadedBy.get(one)].every(target => loadedBy.get(other).has(target));
+  const unchanged = createUnchangedConstants({ checker, modules: new Set([...staticModules, ...order]), canonical, isLibrary });
   const refuse = (node, why) => fail(node, `code of a module that only import() loads ${why}, which is unsupported in a program whose modules `
     + 'run in init(): Node.js runs it when the import() loads the module');
   for (const { target, modules: list } of targets) {
@@ -490,13 +493,30 @@ export function closedImports({ targets, staticModules, checker, canonical, eval
     const effect = findLoadEffect({ modules: new Map(running.map(module => [module, 0])), all: modules, checker, canonical, effects, errors: false });
     if (effect) refuse(effect.node, 'does something the outside can see (a host API, the clock, a random number, an error or asynchronous work)');
     for (const module of running) {
+      const other = owner => owner !== module && modules.has(owner) && !sameLoad(owner, module);
+      // (What a module takes apart, `export const { list } = made`, is no single constant.)
+      const seen = new Set();
+      const taken = node => {
+        const element = ts.isIdentifier(node) && canonical(checker.getSymbolAtLocation(node))?.valueDeclaration;
+        if (!element || !ts.isBindingElement(element) || !other(element.getSourceFile())) return;
+        let holder = element;
+        while (holder && !ts.isVariableDeclaration(holder) && !ts.isFunctionLike(holder)) holder = holder.parent;
+        if (holder && ts.isVariableDeclaration(holder) && ts.isSourceFile(holder.parent.parent.parent)) {
+          refuse(node, `uses ${element.name.getText()} of a module something else loads`);
+        }
+      };
       for (const code of loadCode(module)) {
+        effects.reach(code, taken, undefined, seen);
         for (const [declaration] of effects.reach(code).references) {
           const owner = declaration.getSourceFile();
+          // (The locals of a function are new each time it runs.)
+          if (ts.isVariableDeclaration(declaration) && !ts.isSourceFile(declaration.parent.parent.parent)) continue;
           const constant = ts.isPropertyDeclaration(declaration) ? declaration.modifiers?.some(modifier => modifier.kind === K.ReadonlyKeyword)
             : (declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const;
-          if (owner === module || !modules.has(owner) || sameLoad(owner, module)
+          if (!other(owner)
               || constant && checker.getTypeAtLocation(declaration).flags & ts.TypeFlags.Primitive && literalInitializer(declaration.initializer, () => false)) continue;
+          // (`init()` runs the code of a module the program loads itself after this.)
+          if (constant && !staticModules.has(owner) && unchanged(declaration)) continue;
           refuse(code, `uses ${declaration.name.getText()} of a module something else loads`);
         }
       }

@@ -14,9 +14,9 @@ const K = ts.SyntaxKind;
 const MUTATORS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'set', 'add', 'delete',
   'clear', 'copyWithin', 'setInt8', 'setUint8', 'setInt16', 'setUint16', 'setInt32', 'setUint32', 'setFloat16', 'setFloat32',
   'setFloat64', 'setBigInt64', 'setBigUint64', 'getOrInsert', 'getOrInsertComputed']);
-// Methods the language itself calls (conversions, serialization).
 const F = ts.TypeFlags;
 const FUNCTION_MEMBERS = new Set([...Object.getOwnPropertyNames(Function.prototype), ...Object.getOwnPropertyNames(Object.prototype), 'prototype']);
+// Methods the language itself calls (conversions, serialization).
 const IMPLICIT = new Set(['toString', 'valueOf', 'toJSON']);
 
 // How strongly code uses a declaration: `copy` only passes the value on (outside any call).

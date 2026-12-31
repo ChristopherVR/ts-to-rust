@@ -1751,6 +1751,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const commonjs = module => module.fileName.endsWith('.cts') || isCommonJsEntry(module, program.getCompilerOptions());
     const targets = importedOrder();
     const imported = targets.length ? closedImports({ targets, staticModules, checker, canonical, fail,
+      isLibrary: file => Boolean(file) && program.isSourceFileDefaultLibrary(file),
       evaluate(target, files) {
         // (The program is lowered several times: what loading the module does stays the same.)
         if (!importLoads.has(program)) importLoads.set(program, new Map());
