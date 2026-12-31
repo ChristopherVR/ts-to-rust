@@ -15,6 +15,8 @@ const MUTATORS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', '
   'clear', 'copyWithin', 'setInt8', 'setUint8', 'setInt16', 'setUint16', 'setInt32', 'setUint32', 'setFloat16', 'setFloat32',
   'setFloat64', 'setBigInt64', 'setBigUint64', 'getOrInsert', 'getOrInsertComputed']);
 // Methods the language itself calls (conversions, serialization).
+const F = ts.TypeFlags;
+const FUNCTION_MEMBERS = new Set([...Object.getOwnPropertyNames(Function.prototype), ...Object.getOwnPropertyNames(Object.prototype), 'prototype']);
 const IMPLICIT = new Set(['toString', 'valueOf', 'toJSON']);
 
 // How strongly code uses a declaration: `copy` only passes the value on (outside any call).
@@ -81,6 +83,19 @@ function underCall(node, root) {
 }
 
 export function createLoadEffects({ checker, modules, canonical }) {
+  // Whether the value `node` names may be a function to the code naming it. (`root.end` of a
+  // number is no use of a method called `end`.)
+  function mayBeCalled(node) {
+    const type = checker.getTypeAtLocation(node);
+    return (type.isUnion() ? type.types : [type]).some(part => {
+      if (part.flags & (F.StringLike | F.NumberLike | F.BooleanLike | F.BigIntLike | F.ESSymbolLike | F.Undefined | F.Null | F.Void)) return false;
+      if (!(part.flags & F.Object) || part.getCallSignatures().length || part.getConstructSignatures().length) return true;
+      // (Any function is an object without properties, or one with a name and a length.)
+      return part.symbol?.name === 'Function' || !checker.isArrayLikeType(part)
+        && part.getProperties().every(property => FUNCTION_MEMBERS.has(property.name));
+    });
+  }
+
   // Every class member and object literal member of the modules, by name: a call through an
   // interface, a base class or a structural type may run any of them.
   let members;
@@ -238,10 +253,11 @@ export function createLoadEffects({ checker, modules, canonical }) {
           && memberName(declaration);
         if (name !== undefined && name !== false) {
           // (A table of data names the same few properties in every row.)
-          enter(`${called ? 'call' : 'read'} ${name}`, part => within(part, () => {
+          const calls = called && mayBeCalled(node);
+          enter(`${calls ? 'call' : 'read'} ${name}`, part => within(part, () => {
             for (const member of membersNamed(name)) {
               if (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) run(member);
-              else if (called) call(member);
+              else if (calls) call(member);
             }
           }), into);
         }
@@ -258,7 +274,7 @@ export function createLoadEffects({ checker, modules, canonical }) {
           ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(node);
         // A declaration's own name is not a use of it.
         if (!(parent && (ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isMethodDeclaration(parent)
-            || ts.isFunctionDeclaration(parent) || isAccessor(parent)) && parent.name === node)) {
+            || ts.isFunctionDeclaration(parent) || ts.isPropertyAssignment(parent) || isAccessor(parent)) && parent.name === node)) {
           refer(node, canonical(symbol), top);
         }
       } else if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {

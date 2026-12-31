@@ -1072,11 +1072,14 @@ class Row {
 export class Clock {
   constructor(readonly at: number) {}
   get size(): number { return Math.min(1, Date.now()); }
+  now(): number { return Date.now(); }
   toString(): string { return String(Date.now() - this.at); }
 }
 const row = new Row(['a', 'b']);
-export const ROW = row.cells.map(cell => cell + '!').join('');
-` }, ['run'], ['run: a!b!truetrue1']));
+const names = Object.freeze({ now: 'c' });
+const place: { at: number; now: number } = row.cells.length > 1 ? { at: 1, now: 2 } : { at: 2, now: 1 };
+export const ROW = String(place.now) + names.now + row.cells.map(cell => cell + '!').join('');
+` }, ['run'], ['run: 2ca!b!truetrue1']));
 
 const LAZY = 'export const started = Date.now();\nexport async function f(): Promise<number> { return (await import(\'./lazy.js\')).N; }\n';
 test('code of a module only import() loads that something outside it can see fails at conversion', t => rejects(t, [
