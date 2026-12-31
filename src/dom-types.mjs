@@ -92,7 +92,26 @@ function listEdits(checker, file, used) {
   const edits = [];
   const helpers = new Map();
   const listOf = node => domList(checker, checker.getNonNullableType(checker.getTypeAtLocation(node)));
-  const strictList = node => domList(checker, checker.getTypeAtLocation(node));
+  const strictList = node => domList(checker, checker.getTypeAtLocation(node)) ?? castConstant(node)?.list;
+  // `const items = list as Iterable<Element>`, whose uses walk the list.
+  const castConstant = node => {
+    if (!ts.isIdentifier(node)) return undefined;
+    const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+    return declaration && ts.isVariableDeclaration(declaration) && !declaration.type && declaration.initializer
+      && declaration.parent.flags & ts.NodeFlags.Const && declaration.getSourceFile() === file ? uncast(declaration.initializer) : undefined;
+  };
+  // `list as Iterable<Element>`: the list, whose cast its walk leaves out.
+  const uncast = node => {
+    let value = node;
+    while (ts.isParenthesizedExpression(value)) value = value.expression;
+    if (!ts.isAsExpression(value) || !ts.isTypeReferenceNode(value.type) || !ts.isIdentifier(value.type.typeName)
+        || !['Iterable', 'ArrayLike'].includes(value.type.typeName.text) || value.type.typeArguments?.length !== 1) return undefined;
+    let held = value.expression;
+    while (ts.isAsExpression(held) && held.type.kind === ts.SyntaxKind.UnknownKeyword || ts.isParenthesizedExpression(held)) held = held.expression;
+    const list = strictList(held);
+    const element = list && domClass(checker, checker.getTypeFromTypeNode(value.type.typeArguments[0]));
+    return element && list.element === element ? { list, start: held.end, end: value.end } : undefined;
+  };
   // `element?.childNodes ?? []`: the list, or no nodes.
   const optionalList = node => {
     let value = node;
@@ -121,9 +140,15 @@ function listEdits(checker, file, used) {
   };
   let loops = 0;
   (function visit(node) {
+    if (ts.isVariableDeclaration(node) && !node.type && node.initializer && node.parent.flags & ts.NodeFlags.Const) {
+      const cast = uncast(node.initializer);
+      if (cast) edits.push({ start: cast.start, end: cast.end, text: '' });
+    }
     if (ts.isSpreadElement(node)) {
       const optional = optionalList(node.expression);
-      const list = optional?.list ?? strictList(node.expression);
+      const cast = uncast(node.expression);
+      const list = optional?.list ?? cast?.list ?? strictList(node.expression);
+      if (cast) edits.push({ start: cast.start, end: cast.end, text: '' });
       if (list) around(node.expression, helper(list, false, Boolean(optional)) + '(', ')');
       if (optional) edits.push({ start: optional.value.left.end, end: optional.value.end, text: '' });
     } else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'from'
@@ -131,7 +156,9 @@ function listEdits(checker, file, used) {
         && checker.getSymbolAtLocation(node.expression.expression)?.declarations?.every(declaration => declaration.getSourceFile().isDeclarationFile)
         && (node.arguments.length === 1 || node.arguments.length === 2) && !node.arguments.some(ts.isSpreadElement)) {
       const optional = optionalList(node.arguments[0]);
-      const list = optional?.list ?? strictList(node.arguments[0]);
+      const cast = uncast(node.arguments[0]);
+      const list = optional?.list ?? cast?.list ?? strictList(node.arguments[0]);
+      if (cast) edits.push({ start: cast.start, end: cast.end, text: '' });
       if (list) edits.push({ start: node.expression.getStart(file), end: node.expression.end, text: helper(list, node.arguments.length === 2, Boolean(optional)) });
       if (optional) edits.push({ start: optional.value.left.end, end: optional.value.end, text: '' });
     } else if (ts.isForOfStatement(node) && !node.awaitModifier && ts.isVariableDeclarationList(node.initializer)) {
@@ -182,7 +209,10 @@ export function domTypeEdits(program, files) {
       }
       ts.forEachChild(node, visit);
     })(file);
-    own.push(...listEdits(checker, file, used));
+    const lists = listEdits(checker, file, used);
+    // (A type named in a cast that is left out is not renamed there.)
+    const kept = own.filter(edit => !lists.some(cut => !cut.text && cut.start <= edit.start && edit.end <= cut.end));
+    own.splice(0, own.length, ...kept, ...lists);
     if (!own.length) continue;
     own.push(...importEdit(used));
     for (const name of used) classes.add(name);
@@ -201,7 +231,7 @@ export function importEdit(names, imported = new Set()) {
 // Diagnostics where a value may be missing, or is not of the class or type needed.
 const RECEIVER = new Set([18047, 18048, 18049, 2531, 2532, 2533]);
 const MEMBER = new Set([2339, 2551, 2550]);
-const VALUE = new Set([2345, 2322, 2769, 2740, 2739, 2741, 2412, 2375, 2379, 2538, 7053]);
+const VALUE = new Set([2345, 2322, 2769, 2740, 2739, 2741, 2412, 2375, 2379, 2464, 2538, 7053]);
 
 // The innermost node whose text is exactly start..end (the outermost of nodes sharing it).
 function nodeAt(file, start, end) {
@@ -217,6 +247,8 @@ function nodeAt(file, start, end) {
 function subjects(node, code) {
   const { parent } = node;
   const accessed = part => ts.isPropertyAccessExpression(part) || ts.isElementAccessExpression(part);
+  // `{ [node.localName]: value }`: the key.
+  if (ts.isComputedPropertyName(node)) return [node.expression];
   if (RECEIVER.has(code)) return accessed(parent) && parent.expression === node && parent.questionDotToken || !ts.isExpression(node) ? [] : [node];
   // `const { localName } = node`: the value taken apart.
   const taken = ts.isBindingElement(node) ? node : parent;
@@ -332,6 +364,18 @@ function typeAt(checker, node) {
   return checker.getTypeAtLocation(ts.isShorthandPropertyAssignment(node.parent) ? node.parent : node);
 }
 
+// The type of a link of an optional chain that goes on (`a?.b` in `a?.b.c`) when the chain gets
+// there: without the `undefined` of one that stopped before.
+function chained(checker, node) {
+  if (!ts.isOptionalChain(node)) return undefined;
+  if (ts.isCallExpression(node)) {
+    const signature = checker.getResolvedSignature(node);
+    return signature && checker.getReturnTypeOfSignature(signature);
+  }
+  const symbol = ts.isPropertyAccessExpression(node) && checker.getSymbolAtLocation(node.name);
+  return symbol ? checker.getTypeOfSymbolAtLocation(symbol, node) : undefined;
+}
+
 // The assertions the diagnostics of rewritten program modules ask for, where the program's own
 // types (`original`, its checker with lib.dom) promise what the xmldom class does not (`checker`,
 // the rewritten program's). `rewrittenFile(file)` gives a rewritten file's { source, map }.
@@ -384,7 +428,7 @@ export function domAssertions(diagnostics, { original, checker, rewrittenFile, m
       if (!pair) continue;
       const [mine, theirs] = pair;
       const source = mine.getSourceFile();
-      const promised = typeAt(original, mine);
+      const promised = !cast && RECEIVER.has(code) && chained(original, mine) || typeAt(original, mine);
       const given = typeAt(checker, theirs);
       if (promised.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) continue;
       const classes = [...new Set(members(promised).map(item => domClass(original, item)).filter(Boolean))];

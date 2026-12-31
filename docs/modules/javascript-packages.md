@@ -656,7 +656,8 @@ and `WeakMap` keys, `nodeType` tests and casts back to the type a value already 
   `for (const node of list)` over a `NodeList`, an `HTMLCollection` or a `NamedNodeMap` walk its
   indexes, reading the length again at each step, as xmldom's iterators do, so a live list changed in
   the loop gives the nodes Node.js gives. `Array.from(node?.attributes ?? [])` and
-  `[...(node?.childNodes ?? [])]` give no items for a missing node.
+  `[...(node?.childNodes ?? [])]` give no items for a missing node. A list cast to `Iterable<Element>`
+  is walked the same way, also through a constant.
 - **Fails at conversion.** Any other difference from lib.dom is a type error, reported with a
   note naming the mapping: a DOM member xmldom lacks (`querySelector`), or a mismatch lib.dom's own
   types also have. Another value cast to one of these types (a class of the program

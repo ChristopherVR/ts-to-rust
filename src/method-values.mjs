@@ -588,6 +588,13 @@ function promiseCallback(context, node, symbol, declarations) {
   }
   // Or a function value the program holds in a parameter or a const (`then(task)`): the same
   // value is read when the callback runs, as nothing assigns the name again.
+  if (!fn && scheduled && declarations.length === 1 && heldFunction(context, node, declarations[0])) {
+    // (`setTimeout(task, 0)`: not a promise's `resolve`, which takes a value.)
+    const signatures = context.checker.getTypeAtLocation(node).getCallSignatures();
+    if (signatures.length !== 1 || signatures[0].typeParameters?.length || signatures[0].parameters.length) return false;
+    context.list.push({ start: node.getStart(context.file), end: node.end, text: `() => { ${node.text}(); }` });
+    return true;
+  }
   if (!fn && !scheduled && declarations.length === 1 && heldFunction(context, node, declarations[0])) {
     const signatures = context.checker.getTypeAtLocation(node).getCallSignatures();
     const supplied = contextualCount(context, node);

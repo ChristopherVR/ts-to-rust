@@ -735,6 +735,10 @@ export function discoverModules(source, program, project, allowPackages, fail, c
           // A class imported as a type only (`import type { C }`) still needs its module: values
           // of the type are instances whose methods and accessors are compiled there.
           if (importsClass(clause)) visitDependency(statement.moduleSpecifier, statement);
+          else for (const { file, by } of classesOf(clause)) {
+            if (by) visitDependency(by.moduleSpecifier, by);
+            else if (!pending.has(file)) visit(file);
+          }
           continue;
         }
         checkAttributes(statement);
@@ -762,15 +766,51 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     if (!file || !jsonOrigin(file.fileName) || !jsonAttributes(statement.attributes)) fail(statement, 'module attributes are unsupported');
   }
 
-  function importsClass(clause) {
+  const resolved = name => {
+    const symbol = checker.getSymbolAtLocation(name);
+    return symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+  };
+  function importedNames(clause) {
     const bindings = clause.namedBindings;
-    const names = [...clause.name ? [clause.name] : [],
+    return [...clause.name ? [clause.name] : [],
       ...bindings && ts.isNamedImports(bindings) ? bindings.elements.map(element => element.name) : []];
-    return names.some(name => {
-      const symbol = checker.getSymbolAtLocation(name);
-      const target = symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
-      return Boolean(target && target.flags & ts.SymbolFlags.Class);
-    });
+  }
+
+  function importsClass(clause) {
+    return importedNames(clause).some(name => Boolean((resolved(name)?.flags ?? 0) & ts.SymbolFlags.Class));
+  }
+
+  // The modules of the classes the values of an imported type hold (`type Item = Shape | undefined`,
+  // `interface Entry { shape: Shape }`), through the aliases and interfaces it names: the import
+  // that names each class (`by`), or the file declaring it beside the type.
+  function classesOf(clause) {
+    const found = new Map();
+    const seen = new Set();
+    const follow = (symbol, name) => {
+      if (!symbol || seen.has(symbol)) return;
+      seen.add(symbol);
+      for (const declaration of symbol.declarations ?? []) {
+        const file = declaration.getSourceFile();
+        if (file.isDeclarationFile || !isCompiledPackageFile(file) && program.isSourceFileFromExternalLibrary(file)) continue;
+        if (ts.isClassDeclaration(declaration)) {
+          const by = name && checker.getSymbolAtLocation(name)?.declarations?.map(item => ts.findAncestor(item, ts.isImportDeclaration)).find(Boolean);
+          if (!found.has(file)) found.set(file, { file, by });
+        }
+        else if (ts.isTypeAliasDeclaration(declaration)) held(declaration.type);
+        else if (ts.isInterfaceDeclaration(declaration)) {
+          for (const clause of declaration.heritageClauses ?? []) for (const base of clause.types) follow(resolved(base.expression), base.expression);
+          declaration.members.forEach(member => { if (ts.isPropertySignature(member) && member.type) held(member.type); });
+        }
+      }
+    };
+    // (What a function type takes and gives is no value of the type.)
+    const held = node => {
+      if (ts.isFunctionTypeNode(node) || ts.isConstructorTypeNode(node) || ts.isTypeQueryNode(node)) return;
+      if (ts.isTypeReferenceNode(node)) follow(resolved(node.typeName), ts.isIdentifier(node.typeName) ? node.typeName : undefined);
+      ts.forEachChild(node, held);
+    };
+    for (const name of importedNames(clause)) follow(resolved(name));
+    return found.values();
   }
 
   visit(source);

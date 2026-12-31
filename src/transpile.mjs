@@ -10463,6 +10463,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
               entries.push({ key: Array.from({ length: key.length }, (_, i) => key.charCodeAt(i)), value });
               continue;
             }
+            // `{ [name]: value }`: an entry whose key is computed before its value.
+            if (ts.isPropertyAssignment(property) && ts.isComputedPropertyName(property.name)) {
+              const named = property.name.expression;
+              const computed = expression(named, locals);
+              const pair = tupleFromFields([{ name: '_0', type: 'text' }, { name: '_1', type: valType }]);
+              if (['text', 'f64'].includes(computed.type) && pair) {
+                flush();
+                const value = coerce(owned(expression(property.initializer, locals), property.initializer), valType, property);
+                parts.push({ kind: 'dictfrompairs', type: targetType, input: { kind: 'arrayliteral', type: arrayOf(pair),
+                  items: [recordLiteral(pair, [owned({ type: 'text', ir: toText(computed, named) }, named).ir, value])] } });
+                continue;
+              }
+            }
             if (!ts.isPropertyAssignment(property)
                 || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name) || ts.isNumericLiteral(property.name))) {
               fail(property, 'dictionary literals support plain properties with literal keys only');
@@ -13026,10 +13039,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return { type: listed.type, ir: { kind: 'bind', name, value: input.ir, then: listed.ir } };
   }
 
+  // (`symbolEntries` lists the symbol properties with their values, as dynamic values.)
   function enumerateRecord(node, method, input, locals, part) {
-    const operation = 'Object.' + method;
-    const symbols = method === 'getOwnPropertySymbols';
-    const keysOnly = symbols || method === 'keys';
+    const paired = method === 'symbolEntries';
+    const symbols = paired || method === 'getOwnPropertySymbols';
+    const operation = 'Object.' + (symbols ? 'getOwnPropertySymbols' : method);
+    const keysOnly = !paired && (symbols || method === 'keys');
     const table = symbols && indexedRecords.get(recordOf(input.type));
     if (table) return { type: arrayOf('symbol'), ir: { kind: 'mapkeys', input: { kind: 'load', target: symbolTarget(table, input) } } };
     const fields = recordFields(input.type).filter(field => symbolNames.has(field.name) === symbols);
@@ -13044,7 +13059,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return property ? Boolean(property.flags & ts.SymbolFlags.Optional) : Boolean(definedOf(field.type));
     };
     const sparse = fields.some(optional);
-    let type = keysOnly ? arrayOf(symbols ? 'symbol' : 'text') : valueType(checker.getTypeAtLocation(node));
+    let type = paired ? arrayOf(tupleFromFields([{ name: '_0', type: 'symbol' }, { name: '_1', type: DYN }]))
+      : keysOnly ? arrayOf(symbols ? 'symbol' : 'text') : valueType(checker.getTypeAtLocation(node));
     // A direct literal with a symbol key can select the fallback any[] overload.
     // Recover the concrete element type from its visible fields.
     if (!elementOf(type)) {
@@ -13059,7 +13075,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     const element = elementOf(type ?? '');
     const pair = tupleOf(element);
-    const value = method === 'values' ? element : pair?.[0].type === 'text' ? pair[1]?.type
+    const value = method === 'values' ? element : pair?.[0].type === (paired ? 'symbol' : 'text') ? pair[1]?.type
       : elementOf(element ?? '') === 'text' ? 'text' : undefined;
     if (!element || !keysOnly && !value) fail(node, operation + ' needs record fields with a supported element type');
     // (JavaScript lists the arrays and dictionaries the object holds, not copies: shared handles.)
@@ -13451,6 +13467,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (indexedRecords.has(jsonTable[part.id].name) && (part !== shape || !table)) {
           fail(node, 'boxing nested records with an open symbol index is unsupported');
         }
+        if (part !== shape && hasSymbolFields(`record<${jsonTable[part.id].name}>`)) {
+          fail(node, 'a record with symbol keys held by a value that becomes dynamically typed is unsupported (its symbol properties would be lost)');
+        }
         // Objects with identity are held as they are (registered by the caller).
         if (sharedRecords.has(jsonTable[part.id].name) || jsonTable[part.id].t === 'instance') return;
         boxedRecords.add(part.id);
@@ -13459,6 +13478,19 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       fail(node, `a record holding this value cannot become a dynamically typed value`);
     })(shape);
     return shape;
+  }
+  const hasSymbolFields = type => Boolean(recordOf(type)) && !indexedRecords.has(recordOf(type)) && !sharedRecordOf(type)
+    && Boolean(recordFields(type)?.some(field => symbolNames.has(field.name)));
+  // A record as a dynamic value, with the symbol properties its shape (of names) leaves out.
+  function boxShape(ir, value, shape, declared, node) {
+    const nullable = shape.null ? { null: true } : {};
+    if (!hasSymbolFields(definedOf(value.type) ?? value.type)) return { kind: 'dyn', op: 'box', args: [ir], shape, ...nullable };
+    if (definedOf(value.type)) fail(node, 'a record with symbol keys that may be missing cannot become a dynamically typed value; test for it first');
+    const name = '__tsr_box_symbols' + chainCount++;
+    const input = { type: value.type, ir: { kind: 'variable', name } };
+    const pairs = enumerateRecord(node, 'symbolEntries', input, new Map(), checker.getNonNullableType(declared));
+    return { kind: 'bind', name, value: ir, then: { kind: 'dyn', op: 'box',
+      args: [input.ir, { kind: 'mapfrompairs', type: `map<symbol,${DYN}>`, input: pairs.ir }], shape, ...nullable } };
   }
   // A dynamic copy of a value of the checked type `type`, which stays in use: the caller has
   // proved that the program cannot tell the copy from the value (src/any-callbacks.mjs).
@@ -13472,8 +13504,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: 'dyn', op: 'box', args: [value.ir], ...(empty ? { null: true } : {}) };
     }
     dynamicHosts().register(value.type, type, node);
-    const shape = boxedShape(value.type, type, node);
-    return { kind: 'dyn', op: 'box', args: [value.ir], shape, ...(shape.null ? { null: true } : {}) };
+    return boxShape(value.ir, value, boxedShape(value.type, type, node), type, node);
   }
   function boxRecords(value, node, declared = checker.getTypeAtLocation(node)) {
     const table = indexedRecords.get(recordOf(value.type));
@@ -13488,7 +13519,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // (A copy of an array, which the dynamic array takes.)
       const held = elementOf(value.type) && value.ir.kind === 'variable'
         ? { kind: 'arrayconcat', type: value.type, parts: [value.ir] } : value.ir;
-      return { type: DYN, ir: { kind: 'dyn', op: 'box', args: [held], shape, ...(shape.null ? { null: true } : {}) } };
+      return { type: DYN, ir: boxShape(held, value, shape, declared, node) };
     }
     if (elementOf(value.type)) value = owned(value, node);
     else if (value.ir.kind === 'variable') {
@@ -13536,7 +13567,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: DYN, ir: { kind: 'bind', name, value: value.ir,
         then: { kind: 'dyn', op: 'box', args: [input.ir, copySymbolMap(table, input)], shape, null: nullable } } };
     }
-    return { type: DYN, ir: { kind: 'dyn', op: 'box', args: [value.ir], shape, ...(shape.null ? { null: true } : {}) } };
+    return { type: DYN, ir: boxShape(value.ir, value, shape, declared, node) };
   }
   // A record local at its last use, declared in this function outside any loop around the use.
   function movedRecord(identifier, node, table) {
@@ -14958,6 +14989,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type, ir: { kind: 'mapcopy', input: expression(source, locals).ir } };
     }
     if (constructor === 'Set') {
+      // `new Set(list?.map(...))`: an empty set where there is no list.
+      const listed = checker.getTypeAtLocation(source);
+      if (listed.isUnion() && checker.isArrayType(checker.getNonNullableType(listed))) {
+        const values = readShared(expression(source, locals), source);
+        const array = definedOf(values.type) ?? nullishOf(values.type);
+        if (elementOf(array ?? '') && rooted(elementOf(array)) === rooted(setOf(type))) {
+          const none = { kind: 'arrayliteral', type: array, items: [] };
+          if (definedOf(values.type)) return { type, ir: { kind: 'setfrom', type, input: { kind: 'bytefallback', left: values.ir, right: none } } };
+          const name = '__tsr_listed' + chainCount++;
+          const held = { kind: 'variable', name };
+          return { type, ir: { kind: 'bind', name, value: values.ir, then: { kind: 'setfrom', type, input: { kind: 'conditional',
+            test: { kind: 'nullish', op: 'isempty', value: held }, yes: none, no: { kind: 'unwrap', value: { kind: 'unwrap', value: held } } } } } };
+        }
+      }
       const values = iterableArray(source, locals);
       if (rooted(elementOf(values.type)) !== rooted(setOf(type))) fail(source, `new Set of ${values.type} does not match ${type}`);
       return { type, ir: { kind: 'setfrom', type, input: values.ir } };

@@ -46,6 +46,12 @@ release workflow uses it as the GitHub release notes.
   checked. A file whose `import type` brought in 1,600 modules used to run out of memory.
 - Object rest (`const { a, ...rest } = item`) of an object whose fields change may hold functions and
   objects that do not change.
+- Fixed symbol properties lost when a record is passed as `object`, `unknown` or `any`:
+  `Object.getOwnPropertySymbols(value)` gave none and `value[key]` gave `undefined`.
+- `import type` of an alias or interface compiles the classes it holds, as an import of the class does.
+- `setTimeout(task, 0)`, `queueMicrotask(task)` and the other schedulers take a function value held in
+  a parameter or constant, `new Set(list?.map(...))` takes a missing list, and dictionary literals
+  take computed keys (`{ [name]: value }`).
 - `Object.create(null)` typed as a recursive tree of objects or `any`: it inherits nothing, and
   `__proto__` is an ordinary key of it.
 - `String(value)` and `'' + value` where the tests before leave only `null` or `undefined`.

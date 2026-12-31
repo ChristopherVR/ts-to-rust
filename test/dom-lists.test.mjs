@@ -220,3 +220,31 @@ export function results(): string {
     [...(missing?.childNodes ?? [])].length, [...(top?.childNodes ?? [])].length].join('|');
 }`, FLAGS);
 });
+
+test('casts of lists, optional chains and computed keys keep what the DOM types promise', async t => {
+  await matchesNode(t, XMLDOM, `${PARSE}
+type XmlElement = Element;
+export function forms(): string {
+  const root = parse('<r><a id="x">one</a><b/><a/></r>').documentElement;
+  const list = root.getElementsByTagNameNS('*', 'a') as Iterable<XmlElement>;
+  const out: string[] = [];
+  for (const [index, node] of Array.from(list).entries()) out.push(index + node.localName);
+  out.push(Array.from(root.getElementsByTagName('a') as Iterable<XmlElement>, node => node.textContent ?? '').join('+'));
+  out.push(String([...(root.childNodes as Iterable<Node>)].length));
+  const first = root.getElementsByTagName('a')[0];
+  const missing = root.getElementsByTagName('z')[0];
+  out.push(first?.childNodes.length ? 'full' : 'empty', missing?.childNodes.length ? 'full' : 'empty');
+  out.push(first?.localName.toUpperCase() ?? 'none', missing?.localName.toUpperCase() ?? 'none');
+  const name = root.nodeName;
+  out.push(JSON.stringify({ [name]: 1 }), JSON.stringify({ [root.localName]: { [name]: 'x' } }));
+  return out.join('|');
+}`, FLAGS);
+});
+
+test('a module naming xmldom classes through the alias of another module compiles', t => {
+  const { write, compile } = workspace(t, XMLDOM);
+  write('xml.ts', `${PARSE}\nexport type XmlElement = Element;\nexport { parse, write };\n`);
+  write('entry.ts', "import type { XmlElement } from './xml';\nexport const count = (root: XmlElement): number => root.getElementsByTagNameNS('*', 'a').length;\n");
+  const { status, stdout, stderr } = compile(...FLAGS);
+  assert.equal(status, 0, stderr || stdout);
+});
