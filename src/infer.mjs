@@ -247,8 +247,14 @@ export function callerArguments(program, sources) {
   function visit(node) {
     if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node
         && ts.isCallExpression(node.parent.parent) && node.parent.parent.expression === node.parent) && !namesVariable(node)) {
-      if (!namesOwnMember(node) && !neverCalls(node)) calls.valueNames.add(node.text);
+      if (ts.isIdentifier(node) && !namesOwnMember(node) && !neverCalls(node)) calls.valueNames.add(node.text);
       if (!namesOwnMember(node, true)) calls.memberNames.add(node.text);
+    }
+    // (`x[key]`: the names its type lists. Lowering refuses to call a method by a key that is only
+    // known when the program runs, so another string the program has names no method.)
+    if (ts.isElementAccessExpression(node) && !(ts.isStringLiteralLike(node.argumentExpression) && neverCalls(node.argumentExpression))) {
+      const key = checker.getTypeAtLocation(node.argumentExpression);
+      for (const part of key.isUnion() ? key.types : [key]) if (part.isStringLiteral()) calls.valueNames.add(part.value);
     }
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = checker.getResolvedSignature(node)?.declaration;
@@ -4717,9 +4723,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       observe(left);
       // A previous branch can leave only primitives on the right side of
       // an OR chain of class tests. Built-in byte views also cannot be Blobs.
-      // Nor are they, or instances of other classes, instances of a class of the package.
+      // Nor are they, promises, or instances of other classes, instances of a class of the package.
       const tested = ts.isIdentifier(node.right) && model.classOfIdentifier(node.right);
-      const unrelated = fact => fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4))
+      const unrelated = fact => fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)) || fact.startsWith('promise:')
         || fact.startsWith('class:') && !derives(classByOrder.get(Number(fact.slice(6))), tested) && !derives(tested, classByOrder.get(Number(fact.slice(6))));
       if (ts.isIdentifier(node.left) && ts.isIdentifier(node.right)
           && left.length && left.every(fact => PRIMITIVES.includes(fact) || isEmpty(fact) || tested && unrelated(fact)

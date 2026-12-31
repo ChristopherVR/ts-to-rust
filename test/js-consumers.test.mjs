@@ -392,3 +392,15 @@ export async function read(): Promise<string> {
   return out.join();
 }
 `, ['--compile-package', 'depot']));
+
+test('the objects of a package are taken apart in loops and callbacks', t => matchesNode(t, [SPOOL], `
+import Spool from 'spool';
+export function run(): string {
+  const spool = new Spool().put('a', 'one').put('b', 'two');
+  const out: string[] = [];
+  for (const { name } of Object.values(spool.entries)) { const upper = name.toUpperCase(); out.push(upper); }
+  for (const [key, { name }] of Object.entries(spool.entries)) if (key !== 'a') out.push(key + name);
+  out.push(...Object.values(spool.entries).filter(({ name }) => name > 'a').map(({ name: own }) => { const name = own + own; return name; }));
+  return out.join();
+}
+`, ['--compile-package', 'spool']));

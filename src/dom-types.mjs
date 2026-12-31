@@ -288,7 +288,7 @@ function results(node, checker, inferred, seen = new Set()) {
     for (const value of found) inferred.add(value);
     return found;
   };
-  if (ts.isParenthesizedExpression(node)) return inner(node.expression);
+  if (ts.isParenthesizedExpression(node) || ts.isSpreadElement(node)) return inner(node.expression);
   if (ts.isAsExpression(node) && ts.isConstTypeReference(node.type)) return inner(node.expression);
   if (ts.isArrayLiteralExpression(node)) return node.elements.flatMap(element => inner(ts.isSpreadElement(element) ? element.expression : element));
   if (ts.isObjectLiteralExpression(node)) {

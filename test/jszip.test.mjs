@@ -247,8 +247,10 @@ function guard(zip: JSZip, limit: number, log: string[]): JSZip {
   }
   return zip;
 }
+// (A string that is a method's name, and a local named as a method nothing calls.)
+const folder = ['1', 'on', 'end'].includes('on');
 export async function main(): Promise<string> {
-  const log: string[] = [];
+  const log: string[] = [String(folder)];
   const zip = guard(await JSZip.loadAsync(new Uint8Array(Buffer.from('${data}', 'base64'))), 1000, log);
   const out: string[] = [];
   for (const name of ['a.txt', 'dir/b.xml', 'empty', 'bin.dat']) {
@@ -281,6 +283,28 @@ export async function main(): Promise<string> {
   for (const name of Object.keys(back.files)) out.push(name + (await back.file(name)!.async('string')));
   zip.file('d.txt', Promise.reject<Uint8Array>(new Error('gone')));
   try { await zip.generateAsync({ type: 'uint8array' }); } catch (e) { out.push(e instanceof Error ? e.message : 'x'); }
+  return out.join();
+}
+`, ['--compile-package', 'jszip']));
+
+test('entries are taken apart in loops and callbacks, and copied beside promises', t => matchesNode(t, installed, `
+import JSZip from 'jszip';
+const renamed = (item: JSZip.JSZipObject, name: string): JSZip.JSZipObject =>
+  Object.assign(Object.create(Object.getPrototypeOf(item) as object), item, { name });
+const folder = '1';
+export async function main(): Promise<string> {
+  const zip = new JSZip();
+  zip.file('a.txt', 'text');
+  zip.file('b.txt', new Uint8Array(3));
+  zip.file('c.txt', Promise.resolve(new Uint8Array([65, 66])));
+  const out: string[] = [folder];
+  for (const { name, dir } of Object.values(zip.files)) if (!dir) out.push(name);
+  const other = new JSZip();
+  for (const item of Object.values(zip.files)) {
+    other.files[item.name + '2'] = renamed(item, item.name + '2');
+  }
+  for (const [key, { name }] of Object.entries(other.files)) out.push(key + name);
+  out.push(...Object.values(zip.files).filter(({ dir }) => !dir).map(({ name }) => name), String(Object.entries(zip.files).some(([, { dir }]) => dir)));
   return out.join();
 }
 `, ['--compile-package', 'jszip']));

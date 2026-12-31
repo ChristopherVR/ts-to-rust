@@ -10,6 +10,9 @@ release workflow uses it as the GitHub release notes.
   can be replaced: later calls on that object, also those inside the package, run the replacement.
   `Object.keys` and the like of an object of a package's class are now refused where some of its
   properties exist on only some objects; they listed all of them.
+- JavaScript packages: a string of the program that happens to be the name of a package's method
+  (`'on'`, `'end'`) no longer counts as a call of it, and loops and callbacks can take the objects of a
+  package apart (`for (const { name } of Object.values(zip.files))`).
 - JavaScript packages: a loop over listeners whose call takes the list away throws JavaScript's
   `TypeError`, which the package can catch, instead of stopping the program.
 - Values of a type such as `string | Uint8Array | Promise<Uint8Array>` can be stored, told apart,

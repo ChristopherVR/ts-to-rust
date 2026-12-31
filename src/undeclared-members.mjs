@@ -458,6 +458,64 @@ export function rewriteUndeclaredMembers(program, files, packages) {
       }
     }
   }
+  // `for (const { name } of Object.values(zip.files))` and `({ name }) => name` take apart an object of
+  // a package, which its own code may type as one that can be missing: the object gets a name, whose
+  // uses the compiler can assert (see src/dom-types.mjs).
+  const ofPackage = type => {
+    const present = type && checker.getNonNullableType(type);
+    return Boolean(present && present.flags & F.Object && present.symbol?.declarations?.some(item => packageOf.has(resolve(item.getSourceFile().fileName))));
+  };
+  let taken = 0;
+  // The declarations taking `value` of `type` apart by `pattern`, or undefined where nothing of a
+  // package is taken apart.
+  function takenApart(pattern, type, value, text) {
+    if (ts.isObjectBindingPattern(pattern)) return ofPackage(type) ? `const ${text(pattern)} = ${value};` : undefined;
+    if (!checker.isTupleType(type) && !checker.isArrayType(type)) return undefined;
+    const items = checker.getTypeArguments(type);
+    const nested = [];
+    const names = pattern.elements.map((item, index) => {
+      if (ts.isOmittedExpression(item)) return '';
+      const inner = !item.dotDotDotToken && !item.initializer && ts.isObjectBindingPattern(item.name)
+        && ofPackage(items[checker.isTupleType(type) ? index : 0]);
+      if (!inner) return text(item);
+      const name = `tsrTaken${taken++}`;
+      nested.push(`const ${text(item.name)} = ${name};`);
+      return name;
+    });
+    return nested.length ? `const [${names.join(', ')}] = ${value}; ${nested.join(' ')}` : undefined;
+  }
+  function takeApart(pattern, type, body, file, asExpression) {
+    const edits = consumerEdits.get(file) ?? [];
+    if (!type || edits.some(edit => edit.start < pattern.end && edit.end > pattern.pos)) return;
+    const name = `tsrItem${taken++}`;
+    const text = part => file.text.slice(part.getStart(file), part.end);
+    const declarations = takenApart(pattern, type, name, text);
+    if (!declarations) return;
+    const start = body.getStart(file);
+    push(consumerEdits, file, { start: pattern.getStart(file), end: pattern.end, text: name });
+    // (A function's own block cannot declare its parameters again, as a loop's can.)
+    if (ts.isArrowFunction(body.parent) && ts.isBlock(body)) return void push(consumerEdits, file, { start: start + 1, end: start + 1, text: ` ${declarations}` });
+    push(consumerEdits, file,
+      { start, end: start, text: `{ ${declarations} ${asExpression ? 'return ' : ''}` }, { start: body.end, end: body.end, text: asExpression ? '; }' : ' }' });
+  }
+  for (const path of files) {
+    const file = program.getSourceFile(path);
+    if (!file || file.isDeclarationFile || /\btsr(?:Item|Taken)\d/u.test(file.text)) continue;
+    (function visit(node) {
+      if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer) && node.initializer.flags & ts.NodeFlags.Const
+          && !ts.isIdentifier(node.initializer.declarations[0].name)) {
+        const items = checker.getTypeAtLocation(node.expression);
+        takeApart(node.initializer.declarations[0].name, checker.isArrayType(items) ? checker.getTypeArguments(items)[0] : undefined, node.statement, file);
+      } else if (ts.isArrowFunction(node) && node.parameters.length && !ts.isIdentifier(node.parameters[0].name)) {
+        const [first] = node.parameters;
+        // (The default of another parameter may read what the first one names.)
+        if (!first.type && !first.initializer && !first.dotDotDotToken && node.parameters.slice(1).every(item => !item.initializer && ts.isIdentifier(item.name))) {
+          takeApart(first.name, checker.getTypeAtLocation(first), node.body, file, !ts.isBlock(node.body));
+        }
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
   if (!consumerEdits.size) return undefined;
 
   for (const [file, edits] of moduleEdits) {
