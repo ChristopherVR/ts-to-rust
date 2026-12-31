@@ -40868,6 +40868,24 @@ pub mod __tsr_dyn {
         Host(Arc<dyn HostObject>),
     }
 
+    /// What a `never` parameter takes. Nothing can look at such a value: it is one of the
+    /// program's own type again where a function of that type takes it out.
+    #[derive(Clone)]
+    pub struct Held(Arc<dyn ::core::any::Any + Send + Sync>);
+
+    impl Held {
+        pub fn new<T: Send + Sync + 'static>(value: T) -> Self {
+            Self(Arc::new(value))
+        }
+
+        pub fn get<T: ::core::clone::Clone + 'static>(&self) -> T {
+            match self.0.downcast_ref::<T>() {
+                Some(value) => value.clone(),
+                None => panic!("a function was passed a value of a type it does not take"),
+            }
+        }
+    }
+
     /// Reads an object again while it is alive, without keeping it alive.
     pub type Watch = ::std::boxed::Box<dyn Fn() -> Option<Value> + Send + Sync>;
 
@@ -41628,7 +41646,33 @@ pub mod __tsr_dyn {
                 }
                 Self::Function(_) => panic!("a function held by a dynamic value cannot be cloned"),
                 Self::Host(_) => panic!("copying an object of the program held by a dynamic value is unsupported"),
+                Self::Reason(_) if self.type_of() == "object" => panic!("copying an Error held by a dynamic value is unsupported"),
                 other => other.clone(),
+            }
+        }
+
+        /// The copy a function that copies plain data with everything in it makes
+        /// (src/tree-copies.mjs): an object reached twice is copied twice, gaps are filled and
+        /// functions and symbols stay what they are.
+        pub fn tree_clone(&self) -> Self {
+            match self {
+                Self::Array(array) => {
+                    let slots = read(&array.slots).clone();
+                    Self::slots(slots.iter().map(|slot| Some(slot.as_ref().map_or(Self::Undefined, Self::tree_clone))).collect())
+                }
+                Self::Object(object) => {
+                    let (keys, values, bare) = {
+                        let object = read(object);
+                        (object.keys.clone(), object.values.clone(), object.bare)
+                    };
+                    let mut copy = Object { bare, ..Object::default() };
+                    for (key, value) in keys.iter().zip(&values) {
+                        copy.insert(key, value.tree_clone());
+                    }
+                    Self::Object(Arc::new(RwLock::new(copy)))
+                }
+                Self::Function(_) => self.clone(),
+                other => other.structured_clone(&mut ::std::collections::HashMap::new()),
             }
         }
 
