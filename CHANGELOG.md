@@ -10,6 +10,8 @@ release workflow uses it as the GitHub release notes.
   can be replaced: later calls on that object, also those inside the package, run the replacement.
   `Object.keys` and the like of an object of a package's class are now refused where some of its
   properties exist on only some objects; they listed all of them.
+- A module can be loaded by its own `import()` and by that of a module importing it: which one runs
+  first decides when each settles, as in Node.js 24.
 - JavaScript packages: a string of the program that happens to be the name of a package's method
   (`'on'`, `'end'`) no longer counts as a call of it, and loops and callbacks can take the objects of a
   package apart (`for (const { name } of Object.values(zip.files))`).

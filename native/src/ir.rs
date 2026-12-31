@@ -2435,6 +2435,9 @@ pub(crate) enum Expr {
     /// program reads, or nothing), settled with Node.js 24's timing (see `__tsr_async::import`).
     DynamicImport {
         module: usize,
+        /// The modules it loads that an `import()` of their own may load too.
+        #[serde(default)]
+        graph: Vec<usize>,
         loaded: bool,
         height: usize,
         #[serde(default)]

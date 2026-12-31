@@ -1709,9 +1709,12 @@ pub mod __tsr_async {
     /// of another module instantiates its graph, which takes `9 + 2 * height` jobs from that
     /// call (`height`: the depth of the loader's depth-first walk of the module's static imports),
     /// and an import while that is in flight waits for it as well as for its own 8 jobs. `job` is
-    /// the module's instantiation, shared by every import of it (see docs/modules/resolution.md).
+    /// the module's instantiation, shared by every import of it, and `graph` those of the other
+    /// modules it imports statically: they are instantiated with it, whether or not an import of
+    /// their own is in flight (see docs/modules/resolution.md).
     pub fn import<T: Clone + Send + 'static>(
         job: &'static Mutex<Option<Promise<()>>>,
+        graph: Vec<&'static Mutex<Option<Promise<()>>>>,
         loaded: bool,
         height: usize,
         value: impl FnOnce() -> T + Send + 'static,
@@ -1723,15 +1726,26 @@ pub mod __tsr_async {
             }
             promise
         }
-        let instantiated = if loaded {
-            Promise::resolved(())
-        } else {
-            lock(job)
-                .get_or_insert_with(|| hops(9 + 2 * height))
-                .clone()
-        };
         let (promise, resolver) = Promise::with_resolvers();
         hops(5).subscribe(Box::new(move |_| {
+            // The loader looks for the instantiation here, six jobs after the call.
+            let instantiated = if loaded {
+                Promise::resolved(())
+            } else {
+                lock(job)
+                    .get_or_insert_with(|| {
+                        hops(2 + 2 * height).then(
+                            move |()| {
+                                for module in graph {
+                                    *lock(module) = Some(Promise::resolved(()));
+                                }
+                                Ok(())
+                            },
+                            Err,
+                        )
+                    })
+                    .clone()
+            };
             instantiated.subscribe(Box::new(move |_| resolver.resolve(value())));
         }));
         promise

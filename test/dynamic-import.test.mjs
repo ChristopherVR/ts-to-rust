@@ -978,21 +978,43 @@ test('top-level await that changes when an import settles fails at conversion', 
   assert.match(result.stderr, /top-level await in a module that import\(\) loads is unsupported/u);
 });
 
-test('import() of modules whose loading order is unknown fails at conversion', async t => {
-  const { write, compile } = workspace(t);
-  const check = (modules, pattern) => {
-    for (const [path, text] of Object.entries(modules)) write(path, text);
-    const result = compile();
-    assert.notEqual(result.status, 0, 'expected a conversion error');
-    assert.match(result.stderr, pattern);
-  };
-  // b.ts is loaded by import('./a.js') too: which import runs first decides when b's settles.
-  check({
-    'entry.ts': "export async function f(): Promise<number> { const { A } = await import('./a.js'); const { B } = await import('./b.js'); return A + B; }\n",
-    'a.ts': "import { B } from './b.js';\nexport const A = B + 1;\n",
-    'b.ts': 'export const B = 1;\n',
-  }, /import\(\) of b\.ts, which import\(\) of a\.ts also loads, is unsupported/u);
-});
+// b and c are loaded by import('./a.js') too: once that has instantiated them, their own import()
+// settles as that of a loaded module does, and before that it takes its own walk.
+test('import() of modules another import() also loads settles when Node 24 settles it', t => traces(t, LOG + `
+async function load(log: Log, name: 'a' | 'b' | 'c' | 'x' | 'y' | 'z', after: number): Promise<void> {
+  for (let i = 0; i < after; i++) await null;
+  if (name === 'a') { const { A } = await import('./a.js'); log.put('a' + A); }
+  else if (name === 'b') { const { B } = await import('./b.js'); log.put('b' + B); }
+  else if (name === 'c') { const { C } = await import('./c.js'); log.put('c' + C); }
+  else if (name === 'x') { const { X } = await import('./x.js'); log.put('x' + X); }
+  else if (name === 'y') { const { Y } = await import('./y.js'); log.put('y' + Y); }
+  else { const { Z } = await import('./z.js'); log.put('z' + Z); }
+}
+export async function outerFirst(): Promise<string> {
+  const log = new Log();
+  const chain = ticks(log, 30);
+  await Promise.all([load(log, 'a', 0), load(log, 'b', 6), load(log, 'b', 7), load(log, 'c', 9)]);
+  await chain;
+  return log.text;
+}
+export async function innerFirst(): Promise<string> {
+  const log = new Log();
+  const chain = ticks(log, 40);
+  await Promise.all([load(log, 'z', 0), load(log, 'x', 3), load(log, 'y', 9), load(log, 'z', 11), load(log, 'y', 12)]);
+  await chain;
+  return log.text;
+}
+`, {
+  'a.ts': "import { B } from './b.js';\nexport const A = B + 1;\n",
+  'b.ts': "import { C } from './c.js';\nexport const B = C + 1;\n",
+  'c.ts': 'export const C = 1;\n',
+  'x.ts': "import { Y } from './y.js';\nexport const X = Y + 1;\n",
+  'y.ts': "import { Z } from './z.js';\nexport const Y = Z + 1;\n",
+  'z.ts': 'export const Z = 1;\n',
+}, ['outerFirst', 'innerFirst'], [
+  'outerFirst: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 a3 b2 16 17 c1 18 19 b2 20 21 22 23 24 25 26 27 28 29 30',
+  'innerFirst: 1 2 3 4 5 6 7 8 9 10 11 z1 12 13 14 15 16 17 18 x3 19 z1 20 y2 21 22 y2 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40',
+]));
 
 test('a loop that fills the array of a module only import() loads matches Node', async t => {
   await compareAwaited(t, "export async function run(): Promise<string> { const { A } = await import('./a.js'); A.push(9); return A.join(); }\n",

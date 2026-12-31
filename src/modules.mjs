@@ -1279,7 +1279,13 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         entry.height = entry.loaded ? 0 : height(entry.target);
       }
     }
-    const name = module => module.fileName.split(/[\\/]/u).pop();
+    // (Loading one instantiates the others an import() may load too: their own then settles as one
+    // of a loaded module does.)
+    for (const imported of dynamicImports.values()) {
+      for (const entry of imported.choices ?? [imported]) {
+        entry.graph = entry.loaded ? [] : [...closure(entry.target)].filter(module => module !== entry.target && targets.has(module) && !loaded.has(module));
+      }
+    }
     for (const [module, node] of asyncModules) {
       if (!staticModules.has(module)) {
         fail(node, 'top-level await in a module that import() loads is unsupported: it changes when the import settles');
@@ -1290,10 +1296,6 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       for (const module of closure(target)) {
         if (asyncModules.has(module)) {
           fail(targets.get(target), 'import() of a module whose graph has top-level await is unsupported: Node evaluates it asynchronously, which changes when the import settles');
-        }
-        if (module !== target && targets.has(module) && !loaded.has(module)) {
-          fail(targets.get(module), `import() of ${name(module)}, which import() of ${name(target)} also loads, is unsupported: `
-            + 'when it settles depends on which import runs first');
         }
       }
     }

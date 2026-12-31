@@ -8472,7 +8472,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   // This keeps a mutable path from being read again after suspension.
   function dynamicImport(call, locals) {
     const entry = dynamicImports.get(call);
-    const load = ({ target, loaded, height }) => ({ kind: 'dynamicimport', module: modules.get(target), loaded, height });
+    const load = ({ target, graph, loaded, height }) => ({ kind: 'dynamicimport', module: modules.get(target), graph: graph.map(module => modules.get(module)), loaded, height });
     // A promise used as a value fulfills with the namespace: its module's number.
     if (valueImports.has(call) && !entry.choices) return { type: 'promise<module>', ir: { ...load(entry), value: moduleId(entry.target) } };
     if (!entry.choices) return { type: 'promise<void>', ir: load(entry) };

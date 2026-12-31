@@ -390,6 +390,7 @@ impl Emitter<'_> {
             }
             Expr::DynamicImport {
                 module,
+                graph,
                 loaded,
                 height,
                 value,
@@ -401,11 +402,18 @@ impl Emitter<'_> {
                     }
                     None => (Scalar::Void, "()".to_owned()),
                 };
-                self.promises.imported.borrow_mut().insert(*module);
+                let mut imported = self.promises.imported.borrow_mut();
+                imported.insert(*module);
+                imported.extend(graph);
+                let graph: Vec<_> = graph
+                    .iter()
+                    .map(|module| format!("&__TSR_IMPORT_{module}"))
+                    .collect();
+                let graph = graph.join(", ");
                 (
                     self.promise_of(ty)?,
                     format!(
-                        "{ASYNC}::import(&__TSR_IMPORT_{module}, {loaded}, {height}, move || {value})"
+                        "{ASYNC}::import(&__TSR_IMPORT_{module}, ::std::vec![{graph}], {loaded}, {height}, move || {value})"
                     ),
                 )
             }
