@@ -393,6 +393,24 @@ export async function read(): Promise<string> {
 }
 `, ['--compile-package', 'depot']));
 
+// (`external`: a static of the package no constant can be, which only a read of it needs.)
+test('a string of the program that names a static of a package does not read it', t => matchesNode(t, [SHELF], `
+import Shelf from 'shelf';
+const kinds = ['external', 'own'];
+export function run(): string {
+  const made = new Shelf().add('a', 'x');
+  return kinds.filter(kind => kind === 'external').join() + Object.keys(made.items).join();
+}
+`, ['--compile-package', 'shelf']));
+
+test('a string that is a key of a package class reads the static', t => refuses(t, [SHELF], ['--compile-package', 'shelf'], [
+  "'external' in Shelf", "typeof Shelf['external']", "Object.hasOwn(Shelf, key)", "typeof pick(Shelf, 'external')",
+].map(read => [`import Shelf from 'shelf';
+function pick<T, K extends keyof T>(from: T, name: K): T[K] { return from[name]; }
+const key = 'external';
+export function run(): string { return key + pick({ a: 1 }, 'a') + String(${read}); }
+`, /member external holds a function value/u])));
+
 test('the objects of a package are taken apart in loops and callbacks', t => matchesNode(t, [SPOOL], `
 import Spool from 'spool';
 export function run(): string {

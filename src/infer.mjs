@@ -244,11 +244,28 @@ export function callerArguments(program, sources) {
   // (A method of JavaScript's own types, such as `Map` and `Array`, which no such object is.)
   const builtinDeclares = decl => Boolean(decl) && program.isSourceFileDefaultLibrary(decl.getSourceFile())
     && !/^lib\.(?:dom|webworker)/u.test(decl.getSourceFile().fileName.split(/[\\/]/u).pop());
+  // The expressions a node reads a member by the name of: `x[key]`, `key in x`, `{ [key]: x }`, and what
+  // is given to a function of `Object` or `Reflect` or beside a class (`pick(Store, key)`).
+  function keysAt(node) {
+    if (ts.isElementAccessExpression(node)) return [node.argumentExpression];
+    if (ts.isComputedPropertyName(node)) return [node.expression];
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.InKeyword) return [node.left];
+    if (!ts.isCallExpression(node)) return [];
+    const callee = strip(node.expression);
+    const asks = ts.isPropertyAccessExpression(callee) && (ts.isIdentifier(callee.expression) && ['Object', 'Reflect'].includes(callee.expression.text)
+      || ['hasOwnProperty', 'propertyIsEnumerable', 'call', 'apply'].includes(callee.name.text));
+    return asks || node.arguments.some(argument => checker.getTypeAtLocation(argument).getConstructSignatures().length) ? node.arguments : [];
+  }
   function visit(node) {
     if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node
         && ts.isCallExpression(node.parent.parent) && node.parent.parent.expression === node.parent) && !namesVariable(node)) {
       if (ts.isIdentifier(node) && !namesOwnMember(node) && !neverCalls(node)) calls.valueNames.add(node.text);
-      if (!namesOwnMember(node, true)) calls.memberNames.add(node.text);
+      if (ts.isIdentifier(node) && !namesOwnMember(node, true)) calls.memberNames.add(node.text);
+    }
+    // (A string names a member where it is a key, not in a list or a comparison of the program's.)
+    for (const key of keysAt(node)) {
+      const type = checker.getTypeAtLocation(key);
+      for (const part of type.isUnion() ? type.types : [type]) if (part.isStringLiteral()) calls.memberNames.add(part.value);
     }
     // (`x[key]`: the names its type lists. Lowering refuses to call a method by a key that is only
     // known when the program runs, so another string the program has names no method.)
