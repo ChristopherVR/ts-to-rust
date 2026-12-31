@@ -52170,13 +52170,17 @@ function globalEdits(file, checker) {
         return;
       }
     }
-    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && PROVIDED.has(node.name.text) && !assigned4(node) && !typescript_default.isIdentifier(node.expression) && isGlobalObject(checker, node.expression) && !typescript_default.isTypeOfExpression(node.parent) && plain2(node.name.text, node)) {
+    if (typescript_default.isPropertyAccessExpression(node) && !node.questionDotToken && PROVIDED.has(node.name.text) && !assigned4(node) && !typescript_default.isIdentifier(node.expression) && isGlobalObject(checker, node.expression) && !typescript_default.isTypeOfExpression(node.parent) && !probesModule(node) && plain2(node.name.text, node)) {
       replace(node, node.name.text);
       return;
     }
     typescript_default.forEachChild(node, visit);
   })(file);
   return list;
+}
+function probesModule(node) {
+  const { parent } = node;
+  return node.name.text === "process" && typescript_default.isPropertyAccessExpression(parent) && parent.expression === node && parent.name.text === "getBuiltinModule" && typescript_default.isCallExpression(parent.parent) && Boolean(parent.parent.questionDotToken);
 }
 function assigned4(node) {
   const { parent } = node;

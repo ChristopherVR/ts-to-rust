@@ -126,13 +126,21 @@ function globalEdits(file, checker) {
     // A host object or function the program types itself: `(globalThis as { crypto?: Randomness }).crypto`.
     if (ts.isPropertyAccessExpression(node) && !node.questionDotToken && PROVIDED.has(node.name.text) && !assigned(node)
         && !ts.isIdentifier(node.expression) && isGlobalObject(checker, node.expression)
-        && !ts.isTypeOfExpression(node.parent) && plain(node.name.text, node)) {
+        && !ts.isTypeOfExpression(node.parent) && !probesModule(node) && plain(node.name.text, node)) {
       replace(node, node.name.text);
       return;
     }
     ts.forEachChild(node, visit);
   })(file);
   return list;
+}
+
+// Whether `node` is the `process` of `(globalThis as { ... }).process?.getBuiltinModule?.('node:zlib')`, a
+// test for a module that is absent here: lowered as a whole (`absentGlobalChain` of src/transpile.mjs).
+function probesModule(node) {
+  const { parent } = node;
+  return node.name.text === 'process' && ts.isPropertyAccessExpression(parent) && parent.expression === node
+    && parent.name.text === 'getBuiltinModule' && ts.isCallExpression(parent.parent) && Boolean(parent.parent.questionDotToken);
 }
 
 // Whether a property read is a place something writes.

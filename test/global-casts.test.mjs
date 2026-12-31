@@ -64,3 +64,24 @@ export function main(): string {
   ['a WebSocket', 'export function f(): boolean { const g = globalThis as unknown as { WebSocket?: new (u: string) => { close(): void } }; const s = g.WebSocket ? new g.WebSocket("ws://x") : null; return s === null; }',
     /Node\.js has globalThis\.WebSocket, which compiled programs do not provide/],
 ]));
+
+test('a module looked for through process.getBuiltinModule leaves its fallback to run', t => compareStrings(t, `
+interface Zlib { crc32?: (data: Uint8Array, value?: number) => number }
+let zlib: Zlib | undefined | null = null;
+function nodeZlib(): Zlib | undefined {
+  if (zlib === null) {
+    try {
+      zlib = (globalThis as { process?: { getBuiltinModule?: (id: string) => Zlib | undefined } }).process?.getBuiltinModule?.('node:zlib');
+    } catch { zlib = undefined; }
+  }
+  return zlib ?? undefined;
+}
+function crc32(data: Uint8Array): number {
+  const native = nodeZlib()?.crc32;
+  if (native) return native(data);
+  let crc = ~0;
+  for (const byte of data) { crc ^= byte; for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0); }
+  return ~crc >>> 0;
+}
+export function run(): string { return [crc32(new Uint8Array([1, 2, 3])), crc32(new Uint8Array())].join(); }
+`, ['run']));
