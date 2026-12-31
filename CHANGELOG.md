@@ -43,6 +43,10 @@ release workflow uses it as the GitHub release notes.
 - `{ size: 1, ...options }` has a known property order where `options` may have `size` too.
 - A project that imports its own package by name compiles the source a tsconfig `paths` alias gives,
   where the package's `exports` name the JavaScript its build makes.
+- `change(structuredClone(note.blocks), item => ...)` compiles where the callback may change the array that was
+  copied: the copy is made before the call.
+- Fixed `structuredClone` of an object whose type a union joins with another type of the same properties:
+  the generated Rust did not compile.
 - `Object.fromEntries(Object.entries(slots).map(([key, item]) => [key, change(item)])) as Slots` of an
   object of an interface whose properties are of one type makes an object of that type, also in a generic helper
   (`<T extends object>(value: T) => T`).

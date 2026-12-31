@@ -34589,6 +34589,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         && ['length', 'size', 'byteLength', 'byteOffset'].includes(parent.name.text)) return;
     // Part of a string being put together: it becomes text at its turn, before anything after it runs.
     if (ts.isTemplateSpan(parent) || ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.PlusToken) return;
+    // `structuredClone(items)` copies all of it at once.
+    if (ts.isCallExpression(parent) && parent.arguments.length === 1 && parent.arguments[0] === read && ts.isIdentifier(parent.expression)
+        && parent.expression.text === 'structuredClone' && isLibrary(checker.getSymbolAtLocation(parent.expression))) return;
     // `Object.keys(table)` lists the names at once, and `Object.entries(table)` what is held under
     // them: values that nothing changes in place, or that are handles, are the same afterwards.
     if (ts.isCallExpression(parent) && parent.arguments.length === 1 && parent.arguments[0] === read && ts.isPropertyAccessExpression(parent.expression)

@@ -113,3 +113,17 @@ export function main(): string {
   store(t, [{}]); return out + Object.keys(t).join();
 }
 `, ['main']));
+
+test('structuredClone of a list that the call it is passed to changes', t => compareStrings(t, `
+interface Para { type: 'p'; id: string; runs: { t: string }[] } interface Tab { type: 't'; rows: Block[][] } type Block = Para | Tab;
+interface Note { id: string; blocks: Block[] }
+function map(blocks: Block[], f: (p: Para) => Para): Block[] { return blocks.map(b => b.type === 'p' ? f(b) : { ...b, rows: b.rows.map(r => map(r, f)) }); }
+function first(copy: Block[], n: number): string { return JSON.stringify(copy) + n; }
+export function main(): string {
+  const note: Note = { id: 'n', blocks: [{ type: 'p', id: 'a', runs: [{ t: 'x' }] }, { type: 't', rows: [[{ type: 'p', id: 'b', runs: [] }]] }] };
+  const alias = note.blocks; const kept = alias[0] as Para;
+  const out = map(structuredClone(note.blocks), p => { alias.push({ type: 'p', id: p.id + '!', runs: p.runs }); p.runs.push({ t: 'new' }); kept.id += '+'; return p; });
+  const seen = first(structuredClone(note.blocks), note.blocks.push({ type: 'p', id: 'late', runs: [] }));
+  return JSON.stringify(out) + JSON.stringify(note) + seen + (out[0] === kept) + (note.blocks === alias);
+}
+`, ['main']));
