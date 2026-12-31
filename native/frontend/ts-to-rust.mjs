@@ -12899,11 +12899,11 @@ function createHost(ctx) {
       const contains = (at) => at.pos <= declaration.pos && declaration.end <= at.end;
       for (let at = node.parent; at && !contains(at); at = at.parent) {
         if (typescript_default.isIterationStatement(at, false) || typescript_default.isFunctionLike(at)) {
-          fail3(source, "a view of an ArrayBuffer made in a loop or closure would share its memory; view it once");
+          ctx.viewsOnly(source, "a view of an ArrayBuffer made in a loop or closure would share its memory; view it once");
         }
       }
     } else if (!typescript_default.isCallExpression(source) && !typescript_default.isAwaitExpression(source)) {
-      fail3(source, "a view of an ArrayBuffer needs a fresh buffer or a local read once");
+      ctx.viewsOnly(source, "a view of an ArrayBuffer needs a fresh buffer or a local read once");
     }
     const bytes = lower(source, locals, "typed<u8>", "the buffer");
     if (ctx.insideCaughtBlock(node)) fail3(node, "a view of an ArrayBuffer with an offset (a RangeError out of bounds) inside a try block with a catch clause is unsupported");
@@ -14824,7 +14824,7 @@ function createHost(ctx) {
   }
   function binaryParts(args, locals, options) {
     const buffer = options ? "host<blob>" : "host<buffer>";
-    const buffers = "array<" + buffer + ">";
+    const buffers2 = "array<" + buffer + ">";
     const list = args[0] && !ctx.isUndefined(strip22(args[0])) ? strip22(args[0]) : void 0;
     const native = options?.has("endings") ? { kind: "variable", name: "__tsr_endings" + concatCount++ } : { kind: "literal", type: "bool", value: "false" };
     const bindings = [];
@@ -14878,7 +14878,7 @@ function createHost(ctx) {
       };
     };
     let values;
-    if (!list && options) values = { kind: "arrayliteral", type: buffers, items: [] };
+    if (!list && options) values = { kind: "arrayliteral", type: buffers2, items: [] };
     else if (typescript_default.isArrayLiteralExpression(list)) {
       const parts2 = [];
       let items;
@@ -14893,7 +14893,7 @@ function createHost(ctx) {
         }
         if (!items) {
           items = [];
-          parts2.push({ kind: "arrayliteral", type: buffers, items });
+          parts2.push({ kind: "arrayliteral", type: buffers2, items });
         }
         const window = options && numericWindow(item, locals, (value) => bind(value.ir));
         if (window) items.push(part(window, item));
@@ -14902,7 +14902,7 @@ function createHost(ctx) {
           items.push(part({ type: value.type, ir: captureView(value.ir, bind) }, item));
         }
       }
-      values = parts2.length === 1 ? parts2[0] : parts2.length ? { kind: "arrayconcat", type: buffers, parts: parts2 } : { kind: "arrayliteral", type: buffers, items: [] };
+      values = parts2.length === 1 ? parts2[0] : parts2.length ? { kind: "arrayconcat", type: buffers2, parts: parts2 } : { kind: "arrayliteral", type: buffers2, items: [] };
     } else values = array(list, false);
     if (options) {
       let mediaType = textLiteral("");
@@ -28411,9 +28411,10 @@ function findLoadEffect({ modules, checker, effects, canonical }) {
     else if (typescript_default.isNewExpression(node) && typescript_default.isIdentifier(node.expression) && /^(?:Type|Range|Syntax|Reference|Eval|URI)?Error$/u.test(node.expression.text) && isGlobal(node.expression) && typescript_default.isVariableDeclaration(node.parent) && typescript_default.isSourceFile(node.parent.parent.parent.parent)) found = node;
     else if (ambientCall(node, isGlobal) || typescript_default.isThrowStatement(node) && typescript_default.isSourceFile(node.parent)) found = node;
   };
+  const seen = /* @__PURE__ */ new Set();
   for (const module of modules.keys()) {
     for (const code of loadCode(module)) {
-      const { asynchronous } = effects.reach(code, visit);
+      const { asynchronous } = effects.reach(code, visit, void 0, seen);
       scheduled ??= asynchronous;
       if (found) return { node: found, scheduling: false };
     }
@@ -28555,8 +28556,9 @@ function findLoadLeftover({ modules, checker, canonical, effects }) {
   };
   const made = madeFunctions({ checker, modules, canonical });
   const code = [...modules.keys()].flatMap(loadCode);
+  const seen = /* @__PURE__ */ new Set();
   for (let next = code; next.length && !found; next = made.called()) {
-    for (const root2 of next) if (!found) effects.reach(root2, visit, made);
+    for (const root2 of next) if (!found) effects.reach(root2, visit, made, seen);
   }
   if (warning && listeners > 10) found ??= { node: warning, what: "the warning about more than 10 listeners of an event leaves work pending" };
   return found;
@@ -49689,22 +49691,69 @@ function createLoadEffects({ checker, modules, canonical }) {
     }
     return members2.get(name) ?? [];
   }
-  function reach(root2, inspect, made) {
-    const references = /* @__PURE__ */ new Map();
+  function reach(root2, inspect, made, seen) {
+    if (!inspect && !made) return reachOf(root2);
+    const found = { references: /* @__PURE__ */ new Map() };
+    seen ??= /* @__PURE__ */ new Set();
+    walk3(root2, inspect, made, found, (key, body) => {
+      if (seen.has(key)) return;
+      seen.add(key);
+      body(found);
+    });
+    return { references: found.references, asynchronous: found.asynchronous };
+  }
+  const parts2 = /* @__PURE__ */ new Map();
+  function reachOf(root2) {
+    const partOf = (fill) => {
+      const part = { references: /* @__PURE__ */ new Map(), next: /* @__PURE__ */ new Map() };
+      fill(part, (key, body, from) => from.next.set(key, body));
+      return part;
+    };
+    const first = partOf((part, enter) => walk3(root2, void 0, void 0, part, enter));
+    const references = new Map(first.references);
+    let { asynchronous } = first;
     const seen = /* @__PURE__ */ new Set();
-    let asynchronous;
-    const note = (declaration, kind) => {
-      if (RANK[kind] > (RANK[references.get(declaration)] ?? 0)) references.set(declaration, kind);
+    const pending = [first];
+    while (pending.length) {
+      for (const [key, body] of pending.pop().next) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (!parts2.has(key)) parts2.set(key, partOf((part2) => body(part2)));
+        const part = parts2.get(key);
+        for (const [declaration, kind] of part.references) noteIn(references, declaration, kind);
+        asynchronous ??= part.asynchronous;
+        pending.push(part);
+      }
+    }
+    return { references, asynchronous };
+  }
+  function noteIn(references, declaration, kind) {
+    if (RANK[kind] > (RANK[references.get(declaration)] ?? 0)) references.set(declaration, kind);
+  }
+  const constructions = /* @__PURE__ */ new Map();
+  function walk3(root2, inspect, made, into, enter) {
+    const within3 = (part, action) => {
+      const outer3 = into;
+      into = part;
+      try {
+        action();
+      } finally {
+        into = outer3;
+      }
     };
     function run(node) {
-      if (!node || seen.has(node) || !modules.has(node.getSourceFile())) return;
-      seen.add(node);
-      if (isAsync(node)) asynchronous ??= node;
-      visit(node, false);
+      if (!node || !modules.has(node.getSourceFile())) return;
+      enter(node, (part) => within3(part, () => {
+        if (isAsync(node)) into.asynchronous ??= node;
+        visit(node, false);
+      }), into);
     }
     function construct(node) {
-      if (seen.has(node) || !modules.has(node.getSourceFile())) return;
-      seen.add(node);
+      if (!modules.has(node.getSourceFile())) return;
+      if (!constructions.has(node)) constructions.set(node, { constructs: node });
+      enter(constructions.get(node), (part) => within3(part, () => constructed(node)), into);
+    }
+    function constructed(node) {
       for (const clause of node.heritageClauses ?? []) {
         if (clause.token !== K40.ExtendsKeyword) continue;
         for (const type of clause.types) {
@@ -49730,7 +49779,7 @@ function createLoadEffects({ checker, modules, canonical }) {
         run(declaration.initializer);
       } else if (typescript_default.isShorthandPropertyAssignment(declaration)) {
         const symbol = canonical(checker.getShorthandAssignmentValueSymbol(declaration));
-        for (const value of symbol?.declarations ?? []) if (!seen.has(value) && modules.has(value.getSourceFile())) call(value);
+        for (const value of symbol?.declarations ?? []) if (modules.has(value.getSourceFile())) call(value);
       } else if (typescript_default.isBindingElement(declaration)) {
         let holder = declaration;
         while (holder && !typescript_default.isVariableDeclaration(holder) && !typescript_default.isParameter(holder)) holder = holder.parent;
@@ -49745,24 +49794,26 @@ function createLoadEffects({ checker, modules, canonical }) {
         const state = typescript_default.isVariableDeclaration(declaration) || typescript_default.isPropertyDeclaration(declaration) && isStatic2(declaration);
         if (state) {
           const parent = node.parent;
-          const into = (typescript_default.isPropertyAccessExpression(parent) || typescript_default.isElementAccessExpression(parent)) && parent.expression === node;
-          note(declaration, !called && !into ? "copy" : writeKind(node) ?? "read");
+          const held = (typescript_default.isPropertyAccessExpression(parent) || typescript_default.isElementAccessExpression(parent)) && parent.expression === node;
+          noteIn(into.references, declaration, !called && !held ? "copy" : writeKind(node) ?? "read");
         }
         if (typescript_default.isGetAccessorDeclaration(declaration) || typescript_default.isSetAccessorDeclaration(declaration)) run(declaration);
         else if (called) call(declaration);
         const name = (typescript_default.isClassElement(declaration) || typescript_default.isTypeElement(declaration) || typescript_default.isObjectLiteralElementLike(declaration)) && memberName(declaration);
         if (name !== void 0 && name !== false) {
-          for (const member of membersNamed(name)) {
-            if (typescript_default.isGetAccessorDeclaration(member) || typescript_default.isSetAccessorDeclaration(member)) run(member);
-            else if (called) call(member);
-          }
+          enter(`${called ? "call" : "read"} ${name}`, (part) => within3(part, () => {
+            for (const member of membersNamed(name)) {
+              if (typescript_default.isGetAccessorDeclaration(member) || typescript_default.isSetAccessorDeclaration(member)) run(member);
+              else if (called) call(member);
+            }
+          }), into);
         }
       }
     }
     function visit(node, top) {
       if (typescript_default.isTypeNode(node) && !typescript_default.isExpressionWithTypeArguments(node)) return;
       if (top && node !== root2 && typescript_default.isFunctionLike(node) && !underCall(node, root2)) return;
-      if (!top && typescript_default.isFunctionLike(node) && isAsync(node)) asynchronous ??= node;
+      if (!top && typescript_default.isFunctionLike(node) && isAsync(node)) into.asynchronous ??= node;
       inspect?.(node);
       if (typescript_default.isIdentifier(node) || typescript_default.isPrivateIdentifier(node)) {
         const parent = node.parent;
@@ -49780,7 +49831,6 @@ function createLoadEffects({ checker, modules, canonical }) {
     }
     if (made?.runs(root2)) run(root2);
     else visit(root2, true);
-    return { references, asynchronous };
   }
   return { reach };
 }
@@ -60675,6 +60725,8 @@ var LOGICAL2 = /* @__PURE__ */ new Set([K64.AmpersandAmpersandToken, K64.BarBarT
 var EMPTY2 = typescript_default.TypeFlags.Undefined | typescript_default.TypeFlags.Null;
 var PRIMITIVE2 = typescript_default.TypeFlags.StringLike | typescript_default.TypeFlags.NumberLike | typescript_default.TypeFlags.BooleanLike | typescript_default.TypeFlags.BigIntLike | typescript_default.TypeFlags.ESSymbolLike | EMPTY2;
 var OPAQUE = typescript_default.TypeFlags.Any | typescript_default.TypeFlags.Unknown | typescript_default.TypeFlags.TypeParameter | typescript_default.TypeFlags.Void;
+var BUFFERS = /^(?:Shared)?ArrayBuffer$|^DataView$|^(?:Big)?(?:Int|Uint|Float)\d+(?:Clamped)?Array$/u;
+var buffers = (declared4) => declared4?.isUnion() && declared4.types.some((part) => BUFFERS.test(part.symbol?.name)) && declared4.types.every((part) => part.flags & PRIMITIVE2 || BUFFERS.test(part.symbol?.name) && part.symbol.declarations?.every((declaration) => declaration.getSourceFile().isDeclarationFile));
 var skipUp = (node) => {
   while (node.parent && typescript_default.isParenthesizedExpression(node.parent)) node = node.parent;
   return node;
@@ -60691,6 +60743,7 @@ function observed(checker, node, declared4) {
   if (typescript_default.isBinaryExpression(parent)) {
     const operator = parent.operatorToken.kind;
     if (EQUALITY4.has(operator)) return true;
+    if (operator === K64.InstanceOfKeyword) return parent.left === use && buffers(declared4);
     if (LOGICAL2.has(operator)) return observed(checker, parent) || parent.left === use && fallsBack(checker, parent, declared4);
     return false;
   }
@@ -60700,6 +60753,7 @@ function observed(checker, node, declared4) {
   if (typescript_default.isForStatement(parent)) return parent.condition === use;
   if (typescript_default.isConditionalExpression(parent)) return parent.condition === use || observed(checker, parent, declared4);
   if ((typescript_default.isPropertyAccessExpression(parent) || typescript_default.isElementAccessExpression(parent) || typescript_default.isCallExpression(parent)) && parent.expression === use) return Boolean(parent.questionDotToken);
+  if (typescript_default.isCallExpression(parent) && parent.arguments[0] === use && buffers(declared4) && ["Object.prototype.toString.call", "ArrayBuffer.isView"].includes(parent.expression.getText())) return true;
   return typescript_default.isTemplateSpan(parent) && !typescript_default.isTaggedTemplateExpression(parent.parent.parent) || typescript_default.isCallExpression(parent) && typescript_default.isIdentifier(parent.expression) && ["String", "Boolean"].includes(parent.expression.text) && parent.arguments[0] === use;
 }
 function takesDeclared(checker, node, declared4) {
@@ -60763,7 +60817,7 @@ function staleNarrowing(checker, program) {
     if (property2 ? !symbol.declarations?.some((declaration) => written3.properties.has(declaration)) : !written3.variables.has(symbol.valueDeclaration)) return void 0;
     const declared4 = checker.getTypeOfSymbol(symbol);
     if (!declared4.isUnion() || declared4.flags & OPAQUE || declared4.types.some((part) => part.flags & OPAQUE)) return void 0;
-    if (!declared4.types.some((part) => part.flags & EMPTY2) && !declared4.types.every((part) => part.flags & PRIMITIVE2)) return void 0;
+    if (!declared4.types.some((part) => part.flags & EMPTY2) && !buffers(declared4) && !declared4.types.every((part) => part.flags & PRIMITIVE2)) return void 0;
     return observed(checker, node, declared4) || takesDeclared(checker, node, declared4) ? declared4 : void 0;
   };
 }
@@ -66718,6 +66772,7 @@ var viewKindOf = (type) => {
   const match = /^host<view_([a-z0-9]+)>$/u.exec(type ?? "");
   return match && (match[1] === "data" ? "view" : match[1]);
 };
+var VIEW_HANDLES = [BUFFER, ...["u8", "u8c", "i8", "u16", "i16", "u32", "i32", "f16", "f32", "f64", "i64", "u64", "view"].map(viewType)];
 function createBufferViews(ctx) {
   const { ts, checker, fail: fail3, viewKinds } = ctx;
   const K85 = ts.SyntaxKind;
@@ -66775,6 +66830,48 @@ function createBufferViews(ctx) {
     const kind = kindOfType(type);
     if (kind === "buffer") return BUFFER;
     return isView(kind) ? viewType(kind) : void 0;
+  }
+  function unionKinds(type) {
+    const kinds = type?.isUnion?.() ? type.types.map((part) => kindOfType(part)).filter(Boolean) : [];
+    return kinds.length > 1 && kinds.some((kind) => kind === "buffer" || kind === "view") ? kinds.map((kind) => viewKindName(kind === "buffer" ? "u8" : kind)) : [];
+  }
+  const handles = (type) => {
+    const members2 = ctx.unionOf(type);
+    return members2?.some((member) => VIEW_HANDLES.includes(member)) ? members2 : void 0;
+  };
+  const byMember = (value, type, read3, members2 = handles(value.type)) => ({ type, ir: ctx.read(value, members2, read3) });
+  function unionValue(node, locals, members2) {
+    const value = ctx.expression(node, locals);
+    const inner2 = ctx.definedOf(value.type);
+    const held = inner2 && handles(inner2) ? { type: inner2, ir: { kind: "unwrap", value: value.ir } } : value;
+    if (!members2.every((member) => handles(held.type)?.includes(member))) {
+      fail3(node, `a union of ArrayBuffers and views of them is read as ${held.type} here, which is unsupported`);
+    }
+    return held;
+  }
+  function unionRead(node, locals) {
+    const link = node.questionDotToken && ctx.plainLink?.(node);
+    if (node.questionDotToken && !link) return void 0;
+    const type = checker.getTypeAtLocation(node.expression);
+    const members2 = handles(ctx.heldType(link ? checker.getNonNullableType(type) : type));
+    if (!members2) return void 0;
+    const owned = members2.map((member2) => ctx.typedOf(member2)).filter(Boolean);
+    if (owned.length) request(node, owned, "a union of views of shared ArrayBuffers and other typed arrays needs those to be views");
+    const every = (test) => members2.every(test);
+    if (ts.isElementAccessExpression(node)) {
+      if (!every((member2) => viewKindOf(member2) && viewKindOf(member2) !== "view" && !BIG.has(viewKindOf(member2)))) return void 0;
+      const bindings = [];
+      const value = unionValue(node.expression, locals, members2);
+      const view = { type: value.type, ir: bind(bindings, value.ir) };
+      const key = bind(bindings, number2(node.argumentExpression, locals, "a typed array index"));
+      const read4 = byMember(view, "optionalnumber", (member2) => host("views.get", [member2.ir, key], "optionalnumber").ir, members2);
+      return { type: read4.type, ir: wrap(bindings, read4.ir) };
+    }
+    const member = node.name.text;
+    const views = every(viewKindOf);
+    const read3 = member === "byteLength" && every((part) => VIEW_HANDLES.includes(part)) ? ["f64", (part) => host(part.type === BUFFER ? "views.buffer_length" : "views.byte_length", [part.ir], "f64").ir] : member === "byteOffset" && views ? ["f64", (part) => host("views.byte_offset", [part.ir], "f64").ir] : member === "buffer" && views ? [BUFFER, (part) => host("views.buffer", [part.ir], BUFFER).ir] : member === "length" && every((part) => viewKindOf(part) ? viewKindOf(part) !== "view" : part !== BUFFER && ctx.lengthOf({ type: part })) ? ["f64", (part) => viewKindOf(part.type) ? host("views.length", [part.ir], "f64").ir : ctx.lengthOf(part)] : void 0;
+    if (!read3) return void 0;
+    return byMember(unionValue(node.expression, locals, members2), ...read3, members2);
   }
   const number2 = (node, locals, what) => {
     const value = ctx.expression(node, locals);
@@ -66861,6 +66958,13 @@ function createBufferViews(ctx) {
     if (checker.getTypeAtLocation(args[0]).flags & ts.TypeFlags.NumberLike) {
       return host("views.alloc:" + kind, [number2(args[0], locals, "a typed array length")], viewType(kind));
     }
+    const members2 = handles(ctx.heldType(checker.getTypeAtLocation(args[0])));
+    if (members2) {
+      const value = unionValue(args[0], locals, members2);
+      const read3 = (member) => member.type === BUFFER ? host("views.over:" + kind, [member.ir, none(), none()], viewType(kind)) : fromValue(kind, member, args[0]);
+      if (!members2.every((type) => read3({ type, ir: none() }))) fail3(args[0], `${name} of a union takes numbers, typed arrays and ArrayBuffers`);
+      return byMember(value, viewType(kind), (member) => read3(member).ir, members2);
+    }
     if (first && first !== "buffer") {
       const value = ctx.expression(args[0], locals);
       const made = fromValue(kind, value, args[0]);
@@ -66907,7 +67011,7 @@ function createBufferViews(ctx) {
     return shrinks;
   }
   function snapshot(value, node) {
-    const kind = value.type === BUFFER ? "buffer" : viewKindOf(value.type);
+    const kind = value.type === BUFFER ? "buffer" : viewKindOf(value.type) ?? (handles(value.type) && "union");
     if (!kind) return value;
     let at = node;
     while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent) || ts.isAsExpression(at.parent)) at = at.parent;
@@ -66920,7 +67024,7 @@ function createBufferViews(ctx) {
     let later;
     let operation = "values";
     let method;
-    if (ts.isForOfStatement(parent) && parent.expression === at && !parent.awaitModifier && kind !== "buffer" && kind !== "view" && ts.isVariableDeclarationList(parent.initializer) && parent.initializer.declarations.length === 1 && ts.isIdentifier(parent.initializer.declarations[0].name)) return value;
+    if (ts.isForOfStatement(parent) && parent.expression === at && !parent.awaitModifier && !["buffer", "view", "union"].includes(kind) && ts.isVariableDeclarationList(parent.initializer) && parent.initializer.declarations.length === 1 && ts.isIdentifier(parent.initializer.declarations[0].name)) return value;
     if (ts.isForOfStatement(parent) && parent.expression === at) later = [parent.statement];
     else if (ts.isSpreadElement(parent)) later = [];
     else if (ts.isTemplateSpan(parent)) {
@@ -66939,7 +67043,8 @@ function createBufferViews(ctx) {
     }
     if (!later) return value;
     const bytes = call2 && takesBytes(at);
-    if (!bytes && (kind === "buffer" || kind === "view")) return value;
+    if (kind === "union" && !bytes && operation === "values" && !method && !call2) return numbersOf(value, node, later);
+    if (!bytes && ["buffer", "view", "union"].includes(kind)) return value;
     if (later.some(mayWrite) || call2 && callWrites(call2)) {
       if (method && CALLBACKS4.has(method) && !bytes) {
         if (canShrink()) {
@@ -66949,9 +67054,25 @@ function createBufferViews(ctx) {
       }
       fail3(node, "reading a typed array that shares its ArrayBuffer copies its elements, and this statement may write them (through a view, a changing method or the program's own functions); read the elements one at a time");
     }
-    if (bytes) return host(kind === "buffer" ? "views.buffer_bytes" : "views.bytes", [value.ir], "typed<u8>");
+    if (bytes) return viewBytes(value) ?? value;
     const check = !operation ? "" : operation === "Construct" ? "|Construct" : `|%TypedArray%.prototype.${operation}`;
     return host(`views.copy:${kind}${check}`, [value.ir], `typed<${kind}>`);
+  }
+  function mayChangeArray(root2) {
+    if (ts.isDeleteExpression(root2) || ts.isBinaryExpression(root2) && ts.isAssignmentOperator(root2.operatorToken.kind) && !ts.isIdentifier(strip22(root2.left)) || (ts.isPrefixUnaryExpression(root2) || ts.isPostfixUnaryExpression(root2)) && !ts.isIdentifier(strip22(root2.operand)) && (root2.operator === K85.PlusPlusToken || root2.operator === K85.MinusMinusToken) || ts.isCallExpression(root2) && ts.isPropertyAccessExpression(strip22(root2.expression)) && ["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"].includes(strip22(root2.expression).name.text)) return true;
+    return Boolean(ts.forEachChild(root2, mayChangeArray));
+  }
+  function suspends(root2) {
+    return ts.isAwaitExpression(root2) || ts.isYieldExpression(root2) || ts.isForOfStatement(root2) && Boolean(root2.awaitModifier) || Boolean(ts.forEachChild(root2, suspends));
+  }
+  function numbersOf(value, node, later) {
+    const type = checker.getNonNullableType(checker.getTypeAtLocation(node));
+    const members2 = handles(ctx.heldType(type));
+    if (!members2?.every((member) => viewKindOf(member) && viewKindOf(member) !== "view" && !BIG.has(viewKindOf(member)) || member === "array<f64>")) return value;
+    if (later.some((root2) => mayWrite(root2) || suspends(root2) || members2.includes("array<f64>") && mayChangeArray(root2))) {
+      fail3(node, "iterating a union of typed arrays that share their ArrayBuffers copies the elements, and this statement may write them; narrow it first, or read the elements one at a time");
+    }
+    return byMember(value, "array<f64>", (member) => member.type === "array<f64>" ? member.ir : host("views.numbers:%TypedArray%.prototype.values", [member.ir], "array<f64>").ir, members2);
   }
   function takesBytes(argument) {
     const expected = checker.getContextualType(argument);
@@ -67101,6 +67222,10 @@ function createBufferViews(ctx) {
         request(node, [kind], `${name} over an ArrayBuffer shared with views of other kinds needs ${name}s to be views`);
       }
       return void 0;
+    }
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const read3 = unionRead(node, locals);
+      if (read3) return read3;
     }
     const chained = ts.isPropertyAccessExpression(node) && node.questionDotToken && ctx.plainLink?.(node);
     if (ts.isPropertyAccessExpression(node) && (!node.questionDotToken || chained)) {
@@ -67271,12 +67396,12 @@ function createBufferViews(ctx) {
     if (value.type?.startsWith("typed<") && (kind || target === BUFFER)) awaitedOnce(value, node);
     if (kind && value.type === `typed<${kind}>`) return fromValue(kind, value, node).ir;
     if (target === BUFFER && value.type === "typed<u8>") return host("views.buffer_from", [value.ir], BUFFER).ir;
-    if ((target === "bytes" || target === "typed<u8>") && (value.type === BUFFER || viewKindOf(value.type))) {
+    if ((target === "bytes" || target === "typed<u8>") && viewBytes(value)) {
       const call2 = node && ts.findAncestor(node, (ancestor) => ts.isCallExpression(ancestor) || ts.isNewExpression(ancestor));
       if (!call2 || mayWrite(call2)) {
         fail3(node ?? call2, "the bytes of a view or ArrayBuffer are read as a copy here, and the program may write them meanwhile");
       }
-      const bytes = value.type === BUFFER ? host("views.buffer_bytes", [value.ir], "typed<u8>") : host("views.bytes", [value.ir], "typed<u8>");
+      const bytes = viewBytes(value);
       return target === "bytes" ? ctx.coerce(bytes, "bytes", node) : bytes.ir;
     }
     return void 0;
@@ -67302,10 +67427,11 @@ function createBufferViews(ctx) {
     };
   }
   function viewBytes(value) {
+    if (handles(value.type)?.every((member) => VIEW_HANDLES.includes(member))) return byMember(value, "typed<u8>", (member) => viewBytes(member).ir);
     const kind = value.type === BUFFER ? "buffer" : viewKindOf(value.type);
     return kind && host(kind === "buffer" ? "views.buffer_bytes" : "views.bytes", [value.ir], "typed<u8>");
   }
-  return { valueType, expression, statement, coerce, snapshot, viewBytes, kindOfType, kindAt, request, otherwise, unsupported: unsupported3, forOf };
+  return { valueType, unionKinds, expression, statement, coerce, snapshot, viewBytes, kindOfType, kindAt, request, otherwise, unsupported: unsupported3, forOf };
 }
 
 // src/date-zone-labels.mjs
@@ -69814,7 +69940,7 @@ function fuseReduction(owner) {
 }
 function optimizeNumericLoops(ir) {
   const helpers = /* @__PURE__ */ new Map();
-  const buffers = /* @__PURE__ */ new Map();
+  const buffers2 = /* @__PURE__ */ new Map();
   const constants = /* @__PURE__ */ new Map();
   for (const item of ir.items) {
     if (item.kind === "function") {
@@ -69824,10 +69950,10 @@ function optimizeNumericLoops(ir) {
     if (bitHelper(item)) helpers.set(item.name, item);
     if (item.kind === "static" && !item.exported && item.value.kind === "literal" && (item.type === "f64" || item.type === "bool")) constants.set(item.name, /* @__PURE__ */ new Set());
     if (item.kind === "static" && !item.exported && item.value.kind === "typednew" && !item.value.fill && !item.value.buffer && integer(item.value.length) > 0 && integer(item.value.length) <= 1024) {
-      buffers.set(item.name, item);
+      buffers2.set(item.name, item);
     }
   }
-  if (!helpers.size && !buffers.size && !constants.size) return;
+  if (!helpers.size && !buffers2.size && !constants.size) return;
   const owners = /* @__PURE__ */ new Map();
   const calls = /* @__PURE__ */ new Map();
   const blocked = /* @__PURE__ */ new Set();
@@ -69839,7 +69965,7 @@ function optimizeNumericLoops(ir) {
         return false;
       }
       if (constants.has(name)) blocked.add(name);
-      if (buffers.has(name)) {
+      if (buffers2.has(name)) {
         if (node.kind !== "static" || !owner || owners.has(name) && owners.get(name) !== owner) blocked.add(name);
         else owners.set(name, owner);
       }
@@ -69871,7 +69997,7 @@ function optimizeNumericLoops(ir) {
   }
   const removed = /* @__PURE__ */ new Set();
   for (const [name, owner] of owners) {
-    if (!blocked.has(name) && localize(buffers.get(name), owner, helpers)) removed.add(name);
+    if (!blocked.has(name) && localize(buffers2.get(name), owner, helpers)) removed.add(name);
   }
   for (const [name, sites] of calls) {
     if (blocked.has(name) || ![...sites].every((site) => simpleArgs(site.args))) continue;
@@ -71698,6 +71824,7 @@ var UNION_ORDER = [
   "module",
   "date",
   "host<buffer>",
+  ...VIEW_HANDLES,
   ...["u8", "u8c", "i8", "u16", "i16", "u32", "i32", "f16", "f32", "f64"].map((kind) => `typed<${kind}>`)
 ];
 var UNION_NAMESPACE = ["f64", "bool", "text", "module"];
@@ -71742,10 +71869,11 @@ var unionOf = (type) => {
   const typed = members2.filter(numericTyped);
   if (extra.length > 1 && extra.every((member) => member.startsWith("class<")) && !members2.includes("date") && !typed.length) return members2;
   if (extra.length === 2 && extra[0].startsWith("array<") && heldObject(extra[0]) && /^(class|record)</u.test(extra[1]) && !members2.includes("date") && !typed.length && !members2.includes("host<buffer>")) return members2;
-  if (members2.length < 2 || extra.length > 1 || (members2.includes("host<buffer>") || typed.length || extra.length) && members2.includes("date")) return void 0;
+  if (members2.length < 2 || extra.length > 1 || (members2.includes("host<buffer>") || typed.length || extra.length || members2.some(bufferHandle)) && members2.includes("date")) return void 0;
   if (extra.length && (members2.at(-1) !== extra[0] || !heldObject(extra[0]))) return void 0;
   return members2;
 };
+var bufferHandle = (type) => VIEW_HANDLES.includes(type);
 var unionWrapOp = (member) => member === "module" ? "wrapmodule" : "wrap";
 var unionType = (members2) => {
   const order = members2.some((member) => member?.startsWith("func<")) ? UNION_PRIMITIVES : UNION_ORDER;
@@ -72318,12 +72446,13 @@ function lowerToFixpoint(source, program, project, options) {
     const wanted = /* @__PURE__ */ new Set();
     const wantedUnions = /* @__PURE__ */ new Set();
     const pairs = [];
+    const bufferUnions = /* @__PURE__ */ new Set();
     try {
       return analyzeSharing(
         source,
         program,
         project,
-        { ...options, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, identityRequest: { known: identities, wanted } },
+        { ...options, bufferUnions, unionRequest: { ...objectUnions, wanted: wantedUnions, pairs }, hiddenFields, erased, distinct, heldTypes, erasedTypes, ownedFunctions, identityRequest: { known: identities, wanted } },
         new Set(shared.keys()),
         reasonBindings,
         dataReasons,
@@ -72413,7 +72542,7 @@ function lowerToFixpoint(source, program, project, options) {
           }
           continue;
         }
-        const fallback = [...error?.viewFallback ?? [], ...shared.keys(), ...kind ? [kind] : []].filter((kind2) => /^typed<\w+>$/u.test(kind2) && !viewKinds.has(kind2));
+        const fallback = [...error?.viewFallback ?? [], ...bufferUnions, ...shared.keys(), ...kind ? [kind] : []].filter((kind2) => /^typed<\w+>$/u.test(kind2) && !viewKinds.has(kind2));
         if (error instanceof Error && fallback.length) {
           if (process.env.TS_TO_RUST_TRACE_SHARING) console.error(`views instead of ${error.message}`);
           owned ??= explain(error);
@@ -72595,7 +72724,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
 }, stopping = () => {
 }, narrowing = () => {
 }, unproven = () => {
-}, state: loadState, identityRequest, unionRequest = { members: /* @__PURE__ */ new Set(), joined: [], wanted: /* @__PURE__ */ new Set(), pairs: [] }, heldTypes = /* @__PURE__ */ new Set(), erasedTypes = /* @__PURE__ */ new Set(), ownedFunctions = /* @__PURE__ */ new Set() } = {}, sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = /* @__PURE__ */ new Set()) {
+}, state: loadState, identityRequest, unionRequest = { members: /* @__PURE__ */ new Set(), joined: [], wanted: /* @__PURE__ */ new Set(), pairs: [] }, heldTypes = /* @__PURE__ */ new Set(), erasedTypes = /* @__PURE__ */ new Set(), ownedFunctions = /* @__PURE__ */ new Set(), bufferUnions = /* @__PURE__ */ new Set() } = {}, sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = /* @__PURE__ */ new Set()) {
   let primitiveSeen = primitiveReasons;
   let claimedTextRead = false;
   const notePrimitiveReason = () => {
@@ -72731,6 +72860,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     builtin: (identifier) => builtin(identifier),
     ownedTyped: (node, locals) => newTyped(node, locals),
     coerce: (value, target, node) => coerce(value, target, node),
+    unionOf,
+    definedOf,
+    typedOf,
+    read: (value, members2, read3) => numericUnionRead(value, members2, read3),
+    lengthOf: (value) => valueLength(value),
+    heldType: (type) => safeValueType(type),
     condition: (node, locals) => condition(node, locals),
     insideCaughtBlock: (node) => insideCaughtBlock(node),
     comparator: (node, locals, element) => lowerCallback(node, locals, { element, result: "f64", owner: "sort" }),
@@ -74875,7 +75010,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const defined = type.types.filter((part) => !(part.flags & (F6.Undefined | F6.Null)));
       const empty = defined.length !== type.types.length;
       const libraryType = (part, name) => part.symbol?.name === name && part.symbol.declarations?.every((decl) => isDefaultLibrary(decl.getSourceFile()));
-      const mixedBytes = defined.some((part) => libraryType(part, "Uint8Array")) && defined.some(isArrayBuffer);
+      for (const kind of views.unionKinds(type)) bufferUnions.add(kind);
+      const mixedBytes = !viewKinds.size && defined.some((part) => libraryType(part, "Uint8Array")) && defined.some(isArrayBuffer);
       const instances = defined.map((part) => classInstance(part) ?? unionPart(part) ?? pendingPart(part));
       if (unionsShared && defined.length > 1) joinPart(defined, instances);
       if (defined.length > 1 && defined.some((part) => part.getCallSignatures().length)) {
@@ -74933,7 +75069,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const union2 = unionType([promise, classType(classes[0])]);
         return !empty ? union2 : optionalOf2(union2);
       }
-      const objectMember = (part) => part.flags & F6.Object && !checker.isArrayType(part) && !checker.isTupleType(part) && !(TYPED_ARRAYS2.has(part.symbol?.name) && libraryType(part, part.symbol.name)) && host.valueType(part) !== "host<buffer>";
+      const objectMember = (part) => part.flags & F6.Object && !checker.isArrayType(part) && !checker.isTupleType(part) && !(TYPED_ARRAYS2.has(part.symbol?.name) && libraryType(part, part.symbol.name)) && host.valueType(part) !== "host<buffer>" && !views.kindOfType(part);
       if (defined.length > 1 && defined.every((part) => objectMember(part) || part.isIntersection() && part.types.every((piece) => objectMember(piece) && !piece.getCallSignatures().length && !piece.getConstructSignatures().length && !checker.getIndexInfosOfType(piece).length))) {
         const alike = () => {
           const only2 = valueType(defined[0]);
@@ -75216,6 +75352,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }), arm(members2.at(-1)));
     return held2 === input.ir ? result : { kind: "bind", name, value: input.ir, then: result };
   }
+  function valueLength({ type, ir: ir2 }) {
+    if (type === "text") return { kind: "textlength", input: ir2 };
+    if (type === "host<buffer>") return { kind: "host", op: "buffer.length", args: [ir2] };
+    return elementOf(type) || numericTyped(type) ? { kind: "arraylength", input: ir2 } : void 0;
+  }
   function numericUnionElements(input) {
     const members2 = unionOf(input.type);
     if (!members2?.every(numericSequence)) return void 0;
@@ -75412,6 +75553,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (union2?.members.some(isRawBufferMember) && node && ["bytes", "typed<u8>"].includes(value.type) && isArrayBuffer(checker.getNonNullableType(typeAt2(typescript_default.isPropertyAssignment(node) ? node.initializer : node)))) {
       const bytes = value.type === "bytes" ? coerce(value, "typed<u8>", node) : owned(value, node).ir;
       value = { type: rawBufferMember(), ir: { kind: "objnew", class: rawBufferName, fields: [bytes] } };
+    }
+    if (union2 && typedOf(value.type) && !union2.members.includes(value.type) && node) {
+      const held2 = safeValueType(checker.getNonNullableType(typeAt2(typescript_default.isPropertyAssignment(node) ? node.initializer : node)));
+      const made = bufferHandle(held2) && union2.members.includes(held2) && views.coerce(value, held2, node);
+      if (made) value = { type: held2, ir: made };
     }
     if (union2 && sharedCollections.has(value.type)) {
       const type = classType(sharedCollections.get(value.type));
@@ -81504,15 +81650,34 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type: "bool", ir: operator === K84.ExclamationEqualsEqualsToken ? { kind: "unary", op: "!", value: ir2 } : ir2 };
       }
       if (strictEquality.has(operator) && (unionAt(left.type) || unionAt(right.type))) {
-        const union2 = unionAt(left.type) ?? unionAt(right.type);
+        let union2 = unionAt(left.type) ?? unionAt(right.type);
+        const other = unionAt(right.type);
+        if (other && other.type !== union2.type && [...union2.members, ...other.members].every((member) => bufferHandle(member) || ["f64", "bool", "text"].includes(member))) {
+          const type2 = unionType([.../* @__PURE__ */ new Set([...union2.members, ...other.members])]);
+          union2 = { type: type2, members: unionOf(type2) };
+        }
         const optional = [left.type, right.type].some((type2) => definedOf(type2) || type2 === "undefined");
+        const empty = [left.type, right.type].find((type2) => nullishOf(type2));
+        if (empty && union2.members.some(bufferHandle) && !unionArray(union2.type)) {
+          const type2 = `nullish<${union2.type}>`;
+          return { type: "bool", ir: {
+            kind: "binary",
+            op: strictEquality.get(operator),
+            left: coerce(left, type2, node.left),
+            right: coerce(right, type2, node.right)
+          } };
+        }
         const primitive2 = (type2) => type2 === "undefined" || ["f64", "bool", "text", "date"].includes(definedOf(type2) ?? type2);
         const array = unionArray(union2.type);
         if (array && !primitive2(left.type) && !primitive2(right.type) && shareableKind(array) && !numericTyped(array)) {
           failShared(node, shareableKind(array), "comparing arrays by identity needs a shared array");
         }
-        if ([left.type, right.type].some((type2) => nullishOf(type2) || unionAt(type2) && unionAt(type2).type !== union2.type || !unionAt(type2) && type2 !== "undefined" && !union2.members.includes(definedOf(type2) ?? type2)) || array && !primitive2(left.type) && !primitive2(right.type)) {
-          fail2(node, "unsupported operand types for " + strictEquality.get(operator));
+        if ([left.type, right.type].some((type2) => nullishOf(type2) || unionAt(type2) && !unionAt(type2).members.every((member) => union2.members.includes(member)) || !unionAt(type2) && type2 !== "undefined" && !union2.members.includes(definedOf(type2) ?? type2)) || array && !primitive2(left.type) && !primitive2(right.type)) {
+          views.unsupported(
+            node,
+            [left, right].flatMap((side) => unionAt(side.type)?.members ?? [side.type]).map(typedOf),
+            "unsupported operand types for " + strictEquality.get(operator)
+          );
         }
         const type = optional ? optionalOf2(union2.type) : union2.type;
         return { type: "bool", ir: {
@@ -81524,7 +81689,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       if (strictEquality.has(operator) && (nullishOf(left.type) || nullishOf(right.type))) {
         const type = nullishOf(left.type) ? left.type : right.type;
-        if (!["f64", "bool", "text", "symbol", "module"].includes(nullishOf(type)) && !handleOf(nullishOf(type))) {
+        if (!["f64", "bool", "text", "symbol", "module"].includes(nullishOf(type)) && !handleOf(nullishOf(type)) && !bufferHandle(nullishOf(type))) {
           fail2(node, "unsupported operand types for " + strictEquality.get(operator));
         }
         return { type: "bool", ir: {
@@ -81887,6 +82052,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (decoder) {
           if (node.arguments.length !== 1) fail2(node, "expected a byte input for the one-shot decoder");
           let input = host.copyBuffer(expression(node.arguments[0], locals));
+          input = views.viewBytes(input) ?? input;
           if (input.type === "typed<u8>") input = { type: "bytes", ir: coerce(input, "bytes", node.arguments[0]) };
           if (input.type !== "bytes") fail2(node, "TextDecoder input must be a Uint8Array");
           if (decoder.single !== void 0) return host.decodeSingleByte(decoder.single, decoder.fatal, input.ir);
@@ -86215,7 +86381,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function cellable(type) {
     if (type === "error") return true;
     const inner2 = definedOf(type) ?? nullishOf(type) ?? type;
-    return ["f64", "text", "bool", "bigint", "symbol", "error", "date", "regexp", DYN].includes(inner2) || Boolean(unionOf(inner2)?.every(cellable)) || Boolean(classOf(inner2)) || Boolean(funcOf(inner2)) || Boolean(promisedOf(inner2)) || Boolean(sharedRecordOf(inner2)) || Boolean(recordOf(inner2));
+    return ["f64", "text", "bool", "bigint", "symbol", "error", "date", "regexp", DYN].includes(inner2) || Boolean(unionOf(inner2)?.every(cellable)) || Boolean(classOf(inner2)) || Boolean(funcOf(inner2)) || Boolean(promisedOf(inner2)) || Boolean(sharedRecordOf(inner2)) || Boolean(recordOf(inner2)) || bufferHandle(inner2);
   }
   function compoundLocal(local, op, right, locals) {
     const variable2 = { kind: "variable", name: local.name };
@@ -87149,6 +87315,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           },
           right: FALSE
         } };
+      }
+      const buffers2 = [...new Set(values.flatMap((value) => unionAt(value.type)?.members ?? [definedOf(value.type) ?? value.type]))];
+      if (buffers2.every(bufferHandle)) {
+        const union2 = buffers2.length > 1 ? unionType(buffers2) : buffers2[0];
+        const type = values.some((value) => definedOf(value.type)) ? optionalOf2(union2) : union2;
+        const [one, two] = values.map((value, index) => coerce(value, type, node.arguments[index]));
+        return { type: "bool", ir: { kind: "binary", op: "===", left: one, right: two } };
       }
       if (left.type !== right.type) fail2(node, "Object.is requires compatible types");
       if (left.type === "f64") return { type: "bool", ir: { kind: "samevalue", left: left.ir, right: right.ir } };
@@ -91021,6 +91194,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (value.type === "host<urlsearchparams>") return { kind: "host", op: "params.toString", args: [value.ir] };
     if (value.type === "symbol") return { kind: "symbolcall", op: "text", args: [value.ir] };
     const members2 = unionOf(definedOf(value.type) ?? value.type);
+    if (members2?.some(bufferHandle)) fail2(node, "converting a union with an ArrayBuffer or a view of one to a string is unsupported; narrow it first");
     const mixed = members2?.some((member) => member === "date" || elementOf(member) || /^(class|record)</u.test(member)) && !holdsNamespace(value.type);
     if (mixed && unionOf(value.type)) return unionMemberText(value, node, empty);
     if (!mixed && (unionArray(value.type) || unionArray(definedOf(value.type)))) {
@@ -96564,6 +96738,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           });
         }
         if (input.type === "text") input = { type: arrayOf("text"), ir: { kind: "textop", op: "codepoints", input: input.ir, args: [] } };
+        if (unionOf(input.type)?.some(bufferHandle)) input = views.snapshot(input, node.expression);
         input = numericUnionElements(input) ?? input;
         const element = input.type === "bytes" || numericTyped(input.type) ? "f64" : bigTyped(input.type) ? "bigint" : elementOf(input.type);
         if (!element) fail2(node.expression, "for...of requires an array, a typed array or a string");
@@ -99932,6 +100107,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const matches2 = (member) => {
       member = unshared(member);
       if (isRawBufferMember(member) || rawBytes && heldMember(member) === "typed<u8>") return name === "ArrayBuffer";
+      if (member === "host<arraybuffer>") return name === "ArrayBuffer" || name === "SharedArrayBuffer";
+      if (viewKindOf(member)) return name === "ArrayBufferView" || viewKindOf(member) === (name === "DataView" ? "view" : target);
       if (name === "ArrayBufferView") return member === "host<buffer>" || member === "dataview" || typedOf(heldMember(member));
       if (name === "Date") return member === "date";
       if (name === "DataView") return member === "typed<view>" || member === "dataview";
@@ -99947,6 +100124,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const selected = (members2 ?? [base]).filter(matches2);
     const test = (ir2) => {
       if (!selected.length) return FALSE;
+      if (selected[0] === "host<arraybuffer>") {
+        const shared = { kind: "host", op: "views.is_shared", args: [members2 ? { kind: "union", op: "get", value: ir2, type: selected[0] } : ir2] };
+        const kind = name === "SharedArrayBuffer" ? shared : { kind: "unary", op: "!", value: shared };
+        return members2 ? { kind: "binary", op: "&&", left: { kind: "union", op: "is", value: ir2, type: selected[0] }, right: kind } : kind;
+      }
       if (!members2 || selected.length === members2.length) return TRUE;
       return selected.map((type2) => ({ kind: "union", op: "is", value: ir2, type: type2 })).reduce((left, right) => ({ kind: "binary", op: "||", left, right }));
     };
@@ -100061,7 +100243,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return presentTest(value2, value2.type, test);
     }
     if (host.isBlobConstructor(right)) return builtinInstanceTest(node.left, "Blob", locals);
-    if (typescript_default.isIdentifier(right) && (["Date", "RegExp", "Map", "Set", "Array", "ArrayBuffer", "DataView", "Promise"].includes(right.text) || TYPED_ARRAYS2.has(right.text)) && builtin(right)) return builtinInstanceTest(node.left, right.text, locals);
+    if (typescript_default.isIdentifier(right) && (["Date", "RegExp", "Map", "Set", "Array", "ArrayBuffer", "SharedArrayBuffer", "DataView", "Promise"].includes(right.text) || TYPED_ARRAYS2.has(right.text)) && builtin(right)) return builtinInstanceTest(node.left, right.text, locals);
     let info = (typescript_default.isIdentifier(right) || typescript_default.isPropertyAccessExpression(right)) && classBySymbol.get(targetSymbol(right));
     if (!info && typescript_default.isIdentifier(right) && right.text === "Error" && builtin(right) && errorRoot) info = errorRoot;
     if (!info && typescript_default.isIdentifier(right) && ERROR_BASES.includes(right.text) && builtin(right) && errorRoot) {
@@ -102720,7 +102902,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (local && !local.parameter) return;
       if (local && isCell(symbol)) {
         if (!cellable(local.type)) {
-          fail2(param, "a parameter shared with a closure that changes it must hold a number, string, boolean or optional of one");
+          failShared(param, shareableKind(local.type), "a parameter shared with a closure that changes it must hold a number, string, boolean or optional of one");
         }
         const entry2 = params[index + (fn.thisType ? 1 : 0)];
         entry2.name = `__tsr_in_${local.name}`;

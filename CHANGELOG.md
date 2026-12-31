@@ -42,6 +42,8 @@ release workflow uses it as the GitHub release notes.
   such a read is refused unless the read is proved to find a value.
 - `new Map(rows.map(row => [row.id, row]))` makes a `Map` of a wider value type than the rows have.
 - `{ b: 6, ...source }` keeps the 6 where `source` lacks a `b` that may also be null (it was lost).
+- Unions of ArrayBuffers, typed arrays and DataViews (`Uint8Array | ArrayBuffer`, also with `null`,
+  `undefined`, strings, numbers and booleans) hold the shared view or buffer in programs that share buffers.
 - Programs with large tables of data computed as modules load convert in minutes instead of hours: what
   each function may reach is worked out once.
 - Properties and class fields of type `T | null | undefined` narrow as they are tested, start as
