@@ -1593,7 +1593,14 @@ pub(crate) fn function_values(module: &Module) -> HashSet<&str> {
     let mut pending: Vec<&[Stmt]> = Vec::new();
     for item in &module.items {
         match item {
-            Item::Function { body, .. } => pending.push(body),
+            Item::Function { body, params, .. } => {
+                pending.push(body);
+                for default in params.iter().filter_map(|param| param.default.as_ref()) {
+                    let mut effects = Effects::default();
+                    effects.expression(default);
+                    take(&effects, &mut found, &mut pending);
+                }
+            }
             Item::Constant { value, .. } | Item::Static { value, .. } => {
                 let mut effects = Effects::default();
                 effects.expression(value);
@@ -1660,6 +1667,18 @@ pub(crate) fn fallible_functions(module: &Module) -> (Fallible<'_>, bool, bool) 
             }
         };
         let mut pending: Vec<EffectsWorkItem<'_>> = vec![(None, initial_expr, initial_body)];
+        // (What a parameter defaults to runs in the function.)
+        if let Item::Function {
+            params: declared, ..
+        } = item
+        {
+            pending.extend(
+                declared
+                    .iter()
+                    .filter_map(|param| param.default.as_ref())
+                    .map(|default| (None, Some(default), None)),
+            );
+        }
         while let Some((closure, expr, body)) = pending.pop() {
             let mut effects = Effects {
                 range_errors: catches,

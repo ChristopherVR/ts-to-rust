@@ -1739,6 +1739,9 @@ impl<'m> Emitter<'m> {
                     used.extend(crate::effects::expression_names(default));
                 }
                 let function_uses = crate::effects::function_value_uses(body);
+                // (A default is evaluated in the function.)
+                self.current_fallible
+                    .set(self.fallible.contains(name.as_str()));
                 self.declares.set(false);
                 self.redundant_comparisons.set(false);
                 self.pushes_at_once.set(false);

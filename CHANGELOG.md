@@ -33,6 +33,14 @@ release workflow uses it as the GitHub release notes.
 - `{ size: 1, ...options }` has a known property order where `options` may have `size` too.
 - A project that imports its own package by name compiles the source a tsconfig `paths` alias gives,
   where the package's `exports` name the JavaScript its build makes.
+- `Object.fromEntries(Object.entries(slots).map(([key, item]) => [key, change(item)])) as Slots` of an
+  object of an interface whose properties are of one type makes an object of that type, also in a generic helper
+  (`<T extends object>(value: T) => T`).
+- A function that takes callbacks is a value itself: in a table, as an argument and as a parameter's
+  default (`mapBlocks: typeof mapB = mapB`).
+- Fixed the order in which an object literal evaluates its values when a conditional spread names a property
+  an earlier spread gave: `{ ...m, a: f(), ...(on ? { b: g() } : {}) }` called `g` before `f`.
+  Two literals of one conditional spread that compute the same properties in different orders are refused.
 - Records that hold objects of a union compare by identity (`refreshed === item[slot]`).
 - `const next = list?.map(...)` of an array the program shares is one array under every name.
 - `++counts[kind]` and `counts[kind] += n` are values where the key is one of the names of declared

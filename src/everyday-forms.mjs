@@ -26,6 +26,8 @@
 //   delete dictionary.key                 delete dictionary['key']
 //   Object.values(slots)                  (Object.values(slots) as Slot[]), which TypeScript types any[] of an interface
 //   const v = o as unknown as Record<string, unknown>; v[k] = w[k];  const v = o; if (k === 'a') v['a'] = w['a']; else v['b'] = w['b'];
+//   Object.fromEntries(Object.entries(o)    m(o), of a function that copies o and changes each property
+//     .map(([k, v]) => [k, f(v)])) as T
 //   f(++o[k])                               f((k === 'a' ? ++o.a : ++o.b))
 //   new Set(maybe)                          new Set((maybe) ?? [])
 //   typeof Intl.X === 'function' ? a : b  a
@@ -54,7 +56,10 @@ const outermost = node => {
   return node;
 };
 
-const FORMS = [copiedInstances, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
+const FORMS = [copiedInstances, mappedProperties, mappedProperties, mappedProperties, listedProperties, recordViews, absentSources, keyedUpdates, emptyDefaults, iterableTargets, promiseLists, namedMakers, generatorParameters, loopPatterns, entryPatterns, listedValues, clockValues, builtinFunctionValues, openShapes, tupleViews, dictionaryMembers, dictionaryRests, statementCallbacks, dottedDeletes, filledLists, chosenReceivers, literalSpreads, emptyArms, keyBranches, namedLiterals, namedLiterals, keyBranches, assignedLiterals, intlTests, intlShapes];
+
+// Those that types written in place of a type parameter can call for (src/specialize.mjs).
+export const SPECIALIZED_FORMS = [mappedProperties, mappedProperties, mappedProperties, listedProperties, keyBranches];
 
 export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
   let current;
@@ -82,7 +87,11 @@ export function rewriteEverydayForms(program, entry, host, errorsOf, forms = FOR
       const evaluated = new Map(evaluatedTextsOf(base) ?? []);
       for (const file of edits.keys()) if (!evaluated.has(file.fileName)) evaluated.set(file.fileName, file.text);
       const next = rebuild(base, host, edits, evaluated);
-      return errorsOf(next).length ? undefined : next;
+      const errors = errorsOf(next);
+      if (errors.length && process.env.TS_TO_RUST_TRACE_GAPS) {
+        console.error(`${form.name}: ${ts.flattenDiagnosticMessageText(errors[0].messageText, ' ')}`);
+      }
+      return errors.length ? undefined : next;
     };
     if (!places.length) continue;
     // Where one place does not check, the others may.
@@ -108,6 +117,14 @@ function iterated(node) {
   if (ts.isSpreadElement(parent)) return true;
   if (ts.isNewExpression(parent)) return parent.arguments?.[0] === at && ts.isIdentifier(parent.expression) && ['Set', 'Map'].includes(parent.expression.text);
   return ts.isCallExpression(parent) && parent.arguments[0] === at && parent.expression.getText() === 'Array.from';
+}
+
+// Whether the type a property is declared with names `undefined`, or is not written.
+function namesUndefined(property, checker) {
+  const node = property.valueDeclaration?.type;
+  if (!node) return true;
+  const type = checker.getTypeFromTypeNode(node);
+  return (type.isUnion() ? type.types : [type]).some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Unknown | ts.TypeFlags.Any));
 }
 
 // `Object.values(slots)` and `Object.entries(slots)` of an interface, whose lists TypeScript gives `any`
@@ -138,8 +155,7 @@ function listedProperties(node, list, { checker, isLibrary, exact }) {
     const own = checker.getTypeOfSymbol(property);
     const written = property.valueDeclaration?.type && checker.getTypeFromTypeNode(property.valueDeclaration.type);
     if (own.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return;
-    const named = part => Boolean(part.flags & ts.TypeFlags.Undefined);
-    const present = optional && exact && written && !(written.isUnion() ? written.types.some(named) : named(written));
+    const present = optional && exact && written && !namesUndefined(property, checker);
     if (query) {
       const item = `${query}[${JSON.stringify(property.name)}]`;
       names.add(present ? `Exclude<${item}, undefined>` : item);
@@ -196,6 +212,94 @@ function keyedUpdates(node, list, { checker }) {
   const update = name => applyEdits(node.getText(), [{ start: target.getStart() - from, end: target.end - from, text: `${owner.getText()}.${name}` }]).text;
   list.push({ start: from, end: node.end, text: `(${names.map((name, index) =>
     `${index < names.length - 1 ? `${key.text} === '${name}' ? ` : ''}${step ? update(name) : `(${update(name)})`}`).join(' : ')})` });
+}
+
+// The type expected of a value, also in a literal that is spread into another
+// (`{ ...model, ...(notes ? { notes: value } : {}) }`), which TypeScript expects nothing of.
+function expectedType(node, checker) {
+  const expected = checker.getContextualType(node);
+  if (expected) return expected;
+  const at = outermost(node), property = at.parent;
+  if (!ts.isPropertyAssignment(property) || property.initializer !== at || !ts.isIdentifier(property.name)) return undefined;
+  let spread = outermost(property.parent);
+  while (ts.isConditionalExpression(spread.parent) && spread.parent.condition !== spread
+      || ts.isBinaryExpression(spread.parent) && spread.parent.operatorToken.kind === K.AmpersandAmpersandToken && spread.parent.right === spread) {
+    spread = outermost(spread.parent);
+  }
+  if (!ts.isSpreadAssignment(spread.parent)) return undefined;
+  const outer = expectedType(spread.parent.parent, checker);
+  const member = outer && checker.getPropertyOfType(checker.getNonNullableType(outer), property.name.text);
+  return member && checker.getTypeOfSymbolAtLocation(member, node);
+}
+
+// `Object.fromEntries(Object.entries(slots).map(([key, value]) => [key, change(value)])) as Slots` of an
+// object of declared properties: a copy of it, whose own properties are changed in their order.
+function mappedProperties(node, list, context) {
+  const { checker, isLibrary } = context;
+  const called = (call, owner, name) => ts.isCallExpression(call) && call.arguments.length === 1 && !call.typeArguments
+    && ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === name && (owner === undefined
+      || ts.isIdentifier(call.expression.expression) && call.expression.expression.text === owner
+        && checker.getSymbolAtLocation(call.expression.expression)?.declarations?.some(declaration => isLibrary(declaration.getSourceFile())));
+  if (!called(node, 'Object', 'fromEntries')) return;
+  const map = strip(node.arguments[0]);
+  if (!called(map, undefined, 'map') || !called(strip(map.expression.expression), 'Object', 'entries')) return;
+  const callback = strip(map.arguments[0]);
+  // (What an assertion says of the object is not needed: its own type is known.)
+  let source = strip(strip(map.expression.expression).arguments[0]);
+  while (ts.isAsExpression(source)) source = strip(source.expression);
+  if (!ts.isArrowFunction(callback) || ts.isBlock(callback.body) || callback.modifiers?.length || callback.parameters.length !== 1) return;
+  const pattern = callback.parameters[0].name;
+  const pair = strip(callback.body);
+  if (!ts.isArrayBindingPattern(pattern) || pattern.elements.length !== 2 || !ts.isArrayLiteralExpression(pair) || pair.elements.length !== 2
+      || !pattern.elements.every(element => ts.isBindingElement(element) && ts.isIdentifier(element.name) && !element.initializer && !element.dotDotDotToken)) return;
+  const [key, held] = pattern.elements.map(element => element.name);
+  if (!ts.isIdentifier(pair.elements[0]) || checker.getSymbolAtLocation(pair.elements[0]) !== checker.getSymbolAtLocation(key)
+      || ts.isSpreadElement(pair.elements[1])) return;
+  let waits = false;
+  (function scan(child) {
+    if (ts.isAwaitExpression(child) || ts.isYieldExpression(child)) waits = true;
+    ts.forEachChild(child, scan);
+  })(callback.body);
+  // The object, and what the result is taken for: one type of declared properties.
+  const declared = type => type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection) && !checker.getIndexInfosOfType(type).length
+    && !checker.isArrayLikeType(type) && !type.getCallSignatures().length && checker.getPropertiesOfType(type).length > 0
+    && checker.getPropertiesOfType(type).every(property => property.flags & ts.SymbolFlags.Property && !/^(?:\d|__@)/u.test(property.name));
+  const type = checker.getNonNullableType(checker.getTypeAtLocation(source));
+  const at = outermost(node);
+  const asserted = ts.isAsExpression(at) ? at : ts.isAsExpression(at.parent) && at.parent.expression === at ? at.parent : undefined;
+  const wanted = asserted ? checker.getTypeAtLocation(asserted.type) : expectedType(node, checker);
+  const result = wanted && checker.getNonNullableType(wanted);
+  if (waits || !result || !declared(type) || !declared(result)
+      || !checker.isTypeAssignableTo(type, result) || !checker.isTypeAssignableTo(result, type)) return;
+  // The function that makes it stands before the statement, where all that the callback names is known.
+  let place = node;
+  while (!(ts.isStatement(place) && place.parent && (ts.isBlock(place.parent) || ts.isSourceFile(place.parent)))) {
+    if (ts.isArrowFunction(place.parent) && place.parent.body === place) break;
+    place = place.parent;
+    if (!place || ts.isClassElement(place) || ts.isParameter(place)) return;
+  }
+  // (One at a time before one statement: the next pass takes another.)
+  context.hoisted ??= new Set();
+  if (context.hoisted.has(place)) return;
+  context.hoisted.add(place);
+  const path = part => ts.isIdentifier(part) || ts.isPropertyAccessExpression(part) && ts.isIdentifier(part.name) && path(part.expression);
+  const from = path(source) ? `NonNullable<typeof ${source.getText()}>` : printed(checker, type, node);
+  const name = `__mapped${node.getStart()}`;
+  const value = pair.elements[1];
+  const present = checker.getTypeAtLocation(held);
+  // (Under `exactOptionalPropertyTypes` a property that is there holds no `undefined` its type does not name.)
+  const named = type => (type.isUnion() ? type.types : [type]).some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Unknown | ts.TypeFlags.Any));
+  const mayMiss = named(present) && !(context.exact && present.flags & ts.TypeFlags.Any && checker.getPropertiesOfType(type).every(property =>
+    !named(checker.getTypeOfSymbol(property)) || property.flags & ts.SymbolFlags.Optional && !namesUndefined(property, checker)));
+  // (TypeScript has no type for a property of one of several names that is given the value of that
+  // name; the lowering checks each.)
+  // (Object.entries reads every value before the callback runs, as the copy does.)
+  const maker = [{ text: `const ${name} = (__from: ${from}) => { const __to = { ...__from }; for (const ${key.text} of Object.keys(__to) as (keyof typeof __to)[]) { `
+    + `const ${held.text} = __to[${key.text}]${mayMiss ? '' : '!'}; const __made: (typeof __to)[keyof typeof __to] | undefined = ` },
+    { text: value.getText(), origin: value.getStart(), verbatim: true }, { text: `;\n// @ts-ignore\n__to[${key.text}] = __made; } return __to; };\n` }];
+  if (ts.isStatement(place)) list.push({ start: place.getStart(), end: place.getStart(), parts: maker });
+  else list.push({ start: place.getStart(), end: place.getStart(), parts: [{ text: '{ ' }, ...maker, { text: 'return ' }] }, { start: place.end, end: place.end, text: '; }' });
+  list.push({ start: node.getStart(), end: node.end, text: `${name}(${source.getText()})` });
 }
 
 // `const view = item as unknown as Record<string, unknown>` in a list of statements, where every use reads

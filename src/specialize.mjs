@@ -216,7 +216,10 @@ function plansOf(program, entry, keys, refused, classNames) {
           }
         }
         if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName) && symbols.has(checker.getSymbolAtLocation(node.typeName))) {
-          edits.push({ start: node.getStart(), end: node.end, text: `(${texts[symbols.get(checker.getSymbolAtLocation(node.typeName))]})` });
+          const text = texts[symbols.get(checker.getSymbolAtLocation(node.typeName))];
+          // (`(value: T): (Slots) => value` would read as a function type.)
+          const result = ts.isArrowFunction(node.parent) && node.parent.type === node && !text.includes('=>');
+          edits.push({ start: node.getStart(), end: node.end, text: result ? text : `(${text})` });
           return false;
         }
         return undefined;

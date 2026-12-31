@@ -128,11 +128,13 @@ An optional function field narrowed by a check (`if (options.label) options.labe
 
 Arrows, function expressions and module functions become owned values when stored or returned; `a || b` and `c ? f : g` of function values are owned when either side is. An owned value is lent to a function-typed parameter (`twice(q.assign, 1)` wraps it in a closure), called as `this.assign(x)`, `f(x)`, `f?.(x)` or `(f || g)(x)`, and `typeof f === 'function'` tests whether an optional one is set.
 
+A function that takes callbacks is a value as well: stored in a table, passed as an argument, and a parameter's default (`mapBlocks: typeof mapB = mapB`). As a value it takes its callbacks as owned function values. One whose callback changes an argument in place cannot be a value.
+
 ### Function identity
 
 Function values compare by identity, as in JavaScript. Each evaluation of an arrow or function expression makes a new function, which keeps its identity wherever it is stored or passed, and every value of a module function is the same function. So `===` and `!==`, `indexOf`, `lastIndexOf` and `includes` of an array of functions, and functions as `Map` keys or `Set` elements work, which covers removing a listener (`const i = list.indexOf(listener); if (i >= 0) list.splice(i, 1)`, `handlers.delete(listener)`). A function parameter that is compared, or passed to a method that keeps it (`this.listeners.push(listener)`), is an owned function value.
 
-A method passed to a function of the program, a class instance passed as an interface of functions, a module function with defaulted parameters used as a value and an interface property read through a getter make a new function value where JavaScript passes the same function, so a program with any of them and a comparison of two owned function values fails at conversion. Two names of functions the program declares (`f === g` of `function` declarations or `const` arrows) always compare.
+A method passed to a function of the program, a class instance passed as an interface of functions, a module function with defaulted parameters or callback parameters used as a value and an interface property read through a getter make a new function value where JavaScript passes the same function, so a program with any of them and a comparison of two owned function values fails at conversion. Two names of functions the program declares (`f === g` of `function` declarations or `const` arrows) always compare.
 
 
 ### Methods as callbacks

@@ -45,7 +45,7 @@ import { rewriteBindings } from './binding-rewrite.mjs';
 import { rewriteGapArrays } from './gap-arrays.mjs';
 import { createGapExtras, readsGaps } from './gap-extras.mjs';
 import { liftsIndexRefusal, rewriteIndexWrites } from './index-writes.mjs';
-import { rewriteEverydayForms } from './everyday-forms.mjs';
+import { rewriteEverydayForms, SPECIALIZED_FORMS } from './everyday-forms.mjs';
 import { instanceCopy } from './instance-copies.mjs';
 import { withoutUnreachedCode } from './unreached-code.mjs';
 import { rewriteAssertedForms, rewriteLateLocals } from './late-forms.mjs';
@@ -991,8 +991,9 @@ function analyzeProgram(input, project, { allowPackages = [], compilePackages = 
     }
     // Generic functions and classes written out for the types they are used with (src/specialize.mjs).
     for (const keys of [false, true]) {
-      const specialized = specializeGenerics(program, source, host, errorsOf, keys, classNames);
+      let specialized = specializeGenerics(program, source, host, errorsOf, keys, classNames);
       if (!specialized) continue;
+      specialized = rewriteEverydayForms(specialized, specialized.getSourceFile(input), host, errorsOf, SPECIALIZED_FORMS) ?? specialized;
       unproven = false;
       try {
         return convert(specialized.getSourceFile(input), specialized);
@@ -6797,11 +6798,25 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     return `nullish<${inner}>`;
   }
 
+  // Whether `callee` names a function value: a parameter, or a local given one.
+  function heldFunction(callee) {
+    callee = stripAssertions(callee);
+    const declaration = ts.isIdentifier(callee) && referenced(callee)?.valueDeclaration;
+    if (!declaration) return false;
+    if (ts.isParameter(declaration)) return true;
+    return ts.isVariableDeclaration(declaration) && Boolean(declaration.initializer)
+      && !isFunctionValue(stripAssertions(declaration.initializer));
+  }
+
   function parameterEscapes(parameter, implementation, visiting = new Set()) {
     if (visiting.has(parameter)) return false;
     visiting.add(parameter);
     if (!ts.isIdentifier(parameter.name) || !implementation.body) return false;
     if (ownedFunctions.has(parameter)) return true;
+    // A default which calls a callback it is given may fail as that does: an owned function, as
+    // any it is given instead.
+    if (parameter.initializer && checker.getNonNullableType(checker.getTypeAtLocation(parameter)).getCallSignatures()
+      .some(signature => signature.parameters.some(param => checker.getNonNullableType(checker.getTypeOfSymbol(param)).getCallSignatures().length))) return true;
     if (promises.isAsync(implementation) || ts.isConstructorDeclaration(implementation) && parameter.modifiers?.length) return true;
     const symbol = checker.getSymbolAtLocation(parameter.name);
     let escapes = false;
@@ -6843,6 +6858,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
           const target = checker.getResolvedSignature(parent)?.declaration;
           const next = target?.parameters[index];
           if (target?.body && next && !next.dotDotDotToken && parameterEscapes(next, target, visiting)) escapes = true;
+          // (A function value takes a callback as one it may keep, whatever function it holds.)
+          if (ts.isCallExpression(parent) && heldFunction(parent.expression)) escapes = true;
           if (target && !target.body && (retainsArgument(parent, index) || implementationsRetain(target, index, visiting))) escapes = true;
         }
         if (!tested && !called) escapes = true;
@@ -7492,7 +7509,6 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       }
     }
   }
-  identityRequests.apply();
   resolveClasses();
 
   // Module-level bindings that function code changes. JavaScript module state is one shared
@@ -17978,14 +17994,18 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     }
     const changes = mutatedParams.get(fn.declaration) ?? NO_CHANGES;
     const params = fn.params.map((type, index) => changes.has(index) && isCollection(type) ? `mut<${type}>` : type);
-    const type = `fn<${[fn.result, ...params].join(';')}>`;
-    if (fn.params.some(hasFn)) fail(node, 'a function taking function values cannot itself be used as a value');
-    if (fn.defaults.some(Boolean) || fn.thisType) {
+    // A function value takes a callback as one it may keep: the function made of this one lends it on.
+    const taken = params.map(param => hasFn(param) ? toFunc(param) : param);
+    if (taken.some(param => !param)) fail(node, 'a function taking function values that change a parameter in place cannot itself be used as a value');
+    const lends = taken.some((param, index) => param !== params[index]);
+    const type = `fn<${[fn.result, ...taken].join(';')}>`;
+    if (fn.defaults.some(Boolean) || fn.thisType || lends) {
       if (fn.thisType || params.some(param => param.startsWith('mut<'))) fail(node, 'this function cannot be used as a value');
       // A function with defaulted parameters takes `undefined` for them: as a value it is a
       // closure that passes its arguments on (an omitted one is `undefined` and takes the default).
       const names = params.map((_, index) => '__tsr_arg' + index);
-      const call = { kind: 'call', name: fn.name, args: names.map(name => ({ kind: 'variable', name })) };
+      const call = { kind: 'call', name: fn.name, args: names.map((name, index) =>
+        coerce({ type: taken[index], ir: { kind: 'variable', name } }, params[index], node)) };
       remadeFunction = true;
       return { type, ir: { kind: 'closure', type, params: names.map(name => ({ name })),
         body: [fn.result === 'void' ? { kind: 'expr', value: call } : { kind: 'return', value: call }] } };
@@ -31271,7 +31291,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     deferBases = true;
     for (const info of [...classList]) resolveBase(info);
     mergeClassUnions();
-    // (Those that hold objects of a union have their types from here on.)
+    // (Records that hold objects of a union have their types from here on.)
     identityRequests.apply();
     for (const info of [...classList]) placeClass(info);
     deferBases = false;
