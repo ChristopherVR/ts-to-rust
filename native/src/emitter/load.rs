@@ -18,6 +18,9 @@ pub(super) const PROCESS: &str = "self::__tsr_async::ModuleProcess { failed: sel
 /// The prefix of the IR functions assigning the bindings the load sets.
 const SETTER: &str = "__tsr_set_";
 const LOADED: &str = "__TsrLoaded";
+/// The prefix of the IR functions setting one large value each (`splitLoad` in
+/// `src/load-init.mjs`): inlined, their temporaries would share the stack frame of the load again.
+pub(super) const PART: &str = "__tsr_load_part";
 
 /// The bindings the load assigns: IR name -> type, and whether it is mutable state.
 pub(super) fn deferred_bindings(module: &Module) -> HashMap<&str, (Scalar, bool)> {

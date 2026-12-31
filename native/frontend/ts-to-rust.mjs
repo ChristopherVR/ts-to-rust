@@ -28336,6 +28336,8 @@ function madeFunctions({ checker, modules, canonical }) {
 var K16 = typescript_default.SyntaxKind;
 var LOAD = "__tsr_load";
 var loadSetter = (name) => "__tsr_set_" + name;
+var PART = "__tsr_load_part";
+var LARGE = 200;
 var SCHEDULING = /* @__PURE__ */ new Set([
   "Promise",
   "setTimeout",
@@ -28651,6 +28653,34 @@ function createLoadPlan({ modules, order, imports, waiting, commonjs, fail: fail
     }
     return body;
   }
+}
+function splitLoad(items) {
+  const load3 = items.find((item) => item.kind === "function" && item.name === LOAD);
+  if (!load3) return;
+  const [first] = load3.body;
+  const body = first?.kind === "return" && first.value.kind === "async" ? first.value.body : load3.body;
+  const locals = new Set(body.filter((statement) => statement.kind !== "expr").map((statement) => statement.name).filter(Boolean));
+  const parts2 = [];
+  for (const statement of body) {
+    const { value } = statement;
+    if (statement.kind !== "expr" || value.kind !== "call" || !value.name.startsWith(loadSetter(""))) continue;
+    let nodes = 0, fixed = false;
+    const pending = [value.args];
+    while (pending.length && !fixed) {
+      const item = pending.pop();
+      if (typeof item === "string") fixed = locals.has(item);
+      else if (item && typeof item === "object") {
+        nodes += 1;
+        fixed = item.kind === "await" || item.kind === "yield" || item.kind === "yieldfrom";
+        for (const inner2 of Object.values(item)) pending.push(inner2);
+      }
+    }
+    if (fixed || nodes < LARGE) continue;
+    const name = PART + (parts2.length + 1);
+    parts2.push({ ...load3, name, params: [], result: "void", exported: false, body: [{ kind: "expr", value }] });
+    statement.value = { kind: "call", name, args: [] };
+  }
+  items.push(...parts2);
 }
 
 // src/const-eval.mjs
@@ -103608,6 +103638,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   holes.prepare();
   for (const module of modules.keys()) tupleArrays.check(module);
   if (load3) {
+    splitLoad(emitted);
     for (const item of emitted) {
       if (item.kind === "function" && item.exported && !item.result.startsWith("promise<")) {
         item.body.unshift({ kind: "expr", value: { kind: "call", name: LOAD, args: [] } });

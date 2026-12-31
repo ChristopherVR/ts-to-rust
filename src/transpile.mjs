@@ -26,7 +26,7 @@ import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { createLoadEffects } from './load-effects.mjs';
-import { createLoadPlan, findLoadEffect, findLoadLeftover, literalInitializer, loadCode, LOAD, loadSetter, scriptEntry } from './load-init.mjs';
+import { createLoadPlan, findLoadEffect, findLoadLeftover, literalInitializer, loadCode, LOAD, loadSetter, scriptEntry, splitLoad } from './load-init.mjs';
 import { findLoadWrites } from './load-writes.mjs';
 import { jsonHost } from './json-modules.mjs';
 import { createInstanceViews } from './instance-views.mjs';
@@ -35871,6 +35871,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   for (const module of modules.keys()) tupleArrays.check(module);
   // Every export runs the load first; an async one's wrapper does (see the emitter).
   if (load) {
+    splitLoad(emitted);
     for (const item of emitted) {
       if (item.kind === 'function' && item.exported && !item.result.startsWith('promise<')) {
         item.body.unshift({ kind: 'expr', value: { kind: 'call', name: LOAD, args: [] } });

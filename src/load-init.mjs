@@ -13,6 +13,10 @@ const K = ts.SyntaxKind;
 export const LOAD = '__tsr_load';
 /** The IR function assigning the module binding `name` (the emitter provides it). */
 export const loadSetter = name => '__tsr_set_' + name;
+// The parts of the load that are functions of their own (native/src/emitter/load.rs).
+const PART = '__tsr_load_part';
+// The IR nodes of a value from which its binding is set by a part.
+const LARGE = 200;
 
 // Scheduling globals compile-time evaluation models where Node.js fixes the order.
 const SCHEDULING = new Set(['Promise', 'setTimeout', 'setInterval', 'setImmediate', 'clearTimeout', 'clearInterval',
@@ -421,4 +425,38 @@ export function createLoadPlan({ modules, order, imports, waiting, commonjs, fai
     }
     return body;
   }
+}
+
+/**
+ * Moves the large values the load assigns into functions of their own. A Rust function holds stack
+ * for the temporaries of its every statement at once, so one function making all the tables of a
+ * program ran out of the 2 MB a thread has.
+ */
+export function splitLoad(items) {
+  const load = items.find(item => item.kind === 'function' && item.name === LOAD);
+  if (!load) return;
+  const [first] = load.body;
+  const body = first?.kind === 'return' && first.value.kind === 'async' ? first.value.body : load.body;
+  const locals = new Set(body.filter(statement => statement.kind !== 'expr').map(statement => statement.name).filter(Boolean));
+  const parts = [];
+  for (const statement of body) {
+    const { value } = statement;
+    if (statement.kind !== 'expr' || value.kind !== 'call' || !value.name.startsWith(loadSetter(''))) continue;
+    let nodes = 0, fixed = false;
+    const pending = [value.args];
+    while (pending.length && !fixed) {
+      const item = pending.pop();
+      if (typeof item === 'string') fixed = locals.has(item);
+      else if (item && typeof item === 'object') {
+        nodes += 1;
+        fixed = item.kind === 'await' || item.kind === 'yield' || item.kind === 'yieldfrom';
+        for (const inner of Object.values(item)) pending.push(inner);
+      }
+    }
+    if (fixed || nodes < LARGE) continue;
+    const name = PART + (parts.length + 1);
+    parts.push({ ...load, name, params: [], result: 'void', exported: false, body: [{ kind: 'expr', value }] });
+    statement.value = { kind: 'call', name, args: [] };
+  }
+  items.push(...parts);
 }

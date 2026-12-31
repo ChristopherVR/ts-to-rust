@@ -1948,9 +1948,14 @@ impl<'m> Emitter<'m> {
                     &self.emitted_globals[name.as_str()]
                 };
                 let header = self.output.borrow_mut().len();
+                let inline = if self.load.is_some() && name.starts_with(load::PART) {
+                    "#[inline(never)]\n"
+                } else {
+                    ""
+                };
                 writeln!(
                     self.output.borrow_mut(),
-                    "\n{}fn {emitted}({}){arrow} {{",
+                    "\n{inline}{}fn {emitted}({}){arrow} {{",
                     self.function_visibility(name, *exported),
                     signature.join(", "),
                 )

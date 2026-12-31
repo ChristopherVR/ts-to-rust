@@ -37,6 +37,7 @@ release workflow uses it as the GitHub release notes.
   imported classes and by `Uint8Array.of` and `from`.
 - `Intl` formatters can be imported from other modules, and feature tests of `Intl` compile. Comparing
   two uses of a formatter that is a module constant is refused: it gave `false` where Node.js gives `true`.
+- Fixed a stack overflow in programs that make many large tables while their modules load.
 - Fixed generated Rust that did not compile: constants set while modules load that another module
   exports again, fatal `TextDecoder` results returned from functions of programs that also throw other
   errors, and programs that needed the event loop but had no errors of their own. Default values of

@@ -492,3 +492,25 @@ test('a constant set while loading is exported again by another module, and read
   ].join('\n');
   assert.equal(success(runRustMain(space.read('generated.rs'), dependencies(space), main, space.root)), '3 3 2\n5\n');
 });
+
+// A Rust function holds stack for the temporaries of all its statements at once.
+test('many large tables made while loading fit the stack of a small thread', async t => {
+  const space = workspace(t);
+  const table = index => `export const TABLE${index} = { ${Array.from({ length: 40 }, (_, key) =>
+    `k${key}: point('${index}.${key}', ${index} * offset, [${key}, ${key + 1}])`).join(', ')} };`;
+  space.write('entry.ts', `interface Point { name: string; at: number; list: number[] }
+    const offset = Math.floor(performance.now() * 0) + 2;
+    function point(name: string, at: number, list: number[]): Point { return { name, at, list }; }
+    ${Array.from({ length: 40 }, (_, index) => table(index)).join('\n')}
+    export function run(): string { return [TABLE0.k0.at, TABLE39.k39.at, TABLE39.k39.name, TABLE7.k3.list.length].join(' '); }`);
+  success(space.compile());
+  const main = [
+    '#![deny(warnings)]',
+    'mod generated;',
+    'fn main() {',
+    '    let run = || println!("{}", String::from_utf16_lossy(&generated::run()));',
+    '    std::thread::Builder::new().stack_size(512 * 1024).spawn(run).unwrap().join().unwrap();',
+    '}',
+  ].join('\n');
+  assert.equal(success(runRustMain(space.read('generated.rs'), dependencies(space), main, space.root)), '0 78 39.39 2\n');
+});

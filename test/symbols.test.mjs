@@ -1594,7 +1594,7 @@ test('symbol features outside the supported subset fail at conversion', async t 
       + 'const hook = value[Symbol.toPrimitive]; return hook(); }', /must be called on its record/u],
     ['records whose symbol order depends on a later spread',
       "const A = Symbol('k'), B = Symbol('k'); type Row = { [A]: number, [B]: number }; "
-      + "export function f(): number { const source = { [B]: 2 }; const r: Row = { [A]: 1, ...source }; return Object.getOwnPropertySymbols(r).length; }",
+      + "export function f(): number { const source: { [B]: number, [A]?: number } = { [B]: 2, [A]: 5 }; const r: Row = { [A]: 1, ...source }; return Object.getOwnPropertySymbols(r).length; }",
       /Object.getOwnPropertySymbols needs the property order/u],
     ['symbol order created by conflicting conditional spreads',
       "const A = Symbol('k'), B = Symbol('k'); type Row = { [A]: number, [B]: number }; "
@@ -1620,4 +1620,11 @@ test('symbol features outside the supported subset fail at conversion', async t 
     ['an incompatible conversion hint', 'class A { [Symbol.toPrimitive](hint: number): number { return hint; } }\n'
       + 'export function f(): string { return String(new A()); }', /one string hint/u],
   ]);
+});
+
+test('symbol keys keep the order spreads before and after them give', async t => {
+  const row = "const A = Symbol('a'), B = Symbol('b'); type Row = { [A]: number, [B]: number };\n";
+  const shown = "return Object.getOwnPropertySymbols(row).map(key => String(key.description)).join() + row[A] + row[B]; }";
+  await compareStrings(t, `${row}export function main(): string { const source = { [B]: 2 }; const row: Row = { [A]: 1, ...source }; ${shown}`, ['main']);
+  await compareStrings(t, `${row}export function main(): string { const source = { [B]: 2 }; const row: Row = { ...source, [A]: 1 }; ${shown}`, ['main']);
 });
