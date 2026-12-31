@@ -186,3 +186,128 @@ export function main(): string {
     shared.byteLength, new Uint8Array(shared).join('+'), node('hi')].join();
 }
 `));
+
+test('types a declaration names in a namespace, overloads on a tag, and a method that copies this', t => same(t, `
+function isRegExp(object) { return Object.prototype.toString.call(object) === '[object RegExp]'; }
+function Item(name, dir) { this.name = name; this.dir = dir; }
+Item.prototype.label = function () { return this.name + '!'; };
+function Zip() {
+  this.files = {}; this.root = '';
+  this.clone = function () {
+    var made = new Zip();
+    for (var i in this) if (typeof this[i] !== 'function') made[i] = this[i];
+    return made;
+  };
+}
+Zip.prototype.filter = function (search) {
+  var out = [];
+  for (var k in this.files) { var item = this.files[k]; if (search(k, item)) out.push(item); }
+  return out;
+};
+Zip.prototype.add = function (name) { this.files[this.root + name] = new Item(this.root + name, false); return this; };
+Zip.prototype.folder = function (arg) {
+  if (!arg) return this;
+  if (isRegExp(arg)) {
+    return this.filter(function (relativePath, file) { return file.dir && arg.test(relativePath); });
+  }
+  var ret = this.clone();
+  ret.root = this.root + arg + '/';
+  this.files[ret.root] = new Item(ret.root, true);
+  return ret;
+};
+module.exports = Zip;
+`, `
+declare namespace Zip { interface Item { name: string; dir: boolean; label(): string } }
+declare class Zip {
+  constructor();
+  files: { [name: string]: Zip.Item };
+  add(name: string): this;
+  filter(test: (path: string, file: Zip.Item) => boolean): Zip.Item[];
+  folder(name: string): Zip | null;
+  folder(name: RegExp): Zip.Item[];
+}
+export = Zip;
+`, `
+import Zip from 'pack';
+function label(item: Zip.Item | undefined): string { return item ? item.label() : 'none'; }
+function names(items: Zip.Item[]): string { return items.map(item => item.name).join(','); }
+export function main(): string {
+  const zip = new Zip();
+  zip.add('a');
+  zip.folder('sub')?.add('b');
+  const kept = new Map<string, Zip.Item>();
+  for (const [name, item] of Object.entries(zip.files)) if (!item.dir) kept.set(name, item);
+  return Object.keys(zip.files).join('+') + zip.filter((path, file) => !file.dir).length + label(kept.get('a')) + label(zip.files['zz'])
+    + names([...zip.filter((path: string, file: Zip.Item) => file.dir)]);
+}
+`));
+
+test('overloads told apart by a string or a regular expression', t => same(t, `
+function isRegExp(object) { return Object.prototype.toString.call(object) === '[object RegExp]'; }
+function Item(name, dir) { this.name = name; this.dir = dir; }
+Item.prototype.label = function () { return this.name + '!'; };
+function Zip() {
+  this.files = {}; this.root = '';
+  this.clone = function () {
+    var made = new Zip();
+    for (var i in this) if (typeof this[i] !== 'function') made[i] = this[i];
+    return made;
+  };
+}
+Zip.prototype.filter = function (search) {
+  var out = [];
+  for (var k in this.files) { var item = this.files[k]; if (search(k, item)) out.push(item); }
+  return out;
+};
+Zip.prototype.add = function (name) { this.files[this.root + name] = new Item(this.root + name, false); return this; };
+Zip.prototype.folder = function (arg) {
+  if (!arg) return this;
+  if (isRegExp(arg)) {
+    return this.filter(function (relativePath, file) { return file.dir && arg.test(relativePath); });
+  }
+  var ret = this.clone();
+  ret.root = this.root + arg + '/';
+  this.files[ret.root] = new Item(ret.root, true);
+  return ret;
+};
+Zip.prototype.file = function (name, text) {
+  if (arguments.length === 1) {
+    if (isRegExp(name)) {
+      var regexp = name;
+      return this.filter(function (relativePath, file) { return !file.dir && regexp.test(relativePath); });
+    }
+    return this.files[this.root + name] || null;
+  }
+  this.files[this.root + name] = new Item(name + text, false);
+  return this;
+};
+Zip.prototype.has = function (name) { return this.file(name) !== null; };
+module.exports = Zip;
+`, `
+declare namespace Zip { interface Item { name: string; dir: boolean; label(): string } }
+declare class Zip {
+  constructor();
+  files: { [name: string]: Zip.Item };
+  add(name: string): this;
+  filter(test: (path: string, file: Zip.Item) => boolean): Zip.Item[];
+  file(name: string): Zip.Item | null;
+  file(name: RegExp): Zip.Item[];
+  file(name: string, text: string): this;
+  has(name: string): boolean;
+  folder(name: string): Zip | null;
+  folder(name: RegExp): Zip.Item[];
+}
+export = Zip;
+`, `
+import Zip from 'pack';
+export function main(): string {
+  const zip = new Zip();
+  zip.file('a.txt', '1').file('b.txt', '2').file('c.bin', '3');
+  zip.folder('sub')?.file('d.txt', '4');
+  const found = zip.file(/\\.txt$/);
+  const sticky = /b|c/g;
+  const dirs = zip.folder(/^s/);
+  return found.map(item => item.name).join('+') + found.length + zip.file('a.txt')?.label() + String(zip.file('zz') === null) + zip.has('c.bin') + zip.has('q')
+    + zip.file(sticky).map(item => item.name).join('+') + sticky.lastIndex + dirs.length + zip.file(new RegExp('^c')).length;
+}
+`));

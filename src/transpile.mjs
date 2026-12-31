@@ -964,6 +964,12 @@ export function analyzeSource(source, program, project, options = {}) {
     return lowerToFixpoint(source, program, project, { ...options, runtimeLoad: true });
   } catch (failure) {
     if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('in init(): ' + failure.message);
+    // (What only building module data lazily rules out says nothing of a program that would not
+    // be compiled in init() either.)
+    if (/module data is built lazily/u.test(original?.message) && failure instanceof Error) {
+      failure.inInit = original;
+      throw failure;
+    }
     if (original instanceof Error) original.inInit = failure;
     throw original;
   }
@@ -1132,6 +1138,10 @@ function lowerToFixpoint(source, program, project, options) {
           continue;
         }
         if (owned && process.env.TS_TO_RUST_TRACE_SHARING) console.error(`with views: ${error.message}`);
+        // (Both ways to hold the typed arrays refused: what stopped the second is what is left to change.)
+        if (owned instanceof Error && error instanceof Error && !owned.message.includes(error.message.split('\n')[0])) {
+          owned.message += `\n  (with the typed arrays as views of their buffers: ${error.message.split('\n')[0]})`;
+        }
         const refusal = owned ?? (lowered && error !== lowered ? lowered : explain(error));
         if (held && refusal instanceof Error) refusal.heldTypes ??= held;
         throw refusal;
@@ -11364,6 +11374,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (promisedOf(value.type) && target !== value.type && node.getSourceFile().text.slice(node.expression.end, node.type.getStart()).includes(SELECTED)) {
         const seen = promises.seenAs(value, target, node, true);
         if (seen) return { type: target, ir: seen };
+      }
+      // The same through an optional call (`zip.file(name)?.async('string')`).
+      if (promisedOf(definedOf(value.type) ?? '') && promisedOf(definedOf(target) ?? '') && target !== value.type
+          && node.getSourceFile().text.slice(node.expression.end, node.type.getStart()).includes(SELECTED)) {
+        const name = '__tsr_chain' + chainCount++;
+        const seen = promises.seenAs({ type: definedOf(value.type), ir: { kind: 'variable', name } }, definedOf(target), node, true);
+        if (seen) return { type: target, ir: { kind: 'optionalchain', input: value.ir, name, then: seen } };
       }
       if (promiseLikeNarrowed(node, value, target)) return { type: target, ir: unionNarrowed(value, target, node) };
       // The collection of a shared handle, already read for the member the assertion is under.
@@ -33730,9 +33747,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     // A copy consumed at once by a reading method or an element read: only that method's
     // arguments (or the index) run while it is in use.
-    const consumer = ts.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent)
-      && ['join', 'slice', 'subarray', 'indexOf', 'lastIndexOf', 'includes', 'at'].includes(parent.name.text)
-      && ts.isCallExpression(parent.parent) && parent.parent.expression === parent ? parent.parent.arguments
+    // So do the callback methods given a function written there: its body is all they run.
+    const taking = ts.isPropertyAccessExpression(parent) && parent.expression === read && !q(parent)
+      && ts.isCallExpression(parent.parent) && parent.parent.expression === parent && !q(parent.parent) ? parent.parent : undefined;
+    const inline = taking && elementOf(member.type) && ['map', 'filter', 'some', 'every', 'find', 'findIndex', 'forEach'].includes(parent.name.text)
+      && taking.arguments.length === 1 && (fn => (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) && !fn.asteriskToken
+        && fn.parameters.every(param => !param.initializer && !ts.isObjectBindingPattern(param.name) && !ts.isArrayBindingPattern(param.name)) && fn)(stripParens(taking.arguments[0]));
+    const consumer = inline ? [inline.body]
+      : taking && ['join', 'slice', 'subarray', 'indexOf', 'lastIndexOf', 'includes', 'at'].includes(parent.name.text) ? taking.arguments
       : ts.isElementAccessExpression(parent) && parent.expression === read && !(ts.isBinaryExpression(parent.parent)
         && ts.isAssignmentOperator(parent.parent.operatorToken.kind) && parent.parent.left === parent
         // (A logical assignment reads a dictionary entry before its value runs: src/dict-logical.mjs.)

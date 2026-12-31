@@ -83,3 +83,38 @@ export async function roundTrip(): Promise<string> {
   return out.join('|');
 }
 `, ['--compile-package', 'jszip']));
+
+test('files are removed, listed, filtered and put in folders as in Node.js', t => matchesNode(t, installed, `
+import JSZip from 'jszip';
+const date = new Date(Date.UTC(2020, 1, 3, 4, 5, 6));
+function names(files: JSZip.JSZipObject[]): string { return files.map(file => file.name).join('+'); }
+function find(zip: JSZip, name: string): JSZip.JSZipObject | null { return zip.file(name); }
+export async function main(): Promise<string> {
+  const zip = new JSZip();
+  zip.file('a.txt', 'one', { date });
+  zip.file('b/c.txt', 'two', { date });
+  zip.file('d.txt', 'three', { date });
+  zip.folder('sub')?.file('e.txt', 'four', { date });
+  zip.remove('d.txt');
+  zip.remove('missing');
+  const out: string[] = [];
+  zip.forEach((path: string, file: JSZip.JSZipObject) => { out.push(path + (file.dir ? '/' : '') + file.name); });
+  out.push(zip.filter((path, file) => !file.dir && path.endsWith('.txt')).map(file => file.name).join('+'));
+  zip.remove('b');
+  out.push(names([...zip.filter(() => true)]));
+  const file = find(zip, 'sub/e.txt');
+  if (file) out.push(await file.async('string'));
+  out.push(find(zip, 'b/c.txt') === null ? 'gone' : 'there');
+  const kept = new Map<string, JSZip.JSZipObject>();
+  for (const [name, entry] of Object.entries(zip.files)) if (!entry.dir) kept.set(name, entry);
+  out.push([...kept.keys()].join('+'));
+  out.push(zip.file(/^sub.*txt$/).map(file => file.name).join('+'));
+  const bytes = await zip.file('a.txt')?.async('uint8array');
+  const none = await zip.file('zz')?.async('uint8array');
+  out.push(String(bytes?.length) + String(none === undefined) + ((await zip.file('zz')?.async('string')) ?? 'missing'));
+  for (const entry of Object.values(zip.files)) entry.date = date;
+  const again = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+  out.push(Buffer.from(again).toString('hex'));
+  return out.join('|');
+}
+`, ['--compile-package', 'jszip']));

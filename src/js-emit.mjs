@@ -420,10 +420,10 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   function liveMember(key, member) {
     if (member?.fn && types.neverRuns(member.fn)) return false;
     if (conversions.has(member)) return true;
-    // A method only the program's names keep (a program function or record field of the same
-    // name) that no call passes anything has nothing to type its parameters with: nothing in
-    // the package calls it, and a program call would have given evidence.
-    if (names?.has(key) && !packageNames.has(key) && member?.fn && member.kind === 'method' && types.neverCalled(member.fn)) return false;
+    // A method only names keep (a function, a record field or an array method of the same name)
+    // that no call passes anything has nothing to type its parameters with: nothing in the
+    // package calls it, and a program call would have given evidence.
+    if (names?.has(key) && member?.fn && member.kind === 'method' && types.neverCalled(member.fn)) return false;
     if (!names || names.has(key)) return true;
     if (!member?.fn) return false;
     const copies = types.consumerCopies(member.fn)?.copies ?? types.methodCopies(member.fn);
@@ -1153,7 +1153,18 @@ ${text}}
         collectEdits(info.init, edits, classRef, typed);
         out.slice(info.init.getStart(source), info.init.end, edits);
         out.add(';\n');
-      } else emitClass(declaration.info, out, classRef, typed);
+      } else {
+        emitClass(declaration.info, out, classRef, typed);
+        // The types the program names through the class (`Zip.Entry`), as the classes they stand for.
+        const named = types.namespaceTypes(declaration.info).filter(([name]) => memberNames?.has(name));
+        if (named.length) {
+          // (Aliased outside it: inside, the name is the one declared there.)
+          const aliases = named.map(([name, info]) => [`TsrNamed_${declaration.info.name}_${name}`, classRef(info)]);
+          out.add(aliases.map(([alias, type]) => `type ${alias} = ${type};\n`).join('')
+            + `export declare namespace ${declaration.info.name} { ${named.map(([name], i) => `export type ${name} = ${aliases[i][0]};`).join(' ')} }\n`,
+          declaration.info.decl.getStart(source));
+        }
+      }
     }
 
     // Exports: `exports.name = local` and `exports.name = namespace.member`. Declarations are
@@ -1166,6 +1177,8 @@ ${text}}
         if (errors) continue;
         jsFail(value, 'exports must name a function, constructor function or constant of the package');
       }
+      // (A function no code that runs calls has no copy to export.)
+      if (declaration.kind === 'function' && copies.get(declaration.info.decl)?.length === 0) continue;
       if (declaration.info.module === module) {
         if (declaration.info.name !== exported.name) {
           body.add(`export { ${declaration.info.name} as ${exported.name} };\n`, exported.node.getStart(source));
@@ -1696,7 +1709,11 @@ ${text}}
     }
     for (const [key, member] of info.statics) {
       if (member.kind === 'method' || !liveMember(key)) continue;
-      const type = typed(types.staticProperty(info, key, classRef), member.node, `static ${info.name}.${key}`);
+      const inferred = types.staticProperty(info, key, classRef);
+      // (Kept for its name only, `contentTypes.defaults` of the program: a read of this one would
+      // not find it, and fail.)
+      if (inferred.error === 'no evidence' && names) continue;
+      const type = typed(inferred, member.node, `static ${info.name}.${key}`);
       emitInitializer(`  static ${member.readonly ? 'readonly ' : ''}${key}: ${type} = `, member);
     }
     function emitInitializer(head, member) {
@@ -1828,7 +1845,7 @@ ${text}}
     }
   }
   function helperName(method, copy) {
-    return copy ? method.name + (copy.tag === undefined ? 'AtArity' + copy.count : 'AtTag' + copy.index) : method.name;
+    return copy ? method.name + (copy.tag === undefined ? 'AtArity' + copy.count + (copy.object ?? '') : 'AtTag' + copy.index) : method.name;
   }
   function emitMethod(key, fn, out, classRef, typed, prefix) {
     forEachMethod(fn, copy => emitMethodBody(copy?.key ?? key, fn, out, classRef, typed, prefix));

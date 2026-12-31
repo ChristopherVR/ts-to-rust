@@ -200,10 +200,13 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
     for (const { node, decl, text } of argumentsAt?.selected ?? []) {
       if (!pkg.types || resolve(decl.getSourceFile().fileName) !== resolve(pkg.types)) continue;
       const source = node.getSourceFile();
+      // (Parentheses would end an optional chain that goes on after the call.)
+      const optional = ts.isOptionalChain(node);
+      if (optional && ts.isOptionalChain(node.parent) && node.parent.expression === node) continue;
       if (!edits.has(source)) edits.set(source, []);
       const start = node.getStart(source);
       edits.get(source).push({ start, end: start, text: (startsStatement(node) ? ';' : '') + '(' },
-        { start: node.end, end: node.end, text: ` as ${SELECTED} ${text})` });
+        { start: node.end, end: node.end, text: ` as ${SELECTED} ${text}${optional ? ' | undefined' : ''})` });
     }
     environment.push(...model.environment);
     const used = types.consumerMethods.size

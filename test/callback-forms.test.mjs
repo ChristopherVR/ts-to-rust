@@ -132,3 +132,27 @@ export function run(): string {
   return out.join();
 }`,
 }));
+
+test('callbacks of map, filter and forEach over the list another call has just made', t => sameAsNode(t, {
+  fresh: `class Entry { constructor(public name: string) {} }
+class Zip {
+  files: Entry[] = []; log: Entry[][] = [];
+  add(n: string): this { this.files.push(new Entry(n)); return this; }
+  filter(test: (e: Entry) => boolean): Entry[] { const out: Entry[] = []; for (const f of this.files) if (test(f)) out.push(f); this.log.push(out); return out; }
+}
+class List { items: Entry[]; constructor(items: Entry[]) { this.items = items; } }
+function pick(zip: Zip, n: string): List { const l = new List(zip.filter(e => e.name >= n)); l.items.push(new Entry('z')); return l; }
+export function run(): string {
+  const zip = new Zip().add('a').add('b').add('c');
+  const out: string[] = [];
+  out.push(zip.filter(e => e.name !== 'b').map(e => e.name).join('+'));
+  out.push(pick(zip, 'b').items.map(e => e.name + '!').join('+'));
+  out.push(String(pick(zip, 'c').items.filter(function (e) { return e.name !== 'z'; }).length + pick(zip, 'a').items.findIndex(e => e.name === 'c')));
+  const seen = pick(zip, 'a');
+  const names = seen.items.map(e => { if (e.name === 'a') zip.add('d'); return e.name; });
+  out.push(names.join('+') + zip.files.length);
+  let total = 0;
+  pick(zip, 'b').items.forEach(e => { total += e.name.length; });
+  return out.join('|') + total + zip.log.length;
+}`,
+}));

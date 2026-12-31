@@ -1082,6 +1082,10 @@ impl<'m> Emitter<'m> {
         ) || matches!(value, Expr::Variable { name } if scope.get(name).is_some());
         let value = if simple {
             rendered
+        } else if place.ty == Scalar::unit() {
+            // (A field only ever `null` or `undefined`: there is nothing to store.)
+            place.prelude.push(format!("{rendered};"));
+            return Ok(format!("{{ {} }}", place.prelude.join(" ")));
         } else {
             let temp = self.fresh_local_name("__tsr_value", scope);
             place.prelude.push(format!("let {temp} = {rendered};"));
