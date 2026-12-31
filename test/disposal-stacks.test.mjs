@@ -375,7 +375,12 @@ test('resource and symbol entry forms outside the exact subset fail at conversio
   await rejects(t, [
     ['a module-level resource used by a function', 'using r = { [Symbol.dispose]() {} };\nexport function f(): number { return r ? 1 : 0; }',
       /a module-level using resource is disposed when the modules load at compile time/],
-    ['a stack callback held in a parameter', 'export function f(g: () => void): number { const s = new DisposableStack(); s.defer(g); s.dispose(); return 1; }',
-      /stored as a function value/],
   ], DISPOSABLE);
 });
+
+test('disposable stacks call functions held in parameters', t => compareStrings(t, `${DISPOSABLE}
+function held(g: () => void, log: string[]): number { const s = new DisposableStack(); s.defer(g); s.defer(() => { log.push('own'); }); log.push('body'); s.dispose(); s.dispose(); return log.length; }
+function thrown(g: () => void, log: string[]): string { try { using s = new DisposableStack(); s.defer(g); s.defer(() => { log.push('last'); }); throw new Error('body'); } catch (e) { return e instanceof Error ? e.name + ':' + e.message : '?'; } }
+export function run(): string { const log: string[] = []; let n = 0; const count = () => { n++; log.push('g' + n); };
+  const a = held(count, log); const b = held(count, log); const c = thrown(count, log); const d = thrown(() => { throw new RangeError('g'); }, log); return [a, b, c, d, n, log.join()].join('|'); }
+`, ['run']));

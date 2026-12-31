@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const SOURCE = `
 function pick(n: number): string {
@@ -32,8 +32,9 @@ test('let declarations without an initializer match JavaScript', async t => {
   await compareStrings(t, SOURCE, ['late']);
 });
 
-test('let declarations without an initializer fail closed on unsupported types', async t => {
-  await rejects(t, [
-    ['function', 'export function f(): number { let g: () => number; g = () => 1; return g(); }', /without an initializer/u],
-  ]);
-});
+test('a local holds functions assigned after its declaration', t => compareStrings(t, `
+function pick(kind: number): string { let g: (x: number) => number; const seen: number[] = [];
+  if (kind > 1) g = x => { seen.push(x); return x * kind; }; else g = x => x + 1; const first = g(3); const old = g; g = x => old(x) + 100; return first + ',' + g(4) + ',' + seen.join('/'); }
+function loop(): string { const all: (() => number)[] = []; for (let i = 0; i < 3; i++) { let h: () => number; h = () => i; if (i === 1) h = () => -1; all.push(h); } return all.map(f => f()).join(); }
+export function run(): string { let g: () => number; g = () => 1; return [g(), pick(1), pick(2), loop()].join('|'); }
+`, ['run']));

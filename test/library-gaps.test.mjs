@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 // Smaller library methods: Object.is, read-only callbacks over typed arrays, `fill` of a new
 // typed array, locale case mapping, `Array.prototype.at` and string-pattern `replace`.
@@ -121,8 +121,10 @@ test('library gaps match JavaScript', async t => {
   await compareStrings(t, SOURCE, ['writes', 'locations', 'ranges', 'borrowed', 'identity', 'same', 'typed', 'filled', 'locale', 'at', 'replaced']);
 });
 
-test('library gaps that cannot be exact fail closed', async t => {
-  await rejects(t, [
-    ['a typed callback using its array', 'export function f(b: Uint8Array): boolean { return b.every((x, i) => b[i] === x); }', /cannot use the array it iterates/u],
-  ]);
-});
+test('callbacks of typed arrays read and change the array they iterate', t => compareStrings(t, `
+function same(b: Uint8Array): boolean { return b.every((x, i) => b[i] === x); }
+function change(b: Uint8Array): string { const seen: number[] = []; const all = b.every((x, i) => { seen.push(x); if (i + 1 < b.length) b[i + 1] = x + 250; return x !== 7; }); return all + ':' + seen.join() + ':' + b.join(); }
+function mapped(b: Int16Array): string { const m = b.map((x, i) => { b[b.length - 1 - i] = 9; return x * 2 + b[0]!; }); return m.join() + ';' + b.join(); }
+function folded(b: Float64Array): number { return b.reduce((s, x, i) => { b[i] = 0; return s + x + b[0]!; }, 0.5); }
+export function run(): string { const b = new Uint8Array([3, 1, 2]); const f = new Float64Array([1.5, 2, 3]); return [same(b), same(new Uint8Array()), change(b), mapped(new Int16Array([1, 2, 3, 4])), folded(f), f.join(), b.some((x, i) => b[i]! > x), b.findIndex((x, i) => { b[2] = 77; return x === 77; })].join('|'); }
+`, ['run']));
