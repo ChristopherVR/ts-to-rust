@@ -381,6 +381,7 @@ const referencesOf = new WeakMap();
 export function discoverModules(source, program, project, allowPackages, fail, compilePackages = [], units, interop, isHostModule) {
   const checker = units ? units.checker : program.getTypeChecker();
   const { paths } = program.getCompilerOptions();
+  const aliased = name => Object.keys(paths ?? {}).some(pattern => matchesAlias(name, pattern));
   const packages = allowlistedPackages(program, project, allowPackages);
   const numbers = new Map();
   const pending = new Set();
@@ -439,7 +440,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     const json = target && jsonOrigin(target.fileName);
     if (json) {
       // A JSON module (src/json-modules.mjs): a file of the project.
-      if (!relative && !Object.keys(paths ?? {}).some(pattern => matchesAlias(name, pattern))) {
+      if (!relative && !aliased(name)) {
         reject('a JSON module is imported by a relative path or a tsconfig paths alias');
       }
       if (json.split(/[\\/]/u).includes('node_modules') || rootPath && !insideDirectory(rootPath, realpathSync(json))) {
@@ -454,8 +455,8 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     } else if (name.startsWith('#')) {
       packages.projectImport(specifier, target, reject);
     } else if (!(relative && packages.contains(specifier, target, reject))
-        && !packages.claim(specifier, target, reject)) {
-      if (!relative && !Object.keys(paths ?? {}).some(pattern => matchesAlias(name, pattern))) {
+        && !packages.claim(specifier, target, reject, aliased(name))) {
+      if (!relative && !aliased(name)) {
         reject('bare dependency requires an explicit tsconfig paths alias, --allow-package or --compile-package');
       }
       if (!target || target.isDeclarationFile || !/\.(?:ts|mts|cts)$/u.test(target.fileName)

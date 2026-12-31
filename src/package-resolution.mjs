@@ -232,13 +232,14 @@ export function allowlistedPackages(program, project, allowPackages) {
     }
   }
 
-  function claim(specifier, target, fail) {
+  // `aliased`: a tsconfig `paths` alias of the project names the specifier.
+  function claim(specifier, target, fail, aliased = false) {
     const spec = splitPackage(specifier.text);
     if (!spec || isBuiltin(specifier.text)) return undefined;
-    return claimExport(spec, currentScope(specifier.getSourceFile(), fail), specifier, target, fail);
+    return claimExport(spec, currentScope(specifier.getSourceFile(), fail), specifier, target, fail, aliased);
   }
 
-  function claimExport(spec, scope, specifier, target, fail) {
+  function claimExport(spec, scope, specifier, target, fail, aliased = false) {
     const self = scope && spec.name === scope.data.name && scope.data.exports != null;
     if (!self && !allowed.has(spec.name)) return undefined;
     const source = specifier.getSourceFile();
@@ -251,7 +252,11 @@ export function allowlistedPackages(program, project, allowPackages) {
     const { folder, data } = scope;
     checkFormat(data, commonjs, fail);
     if (data.name !== spec.name) fail('package metadata name does not match the allowlist: ' + spec.name);
-    proveExactTarget(folder, selectExport(data.exports, spec.key, conditions, fail), target, commonjs, fail);
+    const runtime = selectExport(data.exports, spec.key, conditions, fail);
+    // The project's own name, exported as the JavaScript its build makes (`./dist/x.mjs`), while an
+    // alias gives the source it is made from: the alias, as for any other name.
+    if (self && aliased && typeof runtime === 'string' && /^\.\/[^\\]+\.(?:js|mjs|cjs)$/u.test(runtime)) return undefined;
+    proveExactTarget(folder, runtime, target, commonjs, fail);
     // Local project files stay local. Installed packages retain their boundary.
     const packageScope = self ? packageFiles.get(source) : folder;
     if (packageScope) packageFiles.set(target, packageScope);

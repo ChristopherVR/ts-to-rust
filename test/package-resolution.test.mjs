@@ -405,3 +405,24 @@ test('rejects wildcard targets when TypeScript and the runtime select different 
   write(pkg + 'src/rates.ts', 'export const rate = 19;');
   assert.throws(run, /checker and runtime package targets differ/);
 });
+
+test('a paths alias gives the source of a self-import whose export is built JavaScript', t => {
+  const { write } = fixture(t);
+  const rates = target => write('package.json', { name: '@fixtures/app', type: 'module', exports: { './rates': target } });
+  write('src/rates.ts', 'export const rate = 6;');
+  write('dist/rates.mjs', 'export const rate = 6;');
+  write('other.ts', 'export const rate = 7;');
+  const project = paths => write('tsconfig.json', {
+    compilerOptions: { module: 'Preserve', moduleResolution: 'Bundler', paths }, include: ['entry.ts'],
+  });
+  const input = write('entry.ts', "import { rate } from '@fixtures/app/rates'; export function twice(): number { return rate * 2; }");
+  const run = paths => analyzeFile(input, project(paths), {});
+  const alias = { '@fixtures/app/rates': ['./src/rates.ts'] };
+  rates('./dist/rates.mjs');
+  assert.equal(run(alias).items.length > 0, true);
+  // An export of TypeScript source is what runs: an alias of another file disagrees with it.
+  rates('./other.ts');
+  assert.throws(() => run(alias), /checker and runtime package targets differ/);
+  rates('./dist/rates.mjs');
+  assert.throws(() => run({}));
+});
