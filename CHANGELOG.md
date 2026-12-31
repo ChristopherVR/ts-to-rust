@@ -40,6 +40,13 @@ release workflow uses it as the GitHub release notes.
 - Fixed a stack overflow in programs that make many large tables while their modules load.
 - Lookup tables filled by loops while modules load are computed at compile time in programs whose typed
   arrays share buffers too, instead of in `init()`, which brought in the event loop.
+- Programs that type xmldom's trees with lib.dom may also return its nodes, use names as keys, build
+  values from them in callbacks and functions with inferred types, and walk `node?.attributes ?? []`.
+- Modules of a large project that only give a program types are kept as their declarations once
+  checked. A file whose `import type` brought in 1,600 modules used to run out of memory.
+- Object rest (`const { a, ...rest } = item`) of an object whose fields change may hold functions and
+  objects that do not change.
+- The message for a module exporting only generic code names it and says how it is compiled.
 - Fixed a compiler crash on a module passed where another module's type is expected.
 - Fixed programs with `ArrayBuffer` views not compiling for wasm32.
 - Synchronous exports that take callbacks no longer run the event loop when only the program's exported

@@ -186,3 +186,37 @@ export function roots(): string {
 }
 `, FLAGS);
 });
+
+test('returned nodes, keys and values made in callbacks keep what the DOM types promise', async t => {
+  await matchesNode(t, XMLDOM, `${PARSE}
+const KINDS: Record<string, string> = { a: 'first', b: 'second' };
+interface Named { name: string; node: Element }
+function root(text: string): Element { return parse(text).documentElement; }
+const elements = (parent: Element): Element[] => Array.from(parent.childNodes).filter(node => node.nodeType === 1) as unknown as Element[];
+function append(parent: Element, name: string): Element {
+  const node = parent.ownerDocument.createElement(name);
+  return parent.appendChild(node);
+}
+const named = (parent: Element) => elements(parent).map(node => ({ name: node.localName, node }));
+const attributes = (node: Element): { prefix: string; uri: string }[] => Array.from(node.attributes)
+  .filter(item => item.prefix === 'xmlns').map(item => ({ prefix: item.localName, uri: item.value }));
+const reader = (node: Element): ((name: string) => string | undefined) => name => {
+  for (const attribute of Array.from(node.attributes)) if (attribute.localName === name) return attribute.value;
+  return undefined;
+};
+function show(items: readonly Named[]): string { return items.map(item => item.name + item.node.childNodes.length).join(); }
+
+export function results(): string {
+  const top = root('<r xmlns:k="urn:k" k:id="7"><a><x/></a><b/><c/></r>');
+  const added = append(top, 'd');
+  const counts: Record<string, number> = {};
+  for (const node of elements(top)) counts[node.nodeName] = (counts[node.nodeName] ?? 0) + 1;
+  const set = new Set(elements(top).flatMap(node => Array.from(node.childNodes).map(child => child.nodeName)));
+  const missing = top.getElementsByTagName('zz')[0];
+  const read = reader(top);
+  return [added.tagName, show(named(top)), elements(top).map(node => KINDS[node.localName] ?? 'other').join(), JSON.stringify(attributes(top)),
+    read('id') ?? 'none', read('no') ?? 'none', JSON.stringify(counts), [...set].join(),
+    Array.from(missing?.attributes ?? []).length, Array.from(top?.attributes ?? []).map(item => item.name).join(),
+    [...(missing?.childNodes ?? [])].length, [...(top?.childNodes ?? [])].length].join('|');
+}`, FLAGS);
+});

@@ -91,16 +91,27 @@ function domList(checker, type) {
 function listEdits(checker, file, used) {
   const edits = [];
   const helpers = new Map();
-  const listOf = node => domList(checker, checker.getTypeAtLocation(node));
-  const helper = ({ list, element }, mapped) => {
+  const listOf = node => domList(checker, checker.getNonNullableType(checker.getTypeAtLocation(node)));
+  const strictList = node => domList(checker, checker.getTypeAtLocation(node));
+  // `element?.childNodes ?? []`: the list, or no nodes.
+  const optionalList = node => {
+    let value = node;
+    while (ts.isParenthesizedExpression(value)) value = value.expression;
+    if (!ts.isBinaryExpression(value) || value.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken
+        || !ts.isArrayLiteralExpression(value.right) || value.right.elements.length) return undefined;
+    const list = listOf(value.left);
+    return list && { list, value };
+  };
+  const helper = ({ list, element }, mapped, optional) => {
     used.add(list);
     used.add(element);
-    const name = `${PREFIX}${mapped ? 'map' : 'items'}_${list}_${element}`;
+    const name = `${PREFIX}${optional ? 'optional_' : ''}${mapped ? 'map' : 'items'}_${list}_${element}`;
     const [from, to] = [PREFIX + list, PREFIX + element];
+    const none = optional ? ' if (list === null || list === undefined) return [];' : '';
     helpers.set(name, mapped
-      ? `function ${name}<R>(list: ${from} | null | undefined, make: (node: ${to}, index: number) => R): R[] {`
+      ? `function ${name}<R>(list: ${from} | null | undefined, make: (node: ${to}, index: number) => R): R[] {${none}`
         + ` const made: R[] = []; for (let i = 0; i < list!.length; i++) made.push(make(list![i]! as ${to}, i)); return made; }`
-      : `function ${name}(list: ${from} | null | undefined): ${to}[] {`
+      : `function ${name}(list: ${from} | null | undefined): ${to}[] {${none}`
         + ` const items: ${to}[] = []; for (let i = 0; i < list!.length; i++) items.push(list![i]! as ${to}); return items; }`);
     return name;
   };
@@ -111,16 +122,20 @@ function listEdits(checker, file, used) {
   let loops = 0;
   (function visit(node) {
     if (ts.isSpreadElement(node)) {
-      const list = listOf(node.expression);
-      if (list) around(node.expression, helper(list) + '(', ')');
+      const optional = optionalList(node.expression);
+      const list = optional?.list ?? strictList(node.expression);
+      if (list) around(node.expression, helper(list, false, Boolean(optional)) + '(', ')');
+      if (optional) edits.push({ start: optional.value.left.end, end: optional.value.end, text: '' });
     } else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'from'
         && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'Array'
         && checker.getSymbolAtLocation(node.expression.expression)?.declarations?.every(declaration => declaration.getSourceFile().isDeclarationFile)
         && (node.arguments.length === 1 || node.arguments.length === 2) && !node.arguments.some(ts.isSpreadElement)) {
-      const list = listOf(node.arguments[0]);
-      if (list) edits.push({ start: node.expression.getStart(file), end: node.expression.end, text: helper(list, node.arguments.length === 2) });
+      const optional = optionalList(node.arguments[0]);
+      const list = optional?.list ?? strictList(node.arguments[0]);
+      if (list) edits.push({ start: node.expression.getStart(file), end: node.expression.end, text: helper(list, node.arguments.length === 2, Boolean(optional)) });
+      if (optional) edits.push({ start: optional.value.left.end, end: optional.value.end, text: '' });
     } else if (ts.isForOfStatement(node) && !node.awaitModifier && ts.isVariableDeclarationList(node.initializer)) {
-      const list = listOf(node.expression);
+      const list = strictList(node.expression);
       if (list) {
         used.add(list.element);
         const [held, at] = [`${PREFIX}list${++loops}`, `${PREFIX}at${loops}`];
@@ -186,13 +201,16 @@ export function importEdit(names, imported = new Set()) {
 // Diagnostics where a value may be missing, or is not of the class or type needed.
 const RECEIVER = new Set([18047, 18048, 18049, 2531, 2532, 2533]);
 const MEMBER = new Set([2339, 2551, 2550]);
-const VALUE = new Set([2345, 2322, 2769, 2740, 2739, 2741]);
+const VALUE = new Set([2345, 2322, 2769, 2740, 2739, 2741, 2412, 2375, 2379, 2538, 7053]);
 
 // The innermost node whose text is exactly start..end (the outermost of nodes sharing it).
 function nodeAt(file, start, end) {
   let node = ts.getTokenAtPosition(file, start);
   while (node.parent && !ts.isSourceFile(node.parent) && node.parent.getStart(file) >= start && node.parent.end <= end) node = node.parent;
-  return node.getStart(file) === start && node.end === end ? node : undefined;
+  if (node.getStart(file) === start && node.end === end) return node;
+  // (An arrow function with a block body is reported up to the end of its first line.)
+  for (let made = node; made && made.getStart(file) === start; made = made.parent) if (ts.isArrowFunction(made)) return made;
+  return undefined;
 }
 
 // The expressions whose value a diagnostic at `node` finds unfit.
@@ -217,39 +235,93 @@ function subjects(node, code) {
   }
   if (ts.isShorthandPropertyAssignment(node)) return [node.name];
   if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && parent.left === node) return [parent.right];
-  if (ts.isReturnStatement(node)) return node.expression ? [node.expression] : [];
+  // (TypeScript reports a returned value at the `return` keyword.)
+  const returned = ts.isReturnStatement(node) ? node : node.kind === ts.SyntaxKind.ReturnKeyword ? parent : undefined;
+  if (returned) return returned.expression ? [returned.expression] : [];
+  // `table[node.localName]`: the key.
+  if (code === 7053 && ts.isElementAccessExpression(node)) return [node.argumentExpression];
   return ts.isExpression(node) ? [node] : [];
 }
 
-// The parts of an expression its value can be, and the elements of an array it makes (also in a
-// constant's initializer: `const pair = [a.value, b.value] as const`).
-function results(node) {
-  if (ts.isParenthesizedExpression(node)) return results(node.expression);
-  if (ts.isAsExpression(node) && ts.isConstTypeReference(node.type)) return results(node.expression);
-  if (ts.isArrayLiteralExpression(node)) return node.elements.flatMap(element => ts.isSpreadElement(element) ? [] : results(element));
+// The parts of an expression its value can be, and what an array, an object, a collection or a
+// function it makes holds or returns, where the program leaves the type to be inferred (also
+// through a constant's initializer and a function's results: `const pair = [a.value, b.value]`).
+// `inferred` collects those whose own type gave the type of the place they are in.
+function results(node, checker, inferred, seen = new Set()) {
+  if (seen.has(node)) return [];
+  seen.add(node);
+  const inner = part => results(part, checker, inferred, seen);
+  const infers = part => {
+    const found = inner(part);
+    for (const value of found) inferred.add(value);
+    return found;
+  };
+  if (ts.isParenthesizedExpression(node)) return inner(node.expression);
+  if (ts.isAsExpression(node) && ts.isConstTypeReference(node.type)) return inner(node.expression);
+  if (ts.isArrayLiteralExpression(node)) return node.elements.flatMap(element => inner(ts.isSpreadElement(element) ? element.expression : element));
+  if (ts.isObjectLiteralExpression(node)) {
+    return node.properties.flatMap(property => ts.isPropertyAssignment(property) ? inner(property.initializer)
+      : ts.isShorthandPropertyAssignment(property) ? [property.name] : ts.isSpreadAssignment(property) ? inner(property.expression) : []);
+  }
+  if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return node.type ? [] : returns(node).flatMap(inner);
   if (ts.isIdentifier(node)) {
-    const made = constantArray(node);
-    if (made) return results(made);
+    const made = inferredConstant(node, checker);
+    return made ? [node, ...infers(made)] : [node];
   }
-  if (ts.isConditionalExpression(node)) return [...results(node.whenTrue), ...results(node.whenFalse)];
+  if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && ['Set', 'Map'].includes(node.expression.text)
+      && !node.typeArguments && node.arguments?.length === 1) return infers(node.arguments[0]);
+  if (ts.isCallExpression(node)) return [node, ...(node.typeArguments ? [] : made(node, checker).flatMap(infers))];
+  if (ts.isConditionalExpression(node)) return [...inner(node.whenTrue), ...inner(node.whenFalse)];
   if (ts.isBinaryExpression(node) && [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(node.operatorToken.kind)) {
-    return [...results(node.right), ...results(node.left)];
+    return [...inner(node.right), ...inner(node.left)];
   }
-  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return results(node.right);
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return inner(node.right);
   return [node];
 }
 
-// The array literal a constant named here is initialized with, declared in an enclosing block.
-function constantArray(name) {
-  for (let scope = name.parent; scope; scope = scope.parent) {
-    const declaration = scope.locals?.get(name.escapedText)?.valueDeclaration;
-    if (!declaration) continue;
-    if (!ts.isVariableDeclaration(declaration) || !(declaration.parent.flags & ts.NodeFlags.Const) || !declaration.initializer) return undefined;
-    let made = declaration.initializer;
-    while (ts.isParenthesizedExpression(made) || ts.isAsExpression(made) && ts.isConstTypeReference(made.type)) made = made.expression;
-    return ts.isArrayLiteralExpression(made) ? made : undefined;
+const isLibrary = symbol => Boolean(symbol?.declarations?.length)
+  && symbol.declarations.every(declaration => declaration.getSourceFile().isDeclarationFile);
+
+// What the result of a call is made of: the values an array method's callback gives or its array
+// holds, or those a function of the program without a written result type returns.
+function made(call, checker) {
+  const { expression } = call;
+  if (ts.isPropertyAccessExpression(expression)) {
+    const name = expression.name.text;
+    const [first, second] = call.arguments;
+    if (name === 'map' || name === 'flatMap' || name === 'from' || ['filter', 'slice', 'toSorted', 'toReversed', 'sort', 'reverse', 'concat', 'at', 'find'].includes(name)) {
+      if (isLibrary(checker.getSymbolAtLocation(expression.name))) {
+        if (name === 'map' || name === 'flatMap') return first ? [first] : [];
+        if (name === 'from') return second ? [second] : first ? [first] : [];
+        return name === 'concat' ? [expression.expression, ...call.arguments] : [expression.expression];
+      }
+    }
   }
-  return undefined;
+  const declaration = checker.getResolvedSignature(call)?.declaration;
+  return declaration && !declaration.type && !declaration.getSourceFile().isDeclarationFile && declaration.body && !declaration.asteriskToken
+    && !(ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Async)
+    && (ts.isFunctionDeclaration(declaration) || ts.isArrowFunction(declaration) || ts.isFunctionExpression(declaration) || ts.isMethodDeclaration(declaration))
+    ? returns(declaration) : [];
+}
+
+// The expressions a function returns.
+function returns(made) {
+  if (!ts.isBlock(made.body)) return [made.body];
+  const found = [];
+  (function visit(node) {
+    if (ts.isReturnStatement(node) && node.expression) found.push(node.expression);
+    if (!ts.isFunctionLike(node)) ts.forEachChild(node, visit);
+  })(made.body);
+  return found;
+}
+
+// The initializer of the constant a name reads, where its type is inferred.
+function inferredConstant(name, checker) {
+  let symbol = ts.isShorthandPropertyAssignment(name.parent) ? checker.getShorthandAssignmentValueSymbol(name.parent) : checker.getSymbolAtLocation(name);
+  if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  const declaration = symbol?.valueDeclaration;
+  return declaration && ts.isVariableDeclaration(declaration) && !declaration.type && ts.isVariableDeclarationList(declaration.parent)
+    && declaration.parent.flags & ts.NodeFlags.Const && !declaration.getSourceFile().isDeclarationFile ? declaration.initializer : undefined;
 }
 
 const members = type => type.isUnion() ? type.types : [type];
@@ -288,13 +360,15 @@ export function domAssertions(diagnostics, { original, checker, rewrittenFile, m
   });
   for (const { file, node: cast, code, start, length } of [...diagnostics, ...erased]) {
     if (!file || !cast && !(RECEIVER.has(code) || MEMBER.has(code) || VALUE.has(code))) continue;
-    const rewritten = rewrittenFile(file);
-    if (!rewritten) continue;
-    const { source } = rewritten;
+    if (!rewrittenFile(file)) continue;
     const node = cast ?? nodeAt(file, start, start + length);
     if (!node) continue;
     // The program's own node a rewritten one came from; an assertion made earlier is looked through.
     const own = part => {
+      const file = part.getSourceFile();
+      const rewritten = rewrittenFile(file);
+      if (!rewritten) return undefined;
+      const { source } = rewritten;
       const from = mapPosition(rewritten, part.getStart(file));
       const end = mapPosition(rewritten, part.end - 1) + 1;
       let found = nodeAt(source, from, end);
@@ -304,10 +378,12 @@ export function domAssertions(diagnostics, { original, checker, rewrittenFile, m
         || ts.isCallExpression(part) && part.arguments.length === 1 && part.expression.getText(file).startsWith(PREFIX + 'defined_')
         ? own(ts.isCallExpression(part) ? part.arguments[0] : part.expression) : undefined;
     };
-    for (const part of (cast ? [cast] : subjects(node, code)).flatMap(results)) {
+    const inferred = new Set();
+    for (const part of cast ? [cast] : subjects(node, code).flatMap(subject => results(subject, checker, inferred))) {
       const pair = own(part);
       if (!pair) continue;
       const [mine, theirs] = pair;
+      const source = mine.getSourceFile();
       const promised = typeAt(original, mine);
       const given = typeAt(checker, theirs);
       if (promised.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) continue;
@@ -315,7 +391,7 @@ export function domAssertions(diagnostics, { original, checker, rewrittenFile, m
       if (cast && !classes.length) continue;
       // What the place the value goes to takes stays (`const root: Element | null = document.documentElement`):
       // the program tests for it there.
-      const place = cast ? undefined : checker.getContextualType(theirs);
+      const place = cast || inferred.has(part) ? undefined : checker.getContextualType(theirs);
       const expects = flag => allows(promised, flag) || Boolean(place && allows(place, flag));
       const present = members(given).filter(item => !(item.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
       if (classes.length === 1 && present.length === 1 && present[0].symbol?.escapedName.toString() !== classes[0]

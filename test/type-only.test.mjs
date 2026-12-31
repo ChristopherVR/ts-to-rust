@@ -21,6 +21,8 @@ test('a module with run-time code still needs a supported export', async t => {
   await rejects(t, [
     ['an unexported function', 'export interface A { n: number }\nfunction f(): number { return 1; }\n',
       /at least one supported export/u],
+    ['only generic exports', 'export function same<T>(value: T): T { return value; }\nexport class Box<T> { constructor(readonly value: T) {} }\n',
+      /at least one supported export.*\(same, Box: generic code is compiled for the types a program uses it with/u],
     ['no exports', 'interface A { n: number }\n', /at least one supported export/u],
     ['an enum', 'export interface A { n: number }\nexport const enum E { X }\n', /EnumDeclaration|at least one supported export/u],
   ]);

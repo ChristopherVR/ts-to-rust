@@ -60,6 +60,7 @@ import { rewriteIntlOptions } from './intl-options-inline.mjs';
 import { rewriteConsoleAliases } from './console-aliases.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
 import { rewriteLiteralClasses } from './literal-classes.mjs';
+import { typeOnlySurfaces } from './type-only-modules.mjs';
 import { fieldRead, inspectedProperty, isLiteralClass, literalProperties } from './literal-properties.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
 import { createArrayConcat } from './array-concat.mjs';
@@ -545,7 +546,8 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   const outsideRoot = diagnostic => diagnostic.code === 6059
     && generated.some(path => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n').includes(`File '${path}' is not under 'rootDir'`));
   const errorsOf = checked => preEmitDiagnostics(checked)
-    .filter(d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d));
+    // (A declaration file could not name a compiled package's class as the program's own types do.)
+    .filter(d => d.category === ts.DiagnosticCategory.Error && !outsideRoot(d) && !(dom && d.code === 2742));
   let diagnostics = errorsOf(program);
   // `new Promise(resolve => rl.on('close', resolve))` (src/listener-promises.mjs).
   const settled = diagnostics.length && !dom && voidListenerPromises(program, host, errorsOf);
@@ -581,6 +583,14 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     const note = diagnostic => dom && diagnostic.file && lowered.consumers.has(resolve(diagnostic.file.fileName))
       ? ` (lib.dom's node types name the ${XMLDOM} classes compiled from source, whose members the program must use as they are typed)` : '';
     throw new Error(diagnostics.map(diagnostic => formatDiagnostic(diagnostic) + note(diagnostic)).join('\n'));
+  }
+  // Modules that only give the program types are kept as their declarations.
+  if (!units) {
+    const surfaces = typeOnlySurfaces(program, host, source, errorsOf);
+    if (surfaces.program !== program) {
+      ({ program, host } = surfaces);
+      source = program.getSourceFile(input);
+    }
   }
   if (isolatedExports) {
     ({ program, host } = isolateExports(program, source, host, fail));
@@ -887,6 +897,19 @@ function typeOnlyModule(source, checker) {
   const exports = symbol ? checker.getExportsOfModule(symbol) : [];
   const value = item => (item.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(item) : item).flags & ts.SymbolFlags.Value;
   return exports.length > 0 && !exports.some(value);
+}
+
+// The names of a module's exported values when each is a generic function or class.
+function genericExports(source, checker) {
+  const symbol = checker.getSymbolAtLocation(source);
+  const values = (symbol ? checker.getExportsOfModule(symbol) : [])
+    .map(item => ({ name: item.name, symbol: item.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(item) : item }))
+    .filter(item => item.symbol.flags & ts.SymbolFlags.Value);
+  const generic = ({ symbol: { valueDeclaration: node } }) => {
+    const made = node && ts.isVariableDeclaration(node) ? node.initializer : node;
+    return Boolean(made && (ts.isFunctionLike(made) || ts.isClassLike(made)) && made.typeParameters?.length);
+  };
+  return values.length && values.every(generic) ? values.map(item => item.name) : undefined;
 }
 
 // A collection value that two references may hold at once, where a change through one must be
@@ -24107,21 +24130,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!restFields || tupleOf(restType)) fail(item, 'object rest needs a record type: ' + typeName(checker.getTypeAtLocation(item.name)));
         orderFacts(recordOf(restType)).includes.add(recordOf(expr.type));
         // Of an object whose fields change, the rest is a new object holding the fields' values
-        // now; exact while those values are numbers, strings, booleans or bigints (JavaScript
-        // would share an array, object or function field with it).
-        const plain = type => ['f64', 'text', 'bool', 'bigint'].includes(definedOf(type) ?? nullishOf(type) ?? type);
+        // now, as a spread of it does. A handle (an object, or a shared collection) is shared by
+        // the copy, and a record that is no handle never changes and is not compared.
         if (table) for (const field of restFields) shareSymbolCollection(field.type, item);
-        // A handle (an object, or a shared collection) is shared by the copy, as JavaScript does.
-        const handle = type => { const held = definedOf(type) ?? type; return Boolean(sharedCollectionOf(held) || sharedRecordOf(held) || objectOf(held)); };
         if (sharedRecordOf(expr.type) || sharedRecordOf(restType)) {
           for (const field of restFields) {
-            const held = definedOf(field.type) ?? field.type;
+            const held = definedOf(field.type) ?? nullishOf(field.type) ?? field.type;
             if (field.name !== table?.key && isCollection(held)) failShared(item, shareableKind(held), 'object rest of an object whose fields change shares its collections');
           }
-        }
-        if ((sharedRecordOf(expr.type) || sharedRecordOf(restType)) && !restFields.every(field =>
-          field.name === table?.key || plain(field.type) || handle(field.type))) {
-          fail(item, 'object rest of an object whose fields change is unsupported where a rest field holds an array, object or function (JavaScript shares it)');
         }
         noteFlow(expr.type, restType, item, pattern.elements.filter(other => other !== item)
           .map(other => { const key = other.propertyName ?? other.name; return ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : undefined; }));
@@ -35736,7 +35752,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   checkEarlyUses();
   // A module that only declares and exports types has no run-time part: TypeScript erases it,
   // so it compiles to an empty Rust module. Any other module must export something supported.
-  if (!exposed.size && !load && !typeOnlyModule(source, checker)) fail(source, 'input must contain at least one supported export; refusing empty output');
+  if (!exposed.size && !load && !typeOnlyModule(source, checker)) {
+    const generic = genericExports(source, checker);
+    fail(source, 'input must contain at least one supported export; refusing empty output'
+      + (generic ? ` (${generic.join(', ')}: generic code is compiled for the types a program uses it with; convert a module that uses it)` : ''));
+  }
   for (let changed = true; changed;) {
     changed = false;
     for (const { declaration, index, forward } of escapingChecks) {

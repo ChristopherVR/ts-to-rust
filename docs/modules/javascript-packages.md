@@ -608,7 +608,9 @@ and `WeakMap` keys, `nodeType` tests and casts back to the type a value already 
   lib.dom promises one of `null` and `undefined` but not the other (`namespaceURI` is
   `string | null`), a check of the value stands there instead. A value lib.dom types as a
   subclass of what xmldom's own field holds (a document's `documentElement` is an `Element`) is
-  cast to it.
+  cast to it. This follows values through returns, object and array literals, callbacks
+  (`nodes.map(node => ({ name: node.localName }))`), constants and functions whose types are
+  inferred, in other modules too, and names used as keys (`counts[node.nodeName]`).
 - **Casts through `unknown`.** `node.ownerDocument as unknown as Node` keeps the value, so it gets the
   same assertions and must hold a `Node`.
 - **Type-only programs.** A module that only names the types (`(root: Element) => string`) compiles too:
@@ -616,7 +618,8 @@ and `WeakMap` keys, `nodeType` tests and casts back to the type a value already 
 - **Lists.** `Array.from(list)`, `Array.from(list, fn)`, `[...list]` and
   `for (const node of list)` over a `NodeList`, an `HTMLCollection` or a `NamedNodeMap` walk its
   indexes, reading the length again at each step, as xmldom's iterators do, so a live list changed in
-  the loop gives the nodes Node.js gives.
+  the loop gives the nodes Node.js gives. `Array.from(node?.attributes ?? [])` and
+  `[...(node?.childNodes ?? [])]` give no items for a missing node.
 - **Fails at conversion.** Any other difference from lib.dom is a type error, reported with a
   note naming the mapping: a DOM member xmldom lacks (`querySelector`), or a mismatch lib.dom's own
   types also have. Another value cast to one of these types (a class of the program
