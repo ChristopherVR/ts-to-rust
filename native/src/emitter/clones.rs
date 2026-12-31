@@ -247,7 +247,8 @@ impl Emitter<'_> {
         }) else {
             return invalid(format!("structuredClone cannot copy {ty}"));
         };
-        if self.variants(&root).len() > 1 || self.holds_itself(&root) {
+        // (A union of object types held as objects is a class with none of its own objects.)
+        if self.variants(&root) != [root.as_str()] || self.holds_itself(&root) {
             self.clone_function(&root, plain)?;
             return Ok(format!(
                 "__tsr_clone_{}({from}, __tsr_clones)",

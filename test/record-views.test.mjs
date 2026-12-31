@@ -96,3 +96,20 @@ export function main(): string {
     String(1 in z.list), String(copy.rev === copy.kids[0]!.rev), String(copy.rev!.previous === copy.kids[0]!.rev!.previous), JSON.stringify(plain), String(plain === rev.previous), String(c2[0] === c2[1]) + String(c2[0] === shared) + typeof c2[3] + e].join('\\n');
 }
 `, ['main']));
+
+test('structuredClone of an object rest, and of rows whose properties one union holds', t => compareStrings(t, `
+interface Rev { id: string; prev?: Record<string, unknown> }
+interface RowProps { header?: boolean; before?: number; control?: { tag: string }; revision?: Rev; edges?: { first?: boolean } }
+interface Para { type: 'p'; id: string } interface Table { type: 't'; rows: Block[][]; rowProps?: RowProps[] } type Block = Para | Table;
+function copied(t: Table, from: number): RowProps { const { control: _c, revision: _r, ...properties } = t.rowProps?.[from] ?? {}; return structuredClone(properties); }
+function padded(t: Table): RowProps[] { return Array.from({ length: t.rows.length }, (_, i) => t.rowProps?.[i] ?? {}); }
+function store(t: Table, p: RowProps[]): void { if (p.some(e => Object.keys(e).length)) t.rowProps = p; else delete t.rowProps; }
+export function main(): string {
+  const t: Table = { type: 't', rows: [[{ type: 'p', id: '1' }], []] };
+  const deep = structuredClone(t); deep.rows.push([]);
+  store(t, [{ header: true, revision: { id: 'r' }, edges: { first: true } }, {}]);
+  const c = copied(t, 0); c.edges!.first = false; const same = padded(t)[0] === t.rowProps![0];
+  const out = JSON.stringify([c, copied(t, 9), padded(deep), padded(t)]) + JSON.stringify(t) + JSON.stringify(deep) + same;
+  store(t, [{}]); return out + Object.keys(t).join();
+}
+`, ['main']));
