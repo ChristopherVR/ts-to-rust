@@ -145,3 +145,44 @@ exports.run = function (text, bytes) {
 import { run } from 'pack';
 export function main(): string { return run('abc', new Uint8Array([1, 2])) + run('', new Uint8Array(0)); }
 `));
+
+test('a local a switch replaces, the buffers of views and helpers that give back what they are given', t => same(t, `
+function fill(text, bytes) {
+  for (var i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i) & 0xff;
+  return bytes;
+}
+var from = {
+  bytes: function (text) { return fill(text, new Uint8Array(text.length)); },
+  node: function (text) { return fill(text, Buffer.alloc(text.length)); },
+  buffer: function (text) { return from.bytes(text).buffer; }
+};
+function kept(type) {
+  var inner = type;
+  switch (type) { case 'blob': case 'buffer': inner = 'bytes'; break; case 'base64': inner = 'text'; case 'twice': inner = 'last'; break; }
+  var get = function () { return inner; };
+  if (inner === 'buffer') throw new Error('never');
+  return get() + (inner === 'last' ? '!' : '');
+}
+function early(type) {
+  var inner = type, seen = inner;
+  switch (type) { case 'buffer': inner = 'bytes'; break; }
+  return seen + inner;
+}
+exports.kept = kept;
+exports.early = early;
+exports.buffer = function (text) { return from.buffer(text); };
+exports.node = function (text) { return from.node(text).toString('hex'); };
+`, `
+export function kept(type: 'blob' | 'buffer' | 'base64' | 'twice' | 'text'): string;
+export function early(type: 'buffer' | 'text'): string;
+export function buffer(text: string): ArrayBuffer;
+export function node(text: string): string;
+`, `
+import { buffer, early, kept, node } from 'pack';
+export function main(): string {
+  const shared = buffer('abc');
+  new Uint8Array(shared)[1] = 7;
+  return [kept('blob'), kept('buffer'), kept('base64'), kept('twice'), kept('text'), early('buffer'), early('text'),
+    shared.byteLength, new Uint8Array(shared).join('+'), node('hi')].join();
+}
+`));

@@ -4851,6 +4851,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     // (`xs[i] ?? null` and `xs[i] || null` put the other operand in its place.)
     let use = node;
     while (ts.isParenthesizedExpression(use.parent)) use = use.parent;
+    // (`xs[i]!` is an element that is there.)
+    if (ts.isNonNullExpression(use.parent)) return;
     if (ts.isBinaryExpression(use.parent) && use.parent.left === use
         && [K.QuestionQuestionToken, K.BarBarToken].includes(use.parent.operatorToken.kind)) return;
     fail(node, 'an element or key read that may be undefined is used where the type has null and not undefined (noUncheckedIndexedAccess is off, so TypeScript does not say so); use ?? null, or add undefined to that type');

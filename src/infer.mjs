@@ -852,7 +852,9 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
   function argumentKinds(fn, argumentFacts) {
     return fn.parameters.map((parameter, index) => {
       const kind = copiedParam(fn, index)
-        ? fact => fact.startsWith('record:') ? 'record:' + find(Number(fact.slice(7))) : kindOf(fact) : kindOf;
+        ? fact => fact.startsWith('record:') ? 'record:' + find(Number(fact.slice(7))) : kindOf(fact)
+        // What a function gives back is what it was given: bytes of one library, or nothing.
+        : givesBack(fn, index) ? fact => isEmpty(fact) || fact.startsWith('lib:') ? fact : kindOf(fact) : kindOf;
       const list = [...new Set((argumentFacts[index] ?? []).map(kind).filter(Boolean))].sort();
       const seen = kindsSeen.get(`${nodeId(fn)}:${index}`) ?? new Set();
       kindsSeen.set(`${nodeId(fn)}:${index}`, seen);
@@ -862,6 +864,24 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
       const chosen = texts?.size === 1 && choosesBy(fn, index) ? '=' + JSON.stringify([...texts][0]) : '';
       return (seen.size > 1 ? list.join('|') : '*') + chosen;
     });
+  }
+  // Whether a function returns a parameter it never assigns.
+  const returners = new Map();
+  function givesBack(fn, index) {
+    const key = nodeId(fn) + ':' + index;
+    if (returners.has(key)) return returners.get(key);
+    const { name } = fn.parameters[index];
+    const symbol = fn.body && ts.isIdentifier(name) ? checker.getSymbolAtLocation(name) : undefined;
+    let returned = false;
+    let assigned = false;
+    (function visit(node) {
+      if (ts.isReturnStatement(node) && node.expression && isSymbolAt(strip(node.expression), symbol)
+          && ts.findAncestor(node, isFunctionNode) === fn) returned = true;
+      if (isSymbolAt(node, symbol) && (writes(node) || ts.isAssignmentTarget(node))) assigned = true;
+      ts.forEachChild(node, visit);
+    })(symbol ? fn.body : fn.parameters[index]);
+    returners.set(key, returned && !assigned);
+    return returners.get(key);
   }
   // Whether a function chooses what to do by the string a parameter holds: it compares the
   // parameter with string literals and never assigns it.
@@ -5019,6 +5039,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     if (results.size === 1) tagMembership.set(nodeId(node) + sfx(node, context), [...results][0]);
   }
   const textLengths = new Map();
+  const viewBuffers = new Set();
   const mixedFields = new Map();
   function pureCondition(node) {
     node = strip(node);
@@ -5387,6 +5408,13 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
             && decl.parent.flags & ts.NodeFlags.Const && decl.initializer) input = strip(decl.initializer);
       }
       if (ownsByteBuffer(input, sfx(input, context))) return ['lib:ArrayBuffer'];
+    }
+    // The buffer a view may share with others (its declaration also allows a SharedArrayBuffer).
+    if (key === 'buffer' && !node.questionDotToken && librariesOf(receiver).length
+        && receiver.every(fact => isEmpty(fact) || fact.startsWith('lib:') && INDEXED_LIBRARIES.has(fact.slice(4)))) {
+      viewBuffers.add(nodeId(node) + sfx(node, context));
+      noteReceiver(node, receiver);
+      return ['lib:ArrayBuffer'];
     }
     if (key === 'subarray') {
       const test = viewTest(node, receiver);
@@ -6307,6 +6335,67 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     initialWrites.set(symbol, safe);
     return safe;
   }
+  // `var kind = type; switch (type) { case 'blob': kind = 'bytes'; break; ... }`, where nothing
+  // reads `kind` before the switch ends: what each string of `type` leaves in `kind`.
+  const switched = new Map();
+  function switchedFacts(decl, symbol, facts) {
+    const texts = textsOf(facts);
+    if (!texts?.size) return facts;
+    if (!switched.has(symbol)) switched.set(symbol, switchOver(decl, symbol));
+    const outcome = switched.get(symbol);
+    return outcome ? withTexts([...facts], new Set([...texts].map(outcome))) : facts;
+  }
+  function switchOver(decl, symbol) {
+    const source = strip(decl.initializer);
+    const list = decl.parent.parent;
+    if (!ts.isIdentifier(source) || !ts.isVariableStatement(list) || !list.parent.statements || symbol.declarations.length !== 1) return undefined;
+    const scope = ts.findAncestor(decl, isFunctionNode);
+    const input = symbolAt(source);
+    if (!scope || !input || input === symbol) return undefined;
+    const { statements } = list.parent;
+    const choice = statements.slice(statements.indexOf(list) + 1).find(statement => ts.isSwitchStatement(statement)
+      && ts.isIdentifier(strip(statement.expression)) && symbolAt(strip(statement.expression)) === input);
+    if (!choice) return undefined;
+    const { clauses } = choice.caseBlock;
+    // The strings each clause assigns, and whether it ends the switch.
+    const steps = [];
+    const assigned = new Set();
+    for (const clause of clauses) {
+      if (ts.isCaseClause(clause) && !ts.isStringLiteralLike(strip(clause.expression))) return undefined;
+      const step = { text: undefined, ends: false };
+      for (const statement of clause.statements) {
+        if (ts.isBreakStatement(statement) && !statement.label) {
+          step.ends = true;
+          break;
+        }
+        const write = ts.isExpressionStatement(statement) && ts.isBinaryExpression(statement.expression)
+          && statement.expression.operatorToken.kind === K.EqualsToken ? statement.expression : undefined;
+        if (!write || !ts.isIdentifier(write.left) || symbolAt(write.left) !== symbol || !ts.isStringLiteralLike(strip(write.right))) return undefined;
+        step.text = strip(write.right).text;
+        assigned.add(write.left);
+      }
+      steps.push(step);
+    }
+    const early = node => node.pos < choice.end || ts.findAncestor(node, parent => parent === scope || ts.isFunctionDeclaration(parent)) !== scope;
+    if (symbolReferences(scope, symbol).some(use => use !== decl.name && !assigned.has(use) && (early(use) || writes(use)))) return undefined;
+    if (symbolReferences(scope, input).some(writes)) return undefined;
+    let held = false;
+    (function visit(node) {
+      if (ts.isShorthandPropertyAssignment(node) && checker.getShorthandAssignmentValueSymbol(node) === symbol && early(node)) held = true;
+      if (!held) ts.forEachChild(node, visit);
+    })(scope);
+    if (held) return undefined;
+    return text => {
+      let at = clauses.findIndex(clause => ts.isCaseClause(clause) && strip(clause.expression).text === text);
+      if (at < 0) at = clauses.findIndex(clause => ts.isDefaultClause(clause));
+      let result = text;
+      for (; at >= 0 && at < steps.length; at++) {
+        result = steps[at].text ?? result;
+        if (steps[at].ends) break;
+      }
+      return result;
+    };
+  }
   function declareList(list, context) {
     for (const declaration of list.declarations) {
       if (!ts.isIdentifier(declaration.name)) {
@@ -6319,7 +6408,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
         const value = typeOf(declaration.initializer, context);
         flowsFrom(declaration.initializer, value, declaration);
         assignmentFacts.set(nodeId(declaration) + sfx(declaration, context), value);
-        add(target, value);
+        add(target, switchedFacts(declaration, symbol, value));
       } else if (!assignedBeforeUse(declaration, symbol)) add(target, ['undefined']);
       if (usedOutsideItsBlock(symbol)) add(target, ['undefined']);
     }
@@ -6647,6 +6736,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     impossibleInstances.clear();
     tagMembership.clear();
     textLengths.clear();
+    viewBuffers.clear();
     mixedFields.clear();
     narrowedReads.clear();
     narrowedArrays.clear();
@@ -8104,6 +8194,7 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
     methodCopies: fn => methodCopies.get(fn),
     methodCall: (node, s = '') => methodCalls.get(nodeId(node) + s),
     impossibleInstance: (node, s = '') => impossibleInstances.has(nodeId(node) + s),
+    viewBuffer: (node, s = '') => viewBuffers.has(nodeId(node) + s),
     textLength: (node, s = '') => textLengths.get(nodeId(node) + s),
     mixedField(node, s, classRef) {
       const facts = mixedFields.get(nodeId(node) + s)?.map(canonicalFact);

@@ -39,6 +39,18 @@ async function read(data: string): Promise<string> {
 }
 export async function stored(): Promise<string> { return read('${stored}'); }
 export async function deflated(): Promise<string> { return read('${deflated}'); }
+export async function formats(): Promise<string> {
+  const zip = await JSZip.loadAsync(new Uint8Array(Buffer.from('${deflated}', 'base64')));
+  const out: string[] = [];
+  for (const name of ['a.txt', 'bin.dat', 'empty']) {
+    const file = zip.file(name);
+    if (!file) continue;
+    const bytes = await file.async('uint8array');
+    const buffer = await file.async('arraybuffer');
+    out.push([name, file.dir, bytes.join('+'), await file.async('base64'), new Uint8Array(buffer).join('+')].join());
+  }
+  return out.join('|');
+}
 `, ['--compile-package', 'jszip']);
 });
 

@@ -3612,6 +3612,10 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
         edits.push({ pos: node.expression.end, end: node.end, text: ')', after: true });
         return;
       }
+      if (ts.isPropertyAccessExpression(node) && types.viewBuffer(node, env.s) && !isWriteTarget(node)) {
+        edits.push({ pos: node.getStart(source), end: node.getStart(source), text: '(' });
+        edits.push({ pos: node.end, end: node.end, text: ' as ArrayBuffer)', after: true });
+      }
       const measured = ts.isPropertyAccessExpression(node) && types.textLength(node, env.s);
       if (measured) {
         const name = localName(checker.getSymbolAtLocation(node.expression)) || node.expression.text;

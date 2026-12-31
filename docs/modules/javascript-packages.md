@@ -293,7 +293,7 @@ A parameter that only ever holds a record of functions (`walkDOM(node, ctx, { en
 
 ### Other values
 
-Byte views allocated by `new Uint8Array(elements)` can transfer their whole `.buffer` directly or from a `const` local at its last use. `.length` of a value that is a string, bytes or an instance of a class without that property is `undefined` for the instance. On mixed inputs, `.byteLength` reads the byte count of views and Buffers, gives `undefined` for ordinary arrays and strings, and throws a `TypeError` on nullish values.
+Byte views allocated by `new Uint8Array(elements)` can transfer their whole `.buffer` directly or from a `const` local at its last use. `.length` of a value that is a string, bytes or an instance of a class without that property is `undefined` for the instance. `view.buffer` is the buffer the view reads, shared with it. On mixed inputs, `.byteLength` reads the byte count of views and Buffers, gives `undefined` for ordinary arrays and strings, and throws a `TypeError` on nullish values.
 
 `Array.prototype.concat.apply([], rows)` flattens ordinary array rows by one level into a fresh array. Primitive values, numeric typed arrays and Buffers each contribute one entry. For example, `[[1, 2], view]` produces three entries and keeps the same view. Changing the original row’s length does not change the result. Custom `Symbol.isConcatSpreadable` properties remain unsupported.
 
@@ -317,7 +317,7 @@ In the true branch of `item instanceof A || item instanceof B`, the compiler com
 
 Inference is flow-sensitive where TypeScript's narrowing is: a read of a local, parameter or one-level property path (`x`, `this.x`, `o.x`) sees only the facts its guards allow (`typeof`, `==`/`===` against `null` and `undefined`, truthiness, `instanceof`, `!`, `&&`, `||`, conditionals, loop conditions and an earlier `if (guard) return;`, `throw`, `break` or `continue` in the same block), as long as nothing in the guarded region can assign it before the read (an assignment earlier in the region, or one in a loop inside the region that also contains the read; `while (x) { use(x); x = x.next; }` narrows `use(x)`) and no closure changes the local. `a && b` is `b` or a falsy `a`; `a || b` is a truthy `a` (a truthy `x && y` is a truthy `y`) or `b`, and only `a` when `a` is always truthy (an object or function). A `var` read outside its block before an initialized declaration has run includes `undefined`.
 
-The compiler tracks which strings a value can hold, from literals, the program's calls and the strings a declaration lists (`type: 'text' | 'bytes'`). A comparison or a `switch` clause that none of them match is dead, so a format nobody asks for does not have to compile. A string a function compares its parameter with also counts as part of the parameter's kind, so `transform('string', x)` and `transform('uint8array', x)` have separate copies and separate result types.
+The compiler tracks which strings a value can hold, from literals, the program's calls and the strings a declaration lists (`type: 'text' | 'bytes'`). A comparison or a `switch` clause that none of them match is dead, so a format nobody asks for does not have to compile. A string a function compares its parameter with also counts as part of the parameter's kind, so `transform('string', x)` and `transform('uint8array', x)` have separate copies and separate result types. A function that returns one of its parameters has a copy per kind of bytes it is given. A local that starts as another string and is replaced by a `switch` on that string (`var inner = type; switch (type) { case 'blob': inner = 'bytes'; break; }`) holds the strings the `switch` leaves.
 
 A function that returns a tag for each kind of argument (`typeOf(x)` giving `'string'` or `'uint8array'`) narrows its argument where the tag, or a local holding it, is compared with a string, also through a flag (`var isText = typeOf(x) === 'string'; if (isText) ...`).
 
@@ -413,7 +413,7 @@ See [Configuration reference](../configuration.md#ts-to-rust-infer-inference-cov
 
 `jszip` 3.10.2, with the pako, lie and setimmediate it requires, compiles from its published source for programs that read and write archives (`test/jszip.test.mjs`):
 
-- `JSZip.loadAsync(bytes)`, `Object.keys(zip.files)`, `zip.file(name)` and `entry.async('string')`, for stored and deflated entries.
+- `JSZip.loadAsync(bytes)`, `Object.keys(zip.files)`, `zip.file(name)` and `entry.async(type)` for `'string'`, `'uint8array'`, `'arraybuffer'` and `'base64'`, for stored and deflated entries.
 - `new JSZip()`, `zip.file(name, data, options)` with a string or a `Uint8Array`, and `zip.generateAsync({ type: 'uint8array' })`, stored or with `compression: 'DEFLATE'`. The bytes are those Node.js gives for the same dates.
 
 The Rust passes Clippy. Conversion takes up to a minute.
