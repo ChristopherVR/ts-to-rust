@@ -142,6 +142,19 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
       ts.forEachChild(node, visit);
     })(file);
   }
+  // The type a program gives the global object (`globalThis as { Name?: new () => T }`): its
+  // constructors are the host's (src/global-casts.mjs), not classes of the program.
+  for (const file of files) {
+    if (!file.text.includes('globalThis')) continue;
+    (function visit(node) {
+      if (ts.isAsExpression(node)) {
+        let inner = node.expression;
+        while (ts.isParenthesizedExpression(inner) || ts.isAsExpression(inner)) inner = inner.expression;
+        if (ts.isIdentifier(inner) && inner.text === 'globalThis') excluded.add(node.type);
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
   const isExcluded = node => Boolean(ts.findAncestor(node, ancestor => excluded.has(ancestor)));
 
   // ---- Families: what a constructor type becomes.
@@ -275,7 +288,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     if (info) return probe || staticFor(info, node);
     if (isFunctionClass(type)) return undefined;
     const declarations = type.symbol?.declarations ?? [];
-    if (!declarations.length || declarations.some(isLibrary)) return undefined;
+    if (!declarations.length || declarations.some(isLibrary) || declarations.some(isExcluded)) return undefined;
     if (!declarations.every(declaration => ts.isConstructorTypeNode(declaration) || ts.isTypeLiteralNode(declaration))) return undefined;
     if (probe) return true;
     if (checker.getPropertiesOfType(type).length) fail(node, 'a constructor type with properties is unsupported (use typeof of a class)');

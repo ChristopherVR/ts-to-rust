@@ -44,7 +44,23 @@ export function shadowed(globalThis: { document?: string }): string { return glo
 export function main(): string { return [missing(), present(), hosted(), shadowed({ document: 'd' }), shadowed({})].join('|'); }
 `, ['main']));
 
+test('a constructor in the type of the global object, in a program with classes', t => compareStrings(t, `
+class Zed {}
+interface Chan { postMessage(m: unknown): void; close(): void }
+export function main(): string { return String((globalThis as { BroadcastChannel?: new (name: string) => Chan }).BroadcastChannel === undefined) + typeof (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel; }
+`, ['main']));
+
 test('a global that compiled programs lack is refused where it is used', t => rejects(t, [
+  ['a BroadcastChannel, in a program with classes', `class Zed {}
+interface Chan { onmessage: ((e: { data: unknown }) => void) | null; postMessage(m: unknown): void; close(): void }
+export function main(): string {
+  const scope = globalThis as { BroadcastChannel?: new (name: string) => Chan };
+  const c = scope.BroadcastChannel ? new scope.BroadcastChannel('x') : null;
+  c?.close();
+  return String(c === null);
+}
+`,
+    /Node\.js has globalThis\.BroadcastChannel, which compiled programs do not provide/u],
   ['a WebSocket', 'export function f(): boolean { const g = globalThis as unknown as { WebSocket?: new (u: string) => { close(): void } }; const s = g.WebSocket ? new g.WebSocket("ws://x") : null; return s === null; }',
     /Node\.js has globalThis\.WebSocket, which compiled programs do not provide/],
 ]));
