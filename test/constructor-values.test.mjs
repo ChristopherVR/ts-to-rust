@@ -526,3 +526,48 @@ export function a(): string {
 }
 `, ['a']);
 });
+
+test('a constructor type taking an object of an object type matches Node', t => compareStrings(t, `
+interface Link { readonly name: string; describe(): string }
+type Make = new (room: string, options: { signaling?: string[]; password?: string; level: number }) => Link;
+class Web implements Link {
+  readonly name: string; private text: string;
+  constructor(room: string, options: { signaling?: string[]; password?: string; level: number }) {
+    this.name = room; this.text = [options.signaling?.join('+') ?? 'none', options.password ?? 'open', 'password' in options, options.level].join();
+  }
+  describe(): string { return this.name + ':' + this.text; }
+}
+class Other implements Link {
+  readonly name = 'other';
+  constructor(private room: string, private options: { password?: string; level: number }) {}
+  describe(): string { this.options.level++; return this.room + this.options.level; }
+}
+interface Options { Link: Make; signaling?: string[]; password?: string }
+function start(o: Options): (room: string) => Link {
+  return room => new o.Link(room, { level: 2, ...(o.signaling ? { signaling: o.signaling } : {}), ...(o.password ? { password: o.password } : {}) });
+}
+export function main(): string {
+  const shared = { level: 5 };
+  const C: Make = Other;
+  const x = new C('q', shared), y = new C('q', shared);
+  return [start({ Link: Web })('a').describe(), start({ Link: Web, signaling: ['s', 't'], password: 'p' })('b').describe(), start({ Link: Other })('c').describe(), x.describe(), y.describe(), shared.level, C === Other, C.name].join('|');
+}
+`, ['main']));
+
+test('a constructor type taking a class named through a namespace import matches Node', t => compareStrings(t, `
+import type * as Y from './doc';
+import { Doc, type Words } from './doc';
+import { Web } from './web';
+type Maker = new (doc: Y.Doc, options: { doc?: Y.Doc }) => Words;
+export function main(): string {
+  const M: Maker = Web;
+  const d = new Doc(1);
+  const w = new M(d, { doc: d });
+  d.n = 5;
+  return w.text() + new M(d, {}).text();
+}
+`, ['main'], {
+  'doc.ts': 'export class Doc { constructor(public n: number) {} } export interface Words { text(): string }',
+  'web.ts': `import type { Doc, Words } from './doc';
+export class Web implements Words { constructor(private doc: Doc, private options: { doc?: Doc }) {} text(): string { return this.doc.n + ':' + (this.options.doc?.n ?? '-') + (this.options.doc === this.doc); } }`,
+}));

@@ -1414,6 +1414,9 @@ Host APIs:
   'yjs'`) need no `--compile-package`: they are converted as structs of the members the program uses,
   which its caller provides. The same holds for interfaces of modules whose code the program does not
   run.
+- A constructor type can take objects of an object type written in it
+  (`new (room: string, options: { password?: string }) => Link`), and classes named through a namespace
+  import (`Y.Doc`).
 - Symbols can be kept in values of no known type. Fixed: a caught symbol in a template or a
   concatenation gave its text where JavaScript throws a `TypeError`.
 - Fixed: the conversion stopped with "Maximum call stack size exceeded" for exported types that lead

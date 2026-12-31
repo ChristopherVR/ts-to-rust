@@ -156,7 +156,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
   };
   const typeText = (type, node) => {
     const text = checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation);
-    if (/\bimport\(|typeof |\{|=>/u.test(text)) fail(node, `unsupported type in a constructor type: ${text}`);
+    if (/\bimport\(|typeof |=>/u.test(text)) fail(node, `unsupported type in a constructor type: ${text}`);
     return text;
   };
   // The generic class for construct signatures `signatures` (abstract constructor types share it:
@@ -213,7 +213,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
         if (type.flags & ts.TypeFlags.Never) return undefined;
         const rest = index === all.length - 1 && Boolean(signature.flags & 1);
         const optional = !rest && index >= (signature.minArgumentCount ?? all.length);
-        return { rest, optional, type: typeText(type, node), name: `p${index}` };
+        return { rest, optional, type: typeText(type, node), held: type, name: `p${index}` };
       }
       const type = checker.getTypeOfSymbolAtLocation(parameter, declaration);
       if (typeUsesParameters(type)) fail(declaration, 'a constructor type whose parameters use type parameters is unsupported');
@@ -222,7 +222,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
         fail(declaration, 'a constructor type with `...args: any[]` after other parameters is unsupported (declare the constructor parameters)');
       }
       const optional = !rest && Boolean(declaration.questionToken || declaration.initializer);
-      return { rest, optional, type: typeText(type, declaration), name: `p${index}` };
+      return { rest, optional, type: typeText(type, declaration), held: type, name: `p${index}` };
     });
   };
   // `new c(...)` of a value whose base is open: the arguments' types fix its parameters.
@@ -1203,7 +1203,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
   for (const object of objects.values()) use(object.home, object.family.static ? object.family : object.family.base);
   for (const base of bases.values()) {
     put(home, `${exported(base)}abstract class ${base.name}<T> { constructor(readonly name: string) {}`
-      + base.overloads.map(overload => ` abstract ${overload.method}(${parameterList(overload)}): T;`).join('')
+      + base.overloads.map(overload => ` abstract ${overload.method}(${parameterList(overload, home)}): T;`).join('')
       + (base.generic ? ' __made<V>(value: V): V { return value; } }' : ' abstract __test(value: T): boolean; }'));
   }
   for (const family of statics.values()) {
@@ -1372,7 +1372,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
       const parameters = overload.parameters ?? [];
       const args = parameters.filter((p, index) => restOwn || index < accepted).map(p => (p.rest ? '...' : '') + p.name);
       if (info.node.modifiers?.some(m => m.kind === K.AbstractKeyword)) {
-        members.push(`${overload.method}(${parameterList(overload)}): ${instance} { throw new TypeError('Cannot construct an abstract class'); }`);
+        members.push(`${overload.method}(${parameterList(overload, info.file)}): ${instance} { throw new TypeError('Cannot construct an abstract class'); }`);
         continue;
       }
       if (base.open && !overload.site || overload.inert) {
@@ -1381,7 +1381,7 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
         continue;
       }
       if (base.open) checkOpen(info, owns, parameters, overload.site);
-      members.push(`${overload.method}(${parameterList(overload)}): ${instance} { return new ${ref}${object.typeArguments ?? ''}(${args.join(', ')}); }`);
+      members.push(`${overload.method}(${parameterList(overload, info.file)}): ${instance} { return new ${ref}${object.typeArguments ?? ''}(${args.join(', ')}); }`);
     }
     // An object of an interface type is a record, which holds no class to test.
     if (!family.generic) members.push(interfaceFamily(family) ? `__test(value: ${instance}): boolean { throw new TypeError('unreachable'); }`
@@ -1427,8 +1427,15 @@ export function lowerConstructorValues({ program, checker, files, entry, fail, e
     });
     if (!fits) fail(site, `${info.name || 'the class'} does not take the arguments (${parameters.map(p => p.type).join(', ')}) this new passes through a class value of type new (...args: any[]) => T`);
   }
-  function parameterList(base) {
-    return (base.parameters ?? []).map(p => `${p.rest ? '...' : ''}${p.name}${p.optional ? '?' : ''}: ${p.type}`).join(', ');
+  // A parameter's type as `file` names it: `Y.Doc` where the module imports the namespace `Y`.
+  function typeIn(parameter, file) {
+    if (!parameter.held) return parameter.type;
+    const text = checker.typeToString(parameter.held, file, ts.TypeFormatFlags.NoTruncation);
+    return /\bimport\(/u.test(text) ? parameter.type : text;
+  }
+
+  function parameterList(base, file) {
+    return (base.parameters ?? []).map(p => `${p.rest ? '...' : ''}${p.name}${p.optional ? '?' : ''}: ${typeIn(p, file)}`).join(', ');
   }
   function signatureParameters(signature, declaration) {
     return declaration.parameters.map((p, index) => {
