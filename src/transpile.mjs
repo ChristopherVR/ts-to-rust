@@ -1930,7 +1930,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     if (part.isIntersection() ? !part.types.every(plainPart)
       : !(part.flags & ts.TypeFlags.Object) || !part.symbol || part.symbol.flags & (ts.SymbolFlags.Class | ts.SymbolFlags.Module)
         || checker.isArrayType(part) || checker.isTupleType(part)
-        || part.symbol.declarations?.every(declaration => isDefaultLibrary(declaration.getSourceFile()))) return false;
+        // (`Pick<Model, 'styles'>` is written in the library, of a type of the program.)
+        || !(part.objectFlags & ts.ObjectFlags.Mapped) && part.symbol.declarations?.every(declaration => isDefaultLibrary(declaration.getSourceFile()))) return false;
     return !part.getCallSignatures().length && !part.getConstructSignatures().length
       && !checker.getIndexInfosOfType(part).length && checker.getPropertiesOfType(part).length > 0 && !openType(part);
   };

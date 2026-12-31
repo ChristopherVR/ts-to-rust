@@ -170,3 +170,30 @@ export function main(): string {
   return JSON.stringify(c) + JSON.stringify(d) + Object.keys(d).join() + ('gone' in d) + Object.keys(i).join();
 }
 `, ['main']));
+
+test('a document compared by identity and given as a Pick of itself', t => compareStrings(t, `
+interface Style { name: string; based?: string }
+interface Doc { blocks: string[]; notes?: { id: string }[]; styles?: { items: Style[] }; chars?: { items: Style[] } }
+type Cat = Pick<Doc, 'styles' | 'chars'>;
+function has(name: string, c: Cat): boolean { return [...(c.styles?.items ?? []), ...(c.chars?.items ?? [])].some(s => s.name === name); }
+function conv(m: Doc, name: string): { model: Doc; ok: boolean } { return { model: { ...m, blocks: m.blocks.map(b => has(b, m) ? b + name : b) }, ok: has(name, m) }; }
+export function main(): string {
+  const m: Doc = { blocks: ['a', 'b'], notes: [{ id: '1' }] };
+  const s: Doc = { blocks: ['a', 'b'], styles: { items: [{ name: 'a' }] } };
+  const out: string[] = [];
+  for (const d of [m, s]) { const { model, ok } = conv(d, 'x'); out.push(JSON.stringify(model) + ok + (model === d) + (conv(m, "y").model === m), String(has('a', d))); }
+  return out.join() + has('b', m);
+}
+`, ['main']));
+
+test('objects given as Omit, Partial and Pick of their type stay themselves', t => compareStrings(t, `
+interface Doc { id: string; blocks: string[]; notes?: { id: string }[]; tag?: string }
+type Part = Omit<Doc, 'notes'>; type Half = Partial<Doc>;
+const named = (p: Part): Part => p; const keys = (h: Half): string => Object.keys(h).join('+');
+function change(p: Pick<Doc, 'blocks' | 'tag'>): void { p.blocks.push('x'); p.tag = 'set'; }
+export function main(): string {
+  const d: Doc = { blocks: ['a'], id: '1', notes: [{ id: 'n' }] }, e: Doc = { id: '2', blocks: [] };
+  const list = [d, e]; const back = named(d); change(d); change(e);
+  return JSON.stringify(list) + (back === d) + (list[1] === e) + keys(d) + keys(e) + back.tag + JSON.stringify(back);
+}
+`, ['main']));

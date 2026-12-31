@@ -56,6 +56,8 @@ release workflow uses it as the GitHub release notes.
   an earlier spread gave: `{ ...m, a: f(), ...(on ? { b: g() } : {}) }` called `g` before `f`.
   Two literals of one conditional spread that compute the same properties in different orders are refused.
 - Records that hold objects of a union compare by identity (`refreshed === item[slot]`).
+- An object compared by identity or changed in place can be given as a `Pick`, `Omit` or `Partial` of its type:
+  it stays the same object.
 - `const next = list?.map(...)` of an array the program shares is one array under every name.
 - `++counts[kind]` and `counts[kind] += n` are values where the key is one of the names of declared
   properties, and `new Set(ids)` and `new Map(entries)` take a collection that may be missing.
