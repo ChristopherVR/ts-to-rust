@@ -9,6 +9,34 @@ pub struct Record {
     pub compression: ::std::vec::Vec<::core::primitive::u16>,
 }
 
+/// A shared handle to an instance of a class in the `UnionArrayBuffer` hierarchy.
+pub type UnionArrayBuffer = self::__tsr_object::Handle<UnionArrayBufferTsrObject>;
+
+/// Instances of the `UnionArrayBuffer` hierarchy: one variant per concrete class, holding the
+/// fields of its chain from the root down.
+#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names)]
+pub enum UnionArrayBufferTsrObject {
+    UnionArrayBuffer {
+        items: ::std::vec::Vec<u8>,
+    },
+}
+
+#[allow(dead_code, clippy::match_single_binding)]
+impl UnionArrayBufferTsrObject {
+    pub fn ref_items(&self) -> &::std::vec::Vec<u8> {
+        match self {
+            Self::UnionArrayBuffer { items, .. } => items,
+        }
+    }
+    pub fn mut_items(&mut self) -> &mut ::std::vec::Vec<u8> {
+        match self {
+            Self::UnionArrayBuffer { items, .. } => items,
+        }
+    }
+}
+
+impl self::__tsr_object::Object for UnionArrayBufferTsrObject {}
+
 const CHART: &[u16] = &[104, 116, 116, 112, 58, 47, 47, 115, 99, 104, 101, 109, 97, 115, 46, 111, 112, 101, 110, 120, 109, 108, 102, 111, 114, 109, 97, 116, 115, 46, 111, 114, 103, 47, 100, 114, 97, 119, 105, 110, 103, 109, 108, 47, 50, 48, 48, 54, 47, 99, 104, 97, 114, 116];
 
 const DRAWING: &[u16] = &[104, 116, 116, 112, 58, 47, 47, 115, 99, 104, 101, 109, 97, 115, 46, 111, 112, 101, 110, 120, 109, 108, 102, 111, 114, 109, 97, 116, 115, 46, 111, 114, 103, 47, 100, 114, 97, 119, 105, 110, 103, 109, 108, 47, 50, 48, 48, 54, 47, 109, 97, 105, 110];
@@ -43776,7 +43804,7 @@ pub type __TsrFn17 = self::__tsr_func::Func<dyn Fn(::std::vec::Vec<::core::primi
 pub mod __tsr_func {
     /// The closure, its traced environment and the original function identity
     /// for signature adapters. An adapter keeps its source alive by capturing it.
-    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub (), pub usize);
+    pub struct Func<F: ?Sized>(pub ::std::sync::Arc<F>, pub super::__tsr_object::Env, pub usize);
 
     impl<F: ?Sized> Func<F> {
         pub fn identity(&self) -> usize {
@@ -43799,13 +43827,13 @@ pub mod __tsr_func {
         /// is alive).
         pub fn from_slot(slot: &::std::sync::OnceLock<::std::sync::Weak<F>>) -> Self {
             let function = slot.get().and_then(::std::sync::Weak::upgrade).expect("a function value runs while it is alive");
-            Self(function, (), 0)
+            Self(function, ::core::default::Default::default(), 0)
         }
     }
 
     impl<F: ?Sized> Clone for Func<F> {
         fn clone(&self) -> Self {
-            Self(::std::sync::Arc::clone(&self.0), (), self.2)
+            Self(::std::sync::Arc::clone(&self.0), self.1.clone(), self.2)
         }
     }
 
@@ -44606,6 +44634,949 @@ pub mod __tsr_symbol {
     }
 }
 
+/// Class instances, embedded in generated code that uses them (see docs/language/classes.md).
+///
+/// An object has JavaScript reference identity behind an `Arc<RwLock<..>>` handle. Copies of a
+/// handle alias one object. A lock is held only inside `with` / `with_mut`, for a field read,
+/// write or in-place change, never across a call.
+///
+/// Reference counting frees an object when its last handle goes away. Objects that can be part
+/// of a reference cycle (their hierarchy's fields can lead back to the hierarchy: `CYCLIC`) are
+/// also reclaimed by a synchronous trial-deletion collector in the style of Bacon and Rajan:
+///
+/// - Dropping a handle that is not the object's last makes the object a candidate root of a
+///   garbage cycle; it is buffered once (a weak reference in a buffer of the current thread).
+/// - Creating an object of a cyclic class runs a collection once the buffer holds `threshold`
+///   candidates (at least `MIN_THRESHOLD`, otherwise the previous visit count plus its
+///   survivors, to avoid repeatedly scanning a growing live graph). One collection runs
+///   at a time across threads.
+/// - A collection numbers and write-locks objects as it reaches them through traced fields,
+///   counting the references among them. An object already locked by anyone is treated as
+///   alive and its references are external. An object is alive when its handle count exceeds
+///   the internal count (a local, a static or an untraced value holds a handle) or an alive object
+///   reaches it. The rest is garbage: nothing outside reaches it, and while its locks are held
+///   nothing can obtain a handle to it. Its values are dropped under the locks, which drops the
+///   handles among them, and the objects are freed when the collection lets go of them.
+///
+/// JavaScript has no finalizers here, so when a cycle is reclaimed is unobservable; a
+/// collection only frees objects the program can no longer reach.
+pub mod __tsr_object {
+    #![allow(dead_code)]
+
+    use ::std::cell::{Cell, OnceCell, RefCell};
+    use ::std::sync::atomic::{AtomicBool, Ordering};
+    use ::std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard, TryLockError, Weak};
+    use ::std::vec::Vec;
+
+    /// The object type of one class hierarchy (the enum of its concrete classes).
+    pub trait Object: 'static {
+        /// Whether an object of this type can be part of a reference cycle.
+        const CYCLIC: bool = false;
+
+        /// Passes every handle held by a field that can lead back to this hierarchy.
+        fn trace(&self, _tracer: &mut Tracer) {}
+    }
+
+    /// Number newly reached objects and record each edge while its source stays locked.
+    pub struct Tracer {
+        incoming: Vec<u32>,
+        found: Vec<Arc<dyn Erased>>,
+        edges: Vec<u32>,
+    }
+
+    impl Tracer {
+        fn visit<T: Object>(&mut self, node: &Arc<Node<T>>) {
+            let mut mark = node.mark.load(Ordering::Relaxed);
+            if mark == 0 {
+                self.incoming.push(0);
+                mark = self.incoming.len() as u32;
+                node.mark.store(mark, Ordering::Relaxed);
+                self.found.push(node.clone());
+            }
+            self.incoming[mark as usize - 1] += 1;
+            self.edges.push(mark - 1);
+        }
+
+        /// Passes a node of another runtime (a promise, see `__tsr_async`) to the collection.
+        pub fn visit_erased(&mut self, node: &Arc<dyn Erased>) {
+            let mut mark = node.mark();
+            if mark == 0 {
+                self.incoming.push(0);
+                mark = self.incoming.len() as u32;
+                node.number(mark);
+                self.found.push(node.clone());
+            }
+            self.incoming[mark as usize - 1] += 1;
+            self.edges.push(mark - 1);
+        }
+    }
+
+    struct Node<T> {
+        /// Whether the object is in a candidate buffer.
+        buffered: AtomicBool,
+        /// Its number plus one in the running collection's subgraph, 0 outside one (written
+        /// only by the collection holding `COLLECTING`).
+        mark: ::std::sync::atomic::AtomicU32,
+        /// `None` once a collection has reclaimed the object (nothing can read it then).
+        value: RwLock<Option<T>>,
+    }
+
+    #[cfg(debug_assertions)]
+    static LIVE: ::std::sync::atomic::AtomicUsize = ::std::sync::atomic::AtomicUsize::new(0);
+
+    /// The number of objects not yet freed (debug builds only).
+    #[cfg(debug_assertions)]
+    pub fn live_objects() -> usize {
+        LIVE.load(Ordering::SeqCst)
+    }
+
+    impl<T> Drop for Node<T> {
+        fn drop(&mut self) {
+            #[cfg(debug_assertions)]
+            LIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    pub struct Handle<T: Object>(Arc<Node<T>>);
+
+    /// The key a value `JSON.stringify` writes is reached by.
+    #[derive(Clone, Default)]
+    pub enum JsonKey {
+        #[default]
+        Root,
+        Index(usize),
+        Property(::std::borrow::Cow<'static, str>),
+    }
+
+    impl JsonKey {
+        fn describe(&self) -> ::std::string::String {
+            match self {
+                Self::Index(index) => ::std::format!("index {index}"),
+                Self::Property(key) if !key.is_empty() => ::std::format!("property '{key}'"),
+                _ => "<anonymous>".into(),
+            }
+        }
+    }
+
+    /// The arrays and objects `JSON.stringify` is writing (how each was reached, its identity
+    /// and its constructor), the key of the value written next, and the failure of the call.
+    #[derive(Default)]
+    struct JsonState {
+        open: ::std::vec::Vec<(JsonKey, usize, &'static str)>,
+        key: JsonKey,
+        failure: ::core::option::Option<::std::string::String>,
+    }
+
+    ::std::thread_local! {
+        static JSON: ::std::cell::RefCell<JsonState> = ::std::cell::RefCell::default();
+    }
+
+    /// The key of the value written next.
+    pub fn json_key(key: JsonKey) {
+        JSON.with(|state| state.borrow_mut().key = key);
+    }
+
+    /// V8's message when the value written held a circular structure.
+    pub fn json_failure() -> ::core::option::Option<::std::vec::Vec<u16>> {
+        JSON.with(|state| state.borrow_mut().failure.take())
+            .map(|message| message.encode_utf16().collect())
+    }
+
+    /// An array or object `JSON.stringify` is writing: one met again (by its address; 0 for a
+    /// value without identity) closes a circular structure, and is not written.
+    pub struct JsonOpen;
+
+    impl JsonOpen {
+        pub fn new(address: usize, constructor: &'static str) -> ::core::option::Option<Self> {
+            JSON.with(|state| {
+                let state = &mut *state.borrow_mut();
+                let key = ::std::mem::take(&mut state.key);
+                if state.failure.is_some() {
+                    return ::core::option::Option::None;
+                }
+                let start = state.open.iter().position(|entry| address != 0 && entry.1 == address);
+                let ::core::option::Option::Some(start) = start else {
+                    state.open.push((key, address, constructor));
+                    return ::core::option::Option::Some(Self);
+                };
+                let line = |entry: &(JsonKey, usize, &'static str)| {
+                    ::std::format!(
+                        "\n    |     {} -> object with constructor '{}'",
+                        entry.0.describe(),
+                        entry.2
+                    )
+                };
+                let mut message = ::std::format!(
+                    "Converting circular structure to JSON\n    --> starting at object with constructor '{}'",
+                    state.open[start].2
+                );
+                let middle = &state.open[start + 1..];
+                if middle.len() > 3 {
+                    message.extend(middle[..2].iter().map(line));
+                    message.push_str("\n    |     ...");
+                    message.push_str(&line(&middle[middle.len() - 1]));
+                } else {
+                    message.extend(middle.iter().map(line));
+                }
+                message.push_str(&::std::format!("\n    --- {} closes the circle", key.describe()));
+                state.failure = ::core::option::Option::Some(message);
+                ::core::option::Option::None
+            })
+        }
+    }
+
+    impl Drop for JsonOpen {
+        fn drop(&mut self) {
+            JSON.with(|state| state.borrow_mut().open.pop());
+        }
+    }
+
+    /// Passes an operand evaluated before a lock is taken into the read made under it.
+    pub fn operand<A, R>(value: A, read: impl FnOnce(A) -> R) -> R {
+        read(value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reclaimed() -> ! {
+        ::core::panic!("an object reclaimed as unreachable was used")
+    }
+
+    impl<T: Object> Handle<T> {
+        pub fn new(value: T) -> Self {
+            if T::CYCLIC {
+                poll();
+            }
+            #[cfg(debug_assertions)]
+            LIVE.fetch_add(1, Ordering::SeqCst);
+            Self(Arc::new(Node {
+                buffered: AtomicBool::new(false),
+                mark: ::std::sync::atomic::AtomicU32::new(0),
+                value: RwLock::new(Some(value)),
+            }))
+        }
+
+        /// Reads the object under a shared lock released when `read` returns.
+        #[inline]
+        pub fn with<R>(&self, read: impl FnOnce(&T) -> R) -> R {
+            let guard = self.0.value.read().unwrap_or_else(PoisonError::into_inner);
+            match &*guard {
+                Some(value) => read(value),
+                None => reclaimed(),
+            }
+        }
+
+        /// Changes the object under an exclusive lock released when `write` returns.
+        #[inline]
+        pub fn with_mut<R>(&self, write: impl FnOnce(&mut T) -> R) -> R {
+            let mut guard = self.0.value.write().unwrap_or_else(PoisonError::into_inner);
+            match &mut *guard {
+                Some(value) => write(value),
+                None => reclaimed(),
+            }
+        }
+
+        /// JavaScript `===` on objects: the same object.
+        #[inline]
+        pub fn same(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+
+        /// Passes this handle to a collection tracing the object holding it.
+        pub fn trace(&self, tracer: &mut Tracer) {
+            tracer.visit(&self.0);
+        }
+
+        /// A reference that does not keep the object alive (see `Env`; `WeakMap` keys and
+        /// `WeakRef` targets).
+        pub fn downgrade(&self) -> WeakHandle<T> {
+            WeakHandle(Arc::downgrade(&self.0))
+        }
+
+        /// The object's identity: its address, which no other object takes while a handle or
+        /// a weak handle to it exists (a reclaimed object's node stays allocated until then).
+        pub fn address(&self) -> usize {
+            Arc::as_ptr(&self.0).addr()
+        }
+
+        /// Another handle to this object, of no particular class (see `Env`).
+        pub fn env(&self) -> Env
+        where
+            T: Send + Sync,
+        {
+            Env(Some(self.0.clone()))
+        }
+    }
+
+    /// The handle a closure keeps to its environment (the object holding the values it
+    /// captured): owned function values hold the environment (`Env`), so the collector traces
+    /// it through them, and the closure reads it through this weak reference while called.
+    pub struct WeakHandle<T: Object>(Weak<Node<T>>);
+
+    impl<T: Object> WeakHandle<T> {
+        /// Reads the object under a shared lock released when `read` returns. A function
+        /// value holding the environment is being called, so the environment is alive.
+        #[inline]
+        pub fn with<R>(&self, read: impl FnOnce(&T) -> R) -> R {
+            let node = self.0.upgrade().unwrap_or_else(|| reclaimed());
+            let guard = node.value.read().unwrap_or_else(PoisonError::into_inner);
+            match &*guard {
+                Some(value) => read(value),
+                None => reclaimed(),
+            }
+        }
+
+        /// The object while it is alive: neither freed with its last handle nor reclaimed by a
+        /// collection. A collection reclaiming it holds its lock, so this waits for the
+        /// collection to finish and then finds it gone; a handle made before a collection
+        /// counts as one held from outside, which keeps the object alive.
+        pub fn upgrade(&self) -> Option<Handle<T>> {
+            let node = self.0.upgrade()?;
+            let reclaimed = node.value.read().unwrap_or_else(PoisonError::into_inner).is_none();
+            if reclaimed { None } else { Some(Handle(node)) }
+        }
+
+        /// Whether the object is still alive, without making a handle (an object a collection
+        /// has locked counts as alive until the collection decides).
+        pub fn alive(&self) -> bool {
+            let Some(node) = self.0.upgrade() else {
+                return false;
+            };
+            match node.value.try_read() {
+                Ok(guard) => guard.is_some(),
+                Err(TryLockError::Poisoned(guard)) => guard.into_inner().is_some(),
+                Err(TryLockError::WouldBlock) => true,
+            }
+        }
+    }
+
+    /// The environment an owned function value holds (`None` for a closure capturing no
+    /// object): one handle, of any class.
+    #[derive(Default)]
+    pub struct Env(Option<Arc<dyn Erased + Send + Sync>>);
+
+    impl Env {
+        pub fn trace(&self, tracer: &mut Tracer) {
+            if let Some(node) = &self.0 {
+                let node: Arc<dyn Erased> = node.clone();
+                tracer.visit_erased(&node);
+            }
+        }
+    }
+
+    impl Clone for Env {
+        fn clone(&self) -> Self {
+            Self(self.0.clone())
+        }
+    }
+
+    impl Drop for Env {
+        fn drop(&mut self) {
+            // As for `Handle`: the environment may now only be held by a garbage cycle.
+            if let Some(node) = &self.0
+                && Arc::strong_count(node) > 1
+                && node.buffer_once()
+            {
+                let node: Arc<dyn Erased> = node.clone();
+                buffer(Arc::downgrade(&node));
+            }
+        }
+    }
+
+    impl<T: Object> Clone for Handle<T> {
+        #[inline]
+        fn clone(&self) -> Self {
+            Self(Arc::clone(&self.0))
+        }
+    }
+
+    impl<T: Object> Drop for Handle<T> {
+        #[inline]
+        fn drop(&mut self) {
+            // Another handle remains: the object may now only be held by a garbage cycle.
+            if T::CYCLIC
+                && Arc::strong_count(&self.0) > 1
+                && !self.0.buffered.load(Ordering::Relaxed)
+                && !self.0.buffered.swap(true, Ordering::Relaxed)
+            {
+                let weak: Weak<Node<T>> = Arc::downgrade(&self.0);
+                buffer(weak);
+            }
+        }
+    }
+
+    impl<T: Object> PartialEq for Handle<T> {
+        fn eq(&self, other: &Self) -> bool {
+            self.same(other)
+        }
+    }
+
+    impl<T: Object> Eq for Handle<T> {}
+
+    impl<T: Object> ::core::fmt::Debug for Handle<T> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            write!(f, "[object {:p}]", Arc::as_ptr(&self.0))
+        }
+    }
+
+    /// The object a shared cell is (see `Shared`): it holds one value.
+    pub trait Holds: Object + Send + Sync {
+        type Value: Clone;
+        fn wrap(value: Self::Value) -> Self;
+        fn value(&self) -> &Self::Value;
+        fn value_mut(&mut self) -> &mut Self::Value;
+    }
+
+    /// A local shared by a function and the closures capturing it, when its value can hold
+    /// objects on a cycle through function values: an object, so the collector traces it.
+    pub struct Shared<O: Holds>(Handle<O>);
+
+    impl<O: Holds> Shared<O> {
+        pub fn new(value: O::Value) -> Self {
+            Self(Handle::new(O::wrap(value)))
+        }
+
+        pub fn get(&self) -> O::Value {
+            self.0.with(|object| object.value().clone())
+        }
+
+        pub fn set(&self, value: O::Value) {
+            let old = self.0.with_mut(|object| ::core::mem::replace(object.value_mut(), value));
+            drop(old);
+        }
+
+        pub fn trace(&self, tracer: &mut Tracer) {
+            self.0.trace(tracer);
+        }
+    }
+
+    impl<O: Holds> Clone for Shared<O> {
+        fn clone(&self) -> Self {
+            Self(self.0.clone())
+        }
+    }
+
+    impl<O: Holds> PartialEq for Shared<O> {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.same(&other.0)
+        }
+    }
+
+    impl<O: Holds> ::core::fmt::Debug for Shared<O> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            f.write_str("Cell")
+        }
+    }
+
+    /// What a suspended computation keeps that the collector can trace: the values it
+    /// captured (see `Frame`).
+    pub trait Traced: Send + Sync {
+        fn trace(&self, tracer: &mut Tracer);
+    }
+
+    struct FrameBox<S> {
+        value: S,
+        trace: fn(&S, &mut Tracer),
+        /// The locals the body moved out of its future while it is suspended (see `spill`).
+        spilled: Mutex<Option<Arc<dyn Traced>>>,
+        /// The locals nested functions borrow, which the body keeps in cells (see `local`).
+        locals: Mutex<Vec<Weak<dyn Traced>>>,
+    }
+
+    impl<S: Send + Sync> Traced for FrameBox<S> {
+        fn trace(&self, tracer: &mut Tracer) {
+            (self.trace)(&self.value, tracer);
+            // A busy lock: the body is moving its locals; they count as held from outside.
+            if let Ok(spilled) = self.spilled.try_lock()
+                && let Some(spilled) = &*spilled
+            {
+                spilled.trace(tracer);
+            }
+            if let Ok(locals) = self.locals.try_lock() {
+                for local in locals.iter() {
+                    // Only the body's cell and this upgrade: a cell held more often than that
+                    // is not traced, so its objects count as held from outside.
+                    if let Some(local) = local.upgrade()
+                        && Arc::strong_count(&local) == 2
+                    {
+                        local.trace(tracer);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A local of a suspending body that nested functions borrow (see `Frame::local`).
+    struct LocalCell<V> {
+        value: V,
+        trace: fn(&V, &mut Tracer),
+    }
+
+    impl<V: Send + Sync> Traced for LocalCell<V> {
+        fn trace(&self, tracer: &mut Tracer) {
+            (self.trace)(&self.value, tracer);
+        }
+    }
+
+    /// The cell of a local nested functions borrow: the body owns it, and reads the value
+    /// through a borrow of it (see `Frame::local`).
+    pub struct FrameLocal<V>(Arc<LocalCell<V>>);
+
+    impl<V> ::core::ops::Deref for FrameLocal<V> {
+        type Target = V;
+        #[inline]
+        fn deref(&self) -> &V {
+            &self.0.value
+        }
+    }
+
+    /// The locals a body keeps across one `await` or `yield` (see `Frame::spill`).
+    struct SpillCell<V> {
+        value: Mutex<Option<V>>,
+        trace: fn(&V, &mut Tracer),
+    }
+
+    impl<V: Send> Traced for SpillCell<V> {
+        fn trace(&self, tracer: &mut Tracer) {
+            if let Ok(value) = self.value.try_lock()
+                && let Some(value) = &*value
+            {
+                (self.trace)(value, tracer);
+            }
+        }
+    }
+
+    /// Locals moved into a frame for one suspension (see `Frame::spill`).
+    pub struct Spill<V>(Arc<SpillCell<V>>);
+
+    impl<V> Spill<V> {
+        /// Gives the locals back to the body that resumed.
+        pub fn restore(self) -> V {
+            self.0
+                .value
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .expect("spilled locals are restored once")
+        }
+    }
+
+    /// The values a suspended computation captured that can hold objects on a cycle through
+    /// it: a promise reaction's callback, an async function's or a generator's body. The body
+    /// reads them through a borrow of the frame, never copying them out, so the handles they
+    /// hold are the frame's own. What holds the computation (a pending promise's reaction, a
+    /// waiting async function, a generator object) traces them through the frame; a frame
+    /// held more often than expected is not traced, so its objects count as held from
+    /// outside.
+    pub struct Frame<S>(Arc<FrameBox<S>>);
+
+    impl<S: Send + Sync + 'static> Frame<S> {
+        pub fn new(value: S, trace: fn(&S, &mut Tracer)) -> Self {
+            Self(Arc::new(FrameBox {
+                value,
+                trace,
+                spilled: Mutex::new(None),
+                locals: Mutex::new(Vec::new()),
+            }))
+        }
+
+        /// Keeps a local that nested functions borrow (so the body cannot move it into the
+        /// frame when it suspends) in a cell the body owns and the frame traces while the
+        /// body is its only holder. The value never changes: the body and the functions read
+        /// it through a borrow of the cell, so the handles it holds are the cell's own.
+        pub fn local<V: Send + Sync + 'static>(&self, value: V, trace: fn(&V, &mut Tracer)) -> FrameLocal<V> {
+            let cell = Arc::new(LocalCell { value, trace });
+            let traced: Arc<dyn Traced> = cell.clone();
+            let mut locals = self.0.locals.lock().unwrap_or_else(PoisonError::into_inner);
+            // Cells of locals that went out of scope (a loop declares one per iteration).
+            locals.retain(|local| local.strong_count() > 0);
+            locals.push(Arc::downgrade(&traced));
+            drop(locals);
+            FrameLocal(cell)
+        }
+
+        /// Moves the locals a suspending body keeps across an `await` or a `yield` out of its
+        /// future and into the frame, which its holder traces, until `Spill::restore`. A body
+        /// suspends at one point at a time, so the frame holds one set of spilled locals.
+        pub fn spill<V: Send + 'static>(&self, value: V, trace: fn(&V, &mut Tracer)) -> Spill<V> {
+            let cell = Arc::new(SpillCell {
+                value: Mutex::new(Some(value)),
+                trace,
+            });
+            let traced: Arc<dyn Traced> = cell.clone();
+            let previous = self
+                .0
+                .spilled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(traced);
+            drop(previous);
+            Spill(cell)
+        }
+
+        #[inline]
+        pub fn get(&self) -> &S {
+            &self.0.value
+        }
+
+        /// Another handle to the frame: the one the computation's holder traces.
+        pub fn share(&self) -> Self {
+            Self(Arc::clone(&self.0))
+        }
+
+        /// A reference to a frame one callback holds, for the promise holding the callback.
+        pub fn weak(&self) -> FrameRef {
+            let frame: Arc<dyn Traced> = self.0.clone();
+            FrameRef(Arc::downgrade(&frame))
+        }
+
+        /// The frame as its holder keeps it.
+        pub fn erased(self) -> Kept {
+            Kept(self.0)
+        }
+    }
+
+    /// A frame a callback holds once (see `Frame::weak`).
+    pub struct FrameRef(Weak<dyn Traced>);
+
+    impl FrameRef {
+        /// Passes the frame's handles while the callback is its only holder.
+        pub fn trace(&self, tracer: &mut Tracer) {
+            if let Some(frame) = self.0.upgrade()
+                && Arc::strong_count(&frame) == 2
+            {
+                frame.trace(tracer);
+            }
+        }
+    }
+
+    /// A frame its holder shares with the body it suspended (see `Frame::share`).
+    pub struct Kept(Arc<dyn Traced>);
+
+    impl Kept {
+        /// Passes the frame's handles while only the holder and its body hold the frame.
+        pub fn trace(&self, tracer: &mut Tracer) {
+            if Arc::strong_count(&self.0) <= 2 {
+                self.0.trace(tracer);
+            }
+        }
+    }
+
+    /// A static class field: a lazily initialized shared cell.
+    pub struct Static<T>(RwLock<T>);
+
+    impl<T> Static<T> {
+        pub fn new(value: T) -> Self {
+            Self(RwLock::new(value))
+        }
+
+        pub fn with<R>(&self, read: impl FnOnce(&T) -> R) -> R {
+            read(&self.0.read().unwrap_or_else(PoisonError::into_inner))
+        }
+
+        pub fn with_mut<R>(&self, write: impl FnOnce(&mut T) -> R) -> R {
+            write(&mut self.0.write().unwrap_or_else(PoisonError::into_inner))
+        }
+    }
+
+    /// Buffers a node of another runtime (a promise) whose handle is dropped while others
+    /// remain, as `Handle`'s drop does for an object: it may now only be held by a garbage cycle.
+    pub fn candidate(node: Weak<dyn Erased>) {
+        buffer(node);
+    }
+
+    /// A node the collector has locked: an object (`RwLock`) or a promise (`Mutex`).
+    pub enum Guard<'a> {
+        Object(RwLockWriteGuard<'a, dyn Locked + 'a>),
+        Mutex(MutexGuard<'a, dyn Locked + 'a>),
+    }
+
+    impl<'a> Guard<'a> {
+        /// Locks a promise's state for the collector, unless another thread holds it.
+        pub fn try_mutex(mutex: &'a Mutex<dyn Locked + 'a>) -> Option<Self> {
+            match mutex.try_lock() {
+                Ok(guard) => Some(Guard::Mutex(guard)),
+                Err(TryLockError::Poisoned(poisoned)) => Some(Guard::Mutex(poisoned.into_inner())),
+                Err(TryLockError::WouldBlock) => None,
+            }
+        }
+    }
+
+    impl<'a> ::core::ops::Deref for Guard<'a> {
+        type Target = dyn Locked + 'a;
+        fn deref(&self) -> &(dyn Locked + 'a) {
+            match self {
+                Guard::Object(guard) => &**guard,
+                Guard::Mutex(guard) => &**guard,
+            }
+        }
+    }
+
+    impl<'a> ::core::ops::DerefMut for Guard<'a> {
+        fn deref_mut(&mut self) -> &mut (dyn Locked + 'a) {
+            match self {
+                Guard::Object(guard) => &mut **guard,
+                Guard::Mutex(guard) => &mut **guard,
+            }
+        }
+    }
+
+    /// A node seen by the collector: an object of any class, or a promise.
+    pub trait Erased {
+        /// Marks it as buffered unless it is (whether it was not), for a cyclic type.
+        fn buffer_once(&self) -> bool;
+        fn unbuffer(&self);
+        /// Clear the traversal mark. Garbage stays buffered while it is reclaimed.
+        fn finish(&self, garbage: bool);
+        fn mark(&self) -> u32;
+        /// Numbers it (discovery) or clears its number.
+        fn number(&self, mark: u32);
+        fn try_lock(&self) -> Option<Guard<'_>>;
+    }
+
+    /// A node write-locked by the collector.
+    pub trait Locked {
+        fn trace(&self, tracer: &mut Tracer);
+        /// Drops the value of an unreachable object.
+        fn clear(&mut self);
+    }
+
+    impl<T: Object> Erased for Node<T> {
+        fn buffer_once(&self) -> bool {
+            T::CYCLIC && !self.buffered.load(Ordering::Relaxed) && !self.buffered.swap(true, Ordering::Relaxed)
+        }
+
+        fn unbuffer(&self) {
+            self.buffered.store(false, Ordering::Relaxed);
+        }
+
+        fn finish(&self, garbage: bool) {
+            self.mark.store(0, Ordering::Relaxed);
+            if garbage {
+                self.buffered.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn mark(&self) -> u32 {
+            self.mark.load(Ordering::Relaxed)
+        }
+
+        fn number(&self, mark: u32) {
+            self.mark.store(mark, Ordering::Relaxed);
+        }
+
+        fn try_lock(&self) -> Option<Guard<'_>> {
+            // Erase the value before locking so the guards fit in one vector.
+            // This avoids a heap allocation per object on every collection.
+            let value: &RwLock<dyn Locked> = &self.value;
+            match value.try_write() {
+                Ok(guard) => Some(Guard::Object(guard)),
+                Err(TryLockError::Poisoned(poisoned)) => Some(Guard::Object(poisoned.into_inner())),
+                Err(TryLockError::WouldBlock) => None,
+            }
+        }
+    }
+
+    impl<T: Object> Locked for Option<T> {
+        fn trace(&self, tracer: &mut Tracer) {
+            if let Some(value) = self {
+                value.trace(tracer);
+            }
+        }
+
+        fn clear(&mut self) {
+            drop(self.take());
+        }
+    }
+
+    /// Fewest buffered candidates that start a collection.
+    const MIN_THRESHOLD: usize = 1024;
+
+    /// Held by the one collection running at a time (of any thread).
+    static COLLECTING: ::std::sync::Mutex<()> = ::std::sync::Mutex::new(());
+
+    struct Collector {
+        roots: RefCell<Vec<Weak<dyn Erased>>>,
+        threshold: Cell<usize>,
+    }
+
+    impl Drop for Collector {
+        // A thread ending: its candidates are collected now. Handles dropped meanwhile cannot
+        // be buffered any more; their objects are left unbuffered for other threads.
+        fn drop(&mut self) {
+            let roots = ::core::mem::take(self.roots.get_mut());
+            if !roots.is_empty() {
+                let _running = COLLECTING.lock().unwrap_or_else(PoisonError::into_inner);
+                scan(roots);
+            }
+        }
+    }
+
+    ::std::thread_local! {
+        static COLLECTOR: Collector = const {
+            Collector {
+                roots: RefCell::new(Vec::new()),
+                threshold: Cell::new(MIN_THRESHOLD),
+            }
+        };
+    }
+
+    fn buffer(node: Weak<dyn Erased>) {
+        let refused = COLLECTOR
+            .try_with(|collector| match collector.roots.try_borrow_mut() {
+                Ok(mut roots) => {
+                    roots.push(node);
+                    None
+                }
+                Err(_) => Some(node),
+            })
+            .unwrap_or(None);
+        if let Some(node) = refused.and_then(|node| node.upgrade()) {
+            node.unbuffer();
+        }
+    }
+
+    /// Collects the garbage cycles among the buffered candidates of this thread now, waiting
+    /// for a collection another thread is running.
+    pub fn collect() {
+        let _ = COLLECTOR.try_with(|collector| {
+            let running = COLLECTING.lock().unwrap_or_else(PoisonError::into_inner);
+            run(collector, running);
+        });
+    }
+
+    #[inline]
+    fn poll() {
+        let _ = COLLECTOR.try_with(|collector| {
+            if collector.roots.borrow().len() >= collector.threshold.get() {
+                // Another thread is collecting: keep the candidates for a later poll.
+                let running = match COLLECTING.try_lock() {
+                    Ok(running) => running,
+                    Err(::std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                    Err(::std::sync::TryLockError::WouldBlock) => return,
+                };
+                run(collector, running);
+            }
+        });
+    }
+
+    fn run(collector: &Collector, running: ::std::sync::MutexGuard<'_, ()>) {
+        let roots = ::core::mem::take(&mut *collector.roots.borrow_mut());
+        // Clearing garbage drops handles, which may buffer new candidates (objects outside
+        // it) for the next collection.
+        let (visited, survivors) = scan(roots);
+        drop(running);
+        collector.threshold.set(visited.saturating_add(survivors).max(MIN_THRESHOLD));
+    }
+
+    /// Each frontier holds its references at stable addresses until the write
+    /// guards borrowing them have been released. Discovery can append another
+    /// frontier without moving any reference already borrowed.
+    struct Batch {
+        nodes: Vec<Arc<dyn Erased>>,
+        next: OnceCell<Box<Batch>>,
+    }
+
+    impl Drop for Batch {
+        fn drop(&mut self) {
+            // Release the frontiers of a deep graph iteratively.
+            let mut next = self.next.take();
+            while let Some(mut batch) = next {
+                next = batch.next.take();
+            }
+        }
+    }
+
+    /// Trial deletion over the objects reachable from `roots`, freeing the unreachable ones.
+    /// Returns the numbers visited and still alive.
+    fn scan(roots: Vec<Weak<dyn Erased>>) -> (usize, usize) {
+        // Discover the subgraph: every object reachable from a candidate through traced
+        // fields, numbered in `nodes` order (its mark is its index plus one), each held once by
+        // `nodes`.
+        let mut nodes: Vec<Arc<dyn Erased>> = Vec::with_capacity(roots.len());
+        for root in roots {
+            if let Some(node) = root.upgrade() {
+                node.unbuffer();
+                if node.mark() == 0 {
+                    nodes.push(node);
+                    node_number(&nodes);
+                }
+            }
+        }
+        let mut tracer = Tracer {
+            incoming: vec![0; nodes.len()],
+            found: Vec::new(),
+            edges: Vec::with_capacity(nodes.len()),
+        };
+        let mut starts = Vec::with_capacity(nodes.len() + 1);
+        let first = Batch { nodes, next: OnceCell::new() };
+        let mut batch = &first;
+        let mut nodes = Vec::with_capacity(first.nodes.len());
+        let mut locked = Vec::with_capacity(first.nodes.len());
+        loop {
+            for node in &batch.nodes {
+                let guard = node.try_lock();
+                starts.push(tracer.edges.len());
+                if let Some(guard) = &guard {
+                    guard.trace(&mut tracer);
+                }
+                nodes.push(node);
+                locked.push(guard);
+            }
+            if tracer.found.is_empty() {
+                break;
+            }
+            batch = batch.next.get_or_init(|| Box::new(Batch {
+                nodes: ::std::mem::take(&mut tracer.found),
+                next: OnceCell::new(),
+            }));
+        }
+        starts.push(tracer.edges.len());
+        // Alive: an object the collector could not lock, one with a handle held from outside
+        // the subgraph (`nodes` holds one handle to each), and everything those reach.
+        let mut alive = vec![false; nodes.len()];
+        let mut pending = Vec::new();
+        for (position, node) in nodes.iter().enumerate() {
+            if locked[position].is_none()
+                || Arc::strong_count(node) - 1 > tracer.incoming[position] as usize
+            {
+                alive[position] = true;
+                pending.push(position);
+            }
+        }
+        while let Some(position) = pending.pop() {
+            for &to in &tracer.edges[starts[position]..starts[position + 1]] {
+                if !alive[to as usize] {
+                    alive[to as usize] = true;
+                    pending.push(to as usize);
+                }
+            }
+        }
+        // The garbage: marked as buffered (dropping handles to it buffers nothing), then its
+        // values dropped, which drops the handles among them and those to objects outside.
+        // `nodes` still holds every object, so none is freed while its lock is held.
+        let mut survivors = 0;
+        for (node, &live) in nodes.iter().zip(&alive) {
+            survivors += usize::from(live);
+            node.finish(!live);
+        }
+        for (position, guard) in locked.iter_mut().enumerate() {
+            if let (false, Some(guard)) = (alive[position], guard) {
+                guard.clear();
+            }
+        }
+        drop(locked);
+        (nodes.len(), survivors)
+    }
+
+    /// Numbers the object just pushed to `nodes`.
+    fn node_number(nodes: &[Arc<dyn Erased>]) {
+        if let Some(node) = nodes.last() {
+            node.number(nodes.len() as u32);
+        }
+    }
+}
+
 /// JavaScript promises, async functions and the event loop, embedded in generated code that
 /// uses them (see docs/language/async.md).
 ///
@@ -44650,47 +45621,553 @@ pub mod __tsr_async {
         Method(F),
     }
 
+    // Promises as nodes of the cycle collector (`__tsr_object`), inserted into `__tsr_async` when
+    // the program has both (see docs/language/classes.md#reference-cycles). A traced value
+    // holding a promise passes it to the collection with the function tracing its value type;
+    // the collection locks the promise's state like an object's, counts the handles to it, and
+    // follows its fulfilled value. A pending promise also passes what its reactions hold that
+    // the collector can see: the frames of `then` and `finally` callbacks (the values they
+    // captured), the promise a `then` settles, and the async function an `await` resumes,
+    // itself a node that passes its captured values (with the locals it moved into its frame
+    // while it waits) and the promise it settles, and a combinator's reaction passes the promise
+    // the combinator settles, which follows the values the combinator gathered. A rejected
+    // promise follows the class instance it was rejected with. Everything else (other
+    // reactions, observers) stays untraced, so the objects it reaches count as held from
+    // outside.
 
-    // @suspended-frames
-    /// What the cycle collector traces through a pending promise's reactions, and through an
-    /// async function waiting in one: nothing unless the program has objects on reference
-    /// cycles, which replaces these with the definitions in `promise_cycles.rs`.
-    type Frames = ::core::marker::PhantomData<()>;
-    type TaskFrame = ::core::marker::PhantomData<()>;
-
-    fn task_frames(_: &Waker) -> Frames {
-        ::core::marker::PhantomData
+    /// What one reaction of a pending promise holds that the collector traces.
+    enum Held {
+        /// A callback's frame, which only the callback holds.
+        Frame(super::__tsr_object::FrameRef),
+        /// A promise or an async function the reaction holds once.
+        Node(::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync>),
+        /// The values a combinator gathered so far, which the promise it settles traces
+        /// (every reaction holding them holds that promise too).
+        Values(::std::sync::Weak<dyn GatheredValues>, ValuesHook),
     }
 
-    fn add_frames(_: &mut Frames, _: Frames) {}
+    /// Passes the handles the values a combinator gathered hold (`AnyValue`s of the types
+    /// the emitter knows).
+    pub type ValuesHook = fn(&[Option<AnyValue>], &mut super::__tsr_object::Tracer);
 
-    /// What a combinator's reaction holds: the promise it settles.
-    fn settles<U>(_: &Promise<U>) -> Frames {
-        ::core::marker::PhantomData
+    /// How the collector traces the values `Promise.all` gathered.
+    type Values = Option<ValuesHook>;
+
+    /// The values a combinator gathered so far.
+    trait GatheredValues: Send + Sync {
+        fn trace_values(&self, hook: ValuesHook, tracer: &mut super::__tsr_object::Tracer);
     }
 
-    /// How the collector traces the values `Promise.all` gathered: not at all.
-    type Values = ::core::marker::PhantomData<()>;
-
-    /// Lets the promise a combinator settles trace the values it gathered.
-    fn trace_gathered<R, F>(_: &Promise<R>, _: &Arc<Mutex<Gather<F>>>, _: Values) {}
-
-    /// What a queued reaction keeps of the settled promise it reacts to: nothing.
-    type Reacted<T> = ::core::marker::PhantomData<fn(T)>;
-
-    fn reacted<T>(_: &Promise<T>, _: &Result<T, Error>) -> Reacted<T> {
-        ::core::marker::PhantomData
+    impl<F: Send> GatheredValues for Mutex<Gather<F>> {
+        fn trace_values(&self, hook: ValuesHook, tracer: &mut super::__tsr_object::Tracer) {
+            // A busy lock: a value is arriving; the values count as held from outside.
+            if let Ok(gather) = self.try_lock() {
+                hook(&gather.values, tracer);
+            }
+        }
     }
 
-    /// A rejected promise's unhandled-rejection check let go of it.
-    fn released<T>(_: &Arc<Shared<T>>) {}
+    /// Lets the promise a combinator settles trace the values it gathered: the reactions
+    /// holding them each hold that promise (a pending one traces the promise, a queued one
+    /// holds it from outside), so they can only be garbage together with it.
+    fn trace_gathered<R: Clone + Send + 'static, F: Send + 'static>(
+        result: &Promise<R>,
+        gather: &Arc<Mutex<Gather<F>>>,
+        traced: Values,
+    ) {
+        if let Some(hook) = traced {
+            let values: ::std::sync::Weak<dyn GatheredValues> =
+                Arc::downgrade(gather) as ::std::sync::Weak<Mutex<Gather<F>>>;
+            lock(&result.0).frames.push(Held::Values(values, hook));
+        }
+    }
 
-    /// Marks a suspended computation (an async function, an async generator) as polled with
-    /// `waker` until `leave_waiting`.
-    pub fn enter_waiting<W: ?Sized>(_: &Arc<W>, _: &Waker) {}
+    /// `Promise.all` whose result traces the values it gathered with `hook`.
+    pub fn all_traced<T: Clone + Send + 'static>(
+        promises: Vec<Promise<T>>,
+        hook: ValuesHook,
+    ) -> Promise<Vec<T>> {
+        gather_array(promises.iter().map(Promise::erased).collect(), Some(hook))
+    }
 
-    pub fn leave_waiting() {}
-    // @suspended-frames-end
+    /// `Promise.allSettled` whose result traces the values it gathered with `hook`.
+    pub fn all_settled_traced<T: Clone + Send + 'static, R: Clone + Send + 'static>(
+        promises: Vec<Promise<T>>,
+        map: fn(Result<T, Error>) -> R,
+        hook: ValuesHook,
+    ) -> Promise<Vec<R>> {
+        gather_array(
+            promises
+                .iter()
+                .map(|promise| promise.settled(map))
+                .collect(),
+            Some(hook),
+        )
+    }
+
+    /// `all_erased` whose result traces the values it gathered with `hook`.
+    pub fn all_erased_traced<R: Clone + Send + 'static>(
+        promises: Vec<Erased>,
+        finish: impl FnOnce(Vec<Option<AnyValue>>) -> R + Send + 'static,
+        hook: ValuesHook,
+    ) -> Promise<R> {
+        gather(promises, finish, Some(hook))
+    }
+
+    type Frames = Vec<Held>;
+
+    /// What a waiting async function holds that the collector traces: its frame (the values
+    /// it captured) and the promise it settles, which its body holds once.
+    #[derive(Default)]
+    struct TaskFrame(Option<(super::__tsr_object::Kept, Settles)>);
+
+    /// The promise an async function settles, as a node of the collection.
+    type Settles = ::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync>;
+
+    type Waiting = (::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync>, Waker);
+
+    ::std::thread_local! {
+        /// The suspended computations (async functions, async generators) being polled on this
+        /// thread, innermost last, with the wakers they are polled with.
+        static WAITING: ::core::cell::RefCell<Vec<Waiting>> =
+            const { ::core::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Marks `node`, a suspended computation the collector can trace, as polled with `waker`
+    /// until `leave_waiting`: an `await` it reaches holds it through that waker.
+    pub fn enter_waiting<W: super::__tsr_object::Erased + Send + Sync + 'static>(
+        node: &Arc<W>,
+        waker: &Waker,
+    ) {
+        let weak: ::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync> =
+            Arc::downgrade(node) as ::std::sync::Weak<W>;
+        let _ = WAITING.try_with(|waiting| waiting.borrow_mut().push((weak, waker.clone())));
+    }
+
+    pub fn leave_waiting() {
+        let left = WAITING.try_with(|waiting| waiting.borrow_mut().pop());
+        drop(left);
+    }
+
+    /// The suspended computation an `await` polled with `waker` resumes, when its reaction
+    /// holds it through that waker (and nothing else polls the awaiting future).
+    fn task_frames(waker: &Waker) -> Frames {
+        WAITING
+            .try_with(|waiting| match waiting.borrow().last() {
+                Some((node, polled)) if polled.will_wake(waker) => {
+                    ::std::vec![Held::Node(node.clone())]
+                }
+                _ => Vec::new(),
+            })
+            .unwrap_or_default()
+    }
+
+    fn add_frames(frames: &mut Frames, more: Frames) {
+        frames.extend(more);
+    }
+
+    /// What a combinator's reaction (`Promise.all`, `race`, `any`, `allSettled`) holds that the
+    /// collector traces: the promise it settles, which it holds once. That promise traces what
+    /// the combinator gathered so far when the program gave it a hook (see `all_traced`).
+    fn settles<U: Clone + Send + 'static>(promise: &Promise<U>) -> Frames {
+        ::std::vec![held_promise(promise)]
+    }
+
+    fn trace_held(held: &[Held], tracer: &mut super::__tsr_object::Tracer) {
+        for held in held {
+            match held {
+                Held::Frame(frame) => frame.trace(tracer),
+                Held::Node(node) => {
+                    if let Some(node) = node.upgrade() {
+                        let node: Arc<dyn super::__tsr_object::Erased> = node;
+                        tracer.visit_erased(&node);
+                    }
+                }
+                Held::Values(values, hook) => {
+                    if let Some(values) = values.upgrade() {
+                        values.trace_values(*hook, tracer);
+                    }
+                }
+            }
+        }
+    }
+
+    fn held_promise<U: Clone + Send + 'static>(promise: &Promise<U>) -> Held {
+        // A collection may find it alive through another handle: dropping that one makes it a
+        // candidate again, as for a promise a traced value holds.
+        let _ = promise.0.rebuffer.set(rebuffer::<U>);
+        let node: ::std::sync::Weak<dyn super::__tsr_object::Erased + Send + Sync> =
+            Arc::downgrade(&promise.0) as ::std::sync::Weak<Shared<U>>;
+        Held::Node(node)
+    }
+
+    impl super::__tsr_object::Erased for Task {
+        fn buffer_once(&self) -> bool {
+            !self.buffered.load(Ordering::Relaxed) && !self.buffered.swap(true, Ordering::Relaxed)
+        }
+
+        fn unbuffer(&self) {
+            self.buffered.store(false, Ordering::Relaxed);
+        }
+
+        fn finish(&self, garbage: bool) {
+            self.mark.store(0, Ordering::Relaxed);
+            if garbage {
+                self.buffered.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn mark(&self) -> u32 {
+            self.mark.load(Ordering::Relaxed)
+        }
+
+        fn number(&self, mark: u32) {
+            self.mark.store(mark, Ordering::Relaxed);
+        }
+
+        fn try_lock(&self) -> Option<super::__tsr_object::Guard<'_>> {
+            let state: &Mutex<dyn super::__tsr_object::Locked> = &self.state;
+            super::__tsr_object::Guard::try_mutex(state)
+        }
+    }
+
+    impl super::__tsr_object::Locked for TaskState {
+        fn trace(&self, tracer: &mut super::__tsr_object::Tracer) {
+            if self.future.is_some()
+                && let Some((frame, promise)) = &self.frame.0
+            {
+                frame.trace(tracer);
+                if let Some(promise) = promise.upgrade() {
+                    let promise: Arc<dyn super::__tsr_object::Erased> = promise;
+                    tracer.visit_erased(&promise);
+                }
+            }
+        }
+
+        fn clear(&mut self) {
+            // Nothing can resume the async function any more: drop its body.
+            let future = self.future.take();
+            let frame = ::core::mem::take(&mut self.frame);
+            drop((future, frame));
+        }
+    }
+
+    /// `spawn` of an async function whose captured values are in `frame` (its body reads
+    /// them through a borrow of the frame).
+    pub fn spawn_traced<T: Clone + Send + 'static, S: Send + Sync + 'static>(
+        frame: super::__tsr_object::Frame<S>,
+        body: impl Future<Output = Result<T, Error>> + Send + 'static,
+    ) -> Promise<T> {
+        let promise = Promise::pending();
+        let target = promise.clone();
+        let settles = task_target(&promise);
+        Task::start_with(
+            async move { target.complete(body.await) },
+            TaskFrame(Some((frame.erased(), settles))),
+        );
+        promise
+    }
+
+    /// `spawn_promise` with the captured values in `frame`.
+    pub fn spawn_promise_traced<T: Clone + Send + 'static, S: Send + Sync + 'static>(
+        frame: super::__tsr_object::Frame<S>,
+        body: impl Future<Output = Result<Promise<T>, Error>> + Send + 'static,
+    ) -> Promise<T> {
+        let promise = Promise::pending();
+        let target = promise.clone();
+        let settles = task_target(&promise);
+        Task::start_with(
+            async move { target.complete_promise(body.await) },
+            TaskFrame(Some((frame.erased(), settles))),
+        );
+        promise
+    }
+
+    /// The promise as a node of the collection, for what holds it once and traces it (an
+    /// async generator's request, see `async_generator_cycles.rs`).
+    pub fn held_node<T: Clone + Send + 'static>(promise: &Promise<T>) -> Settles {
+        task_target(promise)
+    }
+
+    fn task_target<T: Clone + Send + 'static>(promise: &Promise<T>) -> Settles {
+        let _ = promise.0.rebuffer.set(rebuffer::<T>);
+        Arc::downgrade(&promise.0) as ::std::sync::Weak<Shared<T>>
+    }
+
+    /// A `then` callback, with the frame of the values it captured when it has one.
+    pub type Framed<F> = (Option<super::__tsr_object::FrameRef>, F);
+
+    impl<T: Clone + Send + 'static> Promise<T> {
+        /// `then` with callbacks holding frames: the promise traces them while it is pending.
+        pub fn then_traced<U: Clone + Send + 'static>(
+            &self,
+            fulfilled: Framed<impl FnOnce(T) -> Result<U, Error> + Send + 'static>,
+            rejected: Framed<impl FnOnce(Error) -> Result<U, Error> + Send + 'static>,
+        ) -> Promise<U> {
+            let derived = Promise::pending();
+            let target = derived.clone();
+            let held = framed_held(fulfilled.0, rejected.0, &derived);
+            let (fulfilled, rejected) = (fulfilled.1, rejected.1);
+            self.subscribe_with(
+                Box::new(move |outcome| {
+                    target.complete(match outcome {
+                        Ok(value) => fulfilled(value),
+                        Err(error) => rejected(error),
+                    });
+                }),
+                held,
+            );
+            derived
+        }
+
+        /// `then_promise` with callbacks holding frames.
+        pub fn then_promise_traced<U: Clone + Send + 'static>(
+            &self,
+            fulfilled: Framed<impl FnOnce(T) -> Result<Promise<U>, Error> + Send + 'static>,
+            rejected: Framed<impl FnOnce(Error) -> Result<Promise<U>, Error> + Send + 'static>,
+        ) -> Promise<U> {
+            let derived = Promise::pending();
+            let target = derived.clone();
+            let held = framed_held(fulfilled.0, rejected.0, &derived);
+            let (fulfilled, rejected) = (fulfilled.1, rejected.1);
+            self.subscribe_with(
+                Box::new(move |outcome| {
+                    target.complete_promise(match outcome {
+                        Ok(value) => fulfilled(value),
+                        Err(error) => rejected(error),
+                    });
+                }),
+                held,
+            );
+            derived
+        }
+
+        /// `finally` with a callback holding a frame.
+        pub fn finally_traced<V: Clone + Send + 'static>(
+            &self,
+            on_finally: Framed<impl FnOnce() -> Result<Promise<V>, Error> + Send + 'static>,
+        ) -> Self {
+            let (frame, on_finally) = on_finally;
+            let shared = Arc::new(Mutex::new(Some(on_finally)));
+            let other = Arc::clone(&shared);
+            self.then_promise_traced(
+                (
+                    frame,
+                    move |value| {
+                        let waited: Promise<V> = take_once(&shared)()?;
+                        Ok(waited.then(move |_| Ok(value), Err))
+                    },
+                ),
+                (
+                    None,
+                    move |error| {
+                        let waited: Promise<V> = take_once(&other)()?;
+                        Ok(waited.then(move |_| Err(error), Err))
+                    },
+                ),
+            )
+        }
+
+        /// `finally_value` with a callback holding a frame.
+        pub fn finally_value_traced<V>(
+            &self,
+            on_finally: Framed<impl FnOnce() -> Result<V, Error> + Send + 'static>,
+        ) -> Self {
+            let (frame, on_finally) = on_finally;
+            self.finally_traced((frame, move || on_finally().map(|_| Promise::direct(()))))
+        }
+    }
+
+    fn framed_held<U: Clone + Send + 'static>(
+        fulfilled: Option<super::__tsr_object::FrameRef>,
+        rejected: Option<super::__tsr_object::FrameRef>,
+        derived: &Promise<U>,
+    ) -> Frames {
+        let mut held: Frames = fulfilled.into_iter().chain(rejected).map(Held::Frame).collect();
+        held.push(held_promise(derived));
+        held
+    }
+
+    impl<T: Clone + Send + 'static> super::__tsr_object::Erased for Shared<T> {
+        fn buffer_once(&self) -> bool {
+            !self.buffered.load(Ordering::Relaxed) && !self.buffered.swap(true, Ordering::Relaxed)
+        }
+
+        fn unbuffer(&self) {
+            self.buffered.store(false, Ordering::Relaxed);
+        }
+
+        fn finish(&self, garbage: bool) {
+            self.mark.store(0, Ordering::Relaxed);
+            if garbage {
+                self.buffered.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn mark(&self) -> u32 {
+            self.mark.load(Ordering::Relaxed)
+        }
+
+        fn number(&self, mark: u32) {
+            self.mark.store(mark, Ordering::Relaxed);
+        }
+
+        fn try_lock(&self) -> Option<super::__tsr_object::Guard<'_>> {
+            let inner: &Mutex<dyn super::__tsr_object::Locked> = &self.inner;
+            super::__tsr_object::Guard::try_mutex(inner)
+        }
+    }
+
+    impl<T: Clone + Send + 'static> super::__tsr_object::Locked for Inner<T> {
+        fn trace(&self, tracer: &mut super::__tsr_object::Tracer) {
+            match (&self.state, self.hook) {
+                (State::Fulfilled(value), Some(hook)) => hook(value, tracer),
+                (State::Pending(_), _) => trace_held(&self.frames, tracer),
+                (State::Rejected(error), _) => trace_error(error, tracer),
+                _ => {}
+            }
+        }
+
+        fn clear(&mut self) {
+            // Nothing can reach the promise any more: drop what it holds.
+            let state = ::core::mem::replace(&mut self.state, State::Pending(Vec::new()));
+            let observers = ::core::mem::take(&mut self.observers);
+            let init = self.then_init.take();
+            let frames = ::core::mem::take(&mut self.frames);
+            drop((state, observers, init, frames));
+        }
+    }
+
+    /// Passes the handles a rejection's thrown object holds (a class instance, see
+    /// `__tsr_thrown_trace`), and those of its cause and aggregated errors, each while only
+    /// this error holds it: a copy of the error elsewhere (a `catch` holding it) holds the
+    /// same value, so its objects count as held from outside.
+    fn trace_error(error: &Error, tracer: &mut super::__tsr_object::Tracer) {
+        for thrown in [&error.value, &error.instance].into_iter().flatten() {
+            if Arc::strong_count(thrown) == 1 {
+                super::__tsr_thrown_trace(&**thrown, tracer);
+            }
+        }
+        if let Some(cause) = &error.cause
+            && Arc::strong_count(cause) == 1
+        {
+            trace_error(cause, tracer);
+        }
+        if let Some(errors) = &error.errors
+            && Arc::strong_count(errors) == 1
+        {
+            for error in errors.iter() {
+                trace_error(error, tracer);
+            }
+        }
+    }
+
+    /// What a queued reaction keeps of the rejected promise it reacts to: its copy of the
+    /// error holds the thrown object too, so a collection meanwhile finds the promise alive;
+    /// once the reaction ran, the promise is a candidate again.
+    struct Reacted<T: Clone + Send + 'static>(Option<::std::sync::Weak<Shared<T>>>);
+
+    fn reacted<T: Clone + Send + 'static>(
+        promise: &Promise<T>,
+        outcome: &Result<T, Error>,
+    ) -> Reacted<T> {
+        Reacted(match outcome {
+            Err(error) if holds_thrown(error) => Some(Arc::downgrade(&promise.0)),
+            _ => None,
+        })
+    }
+
+    impl<T: Clone + Send + 'static> Drop for Reacted<T> {
+        fn drop(&mut self) {
+            if let Some(node) = self.0.take().and_then(|node| node.upgrade()) {
+                released(&node);
+            }
+        }
+    }
+
+    /// A rejected promise the unhandled-rejection check or a reaction let go of may now only
+    /// be held by a garbage cycle.
+    fn released<T: Clone + Send + 'static>(node: &Arc<Shared<T>>) {
+        if let Some(rebuffer) = node.rebuffer.get() {
+            rebuffer(node);
+        }
+    }
+
+    /// Whether a rejection's error can hold objects (see `trace_error`).
+    fn holds_thrown(error: &Error) -> bool {
+        error.value.is_some()
+            || error.instance.is_some()
+            || error.cause.is_some()
+            || error.errors.is_some()
+    }
+
+    fn rebuffer<T: Clone + Send + 'static>(node: &Arc<Shared<T>>) {
+        use super::__tsr_object::Erased as _;
+        // A settled promise whose value the collector does not trace leads nowhere: as a
+        // candidate it would only be found alive, and lose its turn before what holds it
+        // (traced later in the same collection) could give it a hook.
+        let leads = match node.inner.try_lock() {
+            Ok(inner) => match inner.state {
+                State::Pending(_) => true,
+                State::Fulfilled(_) => inner.hook.is_some(),
+                State::Rejected(ref error) => holds_thrown(error),
+            },
+            Err(_) => true,
+        };
+        if leads && Arc::strong_count(node) > 1 && node.buffer_once() {
+            let node: Arc<dyn super::__tsr_object::Erased> = node.clone();
+            super::__tsr_object::candidate(Arc::downgrade(&node));
+        }
+    }
+
+    impl<T: Clone + Send + 'static> Promise<T> {
+        /// Passes this promise to a collection tracing a value holding it; `hook` passes the
+        /// handles its fulfilled value holds.
+        pub fn trace(
+            &self,
+            tracer: &mut super::__tsr_object::Tracer,
+            hook: fn(&T, &mut super::__tsr_object::Tracer),
+        ) {
+            if self.0.mark.load(Ordering::Relaxed) == 0 {
+                // Unnumbered, so the collection does not hold its lock.
+                let mut inner = match self.0.inner.try_lock() {
+                    Ok(inner) => Some(inner),
+                    Err(::std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                    Err(::std::sync::TryLockError::WouldBlock) => None,
+                };
+                if let Some(inner) = inner.as_mut() {
+                    inner.hook.get_or_insert(hook);
+                }
+                drop(inner);
+                let _ = self.0.rebuffer.set(rebuffer::<T>);
+            }
+            let node: Arc<dyn super::__tsr_object::Erased> = self.0.clone();
+            tracer.visit_erased(&node);
+        }
+    }
+
+    impl<T: Clone + Send + 'static> Resolver<T> {
+        /// Passes the promise these resolving functions settle to a collection.
+        pub fn trace(
+            &self,
+            tracer: &mut super::__tsr_object::Tracer,
+            hook: fn(&T, &mut super::__tsr_object::Tracer),
+        ) {
+            self.0.trace(tracer, hook);
+            if let Some(marker) = &self.1 {
+                marker.trace(tracer, hook);
+            }
+        }
+    }
+
+    impl<T> Drop for Promise<T> {
+        fn drop(&mut self) {
+            if let Some(rebuffer) = self.0.rebuffer.get() {
+                rebuffer(&self.0);
+            }
+        }
+    }
+
 
     /// A rejected promise, checked for a handler once the microtask queue is empty.
     trait Tracked: Send + Sync {
@@ -45505,7 +46982,7 @@ pub mod __tsr_async {
 
     /// How a promise's value is traced: nothing unless the program has objects on reference
     /// cycles, which replaces this with a function of the collector's `Tracer`.
-    type Hook<T> = ::core::marker::PhantomData<fn(&T)>;
+    type Hook<T> = Option<fn(&T, &mut super::__tsr_object::Tracer)>;
 
     /// A promise's state, and what the cycle collector keeps about it (see
     /// `__tsr_object::Erased`): a promise reached from a traced value is a node of the graph
@@ -46313,9 +47790,12 @@ pub mod __tsr_async {
     /// of another module instantiates its graph, which takes `9 + 2 * height` jobs from that
     /// call (`height`: the depth of the loader's depth-first walk of the module's static imports),
     /// and an import while that is in flight waits for it as well as for its own 8 jobs. `job` is
-    /// the module's instantiation, shared by every import of it (see docs/modules/resolution.md).
+    /// the module's instantiation, shared by every import of it, and `graph` those of the other
+    /// modules it imports statically: they are instantiated with it, whether or not an import of
+    /// their own is in flight (see docs/modules/resolution.md).
     pub fn import<T: Clone + Send + 'static>(
         job: &'static Mutex<Option<Promise<()>>>,
+        graph: Vec<&'static Mutex<Option<Promise<()>>>>,
         loaded: bool,
         height: usize,
         value: impl FnOnce() -> T + Send + 'static,
@@ -46327,15 +47807,26 @@ pub mod __tsr_async {
             }
             promise
         }
-        let instantiated = if loaded {
-            Promise::resolved(())
-        } else {
-            lock(job)
-                .get_or_insert_with(|| hops(9 + 2 * height))
-                .clone()
-        };
         let (promise, resolver) = Promise::with_resolvers();
         hops(5).subscribe(Box::new(move |_| {
+            // The loader looks for the instantiation here, six jobs after the call.
+            let instantiated = if loaded {
+                Promise::resolved(())
+            } else {
+                lock(job)
+                    .get_or_insert_with(|| {
+                        hops(2 + 2 * height).then(
+                            move |()| {
+                                for module in graph {
+                                    *lock(module) = Some(Promise::resolved(()));
+                                }
+                                Ok(())
+                            },
+                            Err,
+                        )
+                    })
+                    .clone()
+            };
             instantiated.subscribe(Box::new(move |_| resolver.resolve(value())));
         }));
         promise
@@ -47773,6 +49264,11 @@ pub mod __tsr_async {
             Poll::Pending
         }
     }
+}
+
+/// Passes the handle a rejected promise's error holds (a thrown class instance) to a
+/// collection (see `__tsr_async::trace_error`).
+fn __tsr_thrown_trace(_: &(dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync), _: &mut self::__tsr_object::Tracer) {
 }
 
 #[allow(dead_code)]
