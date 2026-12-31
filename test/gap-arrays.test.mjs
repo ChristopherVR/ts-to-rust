@@ -610,3 +610,37 @@ test('a callback that may leave holes in the array it maps to undefined fails at
   ['by a method', COUNT + "export function f(): string { const a = [1, 2, 3]; const k: (number | undefined)[] = a.map(() => { a.pop(); return undefined; }); return count(k, 5); }", /may have holes/u],
   ['through a getter', COUNT + "class C { list = [1, 2, 3]; get n(): number { this.list.length = 1; return 1; } }\nexport function f(): string { const c = new C(); const k: (number | undefined)[] = c.list.map(() => c.n > 5 ? 1 : undefined); return count(k, 5); }", /may have holes/u],
 ]));
+
+// (`[{ ...baseRun, text: '' }]` has a type of its own beside `runs`.)
+test('an array literal beside an array with gaps takes the type of their place', t => compareStrings(t, `
+interface Ruby { base: string; size?: number }
+interface Run { text: string; bold?: boolean; ruby?: Ruby; }
+interface Paragraph { id: number; runs: Run[] }
+function build(texts: readonly string[], base: Run): Paragraph[] {
+  const { bold: _bold, ...baseRun } = base;
+  const blocks: Paragraph[] = [];
+  let runs: Run[] = [];
+  const flush = (force: boolean) => {
+    while (runs.at(-1)?.text.endsWith(' ')) {
+      const last = runs.at(-1)!;
+      const text = last.text.trimEnd();
+      if (text) { runs[runs.length - 1] = { ...last, text }; break; }
+      runs.pop();
+    }
+    if (!runs.length && !force) return;
+    const paragraph: Paragraph = { id: blocks.length, runs: runs.length ? runs : [{ ...baseRun, text: '' }] };
+    runs = [];
+    blocks.push(paragraph);
+  };
+  for (const text of texts) { if (text === '|') flush(false); else if (text === '!') flush(true); else runs.push({ ...baseRun, text }); }
+  flush(false);
+  return blocks;
+}
+function put(runs: Run[], at: number): void { runs[at] = { text: 'far' }; }
+export function main(): string {
+  const made = build(['a', 'b ', '|', ' ', '|', '!', 'c', ' ', ' '], { text: 'z', bold: true, ruby: { base: 'r' } });
+  put(made[0]!.runs, 4);
+  let n = 0; made[0]!.runs.forEach(() => { n++; });
+  return made.map(p => p.id + ':' + p.runs.map(r => r?.text + String(r?.bold) + String(r?.ruby?.base)).join('+') + p.runs.length).join('/') + n;
+}
+`, ['main']));

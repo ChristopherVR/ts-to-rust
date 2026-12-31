@@ -310,6 +310,17 @@ export function createWidener({ checker, types, isLibrary, change, copy }) {
     if (ts.isAsExpression(inner)) return node(inner.type, path);
     if (ts.isArrayLiteralExpression(inner) && path.length === 1 && path[0] === 0) {
       const contextual = checker.getContextualType(value);
+      // `runs.length ? runs : [{ ...base, text }]`: the literal has a type of its own beside the other
+      // arm's, whose objects are of the type of the place: written as that.
+      const arm = outermost(value);
+      const beside = ts.isConditionalExpression(arm.parent) && arm.parent.condition !== arm
+        || ts.isBinaryExpression(arm.parent) && [K.QuestionQuestionToken, K.BarBarToken].includes(arm.parent.operatorToken.kind);
+      const place = beside && contextual && types.members(contextual).map(types.elementOf).find(Boolean);
+      const own = place && types.elementOf(checker.getTypeAtLocation(inner));
+      if (own && !(own.flags & F.Never) && !parts(own).some(part => part.flags & F.Undefined) && own !== place && inner.elements.every(ts.isObjectLiteralExpression)
+          && parts(place).every(part => part.flags & (F.Object | F.Void))) {
+        return insert(value, '(', ` as (${types.withGap(place, value)})[])`);
+      }
       return contextual && types.gapped(contextual) ? undefined : copy(value);
     }
     if (!path.length) return insert(value, '((', `) as ${types.textAt(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(value)), path, value)})`);
