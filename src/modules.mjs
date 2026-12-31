@@ -452,8 +452,8 @@ export function discoverModules(source, program, project, allowPackages, fail, c
       if (!(relative && isCompiledPackageFile(owner.getSourceFile())) && !compilePackages.includes(name)) {
         reject('compiled JavaScript packages are imported by their package name');
       }
-    } else if (name.startsWith('#')) {
-      packages.projectImport(specifier, target, reject);
+    } else if (name.startsWith('#') && packages.projectImport(specifier, target, reject, aliased(name))) {
+      // A private import of the project's package.json.
     } else if (!(relative && packages.contains(specifier, target, reject))
         && !packages.claim(specifier, target, reject, aliased(name))) {
       if (!relative && !aliased(name)) {

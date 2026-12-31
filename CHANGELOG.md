@@ -15,6 +15,10 @@ release workflow uses it as the GitHub release notes.
 - In programs whose modules run in `init()`, a module that an `import()` loads may use constants of a
   module another `import()` loads too, where nothing in the program changes them. Functions it only makes
   as it loads (`new Map([['sha1', verifier('sha1')]])`) may use anything of such a module.
+- Arrays written at any index may be made with `xs.map(() => undefined)`, whose `undefined` elements are
+  told apart from gaps, also in programs that make other arrays with `new Array(n)`.
+- A tsconfig `paths` alias can give the source of a private import (`#rates`) whose target in the
+  `imports` of `package.json` is the JavaScript a build makes (`./dist/rates.mjs`).
 - `then`, `catch` and `finally` work through an optional chain, on a promise that may be missing
   (`await find(name)?.read().catch(() => undefined)`), and an async function can return such a chain.
   A `Promise<void>` returned that way by an arrow or a `then` handler is now waited for: what followed

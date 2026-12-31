@@ -426,3 +426,28 @@ test('a paths alias gives the source of a self-import whose export is built Java
   rates('./dist/rates.mjs');
   assert.throws(() => run({}));
 });
+
+test('a paths alias gives the source of a private import whose target is built JavaScript', t => {
+  const { write } = fixture(t);
+  const rates = target => write('package.json', { name: '@fixtures/app', type: 'module', imports: { '#rates': target } });
+  write('src/rates.ts', 'export const rate = 6;');
+  write('other.ts', 'export const rate = 7;');
+  const project = paths => write('tsconfig.json', {
+    compilerOptions: { module: 'Preserve', moduleResolution: 'Bundler', paths }, include: ['entry.ts'],
+  });
+  const alias = { '#rates': ['./src/rates.ts'] };
+  for (const source of ["import { rate } from '#rates'; export function twice(): number { return rate * 2; }",
+    "export async function twice(): Promise<number> { return (await import('#rates')).rate * 2; }"]) {
+    const input = write('entry.ts', source);
+    const run = paths => analyzeFile(input, project(paths), {});
+    rates({ types: './dist/rates.d.ts', import: './dist/rates.mjs', require: './dist/rates.cjs' });
+    assert.equal(run(alias).items.length > 0, true);
+    // (A target of TypeScript source is what runs, and a blocked or missing one stops resolution.)
+    rates('./other.ts');
+    assert.throws(() => run(alias), /checker and runtime package targets differ/);
+    rates(null);
+    assert.throws(() => run(alias), /package map blocks this subpath/);
+    rates('./dist/rates.mjs');
+    assert.throws(() => run({}));
+  }
+});

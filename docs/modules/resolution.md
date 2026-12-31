@@ -171,7 +171,7 @@ A private `imports` map can redirect to an installed dependency. For example, wi
 }
 ~~~
 
-The compiler looks up the dependency from the directory containing the map. Each external dependency reached this way needs its own `--allow-package` entry, including transitive dependencies. Both package imports and exports resolution must be enabled. Private redirects to Node builtins remain unsupported.
+The compiler looks up the dependency from the directory containing the map. Each external dependency reached this way needs its own `--allow-package` entry, including transitive dependencies. Both package imports and exports resolution must be enabled. A private import whose target is built JavaScript (`"#rates": "./dist/rates.mjs"`) needs a tsconfig `paths` alias that gives the source to compile (`"paths": { "#rates": ["./src/rates.ts"] }`). Private redirects to Node builtins remain unsupported.
 
 If the same manifest declares `"name": "@example/metrics"` and an `exports` map, the example becomes a self-reference. Direct imports such as `import { rate } from "@example/metrics/rates"` follow the same rule and need no private map. Importing `"@example/metrics"` itself selects the root export `.`.
 

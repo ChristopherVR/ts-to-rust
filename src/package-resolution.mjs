@@ -263,7 +263,9 @@ export function allowlistedPackages(program, project, allowPackages) {
     return folder;
   }
 
-  function projectImport(specifier, target, fail) {
+  // Whether the project's `imports` map gives the source of `specifier` (false: a tsconfig `paths`
+  // alias does, where the map names the JavaScript the project's build makes of it).
+  function projectImport(specifier, target, fail, aliased = false) {
     const source = specifier.getSourceFile();
     const { conditions, commonjs } = resolutionProfile('package imports', source, specifier, fail);
     const scope = currentScope(source, fail);
@@ -281,11 +283,13 @@ export function allowlistedPackages(program, project, allowPackages) {
       if (!claimExport(spec, scope, specifier, target, fail)) {
         fail('private import requires --allow-package ' + spec.name);
       }
-      return;
+      return true;
     }
-    proveExactTarget(folder, runtime, target, commonjs, fail);
     const packageScope = packageFiles.get(source);
+    if (aliased && !packageScope && typeof runtime === 'string' && /^\.\/[^\\]+\.(?:js|mjs|cjs)$/u.test(runtime)) return false;
+    proveExactTarget(folder, runtime, target, commonjs, fail);
     if (packageScope) packageFiles.set(target, packageScope);
+    return true;
   }
   function contains(specifier, target, fail) {
     const module = specifier.getSourceFile();
