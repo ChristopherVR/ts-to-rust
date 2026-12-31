@@ -2,7 +2,7 @@
 // (src/gap-arrays.mjs): what the gaps and properties such writes leave do everywhere the array is
 // used, compared with Node.
 import { test } from 'node:test';
-import { compareAwaited, compareStrings } from './support/compare.mjs';
+import { compareAwaited, compareStrings, rejects } from './support/compare.mjs';
 
 // Application code whose writes stay inside the array when it runs.
 const ALGORITHMS = `
@@ -558,3 +558,55 @@ export function run(): string {
   return [0, 2, 11, -1, 1.5].map(i => [inspect(board(i)), keys(i), member(i), listed(i), cloned(i), written(board(i), i)].join()).join('\\n');
 }
 `, ['run']));
+
+// (`current.map(() => undefined)` stores `undefined` at each index; `made[index] = i` may leave gaps.)
+test('an array mapped to undefined and one made with new Array(n) in a program', t => compareStrings(t, `
+function positions(from: readonly number[], to: readonly number[]): number[] | undefined {
+  const out: number[] = [];
+  for (const item of from) { const at = to.indexOf(item); if (at < 0) return undefined; out.push(at); }
+  return out;
+}
+function kept(before: readonly number[], current: readonly number[]): (number | undefined)[] | string {
+  if (before.length === current.length) return current.map((_, i) => i);
+  const indices = positions(before, current);
+  if (!indices) return 'moved';
+  const made: (number | undefined)[] = current.map(() => undefined);
+  indices.forEach((index, i) => (made[index] = i));
+  return made;
+}
+interface Entry { col: number; span: number }
+function cover(rows: Entry[][], columns: number): (Entry | undefined)[][] {
+  return rows.map((cells) => {
+    const line: (Entry | undefined)[] = new Array(columns);
+    for (const entry of cells) for (let k = 0; k < entry.span; k++) line[entry.col + k] = entry;
+    return line;
+  });
+}
+function shown(a: number[], b: number[]): string {
+  const made = kept(a, b);
+  if (typeof made === 'string') return made;
+  let n = 0;
+  made.forEach(() => { n++; });
+  return b.map((value, i) => value + ':' + String(made[i] ?? \`new-\${i}\`)).join() + made.length + Object.keys(made).join('+') + (0 in made) + JSON.stringify(made) + n;
+}
+export function main(): string {
+  const out = [shown([1, 3], [1, 2, 3]), shown([1, 2], [2, 1]), shown([1], [2, 3]), shown([], [4])];
+  for (const row of cover([[{ col: 1, span: 2 }], [{ col: 2, span: 4 }], []], 4)) out.push(String(row.length), String(row[2]?.col), row.findIndex(e => e === undefined).toString(), Object.keys(row).join('+'));
+  return out.join();
+}
+`, ['main']));
+
+const COUNT = `function count(xs: (number | undefined)[], i: number): string { xs[i] = 1; let n = 0; xs.forEach(() => { n++; }); return xs.length + ':' + n + (0 in xs) + (1 in xs); }
+`;
+test('mapping an array that has holes keeps them beside what the callback stores', t => compareStrings(t, COUNT + `
+export function made(): string { const a: number[] = Array(3); a[1] = 4; const k: (number | undefined)[] = a.map(() => undefined); return count(k, 5); }
+`, ['made']));
+test('mapping to elements and undefined stores both', t => compareStrings(t, COUNT + `
+export function either(): string { const f = (a: readonly number[], i: number): string => count(a.map((v): number | undefined => v > 1 ? v : undefined), i); return f([1, 2], 4) + f([], 2) + f([3], 0); }
+`, ['either']));
+
+test('a callback that may leave holes in the array it maps to undefined fails at conversion', t => rejects(t, [
+  ['by its length', COUNT + "export function f(): string { const a = [1, 2, 3]; const k: (number | undefined)[] = a.map(() => { a.length = 1; return undefined; }); return count(k, 5); }", /cannot change the array it iterates|may have holes/u],
+  ['by a method', COUNT + "export function f(): string { const a = [1, 2, 3]; const k: (number | undefined)[] = a.map(() => { a.pop(); return undefined; }); return count(k, 5); }", /may have holes/u],
+  ['through a getter', COUNT + "class C { list = [1, 2, 3]; get n(): number { this.list.length = 1; return 1; } }\nexport function f(): string { const c = new C(); const k: (number | undefined)[] = c.list.map(() => c.n > 5 ? 1 : undefined); return count(k, 5); }", /may have holes/u],
+]));

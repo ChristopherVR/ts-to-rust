@@ -995,9 +995,24 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
     const callee = strip(node.expression);
     const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
     if (name === 'flatMap' || name === 'flat' || ts.isIdentifier(callee) && callee.text === 'structuredClone') return false;
-    if (['map', 'filter'].includes(name) && solid(callee.expression)) return true;
+    if (['map', 'filter'].includes(name) && solid(callee.expression) || name === 'map' && fills(node, callee)) return true;
     return !name || ts.isIdentifier(callee.expression) && libraryName(callee.expression) && !(callee.expression.text === 'Object' && name === 'freeze')
       || !KEEPING.has(name);
+  }
+  // Whether `xs.map(f)` stores an element for each of an array without gaps: a callback that runs no
+  // other code leaves none in it.
+  function fills(node, callee) {
+    const fn = inline(node.arguments[0]);
+    if (!fn || !types.members(typeAt(callee.expression)).every(part => types.isArray(part) && !types.gapped(part))) return false;
+    let shrinks = false;
+    (function visit(at) {
+      if (ts.isDeleteExpression(at) || ts.isBinaryExpression(at) && ts.isAssignmentOperator(at.operatorToken.kind)
+        || ts.isPrefixUnaryExpression(at) && [K.PlusPlusToken, K.MinusMinusToken].includes(at.operator) || ts.isPostfixUnaryExpression(at)) {
+        shrinks ||= !ts.isIdentifier(strip(at.left ?? at.operand ?? at.expression));
+      }
+      ts.forEachChild(at, visit);
+    })(fn.body);
+    return !shrinks && !runsCode(fn.body);
   }
   const marked = site => ts.isCallExpression(site.parent) && ts.isIdentifier(site.parent.expression) && /^__tsr(Mark|Sorted)/u.test(site.parent.expression.text);
   // A new array whose `undefined` elements are stored ones.
@@ -1302,6 +1317,8 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
     const kind = kindOf(element, array);
     // (Nothing to skip: each `undefined` is an element.)
     const all = solid(array);
+    // (Marked while the array had no gaps: see `fills`.)
+    if (name === 'map' && !all && marked(outermost(node))) return stop(node, 'map to values that may be undefined');
     if (!all) kind.tells = true;
     if (!callback) return stop(node, name);
     if (reduces && node.arguments.length >= 2 && fn && (all || !kind.marks) && !node.typeArguments && fn.parameters.length && !fn.parameters[0].type) {
