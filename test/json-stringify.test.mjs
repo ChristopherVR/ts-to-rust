@@ -86,9 +86,14 @@ export function main(): string {
 test('JSON.stringify outside the exact forms fails at conversion', async t => {
   await rejects(t, [
     ['may be undefined or null', "export function f(x: number | null | undefined): string { return JSON.stringify(x); }\n", /may be undefined/u],
-    ['optional field spread', "interface P { a: number; b?: number }\nexport function f(p: P): string { const q: P = { ...p, b: 1 }; return JSON.stringify(q); }\n", /property order of/u],
   ]);
 });
+
+test('JSON.stringify writes a key set over a spread that may lack it in its place', t => compareStrings(t, `
+interface P { a: number; b?: number }
+function f(p: P): string { const q: P = { ...p, b: 1 }; return JSON.stringify(q); }
+export function main(): string { return f({ a: 1 }) + f({ b: 3, a: 2 }) + f({ a: 2, b: 3 }); }
+`, ['main']));
 
 test('JSON.stringify of a class instance writes its own fields', async t => {
   await compareStrings(t, `

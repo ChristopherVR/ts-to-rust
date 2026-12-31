@@ -1370,6 +1370,11 @@ Host APIs:
   (`let endpoint: Endpoint | null`) and its function declarations.
 - Fixed generated Rust that did not compile where a function value kept a record parameter holding
   functions (`options.hook?.(state)` in a closure).
+- Unions of object types whose objects have identity (recursive ones, or changed ones) take spreads into
+  a variable of the union (`let next: Child = { ...child }`), `picture?: never` as what tells members
+  apart, and object rest (`const { text, ...rest } = child; next = rest as Child`).
+- `JSON.stringify`, `Object.keys` and the like of objects made by literals with conditional, optional or
+  later spreads of optional properties: each object keeps the order in which its keys were written.
 
 ## 0.1.0
 

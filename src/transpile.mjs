@@ -46,7 +46,8 @@ import { rewriteEverydayForms } from './everyday-forms.mjs';
 import { withoutUnreachedCode } from './unreached-code.mjs';
 import { rewriteAssertedForms, rewriteLateLocals } from './late-forms.mjs';
 import { specializeGenerics } from './specialize.mjs';
-import { createMemberViews } from './member-views.mjs';
+import { createMemberTests } from './member-tests.mjs';
+import { createMemberViews, restKeepsMember, restNames } from './member-views.mjs';
 import { inferredType, instantiateType } from './instantiate.mjs';
 import { createComputedTypes } from './computed-types.mjs';
 import { anyInstances, createErasedGenerics } from './erased-generics.mjs';
@@ -84,6 +85,7 @@ import { createHoles } from './holes.mjs';
 import { createTupleArrays } from './tuple-arrays.mjs';
 import { rewriteTupleForms } from './tuple-forms.mjs';
 import { createKeyedUpdates } from './keyed-updates.mjs';
+import { createStepRanks, keySteps } from './key-order.mjs';
 import { readsBack as readsBackAssigned } from './reads-back.mjs';
 import { unionShape } from './json-shapes.mjs';
 import { collectionKeyType } from './collection-keys.mjs';
@@ -1819,6 +1821,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   const unionRecordParts = new Map();
   const unionRecordMembers = new Map();
   const viewedMembers = new Map();
+  let memberTests;
   // The class of a member of a union held as objects, and of a member whose class is not made yet
   // the root it will be under.
   const unionPart = part => unionRecordMembers.get(part) ?? unionRecordMembers.get(part.symbol) ?? alikePart(part);
@@ -2575,7 +2578,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     if (declarations.some(decl => isDefaultLibrary(decl.getSourceFile()) && !disposable
         || ts.isClassDeclaration(decl) || ts.isClassExpression(decl))) return undefined;
     const properties = checker.getPropertiesOfType(type);
-    if (!properties.length) return undefined;
+    // (`const { a, b, ...rest } = pair` leaves an object without properties, unless it has more than its type.)
+    if (!properties.length && !(type.objectFlags & ts.ObjectFlags.ObjectRestType)) return undefined;
     const pending = { name: undefined };
     if (!open) recordsByType.set(type, undefined);
     pendingRecords.set(type, pending);
@@ -2782,10 +2786,12 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     return [...hidden ?? []].map(([name, { sources, node }]) => {
       const parts = hiddenParts(sources);
       const types = [...parts.types.keys()];
-      if (types.some(type => !type) || types.length > 1 && !types.every(type => ['f64', 'text', 'bool'].includes(type))) {
+      // (One that every value can be given as, such as the declared type of what `{ ...turn, angle }` replaces.)
+      const wider = types.length > 1 && types.every(Boolean) && types.find(type => recordOf(type) && types.every(other => other === type || sameHandle(other, type) || canWidenRecord(other, type)));
+      if (types.some(type => !type) || types.length > 1 && !wider && !types.every(type => ['f64', 'text', 'bool'].includes(type))) {
         fail(node, `the objects used here as a narrower type have a property ${name} of different types, which the program can observe (an object keeps properties its type does not declare)`);
       }
-      const inner = types.length > 1 ? unionType(types) : types[0] ?? 'f64';
+      const inner = wider || (types.length > 1 ? unionType(types) : types[0] ?? (parts.null ? 'f64' : 'unit'));
       const field = { name, type: parts.null ? `nullish<${inner}>` : optionalOf(inner) };
       // Not a property the emitter reads: kept out of the IR.
       Object.defineProperty(field, 'hidden', { value: true });
@@ -2827,8 +2833,10 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const sources = fieldSources.get(field);
     if (!sources) return undefined;
     if (!field.hidden) return shapeOf(sources[0].type, field.type, node);
-    const { types, null: nullable } = hiddenParts(sources);
-    const inner = types.size > 1 ? { t: 'union' } : types.size === 0 ? { t: 'number' }
+    let { types, null: nullable } = hiddenParts(sources);
+    const only = nullishOf(field.type) ?? definedOf(field.type);
+    if (types.size > 1 && recordOf(only)) types = new Map([[only, types.get(only)]]);
+    const inner = types.size > 1 ? { t: 'union' } : types.size === 0 ? { t: nullable ? 'number' : 'function' }
       : shapeOf([...types.values()][0], [...types.keys()][0], node);
     return { t: 'opt', null: false, v: nullable ? { t: 'opt', null: true, v: inner } : inner };
   }
@@ -2867,7 +2875,11 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
           if (excluded.includes(name) || names !== true && !names.has(name)) continue;
           const own = declared.find(field => field.name === name);
           if (own && !own.hidden) continue;
-          if (sharedRecords.has(to) || unionRecordNames.has(to) || indexedRecords.has(to) || tupleRecords.has(to) || !sources) {
+          // (An object of a member of a union is given the fields it needs, as those that TypeScript takes
+          // for another member are: see findMemberViews. Its field may hold these values already.)
+          const member = sharedRecords.get(to)?.unionType && sharedRecords.get(to).root.unionRoot;
+          if (member && own && sources && holdsAlready(fieldSources.get(own), sources)) continue;
+          if (sharedRecords.has(to) && !member || unionRecordNames.has(to) || indexedRecords.has(to) || tupleRecords.has(to) || !sources) {
             fail(node, `the object has a property ${name} its type here does not declare, which JavaScript keeps and the program can observe; give the type that property`);
           }
           const known = new Set([...own ? fieldSources.get(own) : [], ...found.get(to)?.get(name) ?? []]);
@@ -2890,6 +2902,12 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       for (const [field, sources] of fields) hiddenFields.get(key).set(field, { sources, node: hiddenNode.get(name + '.' + field) });
     }
     throw HIDDEN_FIELDS;
+  }
+  // Whether a hidden field with values of the types `held` can hold those of `added` as it is.
+  function holdsAlready(held, added) {
+    const [known, wanted] = [hiddenParts(held), hiddenParts(added)];
+    const empty = ({ type, ir }) => type ? (type.isUnion() ? type.types : [type]).some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) : ir === 'unit';
+    return (known.null || !wanted.null) && (held.some(empty) || !added.some(empty)) && [...wanted.types.keys()].every(type => known.types.has(type));
   }
   const hiddenNode = new Map();
   const comparedRecords = new Map();
@@ -3263,6 +3281,11 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     if (!fields.length) return;
     for (const field of fields) presenceBit(name, field);
     for (const { order } of recordCreations.get(name) ?? []) {
+      if (group === 'names' && order?.steps && (order.counted || !order.names)) {
+        order.counted = true;
+        for (const { source } of order.steps) if (source) trackRanks(recordOf(source.type), group, node, operation);
+        continue;
+      }
       if (!order?.[group]) fail(node, operation + ' cannot track the ' +
         (group === 'symbols' ? 'symbol' : 'property') + ' order of this record creation');
       if (order.source) trackRanks(recordOf(order.source.type), group, node, operation);
@@ -3273,14 +3296,23 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       }
     }
   }
+  const stepRank = createStepRanks({
+    keysOf: source => rankedFields.get(recordOf(source.type)).names ?? [],
+    rankIn: (source, field) => readRank(recordOf(source.type), field, source.ir),
+    nameLocal: () => '__tsr_rank' + chainCount++,
+  });
   function createdRank(order, field) {
+    if (order.counted && keyGroup(field) === 'names') return stepRank(order.steps, field);
     if (order.positions) return order.positions.get(field) ?? absentRank;
     const group = keyGroup(field);
     const { source } = order;
     const keys = order[group];
     const sourceName = source && recordOf(source.type);
     const copied = sourceName ? rankedFields.get(sourceName)[group] : [];
-    if (copied.includes(field)) return readRank(sourceName, field, source.ir);
+    if (order.left?.includes(field)) return absentRank;
+    // (A key the source may lack is written where the source has it, and otherwise after the others.)
+    const again = order.again?.has(field);
+    if (copied.includes(field) && !again) return readRank(sourceName, field, source.ir);
     const index = keys.indexOf(field);
     if (index < 0) return absentRank;
     const position = { kind: 'literal', type: 'f64', value: String(index + 1) };
@@ -3288,7 +3320,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     // New keys follow even the last insertion into a mutable source. A
     // repeated key keeps the position it had when the spread copied it.
     const ranks = copied.map(key => readRank(sourceName, key, source.ir));
-    return { kind: 'binary', op: '+', left: { kind: 'extremum', op: 'max', args: [initialRank, ...ranks] }, right: position };
+    const last = { kind: 'binary', op: '+', left: { kind: 'extremum', op: 'max', args: [initialRank, ...ranks] }, right: position };
+    return again && copied.includes(field) ? { kind: 'conditional', test: { kind: 'binary', op: '>=', left: readRank(sourceName, field, source.ir), right: initialRank },
+      yes: readRank(sourceName, field, source.ir), no: last } : last;
   }
   function ownField(type, field, input) {
     if (!mayBeUndefined(field.type)) return TRUE;
@@ -3323,7 +3357,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
           const early = creation.early ?? ((key, value) => value);
           if (rankedFields.get(flag.name)?.[keyGroup(flag.field)]) {
             const { order } = creation;
-            creation.fields.push(order.source && creation.early ? creation.early(undefined, createdRank(order, flag.field)) : createdRank(order, flag.field));
+            creation.fields.push(order.source && creation.early && !order.counted ? creation.early(undefined, createdRank(order, flag.field)) : createdRank(order, flag.field));
             continue;
           }
           const own = creation.own(flag.field);
@@ -4087,17 +4121,46 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       return items ? inside(items) : defined;
     };
     const [given, wanted] = [inside(from), inside(to)];
-    const known = unionRoots.length ? [...sharedRecords.values()].filter(info => info.unionType && info.root.unionRoot
-      && (recordOf(given) ? info.name === recordOf(given) : classType(info) === given)) : [];
-    const wider = recordOf(wanted);
-    if (!known.length || !wider || known.some(info => info.name === wider)) return;
-    const root = sharedRecords.get(wider)?.root;
-    if (root === known[0].root) return;
-    for (const [type, held] of recordsByType) {
-      if (held !== `record<${wider}>` || !type.flags || !plainPart(type)) continue;
-      const member = known.find(info => checker.isTypeAssignableTo(info.unionType, type));
-      if (!member || unionRequest.joined.some(([one, other]) => one === type && other === member.unionType)) continue;
-      throw Object.assign(new Error('an object of a union as a wider type'), { joinUnions: [type, member.unionType] });
+    const underRoot = type => unionRoots.length ? [...sharedRecords.values()].filter(info => info.unionType && info.root.unionRoot
+      && (recordOf(type) ? info.name === recordOf(type) : classType(info) === type)) : [];
+    const typesOf = name => [...recordsByType].filter(([type, held]) => held === `record<${name}>` && type.flags && plainPart(type)).map(([type]) => type);
+    const known = underRoot(given);
+    const takes = underRoot(wanted);
+    if (known.length && takes.length) {
+      // Two unions, of which an object of one is given where one of the other is expected.
+      if (known[0].root === takes[0].root) return;
+      for (const from of known) {
+        const to = takes.find(info => checker.isTypeAssignableTo(from.unionType, info.unionType));
+        if (to) throw Object.assign(new Error('objects of two unions as one'), { joinUnions: [from.unionType, to.unionType] });
+      }
+      return;
+    }
+    // (Or the other way round: an object of a type of its own where one under the root is expected.)
+    const outside = recordOf(known.length ? wanted : given);
+    const members = known.length ? known : takes;
+    if (members.length) {
+      if (!outside || sharedRecords.get(outside)?.root === members[0].root || unionRecordNames.has(outside)) return;
+      for (const type of typesOf(outside)) {
+        // (`child.shape ?? child.picture?.transform`: the wider of the two may come second.)
+        const [narrow, wide] = known.length ? [info => info.unionType, () => type] : [() => type, info => info.unionType];
+        const member = members.find(info => checker.isTypeAssignableTo(narrow(info), wide(info)))
+          ?? members.find(info => checker.isTypeAssignableTo(wide(info), narrow(info)));
+        if (!member || unionRequest.joined.some(([one, other]) => one === type && other === member.unionType)) continue;
+        throw Object.assign(new Error('an object of a union as a wider type'), { joinUnions: [type, member.unionType] });
+      }
+      return;
+    }
+    // Two object types of which one's objects have identity (`const { fill, ...rest } = shape;
+    // shape = rest;`): the object stays itself, of a class under a root of the two.
+    const [one, other] = [recordOf(given), recordOf(wanted)];
+    if (!one || !other || one === other || !sharedRecords.has(one) && !sharedRecords.has(other)
+        || [one, other].some(name => unionRecordNames.has(name) || tupleRecords.has(name) || indexedRecords.has(name))) return;
+    for (const type of typesOf(one)) {
+      const wider = typesOf(other).find(candidate => checker.isTypeAssignableTo(type, candidate));
+      if (wider) {
+        wantMembers([type, wider]);
+        return;
+      }
     }
   }
 
@@ -4584,6 +4647,10 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     // undefined; [o]`), never assigned again: `undefined`.
     if (target === 'unit' && definedOf(value.type) && value.ir?.kind === 'variable' && node && narrowedUndefined(node)) return UNIT;
     if (target === 'nullunit' && value.type === 'undefined' && value.null) return UNIT;
+    // And read as a property that other members of a union have (`picture?: never`, `picture: Picture`).
+    if (definedOf(value.type) === 'unit' && definedOf(target) && definedOf(target) !== 'unit' && ['variable', 'field', 'load'].includes(value.ir?.kind)) {
+      return { kind: 'undefined', type: target };
+    }
     // A call or void expression can produce undefined after running effects.
     // Keep its evaluation when changing the representation to an empty option.
     if (value.type === 'unit' && value.ir && value.ir !== UNIT && definedOf(target)) {
@@ -10582,7 +10649,16 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
           fail(unnamed.name, `a thenable object literal with a key computed at run time or of several possible names (${unnamed.name.getText()}) is unsupported: the key must have one string literal type naming an identifier`);
         }
       }
-      if (!fields) fail(node, 'object literal does not have a supported record type');
+      if (!fields) {
+        // (`{ ...rest, id }` where `rest` is a union held as one record and the literal one of objects:
+        // the members of `rest` are objects of classes as well.)
+        for (const property of node.properties) {
+          if (!unionRoots.length || !ts.isSpreadAssignment(property)) continue;
+          const spread = valueType(checker.getNonNullableType(checker.getTypeAtLocation(stripAssertions(property.expression))));
+          wantMembers(unionMembersOf.get(recordOf(spread)) ?? []);
+        }
+        fail(node, 'object literal does not have a supported record type');
+      }
       const table = indexedRecords.get(recordOf(type));
       const fieldOf = name => fields.find(field => field.name === name);
       // Each field's value so far, composed in source order (spreads included).
@@ -10664,6 +10740,11 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         bindings.push({ name, value });
         return { kind: 'move', name };
       };
+      const steps = table || tupleOf(type) ? undefined : keySteps(() => {
+        const place = {};
+        bindings.push({ place });
+        return place;
+      });
       // Before a spread whose source may do something runs, the values before it are evaluated.
       let ran = false;
       const settle = () => {
@@ -10702,6 +10783,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
               test.ir = { kind: 'variable', name };
               ran = true;
             }
+            branches.forEach((branch, index) => {
+              for (const inner of branch?.properties ?? []) steps?.key(plainName(inner), index === 0 ? test.ir : { kind: 'unary', op: '!', value: test.ir });
+            });
             const named = new Set(branches.flatMap(branch => branch?.properties.map(plainName) ?? []));
             // (Where a branch does not name a property, its value so far is read, and evaluated, before.)
             if ([...current].some(([name, value]) => named.has(name) && !value.pure)) settle();
@@ -10757,6 +10841,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
               const overwritten = name => later.some(next => (ts.isPropertyAssignment(next) || ts.isShorthandPropertyAssignment(next))
                 && !ts.isComputedPropertyName(next.name) && plainName(next) === name);
               for (const [key, value] of enums.entries(enumSymbol, spread)) {
+                steps?.key(key);
                 if (overwritten(key)) continue;
                 const field = fieldOf(key);
                 if (!field || field.hidden) {
@@ -10798,6 +10883,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
           const sourceTable = indexedRecords.get(recordOf(input.type));
           if (sourceTable !== table) fail(property, 'a symbol index spread must preserve its index signature');
           if (property === node.properties[0]) leadingSpread = { ...input, there };
+          if (recordOf(input.type)) steps?.spread(input, there);
           const sourceFields = recordFields(input.type);
           const copiedObject = !sourceFields && !table && classOf(input.type) && !sharedCollectionOf(input.type);
           if (!sourceFields && !copiedObject) fail(spread, 'only records can be spread into a record');
@@ -10808,6 +10894,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
           if (copiedObject) {
             // A class instance's own properties, its collections shared as JavaScript shares them.
             for (const own of instanceProperties().spreadFields(spread, input.type)) {
+              steps?.key(own.key);
               if (overwritten(own.key)) continue;
               const field = fieldOf(own.key);
               if (!field || field.hidden) {
@@ -10897,6 +10984,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
           continue;
         }
         const name = plainName(property);
+        steps?.key(name);
         if (seen.has(name) && !symbolNames.has(name)) fail(property, 'repeated property');
         seen.add(name);
         const field = fieldOf(name);
@@ -10910,7 +10998,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         const ir = { kind: 'objnew', class: table.name, fields: [{ kind: 'mapliteral', type: table.type, entries }] };
         assign(table.key, { ir, pure: true }, node);
       }
-      const groups = noteLiteralOrder(type, node, fields, plainName);
+      const groups = noteLiteralOrder(type, node, fields, plainName, steps);
       const values = fields.map(field => {
         const value = current.get(field.name);
         if (mayBeUndefined(field.type)) notePresence(presenceKey(type, field.name), value?.origin ?? MISSING);
@@ -10929,7 +11017,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       // (What a later initializer could change in a shared source is read before it: see `early` below. A
       // later spread that ran code has done so by now.)
       const stable = !leadingSpread?.there && (!leadingSpread || !sharedRecordOf(leadingSpread.type) || !ran);
-      const creationOrder = stable && groups && { ...groups, source: leadingSpread };
+      const creationOrder = groups && (stable ? { ...groups, source: leadingSpread } : steps && { names: undefined, steps: steps.steps });
       let ir = recordLiteral(type, values, key => current.has(key) ? current.get(key).own?.() ?? TRUE : FALSE, creationOrder);
       const creation = recordCreations.get(recordOf(type))?.at(-1);
       for (let i = prefix - 1; i >= 0; i--) {
@@ -10951,7 +11039,10 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
           return { kind: 'variable', name };
         };
       }
-      for (const binding of bindings.reverse()) ir = { kind: 'bind', ...binding, then: ir };
+      for (const binding of bindings.reverse()) {
+        if (binding.place) binding.place.holder = ir;
+        else ir = { kind: 'bind', ...binding, then: ir };
+      }
       return { type, ir };
     }
     if (ts.isPropertyAccessExpression(node) && !q(node)
@@ -12928,7 +13019,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     return { type, ir: { kind: 'conditional', test: chosen.ir, yes: when ? some : none, no: when ? none : some } };
   }
 
-  function noteLiteralOrder(type, node, fields, plainName) {
+  function noteLiteralOrder(type, node, fields, plainName, steps) {
     const name = recordOf(type);
     if (tupleOf(type)) return;
     const facts = orderFacts(name);
@@ -12938,7 +13029,20 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const settled = new Set();
     const uncertain = (key, property) => {
       if (symbolNames.has(key)) facts.unknownSymbols ??= property;
+      else if (steps) count();
       else facts.unknownStrings ??= property;
+    };
+    // The positions are counted for each object: the program's types do not fix them.
+    let counted = false;
+    const count = () => { counted = facts.dynamicNames = true; };
+    const unfixed = (property, ...types) => {
+      const sources = types.map(type => definedOf(type) ?? type);
+      if (!steps || sources.some(type => !recordOf(type) || tupleOf(type) || recordFields(type).some(field =>
+        symbolNames.has(field.name) || !fields.some(own => own.name === field.name)))) facts.unknown ??= property;
+      else {
+        count();
+        for (const type of sources) if (recordOf(type) !== name) facts.includes.add(recordOf(type));
+      }
     };
     // A key written after the spreads that brought others.
     const after = (key, property) => {
@@ -12946,6 +13050,14 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       else if (!keys.includes(key)) for (const other of brought) if (keyGroup(other) === keyGroup(key)) noteChain(name, [other, key]);
     };
     let base;
+    // Whether an object of `type` may lack a field of its record. (Types of the same properties are one
+    // record, also where one has a property only beyond its type.)
+    const lacks = (field, type) => {
+      const property = recordProperty(type, field.name);
+      return Boolean(field.hidden || (property ? property.flags & ts.SymbolFlags.Optional : mayBeUndefined(field.type)));
+    };
+    // The keys written over a leading spread whose object may lack them, with the number of new keys before each.
+    const rewritten = new Map();
     // The keys that later spreads bring, which come after every key before those spreads.
     const brought = [];
     // The keys the object has by now whatever its conditional spreads bring, and those it may have.
@@ -12963,7 +13075,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         const [part, other] = conditionalParts(spread);
         const choice = spreadChoice(spread);
         if (other) {
-          facts.unknown ??= property;
+          unfixed(property, valueType(typeAt(part.source)), valueType(typeAt(other.source)));
           return;
         }
         if (choice?.branches.every(plainBranch)) {
@@ -13027,7 +13139,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
           // (A key at a known position stays there: `{ size: 1, ...options }`.)
           const added = source.filter(field => !settled.has(field.name));
           if (added.some(field => had(field.name))) {
-            facts.unknown ??= property;
+            unfixed(property, sourceType);
             return;
           }
           if (recordOf(sourceType) !== name) facts.includes.add(recordOf(sourceType));
@@ -13035,7 +13147,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
           const checked = checker.getNonNullableType(typeAt(part?.source ?? spread));
           for (const field of added) {
             for (const key of before) if (keyGroup(key) === keyGroup(field.name)) noteChain(name, [key, field.name]);
-            if (always && !conditional.size && !field.hidden && !(recordProperty(checked, field.name)?.flags & ts.SymbolFlags.Optional)) settled.add(field.name);
+            if (always && !conditional.size && !lacks(field, checked)) settled.add(field.name);
           }
           brought.push(...added.map(field => field.name));
           return;
@@ -13043,7 +13155,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         base = { name: recordOf(sourceType), fields: source, type: member?.part ?? checker.getNonNullableType(typeAt(part?.source ?? spread)), always };
         if (base.name !== name) facts.includes.add(base.name);
         for (const field of source) {
-          if (always && !field.hidden && !(recordProperty(base.type, field.name)?.flags & ts.SymbolFlags.Optional)) settled.add(field.name);
+          if (always && !lacks(field, base.type)) settled.add(field.name);
         }
         return;
       }
@@ -13059,8 +13171,11 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       const inherited = base?.fields.find(field => field.name === key);
       if (inherited) {
         // The spread object has the key, so it keeps its position there, unless it may be missing.
-        const optional = !base.always || inherited.hidden || Boolean(recordProperty(base.type, key)?.flags & ts.SymbolFlags.Optional);
-        if (optional) uncertain(key, property);
+        const optional = !base.always || lacks(inherited, base.type);
+        if (optional && base.always && !symbolNames.has(key)) {
+          facts.dynamicNames = true;
+          rewritten.set(key, keys.length);
+        } else if (optional) uncertain(key, property);
         return;
       }
       if (!keys.includes(key)) keys.push(key);
@@ -13077,8 +13192,12 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       }
       noteChain(name, group);
     }
+    const names = [...keys];
+    for (const [key, at] of [...rewritten].reverse()) names.splice(at, 0, key);
     return {
-      names: conditional.has('names') || brought.length ? undefined : keys.filter(key => !symbolNames.has(key)),
+      again: new Set(rewritten.keys()),
+      steps: steps?.steps,
+      names: counted || conditional.has('names') || brought.length ? undefined : names.filter(key => !symbolNames.has(key)),
       symbols: conditional.has('symbols') || brought.length ? undefined : keys.filter(key => symbolNames.has(key)),
     };
   }
@@ -13131,7 +13250,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     if (!root || classType(root) !== input.type) return undefined;
     const name = '__tsr_members' + chainCount++;
     const object = { kind: 'variable', name };
-    const held = heldMembers(type);
+    const held = heldMembers(type, node.arguments[0]);
     const infos = held.map(({ info }) => info);
     const branches = held.map(({ part }, index) => enumerateRecord(node, method, { type: `record<${infos[index].name}>`, ir: object }, locals, part));
     const listed = byMember(object, infos, branches, node, checker.getTypeAtLocation(node));
@@ -13939,6 +14058,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     if (irType === 'text') return { t: 'text' };
     if (irType === 'date') return { t: 'date' };
     if (irType === 'bigint' && jsonBigints) return jsonBigints;
+    // (`undefined` is left out of an object and `null` in an array, as a function is.)
+    if (irType === 'unit' && (jsonInside > 0 || jsonBuilding.length)) return { t: 'function' };
     if (irType === 'nullunit') return { t: 'null' };
     if (irType === 'module') return { t: 'module', helper: namespaceJsonHelper(type, node) };
     if (unionOf(irType)?.includes('module')) {
@@ -14007,7 +14128,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       jsonBuilding.push(entry.shape);
       for (const field of recordFields(irType)) {
         if (symbolNames.has(field.name)) continue;
-        // JSON.stringify leaves functions out.
+        // JSON.stringify leaves functions and properties that are only ever `undefined` out.
+        if ((definedOf(field.type) ?? field.type) === 'unit') continue;
         if (field.hidden && funcOf(definedOf(field.type))) continue;
         if (hasFn(field.type)) fail(node, `JSON.stringify of a record with the function field ${field.name} is unsupported`);
         const property = checker.getPropertyOfType(defined, field.name) ?? variantProperty(defined, record, field.name);
@@ -24592,6 +24714,78 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     })];
   }
 
+  // The object `{ a, ...rest }` binds to `rest` when the object is `expr`: a new one of the other
+  // fields. `restType` is the type `rest` holds, `part` the member of a union the object is of, and
+  // `table` the open symbol index of its record.
+  function restObject(item, expr, restType, table, part) {
+    const checked = checker.getTypeAtLocation(item.name);
+    const names = restNames(item);
+    const made = restType && classOf(restType) ? restMember(item, checked, part, names) : restType;
+    const fields = recordFields(expr.type);
+    const restFields = made && recordFields(made);
+    if (!restFields || tupleOf(made)) fail(item, 'object rest needs a record type: ' + typeName(checked));
+    orderFacts(recordOf(made)).includes.add(recordOf(expr.type));
+    // Of an object whose fields change, the rest is a new object holding the fields' values
+    // now, as a spread of it does. A handle (an object, or a shared collection) is shared by
+    // the copy, and a record that is no handle never changes and is not compared.
+    const open = table && indexedRecords.get(recordOf(expr.type));
+    if (table) for (const field of restFields) shareSymbolCollection(field.type, item);
+    if (sharedRecordOf(expr.type) || sharedRecordOf(made)) {
+      for (const field of restFields) {
+        const held = definedOf(field.type) ?? nullishOf(field.type) ?? field.type;
+        if (field.name !== open?.key && isCollection(held)) failShared(item, shareableKind(held), 'object rest of an object whose fields change shares its collections');
+      }
+    }
+    noteFlow(expr.type, made, item, names);
+    const values = restFields.map(target => {
+      const field = fields.find(candidate => candidate.name === target.name);
+      // (A field only other members of the union have.)
+      const lacking = names.includes(target.name) || !field && part && unionRecordNames.has(recordOf(made)) && (mayBeUndefined(target.type) || target.type === 'unit');
+      if (target.hidden || lacking) {
+        const kept = field && !names.includes(target.name);
+        notePresence(presenceKey(made, target.name), kept ? copiedPresence(expr.type, field) : { facts: ['missing'], edges: [] });
+        if (!kept) return target.type === 'unit' ? UNIT : { kind: 'undefined', type: target.type };
+        const read = { type: field.type, ir: recordRead(field, expr.ir) };
+        return field.type === target.type ? read.ir : hiddenValue(read, field, target, item);
+      }
+      if (table && target.name === open.key) return copiedSymbols(open, table.snapshot, table.excluded);
+      if (!field) fail(item, 'unknown record field ' + target.name);
+      if (mayBeUndefined(target.type)) notePresence(presenceKey(made, target.name),
+        { facts: [], edges: [presenceKey(expr.type, field.name)] });
+      return coerce({ type: field.type, ir: recordRead(field, expr.ir) }, target.type, item);
+    });
+    const ir = recordLiteral(made, values, key => { const field = !names.includes(key) && fields.find(field => field.name === key); return field ? ownField(expr.type, field, expr.ir) : FALSE; },
+      { names: [], symbols: [], left: names, source: { type: expr.type, ir: expr.ir } });
+    return made === restType ? ir : coerce({ type: made, ir }, restType, item);
+  }
+  // The record of the object of class type that object rest makes of an object of `part` (a member of
+  // a union, or undefined): the member of the rest's type with the properties that are left.
+  function restMember(item, checked, part, excluded) {
+    const parts = (checked.isUnion() ? checked.types : [checked]).filter(one => unionPart(one)?.root.unionRoot);
+    const own = part && checker.getPropertiesOfType(part).filter(property => !excluded.includes(property.name));
+    const same = one => {
+      const properties = checker.getPropertiesOfType(one);
+      return properties.length === own.length && own.every(property => {
+        const found = checker.getPropertyOfType(one, property.name);
+        return found && (found.flags & ts.SymbolFlags.Optional) === (property.flags & ts.SymbolFlags.Optional)
+          && checker.getTypeOfSymbol(found) === checker.getTypeOfSymbol(property);
+      });
+    };
+    if (!own) {
+      if (parts.length === 1) return `record<${unionPart(parts[0]).name}>`;
+      fail(item, 'object rest of this object is unsupported here; name the properties');
+    }
+    // An object of another member than the one TypeScript takes it for: the rest is one of that member too.
+    const itself = () => restKeepsMember(checker, part, excluded) && heldMembers(checked).find(({ info }) => info === unionPart(part))?.part;
+    const takes = one => checker.getPropertiesOfType(one).every(property => {
+      const found = own.find(other => other.name === property.name);
+      return found ? checker.isTypeAssignableTo(checker.getTypeOfSymbol(found), checker.getTypeOfSymbol(property)) : Boolean(property.flags & ts.SymbolFlags.Optional);
+    });
+    const chosen = parts.find(same) ?? (itself() || undefined) ?? parts.find(takes);
+    if (!chosen) fail(item, `object rest of ${typeName(part)} makes an object of no member of ${typeName(checked)}`);
+    return `record<${unionPart(chosen).name}>`;
+  }
+
   function objectPattern(pattern, expr, mutable, locals) {
     if (unionRootOf(expr.type)) return unionPattern(pattern, expr, mutable, locals);
     const fields = recordFields(expr.type);
@@ -24616,7 +24810,6 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         // `{ a, ...rest }`: a new record of the other fields (a shallow copy, as JavaScript's).
         if (!ts.isIdentifier(item.name)) fail(item, 'object rest must be a name');
         const restType = ownedType(checker.getTypeAtLocation(item.name));
-        const restFields = restType && recordFields(restType);
         const snapshot = table && copySymbolMap(table, { type: expr.type, ir: source });
         if (table && unshared(restType) === table.type) {
           const ir = copiedSymbols(table, snapshot, excluded, true);
@@ -24626,39 +24819,10 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
           continue;
         }
         if (table && indexedRecords.get(recordOf(restType)) !== table) fail(item, 'object rest must preserve the open symbol index');
-        if (!restFields || tupleOf(restType)) fail(item, 'object rest needs a record type: ' + typeName(checker.getTypeAtLocation(item.name)));
-        orderFacts(recordOf(restType)).includes.add(recordOf(expr.type));
-        // Of an object whose fields change, the rest is a new object holding the fields' values
-        // now, as a spread of it does. A handle (an object, or a shared collection) is shared by
-        // the copy, and a record that is no handle never changes and is not compared.
-        if (table) for (const field of restFields) shareSymbolCollection(field.type, item);
-        if (sharedRecordOf(expr.type) || sharedRecordOf(restType)) {
-          for (const field of restFields) {
-            const held = definedOf(field.type) ?? nullishOf(field.type) ?? field.type;
-            if (field.name !== table?.key && isCollection(held)) failShared(item, shareableKind(held), 'object rest of an object whose fields change shares its collections');
-          }
-        }
-        noteFlow(expr.type, restType, item, pattern.elements.filter(other => other !== item)
-          .map(other => { const key = other.propertyName ?? other.name; return ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : undefined; }));
-        const values = restFields.map(target => {
-          if (target.hidden) {
-            const field = fields.find(candidate => candidate.name === target.name);
-            notePresence(presenceKey(restType, target.name), field ? copiedPresence(expr.type, field) : { facts: ['missing'], edges: [] });
-            if (!field) return { kind: 'undefined', type: target.type };
-            const read = { type: field.type, ir: recordRead(field, source) };
-            return field.type === target.type ? read.ir : hiddenValue(read, field, target, item);
-          }
-          if (table && target.name === table.key) return copiedSymbols(table, snapshot, excluded);
-          const field = fields.find(candidate => candidate.name === target.name) ?? fail(item, 'unknown record field ' + target.name);
-          if (mayBeUndefined(target.type)) notePresence(presenceKey(restType, target.name),
-            { facts: [], edges: [presenceKey(expr.type, field.name)] });
-          return coerce({ type: field.type, ir: recordRead(field, source) }, target.type, item);
-        });
         const changes = mutable ?? assignedIn(checker.getSymbolAtLocation(item.name), currentFunction);
+        const rest = restObject(item, { type: expr.type, ir: source }, restType, table && { snapshot, excluded });
         const local = bindLocal(item.name, { type: restType, mutable: changes }, locals);
-        statements.push({ kind: 'let', name: local.name, type: restType, mutable: changes,
-          value: recordLiteral(restType, values, key => { const field = fields.find(field => field.name === key); return field ? ownField(expr.type, field, source) : FALSE; },
-            { names: [], symbols: [], source: { type: expr.type, ir: source } }) });
+        statements.push({ kind: 'let', name: local.name, type: restType, mutable: changes, value: rest });
         continue;
       }
       if (table && ts.isComputedPropertyName(key)) {
@@ -30605,8 +30769,12 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     if (rawBufferName) tables.push({ name: rawBufferName, abstract: false, error: false,
       fields: [{ name: 'items', type: 'typed<u8>' }] });
     // (A kind asked for before its record became objects of a union's classes names no record now.)
+    // (And one asked for before a union took in another type is of a root with another name now.)
+    const roots = new Set([errorRoot, ...errorSubclasses.classes(), ...unionRoots, ...classList, ...sharedRecords.values(), ...sharedCollections.values(),
+      ...symbolTables.values()].map(info => info?.name)).add(rawBufferName);
     const collections = [...sharedCollections.values()].filter(({ items }) =>
-      [...items.type.matchAll(/record<([\w$]+)>/gu)].every(([, name]) => recordList.some(record => record.name === name)));
+      [...items.type.matchAll(/record<([\w$]+)>/gu)].every(([, name]) => recordList.some(record => record.name === name))
+      && [...items.type.matchAll(/class<([\w$]+)>/gu)].every(([, name]) => roots.has(name)));
     return tables.concat([...sharedRecords.values(), ...collections].map(info => ({ name: info.name,
       ...(info.unionBase ? { base: info.unionBase.name } : {}),
       abstract: false, error: false, fields: info.fields.map(field => ({ name: field.ir, type: field.type,
@@ -31044,6 +31212,15 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       unionRecordMembers.set(placeholder.plain ? placeholder.type : placeholder.type.symbol, sharedRecords.get(record));
     }
     unionsShared = true;
+    // (An array of a record asked for before the record was a member of a union is one of the union's:
+    // the types made so far name its class.)
+    for (const [kind, info] of [...sharedCollections]) {
+      const held = rooted(kind);
+      if (held === kind) continue;
+      info.sharedCollection = info.items.type = held;
+      sharedCollections.delete(kind);
+      sharedCollections.set(held, info);
+    }
     findMemberViews();
   }
 
@@ -31073,12 +31250,25 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       parts.set(part, info?.root.unionRoot && info.unionType ? info : undefined);
       return parts.get(part);
     };
-    createMemberViews({ checker, sourceFiles: () => [...modules.keys()], partOf, stripAssertions }).find(members, (from, to, node) => {
+    const views = createMemberViews({ checker, sourceFiles: () => [...modules.keys()], partOf, stripAssertions });
+    memberTests = createMemberTests({ checker, sourceFiles: () => [...modules.keys()], stripAssertions, outcomes: views.outcomes });
+    const rests = views.find(members, (from, to, node) => {
       if (!taken.has(to)) taken.set(to, new Map());
       if (!taken.get(to).has(from)) taken.get(to).set(from, node);
     });
     for (let changed = true; changed;) {
       changed = false;
+      for (const { from: sources, to: made, node, left } of rests) {
+        for (const from of new Set(sources.flatMap(source => [...taken.get(source)?.keys() ?? []]))) {
+          if (!restKeepsMember(checker, from.unionType, left)) continue;
+          for (const to of made) {
+            if (to === from || taken.get(to)?.has(from)) continue;
+            if (!taken.has(to)) taken.set(to, new Map());
+            taken.get(to).set(from, node);
+            changed = true;
+          }
+        }
+      }
       for (const [to, froms] of taken) {
         for (const [from, node] of [...froms]) {
           for (const [other, reason] of taken.get(from) ?? []) {
@@ -31115,7 +31305,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   }
   // The members of a union held as objects that a value of `type` may be of: `[{ part, info }]`, one
   // for each class; `as` is the member TypeScript types an object of another one as.
-  function heldMembers(type) {
+  // (Not those that a test before the expression `node` rules out: src/member-tests.mjs.)
+  function heldMembers(type, node) {
     const found = new Map();
     const parts = type.isUnion() ? type.types : [type];
     for (const part of parts) {
@@ -31126,7 +31317,10 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       const view = viewedMembers.get(unionPart(part)?.name);
       for (const info of view?.seen ?? []) if (!found.has(info)) found.set(info, { part: info.unionType, info, as: view.info });
     }
-    return [...found.values()];
+    const held = [...found.values()];
+    if (!node || !memberTests || !held.some(choice => choice.as)) return held;
+    const possible = memberTests.possible(node, held.map(({ info }) => info));
+    return held.filter(({ info }) => possible.includes(info));
   }
   // Whether TypeScript's narrowing of `type` to one member says which class its objects are of.
   function viewed(type) {
@@ -31143,7 +31337,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const source = stripAssertions(spread.expression);
     const type = checker.getNonNullableType(checker.getTypeAtLocation(source));
     if (!isPure(source) && spread !== node.properties[0]) fail(source, 'spread source must be a side-effect-free read');
-    const choices = heldMembers(type);
+    const choices = heldMembers(type, source);
     const made = contextual && !(contextual.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) ? checker.getNonNullableType(contextual) : checker.getTypeAtLocation(node);
     const targets = heldUnion(made) && (made.isUnion() ? made.types : [made]);
     let object = expression(source, locals);
@@ -31155,7 +31349,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       object = { type: object.type, ir: { kind: 'variable', name } };
     }
     const branches = choices.map(({ part, info }) => {
-      const target = targets ? spreadTarget(node, spread, part, targets) : undefined;
+      const target = targets ? spreadTarget(node, spread, part, targets) ?? ownTarget(node, spread, part, made, targets) : undefined;
       if (targets && !target) fail(node, `spreading ${typeName(part)} here makes an object of no member of ${typeName(made)}`);
       const saved = forcedLiteral;
       forcedLiteral = { node, spread, part, type: target && `record<${unionPart(target).name}>`,
@@ -31201,11 +31395,21 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       locals.set(Symbol(name), { name, type: expr.type, mutable: false });
       source = { type: expr.type, ir: { kind: 'variable', name } };
     }
-    const held = heldMembers(type);
+    const held = heldMembers(type, ts.isVariableDeclaration(pattern.parent) ? pattern.parent.initializer : undefined);
     const infos = held.map(({ info }) => info);
     for (const item of pattern.elements) {
       const key = item.propertyName ?? item.name;
-      if (item.dotDotDotToken) fail(item, 'object rest of a union of object types that change is unsupported; name the properties');
+      if (item.dotDotDotToken) {
+        if (!ts.isIdentifier(item.name)) fail(item, 'object rest must be a name');
+        const restType = ownedType(checker.getTypeAtLocation(item.name));
+        if (!restType) fail(item, 'object rest needs a record type: ' + typeName(checker.getTypeAtLocation(item.name)));
+        const rests = held.map(({ part, info }) => ({ type: restType,
+          ir: restObject(item, { type: `record<${info.name}>`, ir: source.ir }, restType, undefined, part) }));
+        const changes = mutable ?? assignedIn(checker.getSymbolAtLocation(item.name), currentFunction);
+        const local = bindLocal(item.name, { type: restType, mutable: changes }, locals);
+        statements.push({ kind: 'let', name: local.name, type: restType, mutable: changes, value: byMember(source.ir, infos, rests, item).ir });
+        continue;
+      }
       if (!ts.isIdentifier(key) && !ts.isStringLiteral(key)) fail(item, 'record destructuring needs a plain property name');
       const reads = held.map(choice => {
         const { info } = choice;
@@ -31237,7 +31441,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   // of their one type, or of the compiler type of `declared` where they differ.
   function byMember(object, infos, branches, node, declared) {
     const types = new Set(branches.map(branch => branch.type));
-    const type = types.size === 1 ? branches[0].type : declared && ownedType(declared);
+    let type = types.size === 1 ? branches[0].type : declared && ownedType(declared);
+    // (With exactOptionalPropertyTypes the type of an optional property leaves `undefined` out.)
+    if (type && types.size > 1 && !mayBeUndefined(type) && branches.some(branch => mayBeUndefined(branch.type))) type = optionalOf(type);
     if (!type) fail(node, `the members of a union give this property the types ${[...types].join(' and ')}, which fit no one type`);
     const values = types.size === 1 ? branches.map(branch => branch.ir) : branches.map(branch => coerce(branch, type, node));
     let ir = values.at(-1);
@@ -31253,8 +31459,26 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const [root] = roots;
     return roots.size === 1 && root?.unionRoot ? root : undefined;
   }
-  // The member of `targets` that the literal makes when what it spreads is a `part`.
-  function spreadTarget(node, spread, part, targets) {
+  // An object that is of no member of the type it is used as: one TypeScript may take for a member of
+  // `made` all the same, or what an assertion says (`{ ...block, shape } as Block` of a block that
+  // already has a chart). That one is of the literal's own type, whose objects are then of a class under
+  // the union's root too.
+  function ownTarget(node, spread, part, made, targets) {
+    const seen = spreadTarget(node, spread, part, heldMembers(made).filter(choice => choice.as).map(choice => choice.part), true);
+    if (seen) return seen;
+    const asserted = stripAssertions(node) !== node || ts.isAsExpression(node.parent) || ts.isTypeAssertionExpression(node.parent);
+    if (!asserted) return undefined;
+    const literal = checker.getTypeAtLocation(node);
+    const own = spreadTarget(node, spread, part, (literal.isUnion() ? literal.types : [literal]).filter(plainPart), true);
+    if (!own) return undefined;
+    const known = unionPart(own);
+    if (known) return known.root === unionPart(targets[0]).root ? own : undefined;
+    if (unionRequest.joined.some(([one]) => one === own)) return undefined;
+    throw Object.assign(new Error('an object asserted as a union it fits no member of'), { joinUnions: [own, targets[0]] });
+  }
+  // The member of `targets` that the literal makes when what it spreads is a `part` (`exact`: one
+  // that declares every property it has).
+  function spreadTarget(node, spread, part, targets, exact = false) {
     const made = new Map();
     for (const property of node.properties) {
       if (property === spread || ts.isSpreadAssignment(property)) {
@@ -31266,7 +31490,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       } else if (property.name && !ts.isComputedPropertyName(property.name)) {
         const value = ts.isPropertyAssignment(property) ? property.initializer : property.name;
         const symbol = ts.isShorthandPropertyAssignment(property) && checker.getShorthandAssignmentValueSymbol(property);
-        made.set(property.name.text, { type: symbol ? checker.getTypeOfSymbolAtLocation(symbol, property.name) : checker.getTypeAtLocation(value) });
+        made.set(property.name.text, { type: symbol ? checker.getTypeOfSymbolAtLocation(symbol, property.name) : checker.getTypeAtLocation(value), optional: false });
       }
     }
     // Only the properties that tell the members apart decide: the checker has accepted the literal.
@@ -31274,10 +31498,19 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       const value = made.get(symbol.name);
       if (!value) return Boolean(symbol.flags & ts.SymbolFlags.Optional);
       const own = checker.getTypeOfSymbolAtLocation(symbol, node);
-      const literals = (own.isUnion() ? own.types : [own]).every(item => item.flags & ts.TypeFlags.Unit);
+      // (`picture?: never`, a property the member never has, tells it apart as a literal does.)
+      const literals = (own.isUnion() ? own.types : [own]).every(item => item.flags & (ts.TypeFlags.Unit | ts.TypeFlags.Never));
       return !literals || value.optional || checker.isTypeAssignableTo(value.type, own);
     });
     const extra = target => [...made.keys()].filter(name => !checker.getPropertyOfType(target, name)).length;
+    const full = target => !extra(target) && checker.getPropertiesOfType(target).every(symbol => {
+      const value = made.get(symbol.name);
+      const optional = Boolean(symbol.flags & ts.SymbolFlags.Optional);
+      return !value ? optional : (optional || !value.optional)
+        && checker.isTypeAssignableTo(value.type, checker.getTypeOfSymbolAtLocation(symbol, node));
+    });
+    const absent = target => checker.getPropertiesOfType(target).filter(symbol => !made.has(symbol.name)).length;
+    if (exact) return targets.filter(full).sort((a, b) => absent(a) - absent(b))[0];
     return targets.filter(fits).sort((a, b) => extra(a) - extra(b))[0];
   }
 
@@ -31324,9 +31557,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const type = checker.getNonNullableType(typeAt(node.expression));
     if (!type.isUnion() && !viewed(type)) return undefined;
     const parts = (type.isUnion() ? type.types : [type]).map(part => classInstance(part) ?? unionPart(part));
-    const views = viewedMembers.size && parts.every(Boolean) ? heldMembers(type).filter(choice => choice.as) : [];
+    const views = viewedMembers.size && parts.every(Boolean) ? heldMembers(type, node.expression).filter(choice => choice.as) : [];
     parts.push(...views.map(choice => choice.info));
-    if (parts.length < 2 || !parts.every(Boolean) || new Set(parts.map(info => info.root)).size !== 1) return undefined;
+    if (parts.length < 2 && !viewed(type) || !parts.every(Boolean) || new Set(parts.map(info => info.root)).size !== 1) return undefined;
     const key = node.name?.text ?? symbolAccess(node);
     const members = parts.map(info => {
       for (let current = info; current; current = current.base) {
@@ -31398,6 +31631,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         && new Set(branches.map(branch => branch.type)).size > 1 && branches.every(branch => branch.type !== DYN)) {
       // (`id?: string` in one member and `id: string` in another.)
       const type = ownedType(typeAt(node));
+      // (What reads it goes by TypeScript's type.)
+      const given = (definedOf(type) ?? type) === 'unit' && choices.find((choice, index) => (definedOf(branches[index].type) ?? branches[index].type) !== 'unit');
+      if (given) fail(node, `${(node.name ?? node.argumentExpression).getText()} is undefined for TypeScript here, but an object of ${given.info.tsName} that is taken for this member can have it; read it before the test that rules it out`);
       if (type) branches.forEach((branch, index) => { branches[index] = { ...branch, type, ir: coerce(branch, type, node) }; });
     }
     if (branches.some(branch => !branch) || new Set(branches.map(branch => branch.type)).size !== 1) {
@@ -32304,7 +32540,12 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const local = ctorFieldLocal(node.expression, member);
     if (local) return narrowRead({ type: member.type, ir: { kind: 'variable', name: local } }, node);
     const object = definedReceiver(expression(node.expression, locals), node.expression);
-    if (!classOf(object.type) && !sharedRecordOf(object.type)) fail(node.expression, 'expected an object of a compiled class');
+    if (!classOf(object.type) && !sharedRecordOf(object.type)) {
+      // (A union held as one record, narrowed to a member whose objects have identity: the union's
+      // members are then objects of classes under a root.)
+      wantMembers(unionMembersOf.get(recordOf(object.type)) ?? []);
+      fail(node.expression, 'expected an object of a compiled class');
+    }
     if (definedOf(object.type)) fail(node.expression, 'reading a field of an object that may be missing is unsupported here; test it first');
     if (isCollection(member.type)) staleCheck(node, member);
     return narrowRead({ type: member.type, ir: { kind: 'load', target: { kind: 'field', object: object.ir, field: member.ir } } }, node);

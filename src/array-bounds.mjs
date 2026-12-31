@@ -1924,7 +1924,7 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     if (ts.isVariableDeclaration(parent)) return parent.initializer === site;
     if (ts.isArrayLiteralExpression(parent) || ts.isPropertyAssignment(parent) || ts.isReturnStatement(parent)) return true;
     if (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) return parent.expression === site || numeric(node);
-    if (ts.isCallExpression(parent)) return parent.arguments.includes(site) && numeric(node);
+    if (ts.isCallExpression(parent)) return parent.arguments.includes(site) && (numeric(node) || takesObject(parent, parent.arguments.indexOf(site)));
     if (ts.isPrefixUnaryExpression(parent)) return parent.operator === K.MinusToken || parent.operator === K.TildeToken || parent.operator === K.PlusToken;
     if (!ts.isBinaryExpression(parent)) return false;
     const kind = parent.operatorToken.kind;
@@ -1932,6 +1932,18 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     if ([K.QuestionQuestionToken, K.BarBarToken, K.AmpersandAmpersandToken, K.CommaToken, K.EqualsEqualsEqualsToken,
       K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken, K.ExclamationEqualsToken].includes(kind)) return false;
     return numeric(parent.left) && numeric(parent.right);
+  }
+  // Whether the program's own function that is called takes an object at `index`, never `undefined`: an
+  // argument that is one is unwrapped before the call.
+  function takesObject(call, index) {
+    const declaration = checker.getResolvedSignature(call)?.declaration;
+    const parameter = declaration?.body && declaration.parameters[index];
+    if (!parameter || parameter.dotDotDotToken || parameter.questionToken || parameter.initializer || !parameter.type
+      || declaration.parameters.slice(0, index + 1).some(item => item.name.text === 'this')
+      || call.arguments.slice(0, index).some(ts.isSpreadElement)) return false;
+    const type = checker.getTypeFromTypeNode(parameter.type);
+    const object = part => part.flags & ts.TypeFlags.Object && checker.getPropertiesOfType(part).length > 0 || part.isIntersection() && part.types.some(object);
+    return (type.isUnion() ? type.types : [type]).every(object);
   }
   const numeric = node => {
     const type = checker.getNonNullableType(checker.getTypeAtLocation(node));

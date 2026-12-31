@@ -496,10 +496,16 @@ test('an object of a member is passed as an interface it extends', async t => {
 test('an object of a member is seen as another object type', t => compareStrings(t, "type S = { k: 'a'; n: number; id: string } | { k: 'b'; s: string; id: string };\nfunction change(x: S): void { x.id += '!'; }\n"
   + "export function f(): string { const list: S[] = [{ k: 'a', n: 1, id: 'x' }]; const o: { id: string } = list[0]!; o.id = 'z'; list.forEach(change); return o.id + JSON.stringify(list); }", ['f']));
 
+test('object rest of a changed union gives the other properties of the member', t => compareStrings(t, `
+type S = { k: 'a'; n: number; id: string } | { k: 'b'; s: string; id: string };
+function change(x: S): void { x.id += '!'; }
+function f(x: S): string { change(x); const { id, ...rest } = x; change(x); return id + x.id + rest.k + JSON.stringify(rest) + (rest.k === 'a' ? rest.n : rest.s); }
+export function main(): string { return f({ k: 'a', n: 1, id: 'x' }) + f({ id: 'y', s: 't', k: 'b' }); }
+`, ['main']));
+
 test('forms of changed unions that are not exact are refused', async t => {
   const S = "type S = { k: 'a'; n: number; id: string } | { k: 'b'; s: string; id: string };\nfunction change(x: S): void { x.id += '!'; }\n";
   const REFUSED = [
-    ['object rest', `${S}export function f(x: S): string { change(x); const { id, ...rest } = x; return id + rest.k; }`, /object rest of a union/u],
     ['a guard that takes a member for one with more required properties', `${S}const isB = (x: S): x is Extract<S, { k: 'b' }> => x.id > 'b';\nexport function f(x: S): string { change(x); return isB(x) ? x.s : ''; }`, /s may be missing here: the type guard on line 3/u],
     ['an assertion of a member with more required properties', `${S}export function f(x: S): string { change(x); return (x as Extract<S, { k: 'b' }>).s; }`, /s may be missing here: the type assertion/u],
     ['a dynamic value', `${S}function show(x: unknown): string { return typeof x === 'object' && x !== null && 'item' in x ? JSON.stringify(x.item) : ''; }\nexport function f(x: Extract<S, { k: 'a' }>): string { change(x); return show({ item: x }); }`, /cannot become a dynamically typed value/u],

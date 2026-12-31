@@ -1,7 +1,7 @@
 // Object spreads of any source at any place in a literal, compared with Node.js: calls among the
 // other properties, sources that may be undefined, and conditional spreads of records.
 import test from 'node:test';
-import { compareStrings, rejects } from './support/compare.mjs';
+import { compareStrings } from './support/compare.mjs';
 
 const programs = (t, sources) => Promise.all(Object.entries(sources).map(([name, source]) =>
   t.test(name, child => compareStrings(child, source, ['run']))));
@@ -86,10 +86,9 @@ test('sources that may be undefined, and conditional ones, copy what JavaScript 
   `,
 }));
 
-test('a key whose position depends on a conditional spread has no order to print', t => rejects(t, [
-  ['before another key', `export function f(c: boolean): string { const o = { ...(c ? { a: 1 } : {}), b: 1, a: 2 }; return JSON.stringify(o); }`,
-    /needs the property order/u],
-  ['optional source', `interface M { a?: number; b?: number }
-    export function f(m: M | undefined): string { const o: M = { ...m, a: 1 }; return JSON.stringify(o); }`,
-    /needs the property order/u],
-]));
+test('a key whose position depends on a conditional spread is printed where the object has it', t => compareStrings(t, `
+interface M { a?: number; b?: number }
+function before(c: boolean): string { const o = { ...(c ? { a: 1 } : {}), b: 1, a: 2 }; return JSON.stringify(o); }
+function source(m: M | undefined): string { const o: M = { ...m, a: 1 }; return JSON.stringify(o); }
+export function main(): string { return before(true) + before(false) + source(undefined) + source({ b: 2 }) + source({ a: 0, b: 3 }) + source({ b: 3, a: 0 }); }
+`, ['main']));

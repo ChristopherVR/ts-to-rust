@@ -16,6 +16,22 @@ import ts from 'typescript';
 
 const K = ts.SyntaxKind;
 
+// The names of the properties that the object rest `item` leaves out (undefined for a computed one).
+export function restNames(item) {
+  return item.parent.elements.filter(other => other !== item).map(other => {
+    const key = other.propertyName ?? other.name;
+    return ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : undefined;
+  });
+}
+
+// Whether an object of `type` can be one of the same type without the properties `names`.
+export function restKeepsMember(checker, type, names) {
+  return names.every(name => {
+    const property = name !== undefined && checker.getPropertyOfType(type, name);
+    return property === undefined || property && Boolean(property.flags & ts.SymbolFlags.Optional);
+  });
+}
+
 export function createMemberViews({ checker, sourceFiles, partOf, stripAssertions }) {
   const F = ts.TypeFlags;
   const partsOf = type => !type ? [] : type.isUnion() ? type.types : [type];
@@ -34,16 +50,20 @@ export function createMemberViews({ checker, sourceFiles, partOf, stripAssertion
   };
   const WRITERS = new Set(['push', 'unshift', 'splice', 'fill', 'set', 'add', 'with']);
 
+  const empty = part => part.flags & (F.Undefined | F.Null | F.Void | F.Never);
+  const object = part => part.flags & (F.Object | F.NonPrimitive) || part.isIntersection() && part.types.some(object);
   // `{ yes, no }`: the members among `all` for whose objects `test` may be true, and may be false.
-  function outcomes(test, symbol, all) {
+  // With `mayWrite` (src/member-tests.mjs), the ones it cannot rule out: an object can have a property
+  // that its type does not declare, and one of a name the program writes can be anything.
+  function outcomes(test, symbol, all, mayWrite) {
     const any = { yes: all, no: all };
     const node = stripAssertions(test);
-    const again = part => outcomes(part, symbol, all);
+    const again = part => outcomes(part, symbol, all, mayWrite);
     const isSubject = part => ts.isIdentifier(part) && checker.getSymbolAtLocation(part) === symbol;
     // The property of each member that `part` reads from the tested object.
     const property = part => {
       part = stripAssertions(part);
-      return ts.isPropertyAccessExpression(part) && isSubject(stripAssertions(part.expression))
+      return ts.isPropertyAccessExpression(part) && isSubject(stripAssertions(part.expression)) && !mayWrite?.(part.name.text)
         ? info => checker.getPropertyOfType(info.unionType, part.name.text) : undefined;
     };
     const required = found => found && !(found.flags & ts.SymbolFlags.Optional);
@@ -54,12 +74,18 @@ export function createMemberViews({ checker, sourceFiles, partOf, stripAssertion
     }
     if (ts.isPropertyAccessExpression(node)) {
       const read = property(node);
+      if (read && mayWrite) {
+        const found = all.map(info => ({ info, symbol: read(info) }));
+        const parts = symbol => partsOf(typeOf(symbol));
+        return { yes: found.filter(({ symbol }) => !symbol || !parts(symbol).every(empty)).map(({ info }) => info),
+          no: found.filter(({ symbol }) => !required(symbol) || !parts(symbol).every(object)).map(({ info }) => info) };
+      }
       return read ? { yes: all.filter(read), no: all } : any;
     }
     if (ts.isCallExpression(node) && node.arguments.length === 1 && ts.isPropertyAccessExpression(node.expression)
         && node.expression.getText() === 'Array.isArray') {
       const read = property(node.arguments[0]);
-      return read ? { yes: all.filter(read), no: all } : any;
+      return read && !mayWrite ? { yes: all.filter(read), no: all } : any;
     }
     if (!ts.isBinaryExpression(node)) return any;
     const op = node.operatorToken.kind;
@@ -71,9 +97,9 @@ export function createMemberViews({ checker, sourceFiles, partOf, stripAssertion
     }
     if (op === K.InKeyword) {
       const key = stripAssertions(node.left);
-      if (!ts.isStringLiteral(key) || !isSubject(stripAssertions(node.right))) return any;
+      if (!ts.isStringLiteral(key) || !isSubject(stripAssertions(node.right)) || mayWrite?.(key.text)) return any;
       const found = info => checker.getPropertyOfType(info.unionType, key.text);
-      return { yes: all.filter(found), no: all.filter(info => !required(found(info))) };
+      return { yes: mayWrite ? all : all.filter(found), no: all.filter(info => !required(found(info))) };
     }
     const equal = [K.EqualsEqualsEqualsToken, K.EqualsEqualsToken].includes(op);
     if (!equal && ![K.ExclamationEqualsEqualsToken, K.ExclamationEqualsToken].includes(op)) return any;
@@ -91,7 +117,7 @@ export function createMemberViews({ checker, sourceFiles, partOf, stripAssertion
       const absent = kind ? kind === 'undefined' : Boolean(value.flags & (F.Undefined | F.Null));
       const same = all.filter(info => {
         const found = read(info);
-        return !required(found) && absent || found && partsOf(typeOf(found)).some(matches);
+        return !found && mayWrite || !required(found) && absent || found && partsOf(typeOf(found)).some(matches);
       });
       const only = info => {
         const found = read(info);
@@ -105,8 +131,21 @@ export function createMemberViews({ checker, sourceFiles, partOf, stripAssertion
     return any;
   }
 
+  // The members among `targets` that an object of `source` can be typed as where a value of any of them
+  // is expected. TypeScript's tests keep a member the object fits for it: only a property the object has
+  // and that member does not declare can make it look like another one.
+  function taking(source, targets) {
+    const fitting = targets.filter(target => checker.isTypeAssignableTo(source.unionType, target.unionType));
+    if (!fitting.length) return targets;
+    const names = checker.getPropertiesOfType(source.unionType).map(property => property.name);
+    return targets.filter(target => fitting.includes(target) || !fitting.some(own => names.every(name =>
+      !checker.getPropertyOfType(target.unionType, name) || checker.getPropertyOfType(own.unionType, name))));
+  }
+
   // Calls `taken(from, to, node)` for each two members of one root where an object of `from` may be
-  // typed `to`.
+  // typed `to`. Gives the object rests of members (`const { id, ...rest } = block`), as the members
+  // of the object, those of `rest`, and the names left out: an object that TypeScript takes for another
+  // member gives a rest of its own properties.
   function find(members, taken) {
     const under = root => members.filter(info => info.root === root);
     const say = (froms, tos, node) => {
@@ -173,7 +212,9 @@ export function createMemberViews({ checker, sourceFiles, partOf, stripAssertion
       const generic = claim && to.flags & F.Instantiable;
       const targets = membersOf(wanted);
       const sources = membersOf(given);
-      if (targets.length) say(generic ? sources : sources.filter(info => !targets.includes(info)), targets, node);
+      if (targets.length) {
+        for (const source of generic ? sources : sources.filter(info => !targets.includes(info))) say([source], generic ? targets : taking(source, targets), node);
+      }
       for (const one of partsOf(given)) {
         if (partsOf(wanted).includes(one) || partOf(one) || one.flags & F.Primitive) continue;
         for (const other of partsOf(wanted)) {
@@ -222,6 +263,7 @@ export function createMemberViews({ checker, sourceFiles, partOf, stripAssertion
       flow(mine.getReturnType(), call.getReturnType(), node, alias, claim, depth);
     };
     const defined = type => checker.getNonNullableType(type);
+    const rests = [];
     for (const file of sourceFiles()) collect(file);
     for (const file of sourceFiles()) {
       (function scan(node) {
@@ -247,6 +289,18 @@ export function createMemberViews({ checker, sourceFiles, partOf, stripAssertion
           };
           if (written.length > 1 && written.some(part => literal(part) !== literal(written[0]))) say(membersOf(type), membersOf(type), node);
         }
+        if (ts.isBindingElement(node) && node.dotDotDotToken && ts.isObjectBindingPattern(node.parent) && ts.isIdentifier(node.name)) {
+          const [from, to] = [node.parent, node.name].map(part => membersOf(defined(checker.getTypeAtLocation(part))));
+          const left = restNames(node);
+          for (const source of from) {
+            // The rest of an object of this member: the one of its other properties, where there is one.
+            const names = checker.getPropertiesOfType(source.unionType).map(property => property.name).filter(name => !left.includes(name)).sort().join();
+            const own = to.filter(info => checker.getPropertiesOfType(info.unionType).map(property => property.name).sort().join() === names
+              && checker.getPropertiesOfType(info.unionType).every(property => checker.isTypeAssignableTo(
+                checker.getTypeOfSymbol(checker.getPropertyOfType(source.unionType, property.name)), checker.getTypeOfSymbol(property))));
+            if (to.length) rests.push({ from: [source], to: own.length ? own : to, node, left });
+          }
+        }
         if (ts.isShorthandPropertyAssignment(node)) {
           const wanted = checker.getContextualType(node.parent);
           const property = wanted && checker.getPropertyOfType(defined(wanted), node.name.text);
@@ -259,6 +313,7 @@ export function createMemberViews({ checker, sourceFiles, partOf, stripAssertion
         ts.forEachChild(node, scan);
       })(file);
     }
+    return rests;
   }
   // The type of the place the expression `node` gives its value to.
   function given(node) {
@@ -275,5 +330,6 @@ export function createMemberViews({ checker, sourceFiles, partOf, stripAssertion
     return checker.getContextualType(node);
   }
 
-  return { find };
+  return { find, outcomes };
+
 }
