@@ -3,6 +3,29 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.165
+
+- Bundle the front end and describe the six parts of the tests (411f2ac4)
+- Let on-demand modules use constants nothing changes, of modules another import() loads (56beb22d)
+- Run the tests in six parts (c1f8380b)
+- Apply the rewrites of source forms to modules only import() loads (720122d7)
+- Return, keep and pass on results that may be promises (c488b64f)
+- Bundle the front end (8986e4dd)
+- Tell values that cannot be called from methods of the same name in load code (4e8e8ad7)
+- Follow only the uses of a method when looking at what load code runs (763cfc8f)
+- Settle an import() of a module another import() also loads as Node.js 24 does (001f9a28)
+- Count only names that can call a package's method, and take its objects apart in loops and callbacks (384ae964)
+- Hold a value or a promise of one, also as an argument of a package's method (c4265cd1)
+- Test writes of objects of unions by key (9119bdda)
+- Document keyed reads and copies of objects of unions (3a36be29)
+- Read objects of unions by keys that name one of several properties (675b81e5)
+- Keep an object itself where it is given as a Pick, Omit or Partial of its type (2bacb65b)
+- Let structuredClone copy a shared array that the statement changes after it (1df861e2)
+- Copy objects of a union with one kind of object with structuredClone (ccc9bb2b)
+- Give Object.values the type of its elements where the program shares arrays of them (19696fbe)
+
+Built from main commit 411f2ac405686b9d3369535ab0f0d877ec647bab.
+
 ## Unreleased
 
 - JavaScript packages: members the package's declarations leave out can be read and called through a
