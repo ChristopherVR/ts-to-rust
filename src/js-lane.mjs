@@ -187,6 +187,14 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
       if (!edits.has(source)) edits.set(source, []);
       edits.get(source).push({ start: name.getStart(source), end: name.end, text });
     }
+    for (const { node, decl, text } of argumentsAt?.selected ?? []) {
+      if (!pkg.types || resolve(decl.getSourceFile().fileName) !== resolve(pkg.types)) continue;
+      const source = node.getSourceFile();
+      if (!edits.has(source)) edits.set(source, []);
+      const start = node.getStart(source);
+      edits.get(source).push({ start, end: start, text: (startsStatement(node) ? ';' : '') + '(' },
+        { start: node.end, end: node.end, text: ` as ${SELECTED} ${text})` });
+    }
     environment.push(...model.environment);
     const used = types.consumerMethods.size
       ? new Set(inputs.flatMap(input => [...usedNames(input, types.consumerMethods)]))
@@ -201,6 +209,19 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
     pkg.virtualEntry = resolve(virtualPath(pkg.entry));
   }
   return { packages, virtual, environment, consumers: consumerFiles(edits), edits };
+}
+
+// Marks an assertion that gives a call the result its arguments select in the package's
+// declarations. The value is checked where it is read.
+export const SELECTED = '/*selected result*/';
+
+// Whether a call starts a statement that an unfinished line precedes, which a parenthesis
+// before the call would continue.
+function startsStatement(node) {
+  const statement = ts.findAncestor(node, ts.isExpressionStatement);
+  if (!statement || statement.getStart() !== node.getStart() || !statement.parent.statements) return false;
+  const before = statement.getSourceFile().text.slice(0, statement.pos).trimEnd().at(-1);
+  return before !== undefined && !';{}'.includes(before);
 }
 
 // The program modules as edited (source file -> edits), served in place of their text.

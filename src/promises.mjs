@@ -270,7 +270,7 @@ export function createPromiseLowering(ctx) {
   // (`Promise::seen_as`) converting the value each reaction receives. Only conversions that
   // keep the value's identity qualify: of primitives and class instances, and into an
   // optional. Undefined for any other pair.
-  function seenAs(value, target, node) {
+  function seenAs(value, target, node, selected = false) {
     const from = promisedOf(value.type);
     const to = promisedOf(target);
     if (!from || !to || from === to || from === 'void' || to === 'void') return undefined;
@@ -280,7 +280,11 @@ export function createPromiseLowering(ctx) {
     // Other values (records, arrays) convert where nothing else holds the promise, and the view
     // converts them once, so each reaction receives the same object.
     const once = !(plain(from) || /^class<[^<>]*>$/u.test(from) || optional);
-    if (once && !(node && freshPromise(node))) return undefined;
+    if (once && !selected && !(node && freshPromise(node))) return undefined;
+    // (A result chosen by a type parameter may be an array the package keeps: a shared handle.)
+    if (selected && ctx.isCollection(to)) {
+      ctx.failShared(node, ctx.shareableKind(to), 'an array a promise fulfills with cannot be read as one kind of several, as JavaScript would share it');
+    }
     const name = ctx.receiverName();
     const checked = node && checker.getAwaitedType(ctx.typeAt(node));
     // (A value only the view holds: it moves into the converted one.)

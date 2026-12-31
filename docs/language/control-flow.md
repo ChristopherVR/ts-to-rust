@@ -93,7 +93,7 @@ A union may instead have a `Date` member with primitives (`Date | string | numbe
 ## `null` and `undefined`
 
 - `T | null` and `T | undefined` are a Rust `Option<T>` (the checked type says which empty value `None` is).
-- `T | null | undefined` (a number, string, boolean or class instance) is `Option<Option<T>>`, which keeps them apart: `None` is `undefined` and `Some(None)` is `null`. Values of `T`, `T | null`, `T | undefined`, `null` and `undefined` flow into it (parameters, locals, results, fields).
+- `T | null | undefined` (a number, string, boolean, class instance, array or typed array) is `Option<Option<T>>`, which keeps them apart: `None` is `undefined` and `Some(None)` is `null`. Values of `T`, `T | null`, `T | undefined`, `null` and `undefined` flow into it (parameters, locals, results, fields).
 - `=== null`, `=== undefined`, `== null` (either), their negations, `===` with another value (also `null` against `undefined`, which differ), truthiness, `typeof` (`"object"` for `null`), `String(x)` and `+` (`"null"` or `"undefined"`), and non-null assertions follow JavaScript.
 - Where TypeScript narrows such a value (after `if (x === null) return;`, a local or field read is `T | undefined`), the read is the narrower value. `x !== null` of a value TypeScript already proved defined is constant.
 - Arrays, `Map` values and dictionaries hold `T | null | undefined` as they hold `T | undefined`, keeping the two apart. `indexOf`, `lastIndexOf` and `includes` search arrays of optional values. A `Set` element or `Map` key cannot be optional.

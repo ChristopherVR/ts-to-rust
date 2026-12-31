@@ -651,6 +651,8 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       // Dead statements lower to nothing and run no copies.
       if (ts.isStatement(node) && (ts.isBlock(node.parent) || ts.isIfStatement(node.parent) && node !== node.parent.expression)
           && (types.isDead(node, s) || types.isBuiltinDefault(node))) return;
+      if ((ts.isCaseClause(node) || ts.isConditionalExpression(node.parent)) && types.isDead(node, s) || ts.isStatement(node) && ts.isCaseOrDefaultClause(node.parent)
+          && types.isDead(node, s)) return;
       if (ts.isForInStatement(node) && types.scalarCopy(node, s)) return;
       if (ts.isIdentifier(node) && !constantRead(node.parent)) {
         const decl = specializedAt(node);
@@ -696,6 +698,11 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   const copies = new Map();
   for (const decl of foldedHelpers) {
     if (decl && !needed.has(decl)) copies.set(decl, []);
+  }
+  // A function only code that never runs names.
+  for (const declaration of reachable) {
+    const { decl } = declaration.info;
+    if (declaration.kind === 'function' && types.specializable(decl) && !needed.has(decl) && types.isUnreached(decl)) copies.set(decl, []);
   }
   const copyName = new Map();
   for (const [decl, suffixes] of needed) {
@@ -861,6 +868,14 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
   for (const module of model.modules.values()) files.set(module.file, emitModule(module));
   // A shared collection kind is a handle: a class holding the array or dictionary, declared by
   // the module that creates its values.
+  // After the imports: code that runs while the module loads may make one.
+  const declare = (file, wrapper, text) => {
+    for (const entry of file.map) if (entry.at >= file.start) entry.at += text.length;
+    file.map.splice(file.map.filter(entry => entry.at < file.start).length, 0,
+      { at: file.start, origin: wrapper.module.source.getStart?.() ?? 0, mapped: false });
+    file.text = file.text.slice(0, file.start) + text + file.text.slice(file.start);
+    file.start += text.length;
+  };
   for (let added = true; added;) {
     added = false;
     for (const wrapper of [...usedWrappers]) {
@@ -872,28 +887,25 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, extr
       if (wrapper.recursive) {
         const body = types.recordBody(wrapper, classRef);
         if (body.error) jsFail(wrapper.module.source, `cannot infer the type of a recursive record: ${body.error}`);
-        file.map.push({ at: file.text.length, origin: wrapper.module.source.getStart?.() ?? 0, mapped: false });
-        file.text += `export interface ${wrapper.name} ${body.text}\n`;
+        declare(file, wrapper, `export interface ${wrapper.name} ${body.text}\n`);
         continue;
       }
       if (wrapper.error) {
         const fields = types.errorFields(wrapper, classRef);
         if (fields.error) jsFail(wrapper.module.source, `cannot infer the type of an error's properties: ${fields.error}`);
-        file.map.push({ at: file.text.length, origin: wrapper.module.source.getStart?.() ?? 0, mapped: false });
-        file.text += `export class ${wrapper.name} extends ${wrapper.base} {
+        declare(file, wrapper, `export class ${wrapper.name} extends ${wrapper.base} {
 ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
-`;
+`);
         continue;
       }
       const items = types.wrapperItems(wrapper, classRef);
       if (items.error) jsFail(wrapper.module.source, `cannot infer the type of a shared ${wrapper.array ? 'array' : 'dictionary'}: ${items.error}`);
-      file.map.push({ at: file.text.length, origin: wrapper.module.source.getStart?.() ?? 0, mapped: false });
       if (wrapper.inherits) {
         // A dictionary with a prototype (`Object.create(proto)`): reads walk the chain with
         // own-key tests, and `for...in` lists own keys, then each prototype's keys not yet
         // seen (V8's order).
         const name = wrapper.name;
-        file.text += `export class ${name} {
+        declare(file, wrapper, `export class ${name} {
   items: ${items.text};
   parent: ${name} | null;
   constructor(items: ${items.text}, parent: ${name} | null) {
@@ -924,9 +936,9 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
     return parent;
   }
 }
-`;
+`);
       } else {
-        file.text += collectionWrapper(wrapper, items);
+        declare(file, wrapper, collectionWrapper(wrapper, items));
       }
     }
   }
@@ -1004,11 +1016,13 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       out.add(`import { ${alias} } from '${specifierFrom(module.file, target)}';\n`);
     }
 
+    // (Written last: only functions read a table, and it may name any function and constant.)
+    const tableText = new Output(source);
     for (const table of tables) {
       if (table.module !== module) continue;
       for (const handler of table.handlers) if (handler.module !== module) moduleScope.importMethod(handler);
       const type = typed(types.tableType(table, classRef), table.ns.declaration, table.ns.target ? 'CommonJS export table' : 'local handler table');
-      out.add(`const ${table.name}: ${type} = ${table.text};\n`, table.ns.declaration.getStart(source));
+      tableText.add(`const ${table.name}: ${type} = ${table.text};\n`, table.ns.declaration.getStart(source));
     }
     for (const handler of tableHandlers) {
       if (handler.module !== module) continue;
@@ -1142,10 +1156,12 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
       const [from, name, local] = JSON.parse(entry);
       out.add(`import { ${name === local ? name : `${name} as ${local}`} } from '${specifierFrom(module.file, from)}';\n`);
     }
+    const start = out.text.length;
     out.append(body);
+    out.append(tableText);
     // A module whose every export folded away is still a module its importers name.
     if (!/^(export|import) /mu.test(out.text)) out.add('export {};\n');
-    return { path: virtualPath(module.file), origin: module.file, text: out.text, map: out.map, source };
+    return { path: virtualPath(module.file), origin: module.file, text: out.text, map: out.map, source, start };
   }
 
   // ---- Records of callbacks passed field by field ----
@@ -2888,6 +2904,11 @@ ${checks}  list[index] = ${convert ? 'Number(value)' : 'value'};
           visit(node.right);
           return;
         }
+      }
+      // A clause no value of the `switch` selects or falls into.
+      if (ts.isCaseClause(node) && types.isDead(node, env.s)) {
+        edits.push({ pos: node.getStart(source), end: node.end, text: '' });
+        return;
       }
       if (ts.isCaseClause(node) && node.statements.length > 0 && ts.isBreakStatement(node.statements.at(-1))
           && ts.isCaseBlock(node.parent) && ts.isSwitchStatement(node.parent.parent)) {

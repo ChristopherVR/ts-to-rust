@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import ts from 'typescript';
 import { argumentReader } from './arguments.mjs';
 import vm from 'node:vm';
-import { consumerFiles, originalCalleeText, lowerPackages, originOf, packageHost } from './js-lane.mjs';
+import { consumerFiles, originalCalleeText, lowerPackages, originOf, packageHost, SELECTED } from './js-lane.mjs';
 import { workspaceRoot } from './workspace-root.mjs';
 import { domTypeEdits, assertionEdits, domAssertions, domTypeNote, importEdit, XMLDOM } from './dom-types.mjs';
 import { JsError } from './js-model.mjs';
@@ -3611,7 +3611,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // `nullish<T>`, which tells them apart.
       if (type.types.some(part => part.flags & F.Null) && type.types.some(part => part.flags & F.Undefined)) {
         const defined = checker.getNonNullableType(type);
-        const inner = !(defined.flags & F.Never) && valueType(defined);
+        // (Two empty values beside borrowed bytes have no form: the value holds its own.)
+        const inner = !(defined.flags & F.Never) && ownedType(defined);
         return inner && !definedOf(inner) && !['bytes', 'dataview'].includes(inner) && !hasFn(inner) ? `nullish<${inner}>` : undefined;
       }
       const defined = type.types.filter(part => !(part.flags & (F.Undefined | F.Null)));
@@ -4249,7 +4250,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { kind: 'some', value: { kind: 'lend', value: value.ir } };
     }
     // A call that never returns has every type (Rust's `!`).
-    if (value.type === 'never') return { kind: 'diverge', value: value.ir, type: target };
+    if (value.type === 'never') return diverged(value.ir, target);
     // The strings of a global `match` of a static program, where a match is expected.
     if (value.type === arrayOf('text') && target === 'match') return { kind: 'matchlist', input: value.ir };
     if (value.type === optionalOf(arrayOf('text')) && target === optionalOf('match')) {
@@ -4878,12 +4879,25 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   const UNIT = { kind: 'literal', type: 'unit', value: 'undefined' };
   // A value flowing into `T | null | undefined`. An optional `T | null` or `T | undefined`
   // keeps the empty value its checked type names (`value.checked`, else the type of `node`).
+  // A call that never returns as a value of a type, or a choice between such calls.
+  function diverged(ir, type) {
+    if (ir.kind === 'conditional') return { ...ir, yes: diverged(ir.yes, type), no: diverged(ir.no, type) };
+    return ir.kind === 'diverge' ? { ...ir, type } : { kind: 'diverge', value: ir, type };
+  }
+
+  function divergedStatements(ir) {
+    if (ir.kind === 'conditional') return [{ kind: 'if', test: ir.test, yes: divergedStatements(ir.yes), no: divergedStatements(ir.no) }];
+    return [{ kind: 'expr', value: diverged(ir, 'void') }];
+  }
+
   function toNullish(value, target, node) {
     const inner = nullishOf(target);
     if (value.type === 'undefined') {
       return value.null ? { kind: 'some', value: { kind: 'undefined', type: optionalOf(inner) } } : { kind: 'undefined', type: target };
     }
-    if (value.type === inner) return { kind: 'some', value: { kind: 'some', value: value.ir } };
+    // (A collection a name holds moves, is copied where nothing can tell, or is shared.)
+    const held = value.ir?.kind === 'variable' && isCollection(inner) && node && ts.isExpression(node);
+    if (value.type === inner) return { kind: 'some', value: { kind: 'some', value: held ? owned(value, node).ir : value.ir } };
     if (value.type === optionalOf(inner)) {
       const declared = value.checked ?? checker.getTypeAtLocation(node);
       const parts = declared.isUnion() ? declared.types : [declared];
@@ -5065,7 +5079,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (onlyNull(declared)) return value;
       if (comparedWithNull(symbol)) return { type: optionalOf(inner), ir: { kind: 'nullish', op: 'flatten', value: value.ir } };
     }
-    let narrowed = valueType(declared);
+    let narrowed = ownedType(declared);
     if (fnOf(narrowed) && unionOf(inner)?.includes(toFunc(narrowed))) narrowed = toFunc(narrowed);
     // A guard can exclude both empty alternatives and some union members
     // in one step. Keep the union tag for subsequent tests of the remainder.
@@ -5699,6 +5713,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (type && hasFn(type) && (fnOf(type) || fnOf(definedOf(type)) || fnOf(nullishOf(type)))) {
       type = toFunc(type) ?? fail(declaration, 'a function in module state needs an owned signature');
     }
+    // A `let` that is set to a typed array later (`let table: Int32Array | undefined`) holds the
+    // array other code has too.
+    const typedState = !constant && [definedOf(type), nullishOf(type)].find(numericTyped);
+    if (typedState) failShared(declaration, typedState, 'a typed array in module state');
     // A `let` holding a whole collection (`let names: Set<string> | undefined`, set by `??=` or
     // assignment) is state like a scalar: reads copy it, checked like reads of a collection field.
     if (!type || ['bytes', 'dataview'].includes(type) || hasFn(type) && !(funcOf(type) || funcOf(definedOf(type)) || funcOf(nullishOf(type)))
@@ -11163,7 +11181,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!proved && insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
         return { type: target, ir: { kind: 'unwrap', value: value.ir } };
       }
+      // A call's result as the package's declarations give it for these arguments (js-lane.mjs).
+      if (promisedOf(value.type) && target !== value.type && node.getSourceFile().text.slice(node.expression.end, node.type.getStart()).includes(SELECTED)) {
+        const seen = promises.seenAs(value, target, node, true);
+        if (seen) return { type: target, ir: seen };
+      }
       if (promiseLikeNarrowed(node, value, target)) return { type: target, ir: unionNarrowed(value, target, node) };
+      // The collection of a shared handle, already read for the member the assertion is under.
+      if (sharedRead(value) && value.type === sharedCollectionOf(target)?.sharedCollection && readsCollection(node)) return value;
       return { type: target, ir: coerce(value, target, node) };
     }
     if (ts.isPrefixUnaryExpression(node)) {
@@ -11532,11 +11557,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (strictEquality.has(operator) && (unionAt(left.type) || unionAt(right.type))) {
         // Both sides as the union (optional when either side may be undefined): `===` compares
         // the member held and its value.
-        let union = unionAt(left.type) ?? unionAt(right.type);
-        // (Buffers and views of different unions: the union of both.)
-        const other = unionAt(right.type);
-        if (other && other.type !== union.type && [...union.members, ...other.members].every(member => bufferHandle(member)
-            || ['f64', 'bool', 'text'].includes(member))) {
+        // (Of two unions, the one holding every member of the other; of buffers and views of
+        // different unions, the union of both.)
+        const wider = (one, other) => other.members.every(member => one.members.includes(member));
+        const sides = [left, right].map(side => !nullishOf(side.type) && unionAt(side.type)).filter(Boolean);
+        let union = sides.length === 2 ? sides.find((side, index) => wider(side, sides[1 - index])) ?? sides[0]
+          : unionAt(left.type) ?? unionAt(right.type);
+        const other = [left, right].map(side => unionAt(side.type)).find(side => side && !wider(union, side));
+        if (other && [...union.members, ...other.members].every(member => bufferHandle(member) || ['f64', 'bool', 'text'].includes(member))) {
           const type = unionType([...new Set([...union.members, ...other.members])]);
           union = { type, members: unionOf(type) };
         }
@@ -11555,8 +11583,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (array && !primitive(left.type) && !primitive(right.type) && shareableKind(array) && !numericTyped(array)) {
           failShared(node, shareableKind(array), 'comparing arrays by identity needs a shared array');
         }
-        if ([left.type, right.type].some(type => nullishOf(type)
-            || unionAt(type) && !unionAt(type).members.every(member => union.members.includes(member))
+        if ([left.type, right.type].some(type => nullishOf(type) || unionAt(type) && !wider(union, unionAt(type))
             || !unionAt(type) && type !== 'undefined' && !union.members.includes(definedOf(type) ?? type))
             || array && !primitive(left.type) && !primitive(right.type)) {
           views.unsupported(node, [left, right].flatMap(side => unionAt(side.type)?.members ?? [side.type]).map(typedOf),
@@ -25430,7 +25457,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return [{ kind: 'expr', value: { kind: 'bind', name, value: call.ir, then: TRUE } }];
       }
       // A call that never returns (it always throws): control does not continue.
-      if (call.type === 'never') return [{ kind: 'expr', value: { kind: 'diverge', value: call.ir, type: 'void' } }];
+      if (call.type === 'never') return divergedStatements(call.ir);
       return [{ kind: 'expr', value: call.ir }];
     }
     // A read left unused (`held => held.length` as a callback returning nothing) still runs:
@@ -28583,7 +28610,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return [...settled, { kind: 'return', value: { kind: 'void' } }];
       }
       // `return f()` of a call that never returns: the call alone (nothing is returned).
-      if (value.type === 'never') return [...settled, { kind: 'expr', value: { kind: 'diverge', value: value.ir, type: 'void' } }];
+      if (value.type === 'never') return [...settled, ...divergedStatements(value.ir)];
       return [...settled, { kind: 'return', value: coerce(returned(value, node.expression), result, node.expression) }];
     }
     if (ts.isIfStatement(node)) {
@@ -31950,6 +31977,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Array.isArray and instanceof test the runtime alternative, including
   // shared collection handles and Buffer's Uint8Array prototype.
   function builtinInstanceTest(node, name, locals) {
+    // (Of the value itself, whatever an assertion says it is.)
+    for (let bare = stripParens(node); ts.isAsExpression(bare) || ts.isTypeAssertionExpression(bare) || ts.isNonNullExpression(bare);) {
+      bare = stripParens(bare.expression);
+      if (!(checker.getTypeAtLocation(bare).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter))) node = bare;
+    }
     const value = expression(node, locals);
     if (value.type === DYN) fail(node, 'a built-in instance test needs a known value type');
     const type = unshared(value.type);
@@ -34822,7 +34854,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const type = valueType(checker.getTypeAtLocation(declaration));
     // A parameter the function changes is the caller's array, and so is the result.
     if (type === 'bytes' && !assignedIn(symbol, currentFunction)) {
-      views.unsupported(node, ['u8'], 'returning a Uint8Array parameter the function changes shares it with the caller; return a copy');
+      views.otherwise(['u8'], () => failShared(node, shareableKind(type),
+        'returning a Uint8Array parameter the function changes shares it with the caller; return a copy'));
     }
     if (!isCollection(type)) return ir;
     // Callers outside the program cannot be made to pass fresh values: the result is the

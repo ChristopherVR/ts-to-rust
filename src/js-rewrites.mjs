@@ -3,11 +3,14 @@
 // - object patterns, in declarations and parameters, as reads of the value's properties into
 //   names, in the pattern's order, each default applied to the value just read;
 // - functions written inline in `module.exports = { ... }`, as function declarations the object
-//   names.
+//   names;
+// - calls of functions a constant table holds under two keys, as a choice between the functions
+//   (src/js-tables.mjs).
 //
 // Anything whose rewrite could behave differently is left as it is, for the lane to refuse.
 // Every replacement keeps the number of lines, so diagnostics name the original line.
 import ts from 'typescript';
+import { tableEdits } from './js-tables.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -18,7 +21,8 @@ export function lowerSource(file, text) {
   // Each round rewrites the outermost forms; forms nested in them are found by the next.
   for (let round = 0; round < 8; round++) {
     const source = ts.createSourceFile(file, current, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
-    const edits = [...patternEdits(source, () => counter++), ...round ? [] : exportedFunctionEdits(source)];
+    const edits = [...patternEdits(source, () => counter++), ...round ? [] : exportedFunctionEdits(source),
+      ...round ? [] : tableEdits(source, { readsCall })];
     if (!edits.length) break;
     edits.sort((a, b) => a.pos - b.pos || a.end - b.end);
     let result = '';
@@ -27,7 +31,7 @@ export function lowerSource(file, text) {
       if (edit.pos < cursor) continue;
       const lines = string => string.split('\n').length - 1;
       result += current.slice(cursor, edit.pos) + edit.text
-        + '\n'.repeat(Math.max(0, lines(current.slice(edit.pos, edit.end)) - lines(edit.text)));
+        + '\n'.repeat(Math.max(0, lines(current.slice(edit.pos, edit.end)) - lines(edit.text))) + (edit.then ?? '');
       cursor = edit.end;
     }
     current = result + current.slice(cursor);
