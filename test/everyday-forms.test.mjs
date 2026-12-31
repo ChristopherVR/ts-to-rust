@@ -181,6 +181,17 @@ export function run(): string { const x = new C(); const old = x.c; const v = x.
   ['flat over tuples', `export function run(): string { const a: [string, number][] = [['a', 1], ['b', 2]]; return String(a.flat().length); }`, /only sometimes arrays/u],
 ]));
 
+test('a spread that brings a key the type leaves out matches Node.js', t => programs(t, {
+  wider_spread: `
+    interface U { a: number; b: number } interface X extends U { z: number }
+    const up = (u: U, p: Partial<U>): U => ({ ...u, ...p });
+    export function run(): string {
+      const x: X = { z: 9, a: 5, b: 6 };
+      return [up({ a: 1, b: 2 }, x), up(x, { b: 7 }), up({ a: 1, b: 2 }, {}), up({ b: 3, a: 4 }, x)].map(item => JSON.stringify(item) + Object.keys(item)).join('|');
+    }
+  `,
+}));
+
 test('dictionary rest in parameters and for-of heads matches Node.js', t => programs(t, {
   dict_rest_param: `
     function take({ a, ...rest }: Record<string, number>): string {
