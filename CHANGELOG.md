@@ -3,6 +3,56 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.162
+
+- Check for missing DOM nodes where constants are read (f0517f00)
+- Type packages with the methods nothing calls where the rest needs them (82ae33c8)
+- Use every fallback of a chain of dynamic values, and take mixed keys and computed names (fee91a80)
+- Regenerate the xml-build and interop-docx examples (4d43d7ff)
+- Keep symbol properties of dynamic values, and compile classes behind imported types (2fd5925d)
+- Count methods called through other types when following known strings (773d73fc)
+- Rebuild the front-end bundle (9e496780)
+- Compile jszip's remove, forEach, filter, folder and regular expression lookups (1b67fc5c)
+- Read jszip entries as bytes, buffers and base64 (bfb38454)
+- Compile jszip for programs that read and write archives (17312ded)
+- Follow known strings, tags and two-key function tables through JavaScript packages (b857553f)
+- Compile Object.create(null) as a tree of objects, and text of nullish values (f96234de)
+- Convert large projects typed with lib.dom, and object rest of changing objects (cebef6e8)
+- Fix a crash on modules passed as other modules' types (1819f325)
+- Compute view tables at compile time and keep plain exports out of the event loop (4aca8c6a)
+- Set large load-time constants in functions of their own (d5fbacb7)
+- Compile re-exported loaded constants, returned fatal decodes and unused defaults (691522db)
+- Leave events that come from the browser as the library types them (feddc79b)
+- Rebuild the front-end bundle and the examples (a36a8e3c)
+- Take unions of ArrayBuffers and views where buffers are shared (318f3169)
+- Work out once what each function may reach as modules load (82de0191)
+- Convert more forms of missing values, constant arrays and picked types (2f4844ee)
+- Rebuild the front-end bundle and the examples (3bfdb790)
+- Read an object of a union as the member it was made as, whatever its type says (bcd32ebd)
+- Keep earlier rewrites of other modules when classes are rewritten (4010d9e9)
+- Test that a Map subclass kept as a Map is refused where its identity is read (f84d02fa)
+- Import Intl formatters from other modules, take feature tests of Intl, and refuse comparisons of module formatters (38a1f89f)
+- Key WeakMaps by any object, keep DataViews in fields, and take more Map subclass, module data and spread forms (350b2ea4)
+- Append to string elements of arrays (ead6a9cb)
+- Assign object literals with Object.assign, and return, search and read collections chosen by a condition (3609b7a3)
+- Let constructors call methods and fill typed array fields before every field is assigned (f2aa9fc1)
+- Make a Map of a wider value type from mapped pairs (54a8b952)
+- Compile generic functions of functions, callbacks several closures share, and names that are Rust keywords (199cb893)
+- Keep missing elements undefined where null is possible too (e1d9251e)
+- Hold unions of object types as objects where they change or have no one record (0c68a60f)
+- Leave out code no run of the program reaches when it cannot be converted (1827c9d8)
+- Give arrays where wider read-only ones are expected, and skip methods no object has (ae21575c)
+- Take RegExps chosen at run time everywhere, constants made from other RegExps, exported decoders, and host objects as conditions (8388670b)
+- Store instances of classes extending Map and Set where a built-in is declared (0dbc8416)
+- Spread any record expression, optional and conditional sources, at any position of an object literal (0a9b495a)
+- Spread code lists into String.fromCharCode, take patterns apart in entries loops and list declarations (9d6f81c9)
+- Let closures use arrays assigned again and share local functions that change what they capture (b8afd86b)
+- Delete optional properties of records (1d54f1dc)
+- Compile programs that type xmldom trees with lib.dom, and the live lists they read (934cbefb)
+- Find packages hoisted to a workspace root, and audit sources as conversions convert them (9c4a6cba)
+
+Built from main commit f0517f00525fd88f36310bfca5372cfd3690785a.
+
 ## Unreleased
 
 - `--compile-package` and `--allow-package` find packages hoisted to the root of the npm, Yarn, bun or
