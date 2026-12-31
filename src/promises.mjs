@@ -279,7 +279,10 @@ export function createPromiseLowering(ctx) {
     const optional = [`optional<${from}>`, `nullish<${from}>`, from === 'f64' ? 'optionalnumber' : from === 'text' ? 'optionaltext' : ''].includes(to);
     // Other values (records, arrays) convert where nothing else holds the promise, and the view
     // converts them once, so each reaction receives the same object.
-    const once = !(plain(from) || /^class<[^<>]*>$/u.test(from) || optional);
+    // (A union whose every member is a primitive or an object held by a handle.)
+    const present = ctx.nullishOf(from) ?? ctx.definedOf(from) ?? from;
+    const handles = ctx.unionOf(present)?.every(member => plain(member) || /^(?:class<[^<>]*>|date|host<(?:buffer|arraybuffer|view_\w+)>)$/u.test(member));
+    const once = !(plain(from) || /^class<[^<>]*>$/u.test(from) || optional || handles);
     if (once && !selected && !(node && freshPromise(node))) return undefined;
     // (A result chosen by a type parameter may be an array the package keeps: a shared handle.)
     if (selected && ctx.isCollection(to)) {
@@ -720,6 +723,14 @@ export function createPromiseLowering(ctx) {
     const message = args.length >= 1 && !ctx.isUndefined(args[0])
       ? ctx.expression(args[0], locals)
       : { type: 'text', ir: { kind: 'textliteral', units: [] } };
+    if (message.type === 'optionaltext' && args.length === 1) {
+      // A message that may be undefined: the error then has no own one.
+      const name = ctx.receiverName();
+      const given = { kind: 'variable', name };
+      const made = { kind: 'newerror', name: bare.expression.text };
+      return { kind: 'bind', name, value: message.ir, then: { kind: 'conditional', test: { kind: 'isundefined', value: given, negate: false },
+        yes: { ...made, message: { kind: 'textliteral', units: [] }, omitted: true }, no: { ...made, message: { kind: 'unwrap', value: given } } } };
+    }
     if (message.type !== 'text') fail(args[0], 'error message must be a string');
     const cause = args.length >= 2 ? errorOptionsCause(args[1], locals) : undefined;
     const causeIr = cause?.optional ? cause.ir : cause;
@@ -789,10 +800,18 @@ export function createPromiseLowering(ctx) {
     fail(node, subject + ' must be a string, number, boolean, null, undefined, bigint, symbol, a caught reason or an Error');
   }
 
+  // Whether a function expression reads its own name (which nothing else can see).
+  function ownNameRead(fnNode) {
+    const symbol = fnNode.name && checker.getSymbolAtLocation(fnNode.name);
+    const reads = node => ts.isIdentifier(node) && node !== fnNode.name && node.text === fnNode.name.text
+      && checker.getSymbolAtLocation(node) === symbol || ts.forEachChild(node, reads);
+    return Boolean(fnNode.name && reads(fnNode));
+  }
+
   function plainFunction(fnNode, what, allowRest = false, method = false) {
     fnNode = ctx.stripParens(fnNode);
-    if (!(method && ts.isMethodDeclaration(fnNode)) && !ts.isArrowFunction(fnNode) && !(ts.isFunctionExpression(fnNode) && !fnNode.name)) {
-      fail(fnNode, `${what} must be an arrow function or an anonymous function expression`);
+    if (!(method && ts.isMethodDeclaration(fnNode)) && !ts.isArrowFunction(fnNode) && !(ts.isFunctionExpression(fnNode) && !ownNameRead(fnNode))) {
+      fail(fnNode, `${what} must be an arrow function or a function expression that does not refer to itself by name`);
     }
     if (fnNode.asteriskToken || fnNode.typeParameters?.length) fail(fnNode, `${what} cannot be a generator or generic`);
     if (fnNode.parameters.some(param => !ts.isIdentifier(param.name) && !ctx.importGroups.has(param) || param.initializer || param.dotDotDotToken && !allowRest
@@ -888,7 +907,10 @@ export function createPromiseLowering(ctx) {
         return { name, type };
       }
       if (actual !== type) fail(param, `${what} parameter has type ${actual ?? 'unsupported'}, expected ${type}`);
-      return { name: ctx.bindLocal(param.name, { type, mutable: false }, scope).name, type };
+      const { name } = ctx.bindLocal(param.name, { type, mutable: false }, scope);
+      const assigned = ctx.assignedParameter(fnNode, param, scope);
+      if (assigned) wrapped.push(assigned.statement);
+      return { name: assigned?.input ?? name, type };
     });
     let returns = result;
     if (isAsync(fnNode)) {

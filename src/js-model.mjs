@@ -131,6 +131,7 @@ export function buildModel(program, pkg, { errors } = {}) {
   const modules = new Map();
   const classes = new SymbolMap();
   const functions = new SymbolMap();
+  const loadedValues = new Map();
   const variables = new SymbolMap();
   const namedImports = new Set();
   const callableImports = new SymbolMap();
@@ -732,6 +733,22 @@ export function buildModel(program, pkg, { errors } = {}) {
         else info.constants.set(key, { value: prop.value, text });
       }
     }
+    // `{ can: (function() { ... })() }` in an object written out as its literal (it holds
+    // functions): the primitive that call gave when the module loaded.
+    const loadedFields = (literal, value) => {
+      for (const property of literal.properties) {
+        const key = ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name)) ? property.name.text : undefined;
+        const held = key !== undefined ? value.props.get(key) : undefined;
+        if (!held || !('value' in held)) continue;
+        const init = strip(property.initializer);
+        if (ts.isObjectLiteralExpression(init) && held.value instanceof JsObject && held.value.origin === init) loadedFields(init, held.value);
+        else if (ts.isCallExpression(init) && !init.arguments.length && ts.isFunctionLike(strip(init.expression))
+            && (held.value === null || ['undefined', 'string', 'number', 'boolean'].includes(typeof held.value))) {
+          const constant = materialize(held.value, heap);
+          if (!constant.error) loadedValues.set(init, constant.text);
+        }
+      }
+    };
     // Module variables: the binding's value at the end of initialization.
     for (const info of variables.values()) {
       const state = heap.modules.get(info.module.file);
@@ -759,7 +776,10 @@ export function buildModel(program, pkg, { errors } = {}) {
         || (ts.isArrayLiteralExpression(init) && heap.arrayOrigin(value) === init && !heap.isMutatedArray(value))
         || ts.isRegularExpressionLiteral(init) || ts.isFunctionExpression(init) || ts.isArrowFunction(init)
         || ts.isNumericLiteral(init) || ts.isStringLiteral(init));
-      if (fresh) continue;
+      if (fresh) {
+        if (value instanceof JsObject) loadedFields(init, value);
+        continue;
+      }
       // An alias of a built-in global constructor (`var u8 = Uint8Array`): uses name the global.
       const global = heap.globalName(value);
       if (global && ts.isIdentifier(strip(info.init ?? info.declaration)) && strip(info.init).text === global) {
@@ -1012,7 +1032,7 @@ export function buildModel(program, pkg, { errors } = {}) {
     const origin = node ? where(node) : pkg.entry;
     return [name + '\0' + origin, { name, origin }];
   })).values()];
-  const model = { methodInitializers, program, checker, pkg, modules, classes, functions, variables, resolve, valueAt, classOfIdentifier, findMember,
+  const model = { loadedValues, methodInitializers, program, checker, pkg, modules, classes, functions, variables, resolve, valueAt, classOfIdentifier, findMember,
     environment };
   model.requiredInstanceClass = node => {
     if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.InstanceOfKeyword) return;

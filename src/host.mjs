@@ -3145,14 +3145,16 @@ export function createHost(ctx) {
     const bytes = source => host('buffer.fromBytes', [{ kind: 'typednew', type: 'typed<u8>', source }], buffer).ir;
     if (item.type === buffer) return item.ir;
     if (item.type === 'typed<u8>' || item.type === 'bytes') return bytes(item.ir);
+    const viewed = value => value.type === 'host<view_u8>' ? host('buffer.fromBytes', [ctx.viewBytes(value).ir], buffer).ir : undefined;
+    if (viewed(item)) return viewed(item);
     const members = ctx.unionOf(item.type);
     if (!members?.includes(buffer) || members.length !== 2) fail(node, message);
     const other = members.find(type => type !== buffer);
     const get = type => ({ kind: 'union', op: 'get', type, value: item.ir });
     const data = ctx.consumeShared({ type: other, ir: get(other) });
-    if (data.type !== 'typed<u8>') fail(node, message);
+    if (data.type !== 'typed<u8>' && !viewed(data)) fail(node, message);
     return { kind: 'conditional', test: { kind: 'union', op: 'is', type: buffer, value: item.ir },
-      yes: get(buffer), no: bytes(data.ir) };
+      yes: get(buffer), no: viewed(data) ?? bytes(data.ir) };
   }
 
   // Buffer.concat and new Blob both take the snapshot after all arguments run.
@@ -3567,6 +3569,11 @@ export function createHost(ctx) {
         if (input.type === type) return host('buffer.isBuffer', [input.ir], 'bool');
         if (ctx.unionOf(input.type)?.includes(type)) {
           return { type: 'bool', ir: { kind: 'union', op: 'is', value: input.ir, type } };
+        }
+        // A view of a shared ArrayBuffer is not a Buffer, nor is an ArrayBuffer.
+        if (ctx.isPure(arg) && [present ?? input.type].flatMap(held => ctx.unionOf(held) ?? [held])
+          .every(held => /^host<(?:view_\w+|arraybuffer)>$/u.test(held) || ['text', 'bool', 'f64'].includes(held) || /^class</u.test(held))) {
+          return { type: 'bool', ir: { kind: 'literal', type: 'bool', value: 'false' } };
         }
         if (input.type === 'typed<u8>' || input.type === 'bytes') {
           return host('buffer.isBytes', [{ kind: 'typednew', type: 'typed<u8>', source: input.ir }], 'bool');

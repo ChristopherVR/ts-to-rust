@@ -14,6 +14,7 @@ import ts from 'typescript';
 import { builtinPackageMap, loadPackage } from './js-packages.mjs';
 import { buildModel, jsFail } from './js-model.mjs';
 import { callerArguments, coverage, inferTypes } from './infer.mjs';
+import { deadMethods } from './js-liveness.mjs';
 import { emitPackage, mapPosition, virtualPath } from './js-emit.mjs';
 import { refusedDestructured } from './js-rewrites.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
@@ -40,6 +41,12 @@ export function originOf(sourceFile, position) {
 
 export function isCompiledPackageFile(sourceFile) {
   return origins.has(sourceFile);
+}
+
+// Whether a package's class has a conversion method (`toString`) the compiled class leaves out,
+// because nothing in the package or the program was seen to call it.
+export function omitsConversion(declaration, key) {
+  return Boolean(declaration?.name && origins.get(declaration.getSourceFile())?.omitted?.includes(`${declaration.name.text}.${key}`));
 }
 
 // A missing handler error names the original JavaScript expression, before
@@ -122,7 +129,7 @@ function requireHost(pkg) {
 // Model and inferred types of one loaded package. With `errors`, unsupported top-level
 // statements are collected instead of failing (for coverage reports). `imported`: the export
 // names the program imports (undefined: any).
-function analyzePackage(pkg, errors, imported, argumentsAt) {
+function analyzePackage(pkg, errors, imported, argumentsAt, memberNames) {
   const roots = [...pkg.modules.keys(), ...(pkg.types ? [pkg.types] : []), ...bufferRoots(pkg)];
   const program = ts.createProgram({ rootNames: roots, options: inferenceOptions, host: requireHost(pkg) });
   const model = buildModel(program, pkg, { errors });
@@ -148,7 +155,8 @@ function analyzePackage(pkg, errors, imported, argumentsAt) {
     }
   }
   const declarations = pkg.types && program.getSourceFile(pkg.types);
-  const types = inferTypes(model, { seeds: { declarations, exports: runtimeExports, packageName: pkg.name, argumentsAt }, imported });
+  const types = inferTypes(model, { seeds: { declarations, exports: runtimeExports, packageName: pkg.name, argumentsAt,
+    unused: memberNames && deadMethods(model, memberNames) }, imported });
   return { model, types };
 }
 
@@ -172,6 +180,8 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
     }
   }
   const virtual = new Map();
+  // The handle classes of shared collections, by the module that declares them.
+  const wrappers = new Map();
   const environment = [];
   const inputs = sources.map(file => callers?.getSourceFile(file) ?? file);
   const memberNames = new Set(inputs.flatMap(input => [...usedNames(input)]));
@@ -181,7 +191,7 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
     const imported = sources.map(file => importedNames(file, pkg.name));
     const names = imported.includes(undefined) ? undefined
       : new Set([...imported.flatMap(set => [...set]), ...programImports?.get(pkg.name) ?? []]);
-    const { model, types } = analyzePackage(pkg, undefined, names, argumentsAt);
+    const { model, types } = analyzePackage(pkg, undefined, names, argumentsAt, memberNames);
     for (const [name, text] of types.consumerMethods) {
       const source = name.getSourceFile();
       if (!edits.has(source)) edits.set(source, []);
@@ -207,8 +217,12 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
       if (at) throw new Error(`--compile-package ${pkg.name}: ${file.path}:${at.line + 1}: ${at.reason}`);
     }
     pkg.virtualEntry = resolve(virtualPath(pkg.entry));
+    for (const { name, module } of types.wrappers()) {
+      const path = resolve(virtualPath(module.file)).replaceAll('\\', '/');
+      wrappers.set(path, (wrappers.get(path) ?? new Set()).add(name));
+    }
   }
-  return { packages, virtual, environment, consumers: consumerFiles(edits), edits };
+  return { packages, virtual, wrappers, environment, consumers: consumerFiles(edits), edits };
 }
 
 // Marks an assertion that gives a call the result its arguments select in the package's

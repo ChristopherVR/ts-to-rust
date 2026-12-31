@@ -376,7 +376,13 @@ fn tail_return(item: &str) -> bool {
             return false;
         }
         let mut skipped = 0_usize;
+        // (A closure ends inside the statement holding it: `})()`.)
+        let mut closed = false;
         lines[at + 1..].iter().all(|line| {
+            closed = closed || skipped == 0 && matches!(line.strip_prefix('}'), Some(rest) if rest.starts_with([')', ';', ',']));
+            if closed {
+                return true;
+            }
             if skipped > 0 {
                 skipped += line.matches('{').count();
                 skipped = skipped.saturating_sub(line.matches('}').count());

@@ -24,7 +24,7 @@ const K = ts.SyntaxKind;
 const LIMIT = 16;
 
 // A member's name as written, for a run-time message naming it.
-export const writtenMemberNames = text => text.replace(/_tsrv\d+/gu, '');
+export const writtenMemberNames = text => text.replace(/_tsrv\d+/gu, '').replace(/__tsr_callback_(?=[\w$]+'\))/gu, '');
 
 export function rewriteGenericMembers(program, entry, host, errorsOf) {
   const checker = program.getTypeChecker();

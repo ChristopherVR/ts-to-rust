@@ -45,6 +45,27 @@ export function createKeyedUpdates(ctx) {
       }
       return false;
     };
+    // `this.items = value` in a class that neither extends the field's class nor is extended by it
+    // (an enclosing class, for a write in an arrow function) assigns another field.
+    const bases = node => {
+      const list = [node];
+      for (let at = node; at && ts.isClassLike(at) && list.length < 64;) {
+        const parent = at.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0]?.expression;
+        if (!parent) return list;
+        const type = checker.getTypeAtLocation(parent).symbol?.valueDeclaration;
+        if (!type || !ts.isClassLike(type) || list.includes(type)) return undefined;
+        list.push(at = type);
+      }
+      return list;
+    };
+    const unrelated = node => {
+      let at = node.parent;
+      while (at && (!ts.isFunctionLike(at) && !ts.isClassLike(at) || ts.isArrowFunction(at))) at = at.parent;
+      const owner = at && (ts.isClassLike(at) ? at : at.parent);
+      if (!owner || !ts.isClassLike(owner) || !ts.isClassLike(declaration.parent)) return false;
+      const above = bases(owner), up = bases(declaration.parent);
+      return Boolean(above && up) && !above.includes(declaration.parent) && !up.includes(owner);
+    };
     for (const file of ctx.sourceFiles()) {
       if (file.isDeclarationFile) continue;
       (function scan(node) {
@@ -52,7 +73,7 @@ export function createKeyedUpdates(ctx) {
         if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
           const left = stripParens(node.left);
           if (ts.isPropertyAccessExpression(left) && left.name.text === name
-              && !(left.expression.kind === K.ThisKeyword && inConstructor(node))) found = true;
+              && !(left.expression.kind === K.ThisKeyword && (inConstructor(node) || unrelated(node)))) found = true;
           else if (ts.isElementAccessExpression(left) && ts.isStringLiteralLike(left.argumentExpression)
               && left.argumentExpression.text === name) found = true;
           else if (ts.isIdentifier(left) && checker.getSymbolAtLocation(left) === symbol) found = true;

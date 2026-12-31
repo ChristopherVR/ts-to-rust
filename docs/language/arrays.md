@@ -113,6 +113,8 @@ An array with holes that never stores `undefined`, passed to a parameter or retu
 
 ### Fields and module data
 
+A `new Array(n)` of elements that admit `undefined` used anywhere else (`this.extra = new Array<number | undefined>(n)` of a field that can be `null`, an argument) is filled with `undefined` when nothing in the program tells a hole of such an array from a stored `undefined`; otherwise it fails at conversion, naming the code that does. `new Array(0)` and `new Array()` are `[]`.
+
 A class field (instance or static) or module data (a module-level `const` or `let` made by an array literal) holds holes when the program may leave them in it: it is made by an array literal with elisions or `new Array(n)` without a fill, given one later (`this.items = new Array(n)`), or a write anywhere in the program may leave holes in it (a write that may land past its end, `delete`, or a length change that may grow it). Then it is a `Vec<Option<T>>` wherever it is used, and the uses are checked as a local's are:
 
 - Element writes, compound writes of numbers, increments, `delete` and `length` changes are statements; each changes the field in place (its operands evaluated first, which must not be able to replace the array). The index of a write must be shown to be an array index, as for locals.

@@ -277,11 +277,13 @@ export function createBufferViews(ctx) {
     // the elements of the others copied.
     const members = handles(ctx.heldType(checker.getTypeAtLocation(args[0])));
     if (members) {
-      const value = unionValue(args[0], locals, members);
       const read = member => member.type === BUFFER ? host('views.over:' + kind, [member.ir, none(), none()], viewType(kind))
         : fromValue(kind, member, args[0]);
-      if (!members.every(type => read({ type, ir: none() }))) fail(args[0], `${name} of a union takes numbers, typed arrays and ArrayBuffers`);
-      return byMember(value, viewType(kind), member => read(member).ir, members);
+      if (members.every(type => read({ type, ir: none() }))) {
+        return byMember(unionValue(args[0], locals, members), viewType(kind), member => read(member).ir, members);
+      }
+      // (Views, Buffers and arrays without a buffer among them: the numbers of the member held.)
+      if (members.includes(BUFFER)) fail(args[0], `${name} of a union takes numbers, typed arrays and ArrayBuffers`);
     }
     if (first && first !== 'buffer') {
       const value = ctx.expression(args[0], locals);
@@ -749,7 +751,7 @@ export function createBufferViews(ctx) {
       }
       if (method === 'set') {
         const target = view();
-        const source = ctx.expression(args[0], locals);
+        const source = ctx.copySource(ctx.expression(args[0], locals), args[0], args[1]);
         const offset = () => optional(args[1], locals, 'the offset');
         if (viewKindOf(source.type)) {
           if (viewKindOf(source.type) === 'view' || BIG.has(viewKindOf(source.type)) !== BIG.has(kind)) {

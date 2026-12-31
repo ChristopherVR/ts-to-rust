@@ -224,7 +224,6 @@ export function createHoles(ctx) {
     const undefinedToo = Boolean(definedOf(element)) && (ts.isArrayLiteralExpression(init) && init.elements.some(storesUndefined)
       || storedUndefined(init) || uses.some(use => storesUndefinedAt(use, storesUndefined)));
     const type = arrayOf(optionalOf(undefinedToo ? element : base));
-    if (ctx.isShared(type)) fail(decl, `${reason}: an array with holes cannot share its kind with arrays of optional elements another reference holds`);
     const mutated = checkUses(uses, { reason, base, storesUndefined: undefinedToo ? () => false : storesUndefined, owner, both: undefinedToo });
     // `element` is what the program reads: `T`, or `T | undefined` as TypeScript declared it.
     return { type, element, base, mutated, reason, symbol, undefinedToo };
@@ -1084,7 +1083,6 @@ export function createHoles(ctx) {
     }
     const undefinedToo = both && Boolean(definedOf(element));
     const holder = arrayOf(optionalOf(undefinedToo ? element : base));
-    if (ctx.isShared(holder)) fail(node, `${reason} may hold holes: an array with holes cannot share its kind with arrays of optional elements another reference holds`);
     return { type: holder, element, base, mutated: false, reason, undefinedToo };
   }
 

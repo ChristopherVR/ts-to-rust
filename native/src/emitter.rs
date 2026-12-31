@@ -1682,6 +1682,9 @@ impl<'m> Emitter<'m> {
                 body,
                 exported,
             } => {
+                // Each function has its own locals: another one's may have the same names.
+                self.function_locals.borrow_mut().clear();
+                self.closure_borrows.borrow_mut().clear();
                 if matches!(*result, Scalar::Bytes | Scalar::DataView) {
                     return invalid("functions cannot return borrowed byte views");
                 }
@@ -5475,7 +5478,8 @@ impl<'m> Emitter<'m> {
                         return invalid("incompatible optional function argument");
                     }
                     if function.kind == FunctionKind::Parameter {
-                        Ok(format!("{rust}.map(|f| f as {})", inner.parameter()))
+                        let kept = self.function_parameter_type(inner, fallible)?;
+                        Ok(format!("{rust}.map(|f| f as {kept})"))
                     } else {
                         // Take a snapshot of the function pointer before later arguments
                         // run, then lend the copy for the duration of the call.
@@ -7568,6 +7572,9 @@ impl<'m> Emitter<'m> {
         let value = self
             .expression(expression, scope)?
             .expect(ty, "call argument")?;
+        if diverges(expression) {
+            return Ok(value);
+        }
         Ok(format!("&({value})"))
     }
 
@@ -7587,10 +7594,11 @@ impl<'m> Emitter<'m> {
         if let Some((selected, _)) = self.selected_data(expression, scope)? {
             return Ok(selected);
         }
-        Ok(format!(
-            "&{}",
-            self.render_expression(expression, scope, true)?.rust
-        ))
+        let value = self.render_expression(expression, scope, true)?.rust;
+        if diverges(expression) {
+            return Ok(value);
+        }
+        Ok(format!("&{value}"))
     }
 
     /// An operation on a primitive union value (see `UnionOp`).
@@ -10537,8 +10545,14 @@ impl<'m> Emitter<'m> {
                 )?;
                 let emitted = self.emitted_name(name, &inner).to_owned();
                 let mut text = format!("{{ let {emitted} = {};", value.rust);
+                let mut idle = !effects.is_empty();
                 for effect in effects {
                     let effect = self.expression(effect, &inner)?;
+                    // (`undefined` itself does nothing.)
+                    if effect.rust == "()" {
+                        continue;
+                    }
+                    idle = false;
                     // Discard a computed value explicitly, including must-use
                     // results and arithmetic containing observable calls.
                     let discard = if effect.ty == Scalar::Void || effect.ty == Scalar::unit() {
@@ -10551,6 +10565,9 @@ impl<'m> Emitter<'m> {
                     }
                 }
                 let result = self.expression(then, &inner)?;
+                if idle && result.rust == emitted {
+                    return Ok(value);
+                }
                 // A function pointer cast in tail position needs no parentheses.
                 let tail = if matches!(then.as_ref(), Expr::FnRef { .. } | Expr::Closure { .. }) {
                     integers::unparen(&result.rust)
@@ -11437,6 +11454,12 @@ impl<'m> Emitter<'m> {
                         "({}) == ::core::option::Option::Some(true)",
                         value.rust
                     )),
+                    ty if ty.defined().is_some_and(|inner| {
+                        inner.union_members().is_some() || inner.defined().is_some()
+                    }) =>
+                    {
+                        return invalid(format!("the truthiness of {ty} depends on its value"));
+                    }
                     ty if ty.defined().is_some() => format!("({}).is_some()", value.rust),
                     _ => {
                         return invalid(
@@ -13408,6 +13431,15 @@ fn decided_comparisons(left: &Expr, right: &Expr, constants: &HashMap<&str, f64>
 }
 
 const UNWRAP_MESSAGE: &str = "\"value is not undefined\"";
+
+/// Whether an expression is a call that never returns: `!` coerces to a reference, `&!` does not.
+fn diverges(expression: &Expr) -> bool {
+    match expression {
+        Expr::Group { value } => diverges(value),
+        Expr::Diverge { .. } => true,
+        _ => false,
+    }
+}
 
 /// A reference to a place (see `Emitter::place`): the value of a present optional is read as one.
 fn borrowed_place(place: &str) -> String {

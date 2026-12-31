@@ -332,12 +332,12 @@ impl<'m> Emitter<'m> {
             }
             let variants = self.variants(root);
             // A nullish union can have two nested Options and a type parameter
-            // per typed array, in both the field and its accessors.
+            // per member, in both the field and its accessors.
             let complexity = if variants.iter().any(|variant| {
                 self.classes[variant]
                     .chain
                     .iter()
-                    .any(|(field, _)| field.ty.to_string().contains("OrArray2"))
+                    .any(|(field, _)| complex(&field.ty.to_string()))
             }) {
                 ", clippy::type_complexity"
             } else {
@@ -566,6 +566,15 @@ impl<'m> Emitter<'m> {
     ) -> Option<Vec<String>> {
         let binding = format!("__tsr_v{depth}");
         let block = |head: String, body: Vec<String>| {
+            // A single `if let` inside another is one condition.
+            if head.starts_with("if let ")
+                && body[0].starts_with("if let ")
+                && body.iter().filter(|line| !line.starts_with(' ')).count() == 2
+            {
+                let mut lines = vec![head, format!("    && {}", &body[0]["if ".len()..])];
+                lines.extend(body.into_iter().skip(1));
+                return lines;
+            }
             let mut lines = vec![format!("{head} {{")];
             lines.extend(body.into_iter().map(|line| format!("    {line}")));
             lines.push("}".to_owned());
@@ -2142,3 +2151,26 @@ fn wrap_prelude(prelude: &[String], value: String) -> String {
 
 /// The runtime of shared objects.
 pub(super) const OBJECT_MODULE: &str = include_str!("../object_runtime.rs");
+
+/// Whether Clippy may call a type written `ty` complex: each path counts ten times its nesting.
+fn complex(ty: &str) -> bool {
+    let mut depth = 1;
+    let mut score = 0;
+    let mut path = false;
+    for character in ty.chars() {
+        match character {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            _ if character.is_alphanumeric() || matches!(character, '_' | ':') => {
+                if !path {
+                    score += 10 * depth;
+                }
+                path = true;
+                continue;
+            }
+            _ => {}
+        }
+        path = false;
+    }
+    score > 200
+}

@@ -245,6 +245,8 @@ A generic method that branches directly on a string parameter can return a diffe
 
 A call whose declared result is chosen by a type parameter (`read<K extends keyof Results>(kind: K): Promise<Results[K]>`) has the result the declaration gives for its arguments. The promise is the one the method returned, so jobs run in the same order as in Node.js. An array it fulfills with stays shared with the package.
 
+A parameter declared with a type parameter (`put<T extends keyof Inputs>(name: string, data: Inputs[T])`) takes the kinds the program's calls pass, not every kind `Inputs` lists. An option declared `type?: T` holds the strings the program passes for it, whichever signature declares the options. A method that neither the program nor package code that can run names contributes nothing, so a loader the program never calls does not add its declared inputs to the functions it shares.
+
 When a public factory returns an interface implemented by a private class, inference follows the instances the factory actually returns. For methods called through that interface, it uses the signatures selected by the consumer. This works through nullable results and chains of factories, including methods that return the same interface. A constrained parameter like `T extends "text" | "bytes"` supplies a string input, and an omitted optional callback supplies `undefined`. Supplying an arbitrary callback still requires a supported function signature.
 
 If the project has `@types/node`, the compiler keeps its declarations available after replacing a package's public types with the compiled implementation. This preserves Node modules and globals such as `Buffer` even when the replaced declaration file was the only reference to the Node types.
@@ -271,6 +273,14 @@ A method can make a shallow copy by constructing a second instance of its own cl
 
 Arrays and dictionaries are values in compiled code unless JavaScript's sharing of them can be observed. A collection kind (all arrays whose elements share one slot, or one dictionary kind) is shared when one of its values is changed in place somewhere (`push`, `pop`, an element or key write, `delete`, ...) and one of its values can be held by two live references: a value read through a reference (a property or element read, a parameter, `this`, an assignment's value, or a local used again later) that is stored, returned or bound again (`return this.items`, `b = map[ns] = Object.create(null)`); a local captured by two closures, or by a closure that is not passed straight to a call (the serializer's `buf`, pushed to by its `enter` and `exit` callbacks); or module state read by a function. A local built and then returned, or passed to a function that changes it, is not shared. A shared kind lowers to a handle: a generated class `SharedArrayN`/`SharedDictN` with one field `items` holding the collection, declared by the module that creates its values. Literals, `Object.create(null)` and fresh copies (`slice`, `concat`, `filter`, `map`, `splice`) of the kind are wrapped (`new SharedArray1([])`), every use of the collection itself (`buf.push`, `list.length`, `map[k]`, `for...of`/`for...in`, spreads, `Array.prototype.m.call(list)` and arguments of built-in functions such as `hasOwnProperty.call`) goes through `items`, and the handle is what is stored, passed, returned and compared, so every reference sees every change, as in JavaScript. In Rust, reads of a collection field (`length`, element and key reads, `has`, `Object.keys`/`values`, `join`, `slice`) run under the object's lock on the stored collection instead of copying it out; their other operands are evaluated before the lock is taken, so no code of the program runs while it is held. The analysis is flow-insensitive and per kind: it may make a kind shared whose sharing a finer analysis would prove invisible, which keeps exact semantics at the cost of a handle. `a = d[k] = v;` with a dictionary `d` and a name or literal key becomes `d[k] = v; a = d[k];` (reading the entry back gives the value just written).
 
+The program reads such a collection as its own: `Object.keys(zip.files)`, `zip.files[name]`, `for (const size of store.sizes)`, `[...store.order]`, `store.list().length` and `delete zip.files[name]` read or change the collection the package holds, and a `const` made from it is the same collection. Where the declarations promise a value the compiled package may leave `undefined` (the values of a dictionary), the program's expression is asserted to be present. Keeping a shared collection as another type (`const names: string[] = store.list()`, an `unknown` parameter) fails at conversion; copy it (`[...store.list()]`).
+
+A class's `toString()` or `valueOf()` is kept when the program names it or the package converts an instance (`worker + ''`, `String(worker)`, `workers.join()`). A program that converts an instance of a class whose method was left out fails at conversion.
+
+### Listener tables
+
+`this._listeners = { data: [], end: [], error: [] }` with `this._listeners[name].push(listener)` and `this._listeners[name][i].call(this, chunk)` keeps a list per key, so the functions of each event have their own parameter types. The methods taking the event's name (`on`, `emit`) are compiled once per event. `this._listeners = []` empties the table, and a name without a list reads `undefined`.
+
 ### Callback records
 
 A stored function expression can use the receiver supplied by `listener.call(worker, chunk)`. The receiver is separate from the callback’s arguments, so `arguments.length` counts only the supplied callback arguments. When a listener is missing from an array, reading `.call` throws before evaluating the receiver and arguments. This requires a known group of callbacks and an explicit receiver without argument spreads.
@@ -283,7 +293,7 @@ A parameter that only ever holds a record of functions (`walkDOM(node, ctx, { en
 
 ### Other values
 
-Byte views allocated by `new Uint8Array(elements)` can transfer their whole `.buffer` directly or from a `const` local at its last use. On mixed inputs, `.byteLength` reads the byte count of views and Buffers, gives `undefined` for ordinary arrays and strings, and throws a `TypeError` on nullish values.
+Byte views allocated by `new Uint8Array(elements)` can transfer their whole `.buffer` directly or from a `const` local at its last use. `.length` of a value that is a string, bytes or an instance of a class without that property is `undefined` for the instance. On mixed inputs, `.byteLength` reads the byte count of views and Buffers, gives `undefined` for ordinary arrays and strings, and throws a `TypeError` on nullish values.
 
 `Array.prototype.concat.apply([], rows)` flattens ordinary array rows by one level into a fresh array. Primitive values, numeric typed arrays and Buffers each contribute one entry. For example, `[[1, 2], view]` produces three entries and keeps the same view. Changing the original row’s length does not change the result. Custom `Symbol.isConcatSpreadable` properties remain unsupported.
 
@@ -294,6 +304,8 @@ Regular expression values are `RegExp`; `Symbol()` values are `symbol`.
 For primitive unions such as `string | number`, `+` evaluates both operands in order and concatenates if either one is a string. Otherwise it adds their numeric values. The same rule applies to `+=` on a local or a field of `this`. Relational operators compare two strings lexicographically and convert other primitive pairs to numbers. These operations distinguish `null` from `undefined` when both can occur.
 
 The falsy value `a && b` keeps of a string `a` is `''`, as `false` is of a boolean: `ms = m && m.length` is `number | '' | undefined`, so `ms || 0` is a number. Primitive values can share a union with a `Date` or with numeric typed arrays, as in `Date | string | number` or `Uint8Array | Int16Array | ''`.
+
+`listener.call(self, chunk)` of functions that do not use `this` calls them with the remaining arguments. `Base.prototype.flush.call(this)` in a method that overrides `flush` is `super.flush()`. A call written in a module's object literal (`{ canApply: (function() { try { ... } catch (e) { return false; } })() }`) has the string, number, boolean, `null` or `undefined` it gave while the package loaded.
 
 ### Narrowing
 
@@ -307,7 +319,7 @@ Inference is flow-sensitive where TypeScript's narrowing is: a read of a local, 
 
 The compiler tracks which strings a value can hold, from literals, the program's calls and the strings a declaration lists (`type: 'text' | 'bytes'`). A comparison or a `switch` clause that none of them match is dead, so a format nobody asks for does not have to compile. A string a function compares its parameter with also counts as part of the parameter's kind, so `transform('string', x)` and `transform('uint8array', x)` have separate copies and separate result types.
 
-A function that returns a tag for each kind of argument (`typeOf(x)` giving `'string'` or `'uint8array'`) narrows its argument where the tag, or a local holding it, is compared with a string.
+A function that returns a tag for each kind of argument (`typeOf(x)` giving `'string'` or `'uint8array'`) narrows its argument where the tag, or a local holding it, is compared with a string, also through a flag (`var isText = typeOf(x) === 'string'; if (isText) ...`).
 
 A JSDoc result that lists several types (`@return {String|Uint8Array|Buffer}`) gives way to the kinds the function's `return` statements produce, when all of them are known.
 
@@ -361,7 +373,7 @@ What a function may change (used to prove an index stays in bounds) is the union
 
 ## Step 4: lowering
 
-`src/js-emit.mjs` lowers each reachable declaration to a typed TypeScript module. Declarations are tree-shaken from the names the program imports, and class members by name: a member is kept when the program names it, or reachable package code reads, writes or calls a property of that name on a receiver that may be a package object (receivers inferred to be strings, arrays, records or other values do not count), or uses the name as a string. A method that only the program's names keep (a program function or record field that happens to share its name) and that no call of the package or the program passes anything is left out: nothing could type its parameters.
+`src/js-emit.mjs` lowers each reachable declaration to a typed TypeScript module. Declarations are tree-shaken from the names the program imports, and class members by name: a member is kept when the program names it, or reachable package code reads, writes or calls a property of that name on a receiver that may be a package object (receivers inferred to be strings, arrays, records or other values do not count), or uses the name as a string. A function of an export table that nothing calls keeps its place in the table, without its body. A method that only the program's names keep (a program function or record field that happens to share its name) and that no call of the package or the program passes anything is left out: nothing could type its parameters.
 
 Constructor functions become `class` declarations with typed fields and members; a derived constructor function that never calls its base constructor passes a flag (`super(undefined, ..., true)`) that skips the base body, as JavaScript never runs it; a chain of such constructors skips every base.
 
@@ -396,6 +408,15 @@ node bin/ts-to-rust.mjs infer --package @xmldom/xmldom --from . --report coverag
 ```
 
 See [Configuration reference](../configuration.md#ts-to-rust-infer-inference-coverage) for the flags.
+
+## Status: `jszip`
+
+`jszip` 3.10.2, with the pako, lie and setimmediate it requires, compiles from its published source for programs that read and write archives (`test/jszip.test.mjs`):
+
+- `JSZip.loadAsync(bytes)`, `Object.keys(zip.files)`, `zip.file(name)` and `entry.async('string')`, for stored and deflated entries.
+- `new JSZip()`, `zip.file(name, data, options)` with a string or a `Uint8Array`, and `zip.generateAsync({ type: 'uint8array' })`, stored or with `compression: 'DEFLATE'`. The bytes are those Node.js gives for the same dates.
+
+The Rust passes Clippy. Conversion takes up to a minute.
 
 ## Status: `@xmldom/xmldom`
 

@@ -1,0 +1,73 @@
+// The jszip package as published, compiled from source (its pako and lie dependencies included).
+import test from 'node:test';
+import { createRequire } from 'node:module';
+import { matchesNode } from './support/packages.mjs';
+
+const require = createRequire(import.meta.url);
+const JSZip = require('jszip');
+
+// jszip and the packages it requires, as installed.
+const installed = (() => {
+  const names = new Set(['jszip', '@types/node']);
+  for (const name of names) for (const other of Object.keys(require(`../node_modules/${name}/package.json`).dependencies ?? {})) names.add(other);
+  return [...names].map(name => ({ installed: name }));
+})();
+
+// An archive made by Node.js, as base64.
+async function archive(options) {
+  const zip = new JSZip();
+  const date = new Date(Date.UTC(2020, 1, 3, 4, 5, 6));
+  zip.file('a.txt', 'hello hello hello héllo', { date });
+  zip.file('dir/b.xml', `<a>${'<b x="1"/>'.repeat(500)}</a>`, { date });
+  zip.file('bin.dat', Uint8Array.from({ length: 300 }, (_, i) => (i * 7) % 256), { date, compression: 'STORE' });
+  zip.file('empty', '', { date });
+  return zip.generateAsync({ type: 'base64', ...options });
+}
+
+test('JSZip.loadAsync reads stored and deflated entries', async t => {
+  const [stored, deflated] = [await archive({ compression: 'STORE' }), await archive({ compression: 'DEFLATE' })];
+  await matchesNode(t, installed, `
+import JSZip from 'jszip';
+async function read(data: string): Promise<string> {
+  const zip = await JSZip.loadAsync(new Uint8Array(Buffer.from(data, 'base64')));
+  const out: string[] = [];
+  for (const name of Object.keys(zip.files)) {
+    const file = zip.file(name);
+    out.push(name + ':' + (file ? await file.async('string') : 'none'));
+  }
+  return out.join('|');
+}
+export async function stored(): Promise<string> { return read('${stored}'); }
+export async function deflated(): Promise<string> { return read('${deflated}'); }
+`, ['--compile-package', 'jszip']);
+});
+
+test('zip.file and generateAsync give the bytes Node.js gives', t => matchesNode(t, installed, `
+import JSZip from 'jszip';
+const date = new Date(Date.UTC(2020, 1, 3, 4, 5, 6));
+function archive(): JSZip {
+  const zip = new JSZip();
+  zip.file('a.txt', 'hello hello hello héllo', { date });
+  zip.file('dir/b.bin', new Uint8Array([1, 2, 3, 250]), { date, createFolders: false });
+  zip.file('ü.txt', 'text '.repeat(200), { date, compression: 'DEFLATE' });
+  return zip;
+}
+export async function stored(): Promise<string> {
+  const bytes = await archive().generateAsync({ type: 'uint8array' });
+  return Buffer.from(bytes).toString('hex');
+}
+export async function deflated(): Promise<string> {
+  const bytes = await archive().generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+  return Buffer.from(bytes).toString('hex');
+}
+export async function roundTrip(): Promise<string> {
+  const bytes = await archive().generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+  const zip = await JSZip.loadAsync(bytes);
+  const out: string[] = [];
+  for (const name of Object.keys(zip.files)) {
+    const file = zip.file(name);
+    out.push(name + ':' + (file ? (await file.async('string')).length : 'none'));
+  }
+  return out.join('|');
+}
+`, ['--compile-package', 'jszip']));

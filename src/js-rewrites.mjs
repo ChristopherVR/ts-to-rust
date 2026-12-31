@@ -10,6 +10,7 @@
 // Anything whose rewrite could behave differently is left as it is, for the lane to refuse.
 // Every replacement keeps the number of lines, so diagnostics name the original line.
 import ts from 'typescript';
+import { keyedMethodEdits } from './js-keys.mjs';
 import { tableEdits } from './js-tables.mjs';
 
 const K = ts.SyntaxKind;
@@ -22,7 +23,7 @@ export function lowerSource(file, text) {
   for (let round = 0; round < 8; round++) {
     const source = ts.createSourceFile(file, current, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
     const edits = [...patternEdits(source, () => counter++), ...round ? [] : exportedFunctionEdits(source),
-      ...round ? [] : tableEdits(source, { readsCall })];
+      ...round ? [] : tableEdits(source, { readsCall }), ...round ? [] : keyedMethodEdits(source)];
     if (!edits.length) break;
     edits.sort((a, b) => a.pos - b.pos || a.end - b.end);
     let result = '';
