@@ -869,6 +869,10 @@ pub(crate) enum DynOp {
     /// The static value (`type`) TypeScript proved a `dyn` value is; a value of another kind
     /// panics. `null`: an optional target's `None` is `null`.
     Unbox,
+    /// A static value as the opaque `host<held>` a `never` parameter takes, and that value again
+    /// (`type`, the same one: another panics).
+    Hold,
+    Release,
     /// `value instanceof` a `Date`, `Map`, `Set` (`name`) or a class hierarchy (`type`).
     IsHost,
     /// `undefined` and `null` as `dyn` values.

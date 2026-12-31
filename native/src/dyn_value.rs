@@ -32,6 +32,24 @@ pub mod __tsr_dyn {
         Host(Arc<dyn HostObject>),
     }
 
+    /// What a `never` parameter takes. Nothing can look at such a value: it is one of the
+    /// program's own type again where a function of that type takes it out.
+    #[derive(Clone)]
+    pub struct Held(Arc<dyn ::core::any::Any + Send + Sync>);
+
+    impl Held {
+        pub fn new<T: Send + Sync + 'static>(value: T) -> Self {
+            Self(Arc::new(value))
+        }
+
+        pub fn get<T: ::core::clone::Clone + 'static>(&self) -> T {
+            match self.0.downcast_ref::<T>() {
+                Some(value) => value.clone(),
+                None => panic!("a function was passed a value of a type it does not take"),
+            }
+        }
+    }
+
     /// Reads an object again while it is alive, without keeping it alive.
     pub type Watch = ::std::boxed::Box<dyn Fn() -> Option<Value> + Send + Sync>;
 

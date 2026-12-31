@@ -15,6 +15,9 @@ release workflow uses it as the GitHub release notes.
   with its types.
 - `for...in` and `Object.prototype.hasOwnProperty.call` take dynamic values, and conditional spreads
   bring fields typed `T | null`.
+- A function value can be called as one of another type (`(listener as (payload: Events[K]) => void)(payload)`),
+  and a cast one kept in a local. Typed event emitters that store listeners as `(payload: never) => void`
+  pass them errors, arrays, `null` and shared objects as they are.
 - `{ size: 1, ...options }` has a known property order where `options` may have `size` too.
 - A project that imports its own package by name compiles the source a tsconfig `paths` alias gives,
   where the package's `exports` name the JavaScript its build makes.

@@ -310,6 +310,8 @@ export function createDynamic(ctx) {
     return checker.getTypeAtLocation(node);
   }
 
+  // Types whose empty value depends on what a type parameter stands for (`T`, `Events[K]`).
+  const GENERIC = F.TypeParameter | F.IndexedAccess | F.Conditional;
   // A static value where a dynamic one is expected.
   function box(value, node, declared) {
     if (value.type === DYN) return value;
@@ -333,8 +335,8 @@ export function createDynamic(ctx) {
       value = ctx.owned(value, node);
     }
     const nullish = value.type === 'nullunit' || (node && ctx.definedOf(value.type)
-      && (checker.getTypeAtLocation(node).flags & F.TypeParameter ? !ctx.nullishOf(value.type) && ctx.nullEmpty(value.type, checker.getTypeAtLocation(node))
-        : nullEmpty(checker.getTypeAtLocation(node))));
+      && (ctx.emptyTypeAt(node).flags & GENERIC ? !ctx.nullishOf(value.type) && ctx.nullEmpty(value.type, ctx.emptyTypeAt(node))
+        : nullEmpty(ctx.emptyTypeAt(node))));
     // (Which empty value the elements of an array have is told by their checked type.)
     let inner = ctx.elementOf(value.type);
     while (ctx.elementOf(inner)) inner = ctx.elementOf(inner);
@@ -359,7 +361,7 @@ export function createDynamic(ctx) {
     }
     const extra = { type: target };
     if (ctx.definedOf(target) && !ctx.nullishOf(target) && declared
-        && (declared.flags & F.TypeParameter ? ctx.nullEmpty(target, declared) : nullEmpty(declared))) extra.null = true;
+        && (declared.flags & GENERIC ? ctx.nullEmpty(target, declared) : nullEmpty(declared))) extra.null = true;
     return { type: target, ir: dyn('unbox', [value.ir], extra) };
   }
 

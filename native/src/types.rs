@@ -165,10 +165,14 @@ pub(crate) enum Host {
     /// `Intl.Collator` and `Intl.Segmenter` (ICU4X, native/src/host/icu.rs).
     Collator,
     Segmenter,
+    /// What a `never` parameter takes: a value nothing can look at, until a function of its own
+    /// type takes it out again (`Held` in native/src/dyn_value.rs).
+    Held,
 }
 
 impl Host {
-    const ALL: [(Self, &'static str, &'static str); 52] = [
+    const ALL: [(Self, &'static str, &'static str); 53] = [
+        (Self::Held, "held", "self::__tsr_dyn::Held"),
         (Self::Crypto, "crypto", "self::__tsr_host_crypto::Crypto"),
         (Self::Subtle, "subtle", "self::__tsr_host_crypto::Subtle"),
         (

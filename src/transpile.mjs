@@ -111,7 +111,7 @@ import { createHeldCallbacks } from './held-callbacks.mjs';
 import { createReadOnlyUnknown } from './readonly-unknown.mjs';
 import { createMadeHere, readsKeys, tellsCopies } from './dynamic-identity.mjs';
 import { createDynamicHosts } from './instance-dynamic.mjs';
-import { createWidening } from './widening.mjs';
+import { callsNever, createWidening, HELD } from './widening.mjs';
 import { createInstanceProperties } from './instance-properties.mjs';
 import { IntlUnsupported, collatorSpec, displayNamesValueSpec, listFormatSpec, numberFormatSpec, pluralRulesSpec, relativeTimeSpec, relativeTimeValueSpec, segmenterSpec } from './intl.mjs';
 
@@ -801,9 +801,24 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
   let claims = false, stops = false;
   // Whether generic code compiled for one key reads by others the program claims to be that one.
   let narrowed = false;
-  const analyze = (source, program, testedWrites = false, hold = false) => analyzeSource(source, program, project, { testedWrites, hold,
+  const lower = (source, program, testedWrites, hold, opaqueNever) => analyzeSource(source, program, project, { testedWrites, hold, opaqueNever,
     claimed: () => { claims = true; }, stopping: () => { stops = true; }, narrowing: () => { narrowed = true; }, unproven: () => { unproven = true; }, allowPackages, compilePackages, interopPackages,
     units: units && unitContext(program, units), environment: lowered?.environment ?? [], browser: target === 'browser', classNames });
+  // Values of functions of a `never` parameter are opaque where the program calls such functions as
+  // others (src/widening.mjs `conceal`), unless it also uses them in another way.
+  const analyze = (source, program, testedWrites = false, hold = false) => {
+    if (!callsNever(source, program)) return lower(source, program, testedWrites, hold, false);
+    try {
+      return lower(source, program, testedWrites, hold, true);
+    } catch (error) {
+      if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('opaque: ' + error.message);
+      try {
+        return lower(source, program, testedWrites, hold, false);
+      } catch {
+        throw error;
+      }
+    }
+  };
   // Every record that meets a dynamic value is dynamic itself: nothing is read out of one as a record.
   const holdAll = (source, program) => {
     try {
@@ -1346,7 +1361,7 @@ function rememberTypes(checker, stale) {
   return remembering;
 }
 
-function analyzeSharing(source, program, project, { allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, unionRequest = { members: new Set(), joined: [], wanted: new Set(), pairs: [] }, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set(), bufferUnions = new Set() } = {},
+function analyzeSharing(source, program, project, { opaqueNever = false, allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, unionRequest = { members: new Set(), joined: [], wanted: new Set(), pairs: [] }, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set(), bufferUnions = new Set() } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // A primitive (or undefined) thrown or rejected with in this lowering, and whether a claimed
   // Error read was lowered as a plain string before one was (see `claimedErrorRead`).
@@ -1490,7 +1505,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       return { type: local.type, ir: localRead(local) };
     },
     nullishOf, definedOf, unionOf, elementOf, tupleOf: type => tupleOf(type), arrayOf, funcOf,
-    nullEmpty: (type, declared) => widening.nullEmpty(type, declared), calledObject: node => calledObject(node),
+    emptyTypeAt: node => emptyTypeAt(node), nullEmpty: (type, declared) => widening.nullEmpty(type, declared), calledObject: node => calledObject(node),
     ownedFunction: (value, node) => ({ type: toFunc(value.type), ir: ownedFunction(value, toFunc(value.type), node) }),
     shapeOf: (type, irType, node) => dynamicShape(type, irType, node), claim: (value, target, node, declared) => widening.claim(value, target, node, declared),
     iterable: type => Boolean(yieldedOf(type) || setOf(type) || mapOf(type) || type === 'host<urlsearchparams>'
@@ -1549,7 +1564,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     stripAssertions: node => stripAssertions(node),
     sourceFiles: () => program.getSourceFiles().filter(file => !file.isDeclarationFile && !isDefaultLibrary(file)),
     methodRecordOf: (info, value, target, node) => methodRecordOf(info, value, target, node),
-    referenced: node => referenced(node), next: prefix => prefix + chainCount++ });
+    failShared, shareableKind: type => shareableKind(type), referenced: node => referenced(node), next: prefix => prefix + chainCount++ });
   // Methods of strings beyond the text operations (src/string-methods.mjs).
   const strings = createStringMethods({ ts, fail, textLiteral, expression: (node, locals) => expression(node, locals),
     stripAssertions: node => stripAssertions(node), isUndefined: node => isUndefined(node),
@@ -3330,10 +3345,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // literal is asked for the value written there, and a type parameter for what it stands for
   // (`name !== undefined && { name }`, where B is `string | null`).
   function emptyOnlyNull(value, node) {
-    let type = value.checked;
-    if (!type && node && ts.isShorthandPropertyAssignment(node)) type = checker.getTypeAtLocation(node.name);
-    else if (!type && node) type = checker.getTypeAtLocation(ts.isPropertyAssignment(node) ? node.initializer : node);
-    return onlyNull(type && (instanceType(type) ?? type));
+    const type = value.checked;
+    return onlyNull(type ? instanceType(type) ?? type : node && emptyTypeAt(node));
+  }
+  // The checked type of the value written at `node`, for what type parameters stand for here.
+  function emptyTypeAt(node) {
+    const type = checker.getTypeAtLocation(ts.isShorthandPropertyAssignment(node) ? node.name
+      : ts.isPropertyAssignment(node) ? node.initializer : node);
+    return instanceType(type) ?? type;
   }
   function decideSpreads() {
     for (let changed = true; changed;) {
@@ -4248,6 +4267,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (unionRoots.length && node) widening.passes(value.type, node);
       return value.ir;
     }
+    if (target === HELD) return widening.conceal(value, node).ir;
     // A slot of an array that stores holes and `undefined` (src/holes.mjs): any value, `undefined`
     // too, is a present element (a hole is made only by the hole code itself).
     if (isHoleSlot(target)) return { kind: 'some', value: coerce(value, definedOf(target), node) };
@@ -11419,6 +11439,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (proved && target === 'bytes' && unionAt(value.type)?.members.includes('typed<u8>')) {
         return { type: 'typed<u8>', ir: unionNarrowed(value, 'typed<u8>', node) };
       }
+      // An owned function value stays one, of the type asserted (`const g = f as (n: number) => void`).
+      const heldFunction = fnOf(target) && toFunc(target);
+      if (heldFunction && funcOf(definedOf(value.type) ?? value.type)) {
+        const kept = !definedOf(value.type) ? value : { type: definedOf(value.type), ir: { kind: 'unwrap', value: value.ir } };
+        if (kept !== value && !proved && insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
+        return { type: heldFunction, ir: coerce(kept, heldFunction, node.expression) };
+      }
       if (definedOf(value.type) === target) {
         if (!proved && insideCaughtBlock(node)) fail(node, 'a non-null assertion inside a try block with a catch clause is unsupported');
         return { type: target, ir: { kind: 'unwrap', value: value.ir } };
@@ -12661,6 +12688,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       const fallback = fallbackCall(node, locals);
       if (fallback) return fallback;
+      const cast = castCallee(node, args, locals);
+      if (cast) return cast;
       unavailableIntl(node.expression);
       const entry = entryArrayKind(node, locals);
       if (entry) failShared(node, entry, `${node.expression.name.text} changes the array in place; supported on shared arrays`);
@@ -14565,6 +14594,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     return { type: 'void', statement: { kind: 'if', test: condition(callee.left, locals).ir,
       yes: [{ kind: 'expr', value: yes.ir }], no: [{ kind: 'expr', value: no }] } };
+  }
+
+  // `(listener as (payload: Events[K]) => void)(payload)`: a function value called as one of
+  // another type. Its parameters are converted to those it has.
+  function castCallee(node, args, locals) {
+    const callee = stripParens(node.expression);
+    if (!(ts.isAsExpression(callee) || ts.isTypeAssertionExpression(callee)) || q(node) || node.arguments.some(ts.isSpreadElement)) return undefined;
+    const held = stripAssertions(callee);
+    if (!(ts.isIdentifier(held) || ts.isPropertyAccessExpression(held) || ts.isElementAccessExpression(held) || ts.isCallExpression(held))) return undefined;
+    const value = expression(held, locals);
+    if (!funcOf(definedOf(value.type) ?? value.type) && !fnOf(value.type)) return undefined;
+    const result = invokeIr(value, args, node, locals);
+    const wanted = result.type === DYN && valueType(typeAt(node));
+    return wanted && wanted !== DYN && wanted !== 'void' ? { type: wanted, ir: coerce(result, wanted, node) } : result;
   }
 
   function tupleElement(node) {
@@ -16886,6 +16929,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A `never` parameter (`f: (value: never) => unknown`, a function of any one parameter) takes
       // what a call passes, which only a cast can give it: a dynamic value, as an `any` one does.
       if (own && checker.getTypeOfSymbol(param).flags & (ts.TypeFlags.Never | ts.TypeFlags.Any)) value = DYN;
+      if (value === DYN && opaqueNever && checker.getTypeOfSymbol(param).flags & ts.TypeFlags.Never) value = HELD;
       // A callback passed into a function value may escape the call. Give it
       // the same owned representation as a callback stored in a field.
       if (hasFn(value)) value = toFunc(value);
@@ -17766,7 +17810,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (type === expected || !expected) {
       // `(x: number) => x + 1` where a function of a dynamic value is expected: the closure as it is
       // written, through an adapter reading its arguments as the types it declares.
-      let own = !anyDynamic && !boxed && !textResult && !handler && !generics.propertyOf(fnNode) && signature.params.includes(DYN)
+      let own = !anyDynamic && !boxed && !textResult && !handler && !generics.propertyOf(fnNode) && signature.params.some(param => param === DYN || param === HELD)
         ? valueType(checker.getTypeAtLocation(fnNode)) : undefined;
       // (A parameter that is a record stays a view of the dynamic value: an object made there or
       // one of the program's.)
@@ -17774,7 +17818,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         const { result, params } = fnOf(own);
         own = `fn<${[result, ...params.map((param, index) => signature.params[index] === DYN && viewedParameter(fnNode.parameters[index]) ? DYN : param)].join(';')}>`;
       }
-      if (fnOf(own) && fnOf(own).params.some((param, index) => param !== DYN && signature.params[index] === DYN)) {
+      if (fnOf(own) && fnOf(own).params.some((param, index) => param !== DYN && signature.params[index] === DYN || signature.params[index] === HELD)) {
         const made = closureExpression(fnNode, locals, own, allowAsync);
         const wide = widening.within(made, type, fnNode) ?? widening.adapt(made, toFunc(type), fnNode);
         if (closureNodes.has(made.ir) && wide?.ir.kind === 'closure') closureNodes.set(wide.ir, fnNode);

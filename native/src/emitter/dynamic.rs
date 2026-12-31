@@ -253,6 +253,24 @@ impl Emitter<'_> {
                 let rendered = self.dyn_value(&args[0], scope)?;
                 (target, self.unboxed(&rendered, target, null, classes)?)
             }
+            D::Hold => {
+                let rendered = self.owned_value(&args[0], scope)?;
+                (
+                    Scalar::host(crate::types::Host::Held),
+                    format!("{module}::Held::new::<{}>({})", rendered.ty, rendered.rust),
+                )
+            }
+            D::Release => {
+                let Some(target) = ty else {
+                    return invalid("release needs a type");
+                };
+                let held = self.expression(&args[0], scope)?;
+                let held = held.expect(
+                    Scalar::host(crate::types::Host::Held),
+                    "value of a never parameter",
+                )?;
+                (target, format!("({held}).get::<{target}>()"))
+            }
             // `value instanceof Date`, `Map`, `Set` or a class of the hierarchy `type`.
             D::IsHost => {
                 let test = match (name, ty) {

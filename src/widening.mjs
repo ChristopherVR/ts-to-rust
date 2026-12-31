@@ -19,6 +19,19 @@ import ts from 'typescript';
 import { DYN } from './dynamic.mjs';
 
 const CLASS = /class<([^<>]*)>/gu;
+// What a `never` parameter takes, in a program that calls functions of one (see `conceal`).
+export const HELD = 'host<held>';
+
+// Whether the program calls a function whose parameter is `never` as one of another type:
+// `(listener as (payload: Events[K]) => void)(payload)`, directly or through a local.
+export function callsNever(source, program) {
+  const checker = program.getTypeChecker();
+  const never = node => checker.getTypeAtLocation(node).getCallSignatures().some(signature => signature.parameters
+    .some(parameter => checker.getTypeOfSymbol(parameter).flags & ts.TypeFlags.Never));
+  const visit = node => (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) && ts.isFunctionTypeNode(node.type)
+    && never(node.expression) && !never(node) || Boolean(ts.forEachChild(node, visit));
+  return program.getSourceFiles().some(file => !file.isDeclarationFile && visit(file));
+}
 
 export function createWidening(ctx) {
   const { checker, fail, definedOf, nullishOf, unionOf, elementOf, funcOf, fnOf, recordOf } = ctx;
@@ -155,6 +168,11 @@ export function createWidening(ctx) {
   }
   function finish() {
     settle();
+    // (A function taking `unknown` would be given a value nothing can look at, or the reverse.)
+    for (const [some, other] of [[revealed, concealed], [concealed, revealed]]) {
+      const odd = some.has(DYN) && [...other].find(([type]) => type !== DYN);
+      if (odd) fail(odd[1] ?? ctx.root, 'functions whose parameter is never that take unknown values, and values of other types, are unsupported together');
+    }
     for (const [type, meanings] of claimed) {
       const all = new Map([...kept.get(type) ?? [], ...meanings]);
       const [[said, node]] = meanings;
@@ -387,7 +405,7 @@ export function createWidening(ctx) {
   // Whether `from` and `to` differ only in which values are dynamic, so that an adapter converts.
   function adapts(from, to) {
     if (from === to) return true;
-    if (from === DYN || to === DYN) return true;
+    if (from === DYN || to === DYN || from === HELD || to === HELD) return true;
     const [a, b] = [funcOf(ctx.toFunc(from)), funcOf(ctx.toFunc(to))];
     if (!a || !b) return false;
     return a.params.length <= b.params.length && (b.result === 'void' || (a.result === 'void' ? b.result === DYN : adapts(a.result, b.result)))
@@ -397,6 +415,8 @@ export function createWidening(ctx) {
   // One value of an adapter's call, converted. (`fresh`: nothing else refers to it.)
   function convert(value, target, node, fresh, from, to) {
     if (value.type === target) return value.ir;
+    if (target === HELD) return conceal(value, node).ir;
+    if (value.type === HELD) return reveal(value, target, node).ir;
     if (target === DYN) return hold(value, node, fresh, from).ir;
     if (value.type === DYN) {
       const read = claim({ ...value, moved: value.ir.kind === 'variable' }, target, undefined, to);
@@ -404,6 +424,35 @@ export function createWidening(ctx) {
       return read.ir;
     }
     return ctx.coerce(value, target, node);
+  }
+
+  // A value passed to a `never` parameter, which nothing looks at until a function of its own type
+  // takes it out again (`reveal`): it stays what it is, an array or object that is shared.
+  const concealed = new Map();
+  const revealed = new Map();
+  function conceal(value, node) {
+    if (value.type === 'undefined') value = { type: value.null ? 'nullunit' : 'unit', ir: { kind: 'literal', type: value.null ? 'nullunit' : 'unit', value: 'undefined' } };
+    const type = ctx.toFunc(value.type);
+    shareable(type, node);
+    concealed.set(type, node);
+    return { type: HELD, ir: { kind: 'dyn', op: 'hold', args: [type === value.type ? value.ir : ctx.ownedFunction(value, type, node)] } };
+  }
+  function reveal(value, type, node) {
+    shareable(type, node);
+    revealed.set(type, node);
+    return { type, ir: { kind: 'dyn', op: 'release', args: [value.ir], type } };
+  }
+  function shareable(type, node, inside = 0) {
+    const inner = nullishOf(type) ?? definedOf(type);
+    if (inner) return shareable(inner, node, inside);
+    if (unionOf(type)) return unionOf(type).forEach(member => shareable(member, node, inside));
+    const reason = 'a value passed to a function whose parameter is never is shared with it in JavaScript';
+    if (ctx.recordOf(type) && !ctx.hosts.kindOf(type)) {
+      ctx.identityRequests.want(type);
+      fail(node, reason);
+    }
+    if (elementOf(type) || ctx.dictOf(type) || ['map', 'set', 'collection'].includes(ctx.hosts.kindOf(type))) ctx.failShared(node, ctx.shareableKind(type), reason);
+    if (/^(?:bytes|dataview|fn<|mut<|void|never)/u.test(type)) fail(node, `a ${type} value cannot be passed to a function whose parameter is never`);
   }
 
   // The closure `value` as one of the type `type`, whose parameters are dynamic where the closure's
@@ -415,15 +464,15 @@ export function createWidening(ctx) {
     const reads = [];
     const own = checker.getTypeAtLocation(node).getCallSignatures()[0];
     const params = value.ir.params.map((param, index) => {
-      if (from.params[index] === to.params[index] || to.params[index] !== DYN || param.name.startsWith('_')) return param;
+      if (from.params[index] === to.params[index] || to.params[index] !== DYN && to.params[index] !== HELD || param.name.startsWith('_')) return param;
       const name = ctx.next('__tsr_wide');
       const symbol = own?.parameters[index];
       const type = ctx.toFunc(from.params[index]);
       reads.push({ kind: 'let', name: param.name, type, mutable: Boolean(param.mutable),
-        value: convert({ type: DYN, ir: variable(name) }, type, node, false, undefined, symbol && checker.getTypeOfSymbol(symbol)) });
+        value: convert({ type: to.params[index], ir: variable(name) }, type, node, false, undefined, symbol && checker.getTypeOfSymbol(symbol)) });
       return { name };
     });
-    if (from.params.some((param, index) => param !== to.params[index] && to.params[index] !== DYN)) return undefined;
+    if (from.params.some((param, index) => param !== to.params[index] && to.params[index] !== DYN && to.params[index] !== HELD)) return undefined;
     return { type, ir: { ...value.ir, type, params, body: [...reads, ...value.ir.body,
       ...nothing ? [{ kind: 'return', value: { kind: 'dyn', op: 'undefined', args: [] } }] : []] } };
   }
@@ -556,5 +605,5 @@ export function createWidening(ctx) {
     return read;
   }
 
-  return { finish, readsParameters, within, nullEmpty, made, passes, parsed, keep, meaning, adapt, claim, given, erase, argumentsOf, present };
+  return { finish, conceal, readsParameters, within, nullEmpty, made, passes, parsed, keep, meaning, adapt, claim, given, erase, argumentsOf, present };
 }

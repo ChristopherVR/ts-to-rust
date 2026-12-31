@@ -14425,7 +14425,11 @@ fn is_fresh(value: &Expr) -> bool {
             | Expr::DictMerge { .. }
             | Expr::DictKeys { .. }
             | Expr::Dyn {
-                op: DynOp::Keys | DynOp::Elements | DynOp::Present | DynOp::Unbox,
+                op: DynOp::Keys
+                    | DynOp::Elements
+                    | DynOp::Present
+                    | DynOp::Unbox
+                    | DynOp::Release,
                 ..
             }
             | Expr::DictValues { .. }
