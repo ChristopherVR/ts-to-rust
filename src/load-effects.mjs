@@ -257,7 +257,8 @@ export function createLoadEffects({ checker, modules, canonical }) {
         const symbol = parent && ts.isShorthandPropertyAssignment(parent) && parent.name === node
           ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(node);
         // A declaration's own name is not a use of it.
-        if (!(parent && (ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent)) && parent.name === node)) {
+        if (!(parent && (ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isMethodDeclaration(parent)
+            || ts.isFunctionDeclaration(parent) || isAccessor(parent)) && parent.name === node)) {
           refer(node, canonical(symbol), top);
         }
       } else if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {

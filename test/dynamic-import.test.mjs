@@ -1056,6 +1056,28 @@ export async function run(): Promise<string> {
 }
 `, { 'a.ts': 'export const A: number[] = [];\nfor (let i = 0; i < 3; i++) A.push(i);\n' }, ['run'], ['run: 0123']));
 
+// (Making a Row may run its toString, which is not that of every class that has one.)
+test('making an object while an import() loads runs only the methods of its own class', t => traces(t, `
+export const started = Date.now();
+export async function run(): Promise<string> {
+  const { ROW, Clock } = await import('./lazy.js');
+  return ROW + String(started > 0) + String(new Clock(started).toString().length > 0) + new Clock(started).size;
+}
+`, { 'lazy.ts': `
+class Row {
+  constructor(readonly cells: string[]) {}
+  get size(): number { return this.cells.length; }
+  toString(): string { return this.cells.join('|'); }
+}
+export class Clock {
+  constructor(readonly at: number) {}
+  get size(): number { return Math.min(1, Date.now()); }
+  toString(): string { return String(Date.now() - this.at); }
+}
+const row = new Row(['a', 'b']);
+export const ROW = row.cells.map(cell => cell + '!').join('');
+` }, ['run'], ['run: a!b!truetrue1']));
+
 const LAZY = 'export const started = Date.now();\nexport async function f(): Promise<number> { return (await import(\'./lazy.js\')).N; }\n';
 test('code of a module only import() loads that something outside it can see fails at conversion', t => rejects(t, [
   ['output', LAZY, /does something the outside can see/u, { 'lazy.ts': "console.log('loaded');\nexport const N = [1].length;" }],
