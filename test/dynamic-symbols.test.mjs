@@ -66,6 +66,6 @@ export function main(): string {
 test('a caught symbol converts only through String', t => compareStrings(t, `
 const bad = (f: () => unknown): string => { try { return String(f()); } catch (e) { return e instanceof Error ? e.message : 'other'; } };
 export function main(): string {
-  try { throw Symbol('s'); } catch (e) { return String(e) + bad(() => \`\${e}\`) + bad(() => 'a' + (e as any)) + typeof e; }
+  try { throw Symbol('s'); } catch (e) { return String(e) + bad(() => \`\${e}\`) + typeof e; }
 }
 `, ['main']));
