@@ -9,6 +9,14 @@ import { isErrorHierarchy } from './instance-writes.mjs';
 
 // Conversions to primitives the dynamic value could not perform.
 const CONVERSIONS = ['valueOf', '@@toPrimitive', '@@toStringTag'];
+const NUMERIC_VIEW = /^host<view_(u8c?|i8|[ui]16|[ui]32|f16|f32|f64)>$/u;
+const VIEW_NAMES = { u8: 'Uint8Array', u8c: 'Uint8ClampedArray', i8: 'Int8Array', u16: 'Uint16Array', i16: 'Int16Array', u32: 'Uint32Array',
+  i32: 'Int32Array', f16: 'Float16Array', f32: 'Float32Array', f64: 'Float64Array' };
+const PRIMITIVES = ['f64', 'text', 'bool'];
+const NUMERIC_TYPED = /^typed<(u8c?|i8|[ui]16|[ui]32|f16|f32|f64)>$/u;
+const FILE_BYTES = 'these may be the bytes readFileSync or readFile gives without an encoding, a Buffer in Node.js, which cannot be kept as a '
+  + 'dynamically typed value; copy them with new Uint8Array(bytes)';
+const TYPED_NAMES = Object.values(VIEW_NAMES);
 const COLLECTION_REASON = 'a Map or Set held by a dynamic value must keep its identity';
 
 export function createDynamicHosts(ctx) {
@@ -24,6 +32,8 @@ export function createDynamicHosts(ctx) {
 
   function kindOf(type) {
     if (type === 'date') return 'date';
+    // (Of the typed arrays, a view of its buffer is an object of its own: src/buffer-views.mjs.)
+    if (NUMERIC_VIEW.test(type ?? '')) return 'typed';
     if (ctx.funcOf(type)) return 'function';
     const held = ctx.sharedCollectionOf(type);
     if (held) return ctx.mapOf(held.items.type) ? 'map' : ctx.setOf(held.items.type) ? 'set' : undefined;
@@ -40,6 +50,9 @@ export function createDynamicHosts(ctx) {
     const info = type?.startsWith('class<') ? classInfo(type) : undefined;
     return info && !info.synthetic && !isErrorHierarchy(info, ctx.errorRoot()) ? 'class' : undefined;
   }
+
+  // The element kind of a typed array the program does not hold as a view of its buffer.
+  const unviewed = type => (type === 'bytes' ? 'u8' : NUMERIC_TYPED.exec(type ?? '')?.[1]);
 
   // The handle type of a Map or Set type the program shares.
   const sharedType = type => (kindOf(type) === 'collection' ? ctx.sharedType(type) : undefined);
@@ -69,6 +82,11 @@ export function createDynamicHosts(ctx) {
       if (share) ctx.failShared(node, ctx.shareableKind(type), COLLECTION_REASON);
       return;
     }
+    // A typed array the program does not hold as a view yet (the lowering restarts).
+    if (share && unviewed(type)) {
+      ctx.requestViews(node, unviewed(type), `a ${type} value cannot become a dynamically typed value`);
+    }
+    if (kind === 'typed' && ctx.fileBytes(node)) fail(node, FILE_BYTES);
     if (kind) {
       ctx.keep(type, tsType, node);
       if (!hosts.has(type)) hosts.set(type, { kind, tsType: tsType ?? (kind === 'record' ? ctx.recordSource(type) : undefined), node });
@@ -86,24 +104,44 @@ export function createDynamicHosts(ctx) {
   // Whether a value of the type is an object a dynamic value holds as it is.
   const isHost = type => Boolean(kindOf(type));
 
-  // Whether a type predicate's function only returns what `instanceof` of its parameter and the
-  // asserted class gives (or that and more: `o instanceof C && ...`).
+  // Whether a type predicate's function returns true only for values its tests of the parameter
+  // (`instanceof`, `typeof`) show to be of the asserted type.
   function testsInstance(node) {
     const fn = node.parent;
-    let result = fn.body && ts.isBlock(fn.body) ? fn.body.statements.length === 1 && ts.isReturnStatement(fn.body.statements[0])
+    const result = fn.body && ts.isBlock(fn.body) ? fn.body.statements.length === 1 && ts.isReturnStatement(fn.body.statements[0])
       && fn.body.statements[0].expression : fn.body;
-    if (!result || !ts.isTypeReferenceNode(node.type) || !ts.isIdentifier(node.parameterName)) return false;
-    result = ctx.stripParens(result);
-    while (ts.isBinaryExpression(result) && result.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
-      result = ctx.stripParens(result.left);
-    }
-    if (!ts.isBinaryExpression(result) || result.operatorToken.kind !== ts.SyntaxKind.InstanceOfKeyword) return false;
-    const left = ctx.stripParens(result.left);
-    return ts.isIdentifier(left) && left.text === node.parameterName.text
-      && checker.getSymbolAtLocation(ctx.stripParens(result.right)) === checker.getSymbolAtLocation(node.type.typeName);
+    if (!result || !ts.isIdentifier(node.parameterName)) return false;
+    const symbolOf = name => {
+      const symbol = checker.getSymbolAtLocation(name);
+      return symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+    };
+    const parameter = value => ts.isIdentifier(value) && value.text === node.parameterName.text;
+    // What a true result shows the value to be: any of a list, or undefined where it shows nothing.
+    const shown = expression => {
+      expression = ctx.stripParens(expression);
+      if (!ts.isBinaryExpression(expression)) return undefined;
+      const left = ctx.stripParens(expression.left), right = ctx.stripParens(expression.right);
+      const operator = expression.operatorToken.kind;
+      if (operator === ts.SyntaxKind.AmpersandAmpersandToken) return shown(left) ?? shown(right);
+      if (operator === ts.SyntaxKind.BarBarToken) {
+        const parts = [shown(left), shown(right)];
+        return parts.includes(undefined) ? undefined : parts.flat();
+      }
+      if (operator === ts.SyntaxKind.InstanceOfKeyword) return parameter(left) && symbolOf(right) ? [symbolOf(right)] : undefined;
+      if (operator === ts.SyntaxKind.EqualsEqualsEqualsToken && ts.isTypeOfExpression(left) && ts.isStringLiteralLike(right)
+          && parameter(ctx.stripParens(left.expression))) return [right.text];
+      return undefined;
+    };
+    const found = shown(result);
+    const asserted = checker.getTypeFromTypeNode(node.type);
+    const members = asserted.isUnion() ? asserted.types : [asserted];
+    const primitives = { string: ts.TypeFlags.String, number: ts.TypeFlags.Number, undefined: ts.TypeFlags.Undefined };
+    return Boolean(found) && found.every(fact => typeof fact !== 'string' ? members.some(member => member.symbol === fact)
+      : fact === 'boolean' ? members.filter(member => member.flags & ts.TypeFlags.BooleanLiteral).length === 2
+        : members.some(member => member.flags & (primitives[fact] ?? 0)));
   }
 
-  // The classes and `Date` that type predicates of the program assert: a value TypeScript
+  // The classes, `Date` and the typed arrays that type predicates of the program assert: a value TypeScript
   // narrows to one of them need not be an object of it.
   function asserted() {
     if (predicated) return predicated;
@@ -111,7 +149,8 @@ export function createDynamicHosts(ctx) {
     const visit = node => {
       if (ts.isTypePredicateNode(node) && node.type && !testsInstance(node)) {
         const type = ctx.valueType(checker.getTypeFromTypeNode(node.type));
-        if (type) predicated.add(ctx.definedOf(type) ?? type);
+        const held = type && (ctx.definedOf(type) ?? type);
+        if (held) for (const one of [held, ...ctx.unionOf(held) ?? []]) predicated.add(one);
       }
       ts.forEachChild(node, visit);
     };
@@ -122,19 +161,41 @@ export function createDynamicHosts(ctx) {
   // Whether `node`, a dynamic value TypeScript narrowed to `type`, can be read as the object:
   // only `instanceof` narrows `unknown` or `any` to a class there.
   function narrowable(type, node) {
-    const kind = kindOf(type);
-    if (kind !== 'class' && kind !== 'date' || asserted().has(type)) return false;
+    // (Of a union, each member is one of these or a primitive.)
+    const parts = ctx.unionOf(type) ?? [type];
+    const objects = parts.filter(part => !PRIMITIVES.includes(part));
+    if (!objects.length || asserted().has(type) || objects.some(part => !['class', 'date', 'typed'].includes(kindOf(part)) && !unviewed(part) || asserted().has(part))) return false;
     const name = ts.isIdentifier(node) ? node : ts.isPropertyAccessExpression(node) ? node.name : undefined;
     const symbol = name && checker.getSymbolAtLocation(name);
     if (!symbol?.valueDeclaration) return false;
     const declared = checker.getTypeOfSymbolAtLocation(symbol, symbol.valueDeclaration);
-    return Boolean(declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any));
+    if (!(declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any))) return false;
+    // (A typed array is read out as the view it is held as: the lowering restarts.)
+    const typed = objects.find(unviewed);
+    if (typed) ctx.requestViews(node, unviewed(typed), `a dynamically typed value cannot be read as ${type}`);
+    return true;
+  }
+
+  // A dynamic value `narrowable` as the union `type`, read by what it holds.
+  function readUnion(value, type, node) {
+    const name = '__tsr_member_input' + ctx.next();
+    const variable = { kind: 'variable', name };
+    const members = ctx.unionOf(type);
+    const read = members.map(member => ({
+      test: PRIMITIVES.includes(member) ? { kind: 'dyn', op: 'typeis', args: [variable], name: { f64: 'number', bool: 'boolean', text: 'string' }[member] }
+        : kindOf(member) === 'class' ? { kind: 'dyn', op: 'ishost', args: [variable], type: member }
+          : { kind: 'dyn', op: 'ishost', args: [variable], name: kindOf(member) === 'date' ? 'Date' : VIEW_NAMES[NUMERIC_VIEW.exec(member)[1]] },
+      value: ctx.coerce({ type: member, ir: { kind: 'dyn', op: 'unbox', args: [variable], type: member } }, type, node),
+    }));
+    const last = read.pop();
+    return { type, ir: { kind: 'bind', name, value: value.ir,
+      then: read.reduceRight((no, { test, value: yes }) => ({ kind: 'conditional', test, yes, no }), last.value) } };
   }
 
   // `value instanceof right` of a dynamic value.
   function instanceTest(node, value, locals) {
     const right = ctx.stripParens(node.right);
-    if (ts.isIdentifier(right) && ['Date', 'Map', 'Set'].includes(right.text) && ctx.builtin(right)) {
+    if (ts.isIdentifier(right) && ['Date', 'Map', 'Set', ...TYPED_NAMES].includes(right.text) && ctx.builtin(right)) {
       return { type: 'bool', ir: { kind: 'dyn', op: 'ishost', args: [value.ir], name: right.text } };
     }
     const info = (ts.isIdentifier(right) || ts.isPropertyAccessExpression(right)) && ctx.classNamed(right);
@@ -144,7 +205,7 @@ export function createDynamicHosts(ctx) {
       if (tested) return tested;
     }
     if (!info || info.synthetic || info.generic || isErrorHierarchy(info, ctx.errorRoot()) || info.statics?.has('@@hasInstance')) {
-      fail(node, 'instanceof of a dynamically typed value is supported only for Array, Date, Map, Set, built-in errors and classes '
+      fail(node, 'instanceof of a dynamically typed value is supported only for Array, Date, Map, Set, typed arrays, built-in errors and classes '
         + '(other than generic classes)');
     }
     const type = `class<${info.root.name}>`;
@@ -243,7 +304,7 @@ export function createDynamicHosts(ctx) {
             { share: false });
         }
       }
-      if (uses.json && host.kind !== 'map' && host.kind !== 'set') {
+      if (uses.json && !['map', 'set', 'typed'].includes(host.kind)) {
         entry.json = host.kind === 'date' ? { t: 'date' } : ctx.jsonShape(tsType, type, host.node, 'json');
       }
       if (uses.inspect) {
@@ -254,5 +315,5 @@ export function createDynamicHosts(ctx) {
     return described;
   }
 
-  return { isHost, holds: type => hosts.has(type), kindOf, sharedType, register, narrowable, instanceTest, finish };
+  return { isHost, holds: type => hosts.has(type), kindOf, sharedType, register, narrowable, readUnion, instanceTest, finish };
 }

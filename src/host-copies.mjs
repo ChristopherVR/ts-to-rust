@@ -71,8 +71,21 @@ export function rewriteHostCopies(program, entry, host, errorsOf, fail) {
 const SHOWN = 'these may be the bytes readFileSync or readFile gives without an encoding, a Buffer in Node.js, which this use would '
   + "show, where compiled code has a Uint8Array; read text with an encoding ('utf8'), or copy the bytes with new Uint8Array(bytes)";
 
-function fileByteEdits(checker, each, fail) {
-  const edits = new Map();
+// Whether the value of an expression may be, or hold, the bytes of a file the program reads.
+export function fileBytesTest(program, entry) {
+  const checker = program.getTypeChecker();
+  const files = [...projectModules(program, checker, program.getSourceFile(entry.fileName))];
+  if (!files.some(file => /\breadFile(?:Sync)?\b/u.test(file.text))) return () => false;
+  const each = visit => files.forEach(file => (function walk(node) {
+    visit(node, file);
+    ts.forEachChild(node, walk);
+  })(file));
+  const origins = byteOrigins(checker, each);
+  return node => origins.found && !(ts.isExpression(node) && origins.isBytes(checker.getTypeAtLocation(node)) && origins.originOf(node) === 'other');
+}
+
+// Which expressions give the bytes of a file.
+function byteOrigins(checker, each) {
   const declaredBy = call => {
     const declaration = checker.getResolvedSignature(call)?.declaration;
     return declaration?.getSourceFile().isDeclarationFile ? declaration : undefined;
@@ -107,7 +120,6 @@ function fileByteEdits(checker, each, fail) {
       typesNode ||= !/host-node\.d\.ts$/u.test(declaredBy(node).getSourceFile().fileName);
     }
   });
-  if (!found) return edits;
   const isBytes = type => type.isUnion() ? type.types.some(isBytes)
     : symbolName(type) === 'Uint8Array' || typesNode && symbolName(type) === 'Buffer';
   // Whether a value of `type` holds bytes of the program's in an array, a collection or a field.
@@ -124,7 +136,7 @@ function fileByteEdits(checker, each, fail) {
         && holds(checker.getTypeOfSymbolAtLocation(property, declaration), depth + 1);
     });
   };
-  each(node => {
+  if (found) each(node => {
     if (ts.isElementAccessExpression(node) && assigned(outer(node)) && isBytes(checker.getTypeAtLocation(node.expression))
         || ts.isPropertyAccessExpression(node) && (WRITERS.has(node.name.text) || node.name.text === 'buffer')
           && isBytes(checker.getTypeAtLocation(node.expression))) written = true;
@@ -150,6 +162,13 @@ function fileByteEdits(checker, each, fail) {
         || !ts.isIdentifier(declaration.name)) return undefined;
     return originOf(declaration.initializer, seen.add(symbol));
   };
+  return { found, typesNode, written, isBytes, holds, originOf, declaredBy, calleeName, symbolName, reads };
+}
+
+function fileByteEdits(checker, each, fail) {
+  const edits = new Map();
+  const { found, typesNode, written, isBytes, holds, originOf, declaredBy, calleeName, symbolName, reads } = byteOrigins(checker, each);
+  if (!found) return edits;
   const show = node => {
     const type = checker.getTypeAtLocation(node);
     if (!isBytes(type)) {

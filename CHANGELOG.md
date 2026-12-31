@@ -1407,6 +1407,9 @@ Host APIs:
 - Fixed: an object given to a parameter of a smaller object type (`Pick<Task, 'done'>`) read a getter
   such as `done` once, when it was passed. Each read runs it.
 - Fixed: `null` given to an optional `unknown` property was read as `undefined`.
+- Values of no known type (`unknown`, `Record<string, unknown>`) hold typed arrays, tell them apart
+  with `instanceof`, compare and convert them, and are read back as them, also after a predicate for
+  a union (`value is string | Uint8Array`).
 - Callbacks of promises can use an options parameter of the function around them where nothing in the
   program changes it.
 

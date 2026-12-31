@@ -86,6 +86,7 @@ impl Emitter<'_> {
             HostKind::Date => self.host_date()?,
             HostKind::Map | HostKind::Set => self.host_collection(host)?,
             HostKind::Function => Self::host_function(),
+            HostKind::Typed => Self::host_typed(),
         };
         if let Some(shape) = &host.json {
             let mut body = format!("let __tsr_json_0: &{} = self; ", Self::json_view(ty));
@@ -115,7 +116,7 @@ impl Emitter<'_> {
         if opaque {
             parts.opaque_object();
         }
-        let address = if ty == Scalar::date() || matches!(host.kind, HostKind::Function) {
+        let address = if ty == Scalar::date() || matches!(host.kind, HostKind::Function | HostKind::Typed) {
             "self.identity()"
         } else {
             "self.address()"
@@ -191,6 +192,7 @@ impl Emitter<'_> {
                 || ty == Scalar::unit()
                 || ty == Scalar::dynamic()
                 || ty == Scalar::date()
+                || ty.view_name().is_some()
                 || ty.class_name().is_some() && ty.record_name().is_none()
         }
         if !shareable(ty) {
@@ -473,6 +475,23 @@ impl Emitter<'_> {
             property: "::core::panic!(\"reading the property {} of a function held by a dynamic value is unsupported\", ::std::string::String::from_utf16_lossy(key))".to_owned(),
             inherits: "let _ = key; false".to_owned(),
             text: "::core::panic!(\"converting a function held by a dynamic value to a string is unsupported\")".to_owned(),
+            ..Parts::default()
+        }
+    }
+
+    /// A typed array: a view, whose elements are its properties.
+    fn host_typed() -> Parts {
+        let views = "self::__tsr_host_views";
+        Parts {
+            constructor: "self.constructor_name()".to_owned(),
+            readable: Some("true".to_owned()),
+            keys: "self.keys()".to_owned(),
+            property: format!("self.property(key).map({DYN}::Value::Number)"),
+            assign: Some(format!(
+                "let ::core::option::Option::Some(index) = {views}::property_index(key) else {{ return false; }}; {views}::set(self, index, item.to_number().expect(\"the value of a typed array element is a number\")); true"
+            )),
+            inherits: "self.inherits(key)".to_owned(),
+            text: "self.text()".to_owned(),
             ..Parts::default()
         }
     }

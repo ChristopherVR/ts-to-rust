@@ -14,6 +14,8 @@ import ts from 'typescript';
 const K = ts.SyntaxKind;
 export const DYN = 'dyn';
 const PRIMITIVES = ['f64', 'bool', 'text'];
+// The objects a dynamic value holds as they are, compared by identity.
+const COMPARED = ['class', 'record', 'date', 'map', 'set', 'collection', 'typed'];
 
 const textIr = text => ({ kind: 'textliteral', units: Array.from({ length: text.length }, (_, index) => text.charCodeAt(index)) });
 const dyn = (op, args = [], extra = {}) => ({ kind: 'dyn', op, args, ...extra });
@@ -379,6 +381,7 @@ export function createDynamic(ctx) {
     const object = !unboxable(target) && ctx.hosts.narrowable(target, node);
     // (An Error is held as a caught value is.)
     if (!unboxable(target) && !object) return ctx.narrowedReason(value, node) ?? value;
+    if (object && ctx.unionOf(target)) return ctx.hosts.readUnion(value, target, node);
     return unbox(value, target, node, declared, object);
   }
 
@@ -999,8 +1002,9 @@ export function createDynamic(ctx) {
       } else {
         for (const [side, sideNode] of [[left, node.left], [right, node.right]]) {
           // (An object a dynamic value holds as it is compares by identity.)
+          const members = ctx.unionOf(side.type) ?? [ctx.definedOf(side.type) ?? ctx.nullishOf(side.type) ?? side.type];
           if (side.type !== DYN && side.type !== 'undefined' && side.type !== 'error' && !unboxable(side.type) && !ctx.boxedError({ type: side.type })
-              && !['class', 'record', 'date', 'map', 'set', 'collection'].includes(ctx.hosts.kindOf(ctx.definedOf(side.type) ?? ctx.nullishOf(side.type) ?? side.type))) {
+              && !members.every(member => PRIMITIVES.includes(member) || COMPARED.includes(ctx.hosts.kindOf(member)) || /^(?:bytes$|typed<)/u.test(member))) {
             // (A record without identity: the program is lowered again with one.)
             ctx.wantIdentity(side.type, checker.getTypeAtLocation(sideNode));
             fail(sideNode, `comparing a dynamically typed value with ${side.type} is unsupported`);

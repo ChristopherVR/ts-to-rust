@@ -1098,6 +1098,28 @@ impl Scalar {
     }
 
     /// Whether this is `object` as a weak key type: any object with identity.
+    /// The constructor of a view of a typed array (not of a `DataView`).
+    pub(crate) fn view_name(self) -> Option<&'static str> {
+        let Def::Host(Host::View(kind)) = self.def() else {
+            return None;
+        };
+        Some(match kind {
+            Typed::U8 => "Uint8Array",
+            Typed::U8Clamped => "Uint8ClampedArray",
+            Typed::I8 => "Int8Array",
+            Typed::U16 => "Uint16Array",
+            Typed::I16 => "Int16Array",
+            Typed::U32 => "Uint32Array",
+            Typed::I32 => "Int32Array",
+            Typed::F16 => "Float16Array",
+            Typed::F32 => "Float32Array",
+            Typed::F64 => "Float64Array",
+            Typed::I64 => "BigInt64Array",
+            Typed::U64 => "BigUint64Array",
+            Typed::View => return None,
+        })
+    }
+
     pub(crate) fn is_weak_object(self) -> bool {
         self.def() == Def::WeakObject
     }

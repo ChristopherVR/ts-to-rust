@@ -895,6 +895,7 @@ impl Emitter<'_> {
             // The object itself (see `host_objects`).
             _ if ty == Scalar::date()
                 || ty.class_name().is_some()
+                || ty.view_name().is_some()
                 || ty.func_signature().is_some() =>
             {
                 if !self.host_types.contains(&ty.to_string()) {
@@ -1103,6 +1104,11 @@ impl Emitter<'_> {
                 }
             }
             _ if ty == Scalar::dynamic() => value.to_owned(),
+            // (The same Rust type holds a view of any kind.)
+            _ if ty.view_name().is_some() => {
+                let kind = ty.view_name().expect("a view type");
+                format!("{value}.as_host::<{ty}>().expected({kind:?})")
+            }
             // The elements move into the static array (see `into_items`).
             _ if ty.element().is_some() => {
                 let element = ty.element().expect("an array type");

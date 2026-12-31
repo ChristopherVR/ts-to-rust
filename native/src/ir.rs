@@ -179,6 +179,8 @@ pub(crate) enum HostKind {
     Set,
     /// A function value of the program.
     Function,
+    /// A typed array, as a view of its buffer.
+    Typed,
 }
 
 #[derive(Debug, Deserialize)]

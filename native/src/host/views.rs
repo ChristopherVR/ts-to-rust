@@ -134,6 +134,81 @@ pub mod __tsr_host_views {
         }
     }
 
+    /// What a value of no known type holding a typed array does with it.
+    impl View {
+        /// The identity of the typed array.
+        pub fn identity(&self) -> usize {
+            Arc::as_ptr(&self.0) as *const () as usize
+        }
+
+        pub fn constructor_name(&self) -> &'static str {
+            self.0.kind.name()
+        }
+
+        /// The view, which the program says is one of `kind`.
+        pub fn expected(self, kind: &str) -> Self {
+            assert!(self.0.kind.name() == kind, "expected a {kind}, got a {}", self.0.kind.name());
+            self
+        }
+
+        /// The own enumerable properties: the elements.
+        pub fn keys(&self) -> Vec<Vec<u16>> {
+            (0..self.extent().unwrap_or(0))
+                .map(|index| index.to_string().encode_utf16().collect())
+                .collect()
+        }
+
+        /// An element, or one of the lengths. (`undefined` for an index outside the view.)
+        pub fn property(&self, key: &[u16]) -> Option<f64> {
+            if let Some(index) = property_index(key) {
+                return get(self, index);
+            }
+            let is = |name: &str| name.encode_utf16().eq(key.iter().copied());
+            let count = self.extent();
+            let size = self.0.kind.size();
+            if is("length") {
+                Some(count.unwrap_or(0) as f64)
+            } else if is("byteLength") {
+                Some((count.unwrap_or(0) * size) as f64)
+            } else if is("byteOffset") {
+                Some(count.map_or(0, |_| self.0.byte_offset) as f64)
+            } else if is("BYTES_PER_ELEMENT") {
+                Some(size as f64)
+            } else {
+                None
+            }
+        }
+
+        /// Whether `%TypedArray%.prototype` or its own prototype has the property.
+        pub fn inherits(&self, key: &[u16]) -> bool {
+            [
+                "length", "byteLength", "byteOffset", "buffer", "BYTES_PER_ELEMENT", "at", "copyWithin", "entries",
+                "every", "fill", "filter", "find", "findIndex", "findLast", "findLastIndex", "forEach", "includes",
+                "indexOf", "join", "keys", "lastIndexOf", "map", "reduce", "reduceRight", "reverse", "set", "slice",
+                "some", "sort", "subarray", "toLocaleString", "toReversed", "toSorted", "toString", "values", "with",
+            ]
+            .iter()
+            .any(|name| name.encode_utf16().eq(key.iter().copied()))
+        }
+
+        /// `String(view)`: the elements joined with commas.
+        pub fn text(&self) -> Vec<u16> {
+            assert!(self.extent().is_some(), "converting a typed array of a detached ArrayBuffer to a string is unsupported");
+            let texts: Vec<String> = numbers(self).into_iter().map(number_text).collect();
+            texts.join(",").encode_utf16().collect()
+        }
+    }
+
+    /// The array index a property key is, if it is one written as JavaScript writes it.
+    pub fn property_index(key: &[u16]) -> Option<f64> {
+        if key.is_empty() || key.len() > 15 || key[0] == 48 && key.len() > 1 {
+            return None;
+        }
+        key.iter().try_fold(0.0, |value, &unit| {
+            (48..=57).contains(&unit).then(|| value * 10.0 + f64::from(unit - 48))
+        })
+    }
+
     fn error(name: &str, message: &str) -> Error {
         Error::new(name, message.encode_utf16().collect())
     }

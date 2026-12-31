@@ -20,7 +20,7 @@ import { createHost, hostRoots, isDateDeclarationFile, isHostModule } from './ho
 import { preferOwnNodeDeclarations } from './node-declarations.mjs';
 import { forOfBytes } from './buffer-iteration.mjs';
 import { voidListenerPromises } from './listener-promises.mjs';
-import { rewriteHostCopies } from './host-copies.mjs';
+import { fileBytesTest, rewriteHostCopies } from './host-copies.mjs';
 import { rewriteProcessAliases } from './process-aliases.mjs';
 import { isGlobalObject, rewriteGlobalCasts, unwrapCasts } from './global-casts.mjs';
 import { rewriteTimerObjects } from './timer-objects.mjs';
@@ -1569,7 +1569,10 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   let hostObjects;
   // Whether a dynamic value is written as JSON or printed.
   let dynamicInspected = false;
-  const dynamicHosts = () => hostObjects ??= createDynamicHosts({ checker, fail, classList: () => classList,
+  let fileBytes;
+  const dynamicHosts = () => hostObjects ??= createDynamicHosts({ checker, fail,
+    requestViews: (node, kind, message) => views.unsupported(node, [kind], message), coerce: (value, target, node) => coerce(value, target, node),
+    fileBytes: node => (fileBytes ??= fileBytesTest(program, source))(node), classList: () => classList,
     // The union of object types held as objects that a value of `type` is a member of, if it is one.
     objectUnion: type => {
       const root = unionRoots.find(root => classType(root) === rooted(type));
@@ -9288,7 +9291,11 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     if (value?.type === DYN && dynamic.snapshot(node, locals)) return { type: arrayOf(DYN), ir: dynamic.elements(value.ir, node) };
     const checked = value?.type === DYN && dynamic.checkedReceiver(node);
     if (checked) return { type: checked.type, ir: checked.check(value.ir) };
-    if (value?.type === DYN) return dynamic.narrow(value, node);
+    if (value?.type === DYN) {
+      const narrowed = dynamic.narrow(value, node);
+      // (A typed array it holds is read as any other view is.)
+      return numericView(narrowed.type) && readsCollection(node) ? readShared(narrowed, node) : narrowed;
+    }
     return readsCollection(node) && !(gaps.keepsExtras() && gaps.shown(node)) ? readShared(value, node) : value;
   }
 
@@ -16627,7 +16634,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       for (const arg of viewed ? [] : node.arguments) {
         (function scan(child) {
           if (symbol && ts.isIdentifier(child) && checker.getSymbolAtLocation(child) === symbol) {
-            fail(child, 'a typed array callback cannot use the array it iterates');
+            views.unsupported(child, [typed === 'bytes' ? 'u8' : typedOf(typed)], 'a typed array callback cannot use the array it iterates');
           }
           ts.forEachChild(child, scan);
         })(arg);
