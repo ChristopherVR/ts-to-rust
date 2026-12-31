@@ -5,6 +5,12 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- A package compiled from JavaScript, or a module of the program, that only an `import()` loads
+  converts in programs whose modules run in `init()`, where its load code only makes values of its own
+  modules. An import whose name only a class's `extends` uses counts in when an `import()` settles.
+- JavaScript packages: a static value the package's class holds that cannot be compiled no longer stops
+  a program with a member or variable of its own of that name, and an overloaded method the program
+  never calls takes its types from the package's own calls.
 - Arrays whose elements may be `undefined` themselves (`(Cell | undefined)[]`) can be written past
   their end wherever they are held or returned: the gap this leaves is told from a stored `undefined`,
   as in JavaScript.

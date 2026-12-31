@@ -84,6 +84,28 @@ export async function roundTrip(): Promise<string> {
 }
 `, ['--compile-package', 'jszip']));
 
+// The package reached only by an import() where it is first needed, in a program whose modules
+// run in init() for another reason (the clock), as a type everywhere else. (A program with a
+// member of its own named as JSZip.external, whose value is no constant.)
+test('JSZip loaded by import() when an archive is opened', async t => {
+  const data = await archive({ compression: 'DEFLATE' });
+  await matchesNode(t, installed, `
+import type JSZip from 'jszip';
+const started = Date.now();
+interface Target { name: string; external?: boolean }
+async function open(bytes: Uint8Array): Promise<JSZip> {
+  const { default: Zip } = await import('jszip');
+  return await Zip.loadAsync(bytes);
+}
+export async function names(): Promise<string> {
+  const target: Target = { name: 'dir/b.xml' };
+  const zip = await open(new Uint8Array(Buffer.from('${data}', 'base64')));
+  const again = await open(new Uint8Array(Buffer.from('${data}', 'base64')));
+  return Object.keys(zip.files).join() + Object.keys(again.files).length + String(target.external ?? target.name) + (started > 0);
+}
+`, ['--compile-package', 'jszip']);
+});
+
 test('files are removed, listed, filtered and put in folders as in Node.js', t => matchesNode(t, installed, `
 import JSZip from 'jszip';
 const date = new Date(Date.UTC(2020, 1, 3, 4, 5, 6));

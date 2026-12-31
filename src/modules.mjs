@@ -511,7 +511,24 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   // source order.
   function runOrder() {
     const order = [];
-    const seen = new Set();
+    evaluateInto(order, new Set(), source);
+    return order;
+  }
+  // What each import() of a module the static graph does not load runs: `{ call, target, modules }`,
+  // the modules in the order Node.js runs them (those the program has loaded already included).
+  function importedOrder() {
+    const targets = new Map();
+    for (const [call, imported] of dynamicImports) {
+      for (const { target } of imported.choices ?? [imported]) {
+        if (targets.has(target) || staticModules?.has(target)) continue;
+        const order = [];
+        evaluateInto(order, new Set(), target);
+        targets.set(target, { call, target, modules: order });
+      }
+    }
+    return [...targets.values()];
+  }
+  function evaluateInto(order, seen, start) {
     (function evaluate(module) {
       if (seen.has(module)) return;
       seen.add(module);
@@ -523,8 +540,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         if (target) evaluate(target);
       }
       order.push(module);
-    })(source);
-    return order;
+    })(start);
   }
   function evaluationOrder() {
     if (evaluated !== undefined) return evaluated;
@@ -962,7 +978,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
   for (const [module, members] of component) checkCycle(module, members);
   if (dynamicImports.size) timeDynamicImports();
   return { numbers, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups, importGroupReads,
-    staticModules, asyncStatements, valueImports, position: evaluationOrder() ?? undefined, runOrder };
+    staticModules, asyncStatements, valueImports, position: evaluationOrder() ?? undefined, runOrder, importedOrder };
 
   // How the program uses what `await import('...')` gives: a namespace whose members it reads
   // (`const m = await import(...)`, then `m.name`), names it destructures, one member it reads
@@ -1353,7 +1369,9 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     const used = new Set();
     known.set(module, used);
     (function scan(node) {
-      if (ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node) || ts.isTypeNode(node)
+      // (A class needs the value it extends, not what it implements.)
+      if (ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node) || ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)
+          || ts.isHeritageClause(node) && node.token === K.ImplementsKeyword
           || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return;
       if (ts.isIdentifier(node) && !ts.isPartOfTypeNode(node)) {
         const symbol = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node

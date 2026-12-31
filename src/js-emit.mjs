@@ -74,7 +74,7 @@ class Output {
 // `rootNames`: the exports the program imports (undefined: every export). `memberNames`: the
 // identifiers the program uses; class members are then tree-shaken by name (undefined: keep
 // every member of a reachable class).
-export function emitPackage(model, types, rootNames, { errors, memberNames, extraClasses = [] } = {}) {
+export function emitPackage(model, types, rootNames, { errors, memberNames, readNames, extraClasses = [] } = {}) {
   const { checker } = model;
   const referencesTo = new Map();
   for (const module of model.modules.values()) {
@@ -972,7 +972,7 @@ ${fields.map(field => `  ${field.key}: ${field.type} = undefined;\n`).join('')}}
   }
   if (missingClasses.size) {
     if (errors) errors.length = 0;
-    return emitPackage(model, types, rootNames, { errors, memberNames, extraClasses: [...extraClasses, ...missingClasses] });
+    return emitPackage(model, types, rootNames, { errors, memberNames, readNames, extraClasses: [...extraClasses, ...missingClasses] });
   }
   return files;
 
@@ -1609,8 +1609,10 @@ ${text}}
   function emitClass(info, out, classRef, typed) {
     const source = info.decl.getSourceFile();
     // Static values are initialized by the package evaluator. A value it
-    // cannot materialize matters only if reachable code reads that property.
-    const failure = info.failures?.find(item => item.staticKey === undefined || liveMember(item.staticKey));
+    // cannot materialize matters only if reachable code reads that property (for the program, by
+    // a name that is not one of its own variables or members: `readNames`).
+    const failure = info.failures?.find(item => item.staticKey === undefined || liveMember(item.staticKey)
+      && (!readNames || packageNames.has(item.staticKey) || readNames.has(item.staticKey)));
     if (failure) jsFail(failure.node, failure.message);
     const at = node => (node.getSourceFile() === source ? node : info.decl).getStart(source);
     const heritage = info.base ? ' extends ' + classValue(info.base, classRef) : info.extendsError ? ' extends Error' : '';

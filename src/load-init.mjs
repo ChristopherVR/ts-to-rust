@@ -5,6 +5,7 @@
 // module once, in the order Node.js evaluates them, and assigns each module binding where its
 // declaration stands. Every export runs it first (see docs/language/module-data.md).
 import ts from 'typescript';
+import { createLoadEffects } from './load-effects.mjs';
 import { madeFunctions } from './made-functions.mjs';
 
 const K = ts.SyntaxKind;
@@ -88,8 +89,10 @@ export function loadCode(module) {
  * evaluation cannot reproduce: uses a host API, reads the clock or a random number, or throws
  * (`{ node, scheduling: false }`). Where it only starts asynchronous work, which compile-time
  * evaluation may still follow, `{ node, scheduling: true }`. `effects`: src/load-effects.mjs.
+ * `all`: every module that code may run (`modules`: those whose own code to follow).
+ * `errors: false`: an Error a module binding holds is no such effect (`init()` makes it).
  */
-export function findLoadEffect({ modules, checker, effects, canonical }) {
+export function findLoadEffect({ modules, all = modules, checker, effects, canonical, errors = true }) {
   const isGlobal = identifier => {
     let symbol = checker.getSymbolAtLocation(identifier);
     if (ts.isShorthandPropertyAssignment(identifier.parent) && identifier.parent.name === identifier) {
@@ -98,7 +101,7 @@ export function findLoadEffect({ modules, checker, effects, canonical }) {
     symbol = canonical(symbol);
     return Boolean(symbol?.declarations?.length) && symbol.declarations.every(declaration => {
       const file = declaration.getSourceFile();
-      return !modules.has(file) && file.isDeclarationFile;
+      return !all.has(file) && file.isDeclarationFile;
     });
   };
   const namesValue = node => {
@@ -126,7 +129,7 @@ export function findLoadEffect({ modules, checker, effects, canonical }) {
     } else if (ts.isAwaitExpression(node)) scheduled ??= node;
     // An Error a module binding holds (`const NOT_FOUND = new Error(...)`) is one object, which
     // compile-time module data cannot be.
-    else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && /^(?:Type|Range|Syntax|Reference|Eval|URI)?Error$/u.test(node.expression.text)
+    else if (errors && ts.isNewExpression(node) && ts.isIdentifier(node.expression) && /^(?:Type|Range|Syntax|Reference|Eval|URI)?Error$/u.test(node.expression.text)
         && isGlobal(node.expression) && ts.isVariableDeclaration(node.parent) && ts.isSourceFile(node.parent.parent.parent.parent)) found = node;
     else if (ambientCall(node, isGlobal) || ts.isThrowStatement(node) && ts.isSourceFile(node.parent)) found = node;
   };
@@ -345,13 +348,14 @@ export function literalInitializer(node, staticName) {
 
 /**
  * The load code of a program lowered with `init()`: module bindings the load assigns, and the
- * statements of each module in the order Node.js runs them.
+ * statements of each module in the order Node.js runs them. `imported`: modules only `import()`
+ * loads (`closedImports`), which run first: nothing tells when they do.
  */
-export function createLoadPlan({ modules, order, imports, waiting, commonjs, fail }) {
+export function createLoadPlan({ modules, order, imported, imports, waiting, commonjs, fail }) {
   // Bindings (module constants, state and static fields) the load assigns, by declaration.
   const deferred = new Map();
   // A CommonJS module runs what it requires where the require stands, not before its own code.
-  for (const module of order.filter(commonjs)) {
+  for (const module of [...imported, ...order].filter(commonjs)) {
     let started = false;
     for (const statement of module.statements) {
       if (started && (ts.isImportDeclaration(statement) && !statement.importClause?.isTypeOnly
@@ -377,6 +381,7 @@ export function createLoadPlan({ modules, order, imports, waiting, commonjs, fai
   }
   return {
     deferred,
+    imported,
     /** `binding`'s value comes from the load. */
     defer(declaration, binding) {
       deferred.set(declaration, binding);
@@ -388,7 +393,7 @@ export function createLoadPlan({ modules, order, imports, waiting, commonjs, fai
      */
     body(lower) {
       const body = [];
-      for (const module of order) {
+      for (const module of [...imported, ...order]) {
         for (const statement of module.statements) {
           if (declares(statement) || ts.isFunctionDeclaration(statement) || ts.isInterfaceDeclaration(statement)
               || ts.isTypeAliasDeclaration(statement) || ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement)
@@ -419,12 +424,60 @@ export function createLoadPlan({ modules, order, imports, waiting, commonjs, fai
   };
   function finish(body) {
     for (const module of modules.keys()) {
-      if (!order.includes(module) && loadCode(module).length) {
-        fail(module, 'unsupported top-level syntax or module side effect: only import(), or an import whose names are unused (which tsc and esbuild drop), loads this module, so init() cannot run its code');
+      if (!order.includes(module) && !imported.includes(module) && loadCode(module).length) {
+        fail(module, 'unsupported top-level syntax or module side effect: only an import whose names are unused (which tsc and esbuild drop) loads this module, so init() cannot run its code');
       }
     }
     return body;
   }
+}
+
+/**
+ * The modules only `import()` loads (`targets`: `importedOrder` of src/modules.mjs), in an order
+ * they can run in. Node.js runs their code when the first `import()` of them settles, and not at
+ * all without one. `init()` runs it before everything else, which cannot be told apart where the
+ * code only makes values of those modules: it uses no host API, clock or random number, throws
+ * nothing, and touches no state of a module something else loads. Anything else fails.
+ */
+export function closedImports({ targets, staticModules, checker, canonical, evaluate, fail }) {
+  const order = [];
+  const loadedBy = new Map();
+  for (const { target, modules } of targets) {
+    for (const module of modules) {
+      if (staticModules.has(module)) continue;
+      if (!order.includes(module)) order.push(module);
+      if (!loadedBy.has(module)) loadedBy.set(module, new Set());
+      loadedBy.get(module).add(target);
+    }
+  }
+  const sameLoad = (one, other) => loadedBy.get(one)?.size === loadedBy.get(other)?.size
+    && [...loadedBy.get(one)].every(target => loadedBy.get(other).has(target));
+  const refuse = (node, why) => fail(node, `code of a module that only import() loads ${why}, which is unsupported in a program whose modules `
+    + 'run in init(): Node.js runs it when the import() loads the module');
+  for (const { target, modules: list } of targets) {
+    const running = list.filter(module => !staticModules.has(module) && loadCode(module).length);
+    if (!running.length) continue;
+    // (Load code reaches the objects of the modules it imports alone.)
+    const modules = new Map(list.map((module, index) => [module, index]));
+    const effects = createLoadEffects({ checker, modules, canonical });
+    const effect = findLoadEffect({ modules: new Map(running.map(module => [module, 0])), all: modules, checker, canonical, effects, errors: false });
+    if (effect) refuse(effect.node, 'does something the outside can see (a host API, the clock, a random number, an error or asynchronous work)');
+    for (const module of running) {
+      for (const code of loadCode(module)) {
+        for (const [declaration] of effects.reach(code).references) {
+          const owner = declaration.getSourceFile();
+          const constant = ts.isPropertyDeclaration(declaration) ? declaration.modifiers?.some(modifier => modifier.kind === K.ReadonlyKeyword)
+            : (declaration.parent.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const;
+          if (owner === module || !modules.has(owner) || sameLoad(owner, module)
+              || constant && checker.getTypeAtLocation(declaration).flags & ts.TypeFlags.Primitive && literalInitializer(declaration.initializer, () => false)) continue;
+          refuse(code, `uses ${declaration.name.getText()} of a module something else loads`);
+        }
+      }
+    }
+    const { error } = evaluate(target, new Set(list));
+    if (error) refuse(target, `could not be shown to run without an error (${error})`);
+  }
+  return order;
 }
 
 /**

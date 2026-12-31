@@ -411,6 +411,10 @@ node bin/ts-to-rust.mjs infer --package @xmldom/xmldom --from . --report coverag
 
 See [Configuration reference](../configuration.md#ts-to-rust-infer-inference-coverage) for the flags.
 
+## Loading a package with `import()`
+
+A program may load the package on demand (`const { default: Zip } = await import('jszip')`), also when its other modules only import its types (`import type JSZip from 'jszip'`). The import settles as Node.js settles it ([timing](resolution.md#dynamic-import)). In a program whose modules run in [`init()`](../language/module-data.md#module-code-that-runs-in-init), the package's own load code runs there too: it must only make values of the package's modules, which nothing outside can tell from running it later.
+
 ## Status: `jszip`
 
 `jszip` 3.10.2, with the pako, lie and setimmediate it requires, compiles from its published source for programs that read and write archives (`test/jszip.test.mjs`):
@@ -418,6 +422,7 @@ See [Configuration reference](../configuration.md#ts-to-rust-infer-inference-cov
 - `JSZip.loadAsync(bytes)`, `Object.keys(zip.files)`, `zip.file(name)` and `entry.async(type)` for `'string'`, `'uint8array'`, `'arraybuffer'` and `'base64'`, for stored and deflated entries.
 - `zip.forEach`, `zip.filter`, `zip.remove`, `zip.folder` and the type name `JSZip.JSZipObject`. A list `zip.filter` returns is read as an array; copy it (`[...list]`) to pass it to a function that takes one.
 - `zip.file(regexp)`, setting `entry.date` and `entry.options.compression`, and results read through an optional call (`zip.file(name)?.async('string')`).
+- `await import('jszip')` where the package is first needed.
 - `new JSZip()`, `zip.file(name, data, options)` with a string or a `Uint8Array`, and `zip.generateAsync({ type: 'uint8array' })`, stored or with `compression: 'DEFLATE'`; also `type: 'base64'` and text given with `base64: true`. The bytes are those Node.js gives for the same dates.
 
 Still refused: an `ArrayBuffer`, a `Promise` or a stream as the data of `zip.file`, `Blob` and stream output, members the declarations leave out reached through a cast (`entry as unknown as { _data?: ... }`, `internalStream`), and replacing a method of an entry.

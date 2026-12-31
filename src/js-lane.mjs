@@ -169,7 +169,7 @@ function typedPackage(pkg, names, argumentsAt, inputs, memberNames) {
     const used = types.consumerMethods.size
       ? new Set(inputs.flatMap(input => [...usedNames(input, types.consumerMethods)]))
       : memberNames;
-    return { model, types, files: emitPackage(model, types, names, { memberNames: used }) };
+    return { model, types, files: emitPackage(model, types, names, { memberNames: used, readNames: argumentsAt?.memberNames }) };
   };
   try {
     return typed(memberNames);

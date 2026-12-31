@@ -26,7 +26,7 @@ import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { createLoadEffects } from './load-effects.mjs';
-import { createLoadPlan, findLoadEffect, findLoadLeftover, literalInitializer, loadCode, LOAD, loadSetter, scriptEntry, splitLoad } from './load-init.mjs';
+import { closedImports, createLoadPlan, findLoadEffect, findLoadLeftover, literalInitializer, loadCode, LOAD, loadSetter, scriptEntry, splitLoad } from './load-init.mjs';
 import { findLoadWrites } from './load-writes.mjs';
 import { jsonHost } from './json-modules.mjs';
 import { createInstanceViews } from './instance-views.mjs';
@@ -1202,6 +1202,8 @@ function lowerToFixpoint(source, program, project, options) {
 }
 
 const MAX_SHARED_KINDS = 64;
+// What running the modules an import() loads gives at compile time, by program and module.
+const importLoads = new WeakMap();
 // What reaches each catch clause and rejection handler, by program (src/catch-reach.mjs).
 const catchReaches = new WeakMap();
 // The mark of thrown functions among the member names of thrown objects.
@@ -1654,7 +1656,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     logicalCondition: (op, read, node) => logicalCondition(op, read, node), constantOf: ir => constantOf(ir) });
   const selectedMembers = new Map();
   const { numbers: modules, namespaceImports, dependencies, dynamicImports, dynamicAliases, dynamicExportUses, storedImports, importGroups,
-    importGroupReads, staticModules, asyncStatements, valueImports, position, runOrder } = discoverModules(source,
+    importGroupReads, staticModules, asyncStatements, valueImports, position, runOrder, importedOrder } = discoverModules(source,
     program, project, allowPackages, fail, compilePackages, units, interop, isHostModule);
   // The load code run by `init()` (src/load-init.mjs), or undefined when it runs at compile time.
   let load;
@@ -1662,7 +1664,16 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const imports = module => module.statements.map(statement => (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
       && statement.moduleSpecifier && dependencies.get(statement.moduleSpecifier)).filter(Boolean);
     const commonjs = module => module.fileName.endsWith('.cts') || isCommonJsEntry(module, program.getCompilerOptions());
-    load = createLoadPlan({ modules, order: runOrder(), imports, waiting: asyncStatements, commonjs, fail });
+    const targets = importedOrder();
+    const imported = targets.length ? closedImports({ targets, staticModules, checker, canonical, fail,
+      evaluate(target, files) {
+        // (The program is lowered several times: what loading the module does stays the same.)
+        if (!importLoads.has(program)) importLoads.set(program, new Map());
+        const known = importLoads.get(program);
+        if (!known.has(target)) known.set(target, createModuleEvaluator(program, checker, target, files)(target, undefined));
+        return known.get(target);
+      } }) : [];
+    load = createLoadPlan({ modules, order: runOrder(), imported, imports, waiting: asyncStatements, commonjs, fail });
     if (!scriptEntry(source, checker)) {
       const left = findLoadLeftover({ modules, checker, canonical, effects: createLoadEffects({ checker, modules, canonical }) });
       if (left) {
@@ -8232,7 +8243,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   let loadsEarly = false;
   // (Load code runs in the order `init()` runs it, requires included.)
   const earlyUses = findEarlyUses({ modules: modules.keys(), checker,
-    position: load ? new Map(runOrder().map((module, index) => [module, index])) : position });
+    position: load ? new Map([...runOrder(), ...load.imported].map((module, index) => [module, index])) : position });
   if (load && earlyUses.size) {
     const [{ node }] = earlyUses.values();
     fail(node, 'code that runs while the modules load may use this binding before its declaration has run; declare it before that code');

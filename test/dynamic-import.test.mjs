@@ -999,3 +999,41 @@ test('import() of modules whose loading order is unknown fails at conversion', a
     'b.ts': '',
   }, /top-level code of a module that import\(\) loads is unsupported/u);
 });
+
+// In a program whose modules run in init(), a module only import() loads runs there too where
+// nothing can tell: its code only makes values of its own modules.
+test('modules only import() loads fill their data in init()', t => traces(t, LOG + `
+const started = Date.now();
+async function load(log: Log, label: string): Promise<void> {
+  const { Square, count, name } = await import('./square.js');
+  const square = new Square(3);
+  log.put(label + square.area() + name + square.rows[2]!.label + count());
+}
+export async function run(): Promise<string> {
+  const log = new Log();
+  const chain = ticks(log, 22);
+  await load(log, 'a');
+  await load(log, 'b');
+  await chain;
+  return log.text + (started > 0);
+}
+`, {
+  'shape.ts': 'export interface Row { label: string; used: number }\n'
+    + 'export class Shape { rows = TABLE; area(): number { return TABLE.length; } }\n'
+    + "const TABLE: Row[] = [];\nfor (let i = 0; i < 4; i++) TABLE.push({ label: 'r' + i, used: 0 });\n",
+  // (The class it extends is all it needs of the other module.)
+  'square.ts': "import { Shape } from './shape.js';\nexport const name = 'sq'.toUpperCase();\nlet made = 0;\n"
+    + 'export class Square extends Shape { constructor(readonly side: number) { super(); made++; this.rows[2]!.used++; } override area(): number { return this.side ** 2 + super.area(); } }\n'
+    + 'export function count(): number { return made * 10 + new Square(1).rows[2]!.used; }\n',
+}, ['run'], ['run: 1 2 3 4 5 6 7 8 9 10 11 12 13 a13SQr212 14 15 16 17 18 19 20 21 22 b13SQr234 true']));
+
+const LAZY = 'export const started = Date.now();\nexport async function f(): Promise<number> { return (await import(\'./lazy.js\')).N; }\n';
+test('code of a module only import() loads that something outside it can see fails at conversion', t => rejects(t, [
+  ['output', LAZY, /does something the outside can see/u, { 'lazy.ts': "console.log('loaded');\nexport const N = [1].length;" }],
+  ['the clock', LAZY, /does something the outside can see/u, { 'lazy.ts': 'export const N = Date.now() % 2;' }],
+  ['state of a loaded module', "import { log } from './log.js';\nexport function g(): number { return log.length; }\n" + LAZY,
+    /uses log of a module something else loads/u,
+    { 'log.ts': "export const log: string[] = [];", 'lazy.ts': "import { log } from './log.js';\nlog.push('x');\nexport const N = log.length;" }],
+  ['an error', LAZY, /could not be shown to run without an error \(no\)/u,
+    { 'lazy.ts': "function check(n: number): number { if (n > 1) throw new Error('no'); return n; }\nconst seen: number[] = [];\nseen.push(check(2));\nexport const N = seen.length;" }],
+]));

@@ -152,6 +152,9 @@ export function callerArguments(program, sources) {
   // The names the program uses other than to call them: a method among them may be called with
   // any arguments.
   calls.valueNames = new Set();
+  // Those among them that may name a member of a class of a package: not the program's own
+  // members, optional ones included.
+  calls.memberNames = new Set();
   // The calls whose declared result an argument selects (`load<K extends keyof Results>(kind: K):
   // Promise<Results[K]>`), with the type it has there. Inference joins what the calls return.
   calls.selected = [];
@@ -178,15 +181,22 @@ export function callerArguments(program, sources) {
   // The name of a member the program declares, or a read of a member that is not a package's. (An
   // object of the package given where such a member is required is checked against its own type
   // again; an optional member may be missing there without an error.)
-  function namesOwnMember(node) {
+  function namesOwnMember(node, optional = false) {
     const { parent } = node;
     if (ts.isLiteralTypeNode(parent)) return true;
     if ((ts.isPropertySignature(parent) || ts.isMethodSignature(parent) || ts.isPropertyDeclaration(parent) || ts.isMethodDeclaration(parent)
-        || ts.isPropertyAssignment(parent) || ts.isEnumMember(parent)) && parent.name === node) return !parent.questionToken;
+        || ts.isPropertyAssignment(parent) || ts.isShorthandPropertyAssignment(parent) || ts.isEnumMember(parent)) && parent.name === node) return optional || !parent.questionToken;
+    // `const { name } = row`: the member it reads.
+    if (ts.isBindingElement(parent) && (parent.propertyName ?? parent.name) === node && ts.isObjectBindingPattern(parent.parent) && !parent.dotDotDotToken) {
+      return ownMember(checker.getPropertyOfType(checker.getTypeAtLocation(parent.parent), node.text), optional);
+    }
     if (!ts.isPropertyAccessExpression(parent) || parent.name !== node) return false;
-    const declarations = checker.getSymbolAtLocation(node)?.declarations;
+    return ownMember(checker.getSymbolAtLocation(node), optional);
+  }
+  function ownMember(symbol, optional) {
+    const declarations = symbol?.declarations;
     return Boolean(declarations?.length) && declarations.every(decl => (!decl.getSourceFile().isDeclarationFile
-      || program.isSourceFileDefaultLibrary(decl.getSourceFile())) && !decl.questionToken);
+      || program.isSourceFileDefaultLibrary(decl.getSourceFile())) && (optional || !decl.questionToken));
   }
   const packageDeclares = decl => Boolean(decl?.getSourceFile().isDeclarationFile) && !program.isSourceFileDefaultLibrary(decl.getSourceFile());
   // (A method of JavaScript's own types, such as `Map` and `Array`, which no such object is.)
@@ -194,7 +204,10 @@ export function callerArguments(program, sources) {
     && !/^lib\.(?:dom|webworker)/u.test(decl.getSourceFile().fileName.split(/[\\/]/u).pop());
   function visit(node) {
     if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node
-        && ts.isCallExpression(node.parent.parent) && node.parent.parent.expression === node.parent) && !namesVariable(node) && !namesOwnMember(node)) calls.valueNames.add(node.text);
+        && ts.isCallExpression(node.parent.parent) && node.parent.parent.expression === node.parent) && !namesVariable(node)) {
+      if (!namesOwnMember(node)) calls.valueNames.add(node.text);
+      if (!namesOwnMember(node, true)) calls.memberNames.add(node.text);
+    }
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = checker.getResolvedSignature(node)?.declaration;
       // A method called through another type than the package's (lib.dom's `Element` for xmldom's,
@@ -1719,10 +1732,10 @@ export function inferTypes(model, { seeds, imported, recordClasses = new Map(), 
           || !selectsCount(fn.body) && !signatures.some(signature => objects(signature.getParameters().length))) return seedOverloads(signatures, fn, info);
       const copies = new Map();
       const supplied = new Set(signatures.flatMap(signature => sites(signature).map(site => site.count)));
-      // A number of arguments the program never passes, of a method it only calls: the overloads
+      // A number of arguments the program never passes, of a method it only calls (or never names): the overloads
       // for it may give unrelated results, and are no evidence.
       const called = onlyCalled(key);
-      const internal = count => supplied.size && !supplied.has(count) && !seeds.argumentsAt.valueNames.has(key);
+      const internal = count => !supplied.has(count) && !seeds.argumentsAt.valueNames.has(key);
       // (The primitive one the program does not call is there for the package's own calls.)
       const packageOnly = (signature, count) => supplied.has(count) && objects(count) && firstObject(signature) === null
         && !signatures.some(other => firstObject(other) === null && callsWith(other, count)) && !seeds.argumentsAt.valueNames.has(key);
