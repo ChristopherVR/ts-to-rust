@@ -740,7 +740,8 @@ impl<'m> Emitter<'m> {
             )
             .expect("writing to a String");
             if *borrowed {
-                let deref = if ty.is_class() { "" } else { "*" };
+                // An array is borrowed as a slice; an object, record, dictionary or Map is not.
+                let deref = if ty.element().is_some() { "*" } else { "" };
                 write!(reads, "let {emitted} = &{deref}{emitted}; ").expect("writing to a String");
             }
             if let Some(lines) = self.trace_value(

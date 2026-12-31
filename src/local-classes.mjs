@@ -965,9 +965,23 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       return false;
     }
 
+    // Why a value of `type` cannot be a field of a class outside the function.
+    function localTypeProblem(type, name) {
+      const scoped = scopedType(checker, type);
+      return scoped && `it uses ${name}, whose type names ${scoped}, known only in the function`;
+    }
+
     // Why the class cannot hold `symbol` (declared in an enclosing function) in its environment.
     function captureProblem(symbol, declaration, item) {
       const name = symbol.name;
+      if (ts.isFunctionDeclaration(declaration)) {
+        // A function declared in the function exists before the class does, and is the same function
+        // for the whole run.
+        if (declaration.typeParameters || declaration.asteriskToken) return `it uses the generic or generator function ${name}`;
+        if (symbol.declarations.length > 1) return `it uses the overloaded function ${name}`;
+        if (isAssigned(checker, symbol, scopeOf(declaration))) return `it uses ${name}, a function the program assigns`;
+        return localTypeProblem(checker.getTypeOfSymbolAtLocation(symbol, declaration), name);
+      }
       if (!(ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name)) && !(ts.isParameter(declaration) && ts.isIdentifier(declaration.name))) {
         return `it uses ${name} from the function, which is not a variable or parameter`;
       }
@@ -1032,7 +1046,12 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
         || ['Map', 'Set'].includes(t.getSymbol()?.name) && Boolean(t.getSymbol().declarations?.every(other => other.getSourceFile().isDeclarationFile));
       if (!rebound && parts.some(shared) && parts.every(t => plain(t) || shared(t))) return undefined;
       if (changed && !cellable) return `it uses ${name} from the function, which changes`;
-      if (!parts.every(plain)) return `it uses ${name} from the function, which holds neither a primitive nor an object of a class`;
+      // Any other value (an object, a collection, a function): the environment or the cell holds
+      // the same one, as the variable does, when its type can be written outside the function.
+      if (!parts.every(plain)) {
+        const problem = localTypeProblem(type, name);
+        if (problem) return problem;
+      }
       if (changed && !cells.has(symbol)) {
         const text = checker.typeToString(checker.getBaseTypeOfLiteralType(type), declaration, ts.TypeFormatFlags.NoTruncation);
         // (`__tsr_m...` names are the emitter's.)
@@ -1041,6 +1060,55 @@ export function lowerLocalClasses({ checker, files, fail, edits, fresh, mixinCla
       return undefined;
     }
   }
+}
+
+// Whether an expression in `scope` assigns the variable `symbol`.
+function isAssigned(checker, symbol, scope) {
+  let found = false;
+  (function visit(node) {
+    if (found) return;
+    if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === symbol && (written(node) || assignedByPattern(node))) found = true;
+    else ts.forEachChild(node, visit);
+  })(scope);
+  return found;
+}
+
+// The first type parameter, or type declared in a function, that the written form of `type` names.
+function scopedType(checker, type) {
+  const seen = new Set();
+  const scoped = declaration => declaration && !ts.isSourceFile(scopeOf(declaration));
+  const visit = type => {
+    if (!type || seen.has(type)) return undefined;
+    seen.add(type);
+    if (type.flags & ts.TypeFlags.TypeParameter) return type.symbol?.name ?? 'T';
+    if (type.aliasSymbol) {
+      if (type.aliasSymbol.declarations?.some(scoped)) return type.aliasSymbol.name;
+      return visitAll(type.aliasTypeArguments);
+    }
+    if (type.isUnionOrIntersection()) return visitAll(type.types);
+    if (!(type.flags & ts.TypeFlags.Object)) return undefined;
+    const named = type.symbol?.declarations?.some(declaration => ts.isInterfaceDeclaration(declaration)
+      || ts.isClassLike(declaration) || ts.isEnumDeclaration(declaration));
+    if (named || checker.isArrayType(type) || checker.isTupleType(type)) {
+      if (named && type.symbol.declarations.some(scoped)) return type.symbol.name;
+      return type.target ? visitAll(checker.getTypeArguments(type)) : undefined;
+    }
+    for (const signature of [...type.getCallSignatures(), ...type.getConstructSignatures()]) {
+      if (signature.typeParameters) continue;
+      const found = visitAll(signature.getParameters().map(parameter => checker.getTypeOfSymbol(parameter)))
+        ?? visit(signature.getReturnType());
+      if (found) return found;
+    }
+    return visitAll(type.getProperties().map(property => checker.getTypeOfSymbol(property)));
+  };
+  const visitAll = types => {
+    for (const part of types ?? []) {
+      const found = visit(part);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  return visit(type);
 }
 
 // Whether an identifier is assigned as part of a destructuring pattern or by for...in/of.

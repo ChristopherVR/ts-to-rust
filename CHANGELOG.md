@@ -1365,6 +1365,11 @@ Host APIs:
 - Fixed: file errors such as `ENOSPC`, `EROFS`, `EMFILE`, `ELOOP` and `ENXIO` stopped the program; they
   are errors it can catch, as in Node.js. On Linux and macOS `EPERM` was reported as `EACCES`, and a
   failed write or read as a failed `open`.
+- Classes declared in functions, and object literals with getters returned from functions, use any
+  object, collection or function of the function around them, also a variable it assigns again
+  (`let endpoint: Endpoint | null`) and its function declarations.
+- Fixed generated Rust that did not compile where a function value kept a record parameter holding
+  functions (`options.hook?.(state)` in a closure).
 
 ## 0.1.0
 
