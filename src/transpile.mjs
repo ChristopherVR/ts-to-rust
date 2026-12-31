@@ -13532,11 +13532,11 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     };
     const sparse = fields.some(optional);
     let type = paired ? arrayOf(tupleFromFields([{ name: '_0', type: 'symbol' }, { name: '_1', type: DYN }]))
-      : keysOnly ? arrayOf(symbols ? 'symbol' : 'text') : valueType(checker.getTypeAtLocation(node));
+      : keysOnly ? arrayOf(symbols ? 'symbol' : 'text') : unshared(valueType(checker.getTypeAtLocation(node)));
     // (`Object.values(slots) as Slot[]`, which TypeScript gives `any[]`; see `listedProperties` of
     // src/everyday-forms.mjs.)
     if (!elementOf(type) && ts.isAsExpression(node.parent)) {
-      const claimed = valueType(checker.getTypeAtLocation(node.parent));
+      const claimed = unshared(valueType(checker.getTypeAtLocation(node.parent)));
       const item = elementOf(claimed ?? '');
       const listed = method === 'values' ? item : tupleOf(item ?? '')?.[1]?.type;
       const exact = optionsAt(node).exactOptionalPropertyTypes;
