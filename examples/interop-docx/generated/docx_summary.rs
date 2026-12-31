@@ -40866,11 +40866,18 @@ pub mod __tsr_dyn {
         Host(Arc<dyn HostObject>),
     }
 
+    /// Reads an object again while it is alive, without keeping it alive.
+    pub type Watch = ::std::boxed::Box<dyn Fn() -> Option<Value> + Send + Sync>;
+
     /// What a dynamic value can do with an object of the program. Reading a property reads
     /// the object at that moment, as JavaScript does.
     pub trait HostObject: ::core::any::Any + Send + Sync {
         /// The object's address: its identity.
         fn address(&self) -> usize;
+        /// The object as a key of a weak collection.
+        fn watch(&self) -> Option<Watch> {
+            None
+        }
         /// The name of the object's constructor.
         fn constructor(&self) -> &'static str;
         /// The own enumerable string-keyed properties, in order.
@@ -41826,6 +41833,51 @@ pub mod __tsr_dyn {
                 Self::Object(object) => read(object).symbols.is_empty().then_some(0),
                 _ => Some(0),
             }
+        }
+
+        /// The identity of an object, for weak collections; `None` for a primitive.
+        pub fn object_identity(&self) -> Option<usize> {
+            use super::__tsr_error::Primitive;
+            match self {
+                Self::Array(array) => Some(Arc::as_ptr(array) as usize),
+                Self::Object(object) => Some(Arc::as_ptr(object) as usize),
+                Self::Host(object) => Some(object.address()),
+                Self::Function(row) => {
+                    let named = BUILTINS[*row as usize];
+                    let first = BUILTINS.iter().position(|other| other.2 == named.2 && other.3 == named.3);
+                    first.map(|at| ::core::ptr::from_ref(&BUILTINS[at]) as usize)
+                }
+                Self::Reason(reason) => match reason.reason() {
+                    Some(Primitive::Object(address) | Primitive::Function(address)) => Some(*address),
+                    Some(Primitive::Symbol(_)) => {
+                        panic!("a symbol held by a dynamic value as a weak key is unsupported")
+                    }
+                    Some(_) => None,
+                    None => Some(reason.error_identity()),
+                },
+                _ => None,
+            }
+        }
+
+        /// The object as a key of a weak collection, which does not keep it alive (an object
+        /// without a weak handle, such as a `Date`, lives as long as its entry).
+        pub fn watch(&self) -> Watch {
+            let watched = match self {
+                Self::Array(array) => {
+                    let array = Arc::downgrade(array);
+                    Some(::std::boxed::Box::new(move || array.upgrade().map(Self::Array)) as Watch)
+                }
+                Self::Object(object) => {
+                    let object = Arc::downgrade(object);
+                    Some(::std::boxed::Box::new(move || object.upgrade().map(Self::Object)) as Watch)
+                }
+                Self::Host(object) => object.watch(),
+                _ => None,
+            };
+            watched.unwrap_or_else(|| {
+                let held = self.clone();
+                ::std::boxed::Box::new(move || Some(held.clone()))
+            })
         }
 
         pub fn strict_equals(&self, other: &Self) -> bool {
@@ -43975,6 +44027,14 @@ pub mod __tsr_error {
         pub fn at(self, address: usize) -> Self {
             self.identity.4.store(address, ::core::sync::atomic::Ordering::Relaxed);
             self
+        }
+
+        /// The identity the copies of an error share, for weak collections.
+        pub fn error_identity(&self) -> usize {
+            match self.object_address() {
+                0 => ::std::sync::Arc::as_ptr(&self.identity) as usize,
+                address => address,
+            }
         }
 
         fn object_address(&self) -> usize {

@@ -204,6 +204,8 @@ const definedOf = type => type === 'optionalnumber' ? 'f64' : type === 'optional
 const isHoleSlot = type => Boolean(type?.startsWith('optional<') && definedOf(definedOf(type)));
 // `T | null | undefined`: an optional of an optional in Rust (None is undefined, Some(None) null).
 const nullishOf = type => /^nullish<(.*)>$/u.exec(type ?? '')?.[1];
+// Whether a field of the type without an initializer holds `undefined`.
+const startsEmpty = type => definedOf(type) !== undefined || nullishOf(type) !== undefined;
 // What the body of a function sees of a defaulted parameter passed as `type`: the value, or for a
 // parameter that may also be `null`, the value or `null`.
 const defaultedOf = type => nullishOf(type) !== undefined ? optionalOf(nullishOf(type)) : definedOf(type);
@@ -2546,7 +2548,9 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (index) shareSymbolCollection(indexValue, index.declaration ?? properties[0].declarations?.[0] ?? source);
     // A mapped type of function values (`Record<'a' | 'b', F>`) is a table of `fn` pointers (a
     // dictionary), not a record.
-    const tableOfFunctions = ts.getObjectFlags(type) & ts.ObjectFlags.Mapped;
+    // (`Pick<Scheduler, 'flush'>` of an interface is a record of its members, methods included.)
+    const tableOfFunctions = ts.getObjectFlags(type) & ts.ObjectFlags.Mapped
+      && !properties.every(property => property.declarations?.some(decl => ts.isMethodSignature(decl) || ts.isPropertySignature(decl)));
     const template = bytesTemplate(type);
     const known = recordList.length;
     for (const property of properties) {
@@ -3222,6 +3226,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
   const joinOrigins = (...origins) => ({ facts: [...new Set(origins.flatMap(origin => origin.facts))],
     edges: [...new Set(origins.flatMap(origin => origin.edges))] });
+  // Whether an empty `value`, of the expression `node`, is `null` rather than `undefined`.
+  function emptyIsNull(value, node) {
+    if (value.type === 'undefined') return Boolean(value.null);
+    const type = value.checked ?? (node && checker.getTypeAtLocation(node));
+    const parts = type?.isUnion?.() ? type.types : [];
+    return Boolean(definedOf(value.type)) && parts.some(part => part.flags & ts.TypeFlags.Null) && !parts.some(part => part.flags & ts.TypeFlags.Undefined);
+  }
   function decideSpreads() {
     for (let changed = true; changed;) {
       changed = false;
@@ -3239,9 +3250,12 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     for (const { key, node, fallback, read, input, field, target } of spreadSites) {
       const facts = presence.get(key)?.facts ?? new Set();
       if (!facts.has('undefined')) continue;
+      if (nullishOf(read.type) && !nullishOf(target)) {
+        fail(node, `this spread may copy an undefined ${field.name}, which its type there leaves out; leave the property out instead of setting it to undefined`);
+      }
       const copied = coerce(read, target, node);
       const result = facts.has('missing') ? { kind: 'conditional',
-        test: ownField(input.type, field, input.ir), yes: copied, no: fallback.right } : copied;
+        test: ownField(input.type, field, input.ir), yes: copied, no: fallback.right ?? fallback.yes } : copied;
       for (const name of Object.keys(fallback)) delete fallback[name];
       Object.assign(fallback, result);
     }
@@ -3443,6 +3457,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const instance = classInstance(type);
     if (instance) return classType(instance);
     if (type.isIntersection()) {
+      // `readonly T[] & any[]`: what `Array.isArray` narrows a read-only array to.
+      if (type.types.every(part => checker.isArrayType(part))) {
+        const known = type.types.filter(part => !(checker.getTypeArguments(part)[0].flags & F.Any));
+        if (known.length === 1) return valueType(known[0]);
+      }
       // `NonNullable<T[K]>` in generic code.
       const accessed = typeSubst.size && type.types.filter(part => part.flags & F.IndexedAccess);
       if (accessed?.length === 1 && type.types.every(part => part === accessed[0] || part.flags & F.Object
@@ -3479,6 +3498,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (checker.isTupleType(type)) {
       // `as const` arrays are readonly tuples; a homogeneous one is an array.
       const items = checker.getTypeArguments(type);
+      // Object literals of an `as const` array, read by index or in a callback, are of the union of
+      // their types: one record holds them all. (Asked for before the types are records of their own.)
+      if (type.target.readonly && new Set(items).size > 1 && items.every(item => item.flags & F.Object && item.symbol?.name.startsWith('__')
+          && !checker.isTupleType(item) && !checker.isArrayType(item) && !item.getCallSignatures().length && !item.getConstructSignatures().length
+          && !checker.getIndexInfosOfType(item).length && checker.getPropertiesOfType(item).length && !unionPart(item))) {
+        const held = ownedType(checker.getIndexTypeOfType(type, ts.IndexKind.Number));
+        if (recordOf(held)) return arrayOf(held);
+      }
       const elements = new Set(items.map(ownedType));
       // A literal Promise.reject has type Promise<never>. It can occupy any
       // settled result slot because it never supplies a fulfilled value.
@@ -3993,6 +4020,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   function classInstance(type) {
+    // `Pick<Scheduler, 'flush' | 'dirty'>` naming a method or accessor of a class of the program: an
+    // instance of it, seen as less. (Its fields alone are a record.)
+    if (type.flags & ts.TypeFlags.Object && ts.getObjectFlags(type) & ts.ObjectFlags.Mapped) {
+      const members = checker.getPropertiesOfType(type).map(property => property.declarations?.[0]);
+      const owner = members[0]?.parent;
+      if (!owner || !ts.isClassLike(owner) || owner.typeParameters || !members.every(member => member?.parent === owner)
+          || !members.some(member => ts.isMethodDeclaration(member) || ts.isAccessor(member))) return undefined;
+      const symbol = checker.getSymbolAtLocation(owner.name ?? owner) ?? owner.symbol;
+      return symbol && classInstance(checker.getDeclaredTypeOfSymbol(symbol));
+    }
     if (!(type.flags & ts.TypeFlags.Object) || !type.symbol || !(type.symbol.flags & ts.SymbolFlags.Class)
         || type.getConstructSignatures().length) return undefined;
     const info = classOfType(type);
@@ -4217,6 +4254,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     if (adopted) return adopted;
     const iterated = generators.fromArray(value, target, node);
     if (iterated) return iterated;
+    // An array, Map or Set given to an optional `Iterable` parameter.
+    if (yieldedOf(definedOf(target) ?? '') && value.type !== target && value.type !== 'undefined') {
+      const present = definedOf(value.type);
+      const name = present && '__tsr_chain' + chainCount++;
+      const made = generators.fromArray(!present ? value : { type: present,
+        ir: elementOf(present) ? { kind: 'arrayconcat', type: present, parts: [{ kind: 'variable', name }] } : { kind: 'variable', name } }, definedOf(target), node);
+      if (made) return present ? { kind: 'optionalchain', input: value.ir, name, then: made } : { kind: 'some', value: made };
+    }
     if (generatorParts(target)?.async && classOf(value.type) && node) {
       const asynchronous = generators.fromAsyncClass(value, target, node, classMember(node, 'next'));
       if (asynchronous) return asynchronous;
@@ -6007,6 +6052,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   }
 
   // Whether a checked type admits `undefined` or `null`.
+  // A default value that is `undefined` whatever the program does.
+  function absentDefault(initializer, locals) {
+    const node = stripAssertions(initializer);
+    const chain = ts.isPropertyAccessExpression(node) && absentGlobalChain(node);
+    return chain || ts.isIdentifier(node) && node.text === 'undefined' ? expression(initializer, locals) : undefined;
+  }
+
   function mayBeEmpty(type) {
     const empty = ts.TypeFlags.Undefined | ts.TypeFlags.Null;
     return Boolean(type.flags & empty) || (type.isUnion() && type.types.some(part => part.flags & empty));
@@ -9873,7 +9925,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const contextual = valueContext(node);
       // A literal is a new array; where a shared handle is expected, `coerce` makes one for it.
       let type = contextual && unshared(valueType(contextual));
-      if (definedOf(type)) type = definedOf(type);
+      type = definedOf(type) ?? nullishOf(type) ?? type;
       // An array where an iterable is expected: its elements are the iterated values.
       if (yieldedOf(type)) type = arrayOf(yieldedOf(type));
       // An array literal where a union with an array member is expected is that member.
@@ -9888,6 +9940,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return { type, ir: { kind: 'recordliteral', type, fields: values } };
       }
       if (!elementOf(type)) type = unshared(valueType(checker.getTypeAtLocation(node)));
+      // `...(test ? [x] : [])`: TypeScript types the empty arm `never[]`; it takes the conditional's type.
+      if (!elementOf(type) && !node.elements.length && conditionalTypes.has(node)) {
+        const outer = unshared(conditionalTypes.get(node));
+        if (elementOf(outer) && !tupleOf(outer)) type = outer;
+      }
       if (!elementOf(type) && node.elements.length > 0 && !node.elements.some(ts.isOmittedExpression)) {
         // E.g. `[...Object.values(record), x]` where TS types `Object.values(iface)` as `any[]`,
         // but lowering each element yields a uniform concrete element type.
@@ -10268,7 +10325,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       // Where a field's value comes from, for the presence facts above: a written value that may
       // be `undefined` is an explicit `undefined`; a copied field is whatever its source is.
-      const written = value => ({ facts: mayBeUndefined(value.type) ? ['undefined'] : [], edges: [] });
+      // (`null` is no `undefined`, nor is the empty value of a type that has only `null`; see `toNullish`.)
+      const written = (value, node) => ({ facts: mayBeUndefined(value.type) && !emptyIsNull(value, node) ? ['undefined'] : [], edges: [] });
       const MISSING = { facts: ['missing'], edges: [] };
       const seen = new Set();
       // A table is one Rust field, while its JS keys and values can be
@@ -10334,7 +10392,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
                 if (found) {
                   flags.push(() => TRUE);
                   const { value } = plainValue(found);
-                  origins.push(written(value));
+                  origins.push(written(value, ts.isPropertyAssignment(found) ? found.initializer : undefined));
                   return coerce(value, field.type, found);
                 }
                 const previous = current.get(name);
@@ -10466,16 +10524,21 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             const checked = recordProperty(sourceType, sourceField.name);
             const optional = sourceField.hidden || !checked || Boolean(checked.flags & ts.SymbolFlags.Optional);
             const own = () => optional ? ownField(input.type, sourceField, input.ir) : TRUE;
+            // An absent field leaves the earlier value: a missing `T | null | undefined` one, not one holding `null`.
+            const mayLack = optional && Boolean(definedOf(sourceField.type) || nullishOf(sourceField.type));
+            const kept = before => nullishOf(sourceField.type) && nullishOf(field.type)
+              ? { kind: 'conditional', test: { kind: 'isundefined', value: read.ir, negate: false }, yes: before, no: coerce(read, field.type, spread) }
+              : { kind: 'bytefallback', left: read.ir, right: before };
             if (there) {
               // The field of the source where there is one, and otherwise what came before it.
               const before = previous?.ir ?? (definedOf(field.type) || nullishOf(field.type) ? { kind: 'undefined', type: field.type } : undefined);
               if (!before) fail(spread, `the spread object may be undefined, and nothing before it gives ${field.name}`);
-              const listed = definedOf(sourceField.type) ?? sourceField.type;
+              const listed = definedOf(sourceField.type) ?? nullishOf(sourceField.type) ?? sourceField.type;
               if (previous && isCollection(listed)) failShared(spread, shareableKind(listed), 'spreading an optional object over another value of a collection shares it');
               let yes;
-              if (!definedOf(sourceField.type) || !previous || !optional) yes = coerce(read, field.type, spread);
+              if (!mayLack || !previous) yes = coerce(read, field.type, spread);
               else {
-                yes = { kind: 'bytefallback', left: read.ir, right: before };
+                yes = kept(before);
                 spreadSites.push({ key, node: spread, fallback: yes, read, input, field: sourceField, target: field.type });
               }
               current.set(field.name, { ir: { kind: 'conditional', test: there, yes, no: before }, pure: previous?.pure ?? true,
@@ -10488,13 +10551,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
                 } });
               continue;
             }
-            if (definedOf(sourceField.type) && previous && optional) {
+            if (mayLack && previous) {
               // (The object made holds the one collection or the other: shared handles.)
-              const listed = definedOf(sourceField.type);
+              const listed = definedOf(sourceField.type) ?? nullishOf(sourceField.type);
               if (isCollection(listed)) failShared(spread, shareableKind(listed), 'spreading an optional array, dictionary, Map or Set over another shares it');
               // An absent optional source field leaves the earlier value in place (decided with
               // the program's presence facts once lowering ends; see `decideSpreads`).
-              const fallback = { kind: 'bytefallback', left: read.ir, right: previous.ir };
+              const fallback = kept(previous.ir);
               spreadSites.push({ key, node: spread, fallback, read, input, field: sourceField, target: field.type });
               current.set(field.name, { ir: fallback, pure: previous.pure, origin: joinOrigins(previous.origin ?? MISSING, copied),
                 own: () => previous.own ? { kind: 'binary', op: '||', left: previous.own(), right: own() } : TRUE });
@@ -10511,7 +10574,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (!field) fail(property, 'property is not part of the record type');
         const { value, pure } = plainValue(property);
         const ir = coerce(value, field.type, property);
-        assign(name, { ir: table ? capture(ir) : ir, pure, origin: written(value) }, property);
+        assign(name, { ir: table ? capture(ir) : ir, pure,
+          origin: written(value, ts.isPropertyAssignment(property) ? property.initializer : undefined) }, property);
       }
       if (table) {
         const ir = { kind: 'objnew', class: table.name, fields: [{ kind: 'mapliteral', type: table.type, entries }] };
@@ -10593,9 +10657,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       }
       // A narrowed optional field (records never change, so the narrowing holds).
       const narrowed = definedOf(field.type) && ownedType(checker.getTypeAtLocation(node));
+      if (arrayNarrowed(definedOf(field.type), node)) return { type: definedOf(field.type), ir: { kind: 'unwrap', value: read } };
       if (narrowed && narrowed === definedOf(field.type) && narrowed !== DYN) return { type: narrowed, ir: { kind: 'unwrap', value: read } };
+      if (nullishOf(field.type)) return narrowNullish({ type: field.type, ir: read }, node);
       // A union field read where TypeScript narrowed it (`r.m ? r.m.length : 0`).
-      if (unionAt(field.type) && !nullishOf(field.type) && isPure(node)) return narrowUnion({ type: field.type, ir: read }, node);
+      if (unionAt(field.type) && isPure(node)) return narrowUnion({ type: field.type, ir: read }, node);
       return { type: field.type, ir: read };
     }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'size' && !q(node)
@@ -11678,6 +11744,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // the outer one's.
       for (const arm of [node.whenTrue, node.whenFalse]) {
         const inner = stripParens(arm);
+        if (ts.isArrayLiteralExpression(inner) && !inner.elements.length) {
+          const outer = conditionalTypes.get(node) ?? valueType(checker.getTypeAtLocation(node));
+          if (outer) conditionalTypes.set(inner, outer);
+        }
         if (!ts.isConditionalExpression(inner) || !emptyType(checker.getTypeAtLocation(inner))) continue;
         const outer = conditionalTypes.get(node) ?? valueType(checker.getTypeAtLocation(node));
         if (outer) conditionalTypes.set(inner, outer);
@@ -15810,6 +15880,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         && dynamic.viewable(elementOf(callType)) && !promises.isAsync(mapper) && dynamic.isDynamicNode(mapper.body)) callType = arrayOf(DYN);
     // (`T[]` of dynamic elements is typed as one dynamic value; the new array is one of them.)
     if (op === 'map' && callType === DYN) callType = arrayOf(DYN);
+    // `const forms: (Form | undefined)[] = chars.map(() => undefined)`: an array of what is declared.
+    if (op === 'map' && ['unit', 'nullunit'].includes(elementOf(callType ?? ''))) {
+      const wanted = checker.getContextualType(node);
+      const declared = wanted && unshared(valueType(checker.getNonNullableType(wanted)));
+      const item = elementOf(declared ?? '');
+      if (item && !tupleOf(declared) && (definedOf(item) || nullishOf(item))) callType = declared;
+    }
     if (element === DYN && (op === 'map' ? !elementOf(callType) : !callType)) callType = { map: arrayOf(DYN), reduce: DYN, reduceright: DYN }[op];
     // (TypeScript types the results over an `any` receiver `any` too.)
     if (element === DYN) callType ??= { some: 'bool', every: 'bool', findindex: 'f64', findlastindex: 'f64' }[op];
@@ -16232,7 +16309,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         callback[role] = name;
         return;
       }
-      if (declared !== type && !borrows && !holey && !sameHandle(declared, type)) fail(param, `a callback parameter of type ${declared ?? typeName(paramType)} where ${type} is passed is unsupported`);
+      // (`Array.isArray` narrows `readonly T[]` to `readonly T[] & any[]`, whose methods type an
+      // element `any`: it is the element all the same.)
+      const narrowed = !param.type && paramType.flags & ts.TypeFlags.Any && type !== DYN;
+      if (declared !== type && !borrows && !holey && !narrowed && !sameHandle(declared, type)) fail(param, `a callback parameter of type ${declared ?? typeName(paramType)} where ${type} is passed is unsupported`);
       const binding = bindLocal(param.name, role === 'accumulator' ? { type, mutable: true }
         : { type, mutable: false, parameter: true, loopBorrow: role === 'other' && isCollection(type), ...(holey ? { holes: ownerHoles } : {}) }, scope);
       if (owner !== 'array' && owner !== 'sort' && owner !== 'URLSearchParams' && owner !== 'Headers' && role !== 'accumulator') loopBorrowed.add(checker.getSymbolAtLocation(param.name));
@@ -24191,7 +24271,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         return;
       }
       const target = ts.isIdentifier(item.name) ? item.name : undefined;
-      const declared = target ? valueType(checker.getTypeAtLocation(target)) : element;
+      let declared = target ? valueType(checker.getTypeAtLocation(target)) : element;
+      // (An object of an `as const` array is of the record of all its objects.)
+      if (target && declared !== element && recordOf(declared) && unionMembersOf.has(recordOf(element))
+          && unionMembersOf.get(recordOf(element)).some(member => checker.isTypeAssignableTo(checker.getTypeAtLocation(target), member))) declared = element;
       if (!declared) fail(item, 'unsupported destructured binding type');
       if (declared === element) {
         // Only a required tuple element is always there (with noUncheckedIndexedAccess on, the
@@ -25234,8 +25317,11 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const owned = funcOf(definedOf(callee.type) ?? '');
       const signature = owned ?? fnOf(definedOf(callee.type) ?? '');
       if (!signature) fail(update.expression, 'expected an optional function value');
-      if (update.arguments.length !== signature.params.length) fail(update, 'a function value must be called with exactly its declared parameters');
-      const args = update.arguments.map((arg, index) => coerce(expression(arg, locals), signature.params[index], arg));
+      const omitted = signature.params.slice(update.arguments.length);
+      if (update.arguments.length > signature.params.length || omitted.some(param => !definedOf(param) && param !== 'unit')) {
+        fail(update, 'a function value must be called with exactly its declared parameters');
+      }
+      const args = [...update.arguments.map((arg, index) => coerce(expression(arg, locals), signature.params[index], arg)), ...omitted.map(omittedArgument)];
       return [{ kind: 'if', test: { kind: 'isundefined', value: callee.ir, negate: true },
         yes: [{ kind: 'expr', value: { kind: owned ? 'callfunc' : 'invoke', callee: { kind: 'unwrap', value: callee.ir }, args } }] }];
     }
@@ -28601,7 +28687,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
             .find(candidate => candidate.flags & ts.SymbolFlags.Property)
           : checker.getSymbolAtLocation(field.decl.name);
         let type = symbol && ownedType(checker.getTypeOfSymbol(symbol));
-        if (type && field.decl.questionToken && !definedOf(type)) type = optionalOf(type);
+        if (type && field.decl.questionToken && !definedOf(type) && !nullishOf(type)) type = optionalOf(type);
         type = type && toFunc(type);
         if (type && !hasFn(type) && type !== field.type) field.type = type;
       }
@@ -30915,7 +31001,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         // property, and nothing reads or writes it.
         if (key && !previous && ts.isPropertyDeclaration(member) && !readsMember(member)) continue;
         let type = previous?.kind === 'field' && ownedType(checker.getTypeOfSymbol(checker.getSymbolAtLocation(member.name)));
-        if (type && member.questionToken && !definedOf(type)) type = optionalOf(type);
+        if (type && member.questionToken && !definedOf(type) && !nullishOf(type)) type = optionalOf(type);
         if (!type || toFunc(type) !== previous.type && !holds(previous.type, toFunc(type))) {
           fail(modifier, '`declare` fields are unsupported, other than one restating the type of an inherited field (a `declare` field defines no property)');
         }
@@ -31019,7 +31105,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
           }
         }
         type ??= ownedType(declared);
-        if (type && member.questionToken && !definedOf(type)) type = optionalOf(type);
+        if (type && member.questionToken && !definedOf(type) && !nullishOf(type)) type = optionalOf(type);
         if (!type) fail(member, 'unsupported field type: ' + unsupportedType(declared));
         type = toFunc(type);
         if (!type || hasFn(type)) fail(member, 'a function-valued field needs an owned signature');
@@ -31123,7 +31209,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const symbols = checker.getSymbolsOfParameterPropertyDeclaration(param, key);
       const property = symbols.find(symbol => symbol.flags & ts.SymbolFlags.Property) ?? symbols[1];
       let type = property && ownedType(checker.getTypeOfSymbol(property));
-      if (type && param.questionToken && !definedOf(type)) type = optionalOf(type);
+      if (type && param.questionToken && !definedOf(type) && !nullishOf(type)) type = optionalOf(type);
       if (!type) fail(param, 'unsupported field type: ' + unsupportedType(checker.getTypeAtLocation(param)));
       type = toFunc(type);
       if (!type || hasFn(type)) fail(param, 'a function-valued field needs an owned signature');
@@ -31513,6 +31599,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     return ctorState.fieldLocals.get(member);
   }
 
+  // Whether `node`, an optional value of the array type `defined`, was tested with `Array.isArray`,
+  // which narrows `readonly T[] | undefined` to `any[]`.
+  function arrayNarrowed(defined, node) {
+    if (!elementOf(sharedCollectionOf(defined)?.sharedCollection ?? defined)) return false;
+    const type = checker.getTypeAtLocation(node);
+    return checker.isArrayType(type) && Boolean(checker.getTypeArguments(type)[0]?.flags & ts.TypeFlags.Any);
+  }
   function narrowRead(value, node) {
     if ((definedOf(value.type) || nullishOf(value.type)) && narrowedByUncheckedRead(node)) return value;
     if (nullishOf(value.type)) return narrowNullish(value, node);
@@ -31527,6 +31620,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     }
     // An owned function value narrows to itself: TypeScript's type of it is a plain function type.
     const narrowed = defined && ownedType(checker.getTypeAtLocation(node));
+    if (arrayNarrowed(defined, node)) return { type: defined, ir: presentEntry(value.ir, node) };
     if (defined && (narrowed === defined || funcOf(defined) && narrowed && toFunc(narrowed) === defined)) {
       return { type: defined, ir: presentEntry(value.ir, node) };
     }
@@ -33830,7 +33924,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       const name = '__tsr_field_' + field.ir.replace(/_/gu, 'u_');
       fieldLocals.set(field, name);
       locals.set(Symbol(name), { name, type: field.type, mutable: true });
-      body.push(definedOf(field.type)
+      body.push(startsEmpty(field.type)
         ? { kind: 'let', name, type: field.type, mutable: true, value: { kind: 'undefined', type: field.type } }
         : { kind: 'declare', name, type: field.type });
     }
@@ -34046,7 +34140,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       // A base constructor made the object: its placeholders for this class's fields are
       // replaced before anything can read them.
       if (ctorState.early) {
-        const pending = cls.fields.filter(field => !definedOf(field.type) && !ctorState.assigned.has(field));
+        const pending = cls.fields.filter(field => !startsEmpty(field.type) && !ctorState.assigned.has(field));
         if (pending.length) provePending(statements.slice(superIndex + 1), pending, ctor);
       }
       constructorStatements(statements.slice(superIndex + 1), scope, body, leaf, cls);
@@ -34111,7 +34205,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         } else if (field.initial) assign(field, field.initial);
         // JavaScript defines a field without an initializer as `undefined`, over what a
         // method called from a base constructor wrote.
-        else if (!field.initializer && ctorState.early && definedOf(field.type) && !field.paramProperty
+        else if (!field.initializer && ctorState.early && startsEmpty(field.type) && !field.paramProperty
             && !field.decl.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword)) {
           assign(field, { kind: 'undefined', type: field.type });
         }
@@ -34322,7 +34416,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function allocate(body, node, atEnd = false, rest = [], later = new Set()) {
     const pending = [];
     for (const field of ctorState.fields) {
-      if (definedOf(field.type) || ctorState.assigned.has(field)) continue;
+      if (startsEmpty(field.type) || ctorState.assigned.has(field)) continue;
       if (field.definite) fail(field.decl, `field ${field.key} (declared with !) must be assigned by a top-level constructor statement`);
       if (!atEnd) pending.push(field);
     }
@@ -34442,7 +34536,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         : `${field.class.tsName}.${field.key}`))) {
       // What loading left in a field it may change.
     } else if (!initializer) {
-      if (!definedOf(field.type)) fail(field.decl, 'a static field needs an initializer');
+      if (!startsEmpty(field.type)) fail(field.decl, 'a static field needs an initializer');
       value = { kind: 'undefined', type: field.type };
     } else if ((value = loadedStatic(field))) {
       // What the field holds once the modules have loaded.
@@ -34934,7 +35028,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         unpacked.push({ pattern: param.name, entry: { type, ir: { kind: 'variable', name } } });
         return value ? { name, type, default: value } : { name, type };
       }
-      if (fn.defaults[index]) {
+      // (A default of `undefined`, as that of a property of `globalThis` the target does not have, is none.)
+      const absent = fn.defaults[index] && definedOf(fn.params[index]) && mayBeEmpty(checker.getTypeAtLocation(param.name))
+        && (value => value?.type === 'undefined' && !value.null && !value.ir)(absentDefault(param.initializer, locals));
+      if (fn.defaults[index] && !absent) {
         const type = defaultedOf(fn.params[index]);
         if (!hasFn(type) && mayBeEmpty(checker.getTypeAtLocation(param.name)) && definedOf(fn.params[index]) === type) {
           const given = expression(param.initializer, locals);

@@ -1,5 +1,5 @@
 // `||`, `&&` and `??` whose operands have different kinds (`count || 'none'`, `name || 0`,
-// `ok && total`, `n ?? 'unset'`). TypeScript types the result as a union of the operands, which
+// `ok && total`, `n ?? 'unset'`), and `&&` of values of one primitive type that may be missing. TypeScript types the result as a union of the operands, which
 // compiled code holds as a union value: the left operand is evaluated once, its truthiness (or
 // emptiness, for `??`) chooses the operand, and only the chosen one is converted to the union.
 import ts from 'typescript';
@@ -14,10 +14,23 @@ export function createMixedLogical({ valueType, checker, definedOf, nullishOf, u
     return type && unionAt(type) && !nullishOf(type) ? type : undefined;
   }
 
+  // `key && names[key]`: two values of one primitive type, either of which may be missing. The
+  // result is one that may be missing too (also where only the compiled read of the right side says
+  // so: noUncheckedIndexedAccess is off).
+  function samePrimitive(node, left, right) {
+    const base = type => nullishOf(type) ?? definedOf(type) ?? type;
+    const inner = base(left.type);
+    if (!['f64', 'text', 'bool'].includes(inner) || right.type !== 'undefined' && base(right.type) !== inner) return undefined;
+    const type = valueType(checker.getTypeAtLocation(node));
+    if (type === inner && right.type !== 'undefined') return right.type;
+    return type && base(type) === inner ? type : undefined;
+  }
+
   function lower(node, left, right, locals) {
     const operator = node.operatorToken.kind;
-    const type = resultUnion(node);
-    if (!type || nullishOf(left.type)) return undefined;
+    const same = operator === K.AmpersandAmpersandToken ? samePrimitive(node, left, right) : undefined;
+    const type = same ?? resultUnion(node);
+    if (!type || !same && nullishOf(left.type)) return undefined;
     // A name is read again for the chosen branch; any other operand is evaluated into a local.
     const bare = stripParens(node.left);
     const named = ts.isIdentifier(bare);
