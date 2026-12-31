@@ -1026,6 +1026,14 @@ export async function run(): Promise<string> {
     + 'export function count(): number { return made * 10 + new Square(1).rows[2]!.used; }\n',
 }, ['run'], ['run: 1 2 3 4 5 6 7 8 9 10 11 12 13 a13SQr212 14 15 16 17 18 19 20 21 22 b13SQr234 true']));
 
+// The same where no other code runs while the program loads.
+test('a module only import() loads whose code only fills its own data loads as in Node.js', t => traces(t, `
+export async function run(): Promise<string> {
+  const { A } = await import('./a.js');
+  return A.join('') + A.length;
+}
+`, { 'a.ts': 'export const A: number[] = [];\nfor (let i = 0; i < 3; i++) A.push(i);\n' }, ['run'], ['run: 0123']));
+
 const LAZY = 'export const started = Date.now();\nexport async function f(): Promise<number> { return (await import(\'./lazy.js\')).N; }\n';
 test('code of a module only import() loads that something outside it can see fails at conversion', t => rejects(t, [
   ['output', LAZY, /does something the outside can see/u, { 'lazy.ts': "console.log('loaded');\nexport const N = [1].length;" }],
