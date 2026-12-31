@@ -377,6 +377,17 @@ impl Emitter<'_> {
                     format!("{ASYNC}::Promise::<{ty}>::direct({value})"),
                 )
             }
+            Expr::PromiseDirect { value, take } => {
+                let Some(inner) = self.expression_type(value, scope)?.promised() else {
+                    return invalid("expected a promise for what a function returned");
+                };
+                let (receiver, _) = self.receiver(value, scope)?;
+                if *take {
+                    (inner, format!("{receiver}.returned_value()"))
+                } else {
+                    (Scalar::Bool, format!("{receiver}.is_direct()"))
+                }
+            }
             Expr::DynamicImport {
                 module,
                 loaded,

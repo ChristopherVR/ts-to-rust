@@ -41,6 +41,30 @@ struct Parts {
     shown: Option<String>,
 }
 
+/// The classes holding a timer handle that the program keeps as a value of no known type
+/// (`src/timer-objects.mjs`).
+const OPAQUE_CLASSES: [&str; 2] = ["__TsrTimeout", "__TsrImmediate"];
+const OPAQUE_USE: &str = "::core::panic!(\"a timer object held by a value of no known type can only be kept, compared and cleared\")";
+
+impl Parts {
+    /// An object standing for one of Node.js's own, which is only kept, compared and handed back:
+    /// showing anything else of it stops the program.
+    fn opaque_object(&mut self) {
+        self.constructor = "\"Timeout\"".to_owned();
+        for part in [
+            &mut self.keys,
+            &mut self.property,
+            &mut self.inherits,
+            &mut self.json,
+            &mut self.text,
+        ] {
+            *part = OPAQUE_USE.to_owned();
+        }
+        self.to_json = None;
+        self.number = Some(OPAQUE_USE.to_owned());
+    }
+}
+
 impl Emitter<'_> {
     pub(super) fn host_objects(&self, hosts: &[Host]) -> Result<()> {
         let mut seen = std::collections::BTreeSet::new();
@@ -83,6 +107,13 @@ impl Emitter<'_> {
         }
         if let Some(shape) = &host.inspect {
             parts.shown = Some(self.inspect_build(shape, ty, "self", 0)?);
+        }
+        let opaque = host
+            .classes
+            .iter()
+            .any(|class| OPAQUE_CLASSES.contains(&class.label.as_str()));
+        if opaque {
+            parts.opaque_object();
         }
         let address = if ty == Scalar::date() || matches!(host.kind, HostKind::Function) {
             "self.identity()"
@@ -132,7 +163,11 @@ impl Emitter<'_> {
         if let Some(body) = number {
             methods.push_str(&format!("    fn number(&self) -> f64 {{ {body} }}\n"));
         }
-        if let Some(body) = shown {
+        if opaque {
+            methods.push_str(&format!(
+                "    fn shown(&self, _path: &mut ::std::vec::Vec<usize>) -> ::core::option::Option<::std::boxed::Box<dyn ::core::any::Any>> {{ {OPAQUE_USE} }}\n"
+            ));
+        } else if let Some(body) = shown {
             methods.push_str(&format!(
                 "    fn shown(&self, __tsr_path: &mut ::std::vec::Vec<usize>) -> ::core::option::Option<::std::boxed::Box<dyn ::core::any::Any>> {{ let __tsr_shown = {body}; ::core::option::Option::Some(::std::boxed::Box::new(__tsr_shown)) }}\n"
             ));

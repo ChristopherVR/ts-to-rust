@@ -76,9 +76,27 @@ export function refusePrintedTimers({ modules, checker, timerHandle, fail }) {
         + 'which compiled code holds as a number');
     }
   };
+  // Variables and fields of no known type given a timer object where it is made (src/timer-objects.mjs).
+  // (Any other value holding one stops the program where it is printed.)
+  const given = new Set();
+  const note = (target, value) => {
+    while (value && (ts.isParenthesizedExpression(value) || ts.isAsExpression(value))) value = value.expression;
+    if (value && ts.isNewExpression(value) && ts.isIdentifier(value.expression) && /^__Tsr(?:Timeout|Immediate)$/u.test(value.expression.text)) {
+      given.add(checker.getSymbolAtLocation(ts.isPropertyAccessExpression(target) ? target.name : target));
+    }
+  };
+  const collect = node => {
+    if (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isPropertyAssignment(node)) note(node.name, node.initializer);
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken) note(node.left, node.right);
+    ts.forEachChild(node, collect);
+  };
+  modules = [...modules].filter(module => !module.isDeclarationFile);
+  if (modules.some(module => /[\\/]__tsr_timers\.ts$/u.test(module.fileName))) modules.forEach(collect);
+  const named = node => (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node))
+    && given.has(checker.getSymbolAtLocation(ts.isPropertyAccessExpression(node) ? node.name : node));
   const check = node => {
     const value = ts.isSpreadElement(node) ? node.expression : node;
-    if (timerHandle(value) || holdsTimer(checker.getTypeAtLocation(value))) {
+    if (timerHandle(value) || named(value) || holdsTimer(checker.getTypeAtLocation(value))) {
       fail(value, 'printing or converting a timer handle is unsupported: Node.js shows the Timeout object (or its own id), '
         + 'which compiled code holds as a number');
     }
@@ -102,5 +120,5 @@ export function refusePrintedTimers({ modules, checker, timerHandle, fail }) {
     }
     ts.forEachChild(node, visit);
   };
-  for (const module of modules) if (!module.isDeclarationFile) visit(module);
+  modules.forEach(visit);
 }

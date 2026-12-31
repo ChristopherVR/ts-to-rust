@@ -9,6 +9,7 @@ import { afterImports } from './rewrite-imports.mjs';
 import { applyEdits } from './source-edits.mjs';
 
 const NAME = '__tsr_node_streams';
+const ADDED = /^__tsr_\w+\.ts$/u;
 
 // What the modules need of the runtime, merged.
 export function mergedFamilies(all) {
@@ -85,18 +86,26 @@ export function shareRuntime({ entry, users, runtime, edits }) {
   }
 }
 
-// Has a rebuilt program resolve imports of the module added above, which no file system has:
-// the hosts under `rewritten` resolve modules against the files that exist.
-export function serveAddedModules(rewritten, host, texts) {
-  const path = [...texts.keys()].find(file => basename(file) === `${NAME}.ts`);
-  if (!path) return;
+// A file the program did not have, to add to the edits of a rewrite: named `__tsr_...`, it has no
+// text of the program's.
+export const addedModule = path => parse(path.replaceAll('\\', '/'), '');
+
+// Has a rebuilt program resolve imports of the modules rewrites added (`__tsr_...`), which no file
+// system has: the hosts under `rewritten` resolve modules against the files that exist.
+export function serveAddedModules(rewritten, host, texts, program) {
+  const added = new Map();
+  for (const path of [...program?.getSourceFiles().map(file => file.fileName) ?? [], ...texts.keys()]) {
+    if (ADDED.test(basename(path))) added.set(basename(path, '.ts'), path.replaceAll('\\', '/'));
+  }
+  if (!added.size) return;
   const inner = host.resolveModuleNameLiterals?.bind(host) ?? ((literals, containingFile, redirected, options) =>
     literals.map(literal => ts.resolveModuleName(literal.text, containingFile, options, host, undefined, redirected)));
-  rewritten.fileExists = fileName => texts.has(resolve(fileName)) || host.fileExists(fileName);
+  const exists = rewritten.fileExists;
+  rewritten.fileExists = fileName => texts.has(resolve(fileName)) || (program ? exists(fileName) : host.fileExists(fileName));
   rewritten.resolveModuleNameLiterals = (literals, containingFile, ...rest) => {
     const found = inner(literals, containingFile, ...rest);
-    return literals.map((literal, index) => basename(literal.text) === NAME
-      ? { resolvedModule: { resolvedFileName: path.replaceAll('\\', '/'), extension: ts.Extension.Ts, isExternalLibraryImport: false } }
+    return literals.map((literal, index) => added.has(basename(literal.text))
+      ? { resolvedModule: { resolvedFileName: added.get(basename(literal.text)), extension: ts.Extension.Ts, isExternalLibraryImport: false } }
       : found[index]);
   };
 }

@@ -9,6 +9,7 @@
 import ts from 'typescript';
 import { DYN } from './dynamic.mjs';
 import { createAnyCallbacks } from './any-callbacks.mjs';
+import { DIRECT_VALUE, IS_DIRECT } from './direct-results.mjs';
 
 const K = ts.SyntaxKind;
 const promisedOf = type => /^promise<(.*)>$/u.exec(type ?? '')?.[1];
@@ -230,7 +231,9 @@ export function createPromiseLowering(ctx) {
     if (argument && isThenable(argument) && !optionalThen(argument)) argument = checker.getAwaitedType(argument);
     if (!argument) return '';
     // A promise that never fulfills (`Promise<never>`, from `Promise.reject`) holds no value.
-    if (argument.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Never)) return 'promise<void>';
+    // (`void | undefined`, from `task().catch(error => onError?.(error))`, is no value either.)
+    if ((argument.isUnion() ? argument.types : [argument]).every(part =>
+      part.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Never))) return 'promise<void>';
     if (argument.flags & ts.TypeFlags.Any) return 'promise<dyn>';
     // A promise keeps its fulfillment after the resolving call has returned.
     // (A function is held as an owned function value.)
@@ -589,12 +592,34 @@ export function createPromiseLowering(ctx) {
           // (The streams runtime's chunk parameters hold chunks it owns; see `streamsRuntimeCall`.)
           if (local.parameter && ctx.isComposite(local.type) && !ctx.sharedRecord(local.type) && !isAsync(ctx.currentFunction()) && !streamsRuntime(fnNode)) {
             // Held by a shared handle, the callback and the caller see the same object.
-            ctx.failShared(node, ctx.shareableKind(local.type), `${what} cannot capture the parameter ${node.text}: its caller may change it later`);
+            // (An object no code of the program changes, down to its fields, may as well be a copy.)
+            const kind = changeableKind(local.type);
+            if (kind) ctx.failShared(node, kind === true ? undefined : kind, `${what} cannot capture the parameter ${node.text}: its caller may change it later`);
           }
         }
       }
       ts.forEachChild(node, scan);
     })(fnNode.body);
+  }
+
+  // The collection kind in a value that code may change without the value's holder seeing it (`true`
+  // for one that cannot be a shared handle), or undefined where nothing in it changes. (An object
+  // whose fields the program writes is a handle: see `findSharedRecords` in src/transpile.mjs.)
+  function changeableKind(type, seen = new Set()) {
+    type = ctx.definedOf(type) ?? ctx.nullishOf(type) ?? type;
+    if (seen.has(type) || ctx.sharedHandle(type) || ctx.sharedRecord(type)) return undefined;
+    seen.add(type);
+    if (/^record</u.test(type)) {
+      for (const field of ctx.recordFields(type)) {
+        const kind = changeableKind(field.type, seen);
+        if (kind) return kind;
+      }
+      return undefined;
+    }
+    const union = ctx.unionAt(type);
+    if (union) return union.members.map(member => changeableKind(member, seen)).find(Boolean);
+    if (type === DYN || ctx.funcOf(type) || type.startsWith('class<') || ctx.unionPrimitives.includes(type)) return undefined;
+    return ctx.shareableKind(type) ?? true;
   }
 
   // A composite argument to an async call is copied into its promise: it must be a fresh value
@@ -1976,8 +2001,25 @@ export function createPromiseLowering(ctx) {
     return { type, ir: { kind: 'bind', name, value: value.ir, then } };
   }
 
+  // Whether a function returning a value or a promise of it returned the value, and that value
+  // (src/direct-results.mjs writes both).
+  function directResult(node, locals) {
+    if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression) || ![IS_DIRECT, DIRECT_VALUE].includes(node.expression.text)) return undefined;
+    const [argument] = node.arguments;
+    const value = ctx.expression(argument, locals);
+    // (`void | Promise<void>` is held as a promise that may be missing.)
+    if (promisedOf(ctx.definedOf(value.type)) && node.expression.text === IS_DIRECT) {
+      return { type: 'bool', ir: { kind: 'isundefined', value: value.ir, negate: false } };
+    }
+    if (!promisedOf(value.type)) fail(argument, 'this result of a value or a promise of it is unsupported');
+    const take = node.expression.text === DIRECT_VALUE;
+    return { type: take ? promisedOf(value.type) : 'bool', ir: { kind: 'promisedirect', value: value.ir, take } };
+  }
+
   // Promise expressions; undefined for anything else.
   function expression(node, locals) {
+    const direct = directResult(node, locals);
+    if (direct) return direct;
     if (ts.isAwaitExpression(node)) {
       let fn = node.parent;
       while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;

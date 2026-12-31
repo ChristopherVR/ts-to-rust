@@ -22,6 +22,9 @@ import { forOfBytes } from './buffer-iteration.mjs';
 import { voidListenerPromises } from './listener-promises.mjs';
 import { rewriteHostCopies } from './host-copies.mjs';
 import { rewriteProcessAliases } from './process-aliases.mjs';
+import { isGlobalObject, rewriteGlobalCasts, unwrapCasts } from './global-casts.mjs';
+import { rewriteTimerObjects } from './timer-objects.mjs';
+import { INHERITED, NODE_GLOBALS } from './node-globals.mjs';
 import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
@@ -53,6 +56,8 @@ import { inferredType, instantiateType } from './instantiate.mjs';
 import { createComputedTypes } from './computed-types.mjs';
 import { anyInstances, createErasedGenerics } from './erased-generics.mjs';
 import { createGrowingClasses } from './growing-classes.mjs';
+import { rewriteEarlyFunctions } from './early-functions.mjs';
+import { HELD_RESULT, rewriteDirectResults } from './direct-results.mjs';
 import { createHeldTypes } from './held-types.mjs';
 import { rewriteDestructuring } from './destructuring-forms.mjs';
 import { rewriteRedundantAssertions } from './redundant-assertions.mjs';
@@ -639,6 +644,18 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     program = aliased;
     source = program.getSourceFile(input);
   }
+  // The global object read through a type of the program's (src/global-casts.mjs).
+  const globals = target === 'browser' ? undefined : rewriteGlobalCasts(program, source, host, errorsOf);
+  if (globals) {
+    program = globals;
+    source = program.getSourceFile(input);
+  }
+  // Timer handles kept as values of no known type (src/timer-objects.mjs).
+  const timed = rewriteTimerObjects(program, source, host, errorsOf);
+  if (timed) {
+    program = timed;
+    source = program.getSourceFile(input);
+  }
   // Bytes of files are written as Buffers where Node.js shows one, and changes of `process.argv`
   // that another read of it would miss fail (src/host-copies.mjs).
   const shown = rewriteHostCopies(program, source, host, errorsOf, fail);
@@ -910,14 +927,22 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
       program = reached;
       source = program.getSourceFile(input);
     }
-    // Locals that closures mention before they have a value (src/late-forms.mjs).
-    const late = rewriteLateLocals(program, source, host, errorsOf);
+    // Functions used before they are declared (src/early-functions.mjs), tests of whether a function
+    // returned a promise (src/direct-results.mjs), and locals that closures
+    // mention before they have a value (src/late-forms.mjs).
+    const early = rewriteEarlyFunctions(program, source, host, errorsOf);
+    const placed = early ?? program;
+    const awaited = rewriteDirectResults(placed, placed.getSourceFile(input), host, errorsOf) ?? placed;
+    const late = rewriteLateLocals(awaited, awaited.getSourceFile(input), host, errorsOf)
+      ?? (awaited === program ? undefined : awaited);
     if (late) {
       unproven = false;
       try {
         return convert(late.getSourceFile(input), late);
       } catch (failure) {
         if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('late locals: ' + failure.message);
+        // (What these forms solved is not why the program is refused.)
+        error = failure;
       }
       program = late;
       source = program.getSourceFile(input);
@@ -1896,7 +1921,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     dynamicHeld: type => dynamicHosts().isHost(type),
     ownedType, notePrimitiveReason, optionalOf,
     resolvedResult: (node, locals) => generators.resolvedResult(node, locals),
-    unionAt, unionType, unionPrimitives: UNION_PRIMITIVES, fnOf, funcOf, fnFromFunc, condition: (node, locals) => condition(node, locals),
+    unionAt, unionType, recordFields: type => recordFields(type), unionPrimitives: UNION_PRIMITIVES, fnOf, funcOf, fnFromFunc, condition: (node, locals) => condition(node, locals),
     // The roots of the program classes a PromiseLike value may hold, as `{ type, instance }`.
     promiseLikeRoots: type => promiseLikeClass(type)?.roots.map(root => ({ type: classType(root.info), instance: root.instance })),
     // A PromiseLike type no class of the program implements: its values are promises.
@@ -3182,6 +3207,23 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   const liveProperties = new Set();
   const propertyReads = new Map();
   const propertyValues = new Map();
+  // The fields of records made of another record's (`Pick<Task, 'done'>` given a `Task`): where the
+  // object's property runs a getter, so does the new record's.
+  const copiedReads = [];
+  function copyLiveProperties() {
+    for (let size = -1; size !== liveProperties.size;) {
+      size = liveProperties.size;
+      for (const { from, to, target, node } of copiedReads) {
+        if (!liveProperties.has(from)) continue;
+        if (sharedRecords.has(target)) fail(node, `${to.name} is a getter of this object, which the object type it is given as changes; that is unsupported`);
+        liveProperties.add(to);
+      }
+    }
+    for (const { from, to, fields } of copiedReads) {
+      const index = liveProperties.has(from) ? recordList.find(record => record.fields.includes(to)).fields.indexOf(to) : -1;
+      if (index >= 0) fields()[index] = { kind: 'liveproperty', read: fields()[index] };
+    }
+  }
   function recordRead(field, input) {
     const read = { kind: 'field', input, name: field.name };
     if (!propertyReads.has(field)) propertyReads.set(field, []);
@@ -3206,6 +3248,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       params: [], body: [{ kind: 'return', value }] } };
   }
   function finalizeProperties() {
+    copyLiveProperties();
     // The fields of the class a record compiles to can have names of their own.
     for (const [name, info] of sharedRecords) {
       recordList.find(record => record.name === name).fields.forEach(field => {
@@ -4401,7 +4444,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     }
     if (target === DYN) return dynamic.box(value, node).ir;
     // An optional property holding a dynamic value (`meta?: unknown`).
-    if (definedOf(target) === DYN && value.type !== 'undefined') return { kind: 'some', value: coerce(value, DYN, node) };
+    if (definedOf(target) === DYN && (value.type !== 'undefined' || value.null)) return { kind: 'some', value: coerce(value, DYN, node) };
     if (value.type === DYN && value.instanceRead && !(value.definedType && value.definedType === (definedOf(target) ?? target))) {
       // `(e as Error).message` of a thrown object without one is undefined, not a string (and
       // TypeScript narrows an optional local it is assigned to by the claimed type).
@@ -4834,6 +4877,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
           callback: { type: elementOf(field.type), element: item,
             body: [{ kind: 'return', value: widenedRecord({ type: elementOf(match.type), ir: { kind: 'variable', name: item } }, elementOf(field.type), node) }] } };
       }
+      copiedReads.push({ from: match, to: field, target: recordOf(dst), node, fields: () => fields });
       return coerce(read, field.type, node);
     });
     const literal = recordLiteral(dst, fields, key => present.has(key) ? ownField(value.type, present.get(key), held) : FALSE,
@@ -7551,7 +7595,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       if (ts.isVariableStatement(statement) && dateTimeFormatBinding(statement)) continue;
       // A feature-detection constant that reads `undefined` (see `missingBuiltinBinding`).
       if (ts.isVariableStatement(statement) && !statement.modifiers?.some(modifier => modifier.kind === K.ExportKeyword)
-          && statement.declarationList.declarations.every(declaration => missingBuiltinBinding(declaration.name))) continue;
+          && statement.declarationList.declarations.every(declaration => missingBuiltinBinding(declaration.name) || globalRead(declaration.name))) continue;
       if (ts.isImportDeclaration(statement) || ts.isExportAssignment(statement)
           || ts.isExportDeclaration(statement) || typeOnlyStatement(statement)) continue;
       // A declared namespace, or one of types only, has no code.
@@ -8552,8 +8596,18 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     return local?.caught && unnarrowedReason(root, locals) ? local : undefined;
   }
 
+  // An optional chain from a value known to be missing (`document?.title.length` where Node.js has no
+  // `document`): nothing after the `?.` runs.
+  function missingChain(node) {
+    for (let current = node; ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)
+        || ts.isCallExpression(current) || ts.isNonNullExpression(current); current = current.expression) {
+      if (q(current) && (missingBuiltinMember(current.expression) || missingBuiltinBinding(current.expression))) return true;
+    }
+    return false;
+  }
+
   function optionalChain(node, locals) {
-    if (absentGlobalChain(node)) return { type: 'undefined', ir: null };
+    if (absentGlobalChain(node) || missingChain(node)) return { type: 'undefined', ir: null };
     if (ts.isPropertyAccessExpression(node) && q(node)) {
       const base = stripAssertions(node.expression);
       const caught = ts.isIdentifier(base) && locals.get(checker.getSymbolAtLocation(base));
@@ -9872,6 +9926,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     if (namespaceValues.arguments.has(node)) return { type: 'f64', ir: namespaceId(node, locals) };
     const formatted = dateTimeFormatExpression(node, locals);
     if (formatted) return formatted;
+    const detected = globalTest(node);
+    if (detected) return detected;
     const position = argumentParameter(node);
     if (position && position.parent === currentFunction && locals.has(checker.getSymbolAtLocation(position.name))) {
       return lowerExpression(position.name, locals);
@@ -10477,6 +10533,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     }
     if (isUndefined(node)) return { type: 'undefined', ir: null, null: stripParens(node).kind === K.NullKeyword };
     if (missingBuiltinMember(node) || missingBuiltinBinding(node)) return { type: 'undefined', ir: null };
+    const missing = globalRead(node);
+    if (missing?.has === 'present') failPresent(node, missing);
     if (ts.isVoidExpression(node)) {
       const operand = expression(node.expression, locals);
       if (!operand.ir) return { type: 'undefined', ir: null };
@@ -11563,6 +11621,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       if (!target) fail(node, 'unsupported type assertion');
       // Owned bytes asserted as a Uint8Array or ArrayBuffer stay owned.
       if (target === 'bytes' && value.type === 'typed<u8>') return value;
+      // So does a function a field holds, asserted as the type it has.
+      if (hasFn(target) && toFunc(target) === value.type) return value;
       // An assertion that removes `undefined` (`x as string` of a `string | undefined`) asserts
       // it, as `x!` does. In lowered package code it is a fact inference proved, which no catch
       // clause can see fail.
@@ -12364,7 +12424,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         no: coerce(placed(no, node.whenFalse), type, node.whenFalse) } };
     }
     if (ts.isCallExpression(node)) {
-      if (absentGlobalChain(node)) return { type: 'undefined', ir: null };
+      if (absentGlobalChain(node) || missingChain(node)) return { type: 'undefined', ir: null };
       // Explicit type arguments are fine for a generic module function: instances follow the
       // checker's resolved signature.
       if (q(node) || node.typeArguments && !funcs.get(targetSymbol(node.expression))?.generic && !isArrayConstruction(node)) {
@@ -17225,7 +17285,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     const settled = ts.isAwaitExpression(use.parent)
       || promiseCall(use.parent, ['resolve']) && use.parent.arguments[0] === use
       || ts.isArrayLiteralExpression(use.parent) && promiseCall(outer(use.parent).parent, ['race', 'all', 'allSettled', 'any']);
-    if (!settled) fail(node, 'a call whose result is a value or a promise of it must be awaited directly');
+    // (What a rewritten test asks about: src/direct-results.mjs.)
+    const held = ts.isVariableDeclaration(use.parent) && ts.isIdentifier(use.parent.name) && use.parent.name.text.startsWith(HELD_RESULT);
+    if (!settled && !held) fail(node, 'a call whose result is a value or a promise of it must be awaited directly');
   }
 
   // Wrap numeric Math defaults in a closure matching the parameter's signature.
@@ -18168,6 +18230,10 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       }
       if (declared !== paramType && toFunc(declared) !== paramType && !compatible && !ownedBytesParam && !sameHandle(declared, paramType)) {
         fail(param, `closure parameter has type ${declared ?? 'unsupported'}, expected ${paramType}`);
+      }
+      // (An async function goes on with the bytes after its caller does: both hold a handle to them.)
+      if (async && shareableKind(paramType) === 'typed<u8>' && mentions(fnNode.body, checker.getSymbolAtLocation(param.name))) {
+        failShared(param, 'typed<u8>', 'an async function value cannot keep the bytes its caller lends it');
       }
       // A parameter the body assigns (`code -= 0x10000`) is a mutable local copy of the argument.
       const assigned = !isCollection(paramType) && !hasFn(paramType) && ts.isBlock(fnNode.body)
@@ -23180,19 +23246,77 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   // A member of a built-in prototype that the program's lib files do not declare, read through a
   // cast for feature detection (`(Uint8Array.prototype as Uint8Array & { toBase64?: () => string })
   // .toBase64`): Node.js 24, the reference host, lacks it, so it reads `undefined`.
-  function unwrapCasts(node) {
-    while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)
-        || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)) node = node.expression;
-    return node;
+  // The property of the global object `node` reads, through any casts (`(globalThis as { document?: Doc }).document`),
+  // and what Node.js has there: 'provided' (by the language or the host layer), 'present' (Node.js has
+  // it, compiled programs do not) or 'absent'. Undefined for any other node.
+  function globalRead(node) {
+    node = unwrapCasts(node);
+    // (A constant holding one that Node.js has: only tests of it are supported, as of the property.)
+    if (ts.isIdentifier(node)) {
+      const declaration = checker.getSymbolAtLocation(node)?.valueDeclaration;
+      const held = declaration && ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name) && declaration.initializer
+        && declaration.parent.flags & ts.NodeFlags.Const && !ts.isIdentifier(unwrapCasts(declaration.initializer)) && globalRead(declaration.initializer);
+      return held && held.has === 'present' ? held : undefined;
+    }
+    if (!ts.isPropertyAccessExpression(node) || node.questionDotToken || !isGlobalObject(checker, node.expression)) return undefined;
+    const name = node.name.text;
+    return { name, has: globalHas(name) };
+  }
+  // What `typeof` gives for a property of the global object read through a cast, when it is a function
+  // or an object.
+  function globalTypeof({ name, has }) {
+    if (has === 'present') return NODE_GLOBALS.get(name) ?? 'function';
+    const kind = has === 'provided' && (host.typeofPath([name]) ?? (ECMASCRIPT_GLOBALS.has(name) ? typeof globalThis[name] : undefined));
+    return kind === 'function' || kind === 'object' ? kind : undefined;
+  }
+  function globalHas(name) {
+    if (browser || ECMASCRIPT_GLOBALS.has(name) || host.typeofPath([name])) return 'provided';
+    return NODE_GLOBALS.has(name) || INHERITED.has(name) ? 'present' : 'absent';
   }
   function missingBuiltinMember(node) {
     node = unwrapCasts(node);
     if (!ts.isPropertyAccessExpression(node) || node.questionDotToken) return false;
+    if (globalRead(node)?.has === 'absent') return true;
     const target = unwrapCasts(node.expression);
     if (!ts.isPropertyAccessExpression(target) || target.name.text !== 'prototype' || !ts.isIdentifier(target.expression)
         || !builtin(target.expression)) return false;
     return !checker.getPropertyOfType(checker.getTypeAtLocation(target), node.name.text);
   }
+  // `typeof` and tests for `undefined` or `null` of a property of the global object that is missing in
+  // Node.js, or that Node.js has and compiled programs do not: known at compile time.
+  function failPresent(node, { name }) {
+    fail(node, `Node.js has globalThis.${name}, which compiled programs do not provide: only typeof and tests of it are supported`);
+  }
+  function globalTest(node) {
+    if (ts.isNewExpression(node) || ts.isCallExpression(node)) {
+      const called = globalRead(node.expression);
+      if (called?.has === 'present') failPresent(node.expression, called);
+      return undefined;
+    }
+    if (ts.isTypeOfExpression(node)) {
+      const missing = missingBuiltinMember(node.expression) || missingBuiltinBinding(node.expression);
+      const read = globalRead(node.expression);
+      const word = missing ? 'undefined' : read && globalTypeof(read);
+      return word ? { type: 'text', ir: { kind: 'textliteral', units: Array.from(word, char => char.charCodeAt(0)) } } : undefined;
+    }
+    if (ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken) {
+      const read = globalRead(node.operand);
+      if (read && globalTypeof(read)) return { type: 'bool', ir: FALSE };
+      return missingBuiltinMember(node.operand) || missingBuiltinBinding(node.operand) ? { type: 'bool', ir: TRUE } : undefined;
+    }
+    if (!ts.isBinaryExpression(node)) return undefined;
+    const equal = [K.EqualsEqualsToken, K.EqualsEqualsEqualsToken].includes(node.operatorToken.kind);
+    if (!equal && ![K.ExclamationEqualsToken, K.ExclamationEqualsEqualsToken].includes(node.operatorToken.kind)) return undefined;
+    const [empty, value] = isUndefined(node.left) ? [node.left, node.right] : isUndefined(node.right) ? [node.right, node.left] : [];
+    if (!empty) return undefined;
+    const read = globalRead(value);
+    const has = Boolean(read && globalTypeof(read));
+    if (!has && !missingBuiltinMember(value) && !missingBuiltinBinding(value)) return undefined;
+    const loose = [K.EqualsEqualsToken, K.ExclamationEqualsToken].includes(node.operatorToken.kind);
+    const same = !has && (loose || stripParens(empty).kind !== K.NullKeyword);
+    return { type: 'bool', ir: same === equal ? TRUE : FALSE };
+  }
+
   // A `const` initialized with such a read: it holds `undefined` wherever it is in scope.
   function missingBuiltinBinding(node) {
     node = unwrapCasts(node);
@@ -23205,6 +23329,9 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
   function hostTypeof(subject, truthiness) {
     subject = stripParens(subject);
     if (missingBuiltinMember(subject) || missingBuiltinBinding(subject)) return 'undefined';
+    const read = globalRead(subject);
+    const has = read && globalTypeof(read);
+    if (has) return has;
     const namespace = !ts.isMetaProperty(subject) && namespaceOf(subject);
     // A namespace held at run time is still evaluated, unless reading it has no effect.
     if (ts.isMetaProperty(subject) && subject.keywordToken === K.ImportKeyword || namespace && (!namespace.runtime || isPure(subject))) return 'object';
@@ -23231,7 +23358,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         && builtin(subject.expression)) return typeof Intl[subject.name.text];
     const chain = [];
     let current = subject;
-    while (ts.isPropertyAccessExpression(current) || ts.isNonNullExpression(current) || ts.isParenthesizedExpression(current)) {
+    while (ts.isPropertyAccessExpression(current) || ts.isNonNullExpression(current) || ts.isParenthesizedExpression(current)
+        || ts.isAsExpression(current) || ts.isTypeAssertionExpression(current)) {
       if (ts.isPropertyAccessExpression(current)) chain.unshift(current);
       current = current.expression;
     }
@@ -23242,6 +23370,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
     if (ECMASCRIPT_GLOBALS.has(name)) return undefined;
     const known = host.typeofPath(chain.map(link => link.name.text));
     if (known || host.typeofPath([name])) return known;
+    if (globalHas(name) !== 'absent') return undefined;
     // Reading a property of the missing global throws unless every later link is optional.
     return chain.slice(1).every(link => link.questionDotToken) ? 'undefined' : undefined;
   }
@@ -23284,7 +23413,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         return false;
       }
       props.push(link.prop);
-      if (i === 0 && ECMASCRIPT_GLOBALS.has(link.prop)) return false;
+      if (i === 0 && (ECMASCRIPT_GLOBALS.has(link.prop) || globalHas(link.prop) === 'present')) return false;
       const known = host.typeofPath(props);
       if (known === 'undefined' || (!known && (i === 0 || host.typeofPath(props.slice(0, -1)) === 'object'))) {
         absentAt = i;
@@ -27276,6 +27405,8 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
         const value = expression(node, locals);
         if (value.type === 'error') return value.ir;
         if (definedOf(value.type) === 'error') return { kind: 'unwrap', value: value.ir };
+        // (An `unknown` field that `instanceof Error` narrowed.)
+        if (value.type === DYN) return { kind: 'primitivereason', value: value.ir };
       } finally {
         reasonFields.delete(node);
       }
@@ -28903,7 +29034,7 @@ function analyzeSharing(source, program, project, { opaqueNever = false, allowPa
       if (host.moduleBinding(node) || dateTimeFormatBinding(node)) return [];
       // Feature-detection constants that read `undefined` (see `missingBuiltinBinding`): their
       // tests fold, and any other use fails where it is read.
-      if (node.declarationList.declarations.every(declaration => missingBuiltinBinding(declaration.name))) return [];
+      if (node.declarationList.declarations.every(declaration => missingBuiltinBinding(declaration.name) || globalRead(declaration.name))) return [];
       return declarationsIr(node.declarationList, locals);
     }
     if (ts.isExpressionStatement(node)) {

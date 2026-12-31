@@ -73,8 +73,9 @@ function lateLocals(node, list, { checker, catches }) {
   })(block, false);
   if (broken || !early.length) return;
   const held = checker.getTypeAtLocation(node.name);
-  if (held.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || (held.isUnion() ? held.types : [held])
-    .some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void))) return;
+  // (A constant that may hold `undefined` is kept in an object, whose absence says it has no value yet.)
+  const empty = Boolean(held.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) || (held.isUnion() ? held.types : [held])
+    .some(part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void));
   const type = node.type ? node.type.getText(file)
     : checker.typeToString(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(node.name)), node, FORMAT);
   const name = fresh(file, `__tsr_late_${node.name.text}`);
@@ -82,7 +83,10 @@ function lateLocals(node, list, { checker, catches }) {
   // (A function is held in an object, whose field may lack it: a local cannot.)
   const callable = (held.isUnion() ? held.types : [held]).some(part => part.getCallSignatures().length);
   const end = file.text[statement.end - 1] === ';' ? '' : ';';
-  if (callable) {
+  if (empty) {
+    list.push({ start, end: start, text: ` let ${name}: { readonly value: ${type} } | undefined;` },
+      { start: statement.end, end: statement.end, text: `${end} ${name} = { value: ${node.name.text} };` });
+  } else if (callable) {
     list.push({ start, end: start, text: ` const ${name}: { value?: ${type} } = {};` },
       { start: statement.end, end: statement.end, text: `${end} ${name}.value = ${node.name.text};` });
   } else {
@@ -97,8 +101,8 @@ function lateLocals(node, list, { checker, catches }) {
       + `"Cannot access '${node.name.text}' before initialization"); }` });
   }
   for (const use of early) {
-    const early = callable ? `${name}.value` : name;
-    const value = thrown ? `(${early} ?? ${thrown}())` : `${early}!`;
+    const early = callable && !empty ? `${name}.value` : name;
+    const value = (thrown ? `(${early} ?? ${thrown}())` : `${early}!`) + (empty ? '.value' : '');
     const text = ts.isShorthandPropertyAssignment(use.parent) ? `${use.text}: ${value}` : value;
     list.push({ start: use.getStart(file), end: use.end, text });
   }

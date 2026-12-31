@@ -946,7 +946,8 @@ function rebuild(program, host, edits, evaluationExtras, originals) {
   };
   rewrittenHost.readFile = fileName => texts.get(resolve(fileName))?.text ?? program.getSourceFile(fileName)?.text ?? host.readFile(fileName);
   // A rewrite may add a module (src/node-streams-shared.mjs).
-  serveAddedModules(rewrittenHost, host, texts);
+  rewrittenHost.fileExists = fileName => texts.has(resolve(fileName)) || Boolean(program.getSourceFile(fileName)) || host.fileExists(fileName);
+  serveAddedModules(rewrittenHost, host, texts, program);
   const options = { ...program.getCompilerOptions(), noUnusedLocals: false, noUnusedParameters: false };
   const rewritten = ts.createProgram({ rootNames: program.getRootFileNames(), options, host: rewrittenHost, oldProgram: program });
   // Declarations an earlier pass added for the compile-time load stay.

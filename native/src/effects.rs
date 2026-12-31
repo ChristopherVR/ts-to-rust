@@ -1427,6 +1427,7 @@ impl<'a> Effects<'a> {
             | Expr::SymbolNew => {}
             Expr::Await { .. }
             | Expr::PromiseValue { .. }
+            | Expr::PromiseDirect { .. }
             | Expr::ResolverOf { .. }
             | Expr::PromiseOf { .. }
             | Expr::DynamicImport { .. }
@@ -1459,6 +1460,7 @@ impl<'a> Effects<'a> {
                 self.expression(value);
             }
             Expr::PromiseValue { value }
+            | Expr::PromiseDirect { value, .. }
             | Expr::ResolverOf { value }
             | Expr::PromiseOf { value }
             | Expr::ErrorObject { value, .. }
@@ -1773,6 +1775,7 @@ pub(crate) fn is_promise_expression(expr: &Expr) -> bool {
         Expr::Async { .. }
             | Expr::Await { .. }
             | Expr::PromiseValue { .. }
+            | Expr::PromiseDirect { .. }
             | Expr::ResolverOf { .. }
             | Expr::PromiseOf { .. }
             | Expr::DynamicImport { .. }

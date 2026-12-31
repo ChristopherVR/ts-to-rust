@@ -2422,6 +2422,13 @@ pub(crate) enum Expr {
     PromiseValue {
         value: Box<Expr>,
     },
+    /// What a function returning a value or a promise of it returned, held as a promise: whether
+    /// that was the value itself (see `PromiseValue`), or with `take`, the value.
+    PromiseDirect {
+        value: Box<Expr>,
+        #[serde(default)]
+        take: bool,
+    },
     /// `import(specifier)` of the program's module `module`: a promise of `value` (an export the
     /// program reads, or nothing), settled with Node.js 24's timing (see `__tsr_async::import`).
     DynamicImport {

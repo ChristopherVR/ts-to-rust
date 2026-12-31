@@ -8320,6 +8320,7 @@ impl<'m> Emitter<'m> {
             Expr::Async { .. }
             | Expr::Await { .. }
             | Expr::PromiseValue { .. }
+            | Expr::PromiseDirect { .. }
             | Expr::ResolverOf { .. }
             | Expr::PromiseOf { .. }
             | Expr::DynamicImport { .. }

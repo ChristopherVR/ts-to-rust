@@ -111,6 +111,17 @@ An arrow returned by an instance method or getter can also capture the instance 
 
 A function type returning a value or a promise of it (`(file: File) => boolean | Promise<boolean>`) is a function returning a promise. A plain value is returned as a promise already fulfilled with it. A call of such a function must be awaited, or passed to `Promise.resolve` or as an item to `Promise.race`, `all`, `allSettled` or `any`, where a value and a fulfilled promise take the same jobs. Returning the call from an async function fails at compile time, because Node adopts a returned promise two jobs later than a value.
 
+Such a result can also be kept in a local and tested before it is used, with `instanceof Promise` or a predicate of the program that only looks at `typeof`, `null` and `then`:
+
+```ts
+let bytes = options.serialize();
+if (isThenable(bytes)) bytes = await bytes;
+const done = options.write(bytes);
+if (done instanceof Promise) await done;
+```
+
+The program then runs on without waiting where the function returned a plain value, as in JavaScript. Any other use of such a local (`typeof done`, passing it on) fails at conversion.
+
 A function type with several call signatures is supported when every signature has the same compiler type. For example, `typeof fetch` with both the DOM and Node.js declarations is one function type.
 
 An optional function field narrowed by a check (`if (options.label) options.label(x)`) is called directly. If something cleared it after the check, the call raises a catchable `TypeError` (`options.label is not a function`), as in JavaScript. `Object.entries` of a dictionary of function values gives `[key, function]` pairs.
@@ -192,6 +203,12 @@ export function counter(): () => number {
 ```
 
 A local closure that changes a local read between its calls, or reads one changed while it can be called, shares a cell the same way. So do a closure and the code around it that both call another local closure changing what it captures (`const flush = () => { ... }`, called in a callback and after it). So does a function value a library method stores rather than calls (`fns.push(() => i)`, `handlers.set(key, () => label)`): a later change of the local shows through it. Numbers, strings, booleans, class instances, dynamic values, views and buffers of [shared ArrayBuffers](bytes.md#shared-arraybuffers), unions of these and optional ones can be cells, in locals and in parameters of functions and methods.
+
+### Functions used before they are declared
+
+A function declaration can be used above the place it is written, as JavaScript allows, and local functions can call each other (`even` calls `odd`, which calls `even`), in any mix of declarations and `const` arrow functions. A function that reads a `const` declared after it (`const timer = set(done); function done() { clear(timer); }`) reads the value it has by then. Called earlier it throws JavaScript's `ReferenceError` in a program that catches errors, and stops the program in any other.
+
+A `let` holding a function can be assigned another one (`let wake: (() => void) | null = null`), also from a closure. Functions that refer to each other keep each other alive (see [Limitations](../limitations.md)).
 
 ### Not supported
 

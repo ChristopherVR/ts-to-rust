@@ -1394,6 +1394,21 @@ Host APIs:
 - `find`, `findIndex` and their `Last` forms with a stored function search an array that the function may
   change as it is; the program stops where JavaScript would pass `undefined` for a removed element.
 - A function a constructor parameter property holds is a callback (`xs.filter(this.keep)`).
+- Function declarations can be used above the place they are written, local functions can call each
+  other, and a `let` can hold a function that is replaced (`let wake: (() => void) | null = null`).
+- `globalThis` can be read through a type of the program's (`globalThis as unknown as { document?: Doc }`),
+  kept in a constant or destructured, and `globalThis.setTimeout(...)` is `setTimeout(...)`.
+- Fixed: tests of globals that Node.js has and compiled programs do not (`WebSocket`, `MessageChannel`,
+  `navigator`) said they were missing. They give what Node.js gives; using one fails at conversion.
+- The result of a function returning a value or a promise of it can be tested (`instanceof Promise`, or
+  a predicate such as `isThenable`) before it is awaited.
+- A timer handle can be kept as an `unknown` value and cleared from it (injectable timers).
+- `state.error instanceof Error ? state.error.message : ...` works on `unknown` fields.
+- Fixed: an object given to a parameter of a smaller object type (`Pick<Task, 'done'>`) read a getter
+  such as `done` once, when it was passed. Each read runs it.
+- Fixed: `null` given to an optional `unknown` property was read as `undefined`.
+- Callbacks of promises can use an options parameter of the function around them where nothing in the
+  program changes it.
 
 ## 0.1.0
 

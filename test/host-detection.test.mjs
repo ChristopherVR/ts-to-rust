@@ -25,11 +25,10 @@ test('host detection and Math constants match JavaScript', async t => {
   await compareStrings(t, SOURCE, ['detect', 'constants']);
 });
 
-test('host reads that would throw, and ECMAScript globals, are not folded', async t => {
+test('host reads that would throw are not folded', async t => {
   await rejects(t, [
     ['a missing global read without ?.', "export function f(): boolean { return typeof globalThis.window.navigator === 'object'; }",
       /typeof|unsupported|expected/u],
-    ['an ECMAScript global', "export function f(): boolean { return typeof globalThis.Math === 'object'; }", /typeof|unsupported|expected/u],
   ]);
 });
 

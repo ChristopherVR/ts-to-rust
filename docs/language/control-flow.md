@@ -205,6 +205,7 @@ A record type can combine declared symbol fields with one [open symbol index](re
 Compiled code recognizes ECMAScript built-ins and the globals supplied by the [host platform layer](host-apis.md).
 
 - `typeof globalThis` is `'object'`.
+- The global object can be read through a type of the program's (`const g = globalThis as unknown as { document?: Doc; WebSocket?: unknown }`), kept in a `const` or destructured. Each property is what Node.js 24 has: one it lacks (`document`, `addEventListener`) is `undefined`, and one that compiled programs provide (`crypto`) is that API. For one that Node.js has and compiled programs do not (`WebSocket`, `MessageChannel`, `navigator`), `typeof`, truth tests and comparisons with `undefined` or `null` give what Node.js gives, and any other use fails at conversion.
 - `typeof globalThis.Blob` is `'function'` and `typeof globalThis.crypto` is `'object'`. `typeof fetch`, `typeof Headers` and `typeof Response` are `'function'`. Missing globals such as `window` and `document` give `'undefined'` in `typeof` checks. With `--target browser` they are `'object'` (see [Canvas](host-apis.md#canvas)).
 - A property of an ECMAScript built-in global that TypeScript's `lib.es*` files do not declare (`Error.captureStackTrace`, a V8 extension) reads `undefined`; an `if` testing it is `if (false)`.
 
