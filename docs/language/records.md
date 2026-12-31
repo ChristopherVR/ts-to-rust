@@ -38,6 +38,8 @@ The record of the narrower type then carries the property as a further optional 
 
 A spread skips a missing field and copies an explicit `undefined`. The compiler checks how each field is initialized across modules, package units and module constants. If a program needs to distinguish the two states, the generated Rust record carries a boolean alongside the optional value. This also works across packages with different `exactOptionalPropertyTypes` settings. A literal spread into another (`{ ...{ a, b }, c }`) lists its properties there. The source is any expression that gives a record, such as a call, at any position of the literal: the properties and spreads run in the order they are written, each once, also when a later one replaces its value. A source that may be `undefined` or `null` (`{ ...defaults, ...options.style }`) copies nothing when it is. A field that a later property of the literal replaces is not copied, so the replacement may have another type (`{ ...state, seen: [...state.seen] }` turns a Map field into an array of entries).
 
+A function that copies an object without the properties that are `undefined` (a `for...in`, `Object.keys` or `Object.entries` loop, or `Object.fromEntries(Object.entries(source).filter(([, v]) => v !== undefined))`) is written as a conditional spread per property where a call passes an object literal, so the copy shares the literal's arrays and objects. Passed any other object, it copies through [dynamic values](dynamic-values.md).
+
 ```ts
 type Options = { count?: number | undefined };
 function merge(patch: Options): Options {

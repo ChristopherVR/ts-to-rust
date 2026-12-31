@@ -41,6 +41,8 @@ Arrays and objects are shared handles, as in JavaScript: assigning a dynamic val
 
 Objects keep JavaScript's own-property order: keys that are array indexes (`"0"` to `"4294967294"`, without leading zeros) first in ascending order, then the other keys in the order they were created. Setting an existing key keeps its position; deleting and setting it again moves it to the end.
 
+`for...in` over a dynamic value visits its own keys in that order, skips those the loop deletes before they are reached, and does nothing for `null`, `undefined`, numbers and booleans. `Object.hasOwn(value, key)` and `Object.prototype.hasOwnProperty.call(value, key)` test one key; both throw a `TypeError` for `null` and `undefined`.
+
 Arrays have JavaScript's holes: writing past the end (`list[9] = x`), growing `length` and `delete list[i]` leave holes, which read as `undefined` but are not own properties (`i in list` is false, `Object.keys` skips them). `JSON.stringify` writes a hole as `null` and `join` as an empty string; `indexOf`, `lastIndexOf`, `forEach`, `filter`, `some`, `every`, `reduce` and `flatMap` skip holes, while `includes`, `find`, `findIndex` and `for...of` read them as `undefined`; `slice` and `concat` keep them. Setting `length` truncates or extends the array; a length that is not a whole number below 2^32 throws `RangeError: Invalid array length`, and deleting `length` throws a `TypeError`. An array longer than 2^26 elements (which JavaScript would store sparsely) panics.
 
 ## Spreads and holes in literals

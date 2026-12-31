@@ -8,6 +8,14 @@ release workflow uses it as the GitHub release notes.
 - Arrays whose elements may be `undefined` themselves (`(Cell | undefined)[]`) can be written past
   their end wherever they are held or returned: the gap this leaves is told from a stored `undefined`,
   as in JavaScript.
+- A field typed `string | null` through a type parameter keeps its `null` in a conditional spread
+  (`...(name !== undefined && { name })`). It was dropped, as if it were `undefined`.
+- Functions that copy an object without its `undefined` properties (`definedProps({ size, name })`) keep
+  what the values share when passed an object literal, and one that has a single overload is compiled
+  with its types.
+- `for...in` and `Object.prototype.hasOwnProperty.call` take dynamic values, and conditional spreads
+  bring fields typed `T | null`.
+- `{ size: 1, ...options }` has a known property order where `options` may have `size` too.
 - A project that imports its own package by name compiles the source a tsconfig `paths` alias gives,
   where the package's `exports` name the JavaScript its build makes.
 - `--compile-package` and `--allow-package` find packages hoisted to the root of the npm, Yarn, bun or

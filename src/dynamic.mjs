@@ -300,6 +300,16 @@ export function createDynamic(ctx) {
     return ctx.hosts.isHost(type) && ctx.hosts.kindOf(type) !== 'collection';
   }
 
+  // The checked type of a value of the compiled type `type`, written as `node`. That of
+  // `source as Record<string, unknown>` is the type `source` has, which the value was made as.
+  function writtenType(type, node) {
+    while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
+      if (!ts.isParenthesizedExpression(node) && ctx.valueType(checker.getTypeAtLocation(node)) === type) break;
+      node = node.expression;
+    }
+    return checker.getTypeAtLocation(node);
+  }
+
   // A static value where a dynamic one is expected.
   function box(value, node, declared) {
     if (value.type === DYN) return value;
@@ -312,7 +322,7 @@ export function createDynamic(ctx) {
     // A Map or Set becomes a shared one (the lowering restarts); other objects are noted. (A
     // new one is still a plain value here: it becomes the handle first.)
     if (ctx.hosts.sharedType(value.type)) value = ctx.coerce(value, ctx.hosts.sharedType(value.type), node);
-    if (node) ctx.hosts.register(value.type, declared ?? checker.getTypeAtLocation(node), node);
+    if (node) ctx.hosts.register(value.type, declared ?? writtenType(value.type, node), node);
     if (!boxable(value.type)) {
       const boxed = node && ctx.held.needing([value.type], () => ctx.boxRecords(value, node, declared));
       if (boxed) return boxed;

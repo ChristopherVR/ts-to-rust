@@ -68,6 +68,8 @@ import { fieldRead, inspectedProperty, isLiteralClass, literalProperties } from 
 import { staleNarrowing } from './stale-narrowing.mjs';
 import { createArrayConcat } from './array-concat.mjs';
 import { rewriteCastElements } from './cast-elements.mjs';
+import { rewriteDefinedCopies } from './defined-copies.mjs';
+import { rewriteSingleOverloads } from './single-overloads.mjs';
 import { createDictLogical } from './dict-logical.mjs';
 import { rewriteStaticThis } from './static-this.mjs';
 import { rewriteComputedMembers } from './computed-members.mjs';
@@ -766,6 +768,12 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
     program = intlOptions;
     source = program.getSourceFile(input);
   }
+  // Calls that copy the properties of a literal that are not `undefined` (src/defined-copies.mjs).
+  const copies = rewriteDefinedCopies(program, source, host, errorsOf);
+  if (copies) {
+    program = copies;
+    source = program.getSourceFile(input);
+  }
   // Array literals whose elements are cast where they are read (src/cast-elements.mjs).
   const casts = rewriteCastElements(program, source, host, errorsOf);
   if (casts) {
@@ -887,6 +895,18 @@ export function analyzeFile(input, project, { allowPackages = [], compilePackage
         if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('late locals: ' + failure.message);
       }
       program = late;
+      source = program.getSourceFile(input);
+    }
+    // Implementations of one overload, with its types (src/single-overloads.mjs).
+    const single = rewriteSingleOverloads(program, source, host, errorsOf);
+    if (single) {
+      unproven = false;
+      try {
+        return convert(single.getSourceFile(input), single);
+      } catch (failure) {
+        if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('single overloads: ' + failure.message);
+      }
+      program = single;
       source = program.getSourceFile(input);
     }
     // Generic functions and classes written out for the types they are used with (src/specialize.mjs).
@@ -1517,7 +1537,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     keep: (type, declared, node) => widening.keep(type, declared, node), jsonShape: (type, irType, node, as) => dynamicShape(type, irType, node, as),
     inspectShape: (type, irType, node) => inspectShape(type, irType, node) });
   // Values of generic code seen through a wider type (src/widening.mjs).
-  const widening = createWidening({ claimed, holdAll: hold === 'all', checker, fail, erased, distinct, root: source, dictOf, substituted: type => substituted(type),
+  const widening = createWidening({ claimed, holdAll: hold === 'all', checker, fail, erased, distinct, root: source, dictOf, substituted: type => substituted(type), closedInstance: type => closedInstance(type),
     classInstance: type => classInstance(type), recordFields: type => recordFields(type), collectionOf: type => {
       const held = sharedCollectionOf(type)?.items.type ?? type;
       return mapOf(held) ?? (setOf(held) ? [setOf(held)] : undefined);
@@ -3304,9 +3324,16 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   // Whether an empty `value`, of the expression `node`, is `null` rather than `undefined`.
   function emptyIsNull(value, node) {
     if (value.type === 'undefined') return Boolean(value.null);
-    const type = value.checked ?? (node && checker.getTypeAtLocation(node));
-    const parts = type?.isUnion?.() ? type.types : [];
-    return Boolean(definedOf(value.type)) && parts.some(part => part.flags & ts.TypeFlags.Null) && !parts.some(part => part.flags & ts.TypeFlags.Undefined);
+    return Boolean(definedOf(value.type)) && emptyOnlyNull(value, node);
+  }
+  // Whether the checked type of `value` has `null` and no `undefined`. A property of an object
+  // literal is asked for the value written there, and a type parameter for what it stands for
+  // (`name !== undefined && { name }`, where B is `string | null`).
+  function emptyOnlyNull(value, node) {
+    let type = value.checked;
+    if (!type && node && ts.isShorthandPropertyAssignment(node)) type = checker.getTypeAtLocation(node.name);
+    else if (!type && node) type = checker.getTypeAtLocation(ts.isPropertyAssignment(node) ? node.initializer : node);
+    return onlyNull(type && (instanceType(type) ?? type));
   }
   function decideSpreads() {
     for (let changed = true; changed;) {
@@ -5009,11 +5036,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const held = value.ir?.kind === 'variable' && isCollection(inner) && node && ts.isExpression(node);
     if (value.type === inner) return { kind: 'some', value: { kind: 'some', value: held ? owned(value, node).ir : value.ir } };
     if (value.type === optionalOf(inner)) {
-      const declared = value.checked ?? checker.getTypeAtLocation(node);
-      const parts = declared.isUnion() ? declared.types : [declared];
-      if (parts.some(part => part.flags & ts.TypeFlags.Null) && !parts.some(part => part.flags & ts.TypeFlags.Undefined)) {
-        return { kind: 'some', value: value.ir };
-      }
+      if (emptyOnlyNull(value, node)) return { kind: 'some', value: value.ir };
       return { kind: 'nullish', op: 'fromundefined', value: value.ir };
     }
     // A new collection where a shared handle or nothing is kept.
@@ -6940,6 +6963,13 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
   function closedType(type) {
     const closed = instanceType(type);
     return containsTypeParameter(closed) ? undefined : closed;
+  }
+  // `type` for the instance being lowered with the type parameters that has types for, where those
+  // are in it.
+  function closedInstance(type) {
+    const closed = instanceType(type);
+    if (!closed || closed === type) return undefined;
+    return { type: closed, parameters: [...typeSources.get(typeSubst).keys()].map(parameter => parameter.symbol).filter(Boolean) };
   }
   // The same, with the type parameters the instance does not know left as they are.
   function instanceType(type) {
@@ -10671,6 +10701,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
                 }
                 origins.push(MISSING);
                 if (definedOf(field.type)) return { kind: 'undefined', type: field.type };
+                // (`name?: string | null`: missing, not null.)
+                if (nullishOf(field.type)) return coerce({ type: 'undefined', ir: null }, field.type, property);
                 fail(property, 'missing property ' + name);
               };
               const [yes, no] = [pick(branches[0]), pick(branches[1])];
@@ -12954,18 +12986,20 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         if (index !== 0 && source.every(field => settled.has(field.name))) return;
         if (index !== 0) {
           const had = key => keys.includes(key) || base?.fields.some(field => field.name === key) || brought.includes(key);
-          if (source.some(field => had(field.name))) {
+          // (A key at a known position stays there: `{ size: 1, ...options }`.)
+          const added = source.filter(field => !settled.has(field.name));
+          if (added.some(field => had(field.name))) {
             facts.unknown ??= property;
             return;
           }
           if (recordOf(sourceType) !== name) facts.includes.add(recordOf(sourceType));
           const before = [...base?.fields.map(field => field.name) ?? [], ...keys, ...brought];
           const checked = checker.getNonNullableType(typeAt(part?.source ?? spread));
-          for (const field of source) {
+          for (const field of added) {
             for (const key of before) if (keyGroup(key) === keyGroup(field.name)) noteChain(name, [key, field.name]);
             if (always && !conditional.size && !field.hidden && !(recordProperty(checked, field.name)?.flags & ts.SymbolFlags.Optional)) settled.add(field.name);
           }
-          brought.push(...source.map(field => field.name));
+          brought.push(...added.map(field => field.name));
           return;
         }
         base = { name: recordOf(sourceType), fields: source, type: member?.part ?? checker.getNonNullableType(typeAt(part?.source ?? spread)), always };
@@ -14402,6 +14436,10 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
     const key = expression(keyNode, locals);
     if (key.type === 'symbol' && symbolDictionary(objectNode)) {
       return { type: 'bool', ir: { kind: 'maphas', input: readShared(object, objectNode).ir, key: key.ir } };
+    }
+    // (The key is converted first, then `null` and `undefined` throw, as Object.hasOwn does after both are evaluated.)
+    if (object.type === DYN && ['text', 'symbol', 'f64'].includes(key.type)) {
+      return { type: 'bool', ir: { kind: 'dyn', op: 'hasown', args: [object.ir, key.type === 'f64' ? { kind: 'numbertext', value: key.ir } : key.ir] } };
     }
     // (A dictionary or array held as a shared handle is read through it.)
     if (sharedCollectionOf(object.type)) object = readShared(object, objectNode);
@@ -28612,7 +28650,7 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       if (!target && (!ts.isVariableDeclarationList(list) || list.declarations.length !== 1 || !ts.isIdentifier(list.declarations[0].name)
           || list.declarations[0].type || !(list.flags & ts.NodeFlags.BlockScoped))) fail(list, 'for...in requires a local name or one const or let binding');
       const receiver = stripParens(node.expression);
-      if (!isPure(receiver) && !stableDictionaryField(receiver)) {
+      if (!isPure(receiver) && !stableDictionaryField(receiver) && !dynamic.isDynamicNode(receiver)) {
         fail(node.expression, 'for...in requires a variable or property read');
       }
       let input = expression(node.expression, locals);
@@ -28636,7 +28674,8 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
         else         failShared(node.expression, input.type, 'a for...in loop whose body may replace the dictionary keeps reading the first one');
       }
       const guard = statements => guarded ? [{ kind: 'if', test: guarded.present, yes: statements }] : statements;
-      if (!dictOf(input.type)) fail(node.expression, 'for...in requires a dictionary');
+      const dynamicInput = input.type === DYN;
+      if (!dynamicInput && !dictOf(input.type)) fail(node.expression, 'for...in requires a dictionary');
       const bodyScope = new Map(locals);
       const mutable = !target && (list.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Let;
       const local = target ? { name: '__tsr_key' + chainCount++ } : bindLocal(list.declarations[0].name, { type: 'text', mutable }, bodyScope);
@@ -28652,6 +28691,14 @@ function analyzeSharing(source, program, project, { allowPackages = [], compileP
       generators.checkSuspendedLoop(node, input);
       const live = liveLoops.get(node);
       liveLoops.delete(node);
+      if (dynamicInput) {
+        // The value the loop started with; `null` and `undefined` have no keys.
+        const handle = { kind: 'variable', name: '__tsr_live' + forOfEntries++ };
+        return [{ kind: 'let', name: handle.name, type: DYN, mutable: false, value: input.ir },
+          { kind: 'if', test: { kind: 'unary', op: '!', value: { kind: 'dyn', op: 'isnullish', args: [handle] } }, yes: [
+            { kind: 'forof', name: local.name, mutable, input: { kind: 'dyn', op: 'keys', args: [handle] }, body: [{ kind: 'if',
+              test: { kind: 'dyn', op: 'hasown', args: [handle, { kind: 'variable', name: local.name }] }, yes: body }] }] }];
+      }
       if (live) {
         // The dictionary the loop started with, whatever the body then assigns.
         const handle = '__tsr_live' + forOfEntries++;

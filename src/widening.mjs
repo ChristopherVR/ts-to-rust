@@ -55,6 +55,15 @@ export function createWidening(ctx) {
         return said;
       }
     }
+    // (`{ [K in keyof T]?: ... }`: the type it is for what T stands for here.)
+    if (declared && !seen.length && !(declared.flags & F.TypeParameter)) {
+      const known = ctx.closedInstance(declared);
+      if (known) {
+        const said = meaning(type, known.type, parameters, seen);
+        if (said) for (const symbol of known.parameters) parameters.add(symbol);
+        return said;
+      }
+    }
     const next = (inner, of) => meaning(inner, of, parameters, seen);
     const some = parts => parts.some(Boolean) ? '(' + parts.join() + ')' : '';
     const parts = declared ? (declared.isUnion() ? declared.types : [declared]) : [];
