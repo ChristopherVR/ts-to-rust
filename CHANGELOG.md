@@ -19,6 +19,11 @@ release workflow uses it as the GitHub release notes.
   as it loads (`new Map([['sha1', verifier('sha1')]])`) may use anything of such a module.
 - Arrays written at any index may be made with `xs.map(() => undefined)`, whose `undefined` elements are
   told apart from gaps, also in programs that make other arrays with `new Array(n)`.
+- Arrays written at any index can be passed on by a rest parameter (`run(...args)` with
+  `args: Parameters<typeof run>`), given by a callback whose result type the program writes, and made
+  beside objects of a wider type (`runs.length ? runs : [{ ...base, text }]`).
+- Modules of an import cycle that only an `import()` loads may use constants, as they load, of modules
+  Node.js has run before them; every such use was refused.
 - A tsconfig `paths` alias can give the source of a private import (`#rates`) whose target in the
   `imports` of `package.json` is the JavaScript a build makes (`./dist/rates.mjs`).
 - `then`, `catch` and `finally` work through an optional chain, on a promise that may be missing

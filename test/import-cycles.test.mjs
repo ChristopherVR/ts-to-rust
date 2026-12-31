@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { build } from 'esbuild';
-import { success, workspace } from './support/compare.mjs';
+import { compareAwaited, rejects, success, workspace } from './support/compare.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -71,3 +71,36 @@ test('a cycle read while a module loads fails closed', async t => {
     assert.equal(read('generated.rs'), 'previous output');
   });
 });
+
+// (`left.ts` and `right.ts` are a cycle: `left.ts` runs after `table.ts`, and `right2.ts` after `left2.ts`.)
+test('a cycle only import() loads reads constants of modules that ran before', t => compareAwaited(t, `
+export async function main(): Promise<string> {
+  const { left } = await import('./left');
+  const { right } = await import('./right');
+  return left(3) + '/' + right(2);
+}
+export async function other(): Promise<string> { const { right } = await import('./right2'); return right(2); }
+`, ['main', 'other'], { 'table.ts': `
+export const TABLE: readonly [string, number][] = [['a', 1], ['b', 2]]; export const say = (s: string): string => s + '!';
+`, 'left.ts': `
+import { TABLE, say } from './table';
+import { right } from './right';
+const FORMATS: Record<string, readonly [string, number][]> = { one: [['z', 9]], two: TABLE };
+export const LABEL = say(String(TABLE.length));
+export function left(n: number): string { return n > 0 ? right(n - 1) + LABEL : FORMATS['two']!.map(([k, v]) => k + v).join(); }
+`, 'right.ts': `
+import { left } from './left';
+export const right = (n: number): string => n > 0 ? left(n - 1) + 'r' : left(0);
+`, 'right2.ts': `
+import { SIZE } from './left2'; const DOUBLE = SIZE * 2; export const right = (n: number): string => String(n + DOUBLE);
+`, 'left2.ts': `
+import { right } from './right2'; export const SIZE = 4; export const left = (n: number): string => right(n);
+` }));
+
+test('a cycle import() loads from its other end fails closed', t => rejects(t, [['a constant', `
+export async function main(): Promise<string> { const { left } = await import('./left2'); return left(2); }
+`, /reads SIZE from left2\.ts, which is part of an import cycle/u, { 'right2.ts': `
+import { SIZE } from './left2'; const DOUBLE = SIZE * 2; export const right = (n: number): string => String(n + DOUBLE);
+`, 'left2.ts': `
+import { right } from './right2'; export const SIZE = 4; export const left = (n: number): string => right(n);
+` }]]));

@@ -554,31 +554,47 @@ export function discoverModules(source, program, project, allowPackages, fail, c
     // Top-level await changes the order, and the compile-time evaluator runs TypeScript's
     // CommonJS, which requests a module where its import stands: imports must come first.
     if (asyncModules.size) return evaluated;
-    const position = new Map();
+    const order = [];
+    evaluateInto(order, new Set(), source);
+    if (order.every(importsFirst)) evaluated = new Map(order.map((module, i) => [module, i]));
+    return evaluated;
+  }
+  // Whether a module has no code before one of its imports, and no `import = require`.
+  function importsFirst(module) {
     const runtime = statement => !typeOnlyStatement(statement) && !ts.isFunctionDeclaration(statement)
       && !(ts.isModuleDeclaration(statement) && statement.modifiers?.some(modifier => modifier.kind === K.DeclareKeyword))
       && !(ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement) || ts.isExportDeclaration(statement));
-    const order = [];
-    const seen = new Set();
-    let ordered = true;
-    (function evaluate(module) {
-      if (seen.has(module)) return;
-      seen.add(module);
-      let code = false;
-      for (const statement of module.statements) {
-        if (runtime(statement)) code = true;
-        if (ts.isImportEqualsDeclaration(statement) && !statement.isTypeOnly) ordered = false;
-        const specifier = (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) ? statement.moduleSpecifier : undefined;
-        const target = specifier && requested(statement) && dependencies.get(specifier);
-        if (!target) continue;
-        if (code) ordered = false;
-        evaluate(target);
-      }
-      position.set(module, order.length);
-      order.push(module);
-    })(source);
-    if (ordered) evaluated = position;
-    return evaluated;
+    let code = false;
+    for (const statement of module.statements) {
+      if (runtime(statement)) code = true;
+      if (ts.isImportEqualsDeclaration(statement) && !statement.isTypeOnly) return false;
+      const specifier = (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) ? statement.moduleSpecifier : undefined;
+      if (code && specifier && requested(statement) && dependencies.get(specifier)) return false;
+    }
+    return true;
+  }
+  // The order in which each import() runs the modules it loads, for those the program does not load
+  // at its start: `[Map(module -> place)]`. An import() runs its modules in one go, those that ran
+  // before (with all they request) left out, so the order of any two is the same whichever runs first.
+  let imported;
+  function importedPositions() {
+    return imported ??= [...new Set([...dynamicImports.values()].flatMap(entry => (entry.choices ?? [entry]).map(({ target }) => target)))]
+      .filter(target => target && !evaluationOrder()?.has(target))
+      .map(target => {
+        const order = [];
+        evaluateInto(order, new Set(), target);
+        return order.every(importsFirst) ? new Map(order.map((module, i) => [module, i])) : new Map();
+      });
+  }
+  // Whether Node.js has run `target` when it runs the code of `module`.
+  function ranBefore(target, module) {
+    const position = evaluationOrder();
+    if (!position) return false;
+    if (position.has(module)) return position.has(target) && position.get(target) < position.get(module);
+    if (position.has(target)) return true;
+    // (An empty order: one that is not known.)
+    const orders = importedPositions().filter(order => !order.size || order.has(module));
+    return orders.length > 0 && orders.every(order => order.has(target) && order.get(target) < order.get(module));
   }
   // Whether TypeScript's JavaScript keeps a static import or re-export (it drops those naming
   // only types or never used as values).
@@ -608,7 +624,7 @@ export function discoverModules(source, program, project, allowPackages, fail, c
 
   function checkCycle(module, members) {
     const position = evaluationOrder();
-    const before = target => position?.has(target) && position.has(module) && position.get(target) < position.get(module);
+    const before = target => ranBefore(target, module);
     const seen = new Set();
     const importedFrom = symbol => {
       const declaration = symbol?.declarations?.[0];
