@@ -5,7 +5,7 @@
 // would see an object instead of its collection.
 import ts from 'typescript';
 import { SELECTED } from './js-lane.mjs';
-import { rememberedModules } from './lib-cache.mjs';
+import { apart, rememberedModules } from './lib-cache.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -36,7 +36,7 @@ function originalEnd(file, end) {
 // messages for the rest.
 export function readPackageCollections(program, { files, sourceOf, consumerOf, lowered, made, leaks, refused }) {
   if (!lowered.wrappers?.size) return false;
-  const checker = program.getTypeChecker();
+  const checker = apart(program).getTypeChecker();
   const isHandle = type => {
     const declaration = type?.symbol?.valueDeclaration;
     return Boolean(declaration && ts.isClassDeclaration(declaration) && lowered.wrappers.get(declaration.getSourceFile().fileName.replaceAll('\\', '/'))?.has(type.symbol.name));

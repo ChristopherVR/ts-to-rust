@@ -149,3 +149,32 @@ test('the errors of a module are found once, and are what TypeScript lists', asy
     }
   });
 });
+
+test('a module checked for an earlier program leaves the order of the types of the next as it is', async t => {
+  const { root, convert } = project(t);
+  const write = (name, text) => writeFileSync(join(root, name), text);
+  // TypeScript lists the members of a union in the order it first met them: here another one in the
+  // module than in the program using it, which asks for `Late` first.
+  write('lib/styles.ts', `
+export interface Early { kind: 'early'; bold?: boolean; size?: number }
+export interface Late { kind: 'late'; size?: number; color?: string }
+export type Style = Late | Early;
+export const PARTS = { bold: true, size: 12, color: 'red' } as const;
+export type Part = keyof typeof PARTS;
+export function early(size: number): Early { return { kind: 'early', size }; }
+export function late(color: string): Late { return { kind: 'late', color }; }
+export function pick(first: boolean): Style { return first ? early(1) : late('red'); }
+export function change(style: Style, part: 'size' | 'kind'): string { return part + String(style[part]); }
+export function named(part: 'color' | 'bold' | 'size'): string { return part === 'bold' ? 'b' : part; }
+`);
+  write('one.ts', "import { late, pick, change } from './lib/styles';\nexport function main(): string { return late('x').kind + change(pick(true), 'size'); }\n");
+  write('two.ts', "import { type Late, type Style, change, named, pick } from './lib/styles';\nexport function main(): string { const parts: ('size' | 'color' | 'bold')[] = ['size', 'bold']; const last: Late = { kind: 'late', size: 3 }; const all: Style[] = [last, pick(true)]; return all.map(one => change(one, 'kind')).join() + parts.map(named).join(); }\n");
+  const names = ['one.ts', 'two.ts'];
+  const alone = names.map(name => convert(name));
+  for (const text of alone) assert.doesNotMatch(text, /^refused/u);
+  for (const order of [[0, 1, 0], [1, 0, 1]]) {
+    await withFilesUnchanged(async () => {
+      for (const index of order) assert.equal(convert(names[index]), alone[index], names[index]);
+    });
+  }
+});

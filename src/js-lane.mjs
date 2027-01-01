@@ -19,7 +19,7 @@ import { callerArguments, coverage, inferTypes } from './infer.mjs';
 import { deadMethods } from './js-liveness.mjs';
 import { emitPackage, mapPosition, virtualPath } from './js-emit.mjs';
 import { refusedDestructured } from './js-rewrites.mjs';
-import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
+import { apart, createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
 import { typedOnce } from './package-memo.mjs';
 import { applyEdits } from './source-edits.mjs';
 import { rewriteUndeclaredMembers, unreadableView } from './undeclared-members.mjs';
@@ -233,7 +233,7 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
   const environment = [];
   const inputs = sources.map(file => callers?.getSourceFile(file) ?? file);
   const memberNames = new Set(inputs.flatMap(input => [...usedNames(input)]));
-  const argumentsAt = callers && callerArguments(callers, sources, remembered?.('calls'));
+  const argumentsAt = callers && callerArguments(apart(callers), sources, remembered?.('calls'));
   const edits = new Map([...programEdits ?? []].map(([source, list]) => [source, [...list]]));
   for (const pkg of packages) {
     const imported = inputs.map((input, index) => importedNames(asWritten ? input : sources[index], pkg.name));

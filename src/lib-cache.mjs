@@ -73,9 +73,10 @@ const isLibFile = fileName => {
 export function preEmitDiagnostics(program) {
   if (unchanged) return rememberedDiagnostics(program);
   const files = filesApart(program);
-  if (!files) return ts.getPreEmitDiagnostics(program);
+  const checked = apart(program);
+  if (!files) return ts.getPreEmitDiagnostics(checked);
   // This also includes configuration, option, global and declaration errors.
-  return ts.sortAndDeduplicateDiagnostics(files.flatMap(file => ts.getPreEmitDiagnostics(program, file)));
+  return ts.sortAndDeduplicateDiagnostics(files.flatMap(file => ts.getPreEmitDiagnostics(checked, file)));
 }
 
 // The same errors (`ts.getPreEmitDiagnostics`), with those of each file as `fileErrors` has them.
@@ -84,7 +85,7 @@ function rememberedDiagnostics(program) {
   const { declaration, composite } = program.getCompilerOptions();
   const errors = files.flatMap(file => [...fileErrors(program, file), ...(declaration || composite ? declarationErrors(program, file) : [])]);
   return ts.sortAndDeduplicateDiagnostics([...program.getConfigFileParsingDiagnostics(), ...program.getOptionsDiagnostics(),
-    ...program.getGlobalDiagnostics(), ...errors]);
+    ...apart(program).getGlobalDiagnostics(), ...errors]);
 }
 
 // The files to check where the standard library need not be; undefined: all of them.
@@ -117,12 +118,31 @@ export function rememberedModules(program) {
   };
 }
 
+// `program` with a checker of its own. TypeScript lists the members of a union in the order its checker met
+// them, so what a program is compiled to depends on what its checker was asked before. Questions some
+// conversions skip, since another answered them, are asked of this one.
+const twins = new WeakMap();
+export function apart(program) {
+  if (!twins.has(program)) {
+    const options = program.getCompilerOptions();
+    const host = createCompilerHost(options);
+    host.getSourceFile = name => {
+      const file = program.getSourceFile(name);
+      return file?.redirectInfo?.unredirected ?? file;
+    };
+    const twin = ts.createProgram({ rootNames: program.getRootFileNames(), options, host, oldProgram: program });
+    const files = program.getSourceFiles(), same = twin.getSourceFiles();
+    twins.set(program, files.length === same.length && files.every((file, index) => file === same[index]) ? twin : program);
+  }
+  return twins.get(program);
+}
+
 // The errors TypeScript finds in the code of one file. Those of a module that another program had with
 // the same version are given again, of this program's file.
 export function fileErrors(program, file) {
-  return moduleErrors(program, 'errors', file, () => [...program.getSyntacticDiagnostics(file), ...program.getSemanticDiagnostics(file)]);
+  return moduleErrors(program, 'errors', file, () => [...apart(program).getSyntacticDiagnostics(file), ...apart(program).getSemanticDiagnostics(file)]);
 }
-const declarationErrors = (program, file) => moduleErrors(program, 'declarations', file, () => [...program.getDeclarationDiagnostics(file)]);
+const declarationErrors = (program, file) => moduleErrors(program, 'declarations', file, () => [...apart(program).getDeclarationDiagnostics(file)]);
 
 function moduleErrors(program, kind, file, find) {
   const kept = rememberedModules(program)?.(kind);

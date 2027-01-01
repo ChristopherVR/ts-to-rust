@@ -48530,8 +48530,9 @@ var isLibFile = (fileName) => {
 function preEmitDiagnostics(program) {
   if (unchanged) return rememberedDiagnostics(program);
   const files = filesApart(program);
-  if (!files) return typescript_default.getPreEmitDiagnostics(program);
-  return typescript_default.sortAndDeduplicateDiagnostics(files.flatMap((file) => typescript_default.getPreEmitDiagnostics(program, file)));
+  const checked2 = apart(program);
+  if (!files) return typescript_default.getPreEmitDiagnostics(checked2);
+  return typescript_default.sortAndDeduplicateDiagnostics(files.flatMap((file) => typescript_default.getPreEmitDiagnostics(checked2, file)));
 }
 function rememberedDiagnostics(program) {
   const files = filesApart(program) ?? program.getSourceFiles();
@@ -48540,7 +48541,7 @@ function rememberedDiagnostics(program) {
   return typescript_default.sortAndDeduplicateDiagnostics([
     ...program.getConfigFileParsingDiagnostics(),
     ...program.getOptionsDiagnostics(),
-    ...program.getGlobalDiagnostics(),
+    ...apart(program).getGlobalDiagnostics(),
     ...errors
   ]);
 }
@@ -48564,10 +48565,25 @@ function rememberedModules(program) {
     return { has: (file) => kept.has(of(file)), get: (file) => kept.get(of(file)), set: (file, value) => void (kept.size > MODULES_KEPT && kept.clear(), kept.set(of(file), value)) };
   };
 }
-function fileErrors(program, file) {
-  return moduleErrors(program, "errors", file, () => [...program.getSyntacticDiagnostics(file), ...program.getSemanticDiagnostics(file)]);
+var twins = /* @__PURE__ */ new WeakMap();
+function apart(program) {
+  if (!twins.has(program)) {
+    const options = program.getCompilerOptions();
+    const host = createCompilerHost(options);
+    host.getSourceFile = (name) => {
+      const file = program.getSourceFile(name);
+      return file?.redirectInfo?.unredirected ?? file;
+    };
+    const twin = typescript_default.createProgram({ rootNames: program.getRootFileNames(), options, host, oldProgram: program });
+    const files = program.getSourceFiles(), same = twin.getSourceFiles();
+    twins.set(program, files.length === same.length && files.every((file, index) => file === same[index]) ? twin : program);
+  }
+  return twins.get(program);
 }
-var declarationErrors = (program, file) => moduleErrors(program, "declarations", file, () => [...program.getDeclarationDiagnostics(file)]);
+function fileErrors(program, file) {
+  return moduleErrors(program, "errors", file, () => [...apart(program).getSyntacticDiagnostics(file), ...apart(program).getSemanticDiagnostics(file)]);
+}
+var declarationErrors = (program, file) => moduleErrors(program, "declarations", file, () => [...apart(program).getDeclarationDiagnostics(file)]);
 function moduleErrors(program, kind, file, find) {
   const kept = rememberedModules(program)?.(kind);
   if (!kept) return find();
@@ -49404,7 +49420,7 @@ function lowerPackages(input, projectRoot, names2, sources = [input], {
   const environment = [];
   const inputs = sources.map((file) => callers?.getSourceFile(file) ?? file);
   const memberNames = new Set(inputs.flatMap((input2) => [...usedNames(input2)]));
-  const argumentsAt = callers && callerArguments(callers, sources, remembered?.("calls"));
+  const argumentsAt = callers && callerArguments(apart(callers), sources, remembered?.("calls"));
   const edits = new Map([...programEdits ?? []].map(([source, list]) => [source, [...list]]));
   for (const pkg of packages) {
     const imported2 = inputs.map((input2, index) => importedNames(asWritten ? input2 : sources[index], pkg.name));
@@ -55702,7 +55718,7 @@ function originalEnd(file, end) {
 }
 function readPackageCollections(program, { files, sourceOf, consumerOf, lowered, made: made2, leaks, refused }) {
   if (!lowered.wrappers?.size) return false;
-  const checker = program.getTypeChecker();
+  const checker = apart(program).getTypeChecker();
   const isHandle = (type) => {
     const declaration = type?.symbol?.valueDeclaration;
     return Boolean(declaration && typescript_default.isClassDeclaration(declaration) && lowered.wrappers.get(declaration.getSourceFile().fileName.replaceAll("\\", "/"))?.has(type.symbol.name));
@@ -77613,7 +77629,7 @@ function createWidening(ctx) {
     declared4 = checked2(owned, declared4);
     note(owned, declared4);
     const parameters = /* @__PURE__ */ new Set();
-    if (meaning(owned, declared4, parameters)) apart(parameters);
+    if (meaning(owned, declared4, parameters)) apart2(parameters);
     const { empty, classes } = test(owned, declared4, node);
     const input = value.moved ? { kind: "move", name: value.ir.name } : given(value, node).ir;
     const read4 = { type: owned, ir: { kind: "dyn", op: "unbox", args: [input], type: owned, ...empty ? { null: true } : {}, ...classes.length ? { classes } : {} } };
@@ -77633,7 +77649,7 @@ function createWidening(ctx) {
     if (!fitting.length || [...roots.values()].includes(void 0) || fitting.some((root2) => !root2.node || !checker.isTypeAssignableTo(checker.getTypeAtLocation(root2.node), from))) return void 0;
     if (declared4 !== from) {
       const parameter = declared4.flags & F12.TypeParameter && declared4.symbol;
-      if (parameter) apart(/* @__PURE__ */ new Set([parameter]));
+      if (parameter) apart2(/* @__PURE__ */ new Set([parameter]));
     }
     const name = ctx.next("__tsr_wide");
     const arm = (root2) => {
@@ -77655,14 +77671,14 @@ function createWidening(ctx) {
     }), arm(fitting.at(-1)));
     return { type, ir: { kind: "bind", name, value: value.ir, then: read4 } };
   }
-  function apart(parameters) {
+  function apart2(parameters) {
     const mixed = [...parameters].filter((symbol) => !ctx.distinct.has(symbol));
     if (mixed.length) throw Object.assign(new Error("a type parameter whose argument is read"), { distinct: mixed });
   }
   function nullEmpty(type, declared4) {
     const parameters = /* @__PURE__ */ new Set();
     const said = meaning(type, declared4, parameters);
-    if (said) apart(parameters);
+    if (said) apart2(parameters);
     return said.startsWith("null");
   }
   function test(type, declared4, node, inside5 = false) {
@@ -77719,7 +77735,7 @@ function createWidening(ctx) {
         last = at;
       }
     }
-    const apart2 = (one, other) => {
+    const apart3 = (one, other) => {
       for (let at = one; at !== owner; at = at.parent) {
         const parent = at.parent;
         const [yes, no] = typescript_default.isConditionalExpression(parent) ? [parent.whenTrue, parent.whenFalse] : typescript_default.isIfStatement(parent) ? [parent.thenStatement, parent.elseStatement] : [];
@@ -77732,7 +77748,7 @@ function createWidening(ctx) {
     (function scan(child, nested) {
       if (read4) return;
       if (typescript_default.isIdentifier(child) && child !== node && child !== declaration.name && child.text === node.text && ctx.referenced(child) === symbol) {
-        read4 = nested || child.pos > node.pos && child.end <= last.end && !apart2(node, child);
+        read4 = nested || child.pos > node.pos && child.end <= last.end && !apart3(node, child);
       }
       typescript_default.forEachChild(child, (inner3) => scan(inner3, nested || typescript_default.isFunctionLike(child)));
     })(owner.body, false);
