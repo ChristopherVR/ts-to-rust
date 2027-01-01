@@ -167,3 +167,35 @@ export function f(): string { return M.early; }`, /may use M before its declarat
 function attempt(): () => string { try { const n = new M().n; return () => 'v' + n; } catch (e) { return () => 'early'; } }
 export function f(): string { return M.early(); }`, /before its declaration or initializer has run|can be stored as a function value/u],
 ]));
+
+// A module constant that runs in `init()` (`Date.now()`), before the constants the functions it holds use.
+test('a table may hold functions that use what is declared after it', async t => {
+  await matches(t, `const started = Date.now();
+const HEIGHTS = new Map<string, (n: number) => number>([['a', height], ['b', n => n + LIMIT]]);
+const ALL = { height, list: [height, (n: number) => n - LIMIT] };
+const LIMIT = 16;
+const first = HEIGHTS.get('a')!(1);
+function height(n: number): number { return n * LIMIT; }
+export function f(): string {
+  return started < 0 ? '' : [HEIGHTS.get('a')!(2), HEIGHTS.get('b')!(2), ALL.height(3), ALL.list[1]!(20), first].join();
+}`, '32,18,48,4,16');
+});
+
+test('a table whose functions run while the modules load is followed', t => rejects(t, [
+  ['taken out of the table', `const HEIGHTS = new Map<string, (n: number) => number>([['a', height]]);
+const first = HEIGHTS.get('a')!(1);
+`, /before its declaration has run/u],
+  ['through another table', `const HEIGHTS = { list: [height] };
+const ALL = [HEIGHTS];
+const first = ALL[0]!.list[0]!(1);
+`, /before its declaration has run/u],
+  ['called for the table', `const HEIGHTS = [[1].map(height)];
+const first = HEIGHTS.length;
+`, /before its declaration has run/u],
+  ['called by a spread', `const HEIGHTS = [...[1].map(height)];
+const first = HEIGHTS.length;
+`, /before its declaration has run/u],
+].map(([label, source, expected]) => [label, `const started = Date.now();
+${source}const LIMIT = 16;
+function height(n: number): number { return n * LIMIT; }
+export function f(): string { return String(first) + (started > 0); }`, expected])));

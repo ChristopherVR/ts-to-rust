@@ -66,9 +66,12 @@ export function findEarlyUses({ modules, checker, position }) {
   const mentions = new Map();
   const mentionsOf = node => {
     let list = mentions.get(node);
-    if (list) return list;
-    mentions.set(node, list = []);
-    (function visit(child) {
+    if (!list) mentions.set(node, list = mentioned([node]));
+    return list;
+  };
+  const mentioned = nodes => {
+    const list = [];
+    const visit = child => {
       if (ts.isTypeNode(child) && !ts.isExpressionWithTypeArguments(child) || ts.isInterfaceDeclaration(child) || ts.isTypeAliasDeclaration(child)
           || ts.isHeritageClause(child) && child.token === K.ImplementsKeyword) return;
       if (ts.isIdentifier(child) || ts.isPrivateIdentifier(child)) {
@@ -83,8 +86,32 @@ export function findEarlyUses({ modules, checker, position }) {
         }
       }
       ts.forEachChild(child, visit);
-    })(node);
+    };
+    nodes.forEach(visit);
     return list;
+  };
+  // The parts of an initializer that run: a function it puts in a literal, or in the library's Map or
+  // Set made of one, is only held there (`new Map([['gif', gifHeight]])`). Code that takes it out
+  // mentions what holds it, and is followed into all of it.
+  const isLibrary = name => Boolean(checker.getSymbolAtLocation(name)?.declarations?.every(item => item.getSourceFile().isDeclarationFile));
+  const partsRun = (node, parts = []) => {
+    node = ts.skipOuterExpressions(node);
+    if (ts.isArrayLiteralExpression(node)) node.elements.forEach(element => partsRun(element, parts));
+    else if (ts.isObjectLiteralExpression(node)) {
+      for (const property of node.properties) {
+        if (property.name && ts.isComputedPropertyName(property.name)) parts.push(property.name.expression);
+        if (ts.isPropertyAssignment(property)) partsRun(property.initializer, parts);
+        else if (ts.isSpreadAssignment(property)) parts.push(property);
+        else if (ts.isShorthandPropertyAssignment(property) && !isFunction(checker.getShorthandAssignmentValueSymbol(property))) parts.push(property);
+      }
+    } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && ['Map', 'Set'].includes(node.expression.text) && isLibrary(node.expression)
+        && node.arguments?.length === 1 && ts.isArrayLiteralExpression(ts.skipOuterExpressions(node.arguments[0]))) partsRun(node.arguments[0], parts);
+    else if (!(ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isIdentifier(node) && isFunction(checker.getSymbolAtLocation(node)))) parts.push(node);
+    return parts;
+  };
+  const isFunction = symbol => {
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+    return Boolean(symbol?.declarations?.length) && symbol.declarations.every(ts.isFunctionDeclaration);
   };
 
   // `const id = setInterval(() => clearInterval(id), 5)`: the callback a timer or a promise
@@ -105,10 +132,13 @@ export function findEarlyUses({ modules, checker, position }) {
   const run = (running, code) => {
     if (!code) return;
     const seen = new Set();
+    const held = ts.skipOuterExpressions(code);
+    const literal = ts.isArrayLiteralExpression(held) || ts.isObjectLiteralExpression(held) || ts.isNewExpression(held);
     const todo = [code];
     const early = new Map();
     while (todo.length) {
-      for (const { declaration, node } of mentionsOf(todo.pop())) {
+      const next = todo.pop();
+      for (const { declaration, node } of next === code && literal ? mentioned(partsRun(code)) : mentionsOf(next)) {
         // The class's own code has its name from the start.
         const within = ts.isClassDeclaration(declaration) && ts.findAncestor(node, ancestor => ancestor === declaration);
         if (!within && !ts.isFunctionDeclaration(declaration) && !early.has(declaration) && !ranBefore(declaration, running)

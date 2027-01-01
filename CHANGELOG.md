@@ -21,6 +21,8 @@ release workflow uses it as the GitHub release notes.
   `Intl.DateTimeFormatOptions` (or another of these types) takes the options each call writes, and can
   be read, extended (`{ ...options, timeZone: 'UTC' }`), passed on and given to a formatter. Options
   can also be chosen by a condition within another.
+- A table made while the modules load may hold functions that use constants declared after it,
+  `new Map([['image/gif', gifHeight]])`.
 - A program refused only in `init()` reports why, where it reported that a module `import()` loads has
   top-level code.
 - A program that needs a package it has no code of (`bare dependency requires ...`) is refused for it.
