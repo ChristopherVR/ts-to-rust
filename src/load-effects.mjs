@@ -7,8 +7,10 @@
 // while JavaScript runs all of this as the modules load. Anything a load may change therefore has
 // to start with the value the compile-time evaluation leaves (src/const-eval.mjs).
 import ts from 'typescript';
+import { nodesOfKinds } from './node-index.mjs';
 
 const K = ts.SyntaxKind;
+const CLASSES = [K.ClassDeclaration, K.ClassExpression];
 
 // Array, Map, Set, DataView and typed array methods that change their receiver.
 const MUTATORS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'set', 'add', 'delete',
@@ -109,11 +111,7 @@ export function createLoadEffects({ checker, modules, canonical }) {
         members.get(key).push(node);
       };
       for (const module of modules.keys()) {
-        (function scan(node) {
-          if (ts.isClassLike(node)) node.members.forEach(add);
-          if (ts.isObjectLiteralExpression(node)) node.properties.forEach(add);
-          ts.forEachChild(node, scan);
-        })(module);
+        for (const node of nodesOfKinds(module, ...CLASSES, K.ObjectLiteralExpression)) (ts.isClassLike(node) ? node.members : node.properties).forEach(add);
       }
     }
     return members.get(name) ?? [];
@@ -132,10 +130,7 @@ export function createLoadEffects({ checker, modules, canonical }) {
     if (!extending) {
       extending = new Map();
       for (const module of modules.keys()) {
-        (function scan(at) {
-          if (ts.isClassLike(at)) for (const base of basesOf(at)) extending.set(base, [...extending.get(base) ?? [], at]);
-          ts.forEachChild(at, scan);
-        })(module);
+        for (const at of nodesOfKinds(module, ...CLASSES)) for (const base of basesOf(at)) extending.set(base, [...extending.get(base) ?? [], at]);
       }
     }
     // (A class extending what an expression gives may extend any.)

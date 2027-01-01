@@ -6,22 +6,23 @@
 // every module that can reach the parameter, so the function may only be called directly, and
 // every call must pass a namespace the compiler can follow (see docs/modules/resolution.md).
 import ts from 'typescript';
+import { nodesOfKinds } from './node-index.mjs';
 
 const K = ts.SyntaxKind;
+// What a name of an import or export, or of a type of a namespace, stands in.
+const LINKS = new Set([K.ImportClause, K.ImportSpecifier, K.NamespaceImport, K.ExportSpecifier, K.NamespaceExport, K.ImportEqualsDeclaration,
+  K.ExternalModuleReference, K.ImportAttribute, K.QualifiedName]);
 
 export function findNamespaceParameters({ checker, modules, source, namespaceImports, dynamicExportUses, canonical, fail }) {
   // The function declarations of the program, by symbol.
   const functions = new Map();
   const calls = [];
   for (const module of modules.keys()) {
-    (function scan(node) {
-      if (ts.isFunctionDeclaration(node) && node.name && node.body) {
-        const symbol = checker.getSymbolAtLocation(node.name);
-        if (symbol) functions.set(symbol, node);
-      }
-      if (ts.isCallExpression(node)) calls.push(node);
-      ts.forEachChild(node, scan);
-    })(module);
+    for (const node of nodesOfKinds(module, K.FunctionDeclaration)) {
+      const symbol = node.name && node.body && checker.getSymbolAtLocation(node.name);
+      if (symbol) functions.set(symbol, node);
+    }
+    for (const node of nodesOfKinds(module, K.CallExpression)) calls.push(node);
   }
   const calleeOf = call => {
     const callee = ts.skipParentheses(call.expression);
@@ -260,8 +261,8 @@ export function findRuntimeNamespaces({ checker, modules, source, namespaceImpor
   };
   const read = node => (ts.isPropertyAccessExpression(node.parent) || ts.isElementAccessExpression(node.parent)) && node.parent.expression === node;
   for (const module of modules.keys()) {
-    (function scan(node) {
-      if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node) || ts.isImportEqualsDeclaration(node)) return;
+    for (const node of nodesOfKinds(module, K.Identifier, K.PropertyAccessExpression)) {
+      if (LINKS.has(node.parent.kind)) continue;
       let named;
       if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
         const symbol = checker.getSymbolAtLocation(node);
@@ -280,8 +281,7 @@ export function findRuntimeNamespaces({ checker, modules, source, namespaceImpor
         while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
         if (!read(outer) && !isType(node)) named.forEach(add);
       }
-      ts.forEachChild(node, scan);
-    })(module);
+    }
   }
   if (!escaping.size) return [];
   const list = [...escaping].sort((a, b) => modules.get(a) - modules.get(b));
@@ -299,7 +299,7 @@ export function findRuntimeNamespaces({ checker, modules, source, namespaceImpor
     if (targets.length) dynamicExportUses.set(node, [...dynamicExportUses.get(node) ?? [], ...targets]);
   };
   for (const module of modules.keys()) {
-    (function scan(node) {
+    for (const node of nodesOfKinds(module, K.PropertyAccessExpression, K.ElementAccessExpression, K.AwaitExpression, K.Identifier)) {
       if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !isType(node)) {
         const key = ts.isPropertyAccessExpression(node) ? node.name.text
           : ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text : undefined;
@@ -313,8 +313,7 @@ export function findRuntimeNamespaces({ checker, modules, source, namespaceImpor
         }
       }
       if ((ts.isAwaitExpression(node) || ts.isIdentifier(node)) && ts.isExpression(node) && !read(node) && !isType(node)) keep(node, heldExports(node));
-      ts.forEachChild(node, scan);
-    })(module);
+    }
   }
   return list;
 }

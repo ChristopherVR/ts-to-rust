@@ -30,6 +30,7 @@
 import ts from 'typescript';
 import { createBounds } from './array-bounds.mjs';
 import { elementName } from './gap-types.mjs';
+import { namesOf, nodesNamed } from './node-index.mjs';
 
 const K = ts.SyntaxKind;
 const LIVE_MAP = 'the map result of a shared array its callback may change';
@@ -603,9 +604,17 @@ export function createHoles(ctx) {
     if (!declaredType || !checker.isArrayType(declaredType) || decl.questionToken) return undefined;
     const sites = [];
     const others = [];
-    for (const file of ctx.sourceFiles()) {
+    const files = ctx.sourceFiles();
+    const names = data ? namesOf(symbol, decl.name.text, checker, files) : [decl.name.text];
+    for (const file of files) {
       if (file.isDeclarationFile || /[\\/]node_modules[\\/]/u.test(file.fileName)) continue;
-      (function scan(node) {
+      for (const node of nodesNamed(file, names)) {
+        const element = node.parent;
+        if (ts.isBindingElement(element) && (element.propertyName ?? element.name) === node && ts.isObjectBindingPattern(element.parent) && !element.dotDotDotToken
+            && checker.getTypeAtLocation(element.parent).getProperty(node.text) === symbol) {
+          // `const { items } = box` copies the array out.
+          others.push(element);
+        }
         let target = (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) && node !== decl.name && checker.getSymbolAtLocation(node);
         if (target && target.flags & ts.SymbolFlags.Alias && data) target = checker.getAliasedSymbol(target);
         if (target && target === symbol) {
@@ -620,14 +629,8 @@ export function createHoles(ctx) {
         } else if (ts.isStringLiteralLike(node) && ts.isElementAccessExpression(node.parent) && node.parent.argumentExpression === node
             && checker.getTypeAtLocation(node.parent.expression).getProperty(node.text) === symbol) {
           others.push(node);
-        } else if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && !node.dotDotDotToken) {
-          // `const { items } = box` copies the array out.
-          const key = node.propertyName ?? node.name;
-          const name = ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : undefined;
-          if (name !== undefined && checker.getTypeAtLocation(node.parent).getProperty(name) === symbol) others.push(node);
         }
-        ts.forEachChild(node, scan);
-      })(file);
+      }
     }
     const init = decl.initializer && stripParens(ctx.stripAssertions(decl.initializer));
     let reason;
@@ -1165,8 +1168,10 @@ export function createHoles(ctx) {
     if (calls.has(fn)) return calls.get(fn);
     const symbol = checker.getSymbolAtLocation(fn.name);
     const direct = [];
-    for (const file of ctx.sourceFiles()) {
-      (function scan(node) {
+    const files = ctx.sourceFiles();
+    const names = namesOf(symbol, fn.name.text, checker, files);
+    for (const file of files) {
+      for (const node of nodesNamed(file, names)) {
         if (ts.isIdentifier(node) && node !== fn.name) {
           let target = checker.getSymbolAtLocation(node);
           if (target && target.flags & ts.SymbolFlags.Alias) target = checker.getAliasedSymbol(target);
@@ -1179,8 +1184,7 @@ export function createHoles(ctx) {
             }
           }
         }
-        ts.forEachChild(node, scan);
-      })(file);
+      }
     }
     calls.set(fn, direct);
     return direct;

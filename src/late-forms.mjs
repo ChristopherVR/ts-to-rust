@@ -41,6 +41,10 @@ export const rewriteAssertedForms = (program, entry, host, errorsOf) =>
   rewriteEverydayForms(program, entry, host, errorsOf, [assertedUndefined, returnedInterfaces, emptyPlaceholders]);
 // Of a program refused as written.
 export const rewriteLateLocals = (program, entry, host, errorsOf) => rewriteEverydayForms(program, entry, host, errorsOf, [lateLocals]);
+// An object whose own closures mention it (`const drawing = { parse: node => parseWith(node, drawing) }`)
+// is refused as written wherever it is, so a program is not lowered once to find that out.
+export const rewriteSelfReferences = (program, entry, host, errorsOf) => rewriteEverydayForms(program, entry, host, errorsOf, [selfReferences]);
+const selfReferences = (node, list, context) => lateLocals(node, list, context, true);
 
 const fresh = (file, name) => {
   while (file.identifiers?.has(name)) name += '_';
@@ -80,10 +84,11 @@ const read = (checker, node) => ts.isShorthandPropertyAssignment(node.parent)
 
 // A `const` of a function that closures made before it has its value mention (including mutually
 // recursive `const` arrow functions).
-function lateLocals(node, list, { checker, catches }) {
+function lateLocals(node, list, { checker, catches }, itself = false) {
   if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name) || !node.initializer) return;
   const init = strip(node.initializer);
   const fnInit = isFunctionValue(init);
+  if (itself && !ts.isObjectLiteralExpression(init)) return;
   if (fnInit && init.typeParameters?.length) return;
   const statement = node.parent.parent;
   if (!ts.isVariableStatement(statement) || !(node.parent.flags & ts.NodeFlags.Const) || node.parent.declarations.length !== 1
@@ -102,7 +107,7 @@ function lateLocals(node, list, { checker, catches }) {
     }
     ts.forEachChild(at, child => visit(child, inside || ts.isFunctionLike(at) || ts.isPropertyDeclaration(at)));
   })(block, false);
-  if (broken || !early.length) return;
+  if (broken || !early.length || itself && !early.some(use => use.pos >= init.pos)) return;
   const held = checker.getTypeAtLocation(node.name);
   // (A constant that may hold `undefined` is kept in an object, whose absence says it has no value yet.)
   const empty = Boolean(held.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) || (held.isUnion() ? held.types : [held])

@@ -45,9 +45,10 @@ test('the runtime is written beside the program, and goes when nothing uses it',
 test('--single-file writes one file and clears the runtime of an earlier conversion', t => {
   const { root, write, convert } = project(t);
   write('entry.ts', WITH_RUNTIME);
-  success(convert());
+  // (As written: rustfmt puts the lines naming modules in order.)
+  success(convert('--no-format'));
   const split = readFileSync(join(root, 'orders.rs'), 'utf8');
-  success(convert('--single-file'));
+  success(convert('--single-file', '--no-format'));
   const whole = readFileSync(join(root, 'orders.rs'), 'utf8');
   assert.match(whole, /^pub mod __tsr_error \{$/mu);
   assert.equal(splitRuntime(whole, 'orders').code, split);

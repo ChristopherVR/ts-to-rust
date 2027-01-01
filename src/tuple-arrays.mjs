@@ -23,6 +23,41 @@ const K = ts.SyntaxKind;
 const MUTATORS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin']);
 const ADDING = new Set(['push', 'unshift']);
 
+// The tuples of a program whose elements it writes, and where it gives a tuple, or an array, to a place
+// of some type, each pair of types once. They are the program's whatever is found to be shared, so that
+// every lowering of it takes them from here.
+const uses = new WeakMap();
+function tupleUses(checker, sourceFiles) {
+  if (uses.has(checker)) return uses.get(checker);
+  const written = new Set(), flows = [], places = new Map();
+  for (const file of sourceFiles()) {
+    (function visit(node) {
+      const assigned = ts.isBinaryExpression(node) && node.operatorToken.kind >= K.FirstAssignment
+        && node.operatorToken.kind <= K.LastAssignment ? node.left
+        : (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+          && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) ? node.operand : undefined;
+      const target = assigned && ts.skipParentheses(assigned);
+      if (target && ts.isElementAccessExpression(target)) written.add(checker.getNonNullableType(checker.getTypeAtLocation(target.expression)));
+      // (A literal is built as what it is given to, and a spread copies.)
+      if (ts.isExpression(node) && !ts.isSpreadElement(node.parent) && !ts.isArrayLiteralExpression(ts.skipParentheses(node))) {
+        const expected = checker.getContextualType(node);
+        const actual = expected && checker.getNonNullableType(checker.getTypeAtLocation(node));
+        if (actual && (checker.isArrayType(actual) || checker.isTupleType(actual))) {
+          // (The last of a pair is the one that counts.)
+          if (!places.has(actual)) places.set(actual, new Map());
+          const earlier = places.get(actual).get(expected);
+          if (earlier !== undefined) flows[earlier] = undefined;
+          places.get(actual).set(expected, flows.length);
+          flows.push([expected, actual]);
+        }
+      }
+      ts.forEachChild(node, visit);
+    })(file);
+  }
+  uses.set(checker, { written, flows: flows.filter(Boolean) });
+  return uses.get(checker);
+}
+
 export function createTupleArrays({ checker, fail, ownedType, rooted, toFunc, hasFn, typeAt, optionsAt, mayBeEmpty, stripParens,
   unionAt, unionNarrowed, elementOf, elementRead, definedOf, nullishOf, optionalOf, arrayOf, valueType, coerce,
   sourceFiles }) {
@@ -60,31 +95,11 @@ export function createTupleArrays({ checker, fail, ownedType, rooted, toFunc, ha
   function chosen() {
     if (choices) return choices;
     choices = { written: new Set(), widened: new Map() };
-    const flows = [];
-    for (const file of sourceFiles()) {
-      (function visit(node) {
-        const assigned = ts.isBinaryExpression(node) && node.operatorToken.kind >= K.FirstAssignment
-          && node.operatorToken.kind <= K.LastAssignment ? node.left
-          : (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-            && (node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken) ? node.operand : undefined;
-        if (assigned) {
-          const target = stripParens(assigned);
-          if (ts.isElementAccessExpression(target)) {
-            const type = checker.getNonNullableType(checker.getTypeAtLocation(target.expression));
-            if (closedTuple(type) && differing(type)) choices.written.add(signature(type));
-          }
-        }
-        // (A literal is built as what it is given to, and a spread copies.)
-        if (ts.isExpression(node) && !ts.isSpreadElement(node.parent) && !ts.isArrayLiteralExpression(stripParens(node))) {
-          const context = checker.getContextualType(node);
-          if (context) flows.push([context, checker.getTypeAtLocation(node), 0]);
-        }
-        ts.forEachChild(node, visit);
-      })(file);
-    }
+    const { written, flows: [...flows] } = tupleUses(checker, sourceFiles);
+    for (const type of written) if (closedTuple(type) && differing(type)) choices.written.add(signature(type));
     // A flow into an element of an array or Map is one into its tuples too.
     while (flows.length) {
-      const [expected, actual, depth] = flows.pop();
+      const [expected, actual, depth = 0] = flows.pop();
       if (!expected || !actual || depth > 3) continue;
       const wanted = checker.getNonNullableType(expected);
       const given = checker.getNonNullableType(actual);

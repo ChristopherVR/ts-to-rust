@@ -1303,19 +1303,14 @@ export function createBounds({ checker, isLibrary, sourceFiles }) {
     const members = group(declaration);
     let result = [...members].every(member => isConst(member) && ts.isIdentifier(member.name));
     const symbols = new Set([...members].map(member => symbolOf(member.name)));
-    for (const file of result ? sourceFiles() : []) {
-      (function scan(node) {
-        if (!result) return;
-        if (ts.isIdentifier(node) && symbols.has(symbolOf(node)) && ![...members].some(member => member.name === node)) {
-          const parent = node.parent;
-          const site = outermost(node);
-          // (A constant alias of the array is one of the group.)
-          const alias = ts.isVariableDeclaration(site.parent) && site.parent.initializer === site && members.has(site.parent);
-          if (!alias && !(ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent) || ts.isImportClause(parent)) && useOf(node) !== 'keep') result = false;
-        }
-        ts.forEachChild(node, scan);
-      })(file);
-    }
+    result &&= [...symbols].every(symbol => referencesOf(symbol).every(node => {
+      if (!ts.isIdentifier(node) || [...members].some(member => member.name === node)) return true;
+      const parent = node.parent;
+      const site = outermost(node);
+      // (A constant alias of the array is one of the group.)
+      const alias = ts.isVariableDeclaration(site.parent) && site.parent.initializer === site && members.has(site.parent);
+      return alias || ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent) || ts.isImportClause(parent) || useOf(node) === 'keep';
+    }));
     kept.set(declaration, result);
     return result;
   }

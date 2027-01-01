@@ -54,7 +54,7 @@ import { liftsIndexRefusal, refusesHoles, rewriteIndexWrites } from './index-wri
 import { rewriteEverydayForms, SPECIALIZED_FORMS } from './everyday-forms.mjs';
 import { instanceCopy } from './instance-copies.mjs';
 import { withoutUnreachedCode } from './unreached-code.mjs';
-import { rewriteAssertedForms, rewriteLateLocals } from './late-forms.mjs';
+import { rewriteAssertedForms, rewriteLateLocals, rewriteSelfReferences } from './late-forms.mjs';
 import { specializeGenerics } from './specialize.mjs';
 import { createMemberTests } from './member-tests.mjs';
 import { createMemberViews, restKeepsMember, restNames } from './member-views.mjs';
@@ -97,6 +97,7 @@ import { createPromiseLowering, promisedOf } from './promises.mjs';
 import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './generators.mjs';
 import { createDynamic, DYN, readsMissing } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
+import { nodesOfKinds } from './node-index.mjs';
 import { createTupleArrays } from './tuple-arrays.mjs';
 import { attachComments, attachFiles, markSource, sameSource } from './comments.mjs';
 import { rewriteTupleForms } from './tuple-forms.mjs';
@@ -914,6 +915,8 @@ function analyzeProgram(input, project, options, types) {
   // Methods passed as callbacks without their object, and the `name` and `length` of declared
   // functions, are written as the forms the lowering takes (see src/method-values.mjs).
   rewrite(rewriteMethodValues(program, source, host, errorsOf, fail, classNames));
+  // Objects whose own closures mention them (src/late-forms.mjs).
+  rewrite(rewriteSelfReferences(program, source, host, errorsOf));
 
   // Whether the program has an element write not shown to land inside its array or at its end.
   let unproven = false;
@@ -3089,6 +3092,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       })).sort().join() + '}';
   }
   function hiddenFieldsOf(fields) {
+    if (!hiddenFields.size) return [];
     const hidden = hiddenFields.get(declaredStructure(fields));
     return [...hidden ?? []].map(([name, { sources, node }]) => {
       const parts = hiddenParts(sources);
@@ -6356,7 +6360,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return binding;
     }
     // (What a weak collection lacks may be the identity of its values, which the next lowering gives them.)
-    if (!type && WEAK_TYPES.has(checked.symbol?.name) && checked.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) weakProblem(declaration, checked);
+    if (!type && WEAK_TYPES.has(checked.symbol?.name) && checked.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) weakConstantProblem(declaration, checked);
     if (!type || ['bytes', 'dataview'].includes(type) || type === 'void' || hasFn(type)) {
       fail(declaration, 'unsupported module constant type: ' + unsupportedType(checked));
     }
@@ -8174,7 +8178,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
             const type = ownedType(checker.getTypeAtLocation(declaration.name));
             if (!type || ['f64', 'bool', 'text', 'bytes', 'dataview'].includes(type)) {
               const declared = checker.getTypeAtLocation(declaration.name);
-              if (!type && WEAK_TYPES.has(declared.symbol?.name)) weakProblem(declaration, declared);
+              if (!type && WEAK_TYPES.has(declared.symbol?.name)) weakConstantProblem(declaration, declared);
               fail(declaration, 'unsupported module constant type: ' + unsupportedType(checker.getTypeAtLocation(declaration.name)));
             }
             Object.assign(binding, { data: true, type, irName: root ? name : joinName('__tsr_m' + index, name) });
@@ -19930,6 +19934,21 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     if (WEAK_TYPES.has(held.symbol?.name) && held.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile()))) weakProblem(node, held);
     fail(node, 'unsupported field type: ' + unsupportedType(type));
   }
+  // A weak collection of a module that lacks something: what the others lack is asked for with it.
+  function weakConstantProblem(declaration, type) {
+    for (const module of modules.keys()) {
+      for (const other of module.statements.flatMap(statement => ts.isVariableStatement(statement) ? [...statement.declarationList.declarations] : [])) {
+        const held = ts.isIdentifier(other.name) && checker.getTypeAtLocation(other.name);
+        if (!held || !WEAK_TYPES.has(held.symbol?.name) || !held.symbol.declarations?.every(decl => isDefaultLibrary(decl.getSourceFile())) || ownedType(held)) continue;
+        try {
+          weakProblem(other, held);
+        } catch (error) {
+          leftForSharing(error);
+        }
+      }
+    }
+    weakProblem(declaration, type);
+  }
   function weakProblem(node, type) {
     const name = type.symbol?.name ?? type.aliasSymbol?.name;
     const [first, second] = checker.getTypeArguments(type);
@@ -25735,10 +25754,15 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const open = table && indexedRecords.get(recordOf(expr.type));
     if (table) for (const field of restFields) shareSymbolCollection(field.type, item);
     if (sharedRecordOf(expr.type) || sharedRecordOf(made)) {
-      for (const field of restFields) {
-        const held = definedOf(field.type) ?? nullishOf(field.type) ?? field.type;
-        if (field.name !== open?.key && isCollection(held)) failShared(item, shareableKind(held), 'object rest of an object whose fields change shares its collections');
-      }
+      const kinds = restFields.filter(field => field.name !== open?.key).map(field => definedOf(field.type) ?? nullishOf(field.type) ?? field.type).filter(isCollection);
+      kinds.forEach((held, index) => {
+        try {
+          failShared(item, shareableKind(held), 'object rest of an object whose fields change shares its collections');
+        } catch (error) {
+          // (All it needs is asked for at once.)
+          if (index === kinds.length - 1 || !leftForSharing(error)) throw error;
+        }
+      });
     }
     noteFlow(expr.type, made, item, names);
     const values = restFields.map(target => {
@@ -29823,7 +29847,18 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         }
         continue;
       }
-      const ir = statementsIr(statement, locals, result, inLoop);
+      let ir;
+      try {
+        if (leftOut.size && namesLeftOut(statement)) {
+          leaveOut(statement);
+          continue;
+        }
+        ir = statementsIr(statement, locals, result, inLoop);
+      } catch (error) {
+        if (!leftForSharing(error)) throw error;
+        leaveOut(statement);
+        continue;
+      }
       lowered.push(...ir);
       if (ir.some(divergesIr)) break;
     }
@@ -32280,12 +32315,9 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       return known;
     };
     for (const module of modules.keys()) {
-      (function scan(node) {
-        if (ts.isConditionalExpression(node) && !mayHoldObject(node)) {
-          // Nothing to consider.
-        } else if (ts.isUnionTypeNode(node) || ts.isConditionalExpression(node)) consider(checker.getTypeAtLocation(node));
-        ts.forEachChild(node, scan);
-      })(module);
+      for (const node of nodesOfKinds(module, K.UnionType, K.ConditionalExpression)) {
+        if (ts.isUnionTypeNode(node) || mayHoldObject(node)) consider(checker.getTypeAtLocation(node));
+      }
     }
     joinObjects();
     const groups = new Map();
@@ -37155,6 +37187,24 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     emitted.push(item);
     if (readsCount(currentFunction)) countBodies.push(item);
   }
+  // Whether the code that failed with `error` is left out, and what follows it still lowered: one
+  // lowering then finds all that has to be shared, and not the first need of each function. What it
+  // gives is dropped once anything is needed, so any code may be left out from then on.
+  function leftForSharing(error) {
+    if (error?.shareKind && !sharedKinds.has(error.shareKind)) needed.push(error);
+    return needed.length > 0;
+  }
+  // What a statement that is left out declares has no value: what a statement naming it needs is not
+  // known, and that is left out too.
+  const leftOut = new Set();
+  function leaveOut(statement) {
+    const declare = name => ts.isIdentifier(name) ? leftOut.add(checker.getSymbolAtLocation(name))
+      : name.elements.forEach(element => ts.isBindingElement(element) && declare(element.name));
+    if (ts.isVariableStatement(statement)) statement.declarationList.declarations.forEach(({ name }) => declare(name));
+  }
+  const namesLeftOut = node => ts.isIdentifier(node) && leftOut.has(ts.isShorthandPropertyAssignment(node.parent)
+    ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node))
+    || Boolean(ts.forEachChild(node, child => namesLeftOut(child) || undefined));
   function emitCallable({ binding: fn, implementation }) {
     if (fn.generic) return;
     const saved = typeSubst;
@@ -37166,8 +37216,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       isolatedBody(() => emitCallableBody(fn, implementation));
       markSource(emitted.slice(first).find(item => item.name === fn.name), implementation);
     } catch (error) {
-      if (!error?.shareKind || sharedKinds.has(error.shareKind)) throw error;
-      needed.push(error);
+      if (!leftForSharing(error)) throw error;
     } finally {
       typeSubst = saved;
       reasonParameters = savedReasons;
