@@ -338,7 +338,8 @@ pub(super) fn readable(source: &str) -> String {
                     }
                     return replace(known.0.len(), known.1);
                 }
-                return if import {
+                // (A function of the compiler's may have the name of a local.)
+                return if import || !path[len..].starts_with("::") {
                     end
                 } else {
                     replace("self::".len(), "")
@@ -624,9 +625,10 @@ pub(super) fn hoist_allows(source: &str) -> String {
     for lint in source.lines().filter_map(lints).flatten() {
         *counts.entry(lint).or_default() += 1;
     }
-    // (rustc says nothing of names that start with `_`, as the compiler's do until `plain_names`.)
+    // (Lints say nothing of names that start with `_`, as the compiler's do until `plain_names`.)
     if source.contains("__tsr_") || source.contains("__TSR_") {
         for lint in [
+            "clippy::useless_vec",
             "dead_code",
             "unused_assignments",
             "unused_mut",
@@ -698,9 +700,9 @@ mod tests {
         }
         assert_eq!(
             readable(
-                "let index: f64 = 0_f64; if let Some(a) = b { f(&[1_f64, 2_f64]) } vec![1_f64, 2_f64].len()"
+                "let index: f64 = self::__tsr_f(0_f64); if let Some(a) = b { f(&[1_f64, 2_f64]) } vec![1_f64, 2_f64].len()"
             ),
-            "let index: f64 = 0.0; if let Some(a) = b { f(&[1.0, 2.0]) } vec![1_f64, 2.0].len()"
+            "let index: f64 = self::__tsr_f(0.0); if let Some(a) = b { f(&[1.0, 2.0]) } vec![1_f64, 2.0].len()"
         );
     }
 
