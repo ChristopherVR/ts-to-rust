@@ -78761,6 +78761,11 @@ var testedReads = perConversion(WeakSet);
 var LATER_CALLS = /* @__PURE__ */ new Set(["then", "catch", "finally", "setTimeout", "setInterval", "queueMicrotask"]);
 var denseMaps = perConversion(WeakSet);
 var presentFinds = perConversion(WeakSet);
+function removesElements(node) {
+  if (typescript_default.isCallExpression(node) && typescript_default.isPropertyAccessExpression(node.expression) && ["pop", "shift", "splice"].includes(node.expression.name.text)) return true;
+  if (typescript_default.isBinaryExpression(node) && node.operatorToken.kind >= typescript_default.SyntaxKind.FirstAssignment && node.operatorToken.kind <= typescript_default.SyntaxKind.LastAssignment && typescript_default.isPropertyAccessExpression(node.left) && node.left.name.text === "length") return true;
+  return typescript_default.forEachChild(node, (child) => removesElements(child) || void 0) ?? false;
+}
 var WEAK_TYPES = /* @__PURE__ */ new Map([
   ["WeakMap", "weakmap"],
   ["WeakSet", "weakset"],
@@ -86964,7 +86969,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         else denseMaps.delete(call);
         const byValue = method !== "map" && callback && !typescript_default.isArrowFunction(callback) && !typescript_default.isFunctionExpression(callback);
         const takes = byValue && typeAt2(callback).getCallSignatures()[0]?.parameters[0];
-        const present = byValue && !(takes && checker.getTypeOfSymbolAtLocation(takes, callback).isUnion() && checker.getTypeOfSymbolAtLocation(takes, callback).types.some((part) => part.flags & typescript_default.TypeFlags.Undefined)) || method !== "map" && !byValue && callback && element && typescript_default.isIdentifier(element.name) && !element.initializer && !checker.getTypeAtLocation(element.name).isUnion() && !elementOf(info.items.type).startsWith("optional") && !insideCaughtBlock(call) && !caughtCalls(call);
+        const present = byValue && !(takes && checker.getTypeOfSymbolAtLocation(takes, callback).isUnion() && checker.getTypeOfSymbolAtLocation(takes, callback).types.some((part) => part.flags & typescript_default.TypeFlags.Undefined)) || method !== "map" && !byValue && callback && element && typescript_default.isIdentifier(element.name) && !element.initializer && !checker.getTypeAtLocation(element.name).isUnion() && !elementOf(info.items.type).startsWith("optional") && !insideCaughtBlock(call) && !caughtCalls(call) && !removesElements(callback.body);
         if (present) presentFinds.add(call);
         else presentFinds.delete(call);
         const allowed = method === "map" ? dense || holes.liveMap(call) : present ? true : byValue ? present || !elementOf(info.items.type).startsWith("optional") : callback && (typescript_default.isArrowFunction(callback) || typescript_default.isFunctionExpression(callback)) && !elementOf(info.items.type).startsWith("optional") && (!element || typescript_default.isIdentifier(element.name) && checker.getTypeAtLocation(element.name).isUnion() && checker.getTypeAtLocation(element.name).types.some((part) => part.flags & typescript_default.TypeFlags.Undefined));

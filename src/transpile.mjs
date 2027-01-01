@@ -375,6 +375,16 @@ const LATER_CALLS = new Set(['then', 'catch', 'finally', 'setTimeout', 'setInter
 const denseMaps = perConversion(WeakSet);
 // Calls of the find family whose callback takes no `undefined` (see readShared).
 const presentFinds = perConversion(WeakSet);
+// Whether code written here takes elements out of some array: `pop`, `shift`, `splice`, or a write
+// of `length`.
+function removesElements(node) {
+  if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+      && ['pop', 'shift', 'splice'].includes(node.expression.name.text)) return true;
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment && ts.isPropertyAccessExpression(node.left)
+      && node.left.name.text === 'length') return true;
+  return ts.forEachChild(node, child => removesElements(child) || undefined) ?? false;
+}
 // The weak collections and references, by their compiler type's name.
 const WEAK_TYPES = new Map([['WeakMap', 'weakmap'], ['WeakSet', 'weakset'], ['WeakRef', 'weakref'],
   ['FinalizationRegistry', 'finreg']]);
@@ -9793,7 +9803,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           // (So is a callback written here whose parameter is a plain name, where no catch clause could see it stop.)
           || method !== 'map' && !byValue && callback && element && ts.isIdentifier(element.name) && !element.initializer
             && !checker.getTypeAtLocation(element.name).isUnion() && !elementOf(info.items.type).startsWith('optional')
-            && !insideCaughtBlock(call) && !caughtCalls(call);
+            && !insideCaughtBlock(call) && !caughtCalls(call) && !removesElements(callback.body);
         if (present) presentFinds.add(call);
         else presentFinds.delete(call);
         const allowed = method === 'map' ? dense || holes.liveMap(call) : present ? true : byValue ? present || !elementOf(info.items.type).startsWith('optional')

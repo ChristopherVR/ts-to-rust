@@ -1056,8 +1056,23 @@ test('callback methods that cannot read a changing shared array live fail closed
   await rejects(t, [
     ['find', 'export function f(): string { const a = [1, 2]; const b = a; return String(a.find((x) => { b.pop(); return x > 5; })); }',
       /find of a shared array its callback may change cannot read it live/u],
+    ['find through length', 'export function f(): string { const a = [1, 2]; const b = a; return String(a.find((x) => { b.length = 0; return x > 5; })); }',
+      /find of a shared array its callback may change cannot read it live/u],
   ]);
 });
+
+test('a find whose callback adds or replaces elements of the shared array reads them live', t => compareStrings(t, `
+export function grows(): string {
+  const a = [1, 2]; const b = a; const seen: string[] = [];
+  const found = a.find((x, i) => { seen.push(x + '@' + i); if (b.length < 6) b.push(x + 10); return x > 10; });
+  return found + ':' + seen.join() + ':' + a.join();
+}
+export function replaced(): string {
+  const a = [1, 2, 3]; const b = a;
+  const found = a.find((x, i) => { b[i + 1] = 50; return x > 40; });
+  return found + ':' + b.join();
+}
+`, ['grows', 'replaced']));
 
 test('a shared collection a new Set, Map or array takes at once may change later in the statement', t => compareStrings(t, `
 interface Data { html?: string[]; list: string[]; pairs: [string, number][] }
