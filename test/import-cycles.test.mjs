@@ -104,3 +104,38 @@ import { SIZE } from './left2'; const DOUBLE = SIZE * 2; export const right = (n
 `, 'left2.ts': `
 import { right } from './right2'; export const SIZE = 4; export const left = (n: number): string => right(n);
 ` }]]));
+
+// (`right.ts` runs code before its last import, as a re-export below the constants of a module does.)
+test('a cycle with code before an import reads constants of modules outside it', t => compareAwaited(t, `
+export async function main(): Promise<string> { const { left } = await import('./left'); return left(3); }
+`, ['main'], { 'table.ts': `
+export const TABLE: readonly [string, number][] = [['a', 1], ['b', 2]]; export const say = (s: string): string => s + '!';
+`, 'left.ts': `
+import { TABLE, say } from './table';
+import { right } from './right';
+const FORMATS: Record<string, readonly [string, number][]> = { one: [['z', 9]], two: TABLE };
+export const LABEL = say(String(TABLE.length));
+export function left(n: number): string { return n > 0 ? right(n - 1) + LABEL : FORMATS['two']!.map(([k, v]) => k + v).join(); }
+`, 'right.ts': `
+import { left } from './left';
+const MARK = 'r';
+export { say } from './table';
+export const right = (n: number): string => n > 0 ? left(n - 1) + MARK : left(0);
+` }));
+
+test('a function of a cycle that reads what another module of it has yet to import fails closed', t => rejects(t, [['a constant', `
+export async function main(): Promise<string> { const { go } = await import('./mid'); return go(); }
+`, /part of an import cycle and may not be initialized yet/u, { 'mid.ts': `
+import { user } from './user';
+const M = 1;
+export { TABLE } from './table';
+export const size = (): number => SIZE + M;
+import { SIZE } from './size';
+export const go = (): string => user();
+`, 'table.ts': `
+export const TABLE: readonly [string, number][] = [['a', 1], ['b', 2]]; export const say = (s: string): string => s + '!';
+`, 'size.ts': `
+export const SIZE = 5;
+`, 'user.ts': `
+import { size } from './mid'; const N = size() * 2; export const user = (): string => 'n' + N;
+` }]]));

@@ -586,12 +586,40 @@ export function discoverModules(source, program, project, allowPackages, fail, c
         return order.every(importsFirst) ? new Map(order.map((module, i) => [module, i])) : new Map();
       });
   }
+  // The modules a module requests, itself left out.
+  const requests = new Map();
+  function requestsOf(module) {
+    if (!requests.has(module)) {
+      requests.set(module, [...new Set(module.statements.filter(statement => (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) && requested(statement))
+        .map(statement => dependencies.get(statement.moduleSpecifier)).filter(target => target && target !== module))]);
+    }
+    return requests.get(module);
+  }
+  // Whether `module` requests `target` through modules that do not lead back to it: none of them can
+  // be waiting for it, so they have all run when its code does, in whatever order.
+  function requestsAlone(module, target) {
+    const leadsBack = start => {
+      const seen = new Set([start]);
+      for (const at of seen) for (const next of requestsOf(at)) {
+        if (next === module) return true;
+        seen.add(next);
+      }
+      return false;
+    };
+    const seen = new Set([module]);
+    for (const at of seen) for (const next of requestsOf(at)) {
+      if (seen.has(next) || leadsBack(next)) continue;
+      if (next === target) return true;
+      seen.add(next);
+    }
+    return false;
+  }
   // Whether Node.js has run `target` when it runs the code of `module`.
   function ranBefore(target, module) {
     const position = evaluationOrder();
     if (!position) return false;
     if (position.has(module)) return position.has(target) && position.get(target) < position.get(module);
-    if (position.has(target)) return true;
+    if (position.has(target) || importsFirst(module) && requestsAlone(module, target)) return true;
     // (An empty order: one that is not known.)
     const orders = importedPositions().filter(order => !order.size || order.has(module));
     return orders.length > 0 && orders.every(order => order.has(target) && order.get(target) < order.get(module));
