@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 pub mod __tsr_map {
     use ::std::collections::HashMap;
     use ::std::hash::{BuildHasher, Hash, Hasher};

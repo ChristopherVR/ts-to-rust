@@ -117,6 +117,128 @@ console.log(seen.join(), JSON.stringify(doc, (key, value: unknown) => typeof val
 console.log(seen.length);
 `); });
 
+test('pairs holding an array, a Map or a missing value are taken apart', t => {
+  script(t, `
+const LINES: ReadonlyArray<readonly [string, ReadonlyArray<string>]> = [['l', ['b', 'e']], ['r', ['f']]];
+function a(): string { let s = ''; for (const [key, fields] of LINES) s += key + fields.length; return s; }
+function b(list: [string, string[]][]): string { let s = ''; for (const [key, fields] of list) s += key + fields.join('-'); return s; }
+function c(list: [string, string[]][]): string { let s = ''; for (const [key, fields] of list) { if (fields.length) s += key; } const [k, f] = list[0]!; return s + k + f.length; }
+console.log(a(), b([['x', ['1', '2']]]), c([['y', ['3']]]));
+`);
+  script(t, `
+type Row = [string, string[]];
+function f(rows: Row[]): string[] { const keep: string[][] = []; let s = ''; for (const [k, list] of rows) { s += k; keep.push(list); } keep[0]!.push('new'); return [s, keep.map(x => x.join('+')).join(), rows[0]![1].join()]; }
+console.log(f([['a', ['1', '2']], ['b', []]]).join(' | '));
+function g(pair: [string, number[]]): number { const [name, nums] = pair; nums.push(name.length); return pair[1].length; }
+console.log(g(['abc', [1, 2]]));
+`);
+  script(t, `
+const table: [string, Map<string, number>][] = [['m', new Map([['x', 1]])]];
+for (const [n, m] of table) { m.set(n, 5); } console.log([...table[0]![1]].join(';'));
+`);
+  script(t, `
+const rows: [string, number[]?][] = [['a', [1]], ['b']]; for (const [k, n] of rows) console.log(k, n?.length ?? 'none');
+`);
+});
+
+test('loops over one of two arrays, which the body may change', t => {
+  script(t, `
+interface Move { readonly n: { v: number }; readonly before: number }
+function move(list: readonly Move[], back: boolean): string { const out: number[] = []; for (const m of back ? [...list].reverse() : list) out.push(m.n.v); return out.join(); }
+const ms: Move[] = [{ n: { v: 1 }, before: 2 }, { n: { v: 2 }, before: 3 }]; console.log(move(ms, true), move(ms, false));
+`);
+  script(t, `
+function f(back: boolean): string { const a = [1, 2], b = [3]; let s = ''; for (const m of back ? a : b) { s += m; if (a.length < 5) a.push(m + 10); } return s; }
+console.log(f(true), f(false));
+`);
+  script(t, `
+function f(back: boolean): string { const a = [1, 2]; let s = ''; for (const m of back ? a : [7]) { s += m; if (a.length < 5) a.push(m + 10); } return s + a.length; }
+console.log(f(true), f(false));
+`);
+  script(t, `
+interface R { n: number }
+function f(list: R[] | undefined, back: boolean): string { let s = ''; for (const m of back ? list ?? [] : [{ n: 9 }]) s += m.n; for (const m of list ?? []) s += m.n; return s; }
+console.log(f(undefined, true), f([{ n: 1 }], true), f([{ n: 1 }], false));
+`);
+});
+
+test('properties chosen by a key and tested for being there', t => {
+  script(t, `
+interface Style { a?: string; b?: number; c?: boolean; d?: string[]; e?: { x: number }[]; f?: { k: string } }
+const FIELDS: ReadonlyArray<keyof Style> = ['a', 'd'];
+const LINES: ReadonlyArray<readonly [string, ReadonlyArray<keyof Style>]> = [['l', ['b', 'e']], ['r', ['f']]];
+const hasAny = (style: Style | undefined, keys: ReadonlyArray<keyof Style>) => keys.some(key => style?.[key] !== undefined);
+function run(style: Style | undefined): string { const out: string[] = []; if (hasAny(style, FIELDS)) out.push('F'); for (const [key, fields] of LINES) if (!hasAny(style, fields)) out.push(key); return out.join(); }
+console.log(run(undefined), run({ a: '' }), run({ d: [], b: 0 }), run({ e: [], f: { k: 'x' } }));
+`);
+  script(t, `
+interface Style { a: string; d: string[]; n?: number; o?: { k: number } }
+function show(s: Style, key: keyof Style): string { const v = s[key]; return v === undefined ? 'none' : Array.isArray(v) ? 'arr' + v.length : typeof v === 'object' ? 'obj' + v.k : String(v); }
+function any(s: Style | undefined, keys: readonly (keyof Style)[]): string { return keys.filter(k => s?.[k] != null).join(); }
+const st: Style = { a: 'x', d: ['p', 'q'], o: { k: 4 } };
+console.log(show(st, 'a'), show(st, 'd'), show(st, 'n'), show(st, 'o'), any(st, ['a', 'n', 'o', 'd']), any(undefined, ['a']));
+`);
+  script(t, `
+interface Style { a?: string; d?: string[]; o?: { k: number } }
+function show(s: Style | undefined, key: keyof Style): string { const v = s?.[key]; return v === undefined ? 'none' : Array.isArray(v) ? 'arr' + v.length : typeof v === 'object' ? 'obj' + v.k : String(v); }
+const st: Style = { a: 'x', d: ['p', 'q'] }; console.log(show(st, 'a'), show(st, 'd'), show(st, 'o'), show(undefined, 'o'));
+`);
+  script(t, `
+interface Style { a?: string; d?: string[] }
+const st: Style = { a: 'x', d: ['p'] }; const key: keyof Style = (['d', 'a'] as const)[st.d!.length - 1]!;
+const v = st[key]; if (Array.isArray(v)) v.push('more'); console.log(st.d!.join(), JSON.stringify(v));
+const w: string | string[] | undefined = st.d; st.d!.push('z'); console.log(JSON.stringify(w));
+`);
+});
+
+test('the undo of a pane, moved back and forth', t => {
+  script(t, `
+interface Pane { rows: number; cols: number; start?: { row: number }; label?: string | null }
+interface Win { view: { freeze?: Pane } }
+interface Move { readonly window: Win; readonly before: Pane | undefined; readonly after: Pane | undefined }
+function panesOf(list: Win[]): Map<Win, Pane | undefined> { const panes = new Map<Win, Pane | undefined>(); for (const w of list) panes.set(w, w.view.freeze); return panes; }
+const moves = (panes: ReadonlyMap<Win, Pane | undefined>): Move[] => [...panes].flatMap(([window, before]) => { const after = window.view.freeze; return after === before ? [] : [{ window, before, after }]; });
+function move(list: readonly Move[], to: 'before' | 'after'): void {
+  const from = to === 'before' ? 'after' : 'before';
+  for (const m of to === 'before' ? [...list].reverse() : list) { const { view } = m.window; if (JSON.stringify(view.freeze) !== JSON.stringify(m[from])) continue; if (m[to]) view.freeze = m[to]; else delete view.freeze; }
+}
+const ws: Win[] = [{ view: { freeze: { rows: 1, cols: 0 } } }, { view: {} }];
+const before = panesOf(ws); ws[0]!.view.freeze = { rows: 2, cols: 1, start: { row: 3 } }; ws[1]!.view.freeze = { rows: 5, cols: 5 };
+const ms = moves(before); console.log(ms.length, JSON.stringify(ws)); move(ms, 'before'); console.log(JSON.stringify(ws)); move(ms, 'after'); console.log(JSON.stringify(ws));
+`);
+});
+
+test('objects of a generic class known by instanceof', t => {
+  script(t, `
+class Base { id = 1; }
+class Box<T> extends Base { constructor(readonly v: T) { super(); } twice(): T[] { return [this.v, this.v]; } }
+const mk = (n: number): Base => n === 1 ? new Box<string>('s') : new Base();
+for (let i = 0; i < 2; i++) { const b = mk(i); if (b instanceof Box) console.log(b.twice().length, b.v); else console.log('base'); }
+`);
+  script(t, `
+class Base { id = 1; }
+class Box<T> extends Base { constructor(readonly v: T) { super(); } twice(): T[] { return [this.v, this.v]; } }
+const mk = (n: number): Base => n === 1 ? new Box<string>('s') : n === 2 ? new Box<number>(7) : new Base();
+for (let i = 0; i < 3; i++) { const b = mk(i); if (b instanceof Box) console.log(b.twice().length, b.v, b.id); else console.log('base', b.id); }
+`);
+  script(t, `
+class Def<K, V> extends Map<K, V> { constructor(readonly d: V) { super(); } override get(k: K): V { const v = super.get(k); if (v === undefined) { this.set(k, this.d); return this.d; } return v; } twice(k: K): V[] { return [this.get(k), this.get(k)]; } }
+class Def2 extends Def<string, number> { override get(k: string): number { return super.get(k) + 100; } }
+interface A { m: Map<string, number>; id: number }
+const mk = (n: number): A => ({ id: n, m: n === 2 ? new Def<string, number>(42) : n === 3 ? new Def2(1) : new Map() });
+for (let i = 1; i < 4; i++) { const a = mk(i); a.m.set('k', 2); if (a.m instanceof Def) console.log(a.m.twice('w').join('/'), a.m.get('v')); console.log(a.m.size); }
+`);
+});
+
+test('what set and add return is the collection', t => { script(t, `
+function f(): string { const m = new Map<string, number>([["a", 1]]); const r = m.set("b", 2); r.set('c', 3); m.delete('a'); return r.size + [...m.keys()].join() + [...r.keys()].join() + (r === m); }
+console.log(f()); function g(): number { const s = new Set<number>(); const t = s.add(1).add(2); s.add(3); return t.size; } console.log(g());
+`); });
+
+test('a set made for no type holds any value', t => { script(t, `
+function make<T>(): Set<T> { return new Set(); }
+const made = make(); made.add(1); made.add('1'); made.add(1); console.log(made.size);`); });
+
 test('what would give a copy is refused', t => rejects(t, [
   ['a callback that changes an element of a wider type', `interface Up { size: number }
 interface Full extends Up { type: string }

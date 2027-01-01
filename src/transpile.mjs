@@ -321,6 +321,8 @@ const unionOf = type => {
 // An ArrayBuffer or a view of one in a program whose buffers are shared (src/buffer-views.mjs).
 const bufferHandle = type => VIEW_HANDLES.includes(type);
 // A namespace (a number at run time) is wrapped as the union's namespace member.
+// Expressions that make a new array.
+const NEW_ARRAYS = new Set(['arrayslice', 'arrayconcat', 'arraysort', 'arrayliteral', 'arrayfill', 'arrayrange', 'arrayflat']);
 const unionWrapOp = member => member === 'module' ? 'wrapmodule' : 'wrap';
 const unionType = members => {
   const order = members.some(member => member?.startsWith('func<')) ? UNION_PRIMITIVES : UNION_ORDER;
@@ -4984,7 +4986,9 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       if (collection && node) value = owned(value, node);
       const name = '__tsr_chain' + chainCount++;
       value = { type: optionalOf(union.type), checked: value.checked, ir: { kind: 'optionalchain', input: value.ir, name,
-        then: { kind: 'union', op: unionWrapOp(member), value: { kind: collection ? 'move' : 'variable', name }, type: union.type } } };
+        // (A field keeps its array: the union holds a copy, which `owned` checked is exact.)
+        then: { kind: 'union', op: unionWrapOp(member), type: union.type,
+          value: { kind: collection ? value.ir?.kind === 'field' ? 'copy' : 'move' : 'variable', name } } } };
       if (value.type === target) return value.ir;
     }
     // Rewrap each possible member, keeping undefined. A guard may have
@@ -5444,6 +5448,9 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     // `flowNode` is TypeScript's internal link from a reference to its control flow graph.
     const start = reference.flowNode;
     if (!start || optionsAt(reference).noUncheckedIndexedAccess) return false;
+    // (Held as one that may be missing only until a `try` or its `catch` gives it a value.)
+    const declared = ts.isIdentifier(reference) && checker.getSymbolAtLocation(reference)?.valueDeclaration;
+    if (declared && ts.isVariableDeclaration(declared) && ts.isIdentifier(declared.name) && !declared.initializer && assignedInTry(declared)) return false;
     const same = (a, b) => {
       a = stripParens(a);
       b = stripParens(b);
@@ -9765,6 +9772,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       && node.expression.text === 'Array' && builtin(node.expression) && node.arguments?.length === 1;
   }
 
+  // `Array(n).fill(value)`, an `any[]` to TypeScript, where an array of a known type is expected.
+  function filledConstruction(node) {
+    return ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && !q(node.expression)
+      && node.expression.name.text === 'fill' && isArrayConstruction(stripParens(node.expression.expression))
+      && !dynamic.isDynamic(filledArrayType(node));
+  }
+
   // `const items: T[] = new Array(n);` followed at once by a loop that writes every element in
   // order (`for (let i = 0; i < n; i++) { ...; items[i] = value; }`, with nothing else using
   // `items`, `i` or what `n` reads): no hole is ever seen, so the array starts empty and each
@@ -10601,7 +10615,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     }
     const listed = instanceViews.call(node, locals);
     if (listed) return listed;
-    const dynamicValue = !recordKeys && dynamic.expression(node, locals);
+    const dynamicValue = !recordKeys && !filledConstruction(node) && dynamic.expression(node, locals);
     if (dynamicValue) return dynamicValue;
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isCallExpression(node)
         || ts.isNonNullExpression(node)) {
@@ -11812,7 +11826,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         const argument = atNode.flags & ts.TypeFlags.TypeParameter ? typeSubst.get(atNode) : undefined;
         const definedArgument = typeof argument === 'string' && !definedOf(argument) && !nullishOf(argument);
         if (definedOf(local.type) && ts.isIdentifier(node)
-            && (mayBeEmpty(declared) || declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter))
+            && (local.assignedLater || mayBeEmpty(declared) || declared.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter))
             && !mayBeEmpty(atNode) && (!(atNode.flags & ts.TypeFlags.TypeParameter) || definedArgument)) {
           // A present Error, also one narrowed to a class extending Error.
           if (definedOf(local.type) === 'error') return readReason(node, locals, { kind: 'unwrap', value: read.ir });
@@ -12234,7 +12248,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       }
       const negate = node.operatorToken.kind === K.ExclamationEqualsEqualsToken
         || node.operatorToken.kind === K.ExclamationEqualsToken;
-      return { type: 'bool', ir: { kind: 'isundefined', value: value.ir, negate } };
+      return { type: 'bool', ir: { kind: 'isundefined', value: chosenPresence(value.ir) ?? value.ir, negate } };
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.CommaToken) {
       // `a, b, c` as a value: each operand in order, the last one's value the result. The
@@ -25770,9 +25784,28 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       // repeated await. Namespace slots were skipped above and null stays null.
       const value = item.initializer && read.type === 'unit'
         ? expression(item.initializer, locals) : elementDefault(item, read, locals);
+      if (ts.isIdentifier(item.name) && !item.initializer && isCollection(read.type)) {
+        statements.push(heldCollection(item, read, mutable, locals));
+        return;
+      }
       statements.push(...bindTarget(item.name, value, mutable, locals));
     });
     return statements;
+  }
+
+  // An array or typed array a tuple holds, bound to a name: neither the tuple nor a const local can
+  // change it, so a copy is indistinguishable from the shared value.
+  function heldCollection(item, read, mutable, locals) {
+    const symbol = checker.getSymbolAtLocation(item.name);
+    const changes = mutable ?? assignedIn(symbol, currentFunction);
+    const copy = elementOf(read.type) ? { kind: 'arrayconcat', type: read.type, parts: [read.ir] }
+      : numericTyped(read.type) ? { kind: 'typednew', type: read.type, source: read.ir } : undefined;
+    if (!copy || changes || pushedArrays.has(symbol)) {
+      failShared(item, shareableKind(read.type), 'a collection a tuple holds cannot change under another name (JavaScript shares it); copy it explicitly');
+    }
+    loopBorrowed.add(symbol);
+    const local = bindLocal(item.name, { type: read.type, mutable: false, loopBorrow: true }, locals);
+    return { kind: 'let', name: local.name, type: local.type, mutable: false, value: copy };
   }
 
   // `[a, ...rest]` of a tuple: a new tuple (or array) of the elements from there on. An element
@@ -26413,7 +26446,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           return [{ kind: 'let', name: local.name, type, mutable: changes, value: { kind: 'undefined', type } }];
         }
         if (assignedInTry(decl) && (recordOf(type) || classOf(type) || handleOf(type)) && optionalOf(type) && !mayBeEmpty(checked)) {
-          const local = bindLocal(decl.name, { type: optionalOf(type), mutable: true }, locals);
+          const local = bindLocal(decl.name, { type: optionalOf(type), mutable: true, assignedLater: true }, locals);
           return [{ kind: 'let', name: local.name, type: optionalOf(type), mutable: true, value: { kind: 'undefined', type: optionalOf(type) } }];
         }
         const local = bindLocal(decl.name, { type, mutable: true }, locals);
@@ -30348,6 +30381,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         const element = input.type === 'bytes' || numericTyped(input.type) ? 'f64' : bigTyped(input.type) ? 'bigint' : elementOf(input.type);
         if (!element) fail(node.expression, 'for...of requires an array, a typed array or a string');
         const iterated = ts.isIdentifier(iteratedNode) && checker.getSymbolAtLocation(iteratedNode);
+        let held = iterated ? [iterated] : [];
+        // `for (const move of back ? [...moves].reverse() : moves)`: the loop goes through an array of
+        // its own, which reads the same while the body does not change the one chosen.
+        if (elementOf(input.type) && borrowedArm(input.ir)) {
+          held = chosenLocals(iteratedNode).filter(symbol => !iterating.has(symbol));
+          input = copyOf(input, node.expression);
+        }
         if (arrayMethod === 'entries' || arrayMethod === 'keys') {
           // Each step binds the index (a number) and, for entries(), the element.
           if (scope !== ts.NodeFlags.Const) fail(list, `for...of over ${arrayMethod}() requires a const binding`);
@@ -30381,7 +30421,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
             name = '__tsr_entry' + forOfEntries++;
             bodyScope.set(Symbol(name), { name, type: element, mutable: false, parameter: true });
           }
-          if (iterated) iterating.add(iterated);
+          held.forEach(symbol => iterating.add(symbol));
           try {
             const body = [...prefix, ...lowerList(statements, bodyScope, result, true)];
             generators.checkSuspendedLoop(node, input);
@@ -30419,7 +30459,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
             }
             return [start, { kind: 'forof', name, mutable: false, input: input.ir, body }];
           } finally {
-            if (iterated) iterating.delete(iterated);
+            held.forEach(symbol => iterating.delete(symbol));
           }
         }
         const bodyScope = new Map(locals);
@@ -30474,7 +30514,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
             ] },
           ];
         }
-        if (iterated) iterating.add(iterated);
+        held.forEach(symbol => iterating.add(symbol));
         try {
           const body = [...unpacked,
             ...lowerList((ts.isBlock(node.statement) ? node.statement.statements : [node.statement]), bodyScope, result, true)];
@@ -30505,7 +30545,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           }
           return [{ kind: 'forof', name: local.name, mutable, input: input.ir, body }];
         } finally {
-          if (iterated) iterating.delete(iterated);
+          held.forEach(symbol => iterating.delete(symbol));
         }
       })();
       liveUnsupported(node);
@@ -30965,7 +31005,17 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         // A `never` argument (`Result<never, E>`): no value of it exists to be held any other way.
         : argument.flags & (ts.TypeFlags.Never | ts.TypeFlags.Any) ? DYN : undefined));
     if (args.some(argument => !argument)) return undefined;
-    return genericInstance(info, args, node, references, type);
+    const instance = genericInstance(info, args, node, references, type);
+    if (node && !instance.anyAt && references.some(argument => argument.flags & ts.TypeFlags.Any) && instanceTested(node)) instance.anyAt = node;
+    return instance;
+  }
+  // Whether TypeScript types a name by an `instanceof` test, which leaves the class's type arguments open.
+  function instanceTested(node) {
+    const bare = stripParens(node);
+    if (!ts.isIdentifier(bare) && !ts.isPropertyAccessExpression(bare)) return false;
+    const symbol = checker.getSymbolAtLocation(bare);
+    const declared = symbol?.valueDeclaration && checker.getTypeOfSymbolAtLocation(symbol, symbol.valueDeclaration);
+    return Boolean(declared) && declared !== checker.getTypeAtLocation(bare);
   }
 
   // The class compiled from a generic class for value types `args`: its fields, members and
@@ -36174,6 +36224,32 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
   function exactCopy(value, node) {
     return flatCollection(value.type) && node && aliasesOf().copyExact(stripAssertions(node));
   }
+  // `style?.[key]`, tested for `undefined` only: whether the property chosen is there, without the
+  // union its value would be put in.
+  function chosenPresence(ir) {
+    if (ir.kind === 'optionalchain') return given(chosenPresence(ir.then), then => ({ ...ir, then }));
+    if (ir.kind === 'conditional') {
+      return given(chosenPresence(ir.yes), yes => given(chosenPresence(ir.no), no => ({ ...ir, yes, no })));
+    }
+    if (ir.kind === 'undefined') return { kind: 'undefined', type: optionalOf('bool') };
+    if (ir.kind === 'some') return given(chosenPresence(ir.value), value => ({ ...ir, value }));
+    return ir.kind === 'union' && ir.op === 'wrap' && isHeld(ir.value) ? TRUE : undefined;
+    function given(part, build) { return part && build(part); }
+    function isHeld(value) { return ['variable', 'move', 'copy'].includes(value.kind) || value.kind === 'field' && isHeld(value.input); }
+  }
+  // Whether a choice may give an array held elsewhere.
+  function borrowedArm(ir, chosen = false) {
+    if (ir.kind === 'group') return borrowedArm(ir.value, chosen);
+    if (ir.kind === 'conditional') return borrowedArm(ir.yes, true) || borrowedArm(ir.no, true);
+    return chosen && (ir.kind === 'variable' || ir.kind === 'field');
+  }
+  // The locals a choice may give.
+  function chosenLocals(node) {
+    node = stripAssertions(node);
+    if (ts.isConditionalExpression(node)) return [...chosenLocals(node.whenTrue), ...chosenLocals(node.whenFalse)];
+    const symbol = ts.isIdentifier(node) && checker.getSymbolAtLocation(node);
+    return symbol ? [symbol] : [];
+  }
   // An owned copy of a flat collection value (see `flatCollection`).
   function copyOf(value, node) {
     const type = definedOf(value.type) ?? value.type;
@@ -36181,6 +36257,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     // A choice copies the value it chooses (`onA ? augA : augB`).
     const copy = ir => ir.kind === 'conditional' ? { ...ir, yes: copy(ir.yes), no: copy(ir.no) }
       : ir.kind === 'group' ? copy(ir.value)
+      : NEW_ARRAYS.has(ir.kind) ? ir
       : elementOf(type) ? { kind: 'arrayslice', input: ir, start: { kind: 'literal', type: 'f64', value: '0' } }
       : { kind: 'mapcopy', input: ir };
     return { type, ir: copy(value.ir) };
@@ -36655,16 +36732,19 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     });
   }
 
-  // Whether a `try` statement assigns a variable declared outside it.
+  // Whether a `try` block and its `catch` clause each assign a variable declared outside them.
   function assignedInTry(decl) {
     const symbol = checker.getSymbolAtLocation(decl.name);
-    return nodesNamed(decl.getSourceFile(), [decl.name.text]).some(use => {
-      if (use === decl.name || checker.getSymbolAtLocation(use) !== symbol || !assignmentTarget(use)) return false;
-      for (let node = use.parent; node && !ts.isFunctionLike(node); node = node.parent) {
-        if (ts.isTryStatement(node)) return node.pos > decl.pos;
+    const blocks = new Set(), clauses = new Set();
+    for (const use of nodesNamed(decl.getSourceFile(), [decl.name.text])) {
+      if (use === decl.name || checker.getSymbolAtLocation(use) !== symbol || !assignmentTarget(use)) continue;
+      for (let node = use; node && !ts.isFunctionLike(node) && node.pos > decl.pos; node = node.parent) {
+        if (!ts.isTryStatement(node.parent)) continue;
+        if (node === node.parent.tryBlock) blocks.add(node.parent);
+        else if (node === node.parent.catchClause) clauses.add(node.parent);
       }
-      return false;
-    });
+    }
+    return [...blocks].some(statement => clauses.has(statement));
   }
   // Whether a name is what an assignment gives a value (also in a pattern).
   function assignmentTarget(node) {

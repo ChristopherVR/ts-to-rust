@@ -579,6 +579,16 @@ export function createWidening(ctx) {
   }
   // (The other classes of the union too: a `Tree<number>` narrowed to a branch has leaves.)
   function settle() {
+    // `if (shape instanceof Box) shape.value`, a `Box<any>` to TypeScript: the program's own instances
+    // of the class. One is written out for its types (src/specialize.mjs); of several, the parameters are erased.
+    for (const info of ctx.classList()) {
+      if (!info.anyAt || constructed.has(info)) continue;
+      const others = [...constructed].filter(other => other.template === info.template);
+      if (others.length > 1) for (const other of others) eraseBetween(other, info);
+      if (others.length === 1) {
+        ctx.fail(info.anyAt, `${info.tsName} is generic, and instanceof does not tell its type arguments: assert them (x as ${info.tsName}<string>)`);
+      }
+    }
     for (const [info, taken] of widened) {
       if (!constructed.has(info)) continue;
       for (const other of taken) {

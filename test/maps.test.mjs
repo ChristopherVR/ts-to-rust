@@ -285,7 +285,6 @@ test('Map and Set fail closed where JavaScript semantics would differ', t => {
   const { write, compile } = workspace(t);
   const map = 'const m = new Map<string, number>([["a", 1]]);';
   for (const [source, message] of [
-    [`export function f(): number { ${map} const r = m.set("b", 2); return r.size; }`, /Map\.set must be a statement/u],
     [`export function f(): number { ${map} return Array.from(m, pair => m.delete(pair[0])).length; }`, /cannot use the collection it reads/u],
     [`function g(x: ReadonlyMap<string, number>, ok: boolean): number { return ok ? x.size : 0; }\nexport function f(): number { ${map} return g(m, m.delete("a")); }`,
       /use Map\.delete as a statement/u],

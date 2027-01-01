@@ -1281,6 +1281,7 @@ impl<'m> Emitter<'m> {
                 match number {
                     // `this[i] = value`: an array index is stored as an integer.
                     Some((_, text)) => {
+                        self.require_helpers(&["dict_number_set"]);
                         (Scalar::Void, format!("set_number({key}, {value}, {text})"))
                     }
                     None => (Scalar::Void, format!("set({key}, {value})")),

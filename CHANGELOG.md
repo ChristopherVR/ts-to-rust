@@ -1667,6 +1667,11 @@ Host APIs:
 - `views.set(sheet, known.add(view))`, `views.get(sheet) ?? []` of a set, and calls made only for what their callback does
   (`JSON.stringify(value, visit);`).
 - `value === true` in a function that is also called with text or numbers.
+- `for (const [key, fields] of pairs)` where a pair holds an array, and `for (const move of back ? [...moves].reverse() : moves)`.
+- `style?.[key] !== undefined` and other reads by a key of properties that hold arrays.
+- `shape instanceof Box` of a generic class: reading the object's values stopped the Rust program. With one use of the class it is
+  written out for its types; with several, its values are held as dynamic ones.
+- The Map and Set helper no longer gives warnings about its unused parts in a program's own build.
 - `JSON.stringify` with a replacer function of an object whose arrays the program shares is refused. The Rust program stopped there.
 - Converting a large program takes less time: its names are looked up in one walk of the program, and what has to be shared is
   found in fewer passes.

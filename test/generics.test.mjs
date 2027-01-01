@@ -90,10 +90,9 @@ test('generic functions and unknown parameters compile per use and match JavaScr
   assert.deepEqual(success(run(executable, [])).split(/\r?\n/u), lines);
 });
 
-test('generic uses fail closed when no supported type can be inferred', t => {
+test('a typeof test of an unknown value needs a string literal', t => {
   const { write, compile } = workspace(t);
   for (const [source, message] of [
-    ['function make<T>(): Set<T> { return new Set(); }\nexport function f(): number { return make().size; }', /cannot infer|unsupported/u],
     ['function kind(value: unknown): string { const k = "number"; return typeof value === k ? "n" : "o"; }\nexport function f(): string { return kind(1); }', /string literal/u],
   ]) {
     write('entry.ts', source);

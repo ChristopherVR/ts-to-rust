@@ -31,3 +31,29 @@ export function text(): string { return parse('"s"'); }
 export function broken(): string { return parse('{bad'); }
 `, ['number', 'text', 'broken']);
 });
+
+test('locals only a try block assigns, whose catch clause leaves, and both without noUncheckedIndexedAccess', async t => {
+  await compareStrings(t, `
+class Box { constructor(readonly v: number) {} }
+function only(text: string): Box {
+  let box: Box;
+  try { if (text === 'bad') throw new Error('x'); box = new Box(1); } catch (e) { throw new Error('Invalid: ' + (e as Error).message); }
+  return box;
+}
+function both(n: number): Box {
+  let box: Box;
+  try { if (n < 0) throw new Error('x'); box = new Box(n); } catch { box = new Box(7); }
+  return box;
+}
+function nested(n: number): string {
+  let box: Box;
+  for (;;) { try { if (n < 3) throw new Error('low'); box = new Box(n); break; } catch { n++; } }
+  return String(box.v);
+}
+export function run(): string {
+  let message = '';
+  try { only('bad'); } catch (e) { message = (e as Error).message; }
+  return [only('ok').v, message, both(-1).v, both(2).v, nested(0)].join();
+}
+`, ['run'], {}, false, { noUncheckedIndexedAccess: false });
+});

@@ -145,6 +145,16 @@ impl<T: Clone> Dict<T> {
             None => self.get(&text(key)),
         }
     }
+    /// `dict[n] = value` of a number key.
+    pub fn set_number(&mut self, key: f64, value: T, text: impl FnOnce(f64) -> Vec<u16>) {
+        match number_index(key) {
+            Some(index) => {
+                self.ints.insert(index, value);
+            }
+            None => self.set(text(key), value),
+        }
+    }
+
     /// Property order: array indexes ascending, then other keys in insertion order.
     pub fn keys(&self) -> Vec<Vec<u16>> {
         self.ints
