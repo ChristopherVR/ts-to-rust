@@ -2017,3 +2017,20 @@ test('emitDecoratorMetadata fails closed', t => {
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /emitDecoratorMetadata is unsupported/u);
 });
+
+// (`dead` is refused first: the program converts without the code that never runs, src/unreached-code.mjs.)
+test('decorated classes stay whole in a program converted without the code that never runs', t => {
+  matchesNode(t, { 'entry.ts': `const dead = (source: ReadonlyMap<string, number> | (() => symbol)): void => { void source; };
+const calls: string[] = [];
+function logged(target: (this: Service, n: number) => number, context: ClassMethodDecoratorContext): (this: Service, n: number) => number {
+  const label = describe(String(context.name));
+  return function (this: Service, n: number): number { calls.push(label); return target.call(this, n) + 1; };
+}
+function describe(name: string): string { return '<' + name + '>'; }
+class Service {
+  @logged twice(n: number): number { return this.scale(n); }
+  private scale(n: number): number { return n * 2; }
+}
+export function main(): string { return new Service().twice(4) + calls.join(); }
+` });
+});

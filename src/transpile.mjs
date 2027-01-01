@@ -744,6 +744,9 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
   return { program, host, units, environment: lowered?.environment ?? [], errorsOf, checkWhole };
 }
 
+// What `convert` throws where code that never runs was taken out of a refused program.
+const REDUCED = Symbol('reduced');
+
 function analyzeProgram(input, project, options, types) {
   const { allowPackages = [], compilePackages = [], interopPackages = [], isolatedExports = false, target = 'node' } = options;
   let prepared = types.prepared ?? prepareProgram(input, project, options, types);
@@ -916,6 +919,14 @@ function analyzeProgram(input, project, options, types) {
       }
     }
   };
+  // (A program that is refused is converted without the code that never runs, and refused for what the
+  // rest is refused for: see src/unreached-code.mjs.)
+  let whole = true;
+  const reduce = () => {
+    if (!whole) return false;
+    whole = false;
+    return follow({ program: withoutUnreachedCode(program, source, host, errorsOf) ?? program, host }).changed;
+  };
   const convert = (source, program) => {
     claims = stops = false;
     try {
@@ -923,6 +934,8 @@ function analyzeProgram(input, project, options, types) {
       return stops && holdAll(source, program) || lowered;
     } catch (error) {
       if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('refused: ' + error.message);
+      // (The caller converts what is left, as this call keeps the program it was given.)
+      if (reduce()) throw REDUCED;
       if (error?.unlinked) throw error;
       // Element writes at an index not shown to be an array index are written with a test first
       // (src/index-writes.mjs), only for a program that is refused for one.
@@ -973,23 +986,16 @@ function analyzeProgram(input, project, options, types) {
   checkWhole(program);
   let first;
   try {
-    first = convert(source, program);
+    try {
+      first = convert(source, program);
+    } catch (error) {
+      if (error !== REDUCED) throw error;
+      unproven = false;
+      first = convert(source, program);
+    }
     if (!narrowed) return first;
   } catch (error) {
     if (first) throw error;
-    // Refused for code that never runs: converted without such code, and refused for what it is
-    // refused for then (src/unreached-code.mjs).
-    const reached = withoutUnreachedCode(error, program, source, host, errorsOf);
-    if (reached) {
-      unproven = false;
-      try {
-        return convert(reached.getSourceFile(input), reached);
-      } catch (failure) {
-        error = failure;
-      }
-      program = reached;
-      source = program.getSourceFile(input);
-    }
     // No other way to write the program gives it the code of a package.
     if (error?.unlinked) throw error;
     // Functions used before they are declared (src/early-functions.mjs), tests of whether a function
