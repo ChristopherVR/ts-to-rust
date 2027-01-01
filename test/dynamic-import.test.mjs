@@ -100,7 +100,9 @@ const EXPECTED = [
 
 // Runs `names` of the program (entry.ts and `modules`) as ES modules on Node 24, when this is
 // Node 24, and compiled; both must give `expected`. `nodeNext` compiles under NodeNext (for .cts).
+// (Without `expected`, what Node.js gives: its timing is that of version 24.)
 async function traces(t, entry, modules, names, expected, nodeNext = false) {
+  if (!expected && process.versions.node.split('.')[0] !== '24') return t.skip('times import() as Node.js 24 does');
   const { root, run, write, compile } = workspace(t);
   write('entry.ts', entry);
   for (const [path, text] of Object.entries(modules)) write(path, text);
@@ -122,6 +124,7 @@ async function traces(t, entry, modules, names, expected, nodeNext = false) {
     const program = await import(pathToFileURL(join(out, 'entry.js')).href);
     const actual = [];
     for (const name of names) actual.push(`${name}: ${(await program[name]()).trimEnd()}`);
+    expected ??= actual;
     assert.deepEqual(actual, expected);
   }
   success(compile());
@@ -1218,44 +1221,117 @@ const tableOf = (type, made) => "import { Glyph } from './glyph.js';\nimport { N
 test('the code an import() loads runs the methods of the classes it names alone', t => traces(t, SAYS, {
   'noisy.ts': NOISY, 'glyph.ts': glyph('private'), 'table.ts': tableOf('Glyph', 'new Glyph()'),
 }, ['run'], ['run: aa-a,bb-b']));
-test('the code an import() loads may run the methods of any class that fits', t => rejects(t, [
-  ['a class that fits', SAYS, /does something the outside can see/u, { 'noisy.ts': NOISY, 'glyph.ts': glyph('private'),
-    'table.ts': tableOf('{ put(text: string): string }', 'new Noisy()') }],
-  ['a class extending it', SAYS, /does something the outside can see/u, {
+for (const [label, type, modules] of [
+  ['a class that fits', '{ put(text: string): string }', { 'noisy.ts': NOISY, 'glyph.ts': glyph('private') }],
+  ['a class extending it', 'Glyph', {
     'noisy.ts': "import { Glyph } from './glyph.js';\nexport class Noisy extends Glyph { override put(text: string): string { console.log(text); return super.put(text); } }\n",
-    'glyph.ts': glyph('private'), 'table.ts': tableOf('Glyph', 'new Noisy()') }],
-  ['a class that fits one without private members', SAYS, /does something the outside can see/u, {
-    'noisy.ts': "export class Noisy { lines: string[] = []; put(text: string): string { console.log(text); return text; } }\n",
-    'glyph.ts': glyph(''), 'table.ts': tableOf('Glyph', 'new Noisy()') }],
-]));
+    'glyph.ts': glyph('private') }],
+]) {
+  const logged = Object.fromEntries(Object.entries(modules).map(([path, text]) => [path, text.includes('console.log')
+    ? "import { said } from './said.js';\n" + text.replace('console.log(text)', 'said.push(text)') : text]));
+  test('the code an import() loads may run the methods of any class that fits: ' + label, t => traces(t, `import { said } from './said.js';
+${SAYS.replace("  const { TABLE", "  said.push('first');\n  const { TABLE").replace('TABLE.join()', "TABLE.join() + ' ' + said.join()")}`, {
+    ...logged, 'said.ts': 'export const said: string[] = [];\n', 'table.ts': tableOf(type, 'new Noisy()') }, ['run']));
+}
+
+
+// A module whose code something else can see runs when Node.js runs it: when an import() loads it.
+const RAN = "export const log: string[] = [];\nexport function ticks(n: number): Promise<void> {\n  let chain = Promise.resolve();\n"
+  + "  for (let i = 1; i <= n; i++) { const k = i; chain = chain.then(() => { log.push('' + k); }); }\n  return chain;\n}\n"
+  + "export const message = (error: unknown): string => error instanceof Error ? error.message : 'other';\n";
+const says = (name, imports = [], after = '') => "import { log } from './log.js';\n" + imports.map(path => `import './${path}.js';\n`).join('')
+  + `log.push('${name} runs');\n${after}export const ${name} = '${name}'.toUpperCase();\n`;
+const GRAPH = {
+  'log.ts': RAN, 'dep.ts': says('dep'), 'middle.ts': says('middle', ['dep']), 'top.ts': says('top', ['middle']),
+  'bad.ts': "import { log } from './log.js';\nlog.push('bad runs');\nif (log.length > 0) throw new Error('bad ' + log.length);\nexport const bad = 1;\n",
+  'after.ts': says('after'), 'failing.ts': says('failing', ['bad', 'after']),
+  'busy.ts': says('busy', ['dep'], "queueMicrotask(() => { log.push('microtask'); });\nvoid Promise.resolve().then(() => { log.push('job'); });\n"),
+};
+const loads = (names, after = {}) => `import { log, message, ticks } from './log.js';
+export const started = Date.now();
+${names.map(name => `async function ${name}(): Promise<void> { try { log.push((await import('./${name}.js')).${name} + ''); } catch (error) { log.push('${name} threw ' + message(error)); } }`).join('\n')}
+async function later(n: number, load: () => Promise<void>): Promise<void> { let chain = Promise.resolve(); for (let i = 0; i < n; i++) chain = chain.then(() => {}); await chain; await load(); }
+export async function run(): Promise<string> {
+  const chain = ticks(40);
+  await Promise.all([${names.map(name => after[name] ? `later(${after[name]}, ${name})` : `${name}()`).join(', ')}]);
+  await chain;
+  log.push('again');
+  const second = ticks(20);
+${names.map(name => `  await ${name}();\n`).join('')}  await second;
+  return log.join(' ');
+}
+`;
+for (const [label, names, after] of [['one', ['dep']], ['a graph', ['top']], ['one and its dependency', ['middle', 'dep']], ['a dependency and two above it', ['dep', 'top', 'middle']],
+  ['one that throws', ['bad']], ['one whose dependency throws', ['failing', 'after', 'bad']], ['one whose dependency throws, then the rest', ['failing', 'bad', 'after'], { bad: 9, after: 25 }],
+  ['one that leaves jobs', ['busy']], ['a graph while it loads', ['top', 'dep', 'middle'], { dep: 3, middle: 6 }], ['a graph once it is loaded', ['top', 'dep'], { dep: 20 }]]) {
+  test('code that an import() runs: ' + label, t => traces(t, loads(names, after), GRAPH, ['run']));
+}
 
 const LAZY = 'export const started = Date.now();\nexport async function f(): Promise<number> { return (await import(\'./lazy.js\')).N; }\n';
-test('code of a module only import() loads that something outside it can see fails at conversion', t => rejects(t, [
-  ['output', LAZY, /does something the outside can see/u, { 'lazy.ts': "console.log('loaded');\nexport const N = [1].length;" }],
-  ['the clock', LAZY, /does something the outside can see/u, { 'lazy.ts': 'export const N = Date.now() % 2;' }],
-  ['state of a loaded module', "import { log } from './log.js';\nexport function g(): number { return log.length; }\n" + LAZY,
-    /uses log of a module something else loads/u,
-    { 'log.ts': "export const log: string[] = [];", 'lazy.ts': "import { log } from './log.js';\nlog.push('x');\nexport const N = log.length;" }],
-  ['a list that changes', "import type {} from './lazy.js';\n" + LAZY + "export async function g(): Promise<void> { (await import('./other.js')).change(); }\n", /uses list of a module something else loads/u,
-    { 'data.ts': "export const list: number[] = [1];", 'other.ts': "import { list } from './data.js';\nexport function change(): void { list.push(2); }",
-      'lazy.ts': "import { list } from './data.js';\nexport const N = [...list].length;" }],
-  ['a list a function changes', "import type {} from './lazy.js';\n" + LAZY + "export async function g(): Promise<void> { (await import('./other.js')).change(); }\n", /uses list of a module something else loads/u,
-    { 'data.ts': "export const list: number[] = [1];", 'other.ts': "import { list } from './data.js';\nexport function change(): void { ((items: number[]) => { items[0] = 5; })(list); }",
-      'lazy.ts': "import { list } from './data.js';\nexport const N = [...list].length;" }],
-  ['a read-only list asserted to change', "import type {} from './lazy.js';\n" + LAZY + "export async function g(): Promise<void> { (await import('./other.js')).change(); }\n", /uses list of a module something else loads/u,
-    { 'data.ts': "export const list: readonly number[] = [1];", 'other.ts': "import { list } from './data.js';\nexport function change(): void { (list as number[]).push(2); }",
-      'lazy.ts': "import { list } from './data.js';\nexport const N = [...list].length;" }],
-  ['a list asserted to be another and kept', "import type {} from './lazy.js';\n" + LAZY + "export async function g(): Promise<void> { (await import('./other.js')).change(); }\n", /uses list of a module something else loads/u,
-    { 'data.ts': "export const list: readonly number[] = [1];", 'other.ts': "import { list } from './data.js';\nexport function change(): void { const items = list as number[]; items.push(2); }",
-      'lazy.ts': "import { list } from './data.js';\nexport const N = [...list].length;" }],
-  ['a list that changes, taken from an object', "import type {} from './lazy.js';\n" + LAZY + "export async function g(): Promise<void> { (await import('./other.js')).change(); }\n", /uses list of a module something else loads/u,
-    { 'data.ts': "export const { list }: { list: number[] } = { list: [1] };", 'other.ts': "import { list } from './data.js';\nexport function change(): void { list.push(2); }",
-      'lazy.ts': "import { list } from './data.js';\nexport const N = [...list].length;" }],
-  ['objects that change in a list', "import type {} from './lazy.js';\n" + LAZY + "export async function g(): Promise<void> { (await import('./other.js')).change(); }\n", /uses list of a module something else loads/u,
-    { 'data.ts': "export const list = [{ n: 1 }];", 'other.ts': "import { list } from './data.js';\nexport function change(): void { for (const item of list) item.n++; }",
-      'lazy.ts': "import { list } from './data.js';\nexport const N = [list[0]!.n].length;" }],
-  ['state a made function uses, called as the module loads', CHECKS, /uses W of a module something else loads/u,
-    { 'sum.ts': SUM, 'methods.ts': METHODS + "export const FIRST = METHODS.get('a')!('k')!([5, 6]);\n" }],
-  ['an error', LAZY, /could not be shown to run without an error \(no\)/u,
-    { 'lazy.ts': "function check(n: number): number { if (n > 1) throw new Error('no'); return n; }\nconst seen: number[] = [];\nseen.push(check(2));\nexport const N = seen.length;" }],
+const CHANGES = `export const started = Date.now();
+export async function run(): Promise<string> {
+  (await import('./other.js')).change();
+  const { N } = await import('./lazy.js');
+  (await import('./other.js')).change();
+  return N + ' ' + (await import('./lazy.js')).N;
+}
+`;
+const USES = "import { list } from './data.js';\n";
+for (const [label, entry, modules] of [
+  ['the clock', "export const started = Date.now();\nexport async function run(): Promise<string> {\n  const before = Date.now();\n  while (Date.now() < before + 3) { /* wait */ }\n"
+    + "  const { N } = await import('./lazy.js');\n  return String(N >= before + 3);\n}\n", { 'lazy.ts': 'export const N = Date.now();' }],
+  ['state of a loaded module', "import { log } from './log.js';\n" + LAZY + "export async function run(): Promise<string> { log.push('a'); const n = await f(); log.push('b'); return n + ' ' + log.join() + ' ' + await f(); }\n",
+    { 'log.ts': 'export const log: string[] = [];', 'lazy.ts': "import { log } from './log.js';\nlog.push('x');\nexport const N = log.length;" }],
+  ['a list that changes', CHANGES, { 'data.ts': 'export const list: number[] = [1];', 'other.ts': USES + 'export function change(): void { list.push(2); }',
+    'lazy.ts': USES + 'export const N = [...list].length;' }],
+  ['a list a function changes', CHANGES, { 'data.ts': 'export const list: number[] = [1];',
+    'other.ts': USES + 'export function change(): void { ((items: number[]) => { items[0] = items[0]! + 5; })(list); }', 'lazy.ts': USES + 'export const N = [...list].join();' }],
+  ['a read-only list asserted to change', CHANGES, { 'data.ts': 'export const list: readonly number[] = [1];',
+    'other.ts': USES + 'export function change(): void { (list as number[]).push(2); }', 'lazy.ts': USES + 'export const N = [...list].length;' }],
+  ['a list asserted to be another and kept', CHANGES, { 'data.ts': 'export const list: readonly number[] = [1];',
+    'other.ts': USES + 'export function change(): void { const items = list as number[]; items.push(2); }', 'lazy.ts': USES + 'export const N = [...list].length;' }],
+  ['a list that changes, taken from an object', CHANGES, { 'data.ts': 'export const { list }: { list: number[] } = { list: [1] };',
+    'other.ts': USES + 'export function change(): void { list.push(2); }', 'lazy.ts': USES + 'export const N = [...list].length;' }],
+  ['objects that change in a list', CHANGES, { 'data.ts': 'export const list = [{ n: 1 }];',
+    'other.ts': USES + 'export function change(): void { for (const item of list) item.n++; }', 'lazy.ts': USES + 'export const N = list[0]!.n;' }],
+  ['state a made function uses, called as the module loads', CHECKS, { 'sum.ts': SUM, 'methods.ts': METHODS + "export const FIRST = METHODS.get('a')!('k')!([5, 6]);\n" }],
+  ['an error', "export const started = Date.now();\nconst load = async (): Promise<string> => { try { return 'loaded ' + (await import('./lazy.js')).N; } catch (error) { return error instanceof Error ? error.message : 'other'; } };\n"
+    + "export async function run(): Promise<string> { return await load() + ' ' + await load(); }\n",
+  { 'lazy.ts': "function check(n: number): number { if (n > 1) throw new Error('no'); return n; }\nconst seen: number[] = [];\nseen.push(check(2));\nexport const N = seen.length;" }],
+  ['a function registered with a loaded module', `import { prepare } from './model.js';
+export const started = Date.now();
+export async function run(): Promise<string> {
+  const before = await prepare();
+  const { count } = await import('./engine.js');
+  const after = await prepare();
+  return before + ' ' + after + ' ' + count();
+}
+`, { 'model.ts': `const state = { prepare: undefined as (() => Promise<void>) | undefined };
+export function register(load: () => Promise<void>): void { state.prepare = load; }
+export async function prepare(): Promise<boolean> { await state.prepare?.(); return state.prepare !== undefined; }
+`, 'engine.ts': `import { register } from './model.js';
+let loaded = 0;
+export async function load(): Promise<void> { loaded++; }
+register(load);
+export const count = (): number => loaded;
+` }],
+]) test('code that an import() runs uses ' + label, t => traces(t, entry, modules, ['run']));
+
+test('a constant function reads what an import() gives', t => traces(t, `import { log } from './log.js';
+export const started = Date.now();
+const direct = async (): Promise<number> => (await import('./lazy.js')).N;
+const named = async (): Promise<number> => { const lazy = await import('./lazy.js'); return lazy.N + lazy.twice(); };
+const chained = (): Promise<number> => import('./lazy.js').then(lazy => lazy.N + lazy.twice());
+export async function run(): Promise<string> { return [await chained(), await named(), await direct(), log.join()].join(' '); }
+`, { 'log.ts': 'export const log: string[] = [];', 'lazy.ts': "import { log } from './log.js';\nlog.push('x');\nexport const N = log.length;\nexport function twice(): number { return N * 2; }" }, ['run']));
+
+test('a call of what an import() gives, as a statement', t => traces(t, `export async function run(): Promise<string> {
+  (await import('./other.js')).change();
+  (await import('./other.js')).size();
+  return String((await import('./other.js')).size());
+}
+`, { 'other.ts': 'const list: number[] = [1];\nexport function change(): void { list.push(2); }\nexport function size(): number { return list.length; }\n' }, ['run']));
+
+test('CommonJS code that only an import() loads fails at conversion when something outside can see it', t => rejects(t, [
+  ['output', LAZY.replace('lazy.js', 'lazy.cjs'), /does something the outside can see/u, { 'lazy.cts': "console.log('loaded');\nexport const N = [1].length;" }],
 ]));

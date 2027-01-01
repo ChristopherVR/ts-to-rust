@@ -15,6 +15,8 @@ const K = ts.SyntaxKind;
 export const LOAD = '__tsr_load';
 /** The IR function assigning the module binding `name` (the emitter provides it). */
 export const loadSetter = name => '__tsr_set_' + name;
+// The function running the code of module `number` when an import() loads it.
+export const importRun = number => '__tsr_import_run_' + number;
 // The parts of the load that are functions of their own (native/src/emitter/load.rs).
 const PART = '__tsr_load_part';
 // The IR nodes of a value from which its binding is set by a part.
@@ -386,9 +388,9 @@ export function literalInitializer(node, staticName) {
 /**
  * The load code of a program lowered with `init()`: module bindings the load assigns, and the
  * statements of each module in the order Node.js runs them. `imported`: modules only `import()`
- * loads (`closedImports`), which run first: nothing tells when they do.
+ * loads (`closedImports`), which run first: nothing tells when they do. `late`: those that run then.
  */
-export function createLoadPlan({ modules, order, imported, imports, waiting, commonjs, fail }) {
+export function createLoadPlan({ modules, order, imported, late, imports, waiting, commonjs, fail }) {
   // Bindings (module constants, state and static fields) the load assigns, by declaration.
   const deferred = new Map();
   // A CommonJS module runs what it requires where the require stands, not before its own code.
@@ -419,6 +421,7 @@ export function createLoadPlan({ modules, order, imported, imports, waiting, com
   return {
     deferred,
     imported,
+    late,
     /** `binding`'s value comes from the load. */
     defer(declaration, binding) {
       deferred.set(declaration, binding);
@@ -426,11 +429,11 @@ export function createLoadPlan({ modules, order, imported, imports, waiting, com
     /**
      * The body of `__tsr_load`. `lower` holds the lowering's functions: `statement(node)` for a
      * top-level statement, `assign(declaration, binding)` for a binding's declaration and
-     * `member(node)` for a static member.
+     * `member(node)` for a static member. `list`: that of these modules alone.
      */
-    body(lower) {
+    body(lower, list) {
       const body = [];
-      for (const module of [...imported, ...order]) {
+      for (const module of list ?? [...imported, ...order]) {
         for (const statement of module.statements) {
           if (declares(statement) || ts.isFunctionDeclaration(statement) || ts.isInterfaceDeclaration(statement)
               || ts.isTypeAliasDeclaration(statement) || ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement)
@@ -461,7 +464,7 @@ export function createLoadPlan({ modules, order, imported, imports, waiting, com
   };
   function finish(body) {
     for (const module of modules.keys()) {
-      if (!order.includes(module) && !imported.includes(module) && loadCode(module).length) {
+      if (!order.includes(module) && !imported.includes(module) && !late.has(module) && loadCode(module).length) {
         fail(module, 'unsupported top-level syntax or module side effect: only an import whose names are unused (which tsc and esbuild drop) loads this module, so init() cannot run its code');
       }
     }
@@ -475,9 +478,10 @@ export function createLoadPlan({ modules, order, imported, imports, waiting, com
  * all without one. `init()` runs it before everything else, which cannot be told apart where the
  * code only makes values of those modules: it uses no host API, clock or random number, throws
  * nothing, and of a module something else loads too it uses only what nothing changes
- * (src/unchanged-constants.mjs). Anything else fails.
+ * (src/unchanged-constants.mjs). `late`: the others, by the module an `import()` names, which run when
+ * it loads them (`importRun`). Load code with CommonJS modules cannot, and fails.
  */
-export function closedImports({ targets, staticModules, checker, canonical, isLibrary, evaluate, fail }) {
+export function closedImports({ targets, staticModules, checker, canonical, isLibrary, evaluate, commonjs, fail }) {
   const order = [];
   const loadedBy = new Map();
   for (const { target, modules } of targets) {
@@ -491,7 +495,11 @@ export function closedImports({ targets, staticModules, checker, canonical, isLi
   const sameLoad = (one, other) => loadedBy.get(one)?.size === loadedBy.get(other)?.size
     && [...loadedBy.get(one)].every(target => loadedBy.get(other).has(target));
   const unchanged = createUnchangedConstants({ checker, modules: new Set([...staticModules, ...order]), canonical, isLibrary });
+  // The modules that run when an `import()` loads them, as what they do can be told.
+  const late = new Set();
+  const LATE = new Error('runs when it is loaded');
   const refuse = (node, why) => {
+    if (!refuse.list.some(commonjs)) throw LATE;
     try {
       fail(node, `code of a module that only import() loads ${why}, which is unsupported in a program whose modules `
         + 'run in init(): Node.js runs it when the import() loads the module');
@@ -501,9 +509,11 @@ export function closedImports({ targets, staticModules, checker, canonical, isLi
       throw error;
     }
   };
-  for (const { target, modules: list } of targets) {
-    const running = list.filter(module => !staticModules.has(module) && loadCode(module).length);
-    if (!running.length) continue;
+  const runningOf = list => list.filter(module => !staticModules.has(module) && loadCode(module).length);
+  const check = ({ target, modules: list }) => {
+    const running = runningOf(list);
+    if (!running.length) return;
+    refuse.list = running;
     // (Load code reaches the objects of the modules it imports alone.)
     const modules = new Map(list.map((module, index) => [module, index]));
     const effects = createLoadEffects({ checker, modules, canonical });
@@ -546,9 +556,31 @@ export function closedImports({ targets, staticModules, checker, canonical, isLi
     }
     const { error } = evaluate(target, new Set(list));
     if (error) refuse(target, `could not be shown to run without an error (${error})`);
+  };
+  for (const entry of targets) {
+    try {
+      check(entry);
+    } catch (error) {
+      if (error !== LATE) throw error;
+      for (const module of runningOf(entry.modules)) late.add(module);
+    }
   }
-  return order;
+  // (Those loaded with one of them run with it.)
+  for (let size = -1; size !== late.size;) {
+    size = late.size;
+    for (const { modules } of targets) {
+      const running = runningOf(modules);
+      if (!running.some(module => late.has(module))) continue;
+      refuse.list = running;
+      if (running.some(commonjs)) refuse(running.find(commonjs), 'is loaded with code that has to run then');
+      for (const module of running) late.add(module);
+    }
+  }
+  return { order: order.filter(module => !late.has(module)),
+    late: new Map(targets.map(({ target, modules }) => [target, runningOf(modules)]).filter(([, running]) => running.some(module => late.has(module)))) };
 }
+
+
 
 /**
  * Moves the large values the load assigns into functions of their own. A Rust function holds stack
@@ -556,12 +588,14 @@ export function closedImports({ targets, staticModules, checker, canonical, isLi
  * program ran out of the 2 MB a thread has.
  */
 export function splitLoad(items) {
-  const load = items.find(item => item.kind === 'function' && item.name === LOAD);
-  if (!load) return;
+  const parts = [];
+  for (const item of items) if (item.kind === 'function' && (item.name === LOAD || item.name.startsWith(importRun('')))) splitItem(item, parts);
+  items.push(...parts);
+}
+function splitItem(load, parts) {
   const [first] = load.body;
   const body = first?.kind === 'return' && first.value.kind === 'async' ? first.value.body : load.body;
   const locals = new Set(body.filter(statement => statement.kind !== 'expr').map(statement => statement.name).filter(Boolean));
-  const parts = [];
   for (const statement of body) {
     const { value } = statement;
     if (statement.kind !== 'expr' || value.kind !== 'call' || !value.name.startsWith(loadSetter(''))) continue;
@@ -581,5 +615,4 @@ export function splitLoad(items) {
     parts.push({ ...load, name, params: [], result: 'void', exported: false, body: [{ kind: 'expr', value }] });
     statement.value = { kind: 'call', name, args: [] };
   }
-  items.push(...parts);
 }

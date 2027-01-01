@@ -30,6 +30,8 @@ pub(super) struct PromiseState {
     looping: HashSet<String>,
     /// The modules `import()` loads: each has a static for its instantiation.
     pub(super) imported: std::cell::RefCell<std::collections::BTreeSet<usize>>,
+    /// The modules an `import()` runs: each has a static for what running it gave.
+    pub(super) ran: std::cell::RefCell<std::collections::BTreeSet<usize>>,
 }
 
 /// Exported functions that return a promise get a public wrapper that runs the program to
@@ -393,6 +395,7 @@ impl Emitter<'_> {
                 graph,
                 loaded,
                 height,
+                runs,
                 value,
             } => {
                 let (ty, value) = match value {
@@ -410,10 +413,28 @@ impl Emitter<'_> {
                     .map(|module| format!("&__TSR_IMPORT_{module}"))
                     .collect();
                 let graph = graph.join(", ");
+                let mut ran = self.promises.ran.borrow_mut();
+                let runs: Vec<_> = runs
+                    .iter()
+                    .map(|entry| {
+                        ran.insert(entry.module);
+                        let run = &self.emitted_globals[entry.run.as_str()];
+                        let run = if self.fallible.contains(entry.run.as_str()) {
+                            format!("self::{run}")
+                        } else {
+                            format!("|| {{ self::{run}(); ::core::result::Result::Ok(()) }}")
+                        };
+                        format!(
+                            "(&__TSR_RAN_{}, ({run}) as {ASYNC}::ImportRun)",
+                            entry.module
+                        )
+                    })
+                    .collect();
+                let runs = runs.join(", ");
                 (
                     self.promise_of(ty)?,
                     format!(
-                        "{ASYNC}::import(&__TSR_IMPORT_{module}, ::std::vec![{graph}], {loaded}, {height}, move || {value})"
+                        "{ASYNC}::import(&__TSR_IMPORT_{module}, ::std::vec![{graph}], {loaded}, {height}, ::std::vec![{runs}], move || {value})"
                     ),
                 )
             }

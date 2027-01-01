@@ -980,6 +980,13 @@ impl<'m> Emitter<'m> {
             )
             .expect("writing to a String cannot fail");
         }
+        for module in emitter.promises.ran.borrow().iter() {
+            writeln!(
+                emitter.output.borrow_mut(),
+                "\n/// What running module {module} gave, once an `import()` did.\nstatic __TSR_RAN_{module}: self::__tsr_async::ImportRan = ::std::sync::Mutex::new(::core::option::Option::None);"
+            )
+            .expect("writing to a String cannot fail");
+        }
         // The interop runtime shares the event loop's job queue (and runs timers on it).
         let event_loop = emitter.output.borrow().contains("self::__tsr_async::")
             || host_runtimes.contains("super::__tsr_async::")

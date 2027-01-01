@@ -5,6 +5,12 @@ release workflow uses it as the GitHub release notes.
 
 ## Unreleased
 
+- Code of a module that only `import()` loads may do what something outside it can see: use a host API or the clock, throw,
+  or change a module the program has loaded (`registerLoader(load)`). It runs when Node.js runs it, as the `import()` loads
+  the module. Conversion failed for it before, and still does for CommonJS code.
+- `(await import('./other.js')).change();` can be a statement.
+- `{ prepare: undefined as (() => Promise<void>) | undefined }` converts in every place, also with `null`.
+- `const load = async () => (await import('./lazy.js')).N` is no longer refused as a use of `N` before its declaration runs.
 - A module can be given where an object of some of its exports is expected: `new Checker(await import('./layout.js'))` of an
   interface or of `Pick<typeof import('./layout.js'), 'adapt'>`.
 - A parameter that defaults to a function (`note: (text: string) => void = () => {}`) takes functions that throw.
@@ -69,8 +75,8 @@ release workflow uses it as the GitHub release notes.
   such modules call is left out of the Rust.
 - Code that an `import()` loads is no longer refused for what a method of another class with the same name does,
   where the class it calls has a private or protected member.
-- A program refused for code that `import()` would run later is refused at once, not after every other way to
-  write it was tried, which could take over ten minutes for a large one.
+- A program refused for code that `import()` would run later, or for a module it does not have, is refused at once, not after
+  every other way to write it was tried, which could take over ten minutes for a large one.
 - What a `--compile-package` package is typed as is kept in the cache directory for the next run. Programs that use
   it the same way skip typing it, which takes up to 15 seconds for `@xmldom/xmldom`.
 - `ts-to-rust batch` checks a module once for all the programs in which it and what it imports read the

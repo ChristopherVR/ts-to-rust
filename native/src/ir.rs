@@ -73,6 +73,15 @@ pub(crate) struct Module {
     pub error_text: Option<String>,
 }
 
+/// The code of a module an `import()` runs (`importRun` in `src/load-init.mjs`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImportRun {
+    pub module: usize,
+    /// The function holding it.
+    pub run: String,
+}
+
 /// Module namespaces at the entry point: inside the program a namespace is its module's number;
 /// Rust callers pass and receive a generated `Namespace` enum, which the public function
 /// converts (see docs/generated-code.md).
@@ -2440,6 +2449,9 @@ pub(crate) enum Expr {
         graph: Vec<usize>,
         loaded: bool,
         height: usize,
+        /// The modules whose code runs when this loads them, in order, and the functions running it.
+        #[serde(default)]
+        runs: Vec<ImportRun>,
         #[serde(default)]
         value: Option<Box<Expr>>,
     },

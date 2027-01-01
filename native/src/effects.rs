@@ -1510,9 +1510,13 @@ impl<'a> Effects<'a> {
                 self.expression(callback);
             }
             Expr::PromiseAllTuple { items, .. } => self.expressions(items),
-            Expr::DynamicImport {
-                value: Some(value), ..
-            } => self.expression(value),
+            Expr::DynamicImport { runs, value, .. } => {
+                // (What a module throws rejects the promise.)
+                self.throws |= !runs.is_empty();
+                if let Some(value) = value {
+                    self.expression(value);
+                }
+            }
             Expr::PromiseTry { callback, args } | Expr::QueueMicrotask { callback, args, .. } => {
                 self.expression(callback);
                 self.expressions(args);

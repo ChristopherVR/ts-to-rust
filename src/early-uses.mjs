@@ -62,6 +62,23 @@ export function findEarlyUses({ modules, checker, position }) {
     return reaches(own, file) && !reaches(file, own);
   };
 
+  // `(await import('./other.js')).N`, `m.N` of a `const m = await import(...)` or in `import(...).then(m => m.N)`:
+  // the import gives the module once all its code has run.
+  const isImport = node => ts.isCallExpression(node) && node.expression.kind === K.ImportKeyword;
+  const isLoaded = node => {
+    node = ts.skipOuterExpressions(node);
+    if (ts.isAwaitExpression(node)) return isImport(ts.skipOuterExpressions(node.expression));
+    const holder = ts.isIdentifier(node) && checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (!holder || !ts.isIdentifier(holder.name ?? holder)) return false;
+    if (ts.isVariableDeclaration(holder)) {
+      return Boolean(holder.parent.flags & ts.NodeFlags.Const && holder.initializer) && !ts.isIdentifier(ts.skipOuterExpressions(holder.initializer))
+        && isLoaded(holder.initializer);
+    }
+    const call = ts.isParameter(holder) && holder.parent.parameters[0] === holder && holder.parent.parent;
+    return Boolean(call) && ts.isCallExpression(call) && call.arguments[0] === holder.parent && ts.isPropertyAccessExpression(call.expression)
+      && call.expression.name.text === 'then' && isImport(ts.skipOuterExpressions(call.expression.expression));
+  };
+
   // What the code of a node mentions: early uses are looked for among these.
   const mentions = new Map();
   const mentionsOf = node => {
@@ -74,6 +91,7 @@ export function findEarlyUses({ modules, checker, position }) {
     const visit = child => {
       if (ts.isTypeNode(child) && !ts.isExpressionWithTypeArguments(child) || ts.isInterfaceDeclaration(child) || ts.isTypeAliasDeclaration(child)
           || ts.isHeritageClause(child) && child.token === K.ImplementsKeyword) return;
+      if (ts.isPropertyAccessExpression(child) && isLoaded(child.expression)) return void visit(child.expression);
       if (ts.isIdentifier(child) || ts.isPrivateIdentifier(child)) {
         let symbol = ts.isShorthandPropertyAssignment(child.parent) && child.parent.name === child
           ? checker.getShorthandAssignmentValueSymbol(child.parent) : checker.getSymbolAtLocation(child);

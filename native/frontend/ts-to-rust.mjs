@@ -6221,6 +6221,7 @@ function madeFunctions({ checker, modules, canonical }) {
 var K10 = typescript_default.SyntaxKind;
 var LOAD = "__tsr_load";
 var loadSetter = (name) => "__tsr_set_" + name;
+var importRun = (number3) => "__tsr_import_run_" + number3;
 var PART = "__tsr_load_part";
 var LARGE = 200;
 var SCHEDULING = /* @__PURE__ */ new Set([
@@ -6504,7 +6505,7 @@ function literalInitializer(node, staticName) {
   }
   return false;
 }
-function createLoadPlan({ modules, order, imported: imported2, imports, waiting, commonjs, fail: fail3 }) {
+function createLoadPlan({ modules, order, imported: imported2, late, imports, waiting, commonjs, fail: fail3 }) {
   const deferred = /* @__PURE__ */ new Map();
   for (const module of [...imported2, ...order].filter(commonjs)) {
     let started = false;
@@ -6527,6 +6528,7 @@ function createLoadPlan({ modules, order, imported: imported2, imports, waiting,
   return {
     deferred,
     imported: imported2,
+    late,
     /** `binding`'s value comes from the load. */
     defer(declaration, binding) {
       deferred.set(declaration, binding);
@@ -6534,11 +6536,11 @@ function createLoadPlan({ modules, order, imported: imported2, imports, waiting,
     /**
      * The body of `__tsr_load`. `lower` holds the lowering's functions: `statement(node)` for a
      * top-level statement, `assign(declaration, binding)` for a binding's declaration and
-     * `member(node)` for a static member.
+     * `member(node)` for a static member. `list`: that of these modules alone.
      */
-    body(lower) {
+    body(lower, list) {
       const body = [];
-      for (const module of [...imported2, ...order]) {
+      for (const module of list ?? [...imported2, ...order]) {
         for (const statement of module.statements) {
           if (declares(statement) || typescript_default.isFunctionDeclaration(statement) || typescript_default.isInterfaceDeclaration(statement) || typescript_default.isTypeAliasDeclaration(statement) || typescript_default.isImportDeclaration(statement) || typescript_default.isImportEqualsDeclaration(statement) || typescript_default.isExportDeclaration(statement) || typescript_default.isModuleDeclaration(statement) || typescript_default.isEmptyStatement(statement) || typescript_default.isEnumDeclaration(statement)) continue;
           const lowered = [];
@@ -6565,14 +6567,14 @@ function createLoadPlan({ modules, order, imported: imported2, imports, waiting,
   };
   function finish(body) {
     for (const module of modules.keys()) {
-      if (!order.includes(module) && !imported2.includes(module) && loadCode(module).length) {
+      if (!order.includes(module) && !imported2.includes(module) && !late.has(module) && loadCode(module).length) {
         fail3(module, "unsupported top-level syntax or module side effect: only an import whose names are unused (which tsc and esbuild drop) loads this module, so init() cannot run its code");
       }
     }
     return body;
   }
 }
-function closedImports({ targets, staticModules, checker, canonical, isLibrary: isLibrary2, evaluate, fail: fail3 }) {
+function closedImports({ targets, staticModules, checker, canonical, isLibrary: isLibrary2, evaluate, commonjs, fail: fail3 }) {
   const order = [];
   const loadedBy = /* @__PURE__ */ new Map();
   for (const { target, modules } of targets) {
@@ -6585,7 +6587,10 @@ function closedImports({ targets, staticModules, checker, canonical, isLibrary: 
   }
   const sameLoad = (one, other) => loadedBy.get(one)?.size === loadedBy.get(other)?.size && [...loadedBy.get(one)].every((target) => loadedBy.get(other).has(target));
   const unchanged2 = createUnchangedConstants({ checker, modules: /* @__PURE__ */ new Set([...staticModules, ...order]), canonical, isLibrary: isLibrary2 });
+  const late = /* @__PURE__ */ new Set();
+  const LATE = new Error("runs when it is loaded");
   const refuse = (node, why) => {
+    if (!refuse.list.some(commonjs)) throw LATE;
     try {
       fail3(node, `code of a module that only import() loads ${why}, which is unsupported in a program whose modules run in init(): Node.js runs it when the import() loads the module`);
     } catch (error) {
@@ -6593,9 +6598,11 @@ function closedImports({ targets, staticModules, checker, canonical, isLibrary: 
       throw error;
     }
   };
-  for (const { target, modules: list } of targets) {
-    const running = list.filter((module) => !staticModules.has(module) && loadCode(module).length);
-    if (!running.length) continue;
+  const runningOf = (list) => list.filter((module) => !staticModules.has(module) && loadCode(module).length);
+  const check = ({ target, modules: list }) => {
+    const running = runningOf(list);
+    if (!running.length) return;
+    refuse.list = running;
     const modules = new Map(list.map((module, index) => [module, index]));
     const effects = createLoadEffects({ checker, modules, canonical });
     const effect = findLoadEffect({
@@ -6638,16 +6645,39 @@ function closedImports({ targets, staticModules, checker, canonical, isLibrary: 
     }
     const { error } = evaluate(target, new Set(list));
     if (error) refuse(target, `could not be shown to run without an error (${error})`);
+  };
+  for (const entry of targets) {
+    try {
+      check(entry);
+    } catch (error) {
+      if (error !== LATE) throw error;
+      for (const module of runningOf(entry.modules)) late.add(module);
+    }
   }
-  return order;
+  for (let size = -1; size !== late.size; ) {
+    size = late.size;
+    for (const { modules } of targets) {
+      const running = runningOf(modules);
+      if (!running.some((module) => late.has(module))) continue;
+      refuse.list = running;
+      if (running.some(commonjs)) refuse(running.find(commonjs), "is loaded with code that has to run then");
+      for (const module of running) late.add(module);
+    }
+  }
+  return {
+    order: order.filter((module) => !late.has(module)),
+    late: new Map(targets.map(({ target, modules }) => [target, runningOf(modules)]).filter(([, running]) => running.some((module) => late.has(module))))
+  };
 }
 function splitLoad(items) {
-  const load3 = items.find((item) => item.kind === "function" && item.name === LOAD);
-  if (!load3) return;
+  const parts3 = [];
+  for (const item of items) if (item.kind === "function" && (item.name === LOAD || item.name.startsWith(importRun("")))) splitItem(item, parts3);
+  items.push(...parts3);
+}
+function splitItem(load3, parts3) {
   const [first] = load3.body;
   const body = first?.kind === "return" && first.value.kind === "async" ? first.value.body : load3.body;
   const locals = new Set(body.filter((statement) => statement.kind !== "expr").map((statement) => statement.name).filter(Boolean));
-  const parts3 = [];
   for (const statement of body) {
     const { value } = statement;
     if (statement.kind !== "expr" || value.kind !== "call" || !value.name.startsWith(loadSetter(""))) continue;
@@ -6667,7 +6697,6 @@ function splitLoad(items) {
     parts3.push({ ...load3, name, params: [], result: "void", exported: false, body: [{ kind: "expr", value }] });
     statement.value = { kind: "call", name, args: [] };
   }
-  items.push(...parts3);
 }
 
 // src/const-eval.mjs
@@ -55550,6 +55579,18 @@ function findEarlyUses({ modules, checker, position: position2 }) {
     if (position2?.has(file) && position2.has(own)) return position2.get(file) < position2.get(own);
     return reaches(own, file) && !reaches(file, own);
   };
+  const isImport = (node) => typescript_default.isCallExpression(node) && node.expression.kind === K51.ImportKeyword;
+  const isLoaded = (node) => {
+    node = typescript_default.skipOuterExpressions(node);
+    if (typescript_default.isAwaitExpression(node)) return isImport(typescript_default.skipOuterExpressions(node.expression));
+    const holder = typescript_default.isIdentifier(node) && checker.getSymbolAtLocation(node)?.valueDeclaration;
+    if (!holder || !typescript_default.isIdentifier(holder.name ?? holder)) return false;
+    if (typescript_default.isVariableDeclaration(holder)) {
+      return Boolean(holder.parent.flags & typescript_default.NodeFlags.Const && holder.initializer) && !typescript_default.isIdentifier(typescript_default.skipOuterExpressions(holder.initializer)) && isLoaded(holder.initializer);
+    }
+    const call = typescript_default.isParameter(holder) && holder.parent.parameters[0] === holder && holder.parent.parent;
+    return Boolean(call) && typescript_default.isCallExpression(call) && call.arguments[0] === holder.parent && typescript_default.isPropertyAccessExpression(call.expression) && call.expression.name.text === "then" && isImport(typescript_default.skipOuterExpressions(call.expression.expression));
+  };
   const mentions2 = /* @__PURE__ */ new Map();
   const mentionsOf = (node) => {
     let list = mentions2.get(node);
@@ -55560,6 +55601,7 @@ function findEarlyUses({ modules, checker, position: position2 }) {
     const list = [];
     const visit = (child) => {
       if (typescript_default.isTypeNode(child) && !typescript_default.isExpressionWithTypeArguments(child) || typescript_default.isInterfaceDeclaration(child) || typescript_default.isTypeAliasDeclaration(child) || typescript_default.isHeritageClause(child) && child.token === K51.ImplementsKeyword) return;
+      if (typescript_default.isPropertyAccessExpression(child) && isLoaded(child.expression)) return void visit(child.expression);
       if (typescript_default.isIdentifier(child) || typescript_default.isPrivateIdentifier(child)) {
         let symbol = typescript_default.isShorthandPropertyAssignment(child.parent) && child.parent.name === child ? checker.getShorthandAssignmentValueSymbol(child.parent) : checker.getSymbolAtLocation(child);
         if (symbol && symbol.flags & typescript_default.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
@@ -80202,15 +80244,17 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   );
   let load3;
   let loadOrder;
+  let importRuns = /* @__PURE__ */ new Map();
   if (runtimeLoad) {
     const imports = (module) => module.statements.map((statement) => (typescript_default.isImportDeclaration(statement) || typescript_default.isExportDeclaration(statement)) && statement.moduleSpecifier && dependencies2.get(statement.moduleSpecifier)).filter(Boolean);
     const commonjs = (module) => module.fileName.endsWith(".cts") || isCommonJsEntry(module, program.getCompilerOptions());
     const targets = importedOrder();
-    const imported2 = targets.length ? closedImports({
+    const { order: imported2, late } = targets.length ? closedImports({
       targets,
       staticModules,
       checker,
       canonical,
+      commonjs,
       fail: fail2,
       isLibrary: (file) => Boolean(file) && program.isSourceFileDefaultLibrary(file),
       evaluate(target, files) {
@@ -80219,22 +80263,24 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         if (!known.has(target)) known.set(target, createModuleEvaluator(program, checker, target, files)(target, void 0));
         return known.get(target);
       }
-    }) : [];
+    }) : { order: [], late: /* @__PURE__ */ new Map() };
+    const lateModules = new Set([...late.values()].flat());
     const effects = createLoadEffects({ checker, modules, canonical });
     loadOrder = runOrder();
     const later = laterModules();
     loadOrder.push(...findCallerModules({
       modules,
-      order: [...loadOrder, ...imported2],
+      order: [...loadOrder, ...imported2, ...lateModules],
       imports,
       checker,
       canonical,
       effects,
       loadedLater: (module) => later.has(module) || module.statements.some((statement) => asyncStatements.has(statement))
     }) ?? []);
-    load3 = createLoadPlan({ modules, order: loadOrder, imported: imported2, imports, waiting: asyncStatements, commonjs, fail: fail2 });
+    load3 = createLoadPlan({ modules, order: loadOrder, imported: imported2, late: lateModules, imports, waiting: asyncStatements, commonjs, fail: fail2 });
+    importRuns = late;
     if (!scriptEntry(source, checker)) {
-      const left = findLoadLeftover({ modules, checker, canonical, effects });
+      const left = findLoadLeftover({ modules: new Map([...modules].filter(([module]) => !lateModules.has(module))), checker, canonical, effects });
       if (left) {
         fail2(left.node, `${left.what}: Node.js runs work the module code leaves pending after the code that imports the module, which init() cannot; await it, or start it in an exported function`);
       }
@@ -85875,7 +85921,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   const earlyUses = findEarlyUses({
     modules: modules.keys(),
     checker,
-    position: load3 ? new Map([...loadOrder, ...load3.imported].map((module, index) => [module, index])) : position2
+    position: load3 ? new Map([...loadOrder, ...load3.imported, ...load3.late].map((module, index) => [module, index])) : position2
   });
   if (load3 && earlyUses.size) {
     const [{ node }] = earlyUses.values();
@@ -85948,7 +85994,14 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   }
   function dynamicImport(call, locals) {
     const entry = dynamicImports.get(call);
-    const load4 = ({ target, graph, loaded, height }) => ({ kind: "dynamicimport", module: modules.get(target), graph: graph.map((module) => modules.get(module)), loaded, height });
+    const load4 = ({ target, graph, loaded, height }) => ({
+      kind: "dynamicimport",
+      module: modules.get(target),
+      graph: graph.map((module) => modules.get(module)),
+      loaded,
+      height,
+      ...importRuns.has(target) ? { runs: importRuns.get(target).map((module) => ({ module: modules.get(module), run: importRun(modules.get(module)) })) } : {}
+    });
     if (valueImports.has(call) && !entry.choices) return { type: "promise<module>", ir: { ...load4(entry), value: moduleId(entry.target) } };
     if (!entry.choices) return { type: "promise<void>", ir: load4(entry) };
     const key = expression(call.arguments[0], locals);
@@ -88776,6 +88829,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const proved = Boolean(originOf(node.getSourceFile(), node.getStart()));
       if (proved && target === "bytes" && unionAt(value.type)?.members.includes("typed<u8>")) {
         return { type: "typed<u8>", ir: unionNarrowed(value, "typed<u8>", node) };
+      }
+      if (["undefined", "null"].includes(value.type) && fnOf(definedOf(target) ?? nullishOf(target)) && toFunc(target)) {
+        return { type: toFunc(target), ir: coerce(value, toFunc(target), node) };
       }
       const heldFunction3 = fnOf(target) && toFunc(target);
       if (heldFunction3 && funcOf(definedOf(value.type) ?? value.type)) {
@@ -102441,7 +102497,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const call = expression(update, locals);
       if (call.ir.kind === "foreach") return [call.ir];
       if (call.effect) return call.effect;
-      if (!call.selectedCall && !call.patternCall && !call.instanceCall && call.ir.kind !== "call" && call.ir.kind !== "invoke" && call.ir.kind !== "callfunc" && call.ir.kind !== "mutate" && call.ir.kind !== "arraypop" && call.ir.kind !== "arraysplice" && call.ir.kind !== "host" && !(call.ir.kind === "arraycallback" && call.ir.op === "fromiterator") && !(call.ir.kind === "datecall" && (call.ir.op.startsWith("set") || call.ir.op === "toisostring")) && !(call.ir.kind === "dyn" && ["push", "pushmany", "pop", "parse"].includes(call.ir.op)) && call.ir.kind !== "regexpcall" && call.ir.kind !== "weakcall" && call.ir.kind !== "optionalchain") {
+      if (!call.selectedCall && !call.patternCall && !call.instanceCall && call.ir.kind !== "call" && call.ir.kind !== "invoke" && call.ir.kind !== "callfunc" && call.ir.kind !== "mutate" && call.ir.kind !== "arraypop" && call.ir.kind !== "arraysplice" && call.ir.kind !== "host" && !(call.ir.kind === "arraycallback" && call.ir.op === "fromiterator") && !(call.ir.kind === "datecall" && (call.ir.op.startsWith("set") || call.ir.op === "toisostring")) && !(call.ir.kind === "dyn" && ["push", "pushmany", "pop", "parse"].includes(call.ir.op)) && call.ir.kind !== "regexpcall" && call.ir.kind !== "weakcall" && call.ir.kind !== "optionalchain" && !(call.ir.kind === "bind" && call.ir.value.kind === "dynamicimport")) {
         fail2(update, "only calls to module functions can be statements");
       }
       if (call.instanceCall) {
@@ -111068,7 +111124,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       unset.delete(binding);
       return assign(binding, assignment2.right);
     };
-    const body = load3.body({
+    const lower = {
       diverges: (statements) => statements.some(divergesIr),
       statement(node) {
         const first = initialAssignment(node);
@@ -111136,7 +111192,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         const binding = load3.deferred.get(statement);
         return binding ? assign(binding, statement.expression) : [];
       }
-    });
+    };
+    const body = load3.body(lower);
+    for (const module of load3.late) emitFunction(importRun(modules.get(module)), [], "void", load3.body(lower, [module]));
     if (unset.size) {
       const [binding] = unset;
       fail2(binding.declaration ?? source, "a module let or static field without a value, whose type excludes undefined, must be assigned by a top-level statement or static block (name = value;)");

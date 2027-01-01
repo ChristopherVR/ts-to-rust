@@ -35,7 +35,7 @@ import { checkInteropPackages, createInterop } from './interop.mjs';
 import { loadUnits, packageSourceFiles, unitContext, UnitMap, unitNotes, unitOptions } from './package-units.mjs';
 import { createModuleEvaluator, PRIVATE_STATIC_READER } from './const-eval.mjs';
 import { createLoadEffects } from './load-effects.mjs';
-import { closedImports, createLoadPlan, findCallerModules, findLoadEffect, findLoadLeftover, literalInitializer, loadCode, LOAD, loadSetter, scriptEntry, splitLoad } from './load-init.mjs';
+import { closedImports, createLoadPlan, findCallerModules, findLoadEffect, findLoadLeftover, importRun, literalInitializer, loadCode, LOAD, loadSetter, scriptEntry, splitLoad } from './load-init.mjs';
 import { findLoadWrites } from './load-writes.mjs';
 import { jsonHost } from './json-modules.mjs';
 import { createInstanceViews } from './instance-views.mjs';
@@ -1869,12 +1869,14 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   // The load code run by `init()` (src/load-init.mjs), or undefined when it runs at compile time.
   let load;
   let loadOrder;
+  // The modules each import() runs when it loads its module, by that module.
+  let importRuns = new Map();
   if (runtimeLoad) {
     const imports = module => module.statements.map(statement => (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
       && statement.moduleSpecifier && dependencies.get(statement.moduleSpecifier)).filter(Boolean);
     const commonjs = module => module.fileName.endsWith('.cts') || isCommonJsEntry(module, program.getCompilerOptions());
     const targets = importedOrder();
-    const imported = targets.length ? closedImports({ targets, staticModules, checker, canonical, fail,
+    const { order: imported, late } = targets.length ? closedImports({ targets, staticModules, checker, canonical, commonjs, fail,
       isLibrary: file => Boolean(file) && program.isSourceFileDefaultLibrary(file),
       evaluate(target, files) {
         // (The program is lowered several times: what loading the module does stays the same.)
@@ -1882,15 +1884,17 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         const known = importLoads.get(program);
         if (!known.has(target)) known.set(target, createModuleEvaluator(program, checker, target, files)(target, undefined));
         return known.get(target);
-      } }) : [];
+      } }) : { order: [], late: new Map() };
+    const lateModules = new Set([...late.values()].flat());
     const effects = createLoadEffects({ checker, modules, canonical });
     loadOrder = runOrder();
     const later = laterModules();
-    loadOrder.push(...findCallerModules({ modules, order: [...loadOrder, ...imported], imports, checker, canonical, effects,
+    loadOrder.push(...findCallerModules({ modules, order: [...loadOrder, ...imported, ...lateModules], imports, checker, canonical, effects,
       loadedLater: module => later.has(module) || module.statements.some(statement => asyncStatements.has(statement)) }) ?? []);
-    load = createLoadPlan({ modules, order: loadOrder, imported, imports, waiting: asyncStatements, commonjs, fail });
+    load = createLoadPlan({ modules, order: loadOrder, imported, late: lateModules, imports, waiting: asyncStatements, commonjs, fail });
+    importRuns = late;
     if (!scriptEntry(source, checker)) {
-      const left = findLoadLeftover({ modules, checker, canonical, effects });
+      const left = findLoadLeftover({ modules: new Map([...modules].filter(([module]) => !lateModules.has(module))), checker, canonical, effects });
       if (left) {
         fail(left.node, `${left.what}: Node.js runs work the module code leaves pending after the code that imports the module, `
           + 'which init() cannot; await it, or start it in an exported function');
@@ -8608,7 +8612,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   let loadsEarly = false;
   // (Load code runs in the order `init()` runs it, requires included.)
   const earlyUses = findEarlyUses({ modules: modules.keys(), checker,
-    position: load ? new Map([...loadOrder, ...load.imported].map((module, index) => [module, index])) : position });
+    position: load ? new Map([...loadOrder, ...load.imported, ...load.late].map((module, index) => [module, index])) : position });
   if (load && earlyUses.size) {
     const [{ node }] = earlyUses.values();
     fail(node, 'code that runs while the modules load may use this binding before its declaration has run; declare it before that code');
@@ -8688,7 +8692,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   // This keeps a mutable path from being read again after suspension.
   function dynamicImport(call, locals) {
     const entry = dynamicImports.get(call);
-    const load = ({ target, graph, loaded, height }) => ({ kind: 'dynamicimport', module: modules.get(target), graph: graph.map(module => modules.get(module)), loaded, height });
+    const load = ({ target, graph, loaded, height }) => ({ kind: 'dynamicimport', module: modules.get(target), graph: graph.map(module => modules.get(module)), loaded, height,
+      ...(importRuns.has(target) ? { runs: importRuns.get(target).map(module => ({ module: modules.get(module), run: importRun(modules.get(module)) })) } : {}) });
     // A promise used as a value fulfills with the namespace: its module's number.
     if (valueImports.has(call) && !entry.choices) return { type: 'promise<module>', ir: { ...load(entry), value: moduleId(entry.target) } };
     if (!entry.choices) return { type: 'promise<void>', ir: load(entry) };
@@ -12005,6 +12010,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const proved = Boolean(originOf(node.getSourceFile(), node.getStart()));
       if (proved && target === 'bytes' && unionAt(value.type)?.members.includes('typed<u8>')) {
         return { type: 'typed<u8>', ir: unionNarrowed(value, 'typed<u8>', node) };
+      }
+      // No function yet (`{ prepare: undefined as (() => void) | undefined }`): what is set there later is owned.
+      if (['undefined', 'null'].includes(value.type) && fnOf(definedOf(target) ?? nullishOf(target)) && toFunc(target)) {
+        return { type: toFunc(target), ir: coerce(value, toFunc(target), node) };
       }
       // An owned function value stays one, of the type asserted (`const g = f as (n: number) => void`).
       const heldFunction = fnOf(target) && toFunc(target);
@@ -27042,7 +27051,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           && !(call.ir.kind === 'arraycallback' && call.ir.op === 'fromiterator')
           && !(call.ir.kind === 'datecall' && (call.ir.op.startsWith('set') || call.ir.op === 'toisostring'))
           && !(call.ir.kind === 'dyn' && ['push', 'pushmany', 'pop', 'parse'].includes(call.ir.op))
-          && call.ir.kind !== 'regexpcall' && call.ir.kind !== 'weakcall' && call.ir.kind !== 'optionalchain') {
+          && call.ir.kind !== 'regexpcall' && call.ir.kind !== 'weakcall' && call.ir.kind !== 'optionalchain'
+          // (`(await import('./other.js')).change();`: the import, then the call.)
+          && !(call.ir.kind === 'bind' && call.ir.value.kind === 'dynamicimport')) {
         fail(update, 'only calls to module functions can be statements');
       }
       if (call.instanceCall) {
@@ -36876,7 +36887,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       unset.delete(binding);
       return assign(binding, assignment.right);
     };
-    const body = load.body({
+    const lower = {
       diverges: statements => statements.some(divergesIr),
       statement(node) {
         const first = initialAssignment(node);
@@ -36945,7 +36956,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         const binding = load.deferred.get(statement);
         return binding ? assign(binding, statement.expression) : [];
       },
-    });
+    };
+    const body = load.body(lower);
+    for (const module of load.late) emitFunction(importRun(modules.get(module)), [], 'void', load.body(lower, [module]));
     if (unset.size) {
       const [binding] = unset;
       fail(binding.declaration ?? source, 'a module let or static field without a value, whose type excludes undefined, must be assigned '
