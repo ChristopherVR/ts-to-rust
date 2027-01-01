@@ -3,6 +3,50 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.169
+
+- Test a list of Dates with an instance of a subclass among them (2512314c)
+- Check modules apart from the program that is lowered (a9319882)
+- Regenerate the bundled front end (27dc3414)
+- Check a module, and find the collections it reads, once in a run (f078a5dc)
+- Convert a module of types only once it is checked (b64db3dd)
+- Start inference of a package again once with all a round proved (f38aac55)
+- Parse a module, and find what it calls of a package, once in a run (3e0c4853)
+- Destructure an object that may be missing with ?? {} (cbf795b3)
+- Keep the element type of a read-only array narrowed by Array.isArray (97d91baa)
+- Move the assertion of a constant in a try block to the uses of its properties (1165bcdb)
+- Let flatMap callbacks give one value instead of an array (8f85d929)
+- Share arrays destructured from an object whose fields change and then stored (2dc7245c)
+- Let arrays with gaps come from test && f() (e5bdc3c1)
+- Choose between the arrays and objects two calls give with (test && f()) || g() (3445d8cb)
+- Evaluate a call in parentheses beside || once (3ebf19c7)
+- Let new Set, new Map and spreads take a shared array another part of the statement changes (7e2bf874)
+- Pass on the null or undefined an asserted value holds where its place takes it (cbc36c2b)
+- Destructure arrays whose elements may be undefined or null (8a73ab64)
+- Give callback parameters default values (e1ba0a71)
+- Expect the reason a program is refused without holes in its arrays (2c9556b4)
+- Throw what JavaScript throws for [...x!] of a missing value inside try (1bd7266c)
+- Let functions return what map made of an array its callback may change (dd9732a7)
+- Hold Readonly<Record<K, T>> as the dictionary Record<K, T> is where one is given as the other (9a7c5110)
+- Read a tested field of an object type in a union as present (541d604a)
+- Spread dictionaries that may be missing (b58821c5)
+- Take the narrowed type of a shorthand property when choosing the member a spread makes (0a83d043)
+- Compute the data of modules no code uses in programs with import() (df1424a3)
+- Give async calls objects nothing changes from parameters and fields (3d975a23)
+- Nest weak maps in module code init() runs (d5c9cf4b)
+- Report why a program is refused without holes in its arrays (dea81e9c)
+- Key weak maps by a constant that stands for a missing dictionary, and nest weak maps (e9a943fb)
+- Let tables hold functions that use what is declared after them (48853249)
+- Take Intl options given to functions of the program (c5b818b7)
+- Accept reads of a constant under an asserted read-only type in code import() loads (0a8dce3b)
+- Hold functions in arrays written as const in module code init() runs (77e266d4)
+- Report why a program that runs module code in init() is refused (1ee10d24)
+- Convert a refused program without the code no run reaches, whatever it is refused for (59904354)
+- Test that replacing a package's method shares no typing (7a88c5c4)
+- Build the names of Intl.DisplayNames once in a run (4eb59c72)
+
+Built from main commit 2512314ccdeb3ae677fdb7c401fe0d5674908164.
+
 ## Unreleased
 
 - JavaScript packages: members the package's declarations leave out can be read and called through a
