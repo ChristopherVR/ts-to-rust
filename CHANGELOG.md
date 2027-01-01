@@ -3,6 +3,37 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.172
+
+- Allow the lints of renamed code together (82efef9c)
+- Allow each lint where the form it remarks on occurs (e2966af3)
+- Keep names exported with as, and give each wasm test process its crate (ea468785)
+- Allow lints only where the program has names that need it (30f8d0b8)
+- Say what a batch writes (57d41ebd)
+- Look for a dictionary by the name it has now (061458e2)
+- Keep text that looks like code as it is (3901ce0b)
+- Regenerate the examples (69bc757b)
+- Make a Map of pairs that hold a member of a union (91ee6b50)
+- Allow the lints that plain names bring (4692c7a3)
+- Keep the path of a function that a local has the name of (17791d10)
+- Keep a batch to one file for each output (71742b36)
+- Keep the program's names in the generated Rust, and lay it out by its blocks (2192c20f)
+- Write a Rust file for each source file of a program (9f001916)
+- Import the runtime's types and allow lints once in the generated Rust (34e8fed8)
+- Write the runtime of a program into files beside it (b3d64c53)
+- Describe the readable output, and regenerate the examples with it (8e9268a0)
+- Keep the program's comments in the generated Rust (f8803db6)
+- Write text as text, and names without their paths, in the generated Rust (0b16282d)
+- Give garbage collection more than one round in the memory test (9d0ebea8)
+- Keep the find test to what its callback adds (339f5113)
+- Refuse a find whose callback visibly removes elements it would be given (6ad64aab)
+- Regenerate the examples with the import() runtime (ef00bd2c)
+- Test assertions between union members when they run, and convert more array forms (03d374a7)
+- Give the crate's documentation page the README's pictures and a first example (c9ead2f9)
+- Run the code of a module when its import() loads it (536d2270)
+
+Built from main commit 82efef9c4d3238b8e4662a60d4084780dbcc85cf.
+
 ## Unreleased
 
 - The generated Rust is easier to read and to go on working in:
