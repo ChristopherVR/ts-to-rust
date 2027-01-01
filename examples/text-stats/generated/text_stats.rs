@@ -12,21 +12,16 @@
     clippy::manual_swap,
     clippy::match_single_binding,
     clippy::misrefactored_assign_op,
-    clippy::neg_cmp_op_on_partial_ord,
     clippy::no_effect,
-    clippy::nonminimal_bool,
     clippy::only_used_in_recursion,
-    clippy::overly_complex_bool_expr,
     clippy::ptr_arg,
     clippy::redundant_closure,
     clippy::redundant_closure_call,
     clippy::self_assignment,
     clippy::unnecessary_operation,
     clippy::unnecessary_to_owned,
-    clippy::useless_let_if_seq,
     clippy::useless_vec,
     dead_code,
-    invalid_nan_comparisons,
     path_statements,
     unused_assignments,
     unused_imports,
@@ -225,7 +220,7 @@ pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
             *o.mut_lines() = value;
         }
         {
-            let value = (*o.ref_characters()) + (line.as_slice().len() as f64);
+            let value = (*o.ref_characters()) + line.as_slice().len() as f64;
             *o.mut_characters() = value;
         }
     });
@@ -236,13 +231,13 @@ pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
         });
         return;
     }
-    if (line.as_slice().len() as f64) > this.with(|o| o.ref_longest_line().len() as f64) {
+    if line.as_slice().len() as f64 > this.with(|o| o.ref_longest_line().len() as f64) {
         this.with_mut(|o| *o.mut_longest_line() = line.clone());
     }
     let mut capture_0: Vec<u16> = Vec::new();
     for match_ in __tsr_regex::matches(
         &__TSR_REGEX_0,
-        (__tsr_text_ops::change_case(line.as_slice(), false)).as_slice(),
+        __tsr_text_ops::change_case(line.as_slice(), false).as_slice(),
     ) {
         let word: &Vec<u16> = {
             capture_0.clear();
@@ -255,13 +250,14 @@ pub fn text_stats_add_line(this: &TextStats, line: Vec<u16>) {
                 *o.mut_words() = value;
             }
             o.mut_counts().update_ref(word.as_slice(), |__tsr_entry| {
-                (__tsr_entry).unwrap_or(0.0) + 1.0
+                __tsr_entry.unwrap_or(0.0) + 1.0
             });
         });
     }
 }
 
 #[allow(
+    clippy::useless_let_if_seq,
     unreachable_patterns,
     clippy::single_match,
     clippy::single_match_else,
@@ -294,12 +290,10 @@ pub fn text_stats_top_words(this: &TextStats, limit: f64) -> Vec<WordCount> {
                     let choice = b.count - a.count;
                     if choice != 0.0 && !choice.is_nan() {
                         choice
+                    } else if a.word.as_slice() < b.word.as_slice() {
+                        -1_f64
                     } else {
-                        if a.word.as_slice() < b.word.as_slice() {
-                            -1_f64
-                        } else {
-                            1_f64
-                        }
+                        1_f64
                     }
                 }
             })
@@ -321,25 +315,17 @@ pub fn text_stats_top_words(this: &TextStats, limit: f64) -> Vec<WordCount> {
     __tsr_array_ops::slice(entries.as_slice(), 0.0, limit)
 }
 
+#[allow(
+    clippy::nonminimal_bool,
+    clippy::overly_complex_bool_expr,
+    clippy::neg_cmp_op_on_partial_ord
+)]
 pub fn text_stats_summary(this: &TextStats) -> Vec<u16> {
     let average: f64 = this.with(|o| *o.ref_words())
-        / IntoIterator::into_iter([
-            1_f64,
+        / __tsr_int_ops::max([
+            1.0,
             this.with(|o| *o.ref_lines()) - this.with(|o| *o.ref_blank_lines()),
-        ])
-        .fold(f64::NEG_INFINITY, |extremum_accumulator, extremum_next| {
-            if extremum_accumulator.is_nan() || extremum_next.is_nan() {
-                f64::NAN
-            } else if extremum_next > extremum_accumulator
-                || (extremum_next == 0.0
-                    && extremum_accumulator == 0.0
-                    && extremum_next.is_sign_positive())
-            {
-                extremum_next
-            } else {
-                extremum_accumulator
-            }
-        });
+        ]);
     vec![
         join_text!(
             js!("lines:          "),
@@ -367,7 +353,7 @@ pub fn text_stats_summary(this: &TextStats) -> Vec<u16> {
                     if !round_number.is_finite() || round_number == 0.0 {
                         round_number
                     } else if (-0.5..0.0).contains(&round_number) {
-                        -0.0_f64
+                        -0.0
                     } else {
                         let round_floor = round_number.floor();
                         if round_number - round_floor < 0.5 {
@@ -382,7 +368,7 @@ pub fn text_stats_summary(this: &TextStats) -> Vec<u16> {
         join_text!(
             js!("longest line:   \""),
             __tsr_text_ops::trimmed(
-                (this.with(|o| o.ref_longest_line().clone())).as_slice(),
+                this.with(|o| o.ref_longest_line().clone()).as_slice(),
                 true,
                 true
             ),
@@ -404,7 +390,7 @@ pub fn analyze(text: Vec<u16>, limit: f64) -> Vec<u16> {
             let mut out_4: Vec<f64> = Vec::new();
             for item_4 in text_stats_top_words(&stats, limit).as_slice().iter() {
                 let entry = item_4;
-                let value_4: f64 = { entry.word.as_slice().len() as f64 };
+                let value_4: f64 = entry.word.as_slice().len() as f64;
                 out_4.push(value_4);
             }
             out_4
@@ -414,24 +400,7 @@ pub fn analyze(text: Vec<u16>, limit: f64) -> Vec<u16> {
         for &item_1 in source_1.iter() {
             let item = item_1;
             let extremum: f64 = acc_1;
-            let value_1: f64 = {
-                IntoIterator::into_iter([extremum, item]).fold(
-                    f64::NEG_INFINITY,
-                    |extremum_accumulator, extremum_next| {
-                        if extremum_accumulator.is_nan() || extremum_next.is_nan() {
-                            f64::NAN
-                        } else if extremum_next > extremum_accumulator
-                            || (extremum_next == 0.0
-                                && extremum_accumulator == 0.0
-                                && extremum_next.is_sign_positive())
-                        {
-                            extremum_next
-                        } else {
-                            extremum_accumulator
-                        }
-                    },
-                )
-            };
+            let value_1: f64 = __tsr_int_ops::max([extremum, item]);
             acc_1 = value_1;
         }
         acc_1
@@ -445,27 +414,25 @@ pub fn analyze(text: Vec<u16>, limit: f64) -> Vec<u16> {
         {
             let entry = item_5;
             let index: f64 = index_5 as f64;
-            let value_5: Vec<u16> = {
-                join_text!(
-                    (__tsr_text_ops::pad(
-                        (__tsr_int_ops::number_text(index + 1.0)).as_slice(),
-                        2.0,
-                        &[32],
-                        true
-                    ))
-                    .as_slice(),
-                    js!(". "),
-                    __tsr_text_ops::pad(entry.word.as_slice(), width, &[32], false),
-                    js!("  "),
-                    __tsr_int_ops::number_text(entry.count)
+            let value_5: Vec<u16> = join_text!(
+                __tsr_text_ops::pad(
+                    __tsr_int_ops::number_text(index + 1.0).as_slice(),
+                    2.0,
+                    &[32],
+                    true
                 )
-            };
+                .as_slice(),
+                js!(". "),
+                __tsr_text_ops::pad(entry.word.as_slice(), width, &[32], false),
+                js!("  "),
+                __tsr_int_ops::number_text(entry.count)
+            );
             out_5.push(value_5);
         }
         out_5
     };
     join_text!(
-        (text_stats_summary(&stats)).as_slice(),
+        text_stats_summary(&stats).as_slice(),
         js!("\n\ntop "),
         __tsr_int_ops::number_text(limit),
         js!(" words:\n"),

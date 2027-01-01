@@ -338,8 +338,20 @@ fn identical_branches(item: &str) -> bool {
             _ => {}
         }
     }
-    item.match_indices("} else {").any(|(at, marker)| {
-        let start = at + marker.len() - 1;
+    item.match_indices("} else ").any(|(at, marker)| {
+        // The block of the `else`, or that of its `if`, after the condition.
+        let mut depth = 0_usize;
+        let Some(start) = item[at + marker.len()..].bytes().position(|byte| {
+            match byte {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            byte == b'{' && depth == 0
+        }) else {
+            return false;
+        };
+        let start = at + marker.len() + start;
         let (before, after) = (pairs[at], pairs[start]);
         before < at
             && after > start

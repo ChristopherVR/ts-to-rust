@@ -339,6 +339,42 @@ mod __tsr_int_ops {
     }
 
     // @end-helper
+    // @helper max
+    /// `Math.max`: NaN if any value is NaN, and 0 is more than -0. (`f64::max` ignores NaN.)
+    #[inline]
+    pub(super) fn max<const N: usize>(values: [f64; N]) -> f64 {
+        values.into_iter().fold(f64::NEG_INFINITY, |result, value| {
+            if result.is_nan() || value.is_nan() {
+                f64::NAN
+            } else if value > result
+                || (value == 0.0 && result == 0.0 && value.is_sign_positive())
+            {
+                value
+            } else {
+                result
+            }
+        })
+    }
+
+    // @end-helper
+    // @helper min
+    /// `Math.min`: NaN if any value is NaN, and -0 is less than 0. (`f64::min` ignores NaN.)
+    #[inline]
+    pub(super) fn min<const N: usize>(values: [f64; N]) -> f64 {
+        values.into_iter().fold(f64::INFINITY, |result, value| {
+            if result.is_nan() || value.is_nan() {
+                f64::NAN
+            } else if value < result
+                || (value == 0.0 && result == 0.0 && value.is_sign_negative())
+            {
+                value
+            } else {
+                result
+            }
+        })
+    }
+
+    // @end-helper
     // @helper increment
     /// `i++` / `i--` (the old value) and `++i` / `--i` (the new value) as expressions.
     pub(super) fn increment(place: &mut f64, delta: f64, prefix: bool) -> f64 {

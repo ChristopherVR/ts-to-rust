@@ -20,9 +20,10 @@ pub(super) struct JsonOptions<'a> {
 }
 
 /// `null` as UTF-16 code units.
-const NULL: &str = "out.extend_from_slice(&[110, 117, 108, 108]);";
+const NULL: &str = "out.extend_from_slice(js!(\"null\"));";
 /// A comma unless the object was just opened.
-const COMMA: &str = "if *out.last().expect(\"an open object\") != 123 { out.push(44); }";
+const COMMA: &str =
+    "if *out.last().expect(\"an open object\") != u16::from(b'{') { out.push(b','.into()); }";
 
 impl Emitter<'_> {
     /// `JSON.stringify(value, replacer?, space?)`: the string, never `undefined` unless
@@ -365,7 +366,7 @@ impl Emitter<'_> {
                 ));
             }
             JsonShape::Bool => code.push_str(&format!(
-                "out.extend_from_slice(if *{var} {{ &[116, 114, 117, 101][..] }} else {{ &[102, 97, 108, 115, 101][..] }}); "
+                "out.extend_from_slice(if *{var} {{ js!(\"true\") }} else {{ js!(\"false\") }}); "
             )),
             JsonShape::Text => {
                 self.require_helpers(&["json_quote"]);
@@ -399,24 +400,18 @@ impl Emitter<'_> {
                     self.require_helpers(&["json_quote"]);
                     let parts: Vec<String> = [
                         (!before.is_empty()).then(|| format!("&{before:?}[..]")),
-                        Some(format!(
-                            "&self::__tsr_bigint::to_text({var}, 10.0)[..]"
-                        )),
+                        Some(format!("&self::__tsr_bigint::to_text({var}, 10.0)[..]")),
                         (!after.is_empty()).then(|| format!("&{after:?}[..]")),
                     ]
                     .into_iter()
                     .flatten()
                     .collect();
                     let text_value = if parts.len() == 1 {
-                        parts[0]
-                            .trim_end_matches("[..]")
-                            .to_string()
+                        parts[0].trim_end_matches("[..]").to_string()
                     } else {
                         format!("&[{}].concat()", parts.join(", "))
                     };
-                    code.push_str(&format!(
-                        "self::{text}::json_quote(out, {text_value}); "
-                    ));
+                    code.push_str(&format!("self::{text}::json_quote(out, {text_value}); "));
                 }
             }
             JsonShape::Module { helper } => {
@@ -426,7 +421,10 @@ impl Emitter<'_> {
                 let helper = self.namespace_json_helper(helper)?;
                 code.push_str(&format!("out.extend({helper}(*{var})); "));
             }
-            JsonShape::Union { namespace, members: shapes } => {
+            JsonShape::Union {
+                namespace,
+                members: shapes,
+            } => {
                 let Some(members) = ty.union_members() else {
                     return invalid("JSON union shape over a non-union");
                 };
@@ -438,7 +436,10 @@ impl Emitter<'_> {
                     let Some(variant) = ty.union_variant(member) else {
                         return invalid("unsupported union member");
                     };
-                    code.push_str(&format!("{}::{variant}({next}) => {{ ", super::union_path(ty)));
+                    code.push_str(&format!(
+                        "{}::{variant}({next}) => {{ ",
+                        super::union_path(ty)
+                    ));
                     if let Some(shape) = shapes.get(index) {
                         self.json_write(shape, member, &next, depth + 1, code)?;
                         code.push_str("} ");
@@ -449,7 +450,9 @@ impl Emitter<'_> {
                         Scalar::Bool => JsonShape::Bool,
                         _ if member.is_module() => {
                             let Some(helper) = namespace else {
-                                return invalid("JSON.stringify of a union with a module namespace");
+                                return invalid(
+                                    "JSON.stringify of a union with a module namespace",
+                                );
                             };
                             JsonShape::Module {
                                 helper: helper.clone(),
@@ -463,10 +466,12 @@ impl Emitter<'_> {
                 }
                 code.push_str("} ");
             }
-            JsonShape::Null | JsonShape::Function => code.push_str(&format!("let _ = {var}; {NULL} ")),
+            JsonShape::Null | JsonShape::Function => {
+                code.push_str(&format!("let _ = {var}; {NULL} "))
+            }
             JsonShape::Empty => {
                 code.push_str(&format!(
-                    "let _ = {var}; out.extend_from_slice(&[123, 125]); "
+                    "let _ = {var}; out.extend_from_slice(js!(\"{{}}\")); "
                 ));
             }
             JsonShape::Typed => {
@@ -479,9 +484,9 @@ impl Emitter<'_> {
                 };
                 let int = self.int_module();
                 code.push_str(&format!(
-                    "out.push(123); for (index, item) in {var}.iter().enumerate() {{ if index > 0 {{ out.push(44); }} \
-                     self::{text}::json_quote(out, &self::{int}::number_text(index as f64)); out.push(58); \
-                     let item = {item}; if item.is_finite() {{ out.extend(self::{int}::number_text(item)); }} else {{ {NULL} }} }} out.push(125); "
+                    "out.push(b'{{'.into()); for (index, item) in {var}.iter().enumerate() {{ if index > 0 {{ out.push(b','.into()); }} \
+                     self::{text}::json_quote(out, &self::{int}::number_text(index as f64)); out.push(b':'.into()); \
+                     let item = {item}; if item.is_finite() {{ out.extend(self::{int}::number_text(item)); }} else {{ {NULL} }} }} out.push(b'}}'.into()); "
                 ));
             }
             JsonShape::Opt { v, .. } => {
@@ -493,7 +498,9 @@ impl Emitter<'_> {
                     Self::json_view(inner)
                 ));
                 self.json_write(v, inner, &next, depth + 1, code)?;
-                code.push_str(&format!("}} ::core::option::Option::None => {{ {NULL} }} }} "));
+                code.push_str(&format!(
+                    "}} ::core::option::Option::None => {{ {NULL} }} }} "
+                ));
             }
             JsonShape::Array { v } => {
                 let Some(element) = ty.element() else {
@@ -510,11 +517,11 @@ impl Emitter<'_> {
                     ("", "", "")
                 };
                 code.push_str(&format!(
-                    "{open}out.push(91); for (index, {next}) in {var}.iter().enumerate() {{ if index > 0 {{ out.push(44); }} {key}let {next}: &{} = {next}; ",
+                    "{open}out.push(b'['.into()); for (index, {next}) in {var}.iter().enumerate() {{ if index > 0 {{ out.push(b','.into()); }} {key}let {next}: &{} = {next}; ",
                     Self::json_view(element)
                 ));
                 self.json_write(v, element, &next, depth + 1, code)?;
-                code.push_str(&format!("}} out.push(93); {close}"));
+                code.push_str(&format!("}} out.push(b']'.into()); {close}"));
             }
             JsonShape::Tuple { items } => {
                 let fields = self.json_fields(ty)?;
@@ -522,7 +529,7 @@ impl Emitter<'_> {
                 if cyclic {
                     code.push_str("if let ::core::option::Option::Some(__tsr_json_open) = self::__tsr_object::JsonOpen::new(0, \"Array\") { ");
                 }
-                code.push_str("out.push(91); ");
+                code.push_str("out.push(b'['.into()); ");
                 for (index, item) in items.iter().enumerate() {
                     let Some((_, rust, field_ty)) =
                         fields.iter().find(|(name, _, _)| *name == item.field)
@@ -530,7 +537,7 @@ impl Emitter<'_> {
                         return invalid(format!("unknown tuple field {}", item.field));
                     };
                     if index > 0 {
-                        code.push_str("out.push(44); ");
+                        code.push_str("out.push(b','.into()); ");
                     }
                     if cyclic && self.json_cyclic(&item.v, &mut Vec::new())? {
                         code.push_str(&format!(
@@ -544,7 +551,7 @@ impl Emitter<'_> {
                     self.json_write(&item.v, *field_ty, &next, depth + 1, code)?;
                     code.push_str("} ");
                 }
-                code.push_str("out.push(93); ");
+                code.push_str("out.push(b']'.into()); ");
                 if cyclic {
                     code.push_str("} ");
                 }
@@ -624,16 +631,17 @@ impl Emitter<'_> {
                 };
                 code.push_str(open);
                 code.push_str(&format!(
-                    "out.push(123); for (key, {next}) in {var}.keys().iter().zip({var}.values().iter()) {{ let {next}: &{} = {next}; ",
+                    "out.push(b'{{'.into()); for (key, {next}) in {var}.keys().iter().zip({var}.values().iter()) {{ let {next}: &{} = {next}; ",
                     Self::json_view(value)
                 ));
-                let mut key = format!("self::{text}::json_quote(out, key); out.push(58); ");
+                let mut key =
+                    format!("self::{text}::json_quote(out, key); out.push(b':'.into()); ");
                 let cyclic = self.json_cyclic(v, &mut Vec::new())?;
                 if cyclic {
                     key.push_str("self::__tsr_object::json_key(self::__tsr_object::JsonKey::Property(::std::borrow::Cow::Owned(::std::string::String::from_utf16_lossy(key)))); ");
                 }
                 self.json_member(v, value, &next, depth + 1, &key, code)?;
-                code.push_str("} out.push(125); ");
+                code.push_str("} out.push(b'}'.into()); ");
                 if !open.is_empty() {
                     code.push_str("} ");
                 }
@@ -837,7 +845,10 @@ impl Emitter<'_> {
             let mut units = Vec::new();
             json_quote_units(&item.field, &mut units);
             units.push(58);
-            let mut key = format!("out.extend_from_slice(&{units:?}); ");
+            let mut key = format!(
+                "out.extend_from_slice({}); ",
+                super::literals::text_slice(&units)
+            );
             if self.json_cyclic(&item.v, &mut Vec::new())? {
                 key.push_str(&format!(
                     "self::__tsr_object::json_key(self::__tsr_object::JsonKey::Property(::std::borrow::Cow::Borrowed({:?}))); ",
@@ -877,7 +888,7 @@ impl Emitter<'_> {
             "let ::core::option::Option::Some(__tsr_json_open) = self::__tsr_object::JsonOpen::new(0, \"Object\") else { return; }; "
         };
         let function = format!(
-            "\nfn {name}(out: &mut ::std::vec::Vec<u16>, __tsr_json_0: &{ty}) {{\n    {open}out.push(123); {body}out.push(125);\n}}\n"
+            "\nfn {name}(out: &mut ::std::vec::Vec<u16>, __tsr_json_0: &{ty}) {{\n    {open}out.push(b'{{'.into()); {body}out.push(b'}}'.into());\n}}\n"
         );
         self.json_functions.borrow_mut().insert(id, function);
         Ok(name)

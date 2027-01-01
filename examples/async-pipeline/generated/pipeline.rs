@@ -159,7 +159,6 @@ fn event_log_add(this: &EventLog, event: &Vec<u16>) {
     };
 }
 
-#[allow(path_statements, clippy::no_effect, clippy::unnecessary_operation)]
 fn event_log_format(this: &EventLog) -> Vec<u16> {
     {
         let mut out_1: Vec<Vec<u16>> = Vec::new();
@@ -171,19 +170,17 @@ fn event_log_format(this: &EventLog) -> Vec<u16> {
         {
             let event = item_1;
             let index: f64 = index_1 as f64;
-            let value_1: Vec<u16> = {
-                join_text!(
-                    (__tsr_text_ops::pad(
-                        (__tsr_int_ops::number_text(index + 1.0)).as_slice(),
-                        2.0,
-                        &[32],
-                        true
-                    ))
-                    .as_slice(),
-                    js!(". "),
-                    event
+            let value_1: Vec<u16> = join_text!(
+                __tsr_text_ops::pad(
+                    __tsr_int_ops::number_text(index + 1.0).as_slice(),
+                    2.0,
+                    &[32],
+                    true
                 )
-            };
+                .as_slice(),
+                js!(". "),
+                event
+            );
             out_1.push(value_1);
         }
         out_1
@@ -227,17 +224,17 @@ fn download(log: &EventLog, source: &Source) -> Promise<Vec<u16>> {
         __tsr_async::spawn(async move {
             let log = &own_log;
             let source = &own_source;
-            event_log_add(log, &(join_text!(js!("request "), source.name)));
+            event_log_add(log, &join_text!(js!("request "), source.name));
             __tsr_async::wait(sleep(source.latency_ms)).await?;
             event_log_add(
                 log,
-                &(join_text!(
+                &join_text!(
                     js!("response "),
                     source.name,
                     js!(" ("),
                     __tsr_int_ops::number_text(source.latency_ms),
                     js!(" ms)")
-                )),
+                ),
             );
             if source.body.as_slice() == [].as_slice() {
                 return Err(Error::new(
@@ -261,13 +258,13 @@ fn count_words(log: &EventLog, name: Vec<u16>, text: Vec<u16>) -> Promise<f64> {
                 .len() as f64;
             event_log_add(
                 log,
-                &(join_text!(
+                &join_text!(
                     js!("parsed "),
                     name,
                     js!(": "),
                     __tsr_int_ops::number_text(count),
                     js!(" words")
-                )),
+                ),
             );
             Ok(count)
         })
@@ -295,26 +292,26 @@ fn process(log: &EventLog, source: &Source) -> Promise<f64> {
 fn __tsr_async_run_pipeline() -> Promise<Vec<u16>> {
     __tsr_async::spawn(async move {
         let log: EventLog = event_log_new();
-        event_log_add(&log, &(js!("start").to_vec()));
+        event_log_add(&log, &js!("start").to_vec());
         __tsr_async::set_timeout(0.0, {
             let log = log.clone();
             move || -> Result<(), Error> {
-                event_log_add(&log, &(js!("timer(0) fires").to_vec()));
+                event_log_add(&log, &js!("timer(0) fires").to_vec());
                 Ok(())
             }
         });
         __tsr_async::queue_microtask({
             let log = log.clone();
             move || -> Result<(), Error> {
-                event_log_add(&log, &(js!("microtask runs before any timer").to_vec()));
+                event_log_add(&log, &js!("microtask runs before any timer").to_vec());
                 Ok(())
             }
         });
-        (Promise::resolved(())).then(
+        Promise::resolved(()).then(
             {
                 let log = log.clone();
                 move |_: ()| -> Result<(), Error> {
-                    event_log_add(&log, &(js!("then() callback").to_vec()));
+                    event_log_add(&log, &js!("then() callback").to_vec());
                     Ok(())
                 }
             },
@@ -324,7 +321,7 @@ fn __tsr_async_run_pipeline() -> Promise<Vec<u16>> {
             let mut out_5: Vec<Promise<f64>> = Vec::new();
             for item_5 in SOURCES.as_slice().iter() {
                 let source = item_5;
-                let value_5: Promise<f64> = { process(&log, source) };
+                let value_5: Promise<f64> = process(&log, source);
                 out_5.push(value_5);
             }
             out_5
@@ -332,7 +329,7 @@ fn __tsr_async_run_pipeline() -> Promise<Vec<u16>> {
         .await?;
         event_log_add(
             &log,
-            &(join_text!(
+            &join_text!(
                 js!("all sources done: "),
                 counts
                     .as_slice()
@@ -346,13 +343,13 @@ fn __tsr_async_run_pipeline() -> Promise<Vec<u16>> {
                     for &item_7 in counts.as_slice().iter() {
                         let n = item_7;
                         let sum: f64 = acc_7;
-                        let value_7: f64 = { sum + n };
+                        let value_7: f64 = sum + n;
                         acc_7 = value_7;
                     }
                     acc_7
                 }),
                 js!(" words")
-            )),
+            ),
         );
         let winner: Vec<u16> = __tsr_async::wait(__tsr_async::race(vec![
             sleep(30.0).then(
@@ -365,7 +362,7 @@ fn __tsr_async_run_pipeline() -> Promise<Vec<u16>> {
             ),
         ]))
         .await?;
-        event_log_add(&log, &(join_text!(js!("race won by "), winner)));
+        event_log_add(&log, &join_text!(js!("race won by "), winner));
         let outcome_0: Result<u8, Error> = 'try_0: {
             __tsr_catch!(__tsr_async::wait(download(&log, &Source { name: js!("broken").to_vec(), latency_ms: 1.0, body: vec![] })).await, 'try_0);
             Ok(0)
@@ -374,17 +371,17 @@ fn __tsr_async_run_pipeline() -> Promise<Vec<u16>> {
             Err(error) => {
                 event_log_add(
                     &log,
-                    &(join_text!(js!("recovered from "), {
+                    &join_text!(js!("recovered from "), {
                         let reason = error.clone();
                         reason.to_text()
-                    })),
+                    }),
                 );
                 Ok(0)
             }
             completion => completion,
         };
         {
-            event_log_add(&log, &(js!("cleanup").to_vec()));
+            event_log_add(&log, &js!("cleanup").to_vec());
         }
         Ok(event_log_format(&log))
     })

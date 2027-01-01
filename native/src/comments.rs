@@ -14,6 +14,13 @@ use crate::ir::Stmt;
 /// No generated code holds this character: in text it is written as an escape.
 const MARK: char = '\u{E000}';
 
+/// Whether `line` is the mark of a comment.
+pub(crate) fn is_mark(line: &str) -> bool {
+    line.trim()
+        .strip_prefix("/*")
+        .is_some_and(|rest| rest.starts_with(MARK) && rest.find("*/") == Some(rest.len() - 2))
+}
+
 /// Comments by the address of the statement they stand before. (A module's statement lists stay
 /// where they were read while it is compiled.)
 #[derive(Debug, Default)]

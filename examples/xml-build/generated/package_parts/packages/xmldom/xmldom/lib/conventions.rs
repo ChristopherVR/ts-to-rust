@@ -51,20 +51,20 @@ pub(super) fn has_own(object: &Record6, key: &Vec<u16>) -> bool {
         let own38 = object.clone();
         {
             let own38_key = key.clone();
-            (((((((((((((own38_key.as_slice() == js!("area"))
-                || (own38_key.as_slice() == js!("base")))
-                || (own38_key.as_slice() == js!("br")))
-                || (own38_key.as_slice() == js!("col")))
-                || (own38_key.as_slice() == js!("embed")))
-                || (own38_key.as_slice() == js!("hr")))
-                || (own38_key.as_slice() == js!("img")))
-                || (own38_key.as_slice() == js!("input")))
-                || (own38_key.as_slice() == js!("link")))
-                || (own38_key.as_slice() == js!("meta")))
-                || (own38_key.as_slice() == js!("param")))
-                || (own38_key.as_slice() == js!("source")))
-                || (own38_key.as_slice() == js!("track")))
-                || (own38_key.as_slice() == js!("wbr"))
+            own38_key.as_slice() == js!("area")
+                || own38_key.as_slice() == js!("base")
+                || own38_key.as_slice() == js!("br")
+                || own38_key.as_slice() == js!("col")
+                || own38_key.as_slice() == js!("embed")
+                || own38_key.as_slice() == js!("hr")
+                || own38_key.as_slice() == js!("img")
+                || own38_key.as_slice() == js!("input")
+                || own38_key.as_slice() == js!("link")
+                || own38_key.as_slice() == js!("meta")
+                || own38_key.as_slice() == js!("param")
+                || own38_key.as_slice() == js!("source")
+                || own38_key.as_slice() == js!("track")
+                || own38_key.as_slice() == js!("wbr")
         }
     }
 }
@@ -80,13 +80,13 @@ pub(super) fn has_own_3(object: &SharedDict2, key: &Vec<u16>) -> bool {
 pub(super) fn is_html_void_element(tag_name: &Option<Vec<u16>>) -> bool {
     has_own(
         &HTML_VOID_ELEMENTS,
-        &(__tsr_text_ops::change_case(
+        &__tsr_text_ops::change_case(
             tag_name
                 .as_ref()
                 .expect("value is not undefined")
                 .as_slice(),
             false,
-        )),
+        ),
     )
 }
 
@@ -99,7 +99,7 @@ pub(super) fn is_html_raw_text_element(tag_name: &Option<Vec<u16>>) -> bool {
         false,
     );
     has_own_2(&HTML_RAW_TEXT_ELEMENTS, &key)
-        && (!((HTML_RAW_TEXT_ELEMENTS.get(key.as_slice()).flatten()) == Some(true)))
+        && !(HTML_RAW_TEXT_ELEMENTS.get(key.as_slice()).flatten() == Some(true))
 }
 
 pub(super) fn is_html_mime_type(mime_type: &Vec<u16>) -> bool {
@@ -121,7 +121,7 @@ pub(super) fn find_node_list_builtin0(
                 })
             })
             .flatten();
-            if (predicate(value.clone())) == Some(true) {
+            if predicate(value.clone()) == Some(true) {
                 return value;
             }
             index += 1.0;
@@ -165,9 +165,9 @@ pub(super) static HTML_VOID_ELEMENTS: ::std::sync::LazyLock<Record6> =
 pub(super) static HTML_RAW_TEXT_ELEMENTS: ::std::sync::LazyLock<Dict<Option<bool>>> =
     ::std::sync::LazyLock::new(|| {
         Dict::<Option<bool>>::from_entries(vec![
-            (vec![115, 99, 114, 105, 112, 116], Some(false)),
-            (vec![115, 116, 121, 108, 101], Some(false)),
-            (vec![116, 101, 120, 116, 97, 114, 101, 97], Some(true)),
-            (vec![116, 105, 116, 108, 101], Some(true)),
+            (js!("script").to_vec(), Some(false)),
+            (js!("style").to_vec(), Some(false)),
+            (js!("textarea").to_vec(), Some(true)),
+            (js!("title").to_vec(), Some(true)),
         ])
     });

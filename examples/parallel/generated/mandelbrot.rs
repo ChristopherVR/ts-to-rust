@@ -99,9 +99,9 @@ pub fn escape_time(cx: f64, cy: f64, max_iterations: f64) -> f64 {
     let mut x: f64 = 0.0;
     let mut y: f64 = 0.0;
     let mut iteration: f64 = 0.0;
-    while (iteration < max_iterations) && (((x * x) + (y * y)) <= 4.0) {
-        let next_x: f64 = ((x * x) - (y * y)) + cx;
-        y = ((2.0 * x) * y) + cy;
+    while iteration < max_iterations && x * x + y * y <= 4.0 {
+        let next_x: f64 = x * x - y * y + cx;
+        y = 2.0 * x * y + cy;
         x = next_x;
         iteration += 1.0;
     }
@@ -114,18 +114,18 @@ pub use self::escape_time as escapeTime;
 pub fn render_row(view: &View, row: f64) -> Vec<u8> {
     let mut pixels: Vec<u8> = __tsr_typed_ops::zeroed_or_panic::<u8>(view.width, false);
     let step: f64 = view.span / view.width;
-    let left: f64 = view.center_x - ((view.width / 2.0) * step);
-    let cy: f64 = view.center_y + (((view.height / 2.0) - row) * step);
+    let left: f64 = view.center_x - view.width / 2.0 * step;
+    let cy: f64 = view.center_y + (view.height / 2.0 - row) * step;
     {
         let mut column: f64 = 0.0;
         while column < view.width {
-            let n: f64 = escape_time(left + (column * step), cy, view.max_iterations);
+            let n: f64 = escape_time(left + column * step, cy, view.max_iterations);
             {
                 let index = column;
                 let __tsr_value = if n == view.max_iterations {
                     255_f64
                 } else {
-                    ((n * 254.0) / view.max_iterations).floor()
+                    (n * 254.0 / view.max_iterations).floor()
                 };
                 __tsr_typed_ops::set(&mut pixels[..], index, __tsr_typed_ops::to_u8(__tsr_value));
             }
@@ -173,7 +173,7 @@ pub fn ascii_art(view: &View) -> Vec<u16> {
         let mut row: f64 = 0.0;
         while row < view.height {
             let mut line: Vec<u16> = vec![];
-            for value in render_row(&cells, (row * 2.0) + 1.0)
+            for value in render_row(&cells, row * 2.0 + 1.0)
                 .as_slice()
                 .iter()
                 .copied()
@@ -182,7 +182,7 @@ pub fn ascii_art(view: &View) -> Vec<u16> {
                 line.extend(
                     __tsr_text_ops::index_at(
                         SHADES,
-                        ((value * ((SHADES.len() as f64) - 1.0)) / 255.0).floor(),
+                        (value * (SHADES.len() as f64 - 1.0) / 255.0).floor(),
                     )
                     .expect("value is not undefined"),
                 );

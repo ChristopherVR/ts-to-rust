@@ -52,7 +52,7 @@ const DEFINES: &[&str] = &[
     "macro_rules",
 ];
 
-const fn part_of_name(byte: u8) -> bool {
+pub(super) const fn part_of_name(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
 }
 
@@ -100,6 +100,33 @@ pub(super) fn skipped(text: &str, at: usize) -> Option<usize> {
         }
         _ => None,
     }
+}
+
+/// Just after the module of the runtime that starts at `at`, if one does.
+pub(super) fn runtime_module_end(source: &str, at: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if bytes[at] != b'm'
+        || !source[at..].starts_with("mod __tsr_")
+        || at > 0 && part_of_name(bytes[at - 1])
+    {
+        return None;
+    }
+    let (mut at, mut depth) = (at, 0usize);
+    while at < bytes.len() {
+        if let Some(end) = skipped(source, at) {
+            at = end;
+            continue;
+        }
+        at += 1;
+        match bytes[at - 1] {
+            b'{' => depth += 1,
+            b'}' if depth <= 1 => break,
+            b'}' => depth -= 1,
+            b';' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    Some(at)
 }
 
 /// Calls `visit` with the place of each name and each path start (`::` after no name) in the
@@ -281,6 +308,52 @@ fn array_receiver(source: &str, end: usize) -> bool {
     false
 }
 
+/// Where the number starts whose last digits are `digits`, at `at`: `1.5` and `1e-9` are several
+/// tokens.
+fn number_start(source: &str, at: usize, digits: &str) -> Option<usize> {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let (whole, power) = digits.split_once('e').unwrap_or((digits, "0"));
+    if !number(whole) || !number(power) {
+        return None;
+    }
+    // The digits before `end`, and a whole part before those of a fraction.
+    let start = |end: usize| {
+        let digits = |end: usize| {
+            source[..end].len()
+                - source[..end]
+                    .bytes()
+                    .rev()
+                    .take_while(u8::is_ascii_digit)
+                    .count()
+        };
+        let from = digits(end);
+        match source[..from].strip_suffix('.') {
+            Some(rest) if digits(rest.len()) < rest.len() => digits(rest.len()),
+            _ => from,
+        }
+    };
+    let before = &source[..at];
+    let from = if let Some(rest) = before
+        .strip_suffix("e-")
+        .or_else(|| before.strip_suffix("e+"))
+    {
+        let from = start(rest.len());
+        if from == rest.len() {
+            return None;
+        }
+        from
+    } else {
+        start(at + whole.len())
+    };
+    let whole = from == at && !digits.contains('e');
+    (!(whole && digits.len() > 15)
+        && !source[..from]
+            .bytes()
+            .last()
+            .is_some_and(|byte| part_of_name(byte) || byte == b'.'))
+    .then_some(from)
+}
+
 /// Whether the number at `at..end` can lose its type: nothing takes its type from it alone.
 fn typed_elsewhere(source: &str, at: usize, end: usize) -> bool {
     let before = source[..at].trim_end_matches(['-', ' ', '(']);
@@ -298,9 +371,13 @@ fn typed_elsewhere(source: &str, at: usize, end: usize) -> bool {
         && !(before.ends_with('[') && array_receiver(source, end))
 }
 
-/// Whether the number at `at` is the right side of `a / 2`, whose left side says what it is.
+/// Whether the number at `at` is the right side of `a / 2` or `a > 2`, whose left side says what it is.
 fn second_operand(source: &str, at: usize) -> bool {
-    [" + ", " - ", " * ", " / ", " % "].iter().any(|operator| {
+    [
+        " + ", " - ", " * ", " / ", " % ", " < ", " <= ", " > ", " >= ", " == ", " != ",
+    ]
+    .iter()
+    .any(|operator| {
         source[..at].strip_suffix(operator).is_some_and(|left| {
             left.ends_with(|last: char| last.is_ascii_alphanumeric() || ")]_".contains(last))
                 && !["return", "break", "in", "else"]
@@ -433,13 +510,17 @@ pub(super) fn readable(source: &str) -> String {
             untyped = untyped.max(untyped_let(source, end).unwrap_or(0));
         }
         if let Some(digits) = token.strip_suffix("_f64")
-            && !digits.is_empty()
-            && digits.len() <= 15
-            && digits.bytes().all(|byte| byte.is_ascii_digit())
-            && (at >= untyped && typed_elsewhere(source, at, end)
-                || second_operand(source, at) && !source[end..].starts_with('.')
-                || arguments.contains(&at) && source[end..].starts_with([',', ')']))
+            && let Some(from) = number_start(source, at, digits)
+            && (at >= untyped && typed_elsewhere(source, from, end)
+                || second_operand(source, from) && !source[end..].starts_with('.')
+                || arguments.contains(&from) && source[end..].starts_with([',', ')']))
         {
+            // (`2_f64` is `2.0`, and `0.5_f64` and `1e-9_f64` say that they are fractions.)
+            if from < at || digits.contains('e') {
+                output.push_str(&source[copied..at + digits.len()]);
+                copied = end;
+                return end;
+            }
             return replace(token.len(), &format!("{digits}.0"));
         }
         end
@@ -512,6 +593,135 @@ fn names(source: &str) -> BTreeMap<&str, bool> {
         end
     });
     names
+}
+
+/// A function's name, the names and types of its parameters, and its result.
+type Signature<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
+
+/// The signature of the function whose first line (after
+/// `fn `) is `line`.
+fn signature(line: &str) -> Option<Signature<'_>> {
+    let open = line.find('(')?;
+    let (mut depth, mut start, mut at) = (0usize, open + 1, open);
+    let mut params = Vec::new();
+    for (index, byte) in line.bytes().enumerate().skip(open) {
+        let end = match byte {
+            b'(' | b'[' | b'<' => {
+                depth += 1;
+                false
+            }
+            b'>' if line[..index].ends_with('-') => false,
+            b')' | b']' | b'>' => {
+                depth -= 1;
+                depth == 0
+            }
+            _ => false,
+        };
+        if end || byte == b',' && depth == 1 {
+            if let Some((name, ty)) = line[start..index].split_once(": ") {
+                params.push((name.trim(), ty));
+            }
+            start = index + 1;
+        }
+        if end {
+            at = index + 1;
+            break;
+        }
+    }
+    Some((&line[..open], params, line[at..].strip_suffix(" {")?))
+}
+
+/// `source` without the functions that only give a function of another module out under its exported
+/// name, with the same parameters: that function has the name instead.
+pub(super) fn without_forwarders(source: &str) -> String {
+    let mut private = HashMap::new();
+    for line in source.lines() {
+        if let Some((name, params, result)) = line.strip_prefix("fn ").and_then(signature) {
+            private.insert(name, (params, result));
+        }
+    }
+    // (Nothing but a function may have the name: a local would hide it.)
+    let mut shared = HashSet::new();
+    walk(source, |at, end| {
+        let before = &source[..at];
+        if !source[end..].starts_with('(')
+            && !before.ends_with("self::")
+            && (!before.ends_with('.') || before.ends_with(".."))
+        {
+            shared.insert(&source[at..end]);
+        }
+        end
+    });
+    let mut given = HashMap::new();
+    let mut dropped = Vec::new();
+    let mut from = 0;
+    while let Some(found) = source[from..].find("\n\npub fn ") {
+        let start = from + found + 1;
+        from = start;
+        let text = &source[start + "\npub fn ".len()..];
+        let mut lines = text.lines();
+        let (Some(first), Some(body), Some("}")) = (lines.next(), lines.next(), lines.next())
+        else {
+            continue;
+        };
+        let Some((name, params, result)) = signature(first) else {
+            continue;
+        };
+        let call = body.trim().trim_end_matches(';');
+        let Some((inner, args)) = call.strip_suffix(')').and_then(|call| call.split_once('('))
+        else {
+            continue;
+        };
+        let forwards = in_module(inner).is_some()
+            && !shared.contains(name)
+            && !given.contains_key(inner)
+            && args
+                == params
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            && private.get(inner).is_some_and(|(own, gives)| {
+                *gives == result
+                    && own.len() == params.len()
+                    && own.iter().zip(&params).all(|((_, a), (_, b))| a == b)
+            });
+        if forwards {
+            given.insert(inner, name);
+            dropped.push((
+                start,
+                start + "\npub fn ".len() + first.len() + body.len() + 3,
+            ));
+        }
+    }
+    if given.is_empty() {
+        return source.to_owned();
+    }
+    let mut output = String::with_capacity(source.len());
+    let mut copied = 0;
+    let mut dropped = dropped.into_iter().peekable();
+    walk(source, |at, end| {
+        while let Some((start, stop)) = dropped.next_if(|(start, _)| *start < at) {
+            output.push_str(&source[copied..start]);
+            copied = stop;
+        }
+        if at >= copied
+            && let Some(name) = given.get(&source[at..end])
+        {
+            let text = &source[copied..at];
+            if let Some(text) = text.strip_suffix("\nfn ") {
+                output.push_str(text);
+                output.push_str("\npub fn ");
+            } else {
+                output.push_str(text);
+            }
+            output.push_str(name);
+            copied = end;
+        }
+        end
+    });
+    output.push_str(&source[copied..]);
+    output
 }
 
 /// `source` with the names the compiler made written plainly where nothing else there has the
@@ -770,7 +980,7 @@ pub(super) fn hoist_allows(source: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{hoist_allows, laid_out, plain_names, readable, shorten};
+    use super::{hoist_allows, laid_out, plain_names, readable, shorten, without_forwarders};
 
     #[test]
     fn the_runtime_types_are_imported() {
@@ -778,7 +988,7 @@ mod tests {
             readable(
                 "// head\n// Cargo dependency: a = \"1\"\nfn f(d: self::__tsr_date::Date) -> Result<(), self::__tsr_error::Error> { self::__tsr_int_ops::go(3_f64, 1.5_f64, 2_f64.max(x), (4_f64).abs()) }\nmod __tsr_date { self::__tsr_error::Error; 1_f64 }"
             ),
-            "// head\n// Cargo dependency: a = \"1\"\n\nuse self::__tsr_date::Date;\nuse self::__tsr_error::Error;\nfn f(d: Date) -> Result<(), Error> { __tsr_int_ops::go(3.0, 1.5_f64, 2_f64.max(x), (4_f64).abs()) }\nmod __tsr_date { self::__tsr_error::Error; 1_f64 }"
+            "// head\n// Cargo dependency: a = \"1\"\n\nuse self::__tsr_date::Date;\nuse self::__tsr_error::Error;\nfn f(d: Date) -> Result<(), Error> { __tsr_int_ops::go(3.0, 1.5, 2_f64.max(x), (4_f64).abs()) }\nmod __tsr_date { self::__tsr_error::Error; 1_f64 }"
         );
         assert_eq!(
             readable(
@@ -793,7 +1003,11 @@ mod tests {
         for kept in [
             "let index = 0_f64; index.fract()",
             "let (a, mut b) = (f::<u8>(1_f64), { 2_f64 });",
-            "set_timeout(1e+21_f64, -1e-7_f64)",
+            "let index = 0.5_f64; index.fract()",
+            "let a = x / 2.5_f64.max(y);",
+            "let a = b.max(1e-9_f64);",
+            "let a = 1e-9_f64.max(y);",
+            "match 1.5_f64 { x => x.fract() }",
             "[-1_f64, x].into_iter().fold(",
             "match 1_f64 { x => x.fract() }",
             "let a = x / 2_f64.max(y);",
@@ -803,6 +1017,10 @@ mod tests {
         ] {
             assert_eq!(readable(kept), kept);
         }
+        assert_eq!(
+            readable("set_timeout(1e+21_f64, -1e-7_f64); if x.y > 0.5_f64 || z < 1e-9_f64 {}"),
+            "set_timeout(1e+21, -1e-7); if x.y > 0.5 || z < 1e-9 {}"
+        );
         assert_eq!(
             readable(
                 "let index: f64 = self::__tsr_f(0_f64); if let Some(a) = b { f(&[1_f64, 2_f64]) } vec![1_f64, 2_f64].len()"
@@ -815,6 +1033,26 @@ mod tests {
             ),
             "let a = { let b = x(y) / 2.0; b - 1.0 + utc(\"(\", 3.0, Some(4.0), [5_f64]) };"
         );
+    }
+
+    #[test]
+    fn a_function_only_given_out_again_has_the_name_itself() {
+        let inner = "/// Adds.\nfn __tsr_m1_add(a: f64, b: &[f64]) -> Result<f64, Error> {\n    ok(a, b)\n}\nfn g() { __tsr_m1_add(1.0, &[]) }";
+        let outer = "\n\npub fn add(a: f64, b: &[f64]) -> Result<f64, Error> {\n    __tsr_m1_add(a, b)\n}\n";
+        assert_eq!(
+            without_forwarders(&format!("{inner}{outer}")),
+            "/// Adds.\npub fn add(a: f64, b: &[f64]) -> Result<f64, Error> {\n    ok(a, b)\n}\nfn g() { add(1.0, &[]) }\n\n"
+        );
+        for other in [
+            // Other parameters, another order, something more, or a local that has the name.
+            "\n\npub fn add(a: f64, b: Vec<f64>) -> Result<f64, Error> {\n    __tsr_m1_add(a, &b)\n}\n",
+            "\n\npub fn add(b: f64, a: &[f64]) -> Result<f64, Error> {\n    __tsr_m1_add(a, b)\n}\n",
+            "\n\npub fn add(a: f64, b: &[f64]) -> Result<f64, Error> {\n    log();\n    __tsr_m1_add(a, b)\n}\n",
+            "\n\npub fn add(a: f64, b: &[f64]) -> Result<f64, Error> {\n    __tsr_m1_add(a, b)\n}\n\nfn h() { let add = 1; }\n",
+        ] {
+            let source = format!("{inner}{other}");
+            assert_eq!(without_forwarders(&source), source);
+        }
     }
 
     #[test]

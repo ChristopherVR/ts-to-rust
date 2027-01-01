@@ -7,10 +7,12 @@
 #![allow(
     clippy::almost_swapped,
     clippy::assign_op_pattern,
+    clippy::branches_sharing_code,
     clippy::duplicated_attributes,
     clippy::enum_variant_names,
     clippy::large_enum_variant,
     clippy::let_and_return,
+    clippy::manual_clamp,
     clippy::manual_swap,
     clippy::match_single_binding,
     clippy::misrefactored_assign_op,
@@ -469,12 +471,7 @@ pub fn perishable_get_category(_this: &Item) -> Vec<u16> {
 }
 
 /// Half price within three days of the best-before date, free (to clear) after it.
-#[allow(
-    clippy::manual_clamp,
-    clippy::branches_sharing_code,
-    clippy::manual_midpoint,
-    clippy::manual_div_ceil
-)]
+#[allow(clippy::manual_midpoint, clippy::manual_div_ceil)]
 pub fn perishable_price_on(this: &Item, day: Date) -> f64 {
     let days_left: f64 =
         ((this.with(|o| o.ref_best_before().clone()).time() - day.time()) / DAY_MS).floor();
@@ -487,7 +484,7 @@ pub fn perishable_price_on(this: &Item, day: Date) -> f64 {
             if !round_number.is_finite() || round_number == 0.0 {
                 round_number
             } else if (-0.5..0.0).contains(&round_number) {
-                -0.0_f64
+                -0.0
             } else {
                 let round_floor = round_number.floor();
                 if round_number - round_floor < 0.5 {
@@ -515,10 +512,9 @@ pub fn inventory_new() -> Inventory {
 
 #[allow(clippy::redundant_closure, clippy::redundant_closure_call)]
 pub fn inventory_add(this: &Inventory, item: &Item, at: Date) -> Result<(), Error> {
-    if __tsr_object::operand(
-        (item.with(|o| o.ref_sku().clone())).as_slice(),
-        |__tsr_key| this.with(|o| o.ref_items().has(__tsr_key)),
-    ) {
+    if __tsr_object::operand(item.with(|o| o.ref_sku().clone()).as_slice(), |__tsr_key| {
+        this.with(|o| o.ref_items().has(__tsr_key))
+    }) {
         return Err(__tsr_error_of(inventory_error_new(join_text!(
             js!("duplicate SKU "),
             item.with(|o| o.ref_sku().clone())
@@ -558,7 +554,7 @@ pub fn inventory_take(this: &Inventory, sku: Vec<u16>, count: f64, at: Date) -> 
             sku
         ))));
     }
-    if (!(count.fract() == 0.0)) || (count <= 0.0) {
+    if !(count.fract() == 0.0) || count <= 0.0 {
         return Err(Error::new(
             "RangeError",
             join_text!(js!("invalid count "), __tsr_int_ops::number_text(count)),
@@ -617,27 +613,24 @@ pub fn inventory_report(this: &Inventory, day: Date) -> Result<Vec<u16>, Error> 
                 item.with(|o| o.ref_author().clone()),
                 js!("\"")
             )
-        } else {
-            if item.with(|o| matches!(o, ItemTsrObject::Perishable { .. })) {
-                join_text!(
-                    js!(", \"bestBefore\": \""),
-                    __tsr_text_ops::slice(
-                        (item
-                            .with(|o| o.ref_best_before().clone())
-                            .to_json()
-                            .ok_or_else(|| Error::new(
-                                "RangeError",
-                                "Invalid time value".encode_utf16().collect()
-                            ))?)
+        } else if item.with(|o| matches!(o, ItemTsrObject::Perishable { .. })) {
+            join_text!(
+                js!(", \"bestBefore\": \""),
+                __tsr_text_ops::slice(
+                    item.with(|o| o.ref_best_before().clone())
+                        .to_json()
+                        .ok_or_else(|| Error::new(
+                            "RangeError",
+                            "Invalid time value".encode_utf16().collect()
+                        ))?
                         .as_slice(),
-                        0.0,
-                        10.0
-                    ),
-                    js!("\"")
-                )
-            } else {
-                vec![]
-            }
+                    0.0,
+                    10.0
+                ),
+                js!("\"")
+            )
+        } else {
+            vec![]
         };
         lines.push(join_text!(
             js!("    { \"sku\": \""),
@@ -659,25 +652,23 @@ pub fn inventory_report(this: &Inventory, day: Date) -> Result<Vec<u16>, Error> 
         let mut out_0: Vec<Vec<u16>> = Vec::new();
         for item_0 in this.with(|o| o.ref_movements().clone()).as_slice().iter() {
             let m = item_0;
-            let value_0: Vec<u16> = {
-                join_text!(
-                    js!("    \""),
-                    m.at.to_json().ok_or_else(|| Error::new(
-                        "RangeError",
-                        "Invalid time value".encode_utf16().collect()
-                    ))?,
-                    js!(" "),
-                    m.sku,
-                    js!(" "),
-                    if m.change > 0.0 {
-                        js!("+").to_vec()
-                    } else {
-                        vec![]
-                    },
-                    __tsr_int_ops::number_text(m.change),
-                    js!("\"")
-                )
-            };
+            let value_0: Vec<u16> = join_text!(
+                js!("    \""),
+                m.at.to_json().ok_or_else(|| Error::new(
+                    "RangeError",
+                    "Invalid time value".encode_utf16().collect()
+                ))?,
+                js!(" "),
+                m.sku,
+                js!(" "),
+                if m.change > 0.0 {
+                    js!("+").to_vec()
+                } else {
+                    vec![]
+                },
+                __tsr_int_ops::number_text(m.change),
+                js!("\"")
+            );
             out_0.push(value_0);
         }
         out_0
@@ -712,10 +703,10 @@ pub fn inventory_report(this: &Inventory, day: Date) -> Result<Vec<u16>, Error> 
 pub fn format_cents(cents: f64) -> Vec<u16> {
     let whole: f64 = (cents / 100.0).floor();
     join_text!(
-        (__tsr_int_ops::number_text(whole)).as_slice(),
+        __tsr_int_ops::number_text(whole).as_slice(),
         js!("."),
         __tsr_text_ops::pad(
-            (__tsr_int_ops::number_text(cents % 100.0)).as_slice(),
+            __tsr_int_ops::number_text(cents % 100.0).as_slice(),
             2.0,
             js!("0"),
             true
@@ -804,7 +795,7 @@ pub fn simulate() -> Result<Vec<u16>, Error> {
         },
         Tuple2 {
             _0: js!("PR-100").to_vec(),
-            _1: 2.5_f64,
+            _1: 2.5,
         },
         Tuple2 {
             _0: js!("BK-002").to_vec(),
@@ -816,7 +807,7 @@ pub fn simulate() -> Result<Vec<u16>, Error> {
         let sku: Vec<u16> = entry0._0.clone();
         let count: f64 = entry0._1;
         let outcome_3: Result<(), Error> = 'try_3: {
-            __tsr_catch!(inventory_take(&inventory, sku.clone(), count, utc(2026.0, 3.0, 2.0, Some(__tsr_int_ops::increment(&mut hour, 1.0_f64, false)))), 'try_3);
+            __tsr_catch!(inventory_take(&inventory, sku.clone(), count, utc(2026.0, 3.0, 2.0, Some(__tsr_int_ops::increment(&mut hour, 1.0, false)))), 'try_3);
             log.push(join_text!(
                 js!("ok    take "),
                 __tsr_int_ops::number_text(count),
@@ -877,7 +868,7 @@ pub fn simulate() -> Result<Vec<u16>, Error> {
         }));
     }
     Ok(join_text!(
-        (log.as_slice().join(js!("\n"))).as_slice(),
+        log.as_slice().join(js!("\n")).as_slice(),
         js!("\n"),
         inventory_report(&inventory, utc(2026.0, 3.0, 2.0, Some(18.0)))?
     ))

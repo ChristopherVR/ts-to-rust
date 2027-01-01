@@ -45,7 +45,7 @@ pub struct Record9 {
 }
 
 pub(super) fn is_valid_dom_exception_code(value: Option<__tsr_union::NumberOrString>) -> bool {
-    ((if value.is_none() {
+    (if value.is_none() {
         false
     } else {
         matches!(
@@ -55,7 +55,7 @@ pub(super) fn is_valid_dom_exception_code(value: Option<__tsr_union::NumberOrStr
     }) && (match &value.as_ref().expect("value is not undefined") {
         __tsr_union::NumberOrString::Number(value) => *value,
         _ => ::core::panic!("value is not a number"),
-    } >= 1.0))
+    } >= 1.0)
         && (match &value.as_ref().expect("value is not undefined") {
             __tsr_union::NumberOrString::Number(value) => *value,
             _ => ::core::panic!("value is not a number"),
@@ -64,18 +64,18 @@ pub(super) fn is_valid_dom_exception_code(value: Option<__tsr_union::NumberOrStr
 
 pub(super) fn ends_with_error(value: &Option<Vec<u16>>) -> bool {
     value.is_some()
-        && ((__tsr_text_ops::substring(
+        && __tsr_text_ops::substring(
             value.as_ref().expect("value is not undefined").as_slice(),
-            (value
+            value
                 .as_ref()
                 .expect("value is not undefined")
                 .as_slice()
-                .len() as f64)
-                - (DOM_EXCEPTION_NAME.error.as_slice().len() as f64),
+                .len() as f64
+                - DOM_EXCEPTION_NAME.error.as_slice().len() as f64,
             ::core::primitive::f64::INFINITY,
-        ))
+        )
         .as_slice()
-            == DOM_EXCEPTION_NAME.error.as_slice())
+            == DOM_EXCEPTION_NAME.error.as_slice()
 }
 
 pub(super) fn dom_exception_new(

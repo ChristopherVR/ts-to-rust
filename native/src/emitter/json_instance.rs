@@ -99,7 +99,7 @@ impl Emitter<'_> {
             self.json_write(&method.v, *result, "__tsr_json_1", 1, &mut body)?;
             return Ok(body);
         }
-        body.push_str("out.push(123); ");
+        body.push_str("out.push(b'{'.into()); ");
         for property in &class.fields {
             let (ty, read) = match &property.getter {
                 Some(getter) => self.json_getter(getter)?,
@@ -108,7 +108,10 @@ impl Emitter<'_> {
             let mut units = Vec::new();
             json_quote_units(&property.key, &mut units);
             units.push(58);
-            let mut key = format!("out.extend_from_slice(&{units:?}); ");
+            let mut key = format!(
+                "out.extend_from_slice({}); ",
+                super::literals::text_slice(&units)
+            );
             if self.json_cyclic(&property.v, &mut Vec::new())? {
                 key.push_str(&format!(
                     "self::__tsr_object::json_key(self::__tsr_object::JsonKey::Property(::std::borrow::Cow::Borrowed({:?}))); ",
@@ -122,7 +125,7 @@ impl Emitter<'_> {
             self.json_member(&property.v, ty, "__tsr_json_1", 1, &key, &mut body)?;
             body.push_str("} ");
         }
-        body.push_str("out.push(125); ");
+        body.push_str("out.push(b'}'.into()); ");
         Ok(body)
     }
 

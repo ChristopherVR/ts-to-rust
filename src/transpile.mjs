@@ -1751,8 +1751,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     arrayElements: (elements, type, locals) => arrayElements(elements, type, locals),
     shorthandValue: (property, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property));
-      if (!local) fail(property, 'a shorthand property of a host API argument must name a local');
-      return { type: local.type, ir: localRead(local) };
+      return local ? { type: local.type, ir: localRead(local) } : shorthandModuleValue(property);
     } });
   // Views of ArrayBuffers that typed arrays of several kinds share (src/buffer-views.mjs).
   const views = createBufferViews({ ts, checker, fail, viewKinds, isDefaultLibrary,
@@ -1779,7 +1778,7 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     owned: (value, node) => owned(value, node), builtin: identifier => builtin(identifier),
     shorthandValue: (property, locals) => {
       const local = locals.get(checker.getShorthandAssignmentValueSymbol(property));
-      if (!local) fail(property, 'a shorthand property must name a local');
+      if (!local) return shorthandModuleValue(property);
       // A caught value: the dynamic value holds the reason.
       if (local.caught) return shorthandReason(property, local);
       return { type: local.type, ir: localRead(local) };
@@ -11350,17 +11349,10 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
           const symbol = checker.getShorthandAssignmentValueSymbol(property);
           const local = symbol && locals.get(symbol);
           if (!local) {
-            // `{ double }` of a module function (a function value), module data or state.
-            const fn = symbol && funcs.get(canonical(symbol));
-            if (fn) return { value: functionReference(fn, property.name), pure: true };
-            const binding = symbol && symbols.get(canonical(symbol));
-            if (binding?.state) return { value: owned(stateRead(property.name, binding), property.name), pure: false };
-            if (binding?.data) {
-              usedData.add(binding);
-              return { value: owned({ type: binding.type, ir: { kind: 'variable', name: binding.irName } }, property.name, symbol), pure: true };
-            }
-            if (binding) return { value: scalarConstant(binding), pure: true };
-            fail(property, 'shorthand property must name a local binding, a module function or module data');
+            const state = symbol && symbols.get(canonical(symbol))?.state;
+            const data = symbol && symbols.get(canonical(symbol))?.data;
+            const value = shorthandModuleValue(property);
+            return { value: state || data ? owned(value, property.name, data ? symbol : undefined) : value, pure: !state };
           }
           if (local.caught) return { value: shorthandReason(property, local), pure: true };
           return { value: owned(shorthandRead(property, local), property.name, symbol), pure: true };
@@ -36335,6 +36327,20 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
 
   // The local a shorthand property (`{ id }`) reads, without the null and undefined TypeScript has
   // ruled out there.
+  /** `{ double }` of a module function (a function value), module data, state or a constant. */
+  function shorthandModuleValue(property) {
+    const symbol = checker.getShorthandAssignmentValueSymbol(property);
+    const fn = symbol && funcs.get(canonical(symbol));
+    if (fn) return functionReference(fn, property.name);
+    const binding = symbol && symbols.get(canonical(symbol));
+    if (binding?.state) return stateRead(property.name, binding);
+    if (binding?.data) {
+      usedData.add(binding);
+      return { type: binding.type, ir: { kind: 'variable', name: binding.irName } };
+    }
+    if (binding) return scalarConstant(binding);
+    fail(property, 'shorthand property must name a local binding, a module function or module data');
+  }
   function shorthandRead(property, local) {
     const read = { type: local.type, ir: localRead(local) };
     if (nullishOf(local.type)) return narrowNullish(read, property.name);
@@ -37886,7 +37892,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
         // Compiled per use: an exported generic has no single Rust signature.
       } else if (fn) {
         const callable = fn.generic ? fn.exportedInstance : fn;
-        const args = callable.params.map((_, index) => '__tsr_m_arg' + index);
+        // (Its parameters keep their names, where each has one that is free.)
+        const written = actual.valueDeclaration?.parameters?.map(param => ts.isIdentifier(param.name) ? param.name.text : '') ?? [];
+        const args = callable.params.map((_, index) => {
+          const own = written[index];
+          return own && NAME.test(own) && own !== '_' && !own.startsWith('__tsr_') && !RESERVED.has(own) && own !== name && !valueNames.has(own)
+            && written.indexOf(own) === index ? own : '__tsr_m_arg' + index;
+        });
         const signature = callable.params.map((type, index) => ({ name: args[index], type }));
         const value = { kind: 'call', name: callable.name, args: args.map(arg => ({ kind: 'variable', name: arg })) };
         emitFunction(name, signature, callable.result, [{ kind: callable.result === 'void' ? 'expr' : 'return', value }], true);

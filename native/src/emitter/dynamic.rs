@@ -1024,7 +1024,7 @@ impl Emitter<'_> {
                 return invalid(format!("unknown record field {}", item.field));
             };
             let key: Vec<u16> = item.field.encode_utf16().collect();
-            let key = format!("::std::vec::Vec::from({key:?})");
+            let key = super::literals::owned_text(&key);
             let rank = if let Some(bit) = &item.rank {
                 let Some((_, rust)) = fields
                     .iter()

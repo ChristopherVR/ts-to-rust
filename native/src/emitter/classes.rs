@@ -320,9 +320,18 @@ impl<'m> Emitter<'m> {
         for root in roots.iter().copied() {
             let start = text.len();
             let object = format!("{root}TsrObject");
+            let shared = self.shared_collection(root);
+            let about = match shared {
+                Some(kind) => {
+                    format!("A handle to one {kind}: each clone of it is the same {kind}.")
+                }
+                None => {
+                    format!("A shared handle to an instance of a class in the `{root}` hierarchy.")
+                }
+            };
             writeln!(
                 text,
-                "\n/// A shared handle to an instance of a class in the `{root}` hierarchy.\npub type {root} = self::__tsr_object::Handle<{object}>;"
+                "\n/// {about}\npub type {root} = self::__tsr_object::Handle<{object}>;"
             )
             .expect("writing to a String");
             for name in self.hierarchy(root) {
@@ -344,9 +353,15 @@ impl<'m> Emitter<'m> {
             } else {
                 ""
             };
+            let held = match shared {
+                Some(kind) => format!("The {kind} a `{root}` shares."),
+                None => format!(
+                    "Instances of the `{root}` hierarchy: one variant per concrete class, holding the\n/// fields of its chain from the root down."
+                ),
+            };
             writeln!(
                 text,
-                "\n/// Instances of the `{root}` hierarchy: one variant per concrete class, holding the\n/// fields of its chain from the root down.\n#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names{complexity})]\npub enum {object} {{"
+                "\n/// {held}\n#[allow(dead_code, clippy::large_enum_variant, clippy::enum_variant_names{complexity})]\npub enum {object} {{"
             )
             .expect("writing to a String");
             for variant in &variants {
@@ -441,6 +456,14 @@ impl<'m> Emitter<'m> {
                 writeln!(
                     text,
                     "\n#[allow(dead_code, clippy::match_single_binding{complexity})]\nimpl {object} {{\n{accessors}}}"
+                )
+                .expect("writing to a String");
+            }
+            if let (Some(kind), [(field, _)]) = (shared, self.classes[root].chain.as_slice()) {
+                writeln!(
+                    text,
+                    "\n#[allow(dead_code)]\nimpl self::__tsr_object::Handle<{object}> {{\n    /// A new shared {kind} of `items`.\n    pub fn of(items: {}) -> Self {{\n        Self::new({object}::{root} {{ items }})\n    }}\n}}",
+                    field.ty
                 )
                 .expect("writing to a String");
             }
@@ -1062,11 +1085,29 @@ impl<'m> Emitter<'m> {
         scope: &Scopes,
     ) -> Result<String> {
         let mut place = self.place_of(target, scope)?;
+        // (Numbers in locals read the same under the lock.)
+        fn still(index: &Expr, scope: &Scopes) -> bool {
+            match index {
+                Expr::Literal { .. } => true,
+                Expr::Variable { name } => scope.get(name).is_some(),
+                Expr::Binary { left, right, .. } => still(left, scope) && still(right, scope),
+                _ => false,
+            }
+        }
+        let inline = still(index, scope);
         let index = self
             .expression(index, scope)?
             .expect(Scalar::F64, "array index")?;
-        let temp = self.fresh_local_name("__tsr_index", scope);
-        place.prelude.push(format!("let {temp} = {index};"));
+        let hidden = index
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| matches!(word, "o" | "v"));
+        let temp = if inline && !hidden {
+            index
+        } else {
+            let temp = self.fresh_local_name("__tsr_index", scope);
+            place.prelude.push(format!("let {temp} = {index};"));
+            temp
+        };
         let read = match &place.accessor {
             Some(field) => format!(
                 "{}.with(|o| self::{module}::{function}(o.ref_{field}().as_slice(), {temp}){convert})",
@@ -1716,6 +1757,27 @@ impl<'m> Emitter<'m> {
             && self.held.borrow().as_deref() == Some(place.receiver.as_str())
     }
 
+    /// What `class` is called, if it is one of the classes the front end makes for the arrays and
+    /// dictionaries that several variables share: all it has is `items`.
+    fn shared_collection(&self, class: &str) -> Option<&'static str> {
+        let (kind, number) = [
+            ("SharedArray", "array"),
+            ("SharedDict", "dictionary"),
+            ("SharedMap", "`Map`"),
+            ("SharedSet", "`Set`"),
+        ]
+        .into_iter()
+        .find_map(|(prefix, kind)| Some((kind, class.strip_prefix(prefix)?)))?;
+        let info = self.classes.get(class)?;
+        (!number.is_empty()
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+            && info.root == class
+            && self.hierarchy(class).len() == 1
+            && matches!(info.chain.as_slice(), [(field, emitted)]
+                if emitted == "items" && field.presence.is_none()))
+        .then_some(kind)
+    }
+
     /// `Handle::new(Root::Class { .. })`: a new object of a concrete class.
     pub(super) fn object_new(
         &self,
@@ -1755,10 +1817,13 @@ impl<'m> Emitter<'m> {
         } else {
             format!("{{ {} }}", values.join(", "))
         };
-        Ok((
-            Scalar::class(root),
-            format!("self::__tsr_object::Handle::new({root}TsrObject::{class} {body})"),
-        ))
+        let made = if self.shared_collection(class).is_some() {
+            let value = values[0].strip_prefix("items: ").unwrap_or(&values[0]);
+            format!("self::{class}::of({value})")
+        } else {
+            format!("self::__tsr_object::Handle::new({root}TsrObject::{class} {body})")
+        };
+        Ok((Scalar::class(root), made))
     }
 
     /// `value instanceof class`, reading the object's variant under a brief lock.

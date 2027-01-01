@@ -83,3 +83,17 @@ pub(super) fn number_text(value: f64) -> ::std::vec::Vec<u16> {
     };
     text.encode_utf16().collect()
 }
+
+/// `Math.max`: NaN if any value is NaN, and 0 is more than -0. (`f64::max` ignores NaN.)
+#[inline]
+pub(super) fn max<const N: usize>(values: [f64; N]) -> f64 {
+    values.into_iter().fold(f64::NEG_INFINITY, |result, value| {
+        if result.is_nan() || value.is_nan() {
+            f64::NAN
+        } else if value > result || (value == 0.0 && result == 0.0 && value.is_sign_positive()) {
+            value
+        } else {
+            result
+        }
+    })
+}

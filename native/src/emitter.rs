@@ -6,6 +6,7 @@ mod classes;
 mod clones;
 mod dynamic;
 mod dynamic_host;
+mod else_ifs;
 mod error_inspect;
 mod errors;
 mod event_loop;
@@ -25,6 +26,7 @@ mod locks;
 mod moves;
 mod namespaces;
 mod outside;
+mod parentheses;
 mod paths;
 mod promises;
 mod regexp;
@@ -1451,7 +1453,7 @@ impl<'m> Emitter<'m> {
             .collect();
         let placed = module.comments.place(
             &paths::hoist_allows(&paths::readable(&paths::shorten(
-                &lints::allow_source_shapes(&output),
+                &lints::allow_source_shapes(&else_ifs::with_else_ifs(&output)),
             ))),
             &module.docs,
             |name| {
@@ -1462,9 +1464,10 @@ impl<'m> Emitter<'m> {
             },
         );
         Ok((
-            paths::laid_out(&paths::plain_names(&placed, |name| {
-                stems.get(name).map(String::as_str)
-            })),
+            paths::laid_out(&paths::plain_names(
+                &paths::without_forwarders(&parentheses::without_parentheses(&placed)),
+                |name| stems.get(name).map(String::as_str),
+            )),
             loops,
         ))
     }
@@ -1619,9 +1622,40 @@ impl<'m> Emitter<'m> {
         }
     }
 
+    /// Whether the struct of a record derives `Default`, so that literals leave out the optional
+    /// fields they do not set (`Path { kind, ..Default::default() }`): it has several, and every
+    /// other field has a default too.
+    fn has_default(&self, name: &str) -> bool {
+        let Some(fields) = self.records.get(name) else {
+            return false;
+        };
+        let optional = |ty: &Scalar| ty.to_string().starts_with("::core::option::Option<");
+        fields
+            .iter()
+            .filter(|(field, _)| optional(&field.ty))
+            .count()
+            > 1
+            && fields.iter().all(|(field, _)| {
+                optional(&field.ty)
+                    || matches!(field.ty, Scalar::F64 | Scalar::Bool | Scalar::Text)
+                    || field.ty.element().is_some()
+                        && field.ty.to_string().starts_with("::std::vec::Vec<")
+                    || field
+                        .ty
+                        .record_name()
+                        .is_some_and(|inner| self.has_default(inner.as_str()))
+            })
+    }
+
     fn record(&mut self, name: &str, containing: &mut Vec<String>) -> Result<()> {
         self.check_type(Scalar::record(name), containing)?;
-        let mut text = format!("\n#[derive(Clone, Debug, PartialEq)]\npub struct {name} {{\n");
+        let default = if self.has_default(name) {
+            "Default, "
+        } else {
+            ""
+        };
+        let mut text =
+            format!("\n#[derive(Clone, Debug, {default}PartialEq)]\npub struct {name} {{\n");
         for (field, emitted) in &self.records[name] {
             writeln!(text, "    pub {emitted}: {},", field.ty).expect("writing to a String");
         }
@@ -6427,10 +6461,28 @@ impl<'m> Emitter<'m> {
         let block = if void {
             format!("{labeled}{{\n{body}{pad2}}}")
         } else if tail || self.leaves(&callback.body) {
-            format!(
-                "let {value}: {} = {labeled}{{\n{body}{pad2}}};",
-                callback.result
-            )
+            // (A comment of its own goes before the `let`.)
+            let (notes, single) = body
+                .trim()
+                .rsplit_once('\n')
+                .map_or(("", body.trim()), |(notes, last)| (notes, last.trim()));
+            let plain = labeled.is_empty()
+                && !single.is_empty()
+                && notes.lines().all(crate::comments::is_mark)
+                && !crate::comments::is_mark(single)
+                && ![";", "//", "/*"].iter().any(|part| single.contains(part));
+            if plain {
+                let notes: String = notes
+                    .lines()
+                    .map(|note| format!("{}\n{pad2}", note.trim()))
+                    .collect();
+                format!("{notes}let {value}: {} = {single};", callback.result)
+            } else {
+                format!(
+                    "let {value}: {} = {labeled}{{\n{body}{pad2}}};",
+                    callback.result
+                )
+            }
         } else {
             return invalid("every path through a callback must end in a return");
         };
@@ -9339,7 +9391,7 @@ impl<'m> Emitter<'m> {
                         let value = self
                             .owned_value(&entry.value, scope)?
                             .expect(element, "dictionary value")?;
-                        Ok(format!("(::std::vec!{:?}, {value})", entry.key))
+                        Ok(format!("({}, {value})", literals::owned_text(&entry.key)))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let entries = if entries.is_empty() {
@@ -11252,6 +11304,18 @@ impl<'m> Emitter<'m> {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                // Two missing fields or more are left to `Default`.
+                let missing = |value: &String| value.ends_with(": ::core::option::Option::None");
+                let values = if values.iter().filter(|value| missing(value)).count() > 1
+                    && self.has_default(&name)
+                {
+                    let mut set: Vec<_> =
+                        values.into_iter().filter(|value| !missing(value)).collect();
+                    set.push("..::core::default::Default::default()".to_owned());
+                    set
+                } else {
+                    values
+                };
                 (*ty, format!("{name} {{ {} }}", values.join(", ")))
             }
             Expr::Field { input, name } if self.alias_of(input).is_some() => {
@@ -12769,24 +12833,16 @@ impl<'m> Emitter<'m> {
                             .expect(Scalar::F64, "extremum argument")
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let (identity, compare, zero) = match op {
-                    Extremum::Min => ("INFINITY", "<", "negative"),
-                    Extremum::Max => ("NEG_INFINITY", ">", "positive"),
+                let (name, identity) = match op {
+                    Extremum::Min => ("min", "INFINITY"),
+                    Extremum::Max => ("max", "NEG_INFINITY"),
                 };
                 let rust = if args.is_empty() {
                     format!("f64::{identity}")
                 } else {
-                    let args = args.join(", ");
-                    let accumulator = self.fresh_pattern_name("__tsr_extremum_accumulator");
-                    let next = self.fresh_pattern_name("__tsr_extremum_next");
-                    // The array evaluates each argument once, left to right. Rust's intrinsic
-                    // min/max may ignore NaN and does not fix the sign of equal zeros.
-                    format!(
-                        "IntoIterator::into_iter([{args}]).fold(f64::{identity}, |{accumulator}, {next}| {{ \
-                         if {accumulator}.is_nan() || {next}.is_nan() {{ f64::NAN }} \
-                         else if {next} {compare} {accumulator} || ({next} == 0.0 && {accumulator} == 0.0 && {next}.is_sign_{zero}()) {{ {next} }} \
-                         else {{ {accumulator} }} }})"
-                    )
+                    // (The array evaluates each argument once, left to right.)
+                    self.require_helpers(&[name]);
+                    format!("self::{}::{name}([{}])", self.int_module(), args.join(", "))
                 };
                 (Scalar::F64, rust)
             }

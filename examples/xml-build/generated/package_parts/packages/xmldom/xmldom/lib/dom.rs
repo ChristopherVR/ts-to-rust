@@ -3,13 +3,13 @@
 #[allow(unused_imports)]
 use super::*;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Record {
     pub prefix: Option<Option<Vec<u16>>>,
     pub namespace: Option<Option<Vec<u16>>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Record2 {
     pub require_well_formed: Option<bool>,
     pub split_cdata_sections: Option<bool>,
@@ -44,11 +44,10 @@ pub struct Record10 {
     pub phase: f64,
 }
 
-/// A shared handle to an instance of a class in the `SharedArray3` hierarchy.
+/// A handle to one array: each clone of it is the same array.
 pub type SharedArray3 = Handle<SharedArray3TsrObject>;
 
-/// Instances of the `SharedArray3` hierarchy: one variant per concrete class, holding the
-/// fields of its chain from the root down.
+/// The array a `SharedArray3` shares.
 pub enum SharedArray3TsrObject {
     SharedArray3 { items: Vec<Record> },
 }
@@ -66,12 +65,18 @@ impl SharedArray3TsrObject {
     }
 }
 
+impl Handle<SharedArray3TsrObject> {
+    /// A new shared array of `items`.
+    pub fn of(items: Vec<Record>) -> Self {
+        Self::new(SharedArray3TsrObject::SharedArray3 { items })
+    }
+}
+
 impl __tsr_object::Object for SharedArray3TsrObject {}
-/// A shared handle to an instance of a class in the `SharedArray1` hierarchy.
+/// A handle to one array: each clone of it is the same array.
 pub type SharedArray1 = Handle<SharedArray1TsrObject>;
 
-/// Instances of the `SharedArray1` hierarchy: one variant per concrete class, holding the
-/// fields of its chain from the root down.
+/// The array a `SharedArray1` shares.
 pub enum SharedArray1TsrObject {
     SharedArray1 {
         items: Vec<Option<Option<Vec<u16>>>>,
@@ -91,12 +96,18 @@ impl SharedArray1TsrObject {
     }
 }
 
+impl Handle<SharedArray1TsrObject> {
+    /// A new shared array of `items`.
+    pub fn of(items: Vec<Option<Option<Vec<u16>>>>) -> Self {
+        Self::new(SharedArray1TsrObject::SharedArray1 { items })
+    }
+}
+
 impl __tsr_object::Object for SharedArray1TsrObject {}
-/// A shared handle to an instance of a class in the `SharedDict2` hierarchy.
+/// A handle to one dictionary: each clone of it is the same dictionary.
 pub type SharedDict2 = Handle<SharedDict2TsrObject>;
 
-/// Instances of the `SharedDict2` hierarchy: one variant per concrete class, holding the
-/// fields of its chain from the root down.
+/// The dictionary a `SharedDict2` shares.
 pub enum SharedDict2TsrObject {
     SharedDict2 {
         items: Dict<Option<Option<Vec<u16>>>>,
@@ -116,12 +127,18 @@ impl SharedDict2TsrObject {
     }
 }
 
+impl Handle<SharedDict2TsrObject> {
+    /// A new shared dictionary of `items`.
+    pub fn of(items: Dict<Option<Option<Vec<u16>>>>) -> Self {
+        Self::new(SharedDict2TsrObject::SharedDict2 { items })
+    }
+}
+
 impl __tsr_object::Object for SharedDict2TsrObject {}
-/// A shared handle to an instance of a class in the `SharedDict1` hierarchy.
+/// A handle to one dictionary: each clone of it is the same dictionary.
 pub type SharedDict1 = Handle<SharedDict1TsrObject>;
 
-/// Instances of the `SharedDict1` hierarchy: one variant per concrete class, holding the
-/// fields of its chain from the root down.
+/// The dictionary a `SharedDict1` shares.
 pub enum SharedDict1TsrObject {
     SharedDict1 { items: Dict<Option<Node>> },
 }
@@ -136,6 +153,13 @@ impl SharedDict1TsrObject {
         match self {
             Self::SharedDict1 { items, .. } => items,
         }
+    }
+}
+
+impl Handle<SharedDict1TsrObject> {
+    /// A new shared dictionary of `items`.
+    pub fn of(items: Dict<Option<Node>>) -> Self {
+        Self::new(SharedDict1TsrObject::SharedDict1 { items })
     }
 }
 
@@ -2782,16 +2806,14 @@ impl __tsr_object::Object for XMLSerializerTsrObject {}
 pub(super) fn shared_array3_new(items: &[Record]) -> SharedArray3 {
     let mut field_items: Vec<Record>;
     field_items = items.to_vec();
-    let this: SharedArray3 =
-        Handle::new(SharedArray3TsrObject::SharedArray3 { items: field_items });
+    let this: SharedArray3 = SharedArray3::of(field_items);
     this
 }
 
 pub(super) fn shared_array1_new(items: &[Option<Option<Vec<u16>>>]) -> SharedArray1 {
     let mut field_items: Vec<Option<Option<Vec<u16>>>>;
     field_items = items.to_vec();
-    let this: SharedArray1 =
-        Handle::new(SharedArray1TsrObject::SharedArray1 { items: field_items });
+    let this: SharedArray1 = SharedArray1::of(field_items);
     this
 }
 
@@ -2813,14 +2835,14 @@ pub(super) fn shared_array1_to_string(this: &SharedArray1) -> Vec<u16> {
 pub(super) fn shared_dict2_new(items: &Dict<Option<Option<Vec<u16>>>>) -> SharedDict2 {
     let mut field_items: Dict<Option<Option<Vec<u16>>>>;
     field_items = items.clone();
-    let this: SharedDict2 = Handle::new(SharedDict2TsrObject::SharedDict2 { items: field_items });
+    let this: SharedDict2 = SharedDict2::of(field_items);
     this
 }
 
 pub(super) fn shared_dict1_new(items: &Dict<Option<Node>>) -> SharedDict1 {
     let mut field_items: Dict<Option<Node>>;
     field_items = items.clone();
-    let this: SharedDict1 = Handle::new(SharedDict1TsrObject::SharedDict1 { items: field_items });
+    let this: SharedDict1 = SharedDict1::of(field_items);
     this
 }
 
@@ -2837,11 +2859,11 @@ pub(super) fn validate_qualified_name(qualified_name: &Vec<u16>) -> Result<(), E
             Some(__tsr_union::NumberOrString::Number(
                 DOM_EXCEPTION_INVALID_CHARACTER_ERR,
             )),
-            &(Some(join_text!(
+            &Some(join_text!(
                 js!("invalid character in qualified name \""),
                 qualified_name,
                 js!("\"")
-            ))),
+            )),
         )));
     }
     Ok(())
@@ -2860,41 +2882,41 @@ pub(super) fn validate_and_extract(
     // @type {string | null}
     let mut prefix: Option<Option<Vec<u16>>> = Some(None);
     let mut local_name: Option<Vec<u16>> = Some(qualified_name.clone());
-    if __tsr_text_ops::index_of(qualified_name.as_slice(), js!(":"), 0.0_f64) >= 0.0 {
+    if __tsr_text_ops::index_of(qualified_name.as_slice(), js!(":"), 0.0) >= 0.0 {
         let split_result: Vec<Vec<u16>> =
             __tsr_text_ops::split(qualified_name.as_slice(), js!(":"), None);
         prefix = __tsr_array_ops::at(split_result.as_slice(), 0.0).map(Some);
         local_name = __tsr_array_ops::at(split_result.as_slice(), 1.0);
     }
-    if (!matches!(prefix, Some(None))) && namespace.is_none() {
+    if !matches!(prefix, Some(None)) && namespace.is_none() {
         return Err(__tsr_error_of(dom_exception_new(
             Some(__tsr_union::NumberOrString::Number(
                 DOM_EXCEPTION_NAMESPACE_ERR,
             )),
-            &(Some(js!("prefix is non-null and namespace is null").to_vec())),
+            &Some(js!("prefix is non-null and namespace is null").to_vec()),
         )));
     }
-    if (prefix.as_ref().map(|value| value.as_deref()) == Some(Some(js!("xml"))))
-        && (namespace.as_deref() != Some(NAMESPACE.xml.as_slice()))
+    if prefix.as_ref().map(|value| value.as_deref()) == Some(Some(js!("xml")))
+        && namespace.as_deref() != Some(NAMESPACE.xml.as_slice())
     {
         return Err(__tsr_error_of(dom_exception_new(
             Some(__tsr_union::NumberOrString::Number(
                 DOM_EXCEPTION_NAMESPACE_ERR,
             )),
-            &(Some(js!("prefix is \"xml\" and namespace is not the XML namespace").to_vec())),
+            &Some(js!("prefix is \"xml\" and namespace is not the XML namespace").to_vec()),
         )));
     }
-    if ((prefix.as_ref().map(|value| value.as_deref()) == Some(Some(js!("xmlns"))))
-        || (qualified_name.as_slice() == js!("xmlns")))
-        && (namespace.as_deref() != Some(NAMESPACE.xmlns.as_slice()))
+    if (prefix.as_ref().map(|value| value.as_deref()) == Some(Some(js!("xmlns")))
+        || qualified_name.as_slice() == js!("xmlns"))
+        && namespace.as_deref() != Some(NAMESPACE.xmlns.as_slice())
     {
-        return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NAMESPACE_ERR)), &(Some(js!("either qualifiedName or prefix is \"xmlns\" and namespace is not the XMLNS namespace").to_vec())))));
+        return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NAMESPACE_ERR)), &Some(js!("either qualifiedName or prefix is \"xmlns\" and namespace is not the XMLNS namespace").to_vec()))));
     }
-    if ((namespace.as_deref() == Some(NAMESPACE.xmlns.as_slice()))
-        && (prefix.as_ref().map(|value| value.as_deref()) != Some(Some(js!("xmlns")))))
-        && (qualified_name.as_slice() != js!("xmlns"))
+    if namespace.as_deref() == Some(NAMESPACE.xmlns.as_slice())
+        && prefix.as_ref().map(|value| value.as_deref()) != Some(Some(js!("xmlns")))
+        && qualified_name.as_slice() != js!("xmlns")
     {
-        return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NAMESPACE_ERR)), &(Some(js!("namespace is the XMLNS namespace and neither qualifiedName nor prefix is \"xmlns\"").to_vec())))));
+        return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::Number(DOM_EXCEPTION_NAMESPACE_ERR)), &Some(js!("namespace is the XMLNS namespace and neither qualifiedName nor prefix is \"xmlns\"").to_vec()))));
     }
     Ok(Tuple3 {
         _0: namespace,
@@ -2924,7 +2946,7 @@ pub(super) fn node_list_set_length(this: &NodeList, value: f64) {
 }
 
 pub(super) fn node_list_item(this: &NodeList, index: f64) -> Option<Option<Node>> {
-    if (index >= 0.0) && (index < node_list_get_length(this)) {
+    if index >= 0.0 && index < node_list_get_length(this) {
         __tsr_object::operand(index, |__tsr_key| {
             this.with(|o| {
                 o.ref_tsr_index()
@@ -2974,7 +2996,7 @@ pub(super) fn named_node_map_new() -> NamedNodeMap {
 }
 
 pub(super) fn named_node_map_item(this: &NamedNodeMap, index: f64) -> Option<Option<Node>> {
-    if (index >= 0.0) && (index < this.with(|o| *o.ref_length())) {
+    if index >= 0.0 && index < this.with(|o| *o.ref_length()) {
         __tsr_object::operand(index, |__tsr_key| {
             this.with(|o| {
                 o.ref_tsr_index()
@@ -2993,7 +3015,7 @@ pub(super) fn named_node_map_get_named_item(
     in_local_name: Vec<u16>,
 ) -> Option<Option<Node>> {
     let mut local_name: Vec<u16> = in_local_name;
-    if (this.with(|o| o.ref_owner_element().clone())).is_some()
+    if this.with(|o| o.ref_owner_element().clone()).is_some()
         && element_u_is_in_html_document_and_namespace(
             &this
                 .with(|o| o.ref_owner_element().clone())
@@ -3031,7 +3053,7 @@ pub(super) fn named_node_map_set_named_item(
         .as_ref()
         .expect("value is not undefined")
         .with(|o| o.ref_owner_element().clone());
-    if ((el.as_ref()).map(|chain0| chain0.is_some())).unwrap_or(false)
+    if el.as_ref().map(|chain0| chain0.is_some()).unwrap_or(false)
         && !::core::cmp::PartialEq::eq(
             &Some(
                 el.clone()
@@ -3046,7 +3068,7 @@ pub(super) fn named_node_map_set_named_item(
             Some(__tsr_union::NumberOrString::Number(
                 DOM_EXCEPTION_INUSE_ATTRIBUTE_ERR,
             )),
-            &(None),
+            &None,
         )));
     }
     // Resolve any existing attribute with the same (namespace, localName)
@@ -3054,14 +3076,14 @@ pub(super) fn named_node_map_set_named_item(
     // parse-dedup hot path (`setAttributeNode` per attribute during parse).
     let old_attr: Option<Node> = u_nnm_index_find(
         this,
-        &(attr
+        &attr
             .as_ref()
             .expect("value is not undefined")
-            .with(|o| o.ref_namespace_uri().clone())),
-        &(attr
+            .with(|o| o.ref_namespace_uri().clone()),
+        &attr
             .as_ref()
             .expect("value is not undefined")
-            .with(|o| o.ref_local_name().clone())),
+            .with(|o| o.ref_local_name().clone()),
     );
     if ::core::cmp::PartialEq::eq(
         &old_attr.as_ref(),
@@ -3118,7 +3140,7 @@ pub(super) fn u_nnm_bucket(
         |__tsr_key| map.with(|o| o.ref_ns_index().get(__tsr_key)),
     )
     .flatten();
-    if (!bucket.is_some()) && create {
+    if !bucket.is_some() && create {
         {
             let arg0 = namespace_uri.clone().expect("value is not undefined");
             let arg1 = Some(shared_dict1_new(&Dict::<Option<Node>>::from_entries(
@@ -3150,7 +3172,7 @@ pub(super) fn u_nnm_index_find(
     let found: Option<Node> = if bucket.is_some() {
         __tsr_object::operand(
             ({
-                let byte_optional = (local_name.as_ref()).map(|chain1| {
+                let byte_optional = local_name.as_ref().map(|chain1| {
                     let byte_optional = chain1.clone();
                     match byte_optional {
                         Some(byte_value) => byte_value,
@@ -3183,10 +3205,10 @@ pub(super) fn u_nnm_index_find(
 
 pub(super) fn u_nnm_index_add(map: &NamedNodeMap, attr: &Node) {
     {
-        let __tsr_object = u_nnm_bucket(map, &(attr.with(|o| o.ref_namespace_uri().clone())), true)
+        let __tsr_object = u_nnm_bucket(map, &attr.with(|o| o.ref_namespace_uri().clone()), true)
             .expect("value is not undefined");
         let arg0 = {
-            let byte_optional = (attr.with(|o| o.ref_local_name().clone())).map(|chain2| {
+            let byte_optional = attr.with(|o| o.ref_local_name().clone()).map(|chain2| {
                 let byte_optional = chain2;
                 match byte_optional {
                     Some(byte_value) => byte_value,
@@ -3278,10 +3300,8 @@ pub(super) fn dom_implementation_create_document(
     let mut content_type: Vec<u16> = MIME_TYPE.xml_application.clone();
     if namespace_uri.as_deref() == Some(NAMESPACE.html.as_slice()) {
         content_type = MIME_TYPE.xml_xhtml_application.clone();
-    } else {
-        if namespace_uri.as_deref() == Some(NAMESPACE.svg.as_slice()) {
-            content_type = MIME_TYPE.xml_svg_image.clone();
-        }
+    } else if namespace_uri.as_deref() == Some(NAMESPACE.svg.as_slice()) {
+        content_type = MIME_TYPE.xml_svg_image.clone();
     }
     let doc: Node = document_new(
         *PDC,
@@ -3310,7 +3330,11 @@ pub(super) fn dom_implementation_create_document(
         };
         doc.with_mut(|o| *o.mut_doctype() = __tsr_value);
     }
-    if ((doctype.as_ref()).map(|chain4| chain4.is_some())).unwrap_or(false) {
+    if doctype
+        .as_ref()
+        .map(|chain4| chain4.is_some())
+        .unwrap_or(false)
+    {
         node_append_child(
             &doc,
             doctype
@@ -3526,29 +3550,29 @@ pub(super) fn node_lookup_prefix(
                 .as_slice()
                 .iter()
             {
-                if (map
+                if map
                     .as_ref()
                     .expect("value is not undefined")
-                    .with(|o| o.ref_items().has(n.as_slice(), false)))
-                    && (has_own_3(map.as_ref().expect("value is not undefined"), n)
-                        && ((map
-                            .as_ref()
-                            .expect("value is not undefined")
-                            .with(|o| o.ref_items().get(n.as_slice()))
-                            .flatten())
+                    .with(|o| o.ref_items().has(n.as_slice(), false))
+                    && has_own_3(map.as_ref().expect("value is not undefined"), n)
+                    && map
+                        .as_ref()
+                        .expect("value is not undefined")
+                        .with(|o| o.ref_items().get(n.as_slice()))
+                        .flatten()
                         .as_ref()
                         .map(|value| value.as_deref())
-                            == Some(namespace_uri.as_deref())))
+                        == Some(namespace_uri.as_deref())
                 {
                     return Some(n.clone());
                 }
             }
         }
-        el = if (el
+        el = if el
             .as_ref()
             .expect("value is not undefined")
             .with(|o| *o.ref_node_type())
-            == Some(2.0))
+            == Some(2.0)
             && el
                 .as_ref()
                 .expect("value is not undefined")
@@ -3577,24 +3601,18 @@ pub(super) const NODE_DOCUMENT_FRAGMENT_NODE: f64 = 11.0;
 pub(super) fn u_xml_encoder(c: &Vec<u16>) -> Vec<u16> {
     if c.as_slice() == js!("<") {
         js!("&lt;").to_vec()
+    } else if c.as_slice() == js!(">") {
+        js!("&gt;").to_vec()
+    } else if c.as_slice() == js!("&") {
+        js!("&amp;").to_vec()
+    } else if c.as_slice() == js!("\"") {
+        js!("&quot;").to_vec()
     } else {
-        if c.as_slice() == js!(">") {
-            js!("&gt;").to_vec()
-        } else {
-            if c.as_slice() == js!("&") {
-                js!("&amp;").to_vec()
-            } else {
-                if c.as_slice() == js!("\"") {
-                    js!("&quot;").to_vec()
-                } else {
-                    join_text!(
-                        js!("&#"),
-                        __tsr_int_ops::number_text(__tsr_text_ops::char_code_at(c.as_slice(), 0.0)),
-                        js!(";")
-                    )
-                }
-            }
-        }
+        join_text!(
+            js!("&#"),
+            __tsr_int_ops::number_text(__tsr_text_ops::char_code_at(c.as_slice(), 0.0)),
+            js!(";")
+        )
     }
 }
 
@@ -3613,7 +3631,7 @@ pub(super) fn walk_dom(
         context: Some(context.clone()),
         phase: 0.0,
     }];
-    while (stack.as_slice().len() as f64) > 0.0 {
+    while stack.as_slice().len() as f64 > 0.0 {
         let frame: Option<Record10> = stack.pop();
         if frame.as_ref().expect("value is not undefined").phase == 0.0 {
             let child_context: Option<Record4> = callbacks_enter(
@@ -3857,7 +3875,7 @@ pub(super) fn document_new(symbol: Symbol, options: Option<Record3>) -> Result<N
     // @readonly
     {
         let __tsr_value = Some(
-            if is_html_mime_type(&(this.with(|o| o.ref_content_type().clone()))) {
+            if is_html_mime_type(&this.with(|o| o.ref_content_type().clone())) {
                 js!("html").to_vec()
             } else {
                 js!("xml").to_vec()
@@ -4075,11 +4093,13 @@ pub(super) fn u_on_add_attribute(doc: &Node, el: &Node, new_attr: &Node) {
                 .with(|o| o.ref_ns_map().clone())
                 .expect("value is not undefined");
             let arg0 = {
-                let byte_optional = (if (new_attr.with(|o| {
-                    (o.ref_prefix().as_ref())
-                        .map(|chain5| chain5.as_deref().is_some_and(|text| !text.is_empty()))
-                }))
-                .unwrap_or(false)
+                let byte_optional = (if new_attr
+                    .with(|o| {
+                        o.ref_prefix()
+                            .as_ref()
+                            .map(|chain5| chain5.as_deref().is_some_and(|text| !text.is_empty()))
+                    })
+                    .unwrap_or(false)
                 {
                     new_attr.with(|o| o.ref_local_name().clone())
                 } else {
@@ -4116,11 +4136,13 @@ pub(super) fn u_on_remove_attribute(doc: &Node, el: &Node, new_attr: &Node, _rem
                 .with(|o| o.ref_ns_map().clone())
                 .expect("value is not undefined");
             let arg0 = {
-                let byte_optional = (if (new_attr.with(|o| {
-                    (o.ref_prefix().as_ref())
-                        .map(|chain7| chain7.as_deref().is_some_and(|text| !text.is_empty()))
-                }))
-                .unwrap_or(false)
+                let byte_optional = (if new_attr
+                    .with(|o| {
+                        o.ref_prefix()
+                            .as_ref()
+                            .map(|chain7| chain7.as_deref().is_some_and(|text| !text.is_empty()))
+                    })
+                    .unwrap_or(false)
                 {
                     new_attr.with(|o| o.ref_local_name().clone())
                 } else {
@@ -4145,11 +4167,11 @@ pub(super) fn u_on_remove_attribute(doc: &Node, el: &Node, new_attr: &Node, _rem
 
 pub(super) fn u_on_update_child(doc: Option<Node>, parent: &Node, new_child: Option<Node>) {
     if doc.is_some()
-        && (doc
+        && doc
             .as_ref()
             .expect("value is not undefined")
-            .with(|o| *o.ref_inc()))
-        .is_some_and(__tsr_int_ops::truthy)
+            .with(|o| *o.ref_inc())
+            .is_some_and(__tsr_int_ops::truthy)
     {
         {
             let __tsr_value = Some(
@@ -4166,11 +4188,11 @@ pub(super) fn u_on_update_child(doc: Option<Node>, parent: &Node, new_child: Opt
         let child_nodes: Option<NodeList> = parent.with(|o| o.ref_child_nodes().clone());
         // assumes nextSibling and previousSibling were already configured upfront
         if new_child.is_some()
-            && (!(new_child
+            && !new_child
                 .as_ref()
                 .expect("value is not undefined")
-                .with(|o| o.ref_next_sibling().clone()))
-            .is_some())
+                .with(|o| o.ref_next_sibling().clone())
+                .is_some()
         {
             // if an item has been appended, we only need to update the last index and the length
             let assigned_2: f64 =
@@ -4197,7 +4219,7 @@ pub(super) fn u_on_update_child(doc: Option<Node>, parent: &Node, new_child: Opt
             let mut i: f64 = 0.0;
             while child.is_some() {
                 {
-                    let arg0 = __tsr_int_ops::increment(&mut i, 1.0_f64, false);
+                    let arg0 = __tsr_int_ops::increment(&mut i, 1.0, false);
                     let arg1 = Some(child.clone().expect("value is not undefined"));
                     child_nodes
                         .as_ref()
@@ -4235,7 +4257,7 @@ pub(super) fn u_remove_child(parent_node: &Node, child: &Node) -> Result<Node, E
             Some(__tsr_union::NumberOrString::Number(
                 DOM_EXCEPTION_NOT_FOUND_ERR,
             )),
-            &(Some(js!("child's parent is not parent").to_vec())),
+            &Some(js!("child's parent is not parent").to_vec()),
         )));
     }
     let old_previous_sibling: Option<Node> = child.with(|o| o.ref_previous_sibling().clone());
@@ -4271,30 +4293,30 @@ pub(super) fn u_remove_child(parent_node: &Node, child: &Node) -> Result<Node, E
 
 pub(super) fn has_valid_parent_node_type(node: &Node) -> bool {
     node.with(|o| {
-        (((*o.ref_node_type() == Some(NODE_DOCUMENT_NODE))
+        ((*o.ref_node_type() == Some(NODE_DOCUMENT_NODE)
             && matches!(o, NodeTsrObject::Document { .. }))
-            || ((*o.ref_node_type() == Some(NODE_DOCUMENT_FRAGMENT_NODE))
+            || (*o.ref_node_type() == Some(NODE_DOCUMENT_FRAGMENT_NODE)
                 && matches!(o, NodeTsrObject::DocumentFragment { .. })))
-            || ((*o.ref_node_type() == Some(NODE_ELEMENT_NODE))
+            || (*o.ref_node_type() == Some(NODE_ELEMENT_NODE)
                 && matches!(o, NodeTsrObject::Element { .. }))
     })
 }
 
 pub(super) fn has_insertable_node_type(node: &Node) -> bool {
     node.with(|o| {
-        (((((((*o.ref_node_type() == Some(NODE_CDATA_SECTION_NODE))
+        ((*o.ref_node_type() == Some(NODE_CDATA_SECTION_NODE)
             && matches!(o, NodeTsrObject::CDATASection { .. }))
-            || ((*o.ref_node_type() == Some(NODE_COMMENT_NODE))
-                && matches!(o, NodeTsrObject::Comment { .. })))
-            || ((*o.ref_node_type() == Some(NODE_DOCUMENT_FRAGMENT_NODE))
-                && matches!(o, NodeTsrObject::DocumentFragment { .. })))
-            || ((*o.ref_node_type() == Some(NODE_DOCUMENT_TYPE_NODE))
-                && matches!(o, NodeTsrObject::DocumentType { .. })))
-            || ((*o.ref_node_type() == Some(NODE_ELEMENT_NODE))
-                && matches!(o, NodeTsrObject::Element { .. })))
-            || ((*o.ref_node_type() == Some(NODE_PROCESSING_INSTRUCTION_NODE))
+            || (*o.ref_node_type() == Some(NODE_COMMENT_NODE)
+                && matches!(o, NodeTsrObject::Comment { .. }))
+            || (*o.ref_node_type() == Some(NODE_DOCUMENT_FRAGMENT_NODE)
+                && matches!(o, NodeTsrObject::DocumentFragment { .. }))
+            || (*o.ref_node_type() == Some(NODE_DOCUMENT_TYPE_NODE)
+                && matches!(o, NodeTsrObject::DocumentType { .. }))
+            || (*o.ref_node_type() == Some(NODE_ELEMENT_NODE)
+                && matches!(o, NodeTsrObject::Element { .. }))
+            || (*o.ref_node_type() == Some(NODE_PROCESSING_INSTRUCTION_NODE)
                 && matches!(o, NodeTsrObject::ProcessingInstruction { .. })))
-            || ((*o.ref_node_type() == Some(NODE_TEXT_NODE))
+            || (*o.ref_node_type() == Some(NODE_TEXT_NODE)
                 && matches!(
                     o,
                     NodeTsrObject::Text { .. } | NodeTsrObject::CDATASection { .. }
@@ -4305,11 +4327,10 @@ pub(super) fn has_insertable_node_type(node: &Node) -> bool {
 pub(super) fn is_doc_type_node(node: Option<Node>) -> Option<bool> {
     if node.is_some() {
         Some(
-            (node
-                .as_ref()
+            node.as_ref()
                 .expect("value is not undefined")
                 .with(|o| *o.ref_node_type())
-                == Some(NODE_DOCUMENT_TYPE_NODE))
+                == Some(NODE_DOCUMENT_TYPE_NODE)
                 && node
                     .as_ref()
                     .expect("value is not undefined")
@@ -4321,15 +4342,18 @@ pub(super) fn is_doc_type_node(node: Option<Node>) -> Option<bool> {
 }
 
 pub(super) fn is_doc_type_node_2(node: Option<Option<Node>>) -> Option<Option<bool>> {
-    if ((node.as_ref()).map(|chain9| chain9.is_some())).unwrap_or(false) {
+    if node
+        .as_ref()
+        .map(|chain9| chain9.is_some())
+        .unwrap_or(false)
+    {
         Some(Some(
-            (node
-                .as_ref()
+            node.as_ref()
                 .expect("value is not undefined")
                 .as_ref()
                 .expect("value is not undefined")
                 .with(|o| *o.ref_node_type())
-                == Some(NODE_DOCUMENT_TYPE_NODE))
+                == Some(NODE_DOCUMENT_TYPE_NODE)
                 && node
                     .as_ref()
                     .expect("value is not undefined")
@@ -4337,23 +4361,20 @@ pub(super) fn is_doc_type_node_2(node: Option<Option<Node>>) -> Option<Option<bo
                     .expect("value is not undefined")
                     .with(|o| matches!(o, NodeTsrObject::DocumentType { .. })),
         ))
+    } else if matches!(node, Some(None)) {
+        Some(None)
     } else {
-        if matches!(node, Some(None)) {
-            Some(None)
-        } else {
-            None
-        }
+        None
     }
 }
 
 pub(super) fn is_element_node(node: Option<Node>) -> Option<bool> {
     if node.is_some() {
         Some(
-            (node
-                .as_ref()
+            node.as_ref()
                 .expect("value is not undefined")
                 .with(|o| *o.ref_node_type())
-                == Some(NODE_ELEMENT_NODE))
+                == Some(NODE_ELEMENT_NODE)
                 && node
                     .as_ref()
                     .expect("value is not undefined")
@@ -4374,11 +4395,10 @@ pub(super) fn is_element_node_2(node: &Node) -> bool {
 pub(super) fn is_text_node(node: Option<Node>) -> Option<bool> {
     if node.is_some() {
         Some(
-            (node
-                .as_ref()
+            node.as_ref()
                 .expect("value is not undefined")
                 .with(|o| *o.ref_node_type())
-                == Some(NODE_TEXT_NODE))
+                == Some(NODE_TEXT_NODE)
                 && node.as_ref().expect("value is not undefined").with(|o| {
                     matches!(
                         o,
@@ -4392,30 +4412,34 @@ pub(super) fn is_text_node(node: Option<Node>) -> Option<bool> {
 }
 
 pub(super) fn is_element_insertion_possible(doc: &Node, child: Option<Option<Node>>) -> bool {
-    let parent_child_nodes: NodeList = if (doc.with(|o| o.ref_child_nodes().clone())).is_some() {
+    let parent_child_nodes: NodeList = if doc.with(|o| o.ref_child_nodes().clone()).is_some() {
         doc.with(|o| o.ref_child_nodes().clone())
             .expect("value is not undefined")
     } else {
         node_list_new()
     };
-    if (find(&parent_child_nodes, &mut is_element_node, ())).is_some()
-        || (((is_doc_type_node_2(child.clone())).map(|chain10| (chain10) == Some(true)))
+    if find(&parent_child_nodes, &mut is_element_node, ()).is_some()
+        || (is_doc_type_node_2(child.clone())
+            .map(|chain10| chain10 == Some(true))
             .unwrap_or(false)
-            && (child.is_some()
-                && (child.as_ref().expect("value is not undefined").is_some()
-                    && child
-                        .as_ref()
-                        .expect("value is not undefined")
-                        .as_ref()
-                        .expect("value is not undefined")
-                        .with(|o| matches!(o, NodeTsrObject::DocumentType { .. })))))
+            && child.is_some()
+            && child.as_ref().expect("value is not undefined").is_some()
+            && child
+                .as_ref()
+                .expect("value is not undefined")
+                .as_ref()
+                .expect("value is not undefined")
+                .with(|o| matches!(o, NodeTsrObject::DocumentType { .. })))
     {
         return false;
     }
     let doc_type_node: Option<Node> = find(&parent_child_nodes, &mut is_doc_type_node, ());
-    !((((child.as_ref()).map(|chain13| chain13.is_some())).unwrap_or(false)
-        && doc_type_node.is_some())
-        && (node_list_index_of(
+    !(child
+        .as_ref()
+        .map(|chain13| chain13.is_some())
+        .unwrap_or(false)
+        && doc_type_node.is_some()
+        && node_list_index_of(
             &parent_child_nodes,
             Some(doc_type_node.clone().expect("value is not undefined")),
         ) > node_list_index_of(
@@ -4426,7 +4450,7 @@ pub(super) fn is_element_insertion_possible(doc: &Node, child: Option<Option<Nod
                     .expect("value is not undefined")
                     .expect("value is not undefined"),
             ),
-        )))
+        ))
 }
 
 pub(super) fn assert_pre_insertion_validity1to5(
@@ -4440,14 +4464,15 @@ pub(super) fn assert_pre_insertion_validity1to5(
             Some(__tsr_union::NumberOrString::Number(
                 DOM_EXCEPTION_HIERARCHY_REQUEST_ERR,
             )),
-            &(Some(join_text!(js!("Unexpected parent node type "), {
-                let byte_optional =
-                    (parent.with(|o| *o.ref_node_type())).map(__tsr_int_ops::number_text);
+            &Some(join_text!(js!("Unexpected parent node type "), {
+                let byte_optional = parent
+                    .with(|o| *o.ref_node_type())
+                    .map(__tsr_int_ops::number_text);
                 match byte_optional {
                     Some(byte_value) => byte_value,
                     None => js!("undefined").to_vec(),
                 }
-            }))),
+            })),
         )));
     }
     // 2. If `node` is a host-including inclusive ancestor of `parent`, then throw a "HierarchyRequestError" DOMException.
@@ -4467,7 +4492,7 @@ pub(super) fn assert_pre_insertion_validity1to5(
             Some(__tsr_union::NumberOrString::Number(
                 DOM_EXCEPTION_NOT_FOUND_ERR,
             )),
-            &(Some(js!("child not in parent").to_vec())),
+            &Some(js!("child not in parent").to_vec()),
         )));
     }
     // 4. If `node` is not a DocumentFragment, DocumentType, Element, or CharacterData node, then throw a "HierarchyRequestError" DOMException.
@@ -4475,26 +4500,27 @@ pub(super) fn assert_pre_insertion_validity1to5(
     // the sax parser currently adds top level text nodes, this will be fixed in 0.9.0
     // || (node.nodeType === Node.TEXT_NODE && parent.nodeType === Node.DOCUMENT_NODE)
     // or `node` is a doctype and `parent` is not a document, then throw a "HierarchyRequestError" DOMException.
-    if (!has_insertable_node_type(node))
-        || ((((is_doc_type_node_2(Some(Some(node.clone()))))
-            .map(|chain15| (chain15) == Some(true)))
-        .unwrap_or(false)
-            && node.with(|o| matches!(o, NodeTsrObject::DocumentType { .. })))
-            && ((parent
+    if !has_insertable_node_type(node)
+        || (is_doc_type_node_2(Some(Some(node.clone())))
+            .map(|chain15| chain15 == Some(true))
+            .unwrap_or(false)
+            && node.with(|o| matches!(o, NodeTsrObject::DocumentType { .. }))
+            && (parent
                 .with(|o| *o.ref_node_type())
                 .expect("value is not undefined")
-                != NODE_DOCUMENT_NODE)
-                || (!parent.with(|o| matches!(o, NodeTsrObject::Document { .. })))))
+                != NODE_DOCUMENT_NODE
+                || !parent.with(|o| matches!(o, NodeTsrObject::Document { .. }))))
     {
         return Err(__tsr_error_of(dom_exception_new(
             Some(__tsr_union::NumberOrString::Number(
                 DOM_EXCEPTION_HIERARCHY_REQUEST_ERR,
             )),
-            &(Some(join_text!(
+            &Some(join_text!(
                 js!("Unexpected node type "),
                 {
-                    let byte_optional =
-                        (node.with(|o| *o.ref_node_type())).map(__tsr_int_ops::number_text);
+                    let byte_optional = node
+                        .with(|o| *o.ref_node_type())
+                        .map(__tsr_int_ops::number_text);
                     match byte_optional {
                         Some(byte_value) => byte_value,
                         None => js!("undefined").to_vec(),
@@ -4506,7 +4532,7 @@ pub(super) fn assert_pre_insertion_validity1to5(
                         .with(|o| *o.ref_node_type())
                         .expect("value is not undefined")
                 )
-            ))),
+            )),
         )));
     }
     Ok(())
@@ -4517,14 +4543,14 @@ pub(super) fn assert_pre_insertion_validity_in_document(
     node: &Node,
     child: Option<Option<Node>>,
 ) -> Result<Option<Node>, Error> {
-    let parent_child_nodes: NodeList = if (parent.with(|o| o.ref_child_nodes().clone())).is_some() {
+    let parent_child_nodes: NodeList = if parent.with(|o| o.ref_child_nodes().clone()).is_some() {
         parent
             .with(|o| o.ref_child_nodes().clone())
             .expect("value is not undefined")
     } else {
         node_list_new()
     };
-    let node_child_nodes: NodeList = if (node.with(|o| o.ref_child_nodes().clone())).is_some() {
+    let node_child_nodes: NodeList = if node.with(|o| o.ref_child_nodes().clone()).is_some() {
         node.with(|o| o.ref_child_nodes().clone())
             .expect("value is not undefined")
     } else {
@@ -4538,59 +4564,64 @@ pub(super) fn assert_pre_insertion_validity_in_document(
         let node_child_elements: Vec<Option<Node>> =
             node_list_filter(&node_child_nodes, &mut is_element_node);
         // If node has more than one element child or has a Text node child.
-        if ((node_child_elements.as_slice().len() as f64) > 1.0)
-            || (find(&node_child_nodes, &mut is_text_node, ())).is_some()
+        if node_child_elements.as_slice().len() as f64 > 1.0
+            || find(&node_child_nodes, &mut is_text_node, ()).is_some()
         {
             return Err(__tsr_error_of(dom_exception_new(
                 Some(__tsr_union::NumberOrString::Number(
                     DOM_EXCEPTION_HIERARCHY_REQUEST_ERR,
                 )),
-                &(Some(js!("More than one element or text in fragment").to_vec())),
+                &Some(js!("More than one element or text in fragment").to_vec()),
             )));
         }
         // Otherwise, if `node` has one element child and either `parent` has an element child,
         // `child` is a doctype, or `child` is non-null and a doctype is following `child`.
-        if ((node_child_elements.as_slice().len() as f64) == 1.0)
-            && (!is_element_insertion_possible(parent, child.clone()))
+        if node_child_elements.as_slice().len() as f64 == 1.0
+            && !is_element_insertion_possible(parent, child.clone())
         {
             return Err(__tsr_error_of(dom_exception_new(
                 Some(__tsr_union::NumberOrString::Number(
                     DOM_EXCEPTION_HIERARCHY_REQUEST_ERR,
                 )),
-                &(Some(js!("Element in fragment can not be inserted before doctype").to_vec())),
+                &Some(js!("Element in fragment can not be inserted before doctype").to_vec()),
             )));
         }
     }
     // Element
-    if (is_element_node_2(node) && node.with(|o| matches!(o, NodeTsrObject::Element { .. })))
-        && (!is_element_insertion_possible(parent, child.clone()))
+    if is_element_node_2(node)
+        && node.with(|o| matches!(o, NodeTsrObject::Element { .. }))
+        && !is_element_insertion_possible(parent, child.clone())
     {
         return Err(__tsr_error_of(dom_exception_new(
             Some(__tsr_union::NumberOrString::Number(
                 DOM_EXCEPTION_HIERARCHY_REQUEST_ERR,
             )),
-            &(Some(js!("Only one element can be added and only after doctype").to_vec())),
+            &Some(js!("Only one element can be added and only after doctype").to_vec()),
         )));
     }
     // DocumentType
-    if ((is_doc_type_node_2(Some(Some(node.clone())))).map(|chain17| (chain17) == Some(true)))
+    if is_doc_type_node_2(Some(Some(node.clone())))
+        .map(|chain17| chain17 == Some(true))
         .unwrap_or(false)
         && node.with(|o| matches!(o, NodeTsrObject::DocumentType { .. }))
     {
         // `parent` has a doctype child,
-        if (find(&parent_child_nodes, &mut is_doc_type_node, ())).is_some() {
+        if find(&parent_child_nodes, &mut is_doc_type_node, ()).is_some() {
             return Err(__tsr_error_of(dom_exception_new(
                 Some(__tsr_union::NumberOrString::Number(
                     DOM_EXCEPTION_HIERARCHY_REQUEST_ERR,
                 )),
-                &(Some(js!("Only one doctype is allowed").to_vec())),
+                &Some(js!("Only one doctype is allowed").to_vec()),
             )));
         }
         let parent_element_child: Option<Node> =
             find(&parent_child_nodes, &mut is_element_node, ());
         // `child` is non-null and an element is preceding `child`,
-        if ((child.as_ref()).map(|chain18| chain18.is_some())).unwrap_or(false)
-            && (node_list_index_of(&parent_child_nodes, parent_element_child.clone())
+        if child
+            .as_ref()
+            .map(|chain18| chain18.is_some())
+            .unwrap_or(false)
+            && node_list_index_of(&parent_child_nodes, parent_element_child.clone())
                 < node_list_index_of(
                     &parent_child_nodes,
                     Some(
@@ -4599,24 +4630,27 @@ pub(super) fn assert_pre_insertion_validity_in_document(
                             .expect("value is not undefined")
                             .expect("value is not undefined"),
                     ),
-                ))
+                )
         {
             return Err(__tsr_error_of(dom_exception_new(
                 Some(__tsr_union::NumberOrString::Number(
                     DOM_EXCEPTION_HIERARCHY_REQUEST_ERR,
                 )),
-                &(Some(js!("Doctype can only be inserted before an element").to_vec())),
+                &Some(js!("Doctype can only be inserted before an element").to_vec()),
             )));
         }
         // or `child` is null and `parent` has an element child.
-        if (!((child.as_ref()).map(|chain19| chain19.is_some())).unwrap_or(false))
+        if !child
+            .as_ref()
+            .map(|chain19| chain19.is_some())
+            .unwrap_or(false)
             && parent_element_child.is_some()
         {
             return Err(__tsr_error_of(dom_exception_new(
                 Some(__tsr_union::NumberOrString::Number(
                     DOM_EXCEPTION_HIERARCHY_REQUEST_ERR,
                 )),
-                &(Some(js!("Doctype can not be appended since element is present").to_vec())),
+                &Some(js!("Doctype can not be appended since element is present").to_vec()),
             )));
         }
     }
@@ -4727,7 +4761,11 @@ pub(super) fn u_insert_before(
         }
     }
     u_on_update_child(
-        Some((parent.with(|o| o.ref_owner_document().clone())).unwrap_or(parent.clone())),
+        Some(
+            parent
+                .with(|o| o.ref_owner_document().clone())
+                .unwrap_or(parent.clone()),
+        ),
         parent,
         Some(node.clone()),
     );
@@ -4897,7 +4935,7 @@ pub(super) fn element_u_is_in_html_document_and_namespace(this: &Node) -> bool {
             "_isInHTMLDocumentAndNamespace of the class Element was used on an object of another class"
         )
     }
-    (({
+    ({
         let __tsr_object = this
             .with(|o| o.ref_owner_document().clone())
             .expect("value is not undefined");
@@ -4905,8 +4943,8 @@ pub(super) fn element_u_is_in_html_document_and_namespace(this: &Node) -> bool {
     }
     .expect("value is not undefined"))
     .as_slice()
-        == js!("html"))
-        && (this.with(|o| (*o.ref_namespace_uri()).as_deref() == Some(NAMESPACE.html.as_slice())))
+        == js!("html")
+        && this.with(|o| (*o.ref_namespace_uri()).as_deref() == Some(NAMESPACE.html.as_slice()))
 }
 
 pub(super) fn element_get_attribute_node(this: &Node, in_name: Vec<u16>) -> Option<Option<Node>> {
@@ -4939,14 +4977,18 @@ pub(super) fn element_set_attribute(
         name = __tsr_text_ops::change_case(name.as_slice(), false);
     }
     let mut attr: Option<Option<Node>> = element_get_attribute_node(this, name.clone());
-    if ((attr.as_ref()).map(|chain20| chain20.is_some())).unwrap_or(false) {
+    if attr
+        .as_ref()
+        .map(|chain20| chain20.is_some())
+        .unwrap_or(false)
+    {
         let assigned_4: Vec<u16> = join_text!(vec![], value);
         node_set_node_value_dyn(
             attr.as_ref()
                 .expect("value is not undefined")
                 .as_ref()
                 .expect("value is not undefined"),
-            &(Some(assigned_4.clone())),
+            &Some(assigned_4.clone()),
         );
         {
             let __tsr_value = Some(Some(assigned_4.clone()));
@@ -4969,7 +5011,7 @@ pub(super) fn element_set_attribute(
                 .expect("value is not undefined")
                 .as_ref()
                 .expect("value is not undefined"),
-            &(Some(assigned_5.clone())),
+            &Some(assigned_5.clone()),
         );
         {
             let __tsr_value = Some(Some(assigned_5.clone()));
@@ -5354,7 +5396,7 @@ pub(super) fn character_data_set_data(this: &Node, v: &Option<Option<Vec<u16>>>)
     this.with_mut(|o| *o.mut_data() = v.clone());
     {
         let __tsr_value = Some(
-            if ((v.as_ref()).map(|chain21| chain21.is_some())).unwrap_or(false) {
+            if v.as_ref().map(|chain21| chain21.is_some()).unwrap_or(false) {
                 v.as_ref()
                     .expect("value is not undefined")
                     .as_ref()
@@ -5388,8 +5430,8 @@ pub(super) fn character_data_append_data(this: &Node, in_text: Option<Vec<u16>>)
         text.as_deref().unwrap_or(js!("null"))
     ));
     let assigned_6: Vec<u16> = text.clone().expect("value is not undefined");
-    character_data_set_data(this, &(Some(Some(assigned_6.clone()))));
-    character_data_set_node_value(this, &(Some(assigned_6.clone())));
+    character_data_set_data(this, &Some(Some(assigned_6.clone())));
+    character_data_set_node_value(this, &Some(assigned_6.clone()));
     {
         let __tsr_value = Some(
             text.as_ref()
@@ -5430,7 +5472,7 @@ pub(super) fn character_data_set_node_value(this: &Node, v: &Option<Vec<u16>>) {
     }) {
         unreachable!("nodeValue of the class CharacterData was used on an object of another class")
     }
-    character_data_set_data(this, &(Some(v.clone())));
+    character_data_set_data(this, &Some(v.clone()));
 }
 
 pub(super) fn text_new(symbol: Option<Symbol>, skip_body: Option<bool>) -> Result<Node, Error> {
@@ -6395,10 +6437,10 @@ pub(super) fn node_serialize_to_string(
     let mut opts: Option<Record5> = None;
     if options.is_some() {
         opts = Some(Record5 {
-            require_well_formed: !(!((options
+            require_well_formed: !(!(options
                 .as_ref()
                 .expect("value is not undefined")
-                .require_well_formed)
+                .require_well_formed
                 == Some(true))),
             split_cdata_sections: options
                 .as_ref()
@@ -6416,7 +6458,12 @@ pub(super) fn node_serialize_to_string(
     }
     let buf: SharedArray1 = shared_array1_new(Vec::<Option<Option<Vec<u16>>>>::new().as_slice());
     let ref_node: Node = if __this.with(|o| *o.ref_node_type()) == Some(9.0) {
-        if (__this.with(|o| (o.ref_document_element().as_ref()).map(|chain22| chain22.is_some())))
+        if __this
+            .with(|o| {
+                o.ref_document_element()
+                    .as_ref()
+                    .map(|chain22| chain22.is_some())
+            })
             .unwrap_or(false)
         {
             __this
@@ -6434,7 +6481,7 @@ pub(super) fn node_serialize_to_string(
     if uri.as_deref().is_some_and(|text| !text.is_empty()) && !matches!(prefix, Some(Some(_))) {
         prefix = Some(node_lookup_prefix(
             &ref_node,
-            &(Some(uri.clone().expect("value is not undefined"))),
+            &Some(uri.clone().expect("value is not undefined")),
         ));
         if prefix.as_ref().expect("value is not undefined").is_none() {
             // {namespace:uri,prefix:''}
@@ -6475,16 +6522,17 @@ pub(super) fn need_namespace_define(
     _is_html: bool,
     visible_namespaces: &SharedArray3,
 ) -> bool {
-    let prefix: Vec<u16> = if (node
+    let prefix: Vec<u16> = if node
         .as_ref()
         .expect("value is not undefined")
         .as_ref()
         .expect("value is not undefined")
         .with(|o| {
-            (o.ref_prefix().as_ref())
+            o.ref_prefix()
+                .as_ref()
                 .map(|chain24| chain24.as_deref().is_some_and(|text| !text.is_empty()))
-        }))
-    .unwrap_or(false)
+        })
+        .unwrap_or(false)
     {
         node.as_ref()
             .expect("value is not undefined")
@@ -6512,18 +6560,18 @@ pub(super) fn need_namespace_define(
     if !uri.as_deref().is_some_and(|text| !text.is_empty()) {
         return false;
     }
-    if ((prefix.as_slice() == js!("xml"))
-        && (uri.as_ref().expect("value is not undefined").as_slice() == NAMESPACE.xml.as_slice()))
-        || (uri.as_ref().expect("value is not undefined").as_slice() == NAMESPACE.xmlns.as_slice())
+    if (prefix.as_slice() == js!("xml")
+        && uri.as_ref().expect("value is not undefined").as_slice() == NAMESPACE.xml.as_slice())
+        || uri.as_ref().expect("value is not undefined").as_slice() == NAMESPACE.xmlns.as_slice()
     {
         return false;
     }
     let mut i: f64 = visible_namespaces.with(|o| o.ref_items().len() as f64);
-    while __tsr_int_ops::truthy(__tsr_int_ops::increment(&mut i, -1.0_f64, false)) {
+    while __tsr_int_ops::truthy(__tsr_int_ops::increment(&mut i, -1.0, false)) {
         let at_ns: f64 = i;
         // get namespace prefix
         if visible_namespaces.with(|o| {
-            __tsr_array_ops::at_ref((o.ref_items()).as_slice(), at_ns)
+            __tsr_array_ops::at_ref(o.ref_items().as_slice(), at_ns)
                 .expect("value is not undefined")
                 .prefix
                 .as_ref()
@@ -6531,7 +6579,7 @@ pub(super) fn need_namespace_define(
                 == Some(Some(prefix.as_slice()))
         }) {
             return visible_namespaces.with(|o| {
-                __tsr_array_ops::at_ref((o.ref_items()).as_slice(), at_ns)
+                __tsr_array_ops::at_ref(o.ref_items().as_slice(), at_ns)
                     .expect("value is not undefined")
                     .namespace
                     .as_ref()
@@ -6552,10 +6600,10 @@ pub(super) fn add_serialized_attribute(
     require_well_formed: bool,
 ) -> Result<(), Error> {
     if require_well_formed
-        && (!__tsr_regex::test(
+        && !__tsr_regex::test(
             &__TSR_REGEX_0,
             qualified_name.as_deref().unwrap_or(js!("undefined")),
-        ))
+        )
     {
         return Err(__tsr_error_of(dom_exception_new(
             Some(__tsr_union::NumberOrString::String(join_text!(
@@ -6563,7 +6611,7 @@ pub(super) fn add_serialized_attribute(
                 qualified_name.as_deref().unwrap_or(js!("undefined")),
                 js!("\" is not a valid XML QName")
             ))),
-            &(Some(DOM_EXCEPTION_NAME.invalid_state_error.clone())),
+            &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
         )));
     }
     {
@@ -6599,6 +6647,7 @@ pub(super) fn add_serialized_attribute(
     Ok(())
 }
 
+#[allow(clippy::ifs_same_cond)]
 pub(super) fn serialize_to_string(
     node: Option<Node>,
     buf: &SharedArray1,
@@ -6606,7 +6655,11 @@ pub(super) fn serialize_to_string(
     opts: Option<Record5>,
 ) -> Result<(), Error> {
     let mut visible_namespaces: Option<Option<SharedArray3>> = in_visible_namespaces;
-    if !((visible_namespaces.as_ref()).map(|chain25| chain25.is_some())).unwrap_or(false) {
+    if !visible_namespaces
+        .as_ref()
+        .map(|chain25| chain25.is_some())
+        .unwrap_or(false)
+    {
         visible_namespaces = Some(Some(shared_array3_new(Vec::<Record>::new().as_slice())));
     }
     let _: () = opts.as_ref().expect("value is not undefined").node_filter;
@@ -6618,16 +6671,16 @@ pub(super) fn serialize_to_string(
         .as_ref()
         .expect("value is not undefined")
         .split_cdata_sections;
-    let doc: Option<Node> = if (node
+    let doc: Option<Node> = if node
         .as_ref()
         .expect("value is not undefined")
         .with(|o| *o.ref_node_type())
-        == Some(9.0))
-        && (node.is_some()
-            && node
-                .as_ref()
-                .expect("value is not undefined")
-                .with(|o| matches!(o, NodeTsrObject::Document { .. })))
+        == Some(9.0)
+        && node.is_some()
+        && node
+            .as_ref()
+            .expect("value is not undefined")
+            .with(|o| matches!(o, NodeTsrObject::Document { .. }))
     {
         Some(node.clone().expect("value is not undefined"))
     } else {
@@ -6635,12 +6688,12 @@ pub(super) fn serialize_to_string(
             .expect("value is not undefined")
             .with(|o| o.ref_owner_document().clone())
     };
-    let is_html: bool = (doc
+    let is_html: bool = doc
         .as_ref()
         .expect("value is not undefined")
         .with(|o| o.ref_field_type().clone())
-        .expect("value is not undefined"))
-    .as_slice()
+        .expect("value is not undefined")
+        .as_slice()
         == js!("html");
     walk_dom(
         node.as_ref().expect("value is not undefined"),
@@ -6666,12 +6719,14 @@ pub(super) fn serialize_to_string(
                     .with(|o| *o.ref_length());
                 let node_name: Option<Vec<u16>> = n.with(|o| o.ref_tag_name().clone());
                 let mut prefixed_node_name: Option<Vec<u16>> = node_name.clone();
-                if ((!is_html)
-                    && (!(n.with(|o| {
-                        (o.ref_prefix().as_ref())
-                            .map(|chain31| chain31.as_deref().is_some_and(|text| !text.is_empty()))
-                    }))
-                    .unwrap_or(false)))
+                if !is_html
+                    && !n
+                        .with(|o| {
+                            o.ref_prefix().as_ref().map(|chain31| {
+                                chain31.as_deref().is_some_and(|text| !text.is_empty())
+                            })
+                        })
+                        .unwrap_or(false)
                     && n.with(|o| {
                         (*o.ref_namespace_uri())
                             .as_deref()
@@ -6725,9 +6780,10 @@ pub(super) fn serialize_to_string(
                             ai += 1.0;
                         }
                     }
-                    if !((default_ns.as_ref())
-                        .map(|chain32| chain32.as_deref().is_some_and(|text| !text.is_empty())))
-                    .unwrap_or(false)
+                    if !default_ns
+                        .as_ref()
+                        .map(|chain32| chain32.as_deref().is_some_and(|text| !text.is_empty()))
+                        .unwrap_or(false)
                     {
                         // lookup current default ns in visibleNamespaces
                         {
@@ -6735,28 +6791,32 @@ pub(super) fn serialize_to_string(
                                 namespaces.with(|o| o.ref_items().len() as i64) - 1_i64;
                             while nsi >= 0_i64 {
                                 let at_ns_entry: f64 = nsi as f64;
-                                if (namespaces.with(|o| {
-                                    __tsr_array_ops::at_ref((o.ref_items()).as_slice(), at_ns_entry)
+                                if namespaces.with(|o| {
+                                    __tsr_array_ops::at_ref(o.ref_items().as_slice(), at_ns_entry)
                                         .expect("value is not undefined")
                                         .prefix
                                         .as_ref()
                                         .map(|value| value.as_deref())
                                         == Some(Some([].as_slice()))
-                                })) && ((namespaces.with(|o| {
-                                    __tsr_array_ops::at_ref((o.ref_items()).as_slice(), at_ns_entry)
+                                }) && namespaces
+                                    .with(|o| {
+                                        __tsr_array_ops::at_ref(
+                                            o.ref_items().as_slice(),
+                                            at_ns_entry,
+                                        )
                                         .expect("value is not undefined")
                                         .namespace
                                         .clone()
-                                }))
-                                .as_ref()
-                                .map(|value| value.as_deref())
-                                    == Some((n.with(|o| o.ref_namespace_uri().clone())).as_deref()))
+                                    })
+                                    .as_ref()
+                                    .map(|value| value.as_deref())
+                                    == Some(n.with(|o| o.ref_namespace_uri().clone()).as_deref())
                                 {
                                     default_ns = Some(Some(
                                         namespaces
                                             .with(|o| {
                                                 __tsr_array_ops::at_ref(
-                                                    (o.ref_items()).as_slice(),
+                                                    o.ref_items().as_slice(),
                                                     at_ns_entry,
                                                 )
                                                 .expect("value is not undefined")
@@ -6780,12 +6840,9 @@ pub(super) fn serialize_to_string(
                             let mut nsi: i64 =
                                 namespaces.with(|o| o.ref_items().len() as i64) - 1_i64;
                             while nsi >= 0_i64 {
-                                let ns_entry: Option<Record> = {
-                                    let __tsr_index = nsi as f64;
-                                    namespaces.with(|o| {
-                                        __tsr_array_ops::at(o.ref_items().as_slice(), __tsr_index)
-                                    })
-                                };
+                                let ns_entry: Option<Record> = namespaces.with(|o| {
+                                    __tsr_array_ops::at(o.ref_items().as_slice(), nsi as f64)
+                                });
                                 if n.with(|o| {
                                     ns_entry
                                         .as_ref()
@@ -6795,15 +6852,15 @@ pub(super) fn serialize_to_string(
                                         .map(|value| value.as_deref())
                                         == Some((*o.ref_namespace_uri()).as_deref())
                                 }) {
-                                    if ((ns_entry
+                                    if ns_entry
                                         .as_ref()
                                         .expect("value is not undefined")
                                         .prefix
-                                        .as_ref())
-                                    .map(|chain33| {
-                                        chain33.as_deref().is_some_and(|text| !text.is_empty())
-                                    }))
-                                    .unwrap_or(false)
+                                        .as_ref()
+                                        .map(|chain33| {
+                                            chain33.as_deref().is_some_and(|text| !text.is_empty())
+                                        })
+                                        .unwrap_or(false)
                                     {
                                         prefixed_node_name = Some(join_text!(
                                             ns_entry
@@ -6825,10 +6882,10 @@ pub(super) fn serialize_to_string(
                     }
                 }
                 if require_well_formed
-                    && (!__tsr_regex::test(
+                    && !__tsr_regex::test(
                         &__TSR_REGEX_0,
                         prefixed_node_name.as_deref().unwrap_or(js!("undefined")),
-                    ))
+                    )
                 {
                     return Err(__tsr_error_of(dom_exception_new(
                         Some(__tsr_union::NumberOrString::String(join_text!(
@@ -6836,7 +6893,7 @@ pub(super) fn serialize_to_string(
                             prefixed_node_name.as_deref().unwrap_or(js!("undefined")),
                             js!("\" is not a valid XML QName")
                         ))),
-                        &(Some(DOM_EXCEPTION_NAME.invalid_state_error.clone())),
+                        &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
                     )));
                 }
                 {
@@ -6896,27 +6953,25 @@ pub(super) fn serialize_to_string(
                                 };
                                 child_namespaces.with_mut(|o| o.mut_items().push(arg0))
                             };
-                        } else {
-                            if attr
-                                .as_ref()
-                                .expect("value is not undefined")
-                                .as_ref()
-                                .expect("value is not undefined")
-                                .with(|o| (*o.ref_node_name()).as_deref() == Some(js!("xmlns")))
+                        } else if attr
+                            .as_ref()
+                            .expect("value is not undefined")
+                            .as_ref()
+                            .expect("value is not undefined")
+                            .with(|o| (*o.ref_node_name()).as_deref() == Some(js!("xmlns")))
+                        {
                             {
-                                {
-                                    let arg0 = Record {
-                                        prefix: Some(Some(vec![])),
-                                        namespace: attr
-                                            .as_ref()
-                                            .expect("value is not undefined")
-                                            .as_ref()
-                                            .expect("value is not undefined")
-                                            .with(|o| o.ref_value().clone()),
-                                    };
-                                    child_namespaces.with_mut(|o| o.mut_items().push(arg0))
+                                let arg0 = Record {
+                                    prefix: Some(Some(vec![])),
+                                    namespace: attr
+                                        .as_ref()
+                                        .expect("value is not undefined")
+                                        .as_ref()
+                                        .expect("value is not undefined")
+                                        .with(|o| o.ref_value().clone()),
                                 };
-                            }
+                                child_namespaces.with_mut(|o| o.mut_items().push(arg0))
+                            };
                         }
                         i += 1.0;
                     }
@@ -6933,17 +6988,17 @@ pub(super) fn serialize_to_string(
                             i,
                         );
                         if need_namespace_define(attr.clone(), is_html, &child_namespaces) {
-                            let attr_prefix: Vec<u16> = if (attr
+                            let attr_prefix: Vec<u16> = if attr
                                 .as_ref()
                                 .expect("value is not undefined")
                                 .as_ref()
                                 .expect("value is not undefined")
                                 .with(|o| {
-                                    (o.ref_prefix().as_ref()).map(|chain34| {
+                                    o.ref_prefix().as_ref().map(|chain34| {
                                         chain34.as_deref().is_some_and(|text| !text.is_empty())
                                     })
-                                }))
-                            .unwrap_or(false)
+                                })
+                                .unwrap_or(false)
                             {
                                 attr.as_ref()
                                     .expect("value is not undefined")
@@ -6963,12 +7018,12 @@ pub(super) fn serialize_to_string(
                                 .with(|o| o.ref_namespace_uri().clone());
                             add_serialized_attribute(
                                 buf,
-                                &(Some(if !attr_prefix.as_slice().is_empty() {
+                                &Some(if !attr_prefix.as_slice().is_empty() {
                                     join_text!(js!("xmlns:"), attr_prefix)
                                 } else {
                                     js!("xmlns").to_vec()
-                                })),
-                                &(Some(uri.clone())),
+                                }),
+                                &Some(uri.clone()),
                                 require_well_formed,
                             )?;
                             {
@@ -6981,23 +7036,25 @@ pub(super) fn serialize_to_string(
                         }
                         // Apply nodeFilter and serialize the attribute.
                         let filtered_attr: Option<Option<Node>> = attr.clone();
-                        if ((filtered_attr.as_ref()).map(|chain35| chain35.is_some()))
+                        if filtered_attr
+                            .as_ref()
+                            .map(|chain35| chain35.is_some())
                             .unwrap_or(false)
                         {
                             add_serialized_attribute(
                                 buf,
-                                &(filtered_attr
+                                &filtered_attr
                                     .as_ref()
                                     .expect("value is not undefined")
                                     .as_ref()
                                     .expect("value is not undefined")
-                                    .with(|o| o.ref_name().clone())),
-                                &(filtered_attr
+                                    .with(|o| o.ref_name().clone()),
+                                &filtered_attr
                                     .as_ref()
                                     .expect("value is not undefined")
                                     .as_ref()
                                     .expect("value is not undefined")
-                                    .with(|o| o.ref_value().clone())),
+                                    .with(|o| o.ref_value().clone()),
                                 require_well_formed,
                             )?;
                         }
@@ -7005,14 +7062,16 @@ pub(super) fn serialize_to_string(
                     }
                 }
                 // add namespace for current node
-                if (node_name.as_deref() == prefixed_node_name.as_deref())
+                if node_name.as_deref() == prefixed_node_name.as_deref()
                     && need_namespace_define(Some(Some(n.clone())), is_html, &child_namespaces)
                 {
-                    let node_prefix: Vec<u16> = if (n.with(|o| {
-                        (o.ref_prefix().as_ref())
-                            .map(|chain36| chain36.as_deref().is_some_and(|text| !text.is_empty()))
-                    }))
-                    .unwrap_or(false)
+                    let node_prefix: Vec<u16> = if n
+                        .with(|o| {
+                            o.ref_prefix().as_ref().map(|chain36| {
+                                chain36.as_deref().is_some_and(|text| !text.is_empty())
+                            })
+                        })
+                        .unwrap_or(false)
                     {
                         n.with(|o| o.ref_prefix().clone())
                             .expect("value is not undefined")
@@ -7023,12 +7082,12 @@ pub(super) fn serialize_to_string(
                     let uri: Option<Vec<u16>> = n.with(|o| o.ref_namespace_uri().clone());
                     add_serialized_attribute(
                         buf,
-                        &(Some(if !node_prefix.as_slice().is_empty() {
+                        &Some(if !node_prefix.as_slice().is_empty() {
                             join_text!(js!("xmlns:"), node_prefix)
                         } else {
                             js!("xmlns").to_vec()
-                        })),
-                        &(Some(uri.clone())),
+                        }),
+                        &Some(uri.clone()),
                         require_well_formed,
                     )?;
                     {
@@ -7040,12 +7099,12 @@ pub(super) fn serialize_to_string(
                     };
                 }
                 // in XML elements can be closed when they have no children
-                let mut can_close_tag: bool = !(n.with(|o| o.ref_first_child().clone())).is_some();
+                let mut can_close_tag: bool = !n.with(|o| o.ref_first_child().clone()).is_some();
                 if can_close_tag
                     && (is_html
-                        || (n.with(|o| {
+                        || n.with(|o| {
                             (*o.ref_namespace_uri()).as_deref() == Some(NAMESPACE.html.as_slice())
-                        })))
+                        }))
                 {
                     // in HTML (doc or ns) only void elements can be closed right away
                     can_close_tag = is_html_void_element(&node_name);
@@ -7066,9 +7125,9 @@ pub(super) fn serialize_to_string(
                 if is_html && is_html_raw_text_element(&node_name) {
                     let mut child: Option<Node> = n.with(|o| o.ref_first_child().clone());
                     while child.is_some() {
-                        if ((node_get_data_dyn(child.as_ref().expect("value is not undefined")))
-                            .map(|chain37| chain37.as_deref().is_some_and(|text| !text.is_empty())))
-                        .unwrap_or(false)
+                        if node_get_data_dyn(child.as_ref().expect("value is not undefined"))
+                            .map(|chain37| chain37.as_deref().is_some_and(|text| !text.is_empty()))
+                            .unwrap_or(false)
                         {
                             {
                                 let arg0 = node_get_data_dyn(
@@ -7117,552 +7176,456 @@ pub(super) fn serialize_to_string(
                     ns: child_namespaces.clone(),
                     tag: prefixed_node_name.clone(),
                 }))
-            } else {
-                if (switch26 == Some(9.0)) || (switch26 == Some(11.0)) {
-                    if (require_well_formed
-                        && ((n
-                            .with(|o| *o.ref_node_type())
+            } else if switch26 == Some(9.0) || switch26 == Some(11.0) {
+                if require_well_formed
+                    && n.with(|o| *o.ref_node_type())
+                        .expect("value is not undefined")
+                        == 9.0
+                    && n.with(|o| matches!(o, NodeTsrObject::Document { .. }))
+                    && n.with(|o| o.ref_document_element().clone())
+                        .expect("value is not undefined")
+                        .is_none()
+                {
+                    return Err(__tsr_error_of(dom_exception_new(
+                        Some(__tsr_union::NumberOrString::String(
+                            js!("The Document has no documentElement").to_vec(),
+                        )),
+                        &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
+                    )));
+                }
+                // Pass namespaces through; each child element will slice independently.
+                Ok(Some(Record4 {
+                    ns: namespaces.clone(),
+                    tag: None,
+                }))
+            } else if switch26 == Some(2.0) {
+                add_serialized_attribute(
+                    buf,
+                    &n.with(|o| o.ref_name().clone()),
+                    &n.with(|o| o.ref_value().clone()),
+                    require_well_formed,
+                )?;
+                Ok(None)
+            } else if switch26 == Some(3.0) {
+                // The ampersand character (&) and the left angle bracket (<) must not appear in their literal form,
+                // except when used as markup delimiters, or within a comment, a processing instruction,
+                // or a CDATA section.
+                // If they are needed elsewhere, they must be escaped using either numeric character
+                // references or the strings `&amp;` and `&lt;` respectively.
+                // The right angle bracket (>) may be represented using the string " &gt; ",
+                // and must, for compatibility, be escaped using either `&gt;`,
+                // or a character reference when it appears in the string `]]>` in content,
+                // when that string is not marking the end of a CDATA section.
+                //
+                // In the content of elements, character data is any string of characters which does not
+                // contain the start-delimiter of any markup and does not include the CDATA-section-close
+                // delimiter, `]]>`.
+                //
+                // @see https://www.w3.org/TR/xml/#NT-CharData
+                // @see https://w3c.github.io/DOM-Parsing/#xml-serializing-a-text-node
+                if require_well_formed
+                    && __tsr_regex::test(
+                        &__TSR_REGEX_4,
+                        ({
+                            let byte_optional = node_get_data_dyn(n).map(|chain30| {
+                                let byte_optional = chain30;
+                                match byte_optional {
+                                    Some(byte_value) => byte_value,
+                                    None => js!("null").to_vec(),
+                                }
+                            });
+                            match byte_optional {
+                                Some(byte_value) => byte_value,
+                                None => js!("undefined").to_vec(),
+                            }
+                        })
+                        .as_slice(),
+                    )
+                {
+                    return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::String(js!("The Text node data contains characters outside the XML Char production").to_vec())), &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()))));
+                }
+                {
+                    let arg0 = Some(Some({
+                        let __tsr_text: Vec<u16> = node_get_data_dyn(n)
                             .expect("value is not undefined")
-                            == 9.0)
-                            && n.with(|o| matches!(o, NodeTsrObject::Document { .. }))))
-                        && n.with(|o| o.ref_document_element().clone())
                             .expect("value is not undefined")
-                            .is_none()
+                            .as_slice()
+                            .to_vec();
+                        let mut replace =
+                            |replace_arg0: Vec<u16>| -> Vec<u16> { u_xml_encoder(&replace_arg0) };
+                        let mut output: Vec<u16> = Vec::with_capacity(__tsr_text.len());
+                        let mut copied = 0usize;
+                        for caps in __tsr_regex::found(&__TSR_REGEX_8, &__tsr_text) {
+                            let range = caps[0].expect("a match has a range");
+                            let piece = replace(__tsr_text[range.0..range.1].to_vec());
+                            if range.0 >= copied {
+                                output.extend_from_slice(&__tsr_text[copied..range.0]);
+                                output.extend(piece);
+                                copied = range.1;
+                            }
+                        }
+                        output.extend_from_slice(&__tsr_text[copied.min(__tsr_text.len())..]);
+                        output
+                    }));
+                    buf.with_mut(|o| o.mut_items().push(arg0))
+                };
+                Ok(None)
+            } else if switch26 == Some(4.0) {
+                if require_well_formed
+                    && __tsr_text_ops::index_of(
+                        node_get_data_dyn(n)
+                            .expect("value is not undefined")
+                            .expect("value is not undefined")
+                            .as_slice(),
+                        js!("]]>"),
+                        0.0,
+                    ) != (-1.0)
+                {
+                    return Err(__tsr_error_of(dom_exception_new(
+                        Some(__tsr_union::NumberOrString::String(
+                            js!("The CDATASection data contains \"]]>\"").to_vec(),
+                        )),
+                        &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
+                    )));
+                }
+                if split_cdata_sections {
+                    {
+                        let arg0 = Some(Some(js!("<![CDATA[").to_vec()));
+                        let arg1 = Some(Some(__tsr_text_ops::rejoin(
+                            node_get_data_dyn(n)
+                                .expect("value is not undefined")
+                                .expect("value is not undefined")
+                                .as_slice(),
+                            &[93, 93, 62],
+                            js!("]]]]><![CDATA[>"),
+                        )));
+                        let arg2 = Some(Some(js!("]]>").to_vec()));
+                        buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2]))
+                    };
+                } else {
+                    {
+                        let arg0 = Some(Some(js!("<![CDATA[").to_vec()));
+                        let arg1 = node_get_data_dyn(n);
+                        let arg2 = Some(Some(js!("]]>").to_vec()));
+                        buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2]))
+                    };
+                }
+                Ok(None)
+            } else if switch26 == Some(8.0) {
+                if require_well_formed {
+                    if __tsr_regex::test(
+                        &__TSR_REGEX_4,
+                        ({
+                            let byte_optional = node_get_data_dyn(n).map(|chain29| {
+                                let byte_optional = chain29;
+                                match byte_optional {
+                                    Some(byte_value) => byte_value,
+                                    None => js!("null").to_vec(),
+                                }
+                            });
+                            match byte_optional {
+                                Some(byte_value) => byte_value,
+                                None => js!("undefined").to_vec(),
+                            }
+                        })
+                        .as_slice(),
+                    ) {
+                        return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::String(js!("The comment node data contains characters outside the XML Char production").to_vec())), &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()))));
+                    }
+                    if __tsr_text_ops::index_of(
+                        node_get_data_dyn(n)
+                            .expect("value is not undefined")
+                            .expect("value is not undefined")
+                            .as_slice(),
+                        js!("--"),
+                        0.0,
+                    ) != (-1.0)
+                        || __tsr_text_ops::index_at(
+                            node_get_data_dyn(n)
+                                .expect("value is not undefined")
+                                .expect("value is not undefined")
+                                .as_slice(),
+                            node_get_data_dyn(n)
+                                .expect("value is not undefined")
+                                .expect("value is not undefined")
+                                .as_slice()
+                                .len() as f64
+                                - 1.0,
+                        )
+                        .as_deref()
+                            == Some(js!("-"))
                     {
                         return Err(__tsr_error_of(dom_exception_new(
                             Some(__tsr_union::NumberOrString::String(
-                                js!("The Document has no documentElement").to_vec(),
+                                js!("The comment node data contains \"--\" or ends with \"-\"")
+                                    .to_vec(),
                             )),
-                            &(Some(DOM_EXCEPTION_NAME.invalid_state_error.clone())),
+                            &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
                         )));
                     }
-                    // Pass namespaces through; each child element will slice independently.
-                    Ok(Some(Record4 {
-                        ns: namespaces.clone(),
-                        tag: None,
-                    }))
-                } else {
-                    if switch26 == Some(2.0) {
-                        add_serialized_attribute(
-                            buf,
-                            &(n.with(|o| o.ref_name().clone())),
-                            &(n.with(|o| o.ref_value().clone())),
-                            require_well_formed,
-                        )?;
-                        Ok(None)
-                    } else {
-                        if switch26 == Some(3.0) {
-                            // The ampersand character (&) and the left angle bracket (<) must not appear in their literal form,
-                            // except when used as markup delimiters, or within a comment, a processing instruction,
-                            // or a CDATA section.
-                            // If they are needed elsewhere, they must be escaped using either numeric character
-                            // references or the strings `&amp;` and `&lt;` respectively.
-                            // The right angle bracket (>) may be represented using the string " &gt; ",
-                            // and must, for compatibility, be escaped using either `&gt;`,
-                            // or a character reference when it appears in the string `]]>` in content,
-                            // when that string is not marking the end of a CDATA section.
-                            //
-                            // In the content of elements, character data is any string of characters which does not
-                            // contain the start-delimiter of any markup and does not include the CDATA-section-close
-                            // delimiter, `]]>`.
-                            //
-                            // @see https://www.w3.org/TR/xml/#NT-CharData
-                            // @see https://w3c.github.io/DOM-Parsing/#xml-serializing-a-text-node
-                            if require_well_formed
-                                && __tsr_regex::test(
-                                    &__TSR_REGEX_4,
-                                    ({
-                                        let byte_optional = (node_get_data_dyn(n)).map(|chain30| {
-                                            let byte_optional = chain30;
-                                            match byte_optional {
-                                                Some(byte_value) => byte_value,
-                                                None => js!("null").to_vec(),
-                                            }
-                                        });
-                                        match byte_optional {
-                                            Some(byte_value) => byte_value,
-                                            None => js!("undefined").to_vec(),
-                                        }
-                                    })
-                                    .as_slice(),
-                                )
-                            {
-                                return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::String(js!("The Text node data contains characters outside the XML Char production").to_vec())), &(Some(DOM_EXCEPTION_NAME.invalid_state_error.clone())))));
+                }
+                {
+                    let arg0 = Some(Some(js!("<!--").to_vec()));
+                    let arg1 = node_get_data_dyn(n);
+                    let arg2 = Some(Some(js!("-->").to_vec()));
+                    buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2]))
+                };
+                Ok(None)
+            } else if switch26 == Some(10.0) {
+                let pubid: Option<Vec<u16>> = n.with(|o| o.ref_public_id().clone());
+                let sysid: Option<Vec<u16>> = n.with(|o| o.ref_system_id().clone());
+                if require_well_formed {
+                    if !__tsr_regex::test(
+                        &__TSR_REGEX_2,
+                        ({
+                            let byte_optional = n.with(|o| o.ref_name().clone());
+                            match byte_optional {
+                                Some(byte_value) => byte_value,
+                                None => js!("undefined").to_vec(),
                             }
-                            {
-                                let arg0 = Some(Some({
-                                    let __tsr_text: Vec<u16> = (node_get_data_dyn(n)
-                                        .expect("value is not undefined")
-                                        .expect("value is not undefined"))
-                                    .as_slice()
-                                    .to_vec();
-                                    let mut replace = |replace_arg0: Vec<u16>| -> Vec<u16> {
-                                        u_xml_encoder(&replace_arg0)
-                                    };
-                                    let mut output: Vec<u16> = Vec::with_capacity(__tsr_text.len());
-                                    let mut copied = 0usize;
-                                    for caps in __tsr_regex::found(&__TSR_REGEX_8, &__tsr_text) {
-                                        let range = caps[0].expect("a match has a range");
-                                        let piece = replace(__tsr_text[range.0..range.1].to_vec());
-                                        if range.0 >= copied {
-                                            output.extend_from_slice(&__tsr_text[copied..range.0]);
-                                            output.extend(piece);
-                                            copied = range.1;
-                                        }
-                                    }
-                                    output.extend_from_slice(
-                                        &__tsr_text[copied.min(__tsr_text.len())..],
-                                    );
-                                    output
-                                }));
-                                buf.with_mut(|o| o.mut_items().push(arg0))
-                            };
-                            Ok(None)
-                        } else {
-                            if switch26 == Some(4.0) {
-                                if require_well_formed
-                                    && (__tsr_text_ops::index_of(
-                                        (node_get_data_dyn(n)
-                                            .expect("value is not undefined")
-                                            .expect("value is not undefined"))
-                                        .as_slice(),
-                                        js!("]]>"),
-                                        0.0_f64,
-                                    ) != (-1.0))
+                        })
+                        .as_slice(),
+                    ) {
+                        return Err(__tsr_error_of(dom_exception_new(
+                            Some(__tsr_union::NumberOrString::String(join_text!(
+                                js!("The doctype name \""),
                                 {
-                                    return Err(__tsr_error_of(dom_exception_new(
-                                        Some(__tsr_union::NumberOrString::String(
-                                            js!("The CDATASection data contains \"]]>\"").to_vec(),
-                                        )),
-                                        &(Some(DOM_EXCEPTION_NAME.invalid_state_error.clone())),
-                                    )));
-                                }
-                                if split_cdata_sections {
-                                    {
-                                        let arg0 = Some(Some(js!("<![CDATA[").to_vec()));
-                                        let arg1 = Some(Some(__tsr_text_ops::rejoin(
-                                            (node_get_data_dyn(n)
-                                                .expect("value is not undefined")
-                                                .expect("value is not undefined"))
-                                            .as_slice(),
-                                            &[93, 93, 62],
-                                            js!("]]]]><![CDATA[>"),
-                                        )));
-                                        let arg2 = Some(Some(js!("]]>").to_vec()));
-                                        buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2]))
-                                    };
-                                } else {
-                                    {
-                                        let arg0 = Some(Some(js!("<![CDATA[").to_vec()));
-                                        let arg1 = node_get_data_dyn(n);
-                                        let arg2 = Some(Some(js!("]]>").to_vec()));
-                                        buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2]))
-                                    };
-                                }
-                                Ok(None)
-                            } else {
-                                if switch26 == Some(8.0) {
-                                    if require_well_formed {
-                                        if __tsr_regex::test(
-                                            &__TSR_REGEX_4,
-                                            ({
-                                                let byte_optional =
-                                                    (node_get_data_dyn(n)).map(|chain29| {
-                                                        let byte_optional = chain29;
-                                                        match byte_optional {
-                                                            Some(byte_value) => byte_value,
-                                                            None => js!("null").to_vec(),
-                                                        }
-                                                    });
-                                                match byte_optional {
-                                                    Some(byte_value) => byte_value,
-                                                    None => js!("undefined").to_vec(),
-                                                }
-                                            })
-                                            .as_slice(),
-                                        ) {
-                                            return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::String(js!("The comment node data contains characters outside the XML Char production").to_vec())), &(Some(DOM_EXCEPTION_NAME.invalid_state_error.clone())))));
-                                        }
-                                        if (__tsr_text_ops::index_of(
-                                            (node_get_data_dyn(n)
-                                                .expect("value is not undefined")
-                                                .expect("value is not undefined"))
-                                            .as_slice(),
-                                            js!("--"),
-                                            0.0_f64,
-                                        ) != (-1.0))
-                                            || ((__tsr_text_ops::index_at(
-                                                (node_get_data_dyn(n)
-                                                    .expect("value is not undefined")
-                                                    .expect("value is not undefined"))
-                                                .as_slice(),
-                                                ((node_get_data_dyn(n)
-                                                    .expect("value is not undefined")
-                                                    .expect("value is not undefined"))
-                                                .as_slice()
-                                                .len()
-                                                    as f64)
-                                                    - 1.0,
-                                            ))
-                                            .as_deref()
-                                                == Some(js!("-")))
-                                        {
-                                            return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::String(js!("The comment node data contains \"--\" or ends with \"-\"").to_vec())), &(Some(DOM_EXCEPTION_NAME.invalid_state_error.clone())))));
-                                        }
+                                    let byte_optional = n.with(|o| o.ref_name().clone());
+                                    match byte_optional {
+                                        Some(byte_value) => byte_value,
+                                        None => js!("undefined").to_vec(),
                                     }
-                                    {
-                                        let arg0 = Some(Some(js!("<!--").to_vec()));
-                                        let arg1 = node_get_data_dyn(n);
-                                        let arg2 = Some(Some(js!("-->").to_vec()));
-                                        buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2]))
-                                    };
-                                    Ok(None)
-                                } else {
-                                    if switch26 == Some(10.0) {
-                                        let pubid: Option<Vec<u16>> =
-                                            n.with(|o| o.ref_public_id().clone());
-                                        let sysid: Option<Vec<u16>> =
-                                            n.with(|o| o.ref_system_id().clone());
-                                        if require_well_formed {
-                                            if !__tsr_regex::test(
-                                                &__TSR_REGEX_2,
-                                                ({
-                                                    let byte_optional =
-                                                        n.with(|o| o.ref_name().clone());
-                                                    match byte_optional {
-                                                        Some(byte_value) => byte_value,
-                                                        None => js!("undefined").to_vec(),
-                                                    }
-                                                })
-                                                .as_slice(),
-                                            ) {
-                                                return Err(__tsr_error_of(dom_exception_new(
-                                                    Some(__tsr_union::NumberOrString::String(
-                                                        join_text!(
-                                                            js!("The doctype name \""),
-                                                            {
-                                                                let byte_optional = n
-                                                                    .with(|o| o.ref_name().clone());
-                                                                match byte_optional {
-                                                                    Some(byte_value) => byte_value,
-                                                                    None => {
-                                                                        js!("undefined").to_vec()
-                                                                    }
-                                                                }
-                                                            },
-                                                            js!("\" is not a valid XML Name")
-                                                        ),
-                                                    )),
-                                                    &(Some(
-                                                        DOM_EXCEPTION_NAME
-                                                            .invalid_state_error
-                                                            .clone(),
-                                                    )),
-                                                )));
-                                            }
-                                            if pubid.as_deref().is_some_and(|text| !text.is_empty())
-                                                && (!__tsr_regex::test(
-                                                    &__TSR_REGEX_5,
-                                                    pubid
-                                                        .as_ref()
-                                                        .expect("value is not undefined")
-                                                        .as_slice(),
-                                                ))
-                                            {
-                                                return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::String(js!("DocumentType publicId is not a valid PubidLiteral").to_vec())), &(Some(DOM_EXCEPTION_NAME.invalid_state_error.clone())))));
-                                            }
-                                            if (sysid
-                                                .as_deref()
-                                                .is_some_and(|text| !text.is_empty())
-                                                && (sysid
-                                                    .as_ref()
-                                                    .expect("value is not undefined")
-                                                    .as_slice()
-                                                    != js!(".")))
-                                                && (!__tsr_regex::test(
-                                                    &__TSR_REGEX_6,
-                                                    sysid
-                                                        .as_ref()
-                                                        .expect("value is not undefined")
-                                                        .as_slice(),
-                                                ))
-                                            {
-                                                return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::String(js!("DocumentType systemId is not a valid SystemLiteral").to_vec())), &(Some(DOM_EXCEPTION_NAME.invalid_state_error.clone())))));
-                                            }
-                                            if n.with(|o| {
-                                                (*o.ref_internal_subset())
-                                                    .as_deref()
-                                                    .is_some_and(|text| !text.is_empty())
-                                            }) && (__tsr_text_ops::index_of(
-                                                (n.with(|o| o.ref_internal_subset().clone())
-                                                    .expect("value is not undefined"))
-                                                .as_slice(),
-                                                js!("]>"),
-                                                0.0_f64,
-                                            ) != (-1.0))
-                                            {
-                                                return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::String(js!("DocumentType internalSubset contains \"]>\"").to_vec())), &(Some(DOM_EXCEPTION_NAME.invalid_state_error.clone())))));
-                                            }
-                                        }
-                                        {
-                                            let arg0 = Some(Some(js!("<!DOCTYPE").to_vec()));
-                                            let arg1 = Some(Some(js!(" ").to_vec()));
-                                            let arg2 = n.with(|o| o.ref_name().clone()).map(Some);
-                                            buf.with_mut(|o| {
-                                                o.mut_items().extend([arg0, arg1, arg2])
-                                            })
-                                        };
-                                        if pubid.as_deref().is_some_and(|text| !text.is_empty()) {
-                                            {
-                                                let arg0 = Some(Some(js!(" ").to_vec()));
-                                                let arg1 = Some(Some(js!("PUBLIC").to_vec()));
-                                                let arg2 = Some(Some(js!(" ").to_vec()));
-                                                let arg3 = Some(Some(
-                                                    pubid.clone().expect("value is not undefined"),
-                                                ));
-                                                buf.with_mut(|o| {
-                                                    o.mut_items().extend([arg0, arg1, arg2, arg3])
-                                                })
-                                            };
-                                            if sysid.as_deref().is_some_and(|text| !text.is_empty())
-                                                && (sysid
-                                                    .as_ref()
-                                                    .expect("value is not undefined")
-                                                    .as_slice()
-                                                    != js!("."))
-                                            {
-                                                {
-                                                    let arg0 = Some(Some(js!(" ").to_vec()));
-                                                    let arg1 = Some(Some(
-                                                        sysid
-                                                            .clone()
-                                                            .expect("value is not undefined"),
-                                                    ));
-                                                    buf.with_mut(|o| {
-                                                        o.mut_items().extend([arg0, arg1])
-                                                    })
-                                                };
-                                            }
-                                        } else {
-                                            if sysid.as_deref().is_some_and(|text| !text.is_empty())
-                                                && (sysid
-                                                    .as_ref()
-                                                    .expect("value is not undefined")
-                                                    .as_slice()
-                                                    != js!("."))
-                                            {
-                                                {
-                                                    let arg0 = Some(Some(js!(" ").to_vec()));
-                                                    let arg1 = Some(Some(js!("SYSTEM").to_vec()));
-                                                    let arg2 = Some(Some(js!(" ").to_vec()));
-                                                    let arg3 = Some(Some(
-                                                        sysid
-                                                            .clone()
-                                                            .expect("value is not undefined"),
-                                                    ));
-                                                    buf.with_mut(|o| {
-                                                        o.mut_items()
-                                                            .extend([arg0, arg1, arg2, arg3])
-                                                    })
-                                                };
-                                            }
-                                        }
-                                        if n.with(|o| {
-                                            (*o.ref_internal_subset())
-                                                .as_deref()
-                                                .is_some_and(|text| !text.is_empty())
-                                        }) {
-                                            {
-                                                let arg0 = Some(Some(js!(" [").to_vec()));
-                                                let arg1 = Some(Some(
-                                                    n.with(|o| o.ref_internal_subset().clone())
-                                                        .expect("value is not undefined"),
-                                                ));
-                                                let arg2 = Some(Some(js!("]").to_vec()));
-                                                buf.with_mut(|o| {
-                                                    o.mut_items().extend([arg0, arg1, arg2])
-                                                })
-                                            };
-                                        }
-                                        {
-                                            let arg0 = Some(Some(js!(">").to_vec()));
-                                            buf.with_mut(|o| o.mut_items().push(arg0))
-                                        };
-                                        Ok(None)
-                                    } else {
-                                        if switch26 == Some(7.0) {
-                                            if require_well_formed {
-                                                if (!__tsr_regex::test(
-                                                    &__TSR_REGEX_3,
-                                                    ({
-                                                        let byte_optional =
-                                                            n.with(|o| o.ref_target().clone());
-                                                        match byte_optional {
-                                                            Some(byte_value) => byte_value,
-                                                            None => js!("undefined").to_vec(),
-                                                        }
-                                                    })
-                                                    .as_slice(),
-                                                )) || ((__tsr_text_ops::change_case(
-                                                    (n.with(|o| o.ref_target().clone())
-                                                        .expect("value is not undefined"))
-                                                    .as_slice(),
-                                                    false,
-                                                ))
-                                                .as_slice()
-                                                    == js!("xml"))
-                                                {
-                                                    return Err(__tsr_error_of(dom_exception_new(
-                                                        Some(__tsr_union::NumberOrString::String(
-                                                            join_text!(
-                                                                js!(
-                                                                    "The processing instruction target \""
-                                                                ),
-                                                                {
-                                                                    let byte_optional =
-                                                                        n.with(|o| {
-                                                                            o.ref_target().clone()
-                                                                        });
-                                                                    match byte_optional {
-                                                                        Some(byte_value) => {
-                                                                            byte_value
-                                                                        }
-                                                                        None => js!("undefined")
-                                                                            .to_vec(),
-                                                                    }
-                                                                },
-                                                                js!(
-                                                                    "\" is not a valid XML NCName or is reserved"
-                                                                )
-                                                            ),
-                                                        )),
-                                                        &(Some(
-                                                            DOM_EXCEPTION_NAME
-                                                                .invalid_state_error
-                                                                .clone(),
-                                                        )),
-                                                    )));
-                                                }
-                                                if __tsr_regex::test(
-                                                    &__TSR_REGEX_4,
-                                                    ({
-                                                        let byte_optional = (node_get_data_dyn(n))
-                                                            .map(|chain28| {
-                                                                let byte_optional = chain28;
-                                                                match byte_optional {
-                                                                    Some(byte_value) => byte_value,
-                                                                    None => js!("null").to_vec(),
-                                                                }
-                                                            });
-                                                        match byte_optional {
-                                                            Some(byte_value) => byte_value,
-                                                            None => js!("undefined").to_vec(),
-                                                        }
-                                                    })
-                                                    .as_slice(),
-                                                ) {
-                                                    return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::String(js!("The ProcessingInstruction data contains characters outside the XML Char production").to_vec())), &(Some(DOM_EXCEPTION_NAME.invalid_state_error.clone())))));
-                                                }
-                                                if __tsr_text_ops::index_of(
-                                                    (node_get_data_dyn(n)
-                                                        .expect("value is not undefined")
-                                                        .expect("value is not undefined"))
-                                                    .as_slice(),
-                                                    js!("?>"),
-                                                    0.0_f64,
-                                                ) != (-1.0)
-                                                {
-                                                    return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::String(js!("The ProcessingInstruction data contains \"?>\"").to_vec())), &(Some(DOM_EXCEPTION_NAME.invalid_state_error.clone())))));
-                                                }
-                                            }
-                                            {
-                                                let arg0 = Some(Some(js!("<?").to_vec()));
-                                                let arg1 =
-                                                    n.with(|o| o.ref_target().clone()).map(Some);
-                                                let arg2 = Some(Some(js!(" ").to_vec()));
-                                                let arg3 = node_get_data_dyn(n);
-                                                let arg4 = Some(Some(js!("?>").to_vec()));
-                                                buf.with_mut(|o| {
-                                                    o.mut_items()
-                                                        .extend([arg0, arg1, arg2, arg3, arg4])
-                                                })
-                                            };
-                                            Ok(None)
-                                        } else {
-                                            if switch26 == Some(5.0) {
-                                                if require_well_formed
-                                                    && (!__tsr_regex::test(
-                                                        &__TSR_REGEX_2,
-                                                        ({
-                                                            let byte_optional = n.with(|o| {
-                                                                o.ref_node_name().clone()
-                                                            });
-                                                            match byte_optional {
-                                                                Some(byte_value) => byte_value,
-                                                                None => js!("undefined").to_vec(),
-                                                            }
-                                                        })
-                                                        .as_slice(),
-                                                    ))
-                                                {
-                                                    return Err(__tsr_error_of(dom_exception_new(
-                                                        Some(__tsr_union::NumberOrString::String(
-                                                            join_text!(
-                                                                js!("The entity reference name \""),
-                                                                {
-                                                                    let byte_optional =
-                                                                        n.with(|o| {
-                                                                            o.ref_node_name()
-                                                                                .clone()
-                                                                        });
-                                                                    match byte_optional {
-                                                                        Some(byte_value) => {
-                                                                            byte_value
-                                                                        }
-                                                                        None => js!("undefined")
-                                                                            .to_vec(),
-                                                                    }
-                                                                },
-                                                                js!("\" is not a valid XML Name")
-                                                            ),
-                                                        )),
-                                                        &(Some(
-                                                            DOM_EXCEPTION_NAME
-                                                                .invalid_state_error
-                                                                .clone(),
-                                                        )),
-                                                    )));
-                                                }
-                                                {
-                                                    let arg0 = Some(Some(js!("&").to_vec()));
-                                                    let arg1 = n
-                                                        .with(|o| o.ref_node_name().clone())
-                                                        .map(Some);
-                                                    let arg2 = Some(Some(js!(";").to_vec()));
-                                                    buf.with_mut(|o| {
-                                                        o.mut_items().extend([arg0, arg1, arg2])
-                                                    })
-                                                };
-                                                Ok(None)
-                                            } else {
-                                                {
-                                                    let arg0 = Some(Some(js!("??").to_vec()));
-                                                    let arg1 = n
-                                                        .with(|o| o.ref_node_name().clone())
-                                                        .map(Some);
-                                                    buf.with_mut(|o| {
-                                                        o.mut_items().extend([arg0, arg1])
-                                                    })
-                                                };
-                                                Ok(None)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                                },
+                                js!("\" is not a valid XML Name")
+                            ))),
+                            &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
+                        )));
+                    }
+                    if pubid.as_deref().is_some_and(|text| !text.is_empty())
+                        && !__tsr_regex::test(
+                            &__TSR_REGEX_5,
+                            pubid.as_ref().expect("value is not undefined").as_slice(),
+                        )
+                    {
+                        return Err(__tsr_error_of(dom_exception_new(
+                            Some(__tsr_union::NumberOrString::String(
+                                js!("DocumentType publicId is not a valid PubidLiteral").to_vec(),
+                            )),
+                            &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
+                        )));
+                    }
+                    if sysid.as_deref().is_some_and(|text| !text.is_empty())
+                        && sysid.as_ref().expect("value is not undefined").as_slice() != js!(".")
+                        && !__tsr_regex::test(
+                            &__TSR_REGEX_6,
+                            sysid.as_ref().expect("value is not undefined").as_slice(),
+                        )
+                    {
+                        return Err(__tsr_error_of(dom_exception_new(
+                            Some(__tsr_union::NumberOrString::String(
+                                js!("DocumentType systemId is not a valid SystemLiteral").to_vec(),
+                            )),
+                            &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
+                        )));
+                    }
+                    if n.with(|o| {
+                        (*o.ref_internal_subset())
+                            .as_deref()
+                            .is_some_and(|text| !text.is_empty())
+                    }) && __tsr_text_ops::index_of(
+                        n.with(|o| o.ref_internal_subset().clone())
+                            .expect("value is not undefined")
+                            .as_slice(),
+                        js!("]>"),
+                        0.0,
+                    ) != (-1.0)
+                    {
+                        return Err(__tsr_error_of(dom_exception_new(
+                            Some(__tsr_union::NumberOrString::String(
+                                js!("DocumentType internalSubset contains \"]>\"").to_vec(),
+                            )),
+                            &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
+                        )));
                     }
                 }
+                {
+                    let arg0 = Some(Some(js!("<!DOCTYPE").to_vec()));
+                    let arg1 = Some(Some(js!(" ").to_vec()));
+                    let arg2 = n.with(|o| o.ref_name().clone()).map(Some);
+                    buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2]))
+                };
+                if pubid.as_deref().is_some_and(|text| !text.is_empty()) {
+                    {
+                        let arg0 = Some(Some(js!(" ").to_vec()));
+                        let arg1 = Some(Some(js!("PUBLIC").to_vec()));
+                        let arg2 = Some(Some(js!(" ").to_vec()));
+                        let arg3 = Some(Some(pubid.clone().expect("value is not undefined")));
+                        buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2, arg3]))
+                    };
+                    if sysid.as_deref().is_some_and(|text| !text.is_empty())
+                        && sysid.as_ref().expect("value is not undefined").as_slice() != js!(".")
+                    {
+                        {
+                            let arg0 = Some(Some(js!(" ").to_vec()));
+                            let arg1 = Some(Some(sysid.clone().expect("value is not undefined")));
+                            buf.with_mut(|o| o.mut_items().extend([arg0, arg1]))
+                        };
+                    }
+                } else if sysid.as_deref().is_some_and(|text| !text.is_empty())
+                    && sysid.as_ref().expect("value is not undefined").as_slice() != js!(".")
+                {
+                    {
+                        let arg0 = Some(Some(js!(" ").to_vec()));
+                        let arg1 = Some(Some(js!("SYSTEM").to_vec()));
+                        let arg2 = Some(Some(js!(" ").to_vec()));
+                        let arg3 = Some(Some(sysid.clone().expect("value is not undefined")));
+                        buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2, arg3]))
+                    };
+                }
+                if n.with(|o| {
+                    (*o.ref_internal_subset())
+                        .as_deref()
+                        .is_some_and(|text| !text.is_empty())
+                }) {
+                    {
+                        let arg0 = Some(Some(js!(" [").to_vec()));
+                        let arg1 = Some(Some(
+                            n.with(|o| o.ref_internal_subset().clone())
+                                .expect("value is not undefined"),
+                        ));
+                        let arg2 = Some(Some(js!("]").to_vec()));
+                        buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2]))
+                    };
+                }
+                {
+                    let arg0 = Some(Some(js!(">").to_vec()));
+                    buf.with_mut(|o| o.mut_items().push(arg0))
+                };
+                Ok(None)
+            } else if switch26 == Some(7.0) {
+                if require_well_formed {
+                    if !__tsr_regex::test(
+                        &__TSR_REGEX_3,
+                        ({
+                            let byte_optional = n.with(|o| o.ref_target().clone());
+                            match byte_optional {
+                                Some(byte_value) => byte_value,
+                                None => js!("undefined").to_vec(),
+                            }
+                        })
+                        .as_slice(),
+                    ) || __tsr_text_ops::change_case(
+                        n.with(|o| o.ref_target().clone())
+                            .expect("value is not undefined")
+                            .as_slice(),
+                        false,
+                    )
+                    .as_slice()
+                        == js!("xml")
+                    {
+                        return Err(__tsr_error_of(dom_exception_new(
+                            Some(__tsr_union::NumberOrString::String(join_text!(
+                                js!("The processing instruction target \""),
+                                {
+                                    let byte_optional = n.with(|o| o.ref_target().clone());
+                                    match byte_optional {
+                                        Some(byte_value) => byte_value,
+                                        None => js!("undefined").to_vec(),
+                                    }
+                                },
+                                js!("\" is not a valid XML NCName or is reserved")
+                            ))),
+                            &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
+                        )));
+                    }
+                    if __tsr_regex::test(
+                        &__TSR_REGEX_4,
+                        ({
+                            let byte_optional = node_get_data_dyn(n).map(|chain28| {
+                                let byte_optional = chain28;
+                                match byte_optional {
+                                    Some(byte_value) => byte_value,
+                                    None => js!("null").to_vec(),
+                                }
+                            });
+                            match byte_optional {
+                                Some(byte_value) => byte_value,
+                                None => js!("undefined").to_vec(),
+                            }
+                        })
+                        .as_slice(),
+                    ) {
+                        return Err(__tsr_error_of(dom_exception_new(Some(__tsr_union::NumberOrString::String(js!("The ProcessingInstruction data contains characters outside the XML Char production").to_vec())), &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()))));
+                    }
+                    if __tsr_text_ops::index_of(
+                        node_get_data_dyn(n)
+                            .expect("value is not undefined")
+                            .expect("value is not undefined")
+                            .as_slice(),
+                        js!("?>"),
+                        0.0,
+                    ) != (-1.0)
+                    {
+                        return Err(__tsr_error_of(dom_exception_new(
+                            Some(__tsr_union::NumberOrString::String(
+                                js!("The ProcessingInstruction data contains \"?>\"").to_vec(),
+                            )),
+                            &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
+                        )));
+                    }
+                }
+                {
+                    let arg0 = Some(Some(js!("<?").to_vec()));
+                    let arg1 = n.with(|o| o.ref_target().clone()).map(Some);
+                    let arg2 = Some(Some(js!(" ").to_vec()));
+                    let arg3 = node_get_data_dyn(n);
+                    let arg4 = Some(Some(js!("?>").to_vec()));
+                    buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2, arg3, arg4]))
+                };
+                Ok(None)
+            } else if switch26 == Some(5.0) {
+                if require_well_formed
+                    && !__tsr_regex::test(
+                        &__TSR_REGEX_2,
+                        ({
+                            let byte_optional = n.with(|o| o.ref_node_name().clone());
+                            match byte_optional {
+                                Some(byte_value) => byte_value,
+                                None => js!("undefined").to_vec(),
+                            }
+                        })
+                        .as_slice(),
+                    )
+                {
+                    return Err(__tsr_error_of(dom_exception_new(
+                        Some(__tsr_union::NumberOrString::String(join_text!(
+                            js!("The entity reference name \""),
+                            {
+                                let byte_optional = n.with(|o| o.ref_node_name().clone());
+                                match byte_optional {
+                                    Some(byte_value) => byte_value,
+                                    None => js!("undefined").to_vec(),
+                                }
+                            },
+                            js!("\" is not a valid XML Name")
+                        ))),
+                        &Some(DOM_EXCEPTION_NAME.invalid_state_error.clone()),
+                    )));
+                }
+                {
+                    let arg0 = Some(Some(js!("&").to_vec()));
+                    let arg1 = n.with(|o| o.ref_node_name().clone()).map(Some);
+                    let arg2 = Some(Some(js!(";").to_vec()));
+                    buf.with_mut(|o| o.mut_items().extend([arg0, arg1, arg2]))
+                };
+                Ok(None)
+            } else {
+                {
+                    let arg0 = Some(Some(js!("??").to_vec()));
+                    let arg1 = n.with(|o| o.ref_node_name().clone()).map(Some);
+                    buf.with_mut(|o| o.mut_items().extend([arg0, arg1]))
+                };
+                Ok(None)
             }
         },
         &mut |_n: &Node, child_ctx: Option<Record4>| {
@@ -7703,10 +7666,9 @@ pub(super) fn filter_node_list_builtin1(
     {
         let mut index: f64 = 0.0;
         while index < length {
-            if __tsr_object::operand(
-                (__tsr_int_ops::number_text(index)).as_slice(),
-                |__tsr_key| list.with(|o| o.ref_tsr_index().has(__tsr_key, false)),
-            ) {
+            if __tsr_object::operand(__tsr_int_ops::number_text(index).as_slice(), |__tsr_key| {
+                list.with(|o| o.ref_tsr_index().has(__tsr_key, false))
+            }) {
                 let value: Option<Node> = __tsr_object::operand(index, |__tsr_key| {
                     list.with(|o| {
                         o.ref_tsr_index()
@@ -7714,7 +7676,7 @@ pub(super) fn filter_node_list_builtin1(
                     })
                 })
                 .flatten();
-                if (predicate(value.clone())) == Some(true) {
+                if predicate(value.clone()) == Some(true) {
                     found.push(value.clone());
                 }
             }
@@ -7729,10 +7691,9 @@ pub(super) fn index_of_node_list_builtin2(list: &NodeList, item: Option<Node>) -
     {
         let mut index: f64 = 0.0;
         while index < length {
-            if __tsr_object::operand(
-                (__tsr_int_ops::number_text(index)).as_slice(),
-                |__tsr_key| list.with(|o| o.ref_tsr_index().has(__tsr_key, false)),
-            ) && ::core::cmp::PartialEq::eq(
+            if __tsr_object::operand(__tsr_int_ops::number_text(index).as_slice(), |__tsr_key| {
+                list.with(|o| o.ref_tsr_index().has(__tsr_key, false))
+            }) && ::core::cmp::PartialEq::eq(
                 &__tsr_object::operand(index, |__tsr_key| {
                     list.with(|o| {
                         o.ref_tsr_index()

@@ -20,8 +20,20 @@ release workflow uses it as the GitHub release notes.
     compiler adds are plain too (`item_3`). Rust code that used such a `__tsr_m` name, which was never documented, has to change.
   - `rustfmt` sets the lines of what is written, under the project's own `rustfmt.toml`, where it is installed. `--no-format`
     leaves that out.
+  - Parentheses that change nothing are left out: `p.x >= r.x && p.x <= r.x + r.width`.
+  - An `if` that is all an `else` has is `else if`, `Math.max(a, b)` is a call of one `max([a, b])` instead of its whole
+    comparison each time, and numbers such as `0.5` and `1e-9` lose their type too where something else gives it.
+  - An array several variables share is made with `SharedArray1::of(vec![x, y])`, and `point[0]` of one reads the element in
+    one line.
+  - The keys of dictionaries and the code that writes JSON say their text, `js!("adj")`, instead of a list of numbers.
+  - An object that leaves out two or more optional properties ends in `..Default::default()`, where its `struct` can derive
+    `Default`, instead of naming each with `None`.
+  - A function the entry only exports again (`export * from './shapes.js'`) is that function, with its documentation, and not
+    another that calls it. One that has to differ keeps the names of the parameters.
   - Names that every Rust module knows lose their paths (`Vec<u16>`, `Option`, `Ok`), the runtime's common types are imported
     (`Error`, `Date`, `Map`), numbers are `3.0`, and lints the program's shapes would raise are allowed once for the file.
+- `JSON.stringify({ r, limit })` and other objects that become dynamic values can name constants, state and data of the module
+  in short form.
 - `fflate` from npm converts with `--compile-package fflate` where a program makes ZIP files from one flat dictionary
   (`zipSync(files, { level: 9 })`) or reads and writes zlib data, and gives the bytes it gives in Node.js.
 - A `Record<string, T>` can be given where a `Record<string, T | undefined>` is expected. The Rust is a `Dict<T>` for both;

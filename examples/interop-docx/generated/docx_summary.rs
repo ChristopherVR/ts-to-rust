@@ -201,7 +201,7 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
             })
         })?;
         lines.push(join_text!(
-            (__tsr_int_ops::number_text(parts.as_slice().len() as f64)).as_slice(),
+            __tsr_int_ops::number_text(parts.as_slice().len() as f64).as_slice(),
             js!(" parts")
         ));
         for name in parts.as_slice().iter() {
@@ -234,7 +234,7 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
             .expect("value is not undefined");
         lines.push(join_text!(
             js!("chart title: "),
-            texts(chart.clone(), &(DRAWING.to_vec()), &(js!("t").to_vec()))?
+            texts(chart.clone(), &DRAWING.to_vec(), &js!("t").to_vec())?
                 .as_slice()
                 .join([].as_slice())
         ));
@@ -285,8 +285,8 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
                         0.0,
                     )?
                     .expect("value is not undefined"),
-                    &(CHART.to_vec()),
-                    &(js!("v").to_vec()),
+                    &CHART.to_vec(),
+                    &js!("v").to_vec(),
                 )?
                 .as_slice()
                 .join([].as_slice());
@@ -309,15 +309,15 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
                 )?
                 .expect("value is not undefined");
                 let categories: Vec<Vec<u16>> =
-                    texts(cat.clone(), &(CHART.to_vec()), &(js!("v").to_vec()))?;
+                    texts(cat.clone(), &CHART.to_vec(), &js!("v").to_vec())?;
                 let values: Vec<f64> = {
                     let mut out_0: Vec<f64> = Vec::new();
-                    for item_0 in texts(val.clone(), &(CHART.to_vec()), &(js!("v").to_vec()))?
+                    for item_0 in texts(val.clone(), &CHART.to_vec(), &js!("v").to_vec())?
                         .as_slice()
                         .iter()
                     {
                         let text = item_0;
-                        let value_0: f64 = { __tsr_text_ops::to_number(text.as_slice()) };
+                        let value_0: f64 = __tsr_text_ops::to_number(text.as_slice());
                         out_0.push(value_0);
                     }
                     out_0
@@ -327,7 +327,7 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
                     for &item_1 in values.as_slice().iter() {
                         let value = item_1;
                         let sum: f64 = acc_1;
-                        let value_1: f64 = { sum + value };
+                        let value_1: f64 = sum + value;
                         acc_1 = value_1;
                     }
                     acc_1
@@ -343,7 +343,7 @@ fn __tsr_async_summarize(path: Vec<u16>) -> Promise<Vec<u16>> {
                             let k: f64 = index_3 as f64;
                             let value_3: Vec<u16> = {
                                 join_text!(c.as_slice(), js!("="), {
-                                    let byte_optional = (__tsr_array_ops::at(values.as_slice(), k))
+                                    let byte_optional = __tsr_array_ops::at(values.as_slice(), k)
                                         .map(__tsr_int_ops::number_text);
                                     match byte_optional {
                                         Some(byte_value) => byte_value,

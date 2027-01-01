@@ -112,7 +112,7 @@ fn make_crc_table() -> Vec<u32> {
 
 pub fn crc32(data: &[u8]) -> f64 {
     let mut crc: i64 = 4294967295_i64;
-    if !(data).is_empty() {
+    if !data.is_empty() {
         static __TSR_POWERS: __tsr_int_ops::BytePowers = ::std::sync::OnceLock::new();
         crc = i64::from(__tsr_int_ops::xor_table(
             crc as u32,
@@ -131,8 +131,8 @@ pub fn adler32(data: &[u8]) -> f64 {
     let mut b: f64 = 0.0;
     {
         let mut start: i64 = 0_i64;
-        while start < ((data).len() as i64) {
-            let end: i64 = i64::min(start + 5552_i64, (data).len() as i64);
+        while start < data.len() as i64 {
+            let end: i64 = i64::min(start + 5552_i64, data.len() as i64);
             (a, b) = __tsr_int_ops::prefix_sums(data, start, end, a, b);
             a %= f64::from(mod_);
             b %= f64::from(mod_);
@@ -146,8 +146,8 @@ const ALPHABET: &[u16] = js!("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 
 #[allow(clippy::unnecessary_unwrap)]
 #[allow(
-    clippy::collapsible_if,
-    clippy::collapsible_else_if,
+    clippy::manual_clamp,
+    clippy::branches_sharing_code,
     clippy::nonminimal_bool,
     clippy::overly_complex_bool_expr,
     clippy::absurd_extreme_comparisons,
@@ -158,22 +158,19 @@ pub fn base64(data: &[u8]) -> Vec<u16> {
     let mut out: Vec<u16> = vec![];
     let mut i: i64 = 0_i64;
     {
-        while (i + 2_i64) < ((data).len() as i64) {
+        while i + 2_i64 < data.len() as i64 {
             let n: i32 = ((i32::from(
-                (data)
-                    .get(usize::try_from(i).unwrap_or(usize::MAX))
+                data.get(usize::try_from(i).unwrap_or(usize::MAX))
                     .copied()
                     .expect("value is not undefined"),
             ) << 16)
                 | (i32::from(
-                    (data)
-                        .get(usize::try_from(i + 1_i64).unwrap_or(usize::MAX))
+                    data.get(usize::try_from(i + 1_i64).unwrap_or(usize::MAX))
                         .copied()
                         .expect("value is not undefined"),
                 ) << 8))
                 | i32::from(
-                    (data)
-                        .get(usize::try_from(i + 2_i64).unwrap_or(usize::MAX))
+                    data.get(usize::try_from(i + 2_i64).unwrap_or(usize::MAX))
                         .copied()
                         .expect("value is not undefined"),
                 );
@@ -204,10 +201,9 @@ pub fn base64(data: &[u8]) -> Vec<u16> {
             i += 3_i64;
         }
     }
-    if (i + 1_i64) == ((data).len() as i64) {
+    if i + 1_i64 == data.len() as i64 {
         let n: i32 = i32::from(
-            (data)
-                .get(usize::try_from(i).unwrap_or(usize::MAX))
+            data.get(usize::try_from(i).unwrap_or(usize::MAX))
                 .copied()
                 .expect("value is not undefined"),
         ) << 16;
@@ -224,47 +220,43 @@ pub fn base64(data: &[u8]) -> Vec<u16> {
                 .expect("value is not undefined"),
         );
         out.extend_from_slice(js!("=="));
-    } else {
-        if (i + 2_i64) == ((data).len() as i64) {
-            let n: i32 = (i32::from(
-                (data)
-                    .get(usize::try_from(i).unwrap_or(usize::MAX))
+    } else if i + 2_i64 == data.len() as i64 {
+        let n: i32 = (i32::from(
+            data.get(usize::try_from(i).unwrap_or(usize::MAX))
+                .copied()
+                .expect("value is not undefined"),
+        ) << 16)
+            | (i32::from(
+                data.get(usize::try_from(i + 1_i64).unwrap_or(usize::MAX))
                     .copied()
                     .expect("value is not undefined"),
-            ) << 16)
-                | (i32::from(
-                    (data)
-                        .get(usize::try_from(i + 1_i64).unwrap_or(usize::MAX))
-                        .copied()
-                        .expect("value is not undefined"),
-                ) << 8);
-            out.push(
-                ALPHABET
-                    .get((n >> 18) as usize)
-                    .copied()
-                    .expect("value is not undefined"),
-            );
-            out.push(
-                ALPHABET
-                    .get(((n >> 12) & 63_i32) as usize)
-                    .copied()
-                    .expect("value is not undefined"),
-            );
-            out.push(
-                ALPHABET
-                    .get(((n >> 6) & 63_i32) as usize)
-                    .copied()
-                    .expect("value is not undefined"),
-            );
-            out.push(61);
-        }
+            ) << 8);
+        out.push(
+            ALPHABET
+                .get((n >> 18) as usize)
+                .copied()
+                .expect("value is not undefined"),
+        );
+        out.push(
+            ALPHABET
+                .get(((n >> 12) & 63_i32) as usize)
+                .copied()
+                .expect("value is not undefined"),
+        );
+        out.push(
+            ALPHABET
+                .get(((n >> 6) & 63_i32) as usize)
+                .copied()
+                .expect("value is not undefined"),
+        );
+        out.push(61);
     }
     out
 }
 
 pub fn hex32(value: f64) -> Vec<u16> {
     __tsr_text_ops::pad(
-        (__tsr_text_ops::radix_text(value, 16.0)).as_slice(),
+        __tsr_text_ops::radix_text(value, 16.0).as_slice(),
         8.0,
         js!("0"),
         true,
