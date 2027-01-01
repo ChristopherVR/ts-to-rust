@@ -228,11 +228,83 @@ const TYPES: &[(&str, &str)] = &[
     ("self::__tsr_dict::Dict", "Dict"),
 ];
 
+/// The end of the initializer of the `let` whose pattern starts at `at`, if nothing says its type.
+fn untyped_let(source: &str, at: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let (mut index, mut depth, mut value) = (at, 0usize, false);
+    while index < bytes.len() {
+        if let Some(end) = skipped(source, index) {
+            index = end;
+            continue;
+        }
+        match bytes[index] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' if depth == 0 => return Some(index),
+            b')' | b']' | b'}' => depth -= 1,
+            b';' if depth == 0 => return value.then_some(index),
+            b'=' if depth == 0 => value = true,
+            b':' if depth == 0 && !value => {
+                if bytes.get(index + 1) != Some(&b':') {
+                    return None;
+                }
+                index += 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Whether a method is called on the array whose first element ends at `end`.
+fn array_receiver(source: &str, end: usize) -> bool {
+    let bytes = source.as_bytes();
+    let (mut index, mut depth) = (end, 0usize);
+    while index < bytes.len() {
+        if let Some(end) = skipped(source, index) {
+            index = end;
+            continue;
+        }
+        match bytes[index] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' if depth == 0 => {
+                return source[index + 1..]
+                    .trim_start_matches(')')
+                    .trim_start()
+                    .starts_with('.');
+            }
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Whether the number at `at..end` can lose its type: nothing takes its type from it alone.
+fn typed_elsewhere(source: &str, at: usize, end: usize) -> bool {
+    let before = source[..at].trim_end_matches(['-', ' ', '(']);
+    let exponent = source[..at]
+        .strip_suffix(['+', '-'])
+        .and_then(|rest| rest.strip_suffix(['e', 'E']))
+        .is_some_and(|rest| rest.ends_with(|last: char| last.is_ascii_digit()));
+    !exponent
+        // (`1.5_f64` is two tokens. What a method is called on keeps its type.)
+        && !source[..at].ends_with('.')
+        && !source[end..]
+            .trim_start_matches(|char: char| char == ')' || char.is_whitespace())
+            .starts_with('.')
+        && !before.ends_with("match")
+        && !(before.ends_with('[') && array_receiver(source, end))
+}
+
 /// `source` with the runtime's types imported by name, other paths without their `self::`, and
 /// whole numbers written `3.0` instead of `3_f64`. What the program calls its own things stays.
 pub(super) fn readable(source: &str) -> String {
     let names = defined(source);
     let mut used = Vec::new();
+    // Up to where numbers give a `let` its type.
+    let mut untyped = 0;
     let mut output = String::with_capacity(source.len());
     let mut copied = 0;
     walk(source, |at, end| {
@@ -283,15 +355,15 @@ pub(super) fn readable(source: &str) -> String {
             return end;
         }
         let token = &source[at..end];
+        if token == "let" {
+            untyped = untyped.max(untyped_let(source, end).unwrap_or(0));
+        }
         if let Some(digits) = token.strip_suffix("_f64")
             && !digits.is_empty()
             && digits.len() <= 15
             && digits.bytes().all(|byte| byte.is_ascii_digit())
-            // (`1.5_f64` is two tokens. What a method is called on keeps its type.)
-            && !source[..at].ends_with('.')
-            && !source[end..]
-                .trim_start_matches(|char: char| char == ')' || char.is_whitespace())
-                .starts_with('.')
+            && at >= untyped
+            && typed_elsewhere(source, at, end)
         {
             return replace(token.len(), &format!("{digits}.0"));
         }
@@ -334,7 +406,7 @@ pub(super) fn hoist_allows(source: &str) -> String {
     for lint in source.lines().filter_map(lints).flatten() {
         *counts.entry(lint).or_default() += 1;
     }
-    let shared: Vec<&str> = counts
+    let mut shared: Vec<&str> = counts
         .iter()
         .filter(|(lint, count)| {
             **count > 1 && !matches!(lint.as_str(), "clippy::all" | "clippy::pedantic")
@@ -355,6 +427,9 @@ pub(super) fn hoist_allows(source: &str) -> String {
             output.push_str(&format!("#[allow({})]\n", own.join(", ")));
         }
     }
+    // (The crate may allow some of these where it declares the module.)
+    shared.push("clippy::duplicated_attributes");
+    shared.sort_unstable();
     let list: String = shared.iter().map(|lint| format!("    {lint},\n")).collect();
     let at = after_header(&output);
     output.insert_str(at, &format!("\n// Shapes the TypeScript had, which Rust's tools would remark on.\n#![allow(\n{list})]\n"));
@@ -382,10 +457,29 @@ mod tests {
     }
 
     #[test]
+    fn numbers_keep_the_types_others_take_from_them() {
+        for kept in [
+            "let index = 0_f64; index.fract()",
+            "let (a, mut b) = (f::<u8>(1_f64), { 2_f64 });",
+            "set_timeout(1e+21_f64, -1e-7_f64)",
+            "[-1_f64, x].into_iter().fold(",
+            "match 1_f64 { x => x.fract() }",
+        ] {
+            assert_eq!(readable(kept), kept);
+        }
+        assert_eq!(
+            readable(
+                "let index: f64 = 0_f64; if let Some(a) = b { f(&[1_f64, 2_f64]) } vec![1_f64, 2_f64].len()"
+            ),
+            "let index: f64 = 0.0; if let Some(a) = b { f(&[1.0, 2.0]) } vec![1_f64, 2.0].len()"
+        );
+    }
+
+    #[test]
     fn shared_lints_are_allowed_once() {
         assert_eq!(
             hoist_allows("// head\n#[allow(a, b)]\nfn x() {}\n#[allow(a)]\nfn y() {}\n"),
-            "// head\n\n// Shapes the TypeScript had, which Rust's tools would remark on.\n#![allow(\n    a,\n)]\n#[allow(b)]\nfn x() {}\nfn y() {}\n"
+            "// head\n\n// Shapes the TypeScript had, which Rust's tools would remark on.\n#![allow(\n    a,\n    clippy::duplicated_attributes,\n)]\n#[allow(b)]\nfn x() {}\nfn y() {}\n"
         );
     }
 

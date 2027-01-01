@@ -194,6 +194,8 @@ pub(crate) struct Emitter<'m> {
     /// See `ir::Module::error_text`.
     error_text: Option<&'m str>,
     /// The program's comments before its statements.
+    /// The source file of each item, record and class not made of the entry.
+    files: HashMap<&'m str, &'m str>,
     comments: &'m crate::comments::Comments,
     /// `__tsr_error_of`, once something throws an instance of an error class.
     error_maker: RefCell<Option<String>>,
@@ -612,6 +614,14 @@ impl<'m> Emitter<'m> {
             inspect_functions: RefCell::default(),
             error_text: module.error_text.as_deref(),
             error_maker: RefCell::default(),
+            files: module
+                .files
+                .iter()
+                .flat_map(|file| {
+                    let path = file.path.as_str();
+                    file.names.iter().map(move |name| (name.as_str(), path))
+                })
+                .collect(),
             comments: &module.comments,
             shows_added: std::cell::Cell::default(),
             globals,
@@ -705,11 +715,18 @@ impl<'m> Emitter<'m> {
             .map(|host| host.ty.to_string())
             .collect();
         for record in &module.records {
+            let start = emitter.output.borrow().len();
             emitter.record(&record.name, &mut Vec::new())?;
+            emitter.in_file(&record.name, &mut emitter.output.borrow_mut(), start);
         }
         emitter.class_types()?;
         for item in &module.items {
+            let start = emitter.output.borrow().len();
             emitter.item(item)?;
+            let (Item::Constant { name, .. }
+            | Item::Function { name, .. }
+            | Item::Static { name, .. }) = item;
+            emitter.in_file(name, &mut emitter.output.borrow_mut(), start);
         }
         emitter.namespace_enum(module)?;
         emitter.host_objects(&module.hosts)?;
@@ -1557,6 +1574,20 @@ impl<'m> Emitter<'m> {
             containing.pop();
         }
         Ok(())
+    }
+
+    /// Notes that what `text` has from `start` on is made of the source file of `name`: it stands
+    /// between `//// path` and `////`, which src/layout.mjs reads (no comment of a program starts so).
+    fn in_file(&self, name: &str, text: &mut String, start: usize) {
+        if let Some(path) = self.files.get(name)
+            && !text[start..].trim().is_empty()
+        {
+            text.insert_str(start, &format!("\n//// {path}"));
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("////\n");
+        }
     }
 
     fn record(&mut self, name: &str, containing: &mut Vec<String>) -> Result<()> {

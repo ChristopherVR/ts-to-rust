@@ -318,6 +318,7 @@ impl<'m> Emitter<'m> {
         *self.environments.group.borrow_mut() = group;
         let mut text = String::new();
         for root in roots.iter().copied() {
+            let start = text.len();
             let object = format!("{root}TsrObject");
             writeln!(
                 text,
@@ -444,6 +445,7 @@ impl<'m> Emitter<'m> {
                 .expect("writing to a String");
             }
             text.push_str(&self.object_impl(root, &variants, &cycles));
+            self.in_file(root, &mut text, start);
         }
         self.output.borrow_mut().push_str(&text);
         Ok(())

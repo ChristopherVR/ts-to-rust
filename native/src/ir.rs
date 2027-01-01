@@ -1,6 +1,14 @@
 use serde::Deserialize;
 use std::fmt;
 
+/// A source file, and the items, records and classes made of it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SourceFile {
+    pub path: String,
+    pub names: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Module {
@@ -16,6 +24,9 @@ pub(crate) struct Module {
     #[serde(default)]
     pub classes: Vec<Class>,
     pub items: Vec<Item>,
+    /// The source files of what is not made of the entry (see `Emitter::in_file`).
+    #[serde(default)]
+    pub files: Vec<SourceFile>,
     /// The comments of its declarations.
     #[serde(default)]
     pub docs: Vec<crate::comments::Docs>,

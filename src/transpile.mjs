@@ -98,7 +98,7 @@ import { createGeneratorLowering, generatorParts, stepOf, yieldedOf } from './ge
 import { createDynamic, DYN, readsMissing } from './dynamic.mjs';
 import { createHoles } from './holes.mjs';
 import { createTupleArrays } from './tuple-arrays.mjs';
-import { attachComments, markSource, sameSource } from './comments.mjs';
+import { attachComments, attachFiles, markSource, sameSource } from './comments.mjs';
 import { rewriteTupleForms } from './tuple-forms.mjs';
 import { createKeyedUpdates } from './keyed-updates.mjs';
 import { createStepRanks, keySteps } from './key-order.mjs';
@@ -927,7 +927,7 @@ function analyzeProgram(input, project, options, types) {
   // What the last rewrite with gaps in all arrays, and in some, learned (src/gap-arrays.mjs).
   const allGaps = { flags: new Map(), problems: new Set() }, someGaps = { flags: new Map(), problems: new Set() };
   const lower = (source, program, testedWrites, hold, opaqueNever) => {
-    const result = analyzeSource(source, program, project, { testedWrites, hold, opaqueNever, learned,
+    const result = analyzeSource(source, program, project, { sourceFiles: options.sourceFiles, testedWrites, hold, opaqueNever, learned,
       claimed: () => { claims = true; }, stopping: () => { stops = true; }, narrowing: () => { narrowed = true; }, unproven: () => { unproven = true; }, allowPackages, compilePackages, interopPackages,
       units: units && unitContext(program, units), environment, browser: target === 'browser', classNames });
     // (A program written another way to be lowered is checked whole once it is.)
@@ -1592,7 +1592,7 @@ function rememberTypes(checker, stale) {
   return remembering;
 }
 
-function analyzeSharing(source, program, project, { needed = [], opaqueNever = false, allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, unionRequest = { members: new Set(), joined: [], wanted: new Set(), pairs: [] }, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set(), checkedAssertions = new Set(), literalDicts = false, bufferUnions = new Set() } = {},
+function analyzeSharing(source, program, project, { needed = [], sourceFiles = false, opaqueNever = false, allowPackages = [], compilePackages = [], units, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = new Map(), erased = new Map(), distinct = new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {}, stopping = () => {}, narrowing = () => {}, unproven = () => {}, state: loadState, identityRequest, unionRequest = { members: new Set(), joined: [], wanted: new Set(), pairs: [] }, heldTypes = new Set(), erasedTypes = new Set(), ownedFunctions = new Set(), checkedAssertions = new Set(), literalDicts = false, bufferUnions = new Set() } = {},
   sharedKinds, reasonBindings, dataReasons, indexedViews, instanceReasons, primitiveReasons, viewKinds = new Set()) {
   // Symbols of locals proven (or not) to hold handles no other value reaches (`confinedHandle`).
   const confinedHandles = new Map();
@@ -38027,6 +38027,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     throw new Error(`${source.fileName}: a collection the program shares cannot cross into a package kept as JavaScript`);
   }
   optimizeNumericLoops(ir);
+  if (sourceFiles) attachFiles(ir, source);
   attachComments(ir, source);
   if (!sharedRecords.size) return ir;
   // Values of shared records are objects of their synthetic classes.

@@ -757,7 +757,7 @@ function rewriteClassDeclarations(file, source, instanceFields) {
     const builtin = parent && !bound.has(parent) ? parent : void 0;
     const own = /* @__PURE__ */ new Set();
     statics.set(name, own);
-    const fields = [];
+    const fields2 = [];
     const accessors = /* @__PURE__ */ new Map();
     let constructor;
     for (const member of node.members) {
@@ -776,7 +776,7 @@ function rewriteClassDeclarations(file, source, instanceFields) {
       if (key === "__proto__" || key === "constructor" || key === "prototype") failAt(member, `a class member named ${key} is unsupported`);
       if (isStatic6) own.add(key);
       if (typescript_default.isPropertyDeclaration(member) && !isStatic6) {
-        fields.push(member);
+        fields2.push(member);
         const { line } = source.getLineAndCharacterOfPosition(member.getStart(source));
         instanceFields.push({ name: key, at: `${file}:${line + 1}` });
       }
@@ -786,17 +786,17 @@ function rewriteClassDeclarations(file, source, instanceFields) {
         accessors.get(id).push(member);
       }
     }
-    for (const field of fields) {
+    for (const field of fields2) {
       if (accessors.has(field.name.text)) failAt(field, "a field with the name of an accessor is unsupported");
     }
     const property2 = (key) => /^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(key) ? "." + key : `[${JSON.stringify(key)}]`;
-    const fieldText = fields.map((field) => `this${property2(field.name.text)} = ${field.initializer ? field.initializer.getText(source) : "undefined"};`).join("");
+    const fieldText = fields2.map((field) => `this${property2(field.name.text)} = ${field.initializer ? field.initializer.getText(source) : "undefined"};`).join("");
     const parameterNames = [];
     (function visit(child) {
       if (child !== constructor && (typescript_default.isParameter(child) || typescript_default.isVariableDeclaration(child) || typescript_default.isBindingElement(child) || typescript_default.isFunctionLike(child) || typescript_default.isClassLike(child)) && child.name && typescript_default.isIdentifier(child.name)) parameterNames.push(child.name.text);
       typescript_default.forEachChild(child, visit);
     })(constructor ?? typescript_default.factory.createEmptyStatement());
-    for (const field of fields) {
+    for (const field of fields2) {
       if (field.initializer && parameterNames.some((item) => new RegExp(`(?<![\\w$.])${item.replace(/\$/gu, "\\$")}(?![\\w$])`, "u").test(field.initializer.getText(source)))) {
         failAt(field, "a field initializer that uses a name the constructor declares is unsupported");
       }
@@ -4974,7 +4974,7 @@ function buildModel(program, pkg, { errors } = {}) {
   const bases = new Set([...classes.values()].map((info) => info.base));
   function installedMethods(info) {
     if (info.base || info.extendsError || bases.has(info)) return;
-    const fields = /* @__PURE__ */ new Set();
+    const fields2 = /* @__PURE__ */ new Set();
     const candidates2 = [];
     for (const statement of info.decl.body.statements) {
       if (statement === info.factoryGuard) continue;
@@ -4984,8 +4984,8 @@ function buildModel(program, pkg, { errors } = {}) {
         continue;
       }
       const key = assignment2.left.name.text;
-      if (fields.has(key) || info.members.has(key) || key === "__proto__" || key === "constructor") return;
-      fields.add(key);
+      if (fields2.has(key) || info.members.has(key) || key === "__proto__" || key === "constructor") return;
+      fields2.add(key);
       const fn = strip2(assignment2.right);
       if (!typescript_default.isFunctionExpression(fn) || fn.name || fn.asteriskToken || fn.modifiers?.length) {
         if (contains(fn, (node) => node.kind === K7.ThisKeyword)) return;
@@ -7334,10 +7334,10 @@ var evaluationSyntax = (fileName, main) => (context) => {
     }
     if (!typescript_default.isClassDeclaration(node) && !typescript_default.isClassExpression(node)) return node;
     let members2 = node.members;
-    const fields = members2.filter((member) => typescript_default.isPropertyDeclaration(member) && typescript_default.isPrivateIdentifier(member.name) && isStatic6(member));
-    if (fields.length) {
+    const fields2 = members2.filter((member) => typescript_default.isPropertyDeclaration(member) && typescript_default.isPrivateIdentifier(member.name) && isStatic6(member));
+    if (fields2.length) {
       const name = f.createIdentifier("__tsr_field");
-      const cases = fields.map((field) => f.createCaseClause(
+      const cases = fields2.map((field) => f.createCaseClause(
         f.createStringLiteral(field.name.text),
         [f.createReturnStatement(f.createPropertyAccessExpression(f.createThis(), f.createPrivateIdentifier(field.name.text)))]
       ));
@@ -7828,7 +7828,7 @@ function lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNo
             if (!target.initializer || params.length !== 1 || !typescript_default.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken || init.modifiers?.length || init.asteriskToken || !accessor && !param.type || typescript_default.isArrowFunction(init) && usesThis2(init)) {
               fail3(at, "a local field initializer needs one parameter and an ordinary function to use this");
             }
-            const fields = /* @__PURE__ */ new Map();
+            const fields2 = /* @__PURE__ */ new Map();
             const body = render(init.body, (child) => {
               if (child.kind === K12.ThisKeyword || typescript_default.isFunctionLike(child) && usesThis2(child)) {
                 fail3(child, "a local initializer can read only earlier data fields through this");
@@ -7838,12 +7838,12 @@ function lowerLocalDecorators({ checker, files, edits, runtimeNodes, decoratorNo
               if (!field || typescript_default.isAssignmentTarget(child) || written(child)) {
                 fail3(child, "a local initializer can read only earlier data fields through this");
               }
-              if (!fields.has(field)) fields.set(field, fresh2("__tsr_prior"));
-              return fields.get(field);
+              if (!fields2.has(field)) fields2.set(field, fresh2("__tsr_prior"));
+              return fields2.get(field);
             }, true);
             const signature2 = [`${param.name.text}: ${type || param.type.getText()}`];
             let suffix = "";
-            for (const [field, name2] of fields) {
+            for (const [field, name2] of fields2) {
               signature2.push(`${name2}: ${checker.typeToString(checker.getTypeAtLocation(field.name))}`);
               suffix += ", this." + field.name.text;
             }
@@ -9630,7 +9630,7 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh: fresh2, 
 }
 `;
       if (item.needsEnv) {
-        const fields = item.fields.map((field) => `${field.field}: ${field.item ? field.item.envClass : field.type};`).join(" ");
+        const fields2 = item.fields.map((field) => `${field.field}: ${field.item ? field.item.envClass : field.type};`).join(" ");
         const parameters = item.fields.map((field) => `${field.field}: ${field.item ? field.item.envClass : field.type}`).join(", ");
         const assigned7 = item.fields.map((field) => `this.${field.field} = ${field.field};`).join(" ");
         const methods = [];
@@ -9657,7 +9657,7 @@ function lowerLocalClasses({ checker, files, fail: fail3, edits, fresh: fresh2, 
             const next = old + delta; this.${key} = next; return post ? old : next;
           }`);
         }
-        text2 = `class ${item.envClass} { ${fields} constructor(${parameters}) { ${assigned7} } ${inherited.join("\n")} ${methods.join("\n")} }
+        text2 = `class ${item.envClass} { ${fields2} constructor(${parameters}) { ${assigned7} } ${inherited.join("\n")} ${methods.join("\n")} }
 ` + text2;
       }
       edits.get(file).push({ start: at, end: at, text: text2, order: 0 });
@@ -11973,10 +11973,10 @@ function emitPackage(model, types, rootNames, { errors, memberNames, readNames, 
         continue;
       }
       if (wrapper.error) {
-        const fields = types.errorFields(wrapper, classRef);
-        if (fields.error) jsFail(wrapper.module.source, `cannot infer the type of an error's properties: ${fields.error}`);
+        const fields2 = types.errorFields(wrapper, classRef);
+        if (fields2.error) jsFail(wrapper.module.source, `cannot infer the type of an error's properties: ${fields2.error}`);
         declare(file, wrapper, `export class ${wrapper.name} extends ${wrapper.base} {
-${fields.map((field) => `  ${field.key}: ${field.type} = undefined;
+${fields2.map((field) => `  ${field.key}: ${field.type} = undefined;
 `).join("")}}
 `);
         continue;
@@ -12269,9 +12269,9 @@ ${text2}}
     const fn = parameter.parent;
     const index = fn.parameters.indexOf(parameter);
     if (!typescript_default.isFunctionDeclaration(fn) || !types.specializable(fn) || types.usedAsValue(fn) || !typescript_default.isIdentifier(parameter.name) || s === "" && types.exported(fn)) return void 0;
-    const fields = types.functionRecord(parameter, classRef, s);
-    if (!fields) return void 0;
-    const keys2 = new Set(fields.map((field) => field.key));
+    const fields2 = types.functionRecord(parameter, classRef, s);
+    if (!fields2) return void 0;
+    const keys2 = new Set(fields2.map((field) => field.key));
     const symbol = checker.getSymbolAtLocation(parameter.name);
     let ok = true;
     (function visit(node) {
@@ -12296,7 +12296,7 @@ ${text2}}
       if (typescript_default.isIdentifier(node)) taken.add(node.text);
       typescript_default.forEachChild(node, visit);
     })(fn);
-    const split2 = fields.map((field) => {
+    const split2 = fields2.map((field) => {
       let name = `${parameter.name.text}_${field.key}`;
       while (taken.has(name)) name += "_";
       taken.add(name);
@@ -13793,10 +13793,10 @@ ${checks}  list[index] = ${convert2 ? "Number(value)" : "value"};
       const parts3 = typescript_default.isNewExpression(node) && types.blobParts(node, env.s, classRef);
       if (parts3) {
         const [list, options] = node.arguments;
-        const fields = options ? strip2(options).properties : [];
-        if (fields && fields.every((p) => (typescript_default.isPropertyAssignment(p) || typescript_default.isShorthandPropertyAssignment(p)) && typescript_default.isIdentifier(p.name) && ["type", "endings"].includes(p.name.text))) {
-          const helper = blobHelper(node, parts3, fields.map((p) => p.name.text), typed2);
-          const inputs = [...strip2(list).elements, ...fields.map((p) => p.initializer ?? p.name)];
+        const fields2 = options ? strip2(options).properties : [];
+        if (fields2 && fields2.every((p) => (typescript_default.isPropertyAssignment(p) || typescript_default.isShorthandPropertyAssignment(p)) && typescript_default.isIdentifier(p.name) && ["type", "endings"].includes(p.name.text))) {
+          const helper = blobHelper(node, parts3, fields2.map((p) => p.name.text), typed2);
+          const inputs = [...strip2(list).elements, ...fields2.map((p) => p.initializer ?? p.name)];
           let pos = node.getStart(source);
           for (const [i, input] of inputs.entries()) {
             edits.push({ pos, end: input.getStart(source), text: i ? ", " : helper + "(", after: i > 0 });
@@ -14695,9 +14695,9 @@ ${indent}` });
         const dst = localName(checker.getSymbolAtLocation(scalarCopy.target)) ?? scalarCopy.target.text;
         const src = "__tsr_src";
         const parts4 = [`const ${src} = ${srcExpr}!;`];
-        for (const { cls, fields } of scalarCopy.entries) {
+        for (const { cls, fields: fields2 } of scalarCopy.entries) {
           if (cls !== scalarCopy.base && !reachable.has(declarationOf2.get(cls.symbol))) continue;
-          const liveFields = fields.filter(({ key }) => !cls.members.has(key) || liveMember(key));
+          const liveFields = fields2.filter(({ key }) => !cls.members.has(key) || liveMember(key));
           if (!liveFields.length) continue;
           const assigns2 = liveFields.map(({ key, nullable }) => nullable ? `if (${src}.${key} !== null && ${src}.${key} !== ${dst}.${key}) ${dst}.${key} = ${src}.${key};` : `if (${src}.${key} !== ${dst}.${key}) ${dst}.${key} = ${src}.${key};`).join(" ");
           if (cls === scalarCopy.base) parts4.push(assigns2);
@@ -15599,7 +15599,7 @@ ${item.text}
 }
 function collect(files, checker, fail3, vars, program) {
   const edits = /* @__PURE__ */ new Map();
-  const places = [];
+  const places2 = [];
   for (const file of files) {
     const list = [];
     let count = 0;
@@ -15621,7 +15621,7 @@ function collect(files, checker, fail3, vars, program) {
       isLibrary: (source) => program.isSourceFileDefaultLibrary(source)
     };
     if (vars) {
-      hoistVars(context, vars, places);
+      hoistVars(context, vars, places2);
       moduleVars(context);
     }
     if (!list.length) (function visit(node) {
@@ -15633,7 +15633,7 @@ function collect(files, checker, fail3, vars, program) {
   }
   const varAt = (diagnostic) => {
     if (!diagnostic.file || diagnostic.start === void 0) return void 0;
-    const item = places.find((place) => resolve6(place.file.fileName) === resolve6(diagnostic.file.fileName));
+    const item = places2.find((place) => resolve6(place.file.fileName) === resolve6(diagnostic.file.fileName));
     if (!item) return void 0;
     const map = applyEdits(item.file.text, edits.get(item.file) ?? []).map;
     const token = typescript_default.getTokenAtPosition(item.file, mapPosition({ map }, diagnostic.start));
@@ -15923,7 +15923,7 @@ function claim(context, node) {
 function destructuringEffects(context, node) {
   const pattern = strip3(node.left);
   const roots = /* @__PURE__ */ new Set();
-  let fields = false;
+  let fields2 = false;
   let runsCode = !inert2(node.right, /* @__PURE__ */ new Set()) || !patternExpressions(pattern).every((item) => inert2(item, /* @__PURE__ */ new Set()));
   (function walk3(pattern2, type) {
     if (typescript_default.isArrayLiteralExpression(pattern2) && type && !(context.checker.isArrayType(type) || context.checker.isTupleType(type))) runsCode = true;
@@ -15934,7 +15934,7 @@ function destructuringEffects(context, node) {
         continue;
       }
       let root2 = strip3(part.target);
-      if (!typescript_default.isIdentifier(root2)) fields = true;
+      if (!typescript_default.isIdentifier(root2)) fields2 = true;
       if (!pureReference(root2)) runsCode = true;
       while (typescript_default.isPropertyAccessExpression(root2) || typescript_default.isElementAccessExpression(root2) || typescript_default.isNonNullExpression(root2) || typescript_default.isParenthesizedExpression(root2)) root2 = root2.expression;
       if (typescript_default.isIdentifier(root2)) roots.add(root2.text);
@@ -15943,7 +15943,7 @@ function destructuringEffects(context, node) {
     }
   })(pattern, context.checker.getNonNullableType(context.checker.getTypeAtLocation(node.right)));
   if (patternParts(pattern).some((part) => part.target && isPattern(part.target))) runsCode ||= !typescript_default.isArrayLiteralExpression(strip3(node.right));
-  return { roots, fields, runsCode };
+  return { roots, fields: fields2, runsCode };
 }
 function hoistPlace(context, use, effects) {
   let node = use;
@@ -16596,7 +16596,7 @@ function symbolUpdate(context, node) {
   hoist(context, place, use, before, value);
   return true;
 }
-function hoistVars(context, { unassigned, hoisted }, places) {
+function hoistVars(context, { unassigned, hoisted }, places2) {
   const { file, checker, text: text2, list } = context;
   const symbols = /* @__PURE__ */ new Set();
   const functions = [];
@@ -16689,7 +16689,7 @@ function hoistVars(context, { unassigned, hoisted }, places) {
       list.push({ start: at, end: at, text: ` ${hoistedHere.join(" ")}`, order: -1 });
     }
   }
-  places.push({ file, symbols });
+  places2.push({ file, symbols });
 }
 function moduleVars(context) {
   const { file, checker, fail: fail3, list } = context;
@@ -17237,8 +17237,8 @@ function createSlots({ checker, files, libraryOnly: libraryOnly2, collectionType
         const left = typescript_default.isObjectLiteralExpression(node.left) || typescript_default.isArrayLiteralExpression(node.left) ? void 0 : typeAt2(node.left);
         const target = left && ASSIGNMENT.has(node.operatorToken.kind) ? declaredType2(node.left) ?? left : left;
         if (isCollection2(target)) {
-          const places = isCollection2(left) ? sources(node.left) : sources2(node.left) ?? [];
-          for (const slot of places) flow(slot, node.right, target);
+          const places2 = isCollection2(left) ? sources(node.left) : sources2(node.left) ?? [];
+          for (const slot of places2) flow(slot, node.right, target);
         } else if (left && EQUALITY.has(node.operatorToken.kind) && isCollection2(typeAt2(node.right))) {
           for (const slot of sources(node.right)) flow(slot, node.left, typeAt2(node.right));
         }
@@ -17374,9 +17374,9 @@ function builtinFieldValues(className, value) {
   const map = /^__TsrMap_\d+$/u.test(className) && tag === "[object Map]";
   if (!map && !(/^__TsrSet_\d+$/u.test(className) && tag === "[object Set]")) return void 0;
   const keys = [...value.keys()];
-  const fields = { "#live": keys.map(() => true), "#index": new Map(keys.map((key, at) => [key, at])), "#active": 0 };
-  if (map) return { ...fields, "#keys": keys, "#data": new Map(value) };
-  return { ...fields, "#values": keys };
+  const fields2 = { "#live": keys.map(() => true), "#index": new Map(keys.map((key, at) => [key, at])), "#active": 0 };
+  if (map) return { ...fields2, "#keys": keys, "#data": new Map(value) };
+  return { ...fields2, "#values": keys };
 }
 function hasBuiltinSubclasses(text2) {
   return /\bextends\s+(?:Weak)?(?:Map|Set)\b/u.test(text2);
@@ -22193,8 +22193,8 @@ function literalProperties(info) {
   }
   return properties2;
 }
-function literalFields(info, fields) {
-  const byKey = new Map(fields.map((field) => [field.key, field]));
+function literalFields(info, fields2) {
+  const byKey = new Map(fields2.map((field) => [field.key, field]));
   return literalProperties(info).map(({ key, kind, member }) => {
     if (kind === "field") return byKey.get(key);
     if (kind === "get" || kind === "accessor") {
@@ -22369,7 +22369,7 @@ function moduleTypeText(checker, type, node, flags = TYPE_FLAGS) {
       return args.includes(void 0) || !item.symbol ? void 0 : `${item.symbol.name}<${args.join(", ")}>`;
     }
     if (!(item.flags & typescript_default.TypeFlags.Object) || item.getCallSignatures().length || item.getConstructSignatures().length || checker.getIndexInfosOfType(item).length) return void 0;
-    const fields = [];
+    const fields2 = [];
     for (const property2 of item.getProperties()) {
       if (!/^[A-Za-z_$][\w$]*$/u.test(property2.name)) return void 0;
       const declaration = property2.valueDeclaration;
@@ -22377,9 +22377,9 @@ function moduleTypeText(checker, type, node, flags = TYPE_FLAGS) {
       const optional = property2.flags & typescript_default.SymbolFlags.Optional;
       const text2 = write2(checker.getTypeOfSymbolAtLocation(property2, node));
       if (text2 === void 0) return void 0;
-      fields.push(`${readonly}${property2.name}${optional ? "?" : ""}: ${text2};`);
+      fields2.push(`${readonly}${property2.name}${optional ? "?" : ""}: ${text2};`);
     }
-    return `{ ${fields.join(" ")} }`;
+    return `{ ${fields2.join(" ")} }`;
   };
   return write2(type);
 }
@@ -22510,8 +22510,8 @@ function lowerNodeUtil({ program, checker, files, fail: fail3, edits }) {
           names2.push(member.name.text);
         }
       }
-      const fields = ownFields(type);
-      return [...new Set(names2)].map((name) => fields.find((property2) => property2.name === name)).filter(Boolean);
+      const fields2 = ownFields(type);
+      return [...new Set(names2)].map((name) => fields2.find((property2) => property2.name === name)).filter(Boolean);
     };
     const children2 = ({ kind, tx, ty }) => {
       const fieldType = (property2) => checker.getTypeOfSymbolAtLocation(property2, call);
@@ -23698,7 +23698,7 @@ ${lines.map((line) => "  " + line).join("\n")}
     function finishMemo() {
       const suffix = memo.suffix;
       const kinds = [...memo.kinds.values()];
-      const fields = [
+      const fields2 = [
         "mode: number;",
         "cycle: boolean;",
         "started: boolean;",
@@ -23722,19 +23722,19 @@ ${lines.map((line) => "  " + line).join("\n")}
       ];
       for (const { index, typeText } of kinds) {
         for (const slot of ["a", "b", "c", "d"]) {
-          fields.push(`${slot}${index}: ${typeText} | undefined;`);
+          fields2.push(`${slot}${index}: ${typeText} | undefined;`);
           values.push(`${slot}${index}: undefined,`);
         }
-        fields.push(`s${index}: Map<number, ${typeText}>;`, `n${index}: number;`);
+        fields2.push(`s${index}: Map<number, ${typeText}>;`, `n${index}: number;`);
         values.push(`s${index}: new Map<number, ${typeText}>(),`, `n${index}: 0,`);
       }
       memo.stacks.forEach(({ tx, ty }, index) => {
-        fields.push(`px${index}: Map<number, ${tx}>;`, `py${index}: Map<number, ${ty}>;`, `pn${index}: number;`);
+        fields2.push(`px${index}: Map<number, ${tx}>;`, `py${index}: Map<number, ${ty}>;`, `pn${index}: number;`);
         values.push(`px${index}: new Map<number, ${tx}>(),`, `py${index}: new Map<number, ${ty}>(),`, `pn${index}: 0,`);
       });
       const out = [
         `type __TsrDeepMemo${suffix} = {`,
-        ...fields.map((line) => "  " + line),
+        ...fields2.map((line) => "  " + line),
         "};",
         `function __tsr_deep_memo${suffix}(mode: number): __TsrDeepMemo${suffix} {`,
         "  return {",
@@ -25112,7 +25112,7 @@ function lowerNodeEvents({ program, checker, files, fail: fail3, context }) {
   function classText2(family) {
     const events = [...family.events.values()];
     const label = family.key === PLAIN3 ? "EventEmitter" : family.key.name.text;
-    const fields = events.map((event) => `  __tsrList${event.index}: __TsrSlot<${fnType(event)}>[] = [];
+    const fields2 = events.map((event) => `  __tsrList${event.index}: __TsrSlot<${fnType(event)}>[] = [];
   __tsrWarned${event.index} = false;`).join("\n");
     const methods = events.map((event) => {
       const list = `this.__tsrList${event.index}`;
@@ -25173,7 +25173,7 @@ function lowerNodeEvents({ program, checker, files, fail: fail3, context }) {
   __tsrNext = 0;
   __tsrMax = 10;
   __tsrLabel = ${JSON.stringify(label)};
-${fields}
+${fields2}
   eventNames(): string[] {
     return this.__tsrNames.slice();
   }
@@ -26798,7 +26798,7 @@ function lowerConstructorValues({ program, checker, files, entry, fail: fail3, e
   const isMemberPath = (node) => (typescript_default.isPropertyAccessExpression(node.parent) || typescript_default.isElementAccessExpression(node.parent)) && node.parent.expression === node && (Boolean(keyedRegistryNews.get(newOf(node.parent))) || Boolean(propertyRead(node.parent)) && (!typescript_default.isObjectLiteralExpression(typescript_default.skipParentheses(propertyRead(node.parent).initializer ?? node)) || isMemberPath(node.parent)));
   const registryClasses = /* @__PURE__ */ new Map();
   const registryFields = (literal) => {
-    const fields = literal.properties.map((property2) => {
+    const fields2 = literal.properties.map((property2) => {
       if (!typescript_default.isShorthandPropertyAssignment(property2) && !typescript_default.isPropertyAssignment(property2) || !typescript_default.isIdentifier(property2.name) || property2.name.text === "constructor") return void 0;
       const value = typescript_default.isPropertyAssignment(property2) ? typescript_default.skipParentheses(property2.initializer) : property2.name;
       const inner3 = typescript_default.isObjectLiteralExpression(value) && value.properties.length ? registryFields(value) : void 0;
@@ -26809,16 +26809,16 @@ function lowerConstructorValues({ program, checker, files, entry, fail: fail3, e
       const text2 = checker.typeToString(type, void 0, typescript_default.TypeFormatFlags.NoTruncation);
       return /^(?:string|number|boolean)$/u.test(text2) ? { property: property2, value, type: text2 } : void 0;
     });
-    return fields.every(Boolean) ? fields : void 0;
+    return fields2.every(Boolean) ? fields2 : void 0;
   };
   for (const literal of registries) {
     if (![...assigned7].some((property2) => outerLiteral(property2) === literal) || !privateHolder(literal)) continue;
-    const fields = registryFields(literal);
-    if (fields) {
+    const fields2 = registryFields(literal);
+    if (fields2) {
       (function add(node, list) {
         registryClasses.set(node, { name: fresh2("__tsr_Registry"), fields: list });
         for (const field of list) if (field.inner) add(field.value, field.inner);
-      })(literal, fields);
+      })(literal, fields2);
     }
   }
   const generics = /* @__PURE__ */ new Map();
@@ -27128,8 +27128,8 @@ return ${object.name};`;
       return typescript_default.isShorthandPropertyAssignment(node.parent) ? `${node.getText(file)}: ${name}` : name;
     }
     if (registryClasses.has(node)) {
-      const { name, fields } = registryClasses.get(node);
-      return `new ${name}(${fields.map(({ property: property2, value }) => {
+      const { name, fields: fields2 } = registryClasses.get(node);
+      return `new ${name}(${fields2.map(({ property: property2, value }) => {
         const text2 = rewrite2(file, value) ?? value.getText(file);
         return typescript_default.isShorthandPropertyAssignment(property2) && text2.startsWith(`${value.text}: `) ? text2.slice(value.text.length + 2) : text2;
       }).join(", ")})`;
@@ -27375,7 +27375,7 @@ return ${object.name};`;
     );
     if (typescript_default.isClassExpression(family.info.node) && !family.info.local) expressionAliases.add(family.info);
   }
-  for (const [literal, { name, fields }] of registryClasses) {
+  for (const [literal, { name, fields: fields2 }] of registryClasses) {
     const file = literal.getSourceFile();
     const typeOf = (field) => {
       if (field.inner) return registryClasses.get(field.value).name;
@@ -27386,7 +27386,7 @@ return ${object.name};`;
     };
     put(
       file,
-      `class ${name} { constructor(${fields.map((field) => `public ${field.property.name.getText(file)}: ${typeOf(field)}`).join(", ")}) {} }`,
+      `class ${name} { constructor(${fields2.map((field) => `public ${field.property.name.getText(file)}: ${typeOf(field)}`).join(", ")}) {} }`,
       void 0,
       0,
       literal
@@ -27787,7 +27787,7 @@ function receiverSource(spread, checker, fail3) {
   if (!accessors && literal === name) return;
   if ((maker || made2) && accessors) fail3(spread, "spreading accessors from a call result is unsupported");
   const methods = [];
-  const fields = /* @__PURE__ */ new Map();
+  const fields2 = /* @__PURE__ */ new Map();
   const source = checker.getTypeAtLocation(literal);
   for (const prop of literal.properties) {
     const key = receiverKey(prop, checker);
@@ -27803,8 +27803,8 @@ function receiverSource(spread, checker, fail3) {
     const type = member ? checker.getTypeOfSymbolAtLocation(member, prop) : typescript_default.isGetAccessorDeclaration(prop) ? checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(prop)) : typescript_default.isSetAccessorDeclaration(prop) ? checker.getTypeAtLocation(prop.parameters[0]) : void 0;
     if (!type) return;
     if (!typescript_default.isGetAccessorDeclaration(prop) && !typescript_default.isSetAccessorDeclaration(prop) && (key === "then" || type.getCallSignatures().length)) return;
-    if (!typescript_default.isSetAccessorDeclaration(prop) || !fields.has(key)) {
-      fields.set(key, { type, setterOnly: typescript_default.isSetAccessorDeclaration(prop) });
+    if (!typescript_default.isSetAccessorDeclaration(prop) || !fields2.has(key)) {
+      fields2.set(key, { type, setterOnly: typescript_default.isSetAccessorDeclaration(prop) });
     }
   }
   const shadowed = methods.length && literal !== name && shadowedName(methods, spread, checker);
@@ -27814,7 +27814,7 @@ function receiverSource(spread, checker, fail3) {
   }
   if (shadowed) fail3(spread, `a spread method uses ${shadowed.text}, which a nearer declaration shadows at the spread`);
   if (!methods.length && !accessors) return;
-  return { literal, methods, name, fields, maker };
+  return { literal, methods, name, fields: fields2, maker };
 }
 function returnedLiteral(call, checker) {
   if (!typescript_default.isIdentifier(call.expression) || call.questionDotToken || call.typeArguments) return;
@@ -27903,7 +27903,7 @@ function receiverLiteral(node, checker, fresh2, sources, asSource, fail3) {
   }
   const concise = typescript_default.isBlock(statement.parent) || typescript_default.isSourceFile(statement.parent) ? void 0 : statement;
   let outer4, outerType;
-  const fields = /* @__PURE__ */ new Map();
+  const fields2 = /* @__PURE__ */ new Map();
   const spreadTypes = /* @__PURE__ */ new Map();
   const snapshots = [];
   const params = [];
@@ -27947,7 +27947,7 @@ function receiverLiteral(node, checker, fresh2, sources, asSource, fail3) {
           const read4 = `${receiver}.${key2}`;
           const value2 = field2.setterOnly ? "undefined" : inline2 || named2.maker ? read4 : argument(read4, render(checker.getBaseTypeOfLiteralType(field2.type)));
           spreadTypes.set(key2, field2.setterOnly ? "undefined" : render(field2.type));
-          if (key2 !== "then" || !then) fields.set(key2, value2);
+          if (key2 !== "then" || !then) fields2.set(key2, value2);
         }
         continue;
       }
@@ -27961,7 +27961,7 @@ function receiverLiteral(node, checker, fresh2, sources, asSource, fail3) {
       const input = argument(`new ${snapshot}(${prop.expression.getText()})`, snapshot);
       for (const m of members2) {
         if (m.name === "then") continue;
-        const previous = fields.get(m.name);
+        const previous = fields2.get(m.name);
         const read4 = `${input}.${m.name}`;
         if (previous && m.flags & typescript_default.SymbolFlags.Optional) {
           const bit = fresh2("hasField");
@@ -27969,8 +27969,8 @@ function receiverLiteral(node, checker, fresh2, sources, asSource, fail3) {
           copy.push(`this.${bit} = Object.prototype.hasOwnProperty.call(source, ${JSON.stringify(m.name)});`);
           const target = type.getProperty(m.name);
           const optional = target && checker.getTypeOfSymbolAtLocation(target, node).isUnion() && checker.getTypeOfSymbolAtLocation(target, node).types.some((t) => t.flags & typescript_default.TypeFlags.Undefined);
-          fields.set(m.name, `(${input}.${bit} ? ${read4}${optional ? "" : "!"} : ${previous})`);
-        } else fields.set(m.name, read4);
+          fields2.set(m.name, `(${input}.${bit} ? ${read4}${optional ? "" : "!"} : ${previous})`);
+        } else fields2.set(m.name, read4);
       }
       snapshots.push(`class ${snapshot} { ${declarations4.join(" ")} constructor(source: ${render(source)}) { ${copy.join(" ")} } }`);
       continue;
@@ -28017,7 +28017,7 @@ function receiverLiteral(node, checker, fresh2, sources, asSource, fail3) {
       continue;
     }
     if (typescript_default.isMethodDeclaration(prop) || typescript_default.isGetAccessorDeclaration(prop) || typescript_default.isSetAccessorDeclaration(prop)) {
-      fields.delete(key);
+      fields2.delete(key);
       if (typescript_default.isSetAccessorDeclaration(prop) && !properties2.some((other) => typescript_default.isGetAccessorDeclaration(other) && receiverKey(other, checker) === key)) {
         methods.push(`get ${key}(): undefined { return undefined; }`);
       }
@@ -28026,14 +28026,14 @@ function receiverLiteral(node, checker, fresh2, sources, asSource, fail3) {
     }
     if (!(typescript_default.isPropertyAssignment(prop) || typescript_default.isShorthandPropertyAssignment(prop)) || key === "then") return;
     const value = prop.initializer ?? prop.name;
-    fields.set(key, argument(value.getText(), render(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(value)))));
+    fields2.set(key, argument(value.getText(), render(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(value)))));
   }
   const declarations3 = [], assignments2 = [];
   if (backReference) {
     declarations3.push(`#${outer4}: ${outerType} | undefined = undefined;`);
     methods.push(`${outer4}(value: ${outerType}): void { this.#${outer4} = value; }`);
   }
-  for (const [key, value] of fields) {
+  for (const [key, value] of fields2) {
     const field2 = type.getProperty(key);
     const annotation = field2 ? render(checker.getTypeOfSymbolAtLocation(field2, node)) : spreadTypes.get(key);
     if (!annotation) return;
@@ -31311,12 +31311,12 @@ function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
       isLibrary: (file) => base.isSourceFileDefaultLibrary(file),
       exact: base.getCompilerOptions().exactOptionalPropertyTypes
     };
-    const places = [];
+    const places2 = [];
     for (const file of projectModules(base, checker, base.getSourceFile(entry.fileName))) {
       (function visit(node) {
         const list = [];
         form(node, list, context);
-        if (list.length) places.push({ file, list });
+        if (list.length) places2.push({ file, list });
         typescript_default.forEachChild(node, visit);
       })(file);
     }
@@ -31332,8 +31332,8 @@ function rewriteEverydayForms(program, entry, host, errorsOf, forms = FORMS) {
       }
       return errors.length ? void 0 : next;
     };
-    if (!places.length) continue;
-    current = written3(places) ?? (places.length > 1 && places.length <= 16 ? ((kept) => kept.length ? written3(kept) : void 0)(places.filter((place) => written3([place]))) : void 0) ?? current;
+    if (!places2.length) continue;
+    current = written3(places2) ?? (places2.length > 1 && places2.length <= 16 ? ((kept) => kept.length ? written3(kept) : void 0)(places2.filter((place) => written3([place]))) : void 0) ?? current;
   }
   return current;
 }
@@ -33274,11 +33274,11 @@ function createPromiseLowering(ctx) {
     const type = valueType(checker.getTypeOfPropertyOfType(ctx.typeAt(call), "promise"));
     if (!type || call.arguments.length) fail3(call, "Promise.withResolvers needs a supported promise type");
     const resolver = "resolver<" + promisedOf(type) + ">";
-    const fields = /* @__PURE__ */ new Map();
+    const fields2 = /* @__PURE__ */ new Map();
     const bound = { promise: [], resolve: [], reject: [] };
     let packet;
     if (typescript_default.isIdentifier(decl.name)) {
-      packet = ctx.bindLocal(decl.name, { type, mutable: false, capability: fields }, locals);
+      packet = ctx.bindLocal(decl.name, { type, mutable: false, capability: fields2 }, locals);
     } else if (typescript_default.isObjectBindingPattern(decl.name)) {
       for (const part of decl.name.elements) {
         const prop = part.propertyName ?? part.name;
@@ -33296,7 +33296,7 @@ function createPromiseLowering(ctx) {
     for (const key of ["resolve", "reject"]) {
       if (packet) {
         const entry = { name: ctx.receiverName(), type: resolver, resolver: key };
-        fields.set(key, entry);
+        fields2.set(key, entry);
         bound[key].push(entry);
       }
       for (const entry of bound[key]) {
@@ -33312,7 +33312,7 @@ function createPromiseLowering(ctx) {
     if (packet) {
       const symbol = checker.getSymbolAtLocation(decl.name);
       const reads2 = referencesTo(symbol, ctx.currentFunction() ?? decl.getSourceFile()).filter((use) => typescript_default.isPropertyAccessExpression(use.parent) && use.parent.expression === use);
-      for (const [key, entry] of fields) {
+      for (const [key, entry] of fields2) {
         if (key === "promise") continue;
         statements.push(...resolverFunction(entry, reads2.map((use) => use.parent).filter((use) => use.name.text === key), locals));
       }
@@ -34065,15 +34065,15 @@ function createPromiseLowering(ctx) {
         fail3(arg, `${name} spread needs a fixed tuple or a callback rest parameter`);
       }
       const source = ctx.expression(arg.expression, locals);
-      const fields = ctx.tupleOf(source.type);
+      const fields2 = ctx.tupleOf(source.type);
       const element = ctx.elementOf(source.type);
       const input = hold(element ? { kind: "arrayconcat", type: source.type, parts: [source.ir] } : source.ir);
       for (let i = 0; i < tuple.target.fixedLength; i++) {
-        const type = fields ? fields[i].type : element;
+        const type = fields2 ? fields2[i].type : element;
         if (!type || ctx.isComposite(type) || ctx.hasFn(type) || ctx.definedOf(type)) {
           fail3(arg, `unsupported ${name} tuple element`);
         }
-        values.push({ type, ir: fields ? { kind: "field", input, name: fields[i].name } : { kind: "unwrap", value: { kind: "arrayat", input, index: { kind: "literal", type: "f64", value: String(i) } } } });
+        values.push({ type, ir: fields2 ? { kind: "field", input, name: fields2[i].name } : { kind: "unwrap", value: { kind: "arrayat", input, index: { kind: "literal", type: "f64", value: String(i) } } } });
       }
     }
     if (gathered) values.push(gathered);
@@ -35198,8 +35198,8 @@ function createGeneratorLowering(ctx) {
     const names2 = held.length === 1 ? [held[0] === key && (part === "keys" || !map) ? k : v] : map ? [k, v] : [k, k];
     const yields = held.length === 1 ? held[0] : held[0] === held[1] ? `array<${key}>` : ctx.tupleFromFields(held.map((field, index) => ({ name: "_" + index, type: field })));
     if (ctx.definedOf(yields) || yields?.startsWith("nullish<")) fail3(node, "an iterator over optional values of a Map or Set that other code can change is unsupported; iterate a copy (for example [...x])");
-    const fields = names2.map((name) => ({ kind: "variable", name }));
-    const step = held.length === 1 ? fields[0] : { kind: held[0] === held[1] ? "arrayliteral" : "recordliteral", type: yields, [held[0] === held[1] ? "items" : "fields"]: fields };
+    const fields2 = names2.map((name) => ({ kind: "variable", name }));
+    const step = held.length === 1 ? fields2[0] : { kind: held[0] === held[1] ? "arrayliteral" : "recordliteral", type: yields, [held[0] === held[1] ? "items" : "fields"]: fields2 };
     const type_ = generatorType({ yields });
     const loop = {
       kind: "forofmap",
@@ -35645,8 +35645,8 @@ function createGeneratorLowering(ctx) {
     if (!ctx.collectionType(receiverNode) && !ctx.elementOf(receiver) && !typed) return void 0;
     const type = ctx.valueType(ctx.typeAt(node));
     const entry = type && yieldedOf(type);
-    const fields = entry && (ctx.tupleOf(entry) ?? (ctx.elementOf(entry) && [0, 1]));
-    if (!fields || fields.length !== 2 || type !== generatorType({ yields: entry })) {
+    const fields2 = entry && (ctx.tupleOf(entry) ?? (ctx.elementOf(entry) && [0, 1]));
+    if (!fields2 || fields2.length !== 2 || type !== generatorType({ yields: entry })) {
       fail3(node, `unsupported entries() iterator type: ${checker.typeToString(ctx.typeAt(node))}`);
     }
     if (!immediate2) checkCopied(receiverNode, "an entries() iterator");
@@ -37661,8 +37661,8 @@ function createHost(ctx) {
     return host("zlib.zlibHandleOpen", [bits(mode), bits(packed), bits(0)], "f64");
   }
   function inflaterCall(node, locals) {
-    const opened = zlibStreamOpen(node);
-    if (opened) return opened;
+    const opened2 = zlibStreamOpen(node);
+    if (opened2) return opened2;
     if (typescript_default.isIdentifier(node.expression) && node.expression.text === "__tsrStdinRead" && node.arguments.length === 1) {
       const declaration2 = checker.getResolvedSignature(node)?.declaration;
       if (declaration2 && typescript_default.isFunctionDeclaration(declaration2) && !declaration2.body) {
@@ -38671,10 +38671,10 @@ function createHost(ctx) {
       }
     } else {
       const value = ctx.expression(input, locals);
-      const fields = ctx.recordFields(value.type);
-      if (!fields) fail3(node, "path.format needs a record of path components");
+      const fields2 = ctx.recordFields(value.type);
+      if (!fields2) fail3(node, "path.format needs a record of path components");
       const record = hold(value.ir);
-      for (const field of fields) {
+      for (const field of fields2) {
         if (!PATH_PARTS.includes(field.name)) continue;
         const ir = { kind: "field", input: record, name: field.name };
         parts3.set(field.name, partValue(field.name, { type: field.type, ir }, node));
@@ -38707,13 +38707,13 @@ function createHost(ctx) {
     if (name === "parse") {
       expect(1);
       const type = ctx.valueType(checker.getTypeAtLocation(node));
-      const fields = type && ctx.recordFields(type);
-      if (!fields || fields.length !== 5 || fields.some((field) => !PATH_PARTS.includes(field.name) || field.type !== "text")) {
+      const fields2 = type && ctx.recordFields(type);
+      if (!fields2 || fields2.length !== 5 || fields2.some((field) => !PATH_PARTS.includes(field.name) || field.type !== "text")) {
         fail3(node, "path.parse needs its result typed as { root, dir, base, ext, name } of strings");
       }
       const name2 = "__tsr_path" + pathCount++;
       const input = { kind: "variable", name: name2 };
-      const then = { kind: "recordliteral", type, fields: fields.map((field) => host("path.parsePart", [v, bits(PATH_PARTS.indexOf(field.name)), input], "text").ir) };
+      const then = { kind: "recordliteral", type, fields: fields2.map((field) => host("path.parsePart", [v, bits(PATH_PARTS.indexOf(field.name)), input], "text").ir) };
       return { type, ir: { kind: "bind", name: name2, value: path(args[0]), then } };
     }
     if (name === "format") {
@@ -40263,9 +40263,9 @@ function createHost(ctx) {
         const narrowed = !(checker.getTypeAtLocation(node).flags & typescript_default.TypeFlags.Undefined) && !checker.getTypeAtLocation(node).isUnion?.();
         return narrowed ? host("result.value", [receiver2], "typed<u8>") : host("result.valueOptional", [receiver2], "optional<typed<u8>>");
       }
-      const fields = FIELDS[owner2];
-      if (!fields || !Object.hasOwn(fields, name)) fail3(node, `${owner2}.prototype.${name} is not supported as a value by the host layer`);
-      return host(`${OWNERS[owner2]}.${name}`, [receiver2], fields[name]);
+      const fields2 = FIELDS[owner2];
+      if (!fields2 || !Object.hasOwn(fields2, name)) fail3(node, `${owner2}.prototype.${name} is not supported as a value by the host layer`);
+      return host(`${OWNERS[owner2]}.${name}`, [receiver2], fields2[name]);
     }
     if (!typescript_default.isCallExpression(node) || !typescript_default.isPropertyAccessExpression(node.expression)) return void 0;
     const target = node.expression;
@@ -43167,7 +43167,7 @@ function inferTypes(model, {
     if (from.length !== 1 || into.length !== 1 || from[0] !== into[0]) return;
     const [info] = classesOf(from);
     if (!info || info.base || subclassesOf(info).length || [...info.members.values()].some((m) => m.kind !== "method")) return;
-    const fields = [];
+    const fields2 = [];
     for (const key of own.get(info)) {
       if (info.members.has(key)) continue;
       if (!definitelyAssigned(info).has(key)) return;
@@ -43177,10 +43177,10 @@ function inferTypes(model, {
         if (!values.every(callable2)) return;
       } else {
         if (collectionFacts(values).length) sharing.aliased.push(collectionFacts(values));
-        fields.push(key);
+        fields2.push(key);
       }
     }
-    return { target, fields, info };
+    return { target, fields: fields2, info };
   }
   const copyLoops = /* @__PURE__ */ new Map();
   const emptyAnds = /* @__PURE__ */ new Map();
@@ -46838,7 +46838,7 @@ function inferTypes(model, {
     if (values.length !== 2 || !values.some((fact) => fact.startsWith("array:"))) return [];
     const [root2] = recordsOf(values);
     if (root2 === void 0 || recordInfo(root2).dict !== void 0 || programCallable(info.symbol) || info.members.has(key)) return [];
-    const { fields } = recordInfo(root2);
+    const { fields: fields2 } = recordInfo(root2);
     const lists2 = [];
     for (const [node, owners2] of receivers) {
       if (!typescript_default.isPropertyAccessExpression(node) || node.name.text !== key) continue;
@@ -46850,7 +46850,7 @@ function inferTypes(model, {
         const value = strip2(use.right);
         if (typescript_default.isArrayLiteralExpression(value) && !value.elements.length) lists2.push(value);
         else if (!typescript_default.isObjectLiteralExpression(value)) return [];
-      } else if (!typescript_default.isPropertyAccessExpression(use) || use.expression !== node || !readOnlyPosition(use) || !fields.has(use.name.text) || use.name.text in Array.prototype) return [];
+      } else if (!typescript_default.isPropertyAccessExpression(use) || use.expression !== node || !readOnlyPosition(use) || !fields2.has(use.name.text) || use.name.text in Array.prototype) return [];
     }
     return lists2;
   }
@@ -47184,13 +47184,13 @@ function inferTypes(model, {
     if ([...constantRecords].some((other) => find(other) === root2)) return false;
     const dataProperty = (key) => !model.findMember(info, key) || model.findMember(info, key).kind === "data";
     if (!literals2.every((node) => node.properties.every((property3) => (typescript_default.isPropertyAssignment(property3) && typescript_default.isIdentifier(property3.name) || typescript_default.isShorthandPropertyAssignment(property3)) && dataProperty(property3.name.text)))) return false;
-    const fields = new Set(literals2.flatMap((node) => node.properties.map((property3) => property3.name.text)));
+    const fields2 = new Set(literals2.flatMap((node) => node.properties.map((property3) => property3.name.text)));
     const absent = (key) => !model.findMember(info, key) && !definitelyAssigned(info).has(key);
     for (const [node, list] of receivers) {
       if (!recordsOf(list).some((other) => find(other) === root2)) continue;
       if (!typescript_default.isPropertyAccessExpression(node) || arrayPrototypeCall(node.parent, builtinAlias)) return false;
       const key = node.name.text;
-      if (!(fields.has(key) || absent(key))) return false;
+      if (!(fields2.has(key) || absent(key))) return false;
     }
     return true;
   }
@@ -47467,13 +47467,13 @@ function inferTypes(model, {
     return recursiveRecords.get(root2);
   }
   function recordText(info, part) {
-    const fields = [...info.fields].map(([key, field]) => {
+    const fields2 = [...info.fields].map(([key, field]) => {
       const name = /^[A-Za-z_$][\w$]*$/u.test(key) ? key : JSON.stringify(key);
       const type = part(field, `field ${key}`);
       const optType = /(?:^|\| )undefined(?:$| \|)/u.test(type) ? type : `${type} | undefined`;
       return info.optional.has(key) ? `${name}?: ${optType}` : `${name}: ${type}`;
     });
-    return `{ ${fields.join("; ")} }`;
+    return `{ ${fields2.join("; ")} }`;
   }
   function argumentExpressions(parameter, callsOnly = false) {
     const prefix = "sym:" + nodeId(parameter);
@@ -47816,7 +47816,7 @@ function inferTypes(model, {
       if (copy.assign && (!copy.node.arguments.length || !typescript_default.isObjectLiteralExpression(strip2(copy.node.arguments[0])))) {
         jsFail(copy.node, "a variadic assignment needs a fresh object literal destination");
       }
-      const fields = /* @__PURE__ */ new Map();
+      const fields2 = /* @__PURE__ */ new Map();
       const params = copy.inputs.map((id, index) => {
         const facts2 = read4(id);
         const sources = recordsOf(facts2);
@@ -47828,15 +47828,15 @@ function inferTypes(model, {
           if (copy.assign && key === "__proto__") jsFail(copy.node, "assignment to __proto__ is unsupported");
           if (!copy.assign && Object.hasOwn(Object.prototype, key)) continue;
           if (!/^[A-Za-z_$][\w$]*$/u.test(key)) jsFail(copy.node, "defaults need identifier keys");
-          if (!fields.has(key)) fields.set(key, []);
+          if (!fields2.has(key)) fields2.set(key, []);
           const optional = record.optional.has(key);
-          fields.get(key).push({ index, optional, maybe: optional || read4(field).includes("undefined") });
+          fields2.get(key).push({ index, optional, maybe: optional || read4(field).includes("undefined") });
         }
         const argument = strip2(copy.node.arguments[index]);
         if (emptyCopyArguments.has(argument) || defaultedEmpty(argument) && fieldless(id)) return void 0;
         return resultFor(id, classRef);
       });
-      return { fields, params, assign: copy.assign };
+      return { fields: fields2, params, assign: copy.assign };
     },
     // The argument expressions a parameter of a nested function receives, when calls of the
     // package are the only way it gets values ('missing' for a left-out argument), or undefined.
@@ -48238,15 +48238,15 @@ function inferTypes(model, {
       if (!list.length || !list.every((fact) => fact.startsWith("record:"))) return void 0;
       const info = recordInfo(Number(list[0].slice(7)));
       if (info.dict !== void 0 || !info.fields.size) return void 0;
-      const fields = [];
+      const fields2 = [];
       for (const [key, field] of info.fields) {
         const facts2 = read4(field);
         if (!facts2.length || !facts2.every((fact) => fact.startsWith("fn:") || fact === "undefined")) return void 0;
         const type = resultFor(field, classRef);
         if (type.error) return void 0;
-        fields.push({ key, type: type.text });
+        fields2.push({ key, type: type.text });
       }
-      return fields;
+      return fields2;
     },
     indexType: (info, classRef) => indexed.has(info) ? resultFor(slot(`index:${info.order}`), classRef) : void 0,
     staticProperty: (info, key, classRef) => resultFor(staticSlot(info, key), classRef),
@@ -48283,14 +48283,14 @@ function inferTypes(model, {
     },
     errorFields: (wrapper, classRef) => {
       const info = recordInfo(wrapper.root);
-      const fields = [];
+      const fields2 = [];
       for (const [key, field] of info.fields) {
         if (key === "message") continue;
         const type = typeOfSlot(field, classRef);
         if (type.error) return { error: `field ${key}: ${type.error}` };
-        fields.push({ key, type: /(^|\| )undefined( \||$)/u.test(type.text) ? type.text : type.text + " | undefined" });
+        fields2.push({ key, type: /(^|\| )undefined( \||$)/u.test(type.text) ? type.text : type.text + " | undefined" });
       }
-      return fields;
+      return fields2;
     },
     // The error subclass a `new Error(...)` allocation creates, if any.
     errorAllocation: (node, classRef, s = "") => {
@@ -51383,16 +51383,16 @@ function metaBinding(statement, checker, isResolver) {
   }
   if (!typescript_default.isMetaProperty(value) || value.keywordToken !== K45.ImportKeyword || !typescript_default.isObjectBindingPattern(name)) return;
   const aliases = [];
-  const fields = [];
+  const fields2 = [];
   for (const field of name.elements) {
     if (field.initializer || field.dotDotDotToken || !typescript_default.isIdentifier(field.name)) return;
     const property2 = field.propertyName ?? field.name;
     const key = typescript_default.isComputedPropertyName(property2) ? modulePropertyKey(checker, property2.expression) : property2.text;
     if (key === "resolve") aliases.push(field.name);
-    else if (["url", "dirname", "filename"].includes(key)) fields.push(location(field.name, key));
+    else if (["url", "dirname", "filename"].includes(key)) fields2.push(location(field.name, key));
     else return;
   }
-  return { aliases, text: fields.join(" ") || ";" };
+  return { aliases, text: fields2.join(" ") || ";" };
 }
 function missingModule(path, importer, options) {
   if (!/^\.\.?\/[^?#%\\]*[^/?#%\\.]$/u.test(path)) return void 0;
@@ -54078,12 +54078,12 @@ function createInterop(names2, env) {
     }
     const name = inner3("record");
     if (name !== void 0) {
-      const fields = env.recordFields(name);
-      if (/^Tuple\d/u.test(name) && fields.every((field, index) => field.name === "_" + index)) {
-        const elements = fields.map((field, index) => describeScalar(field.type, node, `element ${index} of ${where}`));
+      const fields2 = env.recordFields(name);
+      if (/^Tuple\d/u.test(name) && fields2.every((field, index) => field.name === "_" + index)) {
+        const elements = fields2.map((field, index) => describeScalar(field.type, node, `element ${index} of ${where}`));
         return addType({ t: "tuple", name, elements: elements.map((element) => element.index) }, type);
       }
-      const described = fields.map((field) => {
+      const described = fields2.map((field) => {
         const value = describeScalar(field.type, node, `field ${field.name} of ${where}`);
         return { name: field.name, optional: /^optional|^nullish/u.test(shorthand[field.type] ?? field.type), of: value.index };
       });
@@ -54186,10 +54186,10 @@ function createInterop(names2, env) {
       const name2 = /^record<(.*)>$/u.exec(compiled ?? "")?.[1];
       if (!name2 || type.target?.hasRestElement) fail3(node, `${where} is a tuple (${text2()}) the program cannot hold`);
       const described = elements.map((element, index) => describe(element, node, `element ${index} of ${where}`, false));
-      const fields2 = env.recordFields(name2);
+      const fields3 = env.recordFields(name2);
       described.forEach((element, index) => {
-        if (fields2[index]?.type !== element.scalar) {
-          fail3(node, `${where}: element ${index} is ${element.scalar} at the boundary but ${fields2[index]?.type} in the program`);
+        if (fields3[index]?.type !== element.scalar) {
+          fail3(node, `${where}: element ${index} is ${element.scalar} at the boundary but ${fields3[index]?.type} in the program`);
         }
       });
       return addType({ t: "tuple", name: name2, elements: described.map((element) => element.index) }, compiled);
@@ -54231,7 +54231,7 @@ function createInterop(names2, env) {
     }
     const name = /^record<(.*)>$/u.exec(record ?? "")?.[1];
     if (!name) fail3(node, `${where} is typed ${text2()}, which cannot cross the interop boundary (only numbers, strings, booleans, null, undefined, arrays, plain records and objects of the package can)`);
-    const fields = env.recordFields(name).map((field) => {
+    const fields2 = env.recordFields(name).map((field) => {
       const property2 = checker.getPropertyOfType(type, field.name);
       if (!property2) fail3(node, `${where}: record field ${field.name} is missing`);
       const described = describe(checker.getTypeOfSymbol(property2), node, `field ${field.name} of ${where}`, false);
@@ -54240,7 +54240,7 @@ function createInterop(names2, env) {
       }
       return { name: field.name, optional: Boolean(property2.flags & typescript_default.SymbolFlags.Optional), of: described.index };
     });
-    return addType({ t: "record", name, fields }, record);
+    return addType({ t: "record", name, fields: fields2 }, record);
   }
   function enumOf(type, node, where, text2) {
     const compiled = env.valueType(type);
@@ -54271,13 +54271,13 @@ function createInterop(names2, env) {
     const cls = symbols.size === 1 && symbol.flags & typescript_default.SymbolFlags.Class ? classPath(symbol) : void 0;
     return addType({ t: "handle", name: names3.join(" | "), ...cls ? { class: cls } : {} }, "jsobject");
   }
-  function snake(text2) {
+  function snake2(text2) {
     return text2.replace(/([a-z0-9])([A-Z])/gu, "$1_$2").replace(/[^A-Za-z0-9]+/gu, "_").toLowerCase().replace(/^_+|_+$/gu, "");
   }
   function operation({ entry, kind, path, member = "", receiver, params, result, label, spreads = [] }) {
     const key = JSON.stringify([entry, kind, path, member, receiver, params, result, spreads]);
     if (functionIndex.has(key)) return functionIndex.get(key);
-    const base = snake([kind, ...path, member].filter(Boolean).join("_")).slice(0, 40);
+    const base = snake2([kind, ...path, member].filter(Boolean).join("_")).slice(0, 40);
     const name = `op${functions.length}_${base}`.replace(/_+$/u, "");
     functions.push({ name, entry, kind, path, member, receiver, params, result, label, ...spreads.length ? { spreads } : {} });
     functionIndex.set(key, name);
@@ -55280,7 +55280,7 @@ function createInstanceViews(ctx) {
     }
     return found.name;
   }
-  function fields(info, node, own) {
+  function fields2(info, node, own) {
     const root2 = ctx.errorRoot();
     if (isLiteralClass(info)) return literalFields(info, ctx.ownFields(info));
     return root2 && info.root === root2 ? ctx.errorOwnFields(info, node, own) : ctx.ownFields(info, node);
@@ -55447,7 +55447,7 @@ function createInstanceViews(ctx) {
     }
     const parts3 = [];
     let written3 = FALSE;
-    for (const field of fields(info, node, false)) {
+    for (const field of fields2(info, node, false)) {
       if (field.hidden || FUNCTION.test(field.type)) continue;
       const read4 = () => ({ kind: "load", target: { kind: "field", object, field: field.ir } });
       const key = JSON.stringify(field.key) + ":";
@@ -55478,10 +55478,10 @@ function createInstanceViews(ctx) {
         no: split2(list.filter((field) => field !== conditional))
       };
     };
-    return split2(fields(info, node, false).filter((field) => !field.hidden));
+    return split2(fields2(info, node, false).filter((field) => !field.hidden));
   }
   function valuesOf(info, object, node) {
-    for (const field of fields(info, node, false)) {
+    for (const field of fields2(info, node, false)) {
       if (!field.hidden && !ctx.unboxable(field.type)) {
         fail3(node, `Object.values and Object.entries of ${info.tsName} are unsupported: its field ${field.key} holds an object, which a copy would not share`);
       }
@@ -55490,7 +55490,7 @@ function createInstanceViews(ctx) {
   }
   function hasOf(info, object, node) {
     const key = { kind: "variable", name: "key" };
-    const list = fields(info, node, true);
+    const list = fields2(info, node, true);
     const equals = (field) => {
       const same = { kind: "binary", op: "===", left: key, right: textUnits(field.key) };
       return field.presence ? { kind: "binary", op: "&&", left: same, right: presenceTest(field, object) } : same;
@@ -55527,7 +55527,7 @@ function createInstanceViews(ctx) {
   function listable(info, node) {
     if (toJson(info) || info.index) return false;
     try {
-      return fields(info, node, false).every((field) => field.hidden || ctx.unboxable(field.type));
+      return fields2(info, node, false).every((field) => field.hidden || ctx.unboxable(field.type));
     } catch (error) {
       if (!(error instanceof Error) || Object.keys(error).length) throw error;
       return false;
@@ -58759,10 +58759,10 @@ function createTypes(checker, isLibrary2) {
   }
   function inner3(part) {
     if (!(part.flags & F8.Object)) return [];
-    if (isReference2(part) && checker.getTypeArguments(part).length) return [...checker.getTypeArguments(part), ...isLibraryType(part) ? [] : fields(part)];
-    return isLibraryType(part) ? [] : fields(part);
+    if (isReference2(part) && checker.getTypeArguments(part).length) return [...checker.getTypeArguments(part), ...isLibraryType(part) ? [] : fields2(part)];
+    return isLibraryType(part) ? [] : fields2(part);
   }
-  const fields = (part) => [
+  const fields2 = (part) => [
     ...part.getProperties().filter((property2) => !(property2.flags & (typescript_default.SymbolFlags.Method | typescript_default.SymbolFlags.Accessor))).map((property2) => checker.getTypeOfSymbol(property2)),
     ...checker.getIndexInfosOfType(part).map((info) => info.type)
   ];
@@ -59641,8 +59641,8 @@ function createRound({ program, checker, files, entry, kinds, flags, present, on
       if (typescript_default.isArrowFunction(strip8(value2)) || typescript_default.isFunctionExpression(strip8(value2))) return;
       if (typescript_default.isNewExpression(node) && entries(node, strip8(value2))) return;
       const have = typeAt2(value2);
-      const places = [...types.missing(have, type), ...types.missing(type, have)];
-      if (!places.length) return;
+      const places2 = [...types.missing(have, type), ...types.missing(type, have)];
+      if (!places2.length) return;
       const receiver = method && callee.expression;
       const holder2 = receiver && types.members(typeAt2(receiver))[0];
       const name = holder2 && (types.isArray(holder2) ? "Array" : holder2.symbol?.name);
@@ -59652,7 +59652,7 @@ function createRound({ program, checker, files, entry, kinds, flags, present, on
         return void change(node, [{ start: receiver.getStart(), end: receiver.end, text: call(kind, "Widen", node, receiver.getText()) }]);
       }
       if (steps) flow(value2, type, (path) => widener.expression(receiver, [...steps, ...path]));
-      else if (places.some((place) => place.dynamic)) arraysOnly || stop(argument, "an array that may have gaps used as a dynamic value");
+      else if (places2.some((place) => place.dynamic)) arraysOnly || stop(argument, "an array that may have gaps used as a dynamic value");
       else if (types.missing(have, type).some((place) => place.base || place.path.length)) {
         if (!(spread2 && method && libraryName(callee.expression, "Math"))) stop(argument, "an array that may have gaps given to a library function");
       }
@@ -66513,12 +66513,12 @@ function classMembers(checker, files, { file, literal, targets }, name, assigned
   const values = [];
   const parameters = [];
   const assignments2 = [];
-  const fields = /* @__PURE__ */ new Set();
+  const fields2 = /* @__PURE__ */ new Set();
   const spans = /* @__PURE__ */ new Map();
   const field = (member, key, declared4, value) => {
     const parameter = `__tsrValue${values.length}`;
-    if (!fields.has(key)) members2.push(`${member}: ${declared4};`);
-    fields.add(key);
+    if (!fields2.has(key)) members2.push(`${member}: ${declared4};`);
+    fields2.add(key);
     parameters.push(`${parameter}: ${declared4}`);
     assignments2.push(`this.${member} = ${parameter};`);
     values.push(value);
@@ -67396,8 +67396,8 @@ function rewriteDefinedCopies(program, entry, host, errorsOf) {
     if (!errors.length) return next;
     let dropped = false;
     for (const [file, list] of calls) {
-      const places = errors.filter((error) => error.file && error.file.fileName === next.getSourceFile(file.fileName)?.fileName).map((error) => mapPosition(applyEdits(file.text, edits.get(file)), error.start));
-      const kept = list.filter((call) => !places.some((at) => at >= call.statement.getStart(file) && at <= call.statement.end));
+      const places2 = errors.filter((error) => error.file && error.file.fileName === next.getSourceFile(file.fileName)?.fileName).map((error) => mapPosition(applyEdits(file.text, edits.get(file)), error.start));
+      const kept = list.filter((call) => !places2.some((at) => at >= call.statement.getStart(file) && at <= call.statement.end));
       if (kept.length === list.length) continue;
       dropped = true;
       if (kept.length) calls.set(file, kept);
@@ -68560,7 +68560,7 @@ function createHoles(ctx) {
     if (!signature2 || !checker.isArrayType(checker.getReturnTypeOfSignature(signature2))) return "the function must return an array type";
     return void 0;
   }
-  const places = /* @__PURE__ */ new Map();
+  const places2 = /* @__PURE__ */ new Map();
   const placeValues = /* @__PURE__ */ new Map();
   function placeDeclaration(node) {
     node = stripParens3(node);
@@ -68578,10 +68578,10 @@ function createHoles(ctx) {
   }
   const moduleArray = (decl) => typescript_default.isVariableDeclaration(decl) && typescript_default.isIdentifier(decl.name) && Boolean(decl.initializer) && typescript_default.isVariableDeclarationList(decl.parent) && Boolean(decl.parent.flags & typescript_default.NodeFlags.BlockScoped) && !(decl.parent.flags & typescript_default.NodeFlags.Using) && typescript_default.isVariableStatement(decl.parent.parent) && typescript_default.isSourceFile(decl.parent.parent.parent) && typescript_default.isArrayLiteralExpression(stripParens3(ctx.stripAssertions(decl.initializer)));
   function placeDeclared(decl) {
-    if (places.has(decl)) return places.get(decl);
-    places.set(decl, void 0);
+    if (places2.has(decl)) return places2.get(decl);
+    places2.set(decl, void 0);
     const info = analyzePlace(decl);
-    places.set(decl, info);
+    places2.set(decl, info);
     return info;
   }
   function analyzePlace(decl) {
@@ -69967,6 +69967,28 @@ function fileOf(object) {
   }
   return void 0;
 }
+function attachFiles(ir, entry) {
+  const files = /* @__PURE__ */ new Map();
+  for (const item of [...ir.items, ...ir.records, ...ir.classes]) {
+    const file = fileOf(item);
+    if (!file || file === entry) continue;
+    if (!files.has(file)) files.set(file, /* @__PURE__ */ new Set());
+    files.get(file).add(item.name);
+  }
+  if (!files.size) return;
+  const parts3 = (file) => (typescript_default.sys?.resolvePath(file.fileName) ?? file.fileName).replaceAll("\\", "/").split("/");
+  const name = (part) => typescript_default.sys && !typescript_default.sys.useCaseSensitiveFileNames ? part.toLowerCase() : part;
+  const packaged = (file) => parts3(file).lastIndexOf("node_modules");
+  const own = [entry, ...files.keys()].filter((file) => packaged(file) < 0).map(parts3);
+  let shared = 0;
+  while (own.length && own.every((path) => shared < path.length - 1 && name(path[shared]) === name(own[0][shared]))) shared++;
+  ir.files = [...files].map(([file, names2]) => {
+    const at = packaged(file);
+    const path = at < 0 ? parts3(file).slice(shared) : ["packages", ...parts3(file).slice(at + 1)];
+    path.push(path.pop().replace(/(?:\.d)?\.[cm]?[jt]sx?$/u, ""));
+    return { path: path.join("/"), names: [...names2] };
+  });
+}
 function attachComments(ir, entry) {
   const files = /* @__PURE__ */ new Map([[entry, /* @__PURE__ */ new Set()]]);
   const note = (object) => {
@@ -70003,24 +70025,27 @@ function attachComments(ir, entry) {
     visit(item.body);
     visit(item.value);
   }
-  const places = new Map([...files].map(([file, anchors]) => [file, placed2(file, anchors)]));
-  const of = (object) => [...new Set((object[SOURCE] ?? []).map(anchorOf).filter(Boolean))].flatMap((anchor) => places.get(anchor.getSourceFile())?.get(anchor) ?? []);
+  const places2 = new Map([...files].map(([file, anchors]) => [file, placed2(file, anchors)]));
+  const of = (object) => [...new Set((object[SOURCE] ?? []).map(anchorOf).filter(Boolean))].flatMap((anchor) => places2.get(anchor.getSourceFile())?.get(anchor) ?? []);
   for (const [list, index] of statements) {
     const lines = of(list[index]).flatMap((comment) => comment.lines);
     if (lines.length) list[index] = { kind: "comment", lines, of: list[index] };
   }
   const docs = [];
-  const opened = /* @__PURE__ */ new Set([entry]);
-  const header = places.get(entry).get(entry);
+  const first = /* @__PURE__ */ new Map();
+  for (const object of [...ir.records, ...ir.classes, ...ir.items]) {
+    const file = fileOf(object);
+    if (file && file !== entry && !first.has(file)) first.set(file, object);
+  }
+  const header = places2.get(entry).get(entry);
   if (header) docs.push({ name: "", notes: header.flatMap((comment) => comment.lines), lines: [] });
   const add = (object, name, field) => {
     const comments = of(object);
     const last = comments.findLastIndex((comment) => comment.doc);
     const notes = comments.filter((_, index) => index !== last).flatMap((comment) => comment.lines);
     const file = field === void 0 ? fileOf(object) : void 0;
-    if (file && !opened.has(file)) {
-      opened.add(file);
-      const opening2 = (places.get(file)?.get(file) ?? []).flatMap((comment) => comment.lines);
+    if (file && first.get(file) === object) {
+      const opening2 = (places2.get(file)?.get(file) ?? []).flatMap((comment) => comment.lines);
       if (opening2.length) notes.unshift(...opening2, ...comments.length ? [""] : []);
     }
     if (comments.length || notes.length) docs.push({ name, ...field === void 0 ? {} : { field }, notes, lines: last < 0 ? [] : comments[last].lines });
@@ -70487,7 +70512,7 @@ var assigned6 = /* @__PURE__ */ new WeakMap();
 function assignedNames(files, checker) {
   if (assigned6.has(files)) return assigned6.get(files);
   const symbols = /* @__PURE__ */ new Set();
-  const fields = /* @__PURE__ */ new Set();
+  const fields2 = /* @__PURE__ */ new Set();
   let any = false;
   const inConstructor2 = (node) => {
     let at = node.parent;
@@ -70506,10 +70531,10 @@ function assignedNames(files, checker) {
     } else if (typescript_default.isBinaryExpression(target)) assign(target.left, node);
     else if (typescript_default.isIdentifier(target)) symbols.add(checker.getSymbolAtLocation(target));
     else if (typescript_default.isPropertyAccessExpression(target)) {
-      if (target.expression.kind !== K89.ThisKeyword || !inConstructor2(node)) fields.add(target.name.text);
+      if (target.expression.kind !== K89.ThisKeyword || !inConstructor2(node)) fields2.add(target.name.text);
     } else if (typescript_default.isElementAccessExpression(target)) {
       const type = checker.getTypeAtLocation(target.argumentExpression);
-      if (type.isStringLiteral()) fields.add(type.value);
+      if (type.isStringLiteral()) fields2.add(type.value);
       else if (!(type.flags & typescript_default.TypeFlags.NumberLike) && !checker.getIndexInfoOfType(checker.getTypeAtLocation(target.expression), typescript_default.IndexKind.String)) any = true;
     }
   };
@@ -70524,7 +70549,7 @@ function assignedNames(files, checker) {
       typescript_default.forEachChild(node, scan);
     })(file);
   }
-  const result = { symbols, fields, any };
+  const result = { symbols, fields: fields2, any };
   assigned6.set(files, result);
   return result;
 }
@@ -72331,11 +72356,11 @@ function createErrorShapes({
         if (key === "name" && member.kind === "accessor") named2 = true;
       }
     }
-    const fields = errorOwnFields(info, node, false, true);
+    const fields2 = errorOwnFields(info, node, false, true);
     for (const key of named2 ? ["message"] : ["name", "message"]) {
-      if (!fields.some((field) => field.key === key)) fields.push({ ...errorRoot().members.get(key) });
+      if (!fields2.some((field) => field.key === key)) fields2.push({ ...errorRoot().members.get(key) });
     }
-    return { class: info.name, label, fields: fields.map((field) => {
+    return { class: info.name, label, fields: fields2.map((field) => {
       if (field.key === "name" || field.key === "message") {
         if (field.type !== "text") unsupported3(`an error with the ${field.type} field ${field.key}`);
         return { field: field.ir, v: { t: "text" } };
@@ -77676,10 +77701,10 @@ function createDynamicHosts(ctx) {
       if (!hosts.has(type)) hosts.set(type, { kind, tsType: tsType ?? (kind === "record" ? ctx.recordSource(type) : void 0), node });
       return;
     }
-    const fields = ctx.recordFields(type);
-    if (!fields || seen.has(type)) return;
+    const fields2 = ctx.recordFields(type);
+    if (!fields2 || seen.has(type)) return;
     seen.add(type);
-    for (const field of fields) {
+    for (const field of fields2) {
       const property2 = tsType && checker.getPropertyOfType(tsType, field.name);
       register(field.type, property2 && checker.getTypeOfSymbolAtLocation(property2, node), node, options);
     }
@@ -77822,10 +77847,10 @@ function createDynamicHosts(ctx) {
       const label = ctx.className(info);
       if (!label) fail3(host.node, "a dynamic value cannot hold an object of an anonymous class");
       const { inherited, toString } = prototypeOf2(info, host.node);
-      const fields = ctx.properties().ownProperties(info, host.node);
-      const computed = fields.find((field) => field.getter || field.absent);
+      const fields2 = ctx.properties().ownProperties(info, host.node);
+      const computed = fields2.find((field) => field.getter || field.absent);
       if (computed) fail3(host.node, `a dynamic value cannot hold an object with the accessor or method ${computed.key}`);
-      for (const field of fields) {
+      for (const field of fields2) {
         const declared4 = ctx.properties().declaredType(info, field, host.node, "a dynamic value");
         register(field.type, declared4, host.node, { share: false });
       }
@@ -77834,7 +77859,7 @@ function createDynamicHosts(ctx) {
       return {
         class: info.name,
         label,
-        keys: fields.map((field) => ({ key: field.key, field: field.ir })),
+        keys: fields2.map((field) => ({ key: field.key, field: field.ir })),
         inherited,
         ...toString ? { toString } : {},
         ...toJson ? { toJson: toJson.name } : {}
@@ -77957,12 +77982,12 @@ function createWidening(ctx) {
         return next(param, symbol && checker.getTypeOfSymbol(symbol));
       })]);
     }
-    const fields = ctx.recordFields(type);
-    if (fields) {
+    const fields2 = ctx.recordFields(type);
+    if (fields2) {
       const key = type + "|" + (declared4 ? declared4.id : "");
       if (seen.includes(key)) return "";
       const inside5 = [...seen, key];
-      return some(fields.map((field) => {
+      return some(fields2.map((field) => {
         const property2 = present2 && checker.getPropertyOfType(present2, field.name);
         return !property2 && field.name.startsWith("tsr") ? "" : meaning(field.type, property2 && checker.getTypeOfSymbol(property2), parameters, inside5);
       }));
@@ -78425,9 +78450,9 @@ function createInstanceProperties(ctx) {
   }
   function ownProperties(info, node) {
     if (isLiteralClass(info)) return literalFields(info, ctx.ownFields(info));
-    const fields = isErrorHierarchy(info, ctx.errorRoot()) ? ctx.errorOwnFields(info, node, false, false) : ctx.ownFields(info, node);
+    const fields2 = isErrorHierarchy(info, ctx.errorRoot()) ? ctx.errorOwnFields(info, node, false, false) : ctx.ownFields(info, node);
     const seen = /* @__PURE__ */ new Set();
-    return fields.filter((field) => !seen.has(field.key) && seen.add(field.key) && !field.key.startsWith("@@"));
+    return fields2.filter((field) => !seen.has(field.key) && seen.add(field.key) && !field.key.startsWith("@@"));
   }
   function declaredType2(info, field, node, what, instance) {
     const decl = field.decl;
@@ -78486,7 +78511,7 @@ function createInstanceProperties(ctx) {
           entry.shape.classes.push({ class: info.name, label, fields: [], to_json: { function: method.name, v: shape } });
           continue;
         }
-        const fields = [];
+        const fields2 = [];
         for (const field of ownProperties(info, node)) {
           if (field.type === "unit") continue;
           if (functionValued(field.type) || (ctx.definedOf(field.type) ?? field.type) === "symbol") {
@@ -78499,9 +78524,9 @@ function createInstanceProperties(ctx) {
           const declared4 = declaredType2(info, field, node, "JSON.stringify", type);
           let shape = ctx.jsonShape(declared4, field.type, node);
           if (shape.t === "opt" && field.decl?.questionToken) shape = { ...shape, null: false };
-          fields.push({ field: field.ir ?? "", key: field.key, v: shape, ...field.getter ? { getter: field.getter } : {} });
+          fields2.push({ field: field.ir ?? "", key: field.key, v: shape, ...field.getter ? { getter: field.getter } : {} });
         }
-        entry.shape.classes.push({ class: info.name, label, fields });
+        entry.shape.classes.push({ class: info.name, label, fields: fields2 });
       }
     });
     return { t: "ref", id: entry.id };
@@ -78538,7 +78563,7 @@ function createInstanceProperties(ctx) {
       if (copied) fail3(node, `${operation} of an object with the field ${copied.key} of type ${copied.type} is unsupported (JavaScript would share it)`);
     }
     const element = ctx.elementOf(type);
-    const listed = (fields) => ({ kind: "arrayliteral", type, items: fields.map((field) => {
+    const listed = (fields2) => ({ kind: "arrayliteral", type, items: fields2.map((field) => {
       const key = ctx.textLiteral(field.key);
       if (method === "keys") return key;
       const read4 = fieldRead(field, object);
@@ -79374,6 +79399,7 @@ function analyzeProgram(input, project, options, types) {
   const allGaps = { flags: /* @__PURE__ */ new Map(), problems: /* @__PURE__ */ new Set() }, someGaps = { flags: /* @__PURE__ */ new Map(), problems: /* @__PURE__ */ new Set() };
   const lower = (source2, program2, testedWrites, hold, opaqueNever) => {
     const result = analyzeSource(source2, program2, project, {
+      sourceFiles: options.sourceFiles,
       testedWrites,
       hold,
       opaqueNever,
@@ -79963,7 +79989,7 @@ function rememberTypes(checker, stale) {
   rememberingCheckers.set(checker, remembering);
   return remembering;
 }
-function analyzeSharing(source, program, project, { needed = [], opaqueNever = false, allowPackages = [], compilePackages = [], units: units2, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = /* @__PURE__ */ new Map(), erased: erased2 = /* @__PURE__ */ new Map(), distinct = /* @__PURE__ */ new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {
+function analyzeSharing(source, program, project, { needed = [], sourceFiles = false, opaqueNever = false, allowPackages = [], compilePackages = [], units: units2, interopPackages = [], environment = [], browser = false, classNames, hiddenFields = /* @__PURE__ */ new Map(), erased: erased2 = /* @__PURE__ */ new Map(), distinct = /* @__PURE__ */ new Set(), runtimeLoad = false, testedWrites = false, hold = false, claimed = () => {
 }, stopping = () => {
 }, narrowing = () => {
 }, unproven = () => {
@@ -80596,17 +80622,17 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   const FORMATTER_TYPE = /host<(?:datetimeformat|numberformat|pluralrules|listformat|relativetimeformat|displaynames|collator|segmenter)>/u;
   const comparedFormatters = (values) => values.some((value) => FORMATTER_TYPE.test(value.type));
   function icuSpecIndex(kind, text2) {
-    const fields = text2.split("|");
-    if (fields[0] !== "word") fields.push(fields.pop().split(";").map((entry) => {
+    const fields2 = text2.split("|");
+    if (fields2[0] !== "word") fields2.push(fields2.pop().split(";").map((entry) => {
       const parts3 = entry.split(",");
       const payload = Number(parts3[3]);
       if (!icuData.payloads.includes(payload)) icuData.payloads.push(payload);
       parts3[3] = String(icuData.payloads.indexOf(payload));
       return parts3.join(",");
     }).join(";"));
-    if (fields[0] === "word" && containingCall) failWordContaining(containingCall);
+    if (fields2[0] === "word" && containingCall) failWordContaining(containingCall);
     const list = kind === "Collator" ? icuData.collators : icuData.segmenters;
-    const spec = fields.join("|");
+    const spec = fields2.join("|");
     if (!list.includes(spec)) list.push(spec);
     return numberIr("f64", String(list.indexOf(spec)));
   }
@@ -81482,7 +81508,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     for (const field of record.fields) markSource(field, own(checker.getPropertyOfType(type, field.name)));
   }
   function buildRecord(type, pending2, properties2, index) {
-    const fields = [];
+    const fields2 = [];
     const indexValue = index && ownedType(index.type);
     if (index && (!indexValue || hasFn(indexValue) || indexValue === "dataview")) return void 0;
     if (index) shareSymbolCollection(indexValue, index.declaration ?? properties2[0].declarations?.[0] ?? source);
@@ -81512,33 +81538,33 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         }
         continue;
       }
-      const alias = symbol && fields.find((previous) => previous.name === symbol);
+      const alias = symbol && fields2.find((previous) => previous.name === symbol);
       if (alias) {
         if (alias.type !== field || definedOf(field)) fail2(key, "aliases of one Symbol.for key need the same required field type");
         continue;
       }
       const declared5 = { name: symbol || property2.name, type: field };
       fieldSources.set(declared5, [{ type: checker.getTypeOfSymbol(property2), subst: typeSubst }]);
-      fields.push(declared5);
+      fields2.push(declared5);
     }
-    if (!index) fields.push(...hiddenFieldsOf(fields));
+    if (!index) fields2.push(...hiddenFieldsOf(fields2));
     let table;
     if (index) {
       table = symbolTable(indexValue);
-      fields.push({ name: table.key, type: "class<" + table.name + ">" });
+      fields2.push({ name: table.key, type: "class<" + table.name + ">" });
     }
-    const shape = JSON.stringify(fields.map((f) => [f.name, f.type]).sort());
+    const shape = JSON.stringify(fields2.map((f) => [f.name, f.type]).sort());
     const own = pending2.name && recordList.length === known && !table ? "recursive:" + shape.replaceAll(`record<${pending2.name}>`, "record<>") : void 0;
     let record = recordsByShape.get(pending2.name ? own : shape);
     if (record && pending2.name) recursiveRecords.delete(pending2.name);
     if (!record && own) {
-      record = { name: pending2.name, fields };
+      record = { name: pending2.name, fields: fields2 };
       recordsByShape.set(own, record);
       markDeclared(record, type);
       recordList.push(record);
     }
     if (!record) {
-      record = { name: pending2.name ?? recordName(type), fields };
+      record = { name: pending2.name ?? recordName(type), fields: fields2 };
       recordsByShape.set(shape, record);
       markDeclared(record, type);
       recordList.push(record);
@@ -81563,14 +81589,14 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   const noteFlow = (from, to, node, excluded = []) => {
     if (recordOf(from) !== recordOf(to)) recordFlows.push({ from: recordOf(from), to: recordOf(to), node, excluded });
   };
-  function declaredStructure(fields, seen = []) {
-    return "{" + fields.filter((field) => !field.hidden && !/^tsrOwn\d/u.test(field.name)).map((field) => field.name + ":" + field.type.replace(/record<([A-Za-z0-9]+)>/gu, (text2, name) => {
+  function declaredStructure(fields2, seen = []) {
+    return "{" + fields2.filter((field) => !field.hidden && !/^tsrOwn\d/u.test(field.name)).map((field) => field.name + ":" + field.type.replace(/record<([A-Za-z0-9]+)>/gu, (text2, name) => {
       const record = !seen.includes(name) && recordList.find((record2) => record2.name === name);
       return record ? declaredStructure(record.fields, [...seen, name]) : text2;
     })).sort().join() + "}";
   }
-  function hiddenFieldsOf(fields) {
-    const hidden = hiddenFields.get(declaredStructure(fields));
+  function hiddenFieldsOf(fields2) {
+    const hidden = hiddenFields.get(declaredStructure(fields2));
     return [...hidden ?? []].map(([name, { sources, node }]) => {
       const parts3 = hiddenParts(sources);
       const types = [...parts3.types.keys()];
@@ -81671,10 +81697,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       }
     }
     if (!found.size) return;
-    for (const [name, fields] of found) {
+    for (const [name, fields2] of found) {
       const key = declaredStructure(record(name).fields);
       if (!hiddenFields.has(key)) hiddenFields.set(key, /* @__PURE__ */ new Map());
-      for (const [field, sources] of fields) hiddenFields.get(key).set(field, { sources, node: hiddenNode.get(name + "." + field) });
+      for (const [field, sources] of fields2) hiddenFields.get(key).set(field, { sources, node: hiddenNode.get(name + "." + field) });
     }
     throw HIDDEN_FIELDS;
   }
@@ -81800,32 +81826,32 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     });
     const relativePart = union2.aliasSymbol?.name === "RelativeTimeFormatPart" && union2.aliasSymbol.parent?.name === "Intl" && isDefaultLibrary(union2.aliasSymbol.declarations[0].getSourceFile());
     if (!discriminant && !relativePart && !(loose && members2.every((member) => !(member.symbol?.flags & typescript_default.SymbolFlags.Class) && !classInstance(member) && checker.getPropertiesOfType(member).length))) return void 0;
-    const fields = /* @__PURE__ */ new Map();
+    const fields2 = /* @__PURE__ */ new Map();
     for (const member of members2) {
       if (member.getCallSignatures().length || checker.getIndexInfosOfType(member).length) return void 0;
       for (const property2 of checker.getPropertiesOfType(member)) {
         if (property2.flags & (typescript_default.SymbolFlags.Method | typescript_default.SymbolFlags.Accessor) || !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(property2.name)) return void 0;
         const declared5 = checker.getTypeOfSymbol(property2);
         if (declared5.flags & typescript_default.TypeFlags.Undefined) {
-          const known2 = fields.get(property2.name);
-          fields.set(property2.name, { defined: known2?.defined, optional: true, count: (known2?.count ?? 0) + 1 });
+          const known2 = fields2.get(property2.name);
+          fields2.set(property2.name, { defined: known2?.defined, optional: true, count: (known2?.count ?? 0) + 1 });
           continue;
         }
         const type = ownedType(declared5);
         if (!type || type === "bytes" || type === "dataview" || hasFn(type)) return void 0;
         const defined = definedOf(type) ?? type;
-        const known = fields.get(property2.name);
+        const known = fields2.get(property2.name);
         if (known && known.defined === void 0) {
-          fields.set(property2.name, { defined, optional: true, count: known.count + 1 });
+          fields2.set(property2.name, { defined, optional: true, count: known.count + 1 });
           continue;
         }
         const held2 = known && known.defined !== defined ? mixedDiscriminant(members2, property2.name, known.defined, defined) ?? variantFieldUnion(known.defined, defined, pending2) : defined;
         if (!held2) return void 0;
-        fields.set(property2.name, { defined: held2, optional: Boolean(known?.optional) || type !== defined || Boolean(property2.flags & typescript_default.SymbolFlags.Optional), count: (known?.count ?? 0) + 1 });
+        fields2.set(property2.name, { defined: held2, optional: Boolean(known?.optional) || type !== defined || Boolean(property2.flags & typescript_default.SymbolFlags.Optional), count: (known?.count ?? 0) + 1 });
       }
     }
-    if ([...fields.values()].some((field) => field.defined === void 0)) return void 0;
-    const list = [...fields].map(([name2, field]) => ({
+    if ([...fields2.values()].some((field) => field.defined === void 0)) return void 0;
+    const list = [...fields2].map(([name2, field]) => ({
       name: name2,
       type: field.optional || field.count < members2.length ? optionalOf2(field.defined) : field.defined
     }));
@@ -81859,23 +81885,23 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   function tupleRecord(type) {
     const { elementFlags, hasRestElement } = type.target;
     if (hasRestElement || elementFlags.some((flag) => !(flag & typescript_default.ElementFlags.Required))) return void 0;
-    const fields = [];
+    const fields2 = [];
     for (const [index, element] of checker.getTypeArguments(type).entries()) {
       const field = element.flags === typescript_default.TypeFlags.Void ? "unit" : toFunc(rooted(ownedType(element)));
       if (!field || field === "bytes" || field === "dataview" || hasFn(field)) return void 0;
-      fields.push({ name: "_" + index, type: field });
+      fields2.push({ name: "_" + index, type: field });
     }
-    return tupleFromFields(fields);
+    return tupleFromFields(fields2);
   }
-  function tupleFromFields(fields) {
-    if (!fields.length) return void 0;
-    const shape = JSON.stringify(["tuple", ...fields.map((field) => field.type)]);
+  function tupleFromFields(fields2) {
+    if (!fields2.length) return void 0;
+    const shape = JSON.stringify(["tuple", ...fields2.map((field) => field.type)]);
     let record = recordsByShape.get(shape);
     if (!record) {
-      let name = "Tuple" + fields.length;
-      for (let n = 2; recordNames.has(name); n++) name = "Tuple" + fields.length + "N" + n;
+      let name = "Tuple" + fields2.length;
+      for (let n = 2; recordNames.has(name); n++) name = "Tuple" + fields2.length + "N" + n;
       recordNames.add(name);
-      record = { name, fields };
+      record = { name, fields: fields2 };
       recordsByShape.set(shape, record);
       recordList.push(record);
       tupleRecords.add(name);
@@ -81900,9 +81926,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         liveProperties.add(to);
       }
     }
-    for (const { from, to, fields } of copiedReads) {
+    for (const { from, to, fields: fields2 } of copiedReads) {
       const index = liveProperties.has(from) ? recordList.find((record) => record.fields.includes(to)).fields.indexOf(to) : -1;
-      if (index >= 0) fields()[index] = { kind: "liveproperty", read: fields()[index] };
+      if (index >= 0) fields2()[index] = { kind: "liveproperty", read: fields2()[index] };
     }
   }
   function recordRead(field, input) {
@@ -81911,17 +81937,17 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     propertyReads.get(field).push(read4);
     return read4;
   }
-  function recordLiteral(type, fields, own = () => TRUE, order) {
+  function recordLiteral(type, fields2, own = () => TRUE, order) {
     if (!tupleOf(type)) {
       const name = recordOf(type);
       if (!recordCreations.has(name)) recordCreations.set(name, []);
-      recordCreations.get(name).push({ fields, own, order });
+      recordCreations.get(name).push({ fields: fields2, own, order });
     }
     recordFields(type).forEach((field, index) => {
       if (!propertyValues.has(field)) propertyValues.set(field, []);
-      propertyValues.get(field).push({ fields, index });
+      propertyValues.get(field).push({ fields: fields2, index });
     });
-    return { kind: "recordliteral", type, fields };
+    return { kind: "recordliteral", type, fields: fields2 };
   }
   function propertyGetter(type, value) {
     remadeFunction = true;
@@ -81949,13 +81975,13 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         delete read4.name;
         Object.assign(read4, { kind: "callfunc", callee, args: [] });
       }
-      for (const { fields, index } of propertyValues.get(field) ?? []) {
-        const value = fields[index];
+      for (const { fields: fields2, index } of propertyValues.get(field) ?? []) {
+        const value = fields2[index];
         if (value.kind === "liveproperty") {
-          fields[index] = propertyGetter(field.type, value.read);
+          fields2[index] = propertyGetter(field.type, value.read);
         } else {
           const name = "__tsr_property_value" + chainCount++;
-          fields[index] = { kind: "bind", name, value, then: propertyGetter(field.type, { kind: "variable", name }) };
+          fields2[index] = { kind: "bind", name, value, then: propertyGetter(field.type, { kind: "variable", name }) };
         }
       }
       field.type = `func<${field.type}>`;
@@ -82002,10 +82028,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     });
     const groups = rankedFields.get(name);
     if (groups[group2]) return;
-    const fields = groups.all.filter((key) => keyGroup(key) === group2);
-    groups[group2] = fields;
-    if (!fields.length) return;
-    for (const field of fields) presenceBit(name, field);
+    const fields2 = groups.all.filter((key) => keyGroup(key) === group2);
+    groups[group2] = fields2;
+    if (!fields2.length) return;
+    for (const field of fields2) presenceBit(name, field);
     for (const { order } of recordCreations.get(name) ?? []) {
       if (group2 === "names" && order?.steps && (order.counted || !order.names)) {
         order.counted = true;
@@ -83154,11 +83180,11 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const shared = sharedCollectionOf(unwrapped3);
       const dictType = shared?.sharedCollection ?? unwrapped3;
       const valType = dictOf(dictType);
-      const fields = valType && recordFields(value.type);
-      if (fields) observeRecord(value.type);
-      if (fields && fields.every((field) => field.type === valType || definedOf(valType) === field.type)) {
+      const fields2 = valType && recordFields(value.type);
+      if (fields2) observeRecord(value.type);
+      if (fields2 && fields2.every((field) => field.type === valType || definedOf(valType) === field.type)) {
         const build = (input) => {
-          const entries = fields.map((field) => ({
+          const entries = fields2.map((field) => ({
             key: Array.from({ length: field.name.length }, (_, i) => field.name.charCodeAt(i)),
             value: coerce({ type: field.type, ir: recordRead(field, input) }, valType, node)
           }));
@@ -83245,7 +83271,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     orderFacts(recordOf(dst)).includes.add(recordOf(value.type));
     noteFlow(value.type, dst, node);
     const present = /* @__PURE__ */ new Map();
-    const fields = dstFields.map((field) => {
+    const fields2 = dstFields.map((field) => {
       const match = srcFields.find((candidate) => candidate.name === field.name);
       if (mayBeUndefined(field.type)) {
         notePresence(presenceKey(dst, field.name), match ? copiedPresence(value.type, match) : { facts: ["missing"], edges: [] });
@@ -83270,12 +83296,12 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           }
         };
       }
-      copiedReads.push({ from: match, to: field, target: recordOf(dst), node, fields: () => fields });
+      copiedReads.push({ from: match, to: field, target: recordOf(dst), node, fields: () => fields2 });
       return coerce(read4, field.type, node);
     });
     const literal = recordLiteral(
       dst,
-      fields,
+      fields2,
       (key) => present.has(key) ? ownField(value.type, present.get(key), held2) : FALSE,
       { names: [], symbols: [], source: { type: value.type, ir: held2 } }
     );
@@ -83356,11 +83382,11 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const context = checker.getContextualType(node);
     if (!context || !checker.isArrayType(context) || context.symbol?.name !== "ReadonlyArray") return void 0;
     const types = checker.getTypeArguments(checker.getTypeAtLocation(node));
-    const fields = recordFields(value.type);
-    if (!fields || fields.length !== types.length) return void 0;
+    const fields2 = recordFields(value.type);
+    if (!fields2 || fields2.length !== types.length) return void 0;
     const name = "__tsr_tuple" + chainCount++;
     const input = value.ir.kind === "variable" ? value.ir : { kind: "variable", name };
-    const list = { kind: "arrayliteral", type: target, items: fields.map((field, index) => coerce({ type: field.type, ir: { kind: "field", input, name: field.name }, checked: types[index] }, wanted, node)) };
+    const list = { kind: "arrayliteral", type: target, items: fields2.map((field, index) => coerce({ type: field.type, ir: { kind: "field", input, name: field.name }, checked: types[index] }, wanted, node)) };
     return input === value.ir ? list : { kind: "bind", name, value: value.ir, then: list };
   }
   function readOnlyTarget(node) {
@@ -84507,7 +84533,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   function unsupportedUnion(type, name, depth) {
     const members2 = type.types;
     const objects = members2.filter((member) => member.flags & typescript_default.TypeFlags.Object && !checker.isArrayType(member) && !checker.isTupleType(member) && !member.getCallSignatures().length && !classInstance(member));
-    const fields = /* @__PURE__ */ new Map();
+    const fields2 = /* @__PURE__ */ new Map();
     for (const member of members2) {
       if (objects.includes(member) && objects.length > 1) {
         for (const property2 of checker.getPropertiesOfType(member)) {
@@ -84516,11 +84542,11 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           if (!lowered && !describedAlready(field)) return `${name} (field ${property2.name}: ${unsupportedType(field, depth + 1)})`;
           if (!lowered) continue;
           const held2 = definedOf(lowered) ?? nullishOf(lowered) ?? lowered;
-          const known = fields.get(property2.name);
+          const known = fields2.get(property2.name);
           if (known && known.held !== held2 && !variantFieldUnion(known.held, held2, {})) {
             return `${name} (field ${property2.name} is ${typeName(known.field)} in one member and ${typeName(field)} in another)`;
           }
-          fields.set(property2.name, { held: held2, field });
+          fields2.set(property2.name, { held: held2, field });
         }
       } else if (!ownedType(member) && !describedAlready(member)) return `${name} (member ${unsupportedType(member, depth + 1)})`;
     }
@@ -86278,14 +86304,14 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     ) };
   }
   function importGroup(node, locals) {
-    const fields = [];
+    const fields2 = [];
     const items = importGroups.get(node).items.map((item, index) => {
       const value = typescript_default.isOmittedExpression(item) ? { type: "unit", ir: UNIT } : promises.tupleItem(item, locals);
       const type2 = promisedOf(value.type) ?? value.type;
-      fields.push({ name: "_" + index, type: type2 === "void" ? "unit" : type2 });
+      fields2.push({ name: "_" + index, type: type2 === "void" ? "unit" : type2 });
       return value.ir;
     });
-    const type = `promise<${tupleFromFields(fields)}>`;
+    const type = `promise<${tupleFromFields(fields2)}>`;
     return { type, ir: { kind: "promisealltuple", type, items, settled: false } };
   }
   function commonJsDefault(call) {
@@ -86553,12 +86579,12 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     (function walk3(type2, constant) {
       type2 = definedOf(type2) ?? nullishOf(type2) ?? type2;
       const inside5 = sharedCollectionOf(type2)?.sharedCollection ?? type2;
-      const fields = recordFields(inside5);
-      if (fields) {
+      const fields2 = recordFields(inside5);
+      if (fields2) {
         if (seen.has(inside5)) return;
         seen.add(inside5);
         const tuple = tupleOf(inside5);
-        for (const field of fields) walk3(field.type, () => tuple ? aliasesOf().heldConstant() : aliasesOf().fieldConstant(field.name));
+        for (const field of fields2) walk3(field.type, () => tuple ? aliasesOf().heldConstant() : aliasesOf().fieldConstant(field.name));
         return;
       }
       for (const part of unionOf(inside5) ?? []) walk3(part, constant);
@@ -87971,11 +87997,11 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       if (unionArray(type)) type = unionArray(type);
       if (!tupleOf(type) && !elementOf(type)) type = unshared(valueType(checker.getTypeAtLocation(node))) ?? type;
       if (tupleOf(type)) {
-        const fields = tupleOf(type);
-        if (node.elements.length !== fields.length || node.elements.some((item) => typescript_default.isSpreadElement(item) || typescript_default.isOmittedExpression(item))) {
+        const fields2 = tupleOf(type);
+        if (node.elements.length !== fields2.length || node.elements.some((item) => typescript_default.isSpreadElement(item) || typescript_default.isOmittedExpression(item))) {
           fail2(node, "a tuple literal must list every element");
         }
-        const values = node.elements.map((item, index) => coerce(owned(expression(item, locals), item), fields[index].type, item));
+        const values = node.elements.map((item, index) => coerce(owned(expression(item, locals), item), fields2[index].type, item));
         return { type, ir: { kind: "recordliteral", type, fields: values } };
       }
       if (!elementOf(type)) type = unshared(valueType(checker.getTypeAtLocation(node)));
@@ -88296,14 +88322,14 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         const part = unionPart(checker.getTypeAtLocation(node));
         if (part?.root.unionRoot && classType(part.root) === type) type = `record<${part.name}>`;
       }
-      const fields = recordFields(type);
-      if (!fields && node.properties.some((property2) => property2.name && (typescript_default.isIdentifier(property2.name) || typescript_default.isStringLiteral(property2.name)) && property2.name.text === "then")) {
+      const fields2 = recordFields(type);
+      if (!fields2 && node.properties.some((property2) => property2.name && (typescript_default.isIdentifier(property2.name) || typescript_default.isStringLiteral(property2.name)) && property2.name.text === "then")) {
         const unnamed = node.properties.find((property2) => property2.name && typescript_default.isComputedPropertyName(property2.name) && !checker.getTypeAtLocation(property2.name.expression).isStringLiteral());
         if (unnamed) {
           fail2(unnamed.name, `a thenable object literal with a key computed at run time or of several possible names (${unnamed.name.getText()}) is unsupported: the key must have one string literal type naming an identifier`);
         }
       }
-      if (!fields) {
+      if (!fields2) {
         for (const property2 of node.properties) {
           if (!unionRoots.length || !typescript_default.isSpreadAssignment(property2)) continue;
           const spread = valueType(checker.getNonNullableType(checker.getTypeAtLocation(stripAssertions(property2.expression))));
@@ -88312,7 +88338,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         fail2(node, "object literal does not have a supported record type");
       }
       const table = indexedRecords.get(recordOf(type));
-      const fieldOf = (name) => fields.find((field) => field.name === name);
+      const fieldOf = (name) => fields2.find((field) => field.name === name);
       const current = /* @__PURE__ */ new Map();
       const assign = (name, value, property2) => {
         const previous = current.get(name);
@@ -88368,7 +88394,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         return property2.name.text;
       };
       if (table && node.properties.some(typescript_default.isSpreadAssignment)) {
-        return indexedSpread(node, type, fields, table, locals, plainName3, plainValue2);
+        return indexedSpread(node, type, fields2, table, locals, plainName3, plainValue2);
       }
       const written4 = (value, node2) => ({ facts: mayBeUndefined(value.type) && !emptyIsNull(value, node2) ? ["undefined"] : [], edges: [] });
       const MISSING = { facts: ["missing"], edges: [] };
@@ -88543,7 +88569,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           }
           const sourceType = member?.part ?? checker.getNonNullableType(checker.getTypeAtLocation(part?.source ?? spread));
           noteFlow(input.type, type, spread);
-          for (const field2 of fields) {
+          for (const field2 of fields2) {
             if (!field2.hidden && !sourceFields.some((own) => own.name === field2.name)) observeRecord(input.type, field2.name);
           }
           for (const sourceField of sourceFields) {
@@ -88621,15 +88647,15 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         const ir3 = { kind: "objnew", class: table.name, fields: [{ kind: "mapliteral", type: table.type, entries }] };
         assign(table.key, { ir: ir3, pure: true }, node);
       }
-      const groups = noteLiteralOrder(type, node, fields, plainName3, steps);
-      const values = fields.map((field) => {
+      const groups = noteLiteralOrder(type, node, fields2, plainName3, steps);
+      const values = fields2.map((field) => {
         const value = current.get(field.name);
         if (mayBeUndefined(field.type)) notePresence(presenceKey(type, field.name), value?.origin ?? MISSING);
         if (value) return value.ir;
         if (definedOf(field.type) || nullishOf(field.type)) return { kind: "undefined", type: field.type };
         fail2(node, "missing property " + field.name);
       });
-      const positions = new Map(fields.map((field, index) => [field.name, index]));
+      const positions = new Map(fields2.map((field, index) => [field.name, index]));
       const order = [...current.keys()].map((name) => positions.get(name)).filter((index) => !["literal", "textliteral", "nonfinite", "undefined"].includes(values[index].kind));
       let prefix = order.length;
       while (prefix && (prefix === order.length || order[prefix - 1] < order[prefix])) prefix--;
@@ -90266,9 +90292,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       return void 0;
     });
     const type = valueType(checker.getTypeAtLocation(node));
-    const fields = choices.flatMap((found) => found ?? [void 0]).map((choice) => choice?.member);
-    if (!type || !fields.every((field) => field?.kind === "field" && field.type === fields[0].type)) return void 0;
-    const core = definedOf(fields[0].type) ?? nullishOf(fields[0].type) ?? fields[0].type;
+    const fields2 = choices.flatMap((found) => found ?? [void 0]).map((choice) => choice?.member);
+    if (!type || !fields2.every((field) => field?.kind === "field" && field.type === fields2[0].type)) return void 0;
+    const core = definedOf(fields2[0].type) ?? nullishOf(fields2[0].type) ?? fields2[0].type;
     if (isCollection(core)) failShared(node, shareableKind(core), "reading a collection by a key that names one of several properties copies it, which JavaScript would share");
     const object = expression(node.expression, locals);
     if (definedOf(object.type) || nullishOf(object.type)) return void 0;
@@ -90284,7 +90310,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         yes: load4(choice),
         no: rest
       }), load4(found.at(-1)));
-      return coerce(narrowRead({ type: fields[0].type, ir: ir3 }, node), type, node);
+      return coerce(narrowRead({ type: fields2[0].type, ir: ir3 }, node), type, node);
     };
     const is = (at) => ({ kind: "binary", op: "===", left: key, right: recordKeyIr(names2[at], locals) });
     let ir2 = read4(choices.at(-1));
@@ -90304,8 +90330,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const once = symbol || !isPure(node.expression) || !isPure(node.argumentExpression);
     const names2 = fieldKeys(node);
     if (!names2) return void 0;
-    const fields = recordFields(input.type);
-    const chosen = names2.map((name2) => name2 !== void 0 && fields.find((field) => field.name === name2));
+    const fields2 = recordFields(input.type);
+    const chosen = names2.map((name2) => name2 !== void 0 && fields2.find((field) => field.name === name2));
     let type = valueType(checker.getTypeAtLocation(node));
     if (!chosen.length || chosen.some((field) => !field) || !type) return void 0;
     if (chosen.some((field) => funcOf(definedOf(field.type) ?? field.type))) type = toFunc(type) ?? type;
@@ -90349,7 +90375,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   function unknownKey(type) {
     return { kind: "unwrap", value: { kind: "undefined", type: optionalOf2(type) } };
   }
-  function indexedSpread(node, type, fields, table, locals, plainName3, plainValue2) {
+  function indexedSpread(node, type, fields2, table, locals, plainName3, plainValue2) {
     const facts = orderFacts(recordOf(type));
     facts.dynamicNames = true;
     const bindings = [], parts3 = [], reads2 = [];
@@ -90370,7 +90396,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       { kind: "extremum", op: "max", args: [initialRank, ...positions.values()] }
     ));
     const write2 = (key, value, guard, origin, position3, site) => {
-      const field = fields.find((field2) => field2.name === key);
+      const field = fields2.find((field2) => field2.name === key);
       if (!field) fail2(site, "an indexed record spread needs matching named fields");
       shareSymbolCollection(field.type, site);
       const previous = values.get(key);
@@ -90448,7 +90474,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     }
     for (const property2 of node.properties) propertyAt(property2, TRUE);
     const merged = parts3.length === 0 ? empty() : parts3.length === 1 ? parts3[0] : { kind: "mapmerge", type: table.type, parts: parts3 };
-    const items = fields.map((field) => {
+    const items = fields2.map((field) => {
       if (field.name === table.key) return { kind: "objnew", class: table.name, fields: [merged] };
       const value = values.get(field.name);
       if (mayBeUndefined(field.type)) notePresence(presenceKey(type, field.name), value?.origin ?? { facts: ["missing"], edges: [] });
@@ -90497,7 +90523,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const some = coerce(value, type, source2), none = { kind: "undefined", type };
     return { type, ir: { kind: "conditional", test: chosen.ir, yes: when ? some : none, no: when ? none : some } };
   }
-  function noteLiteralOrder(type, node, fields, plainName3, steps) {
+  function noteLiteralOrder(type, node, fields2, plainName3, steps) {
     const name = recordOf(type);
     if (tupleOf(type)) return;
     const facts = orderFacts(name);
@@ -90515,7 +90541,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     };
     const unfixed = (property2, ...types) => {
       const sources = types.map((type2) => definedOf(type2) ?? type2);
-      if (!steps || sources.some((type2) => !recordOf(type2) || tupleOf(type2) || recordFields(type2).some((field) => symbolNames.has(field.name) || !fields.some((own) => own.name === field.name)))) facts.unknown ??= property2;
+      if (!steps || sources.some((type2) => !recordOf(type2) || tupleOf(type2) || recordFields(type2).some((field) => symbolNames.has(field.name) || !fields2.some((own) => own.name === field.name)))) facts.unknown ??= property2;
       else {
         count();
         for (const type2 of sources) if (recordOf(type2) !== name) facts.includes.add(recordOf(type2));
@@ -90596,11 +90622,11 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         const always = !part && !definedOf(sourceType);
         sourceType = definedOf(sourceType) ?? sourceType;
         const source2 = recordOf(sourceType) && !tupleOf(sourceType) && recordFields(sourceType);
-        if (!source2 || source2.some((field) => !fields.some((own) => own.name === field.name))) {
+        if (!source2 || source2.some((field) => !fields2.some((own) => own.name === field.name))) {
           facts.unknown ??= property2;
           return;
         }
-        if (fields.length === 1) return;
+        if (fields2.length === 1) return;
         if (index !== 0 && source2.every((field) => settled.has(field.name))) return;
         if (index !== 0) {
           const had = (key2) => keys.includes(key2) || base?.fields.some((field) => field.name === key2) || brought.includes(key2);
@@ -90714,10 +90740,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       for (let link = current; link; link = link.base) chain.unshift(link);
       const builtinBase = chain.find((link) => !link.node || !typescript_default.isClassLike(link.node)) ?? (chain[0].node.heritageClauses?.some((clause) => clause.token === K99.ExtendsKeyword) ? chain[0] : void 0);
       if (builtinBase) fail2(source2, `copying an instance of ${current.name}, whose base is not a class of the program, is unsupported`);
-      const fields = chain.flatMap((link) => link.fields);
-      const hidden = fields.find((field) => field.key.startsWith("#"));
+      const fields2 = chain.flatMap((link) => link.fields);
+      const hidden = fields2.find((field) => field.key.startsWith("#"));
       if (hidden) fail2(source2, `copying an instance of ${current.name} leaves out its private name ${hidden.key}, which is unsupported`);
-      for (const field of fields) {
+      for (const field of fields2) {
         const type = definedOf(field.type) ?? nullishOf(field.type) ?? field.type;
         const kinds = [...unionOf(type) ?? [type]].filter(isCollection);
         for (const kind of kinds) {
@@ -90728,7 +90754,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           if (inner3 && !aliasesOf().heldConstant()) failShared(node, shareableKind(inner3), `the copy would share what field ${field.key} holds, which is changed or compared`);
         }
       }
-      return { kind: "objnew", class: current.name, fields: fields.map((field) => ({ kind: "load", target: { kind: "field", object, field: field.ir } })) };
+      return { kind: "objnew", class: current.name, fields: fields2.map((field) => ({ kind: "load", target: { kind: "field", object, field: field.ir } })) };
     };
     const abstract = (current) => current.node.modifiers?.some((modifier2) => modifier2.kind === K99.AbstractKeyword);
     const below = classList.filter((other) => other !== info && extendsClass(other, info) && !abstract(other)).sort((a, b) => a.depth - b.depth);
@@ -90756,7 +90782,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const keysOnly = !paired && (symbols2 || method === "keys");
     const table = symbols2 && indexedRecords.get(recordOf(input.type));
     if (table) return { type: arrayOf("symbol"), ir: { kind: "mapkeys", input: { kind: "load", target: symbolTarget(table, input) } } };
-    const fields = recordFields(input.type).filter((field) => symbolNames.has(field.name) === symbols2);
+    const fields2 = recordFields(input.type).filter((field) => symbolNames.has(field.name) === symbols2);
     const source2 = part ?? checker.getNonNullableType(typeAt2(node.arguments[0]));
     const variantOnly = (field) => unionRecordNames.has(recordOf(input.type)) && !recordProperty(source2, field.name);
     const optional = (field) => {
@@ -90764,7 +90790,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const property2 = recordProperty(source2, field.name);
       return property2 ? canLack(property2, field) : Boolean(definedOf(field.type));
     };
-    const sparse = fields.some(optional);
+    const sparse = fields2.some(optional);
     let type = paired ? arrayOf(tupleFromFields([{ name: "_0", type: "symbol" }, { name: "_1", type: DYN }])) : keysOnly ? arrayOf(symbols2 ? "symbol" : "text") : unshared(valueType(checker.getTypeAtLocation(node)));
     if (!elementOf(type) && typescript_default.isAsExpression(node.parent)) {
       const claimed2 = unshared(valueType(checker.getTypeAtLocation(node.parent)));
@@ -90776,10 +90802,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         const written3 = property2?.valueDeclaration?.type;
         return !exact || !written3 || !(property2.flags & typescript_default.SymbolFlags.Optional) || ((type2) => (type2.isUnion() ? type2.types : [type2]).some((part2) => part2.flags & typescript_default.TypeFlags.Undefined))(checker.getTypeFromTypeNode(written3));
       };
-      if (listed2 && (mayBeUndefined(listed2) || fields.every((field) => field.type === listed2 || !mayBeUndefined(field.type) || !holdsUndefined(field)))) type = claimed2;
+      if (listed2 && (mayBeUndefined(listed2) || fields2.every((field) => field.type === listed2 || !mayBeUndefined(field.type) || !holdsUndefined(field)))) type = claimed2;
     }
     if (!elementOf(type)) {
-      const types = [...new Set(fields.map((field) => field.type))];
+      const types = [...new Set(fields2.map((field) => field.type))];
       const fieldType = types.length > 1 ? unionType(types) : types[0] ?? "text";
       if (types.length > 1 && !unionOf(fieldType)) held.needing([input.type, ...types], () => fail2(node, operation + " needs a supported union of field types"));
       if (types.length > 1 && types.some((t) => recordOf(t) && !sharedRecords.has(recordOf(t)))) {
@@ -90791,7 +90817,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const pair = tupleOf(element);
     const value = method === "values" ? element : pair?.[0].type === (paired ? "symbol" : "text") ? pair[1]?.type : elementOf(element ?? "") === "text" ? "text" : void 0;
     if (!element || !keysOnly && !value) fail2(node, operation + " needs record fields with a supported element type");
-    const listed = !keysOnly && fields.find((field) => isCollection(definedOf(field.type) ?? nullishOf(field.type) ?? field.type));
+    const listed = !keysOnly && fields2.find((field) => isCollection(definedOf(field.type) ?? nullishOf(field.type) ?? field.type));
     if (listed) {
       failShared(
         node,
@@ -90801,7 +90827,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     }
     const name = "__tsr_enumerate" + chainCount++;
     const shared = sharedRecords.get(recordOf(input.type));
-    const ordered = fields.map((field) => {
+    const ordered = fields2.map((field) => {
       const key = recordKeyIr(field.name, locals);
       const object = { kind: "variable", name };
       const read4 = shared ? { kind: "load", target: { kind: "field", object, field: shared.members.get(field.name).ir } } : recordRead(field, object);
@@ -90827,7 +90853,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       } : part2 };
     });
     const items = ordered.map((field) => field.item);
-    const mutableOrder = sparse && shared && fields.length > 1;
+    const mutableOrder = sparse && shared && fields2.length > 1;
     const then = sparse ? { kind: "arrayconcat", type, parts: items } : { kind: "arrayliteral", type, items };
     enumerations.push({ node, operation, shape: { name: recordOf(input.type), fields: ordered }, items, mutableOrder, then, name });
     return { type, ir: { kind: "bind", name, value: input.ir, then } };
@@ -91216,8 +91242,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const declaration = symbol?.valueDeclaration;
     if (declaration && typescript_default.isVariableDeclaration(declaration) && typescript_default.isVariableStatement(declaration.parent?.parent) && typescript_default.isSourceFile(declaration.parent.parent.parent)) {
       const primitive2 = (type) => ["f64", "text", "bool"].includes(nullishOf(type) ?? definedOf(type) ?? type);
-      const fields = typescript_default.isSpreadAssignment(identifier.parent) && recordFields(valueType(typeAt2(identifier)));
-      if (Array.isArray(fields) && fields.every((field) => primitive2(field.type))) return;
+      const fields2 = typescript_default.isSpreadAssignment(identifier.parent) && recordFields(valueType(typeAt2(identifier)));
+      if (Array.isArray(fields2) && fields2.every((field) => primitive2(field.type))) return;
       fail2(node, `the module's record ${identifier.text} cannot become a dynamically typed value (thrown, or passed as unknown): JavaScript would share the object, so a change made through the dynamic value would also change the module's record, but here it would change a copy; throw or pass a new object (\`{ ...${identifier.text} }\` when its fields are strings, numbers and booleans)`);
     }
     if (!declaration || typescript_default.isParameter(declaration) || !currentFunction || !(declaration.pos >= currentFunction.pos && declaration.end <= currentFunction.end)) {
@@ -91325,8 +91351,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         fail2(context, "the JSON reviver context needs a plain parameter name");
       }
       const type = checker.getNonNullableType(checker.getTypeAtLocation(context.name));
-      const fields = checker.getPropertiesOfType(type);
-      if (!(type.flags & typescript_default.TypeFlags.Any) && valueType(type) !== DYN && !(fields.length === 1 && fields[0].name === "source" && fields[0].flags & typescript_default.SymbolFlags.Optional && valueType(checker.getTypeOfSymbol(fields[0])) === "optionaltext")) {
+      const fields2 = checker.getPropertiesOfType(type);
+      if (!(type.flags & typescript_default.TypeFlags.Any) && valueType(type) !== DYN && !(fields2.length === 1 && fields2[0].name === "source" && fields2[0].flags & typescript_default.SymbolFlags.Optional && valueType(checker.getTypeOfSymbol(fields2[0])) === "optionaltext")) {
         fail2(context, "the JSON reviver context needs a dynamic type or { source?: string }");
       }
     }
@@ -91475,9 +91501,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     }
     if (tupleOf(irType)) {
       const items = checker.isTupleType(defined) ? checker.getTypeArguments(defined) : [];
-      const fields = tupleOf(irType);
-      if (items.length !== fields.length) unsupported3("this tuple");
-      return { t: "tuple", items: fields.map((field, index) => ({ field: field.name, v: jsonShape(items[index], field.type, node) })) };
+      const fields2 = tupleOf(irType);
+      if (items.length !== fields2.length) unsupported3("this tuple");
+      return { t: "tuple", items: fields2.map((field, index) => ({ field: field.name, v: jsonShape(items[index], field.type, node) })) };
     }
     if (elementOf(irType)) {
       const element = checker.getIndexTypeOfType(defined, typescript_default.IndexKind.Number);
@@ -91681,9 +91707,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     }
     if (tupleOf(irType)) {
       const items = checker.isTupleType(defined) ? checker.getTypeArguments(defined) : [];
-      const fields = tupleOf(irType);
-      if (items.length !== fields.length) unsupported3("this tuple");
-      return { t: "tuple", items: fields.map((field, index) => ({ field: field.name, v: inspectShape(items[index], field.type, node) })) };
+      const fields2 = tupleOf(irType);
+      if (items.length !== fields2.length) unsupported3("this tuple");
+      return { t: "tuple", items: fields2.map((field, index) => ({ field: field.name, v: inspectShape(items[index], field.type, node) })) };
     }
     if (elementOf(irType)) {
       const element = checker.getIndexTypeOfType(defined, typescript_default.IndexKind.Number);
@@ -91785,7 +91811,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         if (info.abstract) continue;
         const label = inspectedClassName(info);
         if (!label) unsupported3("an object of an anonymous class");
-        let fields = ownFields(info, node).map((field) => {
+        let fields2 = ownFields(info, node).map((field) => {
           if (hasFn(field.type) || /^func</u.test(field.type)) unsupported3(`an object with the function field ${field.key}`);
           const symbol = field.decl && (typescript_default.isParameter(field.decl) ? checker.getSymbolsOfParameterPropertyDeclaration(field.decl, field.key).find((item) => item.flags & typescript_default.SymbolFlags.Property) : field.decl.symbol);
           const declared5 = symbol ? checker.getTypeOfSymbol(symbol) : void 0;
@@ -91795,7 +91821,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           return { field: field.ir, ...field.key !== field.ir ? { key: field.key } : {}, v: shape };
         });
         const accessors = [];
-        const keys = new Set(fields.map((field) => field.key ?? field.field));
+        const keys = new Set(fields2.map((field) => field.key ?? field.field));
         let layer = 0;
         for (let current = info; current && layer < 3; current = current.base, layer++) {
           for (const member of current.members.values()) {
@@ -91809,15 +91835,15 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         }
         const literal = isLiteralClass(info);
         if (literal) {
-          const data = new Map(fields.map((field) => [field.key ?? field.field, field]));
-          fields = literalProperties(info).map(({ key, kind }) => kind === "field" ? data.get(key) : inspectedProperty(key, kind));
+          const data = new Map(fields2.map((field) => [field.key ?? field.field, field]));
+          fields2 = literalProperties(info).map(({ key, kind }) => kind === "field" ? data.get(key) : inspectedProperty(key, kind));
           accessors.length = 0;
         }
         const date = /^__TsrDate_\d+$/u.test(info.root.tsName) ? info.root.fields.find((field) => field.key === "#date")?.ir : void 0;
         entry.shape.classes.push({
           class: info.name,
           label,
-          fields,
+          fields: fields2,
           ...date ? { date } : {},
           ...accessors.length ? { accessors } : {},
           ...literal ? { literal } : {}
@@ -91952,7 +91978,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const symbol = key.type === "symbol";
     const table = symbol && indexedRecords.get(recordOf(object.type));
     if (table) return { type: "bool", ir: symbolLookup(table, object, key, "maphas", inherited) };
-    const fields = recordFields(object.type).filter((field) => symbolNames.has(field.name) === symbol);
+    const fields2 = recordFields(object.type).filter((field) => symbolNames.has(field.name) === symbol);
     if (key.ir.kind !== "textliteral") observeRecord(object.type);
     else observeRecord(object.type, String.fromCharCode(...key.ir.units));
     const named3 = key.ir.kind === "textliteral" && Boolean(recordProperty(source2, String.fromCharCode(...key.ir.units)));
@@ -91963,7 +91989,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       left: { kind: "variable", name: keyName },
       right: recordKeyIr(field, locals)
     });
-    const tests = fields.map((field) => {
+    const tests = fields2.map((field) => {
       const matches2 = matchesKey(field.name);
       const property2 = recordProperty(source2, field.name);
       if (property2 && !canLack(property2, field)) return matches2;
@@ -92358,9 +92384,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const arg = argNodes[index];
       if (typescript_default.isSpreadElement(arg)) {
         const spread = expression(arg.expression, locals);
-        const fields = tupleOf(spread.type);
-        if (fields) {
-          if (!fields.length) {
+        const fields2 = tupleOf(spread.type);
+        if (fields2) {
+          if (!fields2.length) {
             if (!isPure(arg.expression)) {
               bindings.push({ kind: "bind", name: "__tsr_spread" + chainCount++, value: spread.ir });
             }
@@ -92368,7 +92394,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           }
           const name = "__tsr_spread" + chainCount++;
           bindings.push({ kind: "bind", name, value: spread.ir });
-          for (const field of fields) {
+          for (const field of fields2) {
             values.push({ type: field.type, ir: { kind: "field", input: { kind: "variable", name }, name: field.name }, node: arg });
           }
           continue;
@@ -92529,17 +92555,17 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     if (key && COLLECTIONS3.has(name)) failShared(node, key, "a Map or Set compares its array, dictionary, Map or Set keys by identity");
     fail2(node, "Map and Set keys must be numbers, strings, booleans, symbols or class instances (other objects compare by identity too, which compiled keys of those types do not), with supported values: " + unsupportedType(type));
   }
-  function widerPairs(input, fields, value, node) {
-    const found = fields[1].type;
+  function widerPairs(input, fields2, value, node) {
+    const found = fields2[1].type;
     const widens = canWidenRecord(found, value) || definedOf(value) === found || unionAt(value)?.members.includes(found);
     if (!widens) return void 0;
-    const pair = tupleFromFields([{ name: "_0", type: fields[0].type }, { name: "_1", type: value }]);
+    const pair = tupleFromFields([{ name: "_0", type: fields2[0].type }, { name: "_1", type: value }]);
     const name = "__tsr_pair" + chainCount++;
     const read4 = (field) => ({ type: field.type, ir: recordRead(field, { kind: "variable", name }) });
     return { kind: "arraycallback", op: "map", input: input.ir, callback: {
       type: pair,
       element: name,
-      body: [{ kind: "return", value: recordLiteral(pair, [read4(fields[0]).ir, coerce(read4(fields[1]), value, node)]) }]
+      body: [{ kind: "return", value: recordLiteral(pair, [read4(fields2[0]).ir, coerce(read4(fields2[1]), value, node)]) }]
     } };
   }
   function newCollection(node, locals) {
@@ -92588,9 +92614,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const input = readShared(expression(source2, locals), source2);
       const element = elementOf(input.type);
       const sharedElement = element && sharedCollectionOf(element);
-      const fields = element && tupleOf(element);
-      const fits = fields ? fields[0].type === key && fields[1].type === value : sharedElement ? elementOf(sharedElement.sharedCollection) === key && key === value : element && elementOf(element) === key && key === value;
-      const wider = !fits && fields?.[0].type === key && widerPairs(input, fields, value, node.arguments[0]);
+      const fields2 = element && tupleOf(element);
+      const fits = fields2 ? fields2[0].type === key && fields2[1].type === value : sharedElement ? elementOf(sharedElement.sharedCollection) === key && key === value : element && elementOf(element) === key && key === value;
+      const wider = !fits && fields2?.[0].type === key && widerPairs(input, fields2, value, node.arguments[0]);
       if (wider) return { type, ir: { kind: "mapfrompairs", type, input: wider } };
       if (!fits) fail2(source2, `new Map pairs of ${input.type} do not match ${type}`);
       let pairsIr = input.ir;
@@ -92818,14 +92844,14 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       }
       let part = iterableArray(node.arguments[0], locals);
       let pair = elementOf(part.type);
-      let fields = pair && tupleOf(pair);
-      if (fields && fields.length === 2 && fields[0].type === "f64") {
+      let fields2 = pair && tupleOf(pair);
+      if (fields2 && fields2.length === 2 && fields2[0].type === "f64") {
         const name2 = "__tsr_pair" + chainCount++;
         const read4 = { kind: "variable", name: name2 };
-        pair = tupleFromFields([{ name: "_0", type: "text" }, { name: "_1", type: fields[1].type }]);
+        pair = tupleFromFields([{ name: "_0", type: "text" }, { name: "_1", type: fields2[1].type }]);
         const entry = { kind: "recordliteral", type: pair, fields: [
-          toText({ type: "f64", ir: recordRead(fields[0], read4) }, node),
-          recordRead(fields[1], read4)
+          toText({ type: "f64", ir: recordRead(fields2[0], read4) }, node),
+          recordRead(fields2[1], read4)
         ] };
         part = { type: arrayOf(pair), ir: {
           kind: "arraycallback",
@@ -92833,7 +92859,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           input: part.ir,
           callback: { element: name2, type: pair, body: [{ kind: "return", value: entry }] }
         } };
-        fields = tupleOf(pair);
+        fields2 = tupleOf(pair);
       }
       const handle = sharedCollectionOf(pair);
       if (handle && elementOf(unshared(pair)) === "text") {
@@ -92848,8 +92874,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         } };
       }
       let value2;
-      if (fields && fields.length === 2 && fields[0].type === "text") {
-        value2 = fields[1].type;
+      if (fields2 && fields2.length === 2 && fields2[0].type === "text") {
+        value2 = fields2[1].type;
       } else if (pair && elementOf(pair) === "text") {
         value2 = "text";
       } else {
@@ -93270,14 +93296,14 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     liveLoops.delete(node);
     const body = lowerList(statements, bodyScope, result, true);
     generators.checkSuspendedLoop(node, input.ir);
-    const fields = (setOf(type) ? [names2[0], names2[0]] : names2).map((name) => ({ kind: "variable", name }));
+    const fields2 = (setOf(type) ? [names2[0], names2[0]] : names2).map((name) => ({ kind: "variable", name }));
     return {
       kind: "forofmap",
       input: consumeShared(live).ir,
       live: true,
       key: names2[0],
       ...setOf(type) ? {} : { value: names2[1] },
-      body: [{ kind: "let", name: pair.name, type: pairType, mutable: false, value: { kind: "recordliteral", type: pairType, fields } }, ...body]
+      body: [{ kind: "let", name: pair.name, type: pairType, mutable: false, value: { kind: "recordliteral", type: pairType, fields: fields2 } }, ...body]
     };
   }
   function passHandle(callback, call, live, locals, what) {
@@ -94218,10 +94244,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     }
     const bare6 = stripAssertions(node);
     if (tupleOf(result) && typescript_default.isArrayLiteralExpression(bare6)) {
-      const fields = tupleOf(result);
-      if (bare6.elements.length === fields.length && !bare6.elements.some((item) => typescript_default.isSpreadElement(item) || typescript_default.isOmittedExpression(item))) {
+      const fields2 = tupleOf(result);
+      if (bare6.elements.length === fields2.length && !bare6.elements.some((item) => typescript_default.isSpreadElement(item) || typescript_default.isOmittedExpression(item))) {
         const values = bare6.elements.map((item, index) => {
-          const fieldType = fields[index].type;
+          const fieldType = fields2[index].type;
           const inner3 = stripAssertions(item);
           if (typescript_default.isArrayLiteralExpression(inner3) && inner3.elements.length === 0 && elementOf(unshared(fieldType))) {
             return coerce({ type: unshared(fieldType), ir: { kind: "arrayliteral", type: unshared(fieldType), items: [] } }, fieldType, item);
@@ -94487,7 +94513,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const key = info.name + " " + target;
     let helper = methodRecordHelpers.get(key);
     if (!helper) {
-      helper = memberFnName(`${snake(info.name)}_as_${snake(recordOf(target))}`);
+      helper = memberFnName(`${snake2(info.name)}_as_${snake2(recordOf(target))}`);
       methodRecordHelpers.set(key, helper);
       const object = { type: value.type, ir: { kind: "variable", name: "__tsr_object" } };
       emitted.push({
@@ -94502,7 +94528,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     return { kind: "call", name: helper, args: [value.ir] };
   }
   function methodRecordOf(info, value, target, node) {
-    const fields = recordFields(target).map((field) => {
+    const fields2 = recordFields(target).map((field) => {
       if (field.hidden) {
         notePresence(presenceKey(target, field.name), { facts: ["missing"], edges: [] });
         return { kind: "undefined", type: field.type };
@@ -94550,7 +94576,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const tagged = !!(info.members.get("@@toStringTag") ?? inheritedMember(info, "@@toStringTag"));
     (orderFacts(recordOf(target)).remade ??= []).push({ node, of: "an instance of " + info.tsName, tagged });
     remadeFunction = true;
-    return recordLiteral(target, fields, (key) => recordFields(target).find((field) => field.name === key)?.hidden ? FALSE : TRUE);
+    return recordLiteral(target, fields2, (key) => recordFields(target).find((field) => field.name === key)?.hidden ? FALSE : TRUE);
   }
   function namespaceRecord(value, target, node) {
     const held2 = node && stripAssertions(typescript_default.isPropertyAssignment(node) ? node.initializer : typescript_default.isShorthandPropertyAssignment(node) ? node.name : node);
@@ -94566,7 +94592,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       fail2(node, "a module chosen at run time, or a CommonJS one, cannot be given where an object of some of its exports is expected; write the object ({ name: ns.name })");
     }
     const exported2 = new Map(checker.getExportsOfModule(module).map((item) => [item.name, item]));
-    const fields = recordFields(target).map((field) => {
+    const fields2 = recordFields(target).map((field) => {
       const entry = !field.hidden && exported2.get(field.name);
       if (!entry) {
         if (!field.hidden && !definedOf(field.type)) fail2(node, `the module does not export ${field.name}`);
@@ -94588,7 +94614,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     orderFacts(recordOf(target)).unknown ??= node;
     (orderFacts(recordOf(target)).remade ??= []).push({ node, of: "a module", own: true, tagged: true });
     remadeFunction = true;
-    return constantAfter(recordLiteral(target, fields, (key) => recordFields(target).some((field) => field.name === key && (field.hidden || !exported2.has(key))) ? FALSE : TRUE), value.ir);
+    return constantAfter(recordLiteral(target, fields2, (key) => recordFields(target).some((field) => field.name === key && (field.hidden || !exported2.has(key))) ? FALSE : TRUE), value.ir);
   }
   function localRead(local) {
     const variable2 = { kind: "variable", name: local.name };
@@ -96453,9 +96479,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         if (entries && !(typescript_default.isArrayLiteralExpression(entries) && !entries.elements.some(typescript_default.isSpreadElement))) {
           const source2 = readShared(iterableArray(entries, locals), entries);
           const element = elementOf(source2.type);
-          const fields = element && tupleOf(element);
+          const fields2 = element && tupleOf(element);
           const taken = (held2) => held2 === key2 || key2 === "object" && Boolean(classOf(held2) || recordOf(held2) && !tupleOf(held2));
-          const fits = key2 !== "symbol" && key2 !== "weakkey" && element && (kind2 === "weakset" ? taken(element) : fields?.length === 2 && taken(fields[0].type) && fields[1].type === value2);
+          const fits = key2 !== "symbol" && key2 !== "weakkey" && element && (kind2 === "weakset" ? taken(element) : fields2?.length === 2 && taken(fields2[0].type) && fields2[1].type === value2);
           if (!fits) fail2(entries, `new ${name2}(entries) of ${source2.type} needs ${kind2 === "weakmap" ? "[object, value] tuples of its types" : "its object type"}`);
           return { type: type2, ir: { kind: "weakcall", op: "newfrom", type: type2, args: [source2.ir], symbolcheck: false } };
         }
@@ -97067,7 +97093,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       fallback ||= available2;
     }
     if (!fallback) fail2(node, "Unsupported Date locale: include an available fallback after the locale choices");
-    const { config, fields, optionalRecord } = dateLocaleOptions(node, locals, bindings);
+    const { config, fields: fields2, optionalRecord } = dateLocaleOptions(node, locals, bindings);
     if (!runtimeLocales && bindings.length === (value ? 0 : range ? 2 : 1)) {
       const format2 = dateLocale(node, method, requested.map((e) => e.text), config, Boolean(parts3), ranges);
       const call = { kind: "datecall", op, args: value ? [] : range ? [receiver.ir, end] : [receiver.ir], format: format2 };
@@ -97081,7 +97107,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       return { kind: "conditional", test, yes: invalidDate(), no: thrown2 };
     };
     const choose = (test, yes, no) => JSON.stringify(yes) === JSON.stringify(no) ? yes : { kind: "conditional", test, yes, no };
-    function format({ tag }, options = config, index = 0, list2 = fields) {
+    function format({ tag }, options = config, index = 0, list2 = fields2) {
       if (list2[index]?.variants) {
         const [yes, no] = list2[index].variants.map((variant) => format(
           { tag },
@@ -97093,7 +97119,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       }
       if (index === list2.length) {
         const runtime = options.timeZone instanceof RuntimeZone ? options.timeZone : void 0;
-        if (fields.length && !DATE_FORMATS.has(dateFormatKey(method, [tag], options, Boolean(parts3), ranges))) {
+        if (fields2.length && !DATE_FORMATS.has(dateFormatKey(method, [tag], options, Boolean(parts3), ranges))) {
           try {
             localeFormat(method, 0, tag, runtime ? { ...options, timeZone: "UTC" } : options);
           } catch (error) {
@@ -97135,7 +97161,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const supplied = format(candidate);
       if (!optionalRecord) return supplied;
       const present = optionalRecord.reads.reduceRight((then, binding) => ({ kind: "bind", ...binding, then }), supplied);
-      return choose(optionalRecord.absent, format(candidate, {}, fields.length), present);
+      return choose(optionalRecord.absent, format(candidate, {}, fields2.length), present);
     };
     const thrown = value || Boolean(node.constructs);
     let result;
@@ -97315,8 +97341,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     checkSegmentsUses();
     const type = valueType(typeAt2(node));
     const element = type && elementOf(type);
-    const fields = element && recordFields(element);
-    if (!fields || fields.some((field) => !["segment", "index", "input", "isWordLike"].includes(field.name))) {
+    const fields2 = element && recordFields(element);
+    if (!fields2 || fields2.some((field) => !["segment", "index", "input", "isWordLike"].includes(field.name))) {
       fail2(node, "the segments of an Intl.Segmenter must be typed as Intl.Segments");
     }
     const input = "__tsr_segment_input" + chainCount++;
@@ -97328,7 +97354,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       if (field.name === "isWordLike") return { kind: "host", op: "intl.segmentWordLike", args: [item] };
       return { kind: "undefined", type: field.type, annotated: true };
     };
-    const record = recordLiteral(element, fields.map(value));
+    const record = recordLiteral(element, fields2.map(value));
     return { type, ir: { kind: "bind", name: input, value: text2, then: {
       kind: "arraycallback",
       op: "map",
@@ -97630,9 +97656,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   function partRecords(node, ir2) {
     const type = valueType(typeAt2(node));
     const element = type && elementOf(type);
-    const fields = element && recordFields(element);
+    const fields2 = element && recordFields(element);
     const names2 = ["type", "value", "source", "unit"];
-    if (!fields || fields.some((field) => !names2.includes(field.name) || field.type !== "text" && !(field.name === "unit" && field.type === "optionaltext"))) {
+    if (!fields2 || fields2.some((field) => !names2.includes(field.name) || field.type !== "text" && !(field.name === "unit" && field.type === "optionaltext"))) {
       fail2(node, "the parts of an Intl format must be typed as records of strings (type, value, source, unit)");
     }
     const name = "__tsr_part" + chainCount++;
@@ -97641,7 +97667,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       op: field.type === "text" ? "intl.partField" : "intl.partFieldOptional",
       args: [{ kind: "literal", type: "f64", value: String(names2.indexOf(field.name)) }, { kind: "variable", name }]
     });
-    const record = recordLiteral(element, fields.map(read4));
+    const record = recordLiteral(element, fields2.map(read4));
     return { type, ir: {
       kind: "arraycallback",
       op: "map",
@@ -97765,7 +97791,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       Collator: COLLATOR_OPTIONS,
       Segmenter: SEGMENTER_OPTIONS
     }[kind] ?? NUMBER_OPTIONS2;
-    const { config, fields, optionalRecord } = dateLocaleOptions(node, locals, bindings, schema);
+    const { config, fields: fields2, optionalRecord } = dateLocaleOptions(node, locals, bindings, schema);
     if (unit) {
       const plain3 = stripAssertions(unit);
       if (typescript_default.isStringLiteralLike(plain3)) config.__unit = plain3.text;
@@ -97778,7 +97804,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         }
         const name = "__tsr_locale_unit" + chainCount++;
         bindings.push({ name, value: lowered.ir });
-        fields.push({ key: "__unit", choices: members2.map((t) => t.value), name, optional: false });
+        fields2.push({ key: "__unit", choices: members2.map((t) => t.value), name, optional: false });
       }
     }
     const computed = bindings.length > (spec ? 0 : range || compare2 ? 2 : 1) + (runtimeLocales ? 1 : 0);
@@ -97788,7 +97814,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       error: { kind: "newerror", name, message: typeof message === "string" ? literal(message) : message }
     });
     const choose = (test, yes, no) => JSON.stringify(yes) === JSON.stringify(no) ? yes : { kind: "conditional", test, yes, no };
-    function format({ tag }, options = config, index = 0, list = fields) {
+    function format({ tag }, options = config, index = 0, list = fields2) {
       if (list[index]?.variants) {
         const [yes, no] = list[index].variants.map((variant) => format(
           { tag },
@@ -97874,7 +97900,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const supplied = format(candidate);
       if (!optionalRecord) return supplied;
       const present = optionalRecord.reads.reduceRight((then, binding) => ({ kind: "bind", ...binding, then }), supplied);
-      return choose(optionalRecord.absent, format(candidate, {}, fields.length), present);
+      return choose(optionalRecord.absent, format(candidate, {}, fields2.length), present);
     };
     let result = runtimeLocales ? intlRuntime.select({
       node,
@@ -97894,13 +97920,13 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const { keys } = schema;
     const textKey = (key) => !schema.bool.includes(key) && !schema.number.includes(key) || schema.text?.includes(key);
     const config = /* @__PURE__ */ Object.create(null);
-    const fields = [];
+    const fields2 = [];
     const seen = /* @__PURE__ */ new Set();
     let optionalRecord;
     function override(key) {
       delete config[key];
-      const index = fields.findIndex((field) => field.key === key);
-      if (index >= 0) fields.splice(index, 1);
+      const index = fields2.findIndex((field) => field.key === key);
+      if (index >= 0) fields2.splice(index, 1);
     }
     function option2(key, value, type, arg, optionalProperty = false) {
       const parts3 = Array.isArray(type) ? type.flatMap((t) => t.isUnion() ? t.types : [t]) : type.isUnion() ? type.types : [type];
@@ -97919,7 +97945,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           yes: numberIr("f64", "-2"),
           no: read4
         } });
-        fields.push({ key, choices: [new RuntimeZone(
+        fields2.push({ key, choices: [new RuntimeZone(
           { kind: "variable", name: zone },
           arg.type === "text" ? variable2 : { kind: "unwrap", value: variable2 }
         )], name: name2 });
@@ -97928,7 +97954,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const bound = (name2, value2) => (optionalRecord?.reads ?? bindings).push({ name: name2, value: value2 });
       const digits = schema === NUMBER_OPTIONS2 && (intlRuntime.digitOption(key, present, arg, optional, bound) || intlRuntime.currencyOption(key, present, arg, optional, bound));
       if (digits) {
-        fields.push(digits);
+        fields2.push(digits);
         return;
       }
       const expected = schema.number.includes(key) ? "f64" : schema.bool.includes(key) && present.every((t) => t.flags & typescript_default.TypeFlags.BooleanLiteral) ? "bool" : "text";
@@ -97943,11 +97969,11 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       if (arg.type !== (optional ? optionalOf2(expected) : expected) || !present.length) invalid();
       const name = "__tsr_locale_option" + chainCount++;
       (optionalRecord?.reads ?? bindings).push({ name, value: arg.ir });
-      fields.push({ key, choices, name, optional });
+      fields2.push({ key, choices, name, optional });
     }
     if (object && typescript_default.isConditionalExpression(object)) {
       conditionalOptions(object);
-      return { config, fields };
+      return { config, fields: fields2 };
     }
     function conditionalOptions(conditional) {
       const test = condition(conditional.condition, locals);
@@ -97960,12 +97986,12 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         if (typescript_default.isConditionalExpression(object2)) {
           if (!isPure(object2.condition)) fail2(object2.condition, `${schema.label} options chosen by a condition within another take a pure test`);
           conditionalOptions(object2);
-          chosen.fields.push(fields.pop());
+          chosen.fields.push(fields2.pop());
           return chosen;
         }
         if (isUndefined(object2) && object2.kind !== K99.NullKeyword) return chosen;
         if (!typescript_default.isObjectLiteralExpression(object2)) fail2(branch, `${schema.label} options chosen by a condition must be object literals`);
-        const start = fields.length;
+        const start = fields2.length;
         for (const property2 of object2.properties) {
           const shorthand = typescript_default.isShorthandPropertyAssignment(property2);
           const key = (typescript_default.isPropertyAssignment(property2) || shorthand) && property2.name.text;
@@ -97979,10 +98005,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
             option2(key, value, checker.getTypeAtLocation(value), expression(value, locals));
           }
         }
-        chosen.fields = fields.splice(start);
+        chosen.fields = fields2.splice(start);
         return chosen;
       });
-      fields.push({ name, variants });
+      fields2.push({ name, variants });
     }
     function literalOption(key, value) {
       if (schema.bool.includes(key) && [typescript_default.SyntaxKind.TrueKeyword, typescript_default.SyntaxKind.FalseKeyword].includes(value.kind)) {
@@ -98010,7 +98036,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           const arg = { type: field.type, ir: recordRead(field, input) };
           option2(field.name, options, checker.getTypeOfSymbol(property2), arg, Boolean(property2.flags & typescript_default.SymbolFlags.Optional));
         }
-        return { config, fields, optionalRecord };
+        return { config, fields: fields2, optionalRecord };
       }
       for (const property2 of object.properties) {
         if (typescript_default.isSpreadAssignment(property2)) {
@@ -98049,7 +98075,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         }
       }
     }
-    return { config, fields };
+    return { config, fields: fields2 };
   }
   function dateLocale(node, method, tags, values, parts3 = false, ranges = false) {
     const key = dateFormatKey(method, tags, values, parts3, ranges);
@@ -98116,15 +98142,15 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const normalize2 = parts3 ? (text2) => text2 : (text2) => text2.replaceAll("\u202F", " ");
       const unsupported3 = (field) => fail2(node, "Unsupported Date " + field + " format for " + resolved2.locale);
       const probe = (t) => {
-        let fields2 = format.formatToParts(t);
-        if (resolved2.calendar === "coptic" && shape.some((p) => p.type === "era") && !fields2.some((p) => p.type === "era")) {
-          const remaining = fields2.filter((p) => p.type !== "literal");
+        let fields3 = format.formatToParts(t);
+        if (resolved2.calendar === "coptic" && shape.some((p) => p.type === "era") && !fields3.some((p) => p.type === "era")) {
+          const remaining = fields3.filter((p) => p.type !== "literal");
           const restored = shape.map((p) => p.type === "literal" ? p : p.type === "era" ? { type: "era", value: "" } : remaining.shift());
-          if (remaining.length || restored.some((p) => !p) || restored.map((p) => p.value).join("") !== fields2.map((p) => p.value).join("")) unsupported3("era");
-          fields2 = restored;
+          if (remaining.length || restored.some((p) => !p) || restored.map((p) => p.value).join("") !== fields3.map((p) => p.value).join("")) unsupported3("era");
+          fields3 = restored;
         }
-        if (fields2.length !== shape.length || fields2.some((p, i) => p.type !== shape[i].type || p.type === "literal" && p.value !== shape[i].value)) unsupported3("field layout");
-        return fields2;
+        if (fields3.length !== shape.length || fields3.some((p, i) => p.type !== shape[i].type || p.type === "literal" && p.value !== shape[i].value)) unsupported3("field layout");
+        return fields3;
       };
       const localize2 = (number3) => number3.replace(/\d/gu, (digit) => digits[Number(digit)]);
       const gematria = hebrew && shape.some((p) => ["day", "year"].includes(p.type) && /[א-ת]/u.test(p.value)) && new Intl.DateTimeFormat("he", { calendar: "hebrew", dateStyle: "long", timeZone: "UTC" });
@@ -98163,7 +98189,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           if (failing.some((t) => format.format(t) !== calendar.overflow)) unsupported3("far dates");
         }
       }
-      const fields = shape.map(({ type, value }, index) => {
+      const fields2 = shape.map(({ type, value }, index) => {
         const name = (t) => normalize2(probe(t)[index].value);
         if (type === "timeZoneName") {
           const labelOf = (timeZone) => new Intl.DateTimeFormat(tags, { ...config, timeZone }).formatToParts(sample).find((part) => part.type === type).value;
@@ -98273,7 +98299,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         const lunar = chinese?.read(t);
         if (lunar) values2.year = lunar.related;
         const observed2 = probe(t);
-        for (const [i, part] of fields.entries()) {
+        for (const [i, part] of fields2.entries()) {
           if (shape[i].type === "timeZoneName") continue;
           let text2;
           switch (part.kind) {
@@ -98328,7 +98354,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       }
       const result = {
         zone,
-        parts: fields,
+        parts: fields2,
         digits: resolved2.numberingSystem === "latn" ? void 0 : digits,
         calendar,
         ...parts3 && { types: shape.map((p) => p.type) }
@@ -98986,7 +99012,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     fail2(node, "unsupported regular expression call: " + name);
   }
   function tupleJoin(tuple, argument, node, locals) {
-    const fields = tupleOf(tuple.type);
+    const fields2 = tupleOf(tuple.type);
     const name = "__tsr_tuple" + chainCount++;
     const read4 = tuple.ir.kind === "variable" ? tuple.ir : { kind: "variable", name };
     let separator = { kind: "textliteral", units: [44] };
@@ -99020,7 +99046,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       fail2(node, `converting a tuple to a string is supported for elements that are strings, numbers, booleans or arrays of them; this one is ${type}`);
     };
     let text2;
-    fields.forEach((field, index) => {
+    fields2.forEach((field, index) => {
       const part = elementText(field.type, recordRead(field, read4));
       text2 = index === 0 ? part : { kind: "textconcat", left: { kind: "textconcat", left: text2, right: separator }, right: part };
     });
@@ -99695,15 +99721,15 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       right: text2("]")
     } });
     if (recordOf(value.type)) {
-      const fields = recordFields(value.type);
+      const fields2 = recordFields(value.type);
       const hook = hint !== "tag" && recordHook(value.type, Symbol.toPrimitive);
       if (hook) {
         const args = hintArguments(hook.signature, text2(hint), node);
         return { type: hook.signature.result, ir: hook.call(value.ir, args) };
       }
-      const tag2 = fields.find((field) => field.name === symbolFields.get(Symbol.toStringTag));
+      const tag2 = fields2.find((field) => field.name === symbolFields.get(Symbol.toStringTag));
       if (!tag2) return void 0;
-      if (hint !== "tag" && fields.some((field) => field.name === "toString" || field.name === "valueOf")) {
+      if (hint !== "tag" && fields2.some((field) => field.name === "toString" || field.name === "valueOf")) {
         fail2(node, "a tagged record with custom conversion methods needs Object.prototype.toString.call");
       }
       const shared = sharedRecords.get(recordOf(value.type));
@@ -101395,7 +101421,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     return { type: inner3, ir: { kind: "bytefallback", left: value.ir, right: fallback } };
   }
   function tuplePattern(pattern, expr, mutable, locals, skip2 = /* @__PURE__ */ new Set()) {
-    const fields = tupleOf(expr.type);
+    const fields2 = tupleOf(expr.type);
     const statements = [];
     let source2 = expr.ir;
     if (source2.kind !== "variable") {
@@ -101411,11 +101437,11 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         return;
       }
       if (item.dotDotDotToken) {
-        statements.push(...bindTarget(item.name, tupleRest(item, fields.slice(position3), source2), mutable, locals));
+        statements.push(...bindTarget(item.name, tupleRest(item, fields2.slice(position3), source2), mutable, locals));
         return;
       }
-      if (!fields[position3]) fail2(item, "tuple destructuring supports names, nested patterns and defaults, without rest");
-      const read4 = { type: fields[position3].type, ir: { kind: "field", input: source2, name: fields[position3].name } };
+      if (!fields2[position3]) fail2(item, "tuple destructuring supports names, nested patterns and defaults, without rest");
+      const read4 = { type: fields2[position3].type, ir: { kind: "field", input: source2, name: fields2[position3].name } };
       if (hasImportChoices && typescript_default.isIdentifier(item.name) && namespaceImports.get(checker.getSymbolAtLocation(item.name))?.choices) {
         const local = bindLocal(item.name, { type: read4.type, mutable: false }, locals);
         statements.push({ kind: "let", name: local.name, type: read4.type, mutable: false, value: read4.ir });
@@ -101487,7 +101513,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     const checked2 = checker.getTypeAtLocation(item.name);
     const names2 = restNames(item);
     const made2 = restType && classOf(restType) ? restMember(item, checked2, part, names2) : restType;
-    const fields = recordFields(expr.type);
+    const fields2 = recordFields(expr.type);
     const restFields = made2 && recordFields(made2);
     if (!restFields || tupleOf(made2)) fail2(item, "object rest needs a record type: " + typeName(checked2));
     orderFacts(recordOf(made2)).includes.add(recordOf(expr.type));
@@ -101501,7 +101527,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     }
     noteFlow(expr.type, made2, item, names2);
     const values = restFields.map((target) => {
-      const field = fields.find((candidate) => candidate.name === target.name);
+      const field = fields2.find((candidate) => candidate.name === target.name);
       const lacking = names2.includes(target.name) || !field && part && unionRecordNames.has(recordOf(made2)) && (mayBeUndefined(target.type) || target.type === "unit");
       if (target.hidden || lacking) {
         const kept = field && !names2.includes(target.name);
@@ -101522,7 +101548,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       made2,
       values,
       (key) => {
-        const field = !names2.includes(key) && fields.find((field2) => field2.name === key);
+        const field = !names2.includes(key) && fields2.find((field2) => field2.name === key);
         return field ? ownField(expr.type, field, expr.ir) : FALSE;
       },
       { names: [], symbols: [], left: names2, source: { type: expr.type, ir: expr.ir } }
@@ -101554,7 +101580,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   }
   function objectPattern(pattern, expr, mutable, locals) {
     if (unionRootOf(expr.type)) return unionPattern(pattern, expr, mutable, locals);
-    const fields = recordFields(expr.type);
+    const fields2 = recordFields(expr.type);
     const table = indexedRecords.get(recordOf(expr.type));
     const excluded = [];
     const statements = [];
@@ -101600,7 +101626,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       }
       const keyText = typescript_default.isIdentifier(key) || typescript_default.isStringLiteral(key) ? key.text : void 0;
       if (keyText === void 0) fail2(item, "record destructuring needs a plain property name");
-      let field = fields.find((candidate) => candidate.name === keyText);
+      let field = fields2.find((candidate) => candidate.name === keyText);
       if (!field) fail2(item, "unknown record field " + keyText);
       let read4 = recordRead(field, source2);
       if (typescript_default.isIdentifier(item.name) && !item.initializer && definedOf(field.type) && !(isCollection(definedOf(field.type)) && (temporary || sharedRecordOf(expr.type)))) {
@@ -104227,7 +104253,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         fail2(node, "JSON.stringify of a caught value that may be an object of a class defining toJSON is unsupported; narrow it with instanceof first");
       }
     }
-    const fields = errorRoot && info.root === errorRoot ? errorOwnFields(info, node, own) : ownFields(info, node);
+    const fields2 = errorRoot && info.root === errorRoot ? errorOwnFields(info, node, own) : ownFields(info, node);
     const split3 = (list) => {
       const conditional = list.find((field) => field.presence);
       if (!conditional) return instanceSnapshotOf(list, object, node).ir;
@@ -104240,11 +104266,11 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         no: split3(list.filter((field) => field !== conditional))
       };
     };
-    return { type: DYN, ir: split3(fields) };
+    return { type: DYN, ir: split3(fields2) };
   }
-  function instanceSnapshotOf(fields, object, node) {
+  function instanceSnapshotOf(fields2, object, node) {
     const args = [];
-    for (const field of fields) {
+    for (const field of fields2) {
       if (field.hidden) {
         args.push({ kind: "textliteral", units: Array.from(field.key, (c) => c.charCodeAt(0)) }, { kind: "dyn", op: "undefined", args: [] });
         continue;
@@ -104348,8 +104374,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       fail2(node ?? later.decl, `the own properties of a ${info.tsName ?? info.name} of a compiled package are unsupported: ${later.key.replace(/^(?:tsrOwn|__tsr)_/u, "")} is one that only some of them have`);
     }
     return chain.flatMap((current) => {
-      const fields = current.fields.filter((field) => !field.internal && !field.key.startsWith("#") && field.key !== "[index]" && !(field.decl?.name && typescript_default.isComputedPropertyName(field.decl.name)));
-      return [...fields.filter((field) => field.paramProperty), ...fields.filter((field) => !field.paramProperty)];
+      const fields2 = current.fields.filter((field) => !field.internal && !field.key.startsWith("#") && field.key !== "[index]" && !(field.decl?.name && typescript_default.isComputedPropertyName(field.decl.name)));
+      return [...fields2.filter((field) => field.paramProperty), ...fields2.filter((field) => !field.paramProperty)];
     });
   }
   function inspectedClasses(hierarchy) {
@@ -104390,9 +104416,9 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
             tag = returned2.text;
           }
           if (laterField(info)) return false;
-          const fields = ownFields(info);
+          const fields2 = ownFields(info);
           const shown = [];
-          for (const field of fields) {
+          for (const field of fields2) {
             if (!shownType(field.type, true)) return false;
             const declared5 = field.decl && checker.getTypeAtLocation(field.decl);
             const parts3 = declared5?.isUnion() ? declared5.types : [];
@@ -105135,8 +105161,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         if (overMap) return overMap;
         const list = node.initializer;
         const pattern = typescript_default.isVariableDeclarationList(list) && list.declarations.length === 1 && typescript_default.isArrayBindingPattern(list.declarations[0].name) ? list.declarations[0].name : void 0;
-        const fields = typescript_default.isVariableDeclarationList(list) && list.declarations.length === 1 && typescript_default.isObjectBindingPattern(list.declarations[0].name) ? list.declarations[0].name : void 0;
-        if (!typescript_default.isVariableDeclarationList(list) || list.declarations.length !== 1 || !(typescript_default.isIdentifier(list.declarations[0].name) || pattern || fields) || list.declarations[0].type) {
+        const fields2 = typescript_default.isVariableDeclarationList(list) && list.declarations.length === 1 && typescript_default.isObjectBindingPattern(list.declarations[0].name) ? list.declarations[0].name : void 0;
+        if (!typescript_default.isVariableDeclarationList(list) || list.declarations.length !== 1 || !(typescript_default.isIdentifier(list.declarations[0].name) || pattern || fields2) || list.declarations[0].type) {
           fail2(list, "for...of requires one const or let binding");
         }
         let scope = list.flags & typescript_default.NodeFlags.BlockScoped;
@@ -105159,7 +105185,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           }
         }
         let input = expression(iteratedNode, locals);
-        const viewLoop = !node.awaitModifier && !arrayMethod && !pattern && !fields && views.forOf(node, input);
+        const viewLoop = !node.awaitModifier && !arrayMethod && !pattern && !fields2 && views.forOf(node, input);
         if (viewLoop) {
           const bodyScope2 = new Map(locals);
           const local2 = bindLocal(list.declarations[0].name, { type: viewLoop.element, mutable: scope === typescript_default.NodeFlags.Let }, bodyScope2);
@@ -105190,7 +105216,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           const bodyScope2 = new Map(locals);
           const mutable2 = scope === typescript_default.NodeFlags.Let;
           const counter = { array: "__tsr_dyn_array" + forOfEntries++, index: "__tsr_dyn_index" + forOfEntries++ };
-          const declared5 = fields ?? pattern ?? list.declarations[0].name;
+          const declared5 = fields2 ?? pattern ?? list.declarations[0].name;
           if (arrayMethod === "entries") {
             const [index, element2] = pattern.elements;
             const counted = bindLocal(index.name, { type: "f64", mutable: false }, bodyScope2).name;
@@ -105199,11 +105225,11 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
             const unpacked2 = bindTarget(element2.name, { type: DYN, ir: { kind: "variable", name: name2 } }, false, bodyScope2);
             return dynamic.forOf(input, { name: name2, mutable: false }, [...unpacked2, ...lowerList(statements, bodyScope2, result, true)], counter, counted);
           }
-          if (fields || pattern?.elements.some((item) => !typescript_default.isOmittedExpression(item) && (!typescript_default.isIdentifier(item.name) || item.dotDotDotToken || item.initializer)) || !pattern && dynamic.unboxable(valueType(checker.getTypeAtLocation(declared5)) ?? DYN)) {
+          if (fields2 || pattern?.elements.some((item) => !typescript_default.isOmittedExpression(item) && (!typescript_default.isIdentifier(item.name) || item.dotDotDotToken || item.initializer)) || !pattern && dynamic.unboxable(valueType(checker.getTypeAtLocation(declared5)) ?? DYN)) {
             const name2 = "__tsr_entry" + forOfEntries++;
             bodyScope2.set(Symbol(name2), { name: name2, type: DYN, mutable: false, parameter: true });
             const entry = { type: DYN, ir: { kind: "variable", name: name2 } };
-            const unpacked2 = pattern || fields ? dynamicPattern(declared5, entry, mutable2 ? void 0 : false, bodyScope2, fields ? ".for" : void 0) : bindTarget(declared5, entry, mutable2 ? void 0 : false, bodyScope2);
+            const unpacked2 = pattern || fields2 ? dynamicPattern(declared5, entry, mutable2 ? void 0 : false, bodyScope2, fields2 ? ".for" : void 0) : bindTarget(declared5, entry, mutable2 ? void 0 : false, bodyScope2);
             return dynamic.forOf(input, { name: name2, mutable: false }, [...unpacked2, ...lowerList(statements, bodyScope2, result, true)], counter);
           }
           const name = pattern ? "__tsr_entry" + forOfEntries++ : bindLocal(list.declarations[0].name, { type: DYN, mutable: mutable2 }, bodyScope2).name;
@@ -105216,16 +105242,16 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           const mutable2 = scope === typescript_default.NodeFlags.Let;
           const unpacked2 = [];
           let name;
-          if (pattern || fields) {
+          if (pattern || fields2) {
             if (mutable2) fail2(list, "destructuring for...of bindings must be const");
             name = "__tsr_entry" + forOfEntries++;
             bodyScope2.set(Symbol(name), { name, type: element2, mutable: false, parameter: true });
             const entry = { type: element2, ir: { kind: "variable", name } };
-            if (fields && (recordOf(element2) || unionRootOf(element2))) unpacked2.push(...objectPattern(fields, entry, false, bodyScope2));
+            if (fields2 && (recordOf(element2) || unionRootOf(element2))) unpacked2.push(...objectPattern(fields2, entry, false, bodyScope2));
             else if (pattern && tupleOf(element2)) unpacked2.push(...tuplePattern(pattern, entry, false, bodyScope2));
             else if (pattern && elementOf(element2)) {
               unpacked2.push(...arrayPattern({ name: pattern, initializer: typescript_default.factory.createIdentifier(name) }, entry, false, bodyScope2));
-            } else fail2(pattern ?? fields, "for...of destructuring requires record or tuple values");
+            } else fail2(pattern ?? fields2, "for...of destructuring requires record or tuple values");
           } else {
             name = bindLocal(list.declarations[0].name, { type: element2, mutable: mutable2 }, bodyScope2).name;
           }
@@ -105233,7 +105259,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           if (methods) return generators.forAwaitMethods(input, methods, { name, mutable: mutable2 }, body);
           return generators.forOf(input, { name, mutable: mutable2 }, body);
         }
-        if (input.type === "host<buffer>" && !pattern && !fields) {
+        if (input.type === "host<buffer>" && !pattern && !fields2) {
           const bodyScope2 = new Map(locals);
           const mutable2 = scope === typescript_default.NodeFlags.Let;
           const name = bindLocal(list.declarations[0].name, { type: "f64", mutable: mutable2 }, bodyScope2).name;
@@ -105329,13 +105355,13 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         const mutable = scope === typescript_default.NodeFlags.Let;
         let local;
         const unpacked = [];
-        if (fields) {
+        if (fields2) {
           if (mutable) fail2(list, "destructuring for...of bindings must be const");
-          if (!recordOf(element) && !unionRootOf(element)) fail2(fields, "for...of destructuring of fields requires record elements");
+          if (!recordOf(element) && !unionRootOf(element)) fail2(fields2, "for...of destructuring of fields requires record elements");
           const name = "__tsr_entry" + forOfEntries++;
           local = { name };
           bodyScope.set(Symbol(name), { name, type: element, mutable: false, parameter: true });
-          unpacked.push(...objectPattern(fields, { type: element, ir: { kind: "variable", name } }, false, bodyScope));
+          unpacked.push(...objectPattern(fields2, { type: element, ir: { kind: "variable", name } }, false, bodyScope));
         } else if (pattern) {
           if (mutable) fail2(list, "destructuring for...of bindings must be const");
           const name = "__tsr_entry" + forOfEntries++;
@@ -105355,7 +105381,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           local = bindLoopElement(list.declarations[0].name, element, mutable, bodyScope);
         }
         const iteratedLocal = iterated2 && locals.get(iterated2);
-        if (iteratedLocal && !pattern && !fields && input.ir.kind === "variable" && !iteratedLocal.cell && (numericTyped(iteratedLocal.type) || bigTyped(iteratedLocal.type)) && sharingMentioned(node.statement, iterated2, iteratedLocal, locals) && !assignsSymbol(node.statement, iterated2)) {
+        if (iteratedLocal && !pattern && !fields2 && input.ir.kind === "variable" && !iteratedLocal.cell && (numericTyped(iteratedLocal.type) || bigTyped(iteratedLocal.type)) && sharingMentioned(node.statement, iterated2, iteratedLocal, locals) && !assignsSymbol(node.statement, iterated2)) {
           const counter = "__tsr_index" + forOfEntries++;
           const index = { kind: "variable", name: counter };
           const body = lowerList(typescript_default.isBlock(node.statement) ? node.statement.statements : [node.statement], bodyScope, result, true);
@@ -105674,7 +105700,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   function classType(info) {
     return `class<${info.root.name}>`;
   }
-  function snake(text2) {
+  function snake2(text2) {
     return text2.replace(/^#/u, "").replace(/([a-z0-9])([A-Z])/gu, "$1_$2").replace(/([A-Z]+)([A-Z][a-z])/gu, "$1_$2").toLowerCase().replace(/[^a-z0-9_]/gu, "_");
   }
   function className(text2) {
@@ -106379,8 +106405,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   function viewOfMethods(name) {
     if (!recursiveRecords.has(name) || identityRecords.has(name)) return false;
     if (!anonymousRecords.has(name)) {
-      const fields = sharedRecords.get(name).fields;
-      anonymousRecords.set(name, fields.every((field) => funcOf(field.type)) && !comparesByIdentity(name));
+      const fields2 = sharedRecords.get(name).fields;
+      anonymousRecords.set(name, fields2.every((field) => funcOf(field.type)) && !comparesByIdentity(name));
     }
     return anonymousRecords.get(name);
   }
@@ -107362,10 +107388,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     for (const [to, froms] of taken) {
       viewedMembers.set(to.name, { info: to, seen: [to, ...froms.keys()], reasons: froms });
       for (const from of froms.keys()) {
-        const { fields } = recordList.find((record) => record.name === from.name);
+        const { fields: fields2 } = recordList.find((record) => record.name === from.name);
         for (const property2 of checker.getPropertiesOfType(to.unionType)) {
-          if (fields.some((field) => field.name === property2.name && !field.hidden)) continue;
-          const key = declaredStructure(fields);
+          if (fields2.some((field) => field.name === property2.name && !field.hidden)) continue;
+          const key = declaredStructure(fields2);
           if (!hiddenFields.has(key)) hiddenFields.set(key, /* @__PURE__ */ new Map());
           const type = checker.getTypeOfSymbol(property2);
           const known = hiddenFields.get(key).get(property2.name);
@@ -108035,7 +108061,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
             type,
             class: info,
             decl: member,
-            irName: memberFnName(joinName(snake(info.name), snake(key)))
+            irName: memberFnName(joinName(snake2(info.name), snake2(key)))
           };
           info.statics.set(key, field2);
           memberByDecl2.set(member, field2);
@@ -108207,7 +108233,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     return false;
   }
   function bindMembers(info) {
-    const prefix = snake(info.name);
+    const prefix = snake2(info.name);
     const owner = ctorOwnerOf(info);
     if (info.ctor) info.ctorSignature = signatureOf(info.ctor, [], true);
     if (!info.abstract) {
@@ -108229,7 +108255,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       if (member.kind === "method" && (member.decl.typeParameters?.length || info.template && !info.base && (!info.template.extended || !methodOverridden(info.template, member.key)) && !member.base && member.decl.body && growing(info.template, member.decl))) {
         if (member.base) fail2(member.decl, "a generic method cannot override a method");
         member.binding = {
-          name: memberFnName(joinName(`${prefix}${member.static ? "_static" : ""}`, snake(member.key))),
+          name: memberFnName(joinName(`${prefix}${member.static ? "_static" : ""}`, snake2(member.key))),
           module: info.node.getSourceFile(),
           declaration: member.decl,
           subst: info.subst,
@@ -108243,7 +108269,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       if (member.kind === "method") {
         const iteratorThrow = !member.static && member.key === "throw" && (info.members.has("next") || inheritedMember(info, "next"));
         const signature2 = signatureOf(member.decl, iteratorThrow ? [DYN] : []);
-        const key = member.key === ITERATOR_KEY ? "symbol_iterator" : member.key === ASYNC_ITERATOR_KEY ? "symbol_async_iterator" : snake(member.key);
+        const key = member.key === ITERATOR_KEY ? "symbol_iterator" : member.key === ASYNC_ITERATOR_KEY ? "symbol_async_iterator" : snake2(member.key);
         member.binding = {
           name: memberFnName(joinName(`${prefix}${member.static ? "_static" : ""}`, key)),
           module: info.node.getSourceFile(),
@@ -108268,7 +108294,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
           fieldProblem(decl, checker.getTypeAtLocation(decl));
         }
         member[which + "Binding"] = {
-          name: memberFnName(joinName(`${prefix}${member.static ? "_static" : ""}_${which}`, snake(member.key))),
+          name: memberFnName(joinName(`${prefix}${member.static ? "_static" : ""}_${which}`, snake2(member.key))),
           module: info.node.getSourceFile(),
           declaration: decl,
           ...signature2,
@@ -108285,7 +108311,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     }
     for (const field of info.fields) {
       if (!field.base) continue;
-      const prefixed = (which) => memberFnName(joinName(`${prefix}_${which}`, snake(field.key)));
+      const prefixed = (which) => memberFnName(joinName(`${prefix}_${which}`, snake2(field.key)));
       fieldAccessorBindings(field, thisType, prefixed, fail2);
     }
   }
@@ -110614,14 +110640,14 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     for (const link of chain) if (link.node) scanPushed(link.node);
     const body = [];
     const fieldLocals = /* @__PURE__ */ new Map();
-    const fields = chain.flatMap((link) => link.fields);
-    for (const field of fields) {
+    const fields2 = chain.flatMap((link) => link.fields);
+    for (const field of fields2) {
       const name = "__tsr_field_" + field.ir.replace(/_/gu, "u_");
       fieldLocals.set(field, name);
       locals.set(Symbol(name), { name, type: field.type, mutable: true });
       body.push(startsEmpty(field.type) ? { kind: "let", name, type: field.type, mutable: true, value: { kind: "undefined", type: field.type } } : { kind: "declare", name, type: field.type });
     }
-    ctorState = { info, fieldLocals, fields, allocated: false, assigned: /* @__PURE__ */ new Set(), deferred: /* @__PURE__ */ new Map(), closures: /* @__PURE__ */ new Map() };
+    ctorState = { info, fieldLocals, fields: fields2, allocated: false, assigned: /* @__PURE__ */ new Set(), deferred: /* @__PURE__ */ new Map(), closures: /* @__PURE__ */ new Map() };
     let params = [];
     const unpackedCtor = [];
     try {
@@ -110961,11 +110987,11 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     }
     return later;
   }
-  function seesNone(node, fields) {
+  function seesNone(node, fields2) {
     const made2 = ctorState.info;
     return seesNoneOf(
       node,
-      fields,
+      fields2,
       (name) => made2.members.get(name) ?? inheritedMember(made2, name),
       (use) => memberAt(use.parent, true),
       ctorState.closures
@@ -111966,7 +111992,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
   function materializeObject(value, info, node, depth) {
     const chain = [];
     for (let current = info; current; current = current.base) chain.unshift(current);
-    const fields = [];
+    const fields2 = [];
     for (const owner of chain) {
       if (owner.index) return void 0;
       const builtin2 = builtinFieldValues(owner.tsName, value);
@@ -111981,16 +112007,16 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
             staticCollections = saved;
           }
           if (!item2) return void 0;
-          fields.push(item2);
+          fields2.push(item2);
           continue;
         }
         if (field.key.startsWith("#") || symbolNames.has(field.key)) return void 0;
         const item = field === owner.items ? materialize2(Array.from(value), field.type, node, depth + 1) : materialize2(value[field.key], field.type, node, depth + 1);
         if (!item) return void 0;
-        fields.push(item);
+        fields2.push(item);
       }
     }
-    return { kind: "objnew", class: info.name, fields };
+    return { kind: "objnew", class: info.name, fields: fields2 };
   }
   function materialize2(value, type, node, depth = 0) {
     if (depth > 64) return void 0;
@@ -112055,10 +112081,10 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       const ms = value.getTime();
       return { kind: "datecall", op: "newtime", args: [{ kind: "literal", type: "f64", value: String(ms) }] };
     }
-    const fields = recordFields(type);
-    if (fields) {
+    const fields2 = recordFields(type);
+    if (fields2) {
       if (tupleOf(type)) {
-        if (tag !== "[object Array]" || value.length !== fields.length) return void 0;
+        if (tag !== "[object Array]" || value.length !== fields2.length) return void 0;
       } else if (tag !== "[object Object]" || ![null, void 0].includes(Object.getPrototypeOf(Object.getPrototypeOf(value)))) {
         return void 0;
       }
@@ -112066,7 +112092,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
       if (!tupleOf(type)) {
         const name = recordOf(type);
         const primitives = { number: "f64", string: "text", boolean: "bool", undefined: "unit" };
-        const extra = Object.keys(value).filter((key) => !fields.some((field) => field.name === key));
+        const extra = Object.keys(value).filter((key) => !fields2.some((field) => field.name === key));
         if (extra.length) {
           recordFlows.push({ from: name, to: name, node, excluded: [], values: extra.map((key) => {
             const ir2 = value[key] === null ? "nullunit" : primitives[typeof value[key]];
@@ -112076,7 +112102,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
         if (extra.length) orderFacts(name).unknown ??= node;
         noteChain(name, Object.keys(value));
       }
-      for (const [index, field] of fields.entries()) {
+      for (const [index, field] of fields2.entries()) {
         if (symbolNames.has(field.name)) return void 0;
         const item = materialize2(tupleOf(type) ? value[index] : value[field.name], field.type, node, depth + 1);
         if (!item) return void 0;
@@ -112391,6 +112417,7 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
     throw new Error(`${source.fileName}: a collection the program shares cannot cross into a package kept as JavaScript`);
   }
   optimizeNumericLoops(ir);
+  if (sourceFiles) attachFiles(ir, source);
   attachComments(ir, source);
   if (!sharedRecords.size) return ir;
   if (interopIr && sharedRecords.size && [...JSON.stringify(interopIr).matchAll(/record<([A-Za-z0-9]+)>|"name":"([A-Za-z0-9]+)"/gu)].some((match) => sharedRecords.has(match[1] ?? match[2]))) {
@@ -112420,7 +112447,8 @@ function analyzeSharing(source, program, project, { needed = [], opaqueNever = f
 // src/layout.mjs
 import { existsSync as existsSync7, readFileSync as readFileSync12, readdirSync as readdirSync2, rmdirSync, unlinkSync as unlinkSync2 } from "node:fs";
 import { basename as basename3, dirname as dirname21, join as join11 } from "node:path";
-var MARK2 = "// Part of the ts-to-rust runtime that ";
+var RUNTIME5 = "// Part of the ts-to-rust runtime that ";
+var SOURCE2 = "// Converted from TypeScript by ts-to-rust, as part of ";
 function skipped(code, at) {
   const char = code[at];
   if (char === "/" && code[at + 1] === "/") {
@@ -112491,7 +112519,7 @@ function splitRuntime(rust, name) {
       at = next;
     }
     const path = `runtime/${module}.rs`;
-    files.set(path, `${MARK2}${name}.rs uses; converting the program again replaces it.
+    files.set(path, `${RUNTIME5}${name}.rs uses; converting the program again replaces it.
 
 ${body.trim()}
 `);
@@ -112502,25 +112530,176 @@ ${declaration};`;
   }
   return { code: code + rust.slice(copied), files };
 }
-var generated = (path) => readFileSync12(path, "utf8").startsWith(MARK2);
+var TAKEN = new Set(`as async await break const continue crate dyn else enum extern false fn for gen if impl in let loop match mod move
+  mut pub ref return self static struct super trait true type unsafe use where while abstract become box do final macro override priv
+  typeof unsized virtual yield try std core alloc`.split(/\s+/u));
+var snake = (text2) => text2.replace(/([a-z0-9])([A-Z])/gu, "$1_$2").replace(/[^A-Za-z0-9]+/gu, "_").replace(/^_+|_+$/gu, "").toLowerCase() || "module";
+function places(rust, paths) {
+  const found = /* @__PURE__ */ new Map();
+  const files = /* @__PURE__ */ new Set();
+  const names2 = new Set([...rust.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)::/gu), ...rust.matchAll(/\b(?:mod|type|struct|enum|trait|union|as) +([A-Za-z_][A-Za-z0-9_]*)/gu)].map((match) => match[1]));
+  for (const path of paths) {
+    const segments = path.split("/").filter((part) => part && part !== "." && part !== "..").map(snake);
+    if (segments[0] === "runtime") segments[0] = "runtime_source";
+    const unique = (base, taken) => {
+      let name = base;
+      for (let count = 2; taken(name); count++) name = `${base}_${count}`;
+      return name;
+    };
+    const file = unique(segments.join("/"), (candidate) => files.has(candidate));
+    let module = file.replaceAll("/", "_");
+    if (/^[0-9]/u.test(module)) module = `m${module}`;
+    if (TAKEN.has(module) || names2.has(module)) module += "_source";
+    module = unique(module, (candidate) => names2.has(candidate));
+    files.add(file);
+    names2.add(module);
+    found.set(path, { file: `${file}.rs`, module });
+  }
+  return found;
+}
+var DECLARES = /^(?:const|static|fn|async fn|unsafe fn|struct|enum|union|type|trait|mod)\b/u;
+var MEMBER2 = /^(?:const|fn|async fn|unsafe fn|type)\b/u;
+function opened(text2) {
+  let code = "";
+  let uses = "";
+  let depth = 0;
+  let block = "";
+  let attributes = "";
+  let using = false;
+  for (let at = 0; at < text2.length; ) {
+    let end = at;
+    let level = depth;
+    while (end < text2.length && text2[end] !== "\n") {
+      const next = skipped(text2, end);
+      if (next > end) {
+        end = next;
+        continue;
+      }
+      if ("{([".includes(text2[end])) level++;
+      else if ("})]".includes(text2[end])) level--;
+      end++;
+    }
+    const line = text2.slice(at, end + 1);
+    const indent = /^\s*/u.exec(line)[0];
+    const body = line.slice(indent.length);
+    at = end + 1;
+    if (depth === 0) {
+      if (using || /^(?:pub(?:\([^)]*\))? )?use\b/u.test(body)) {
+        uses += attributes + line;
+        attributes = "";
+        using = level > 0 || !body.trimEnd().endsWith(";");
+        depth = 0;
+        continue;
+      }
+      if (/^(?:#\[|\/\/)/u.test(body) && level === 0) {
+        attributes += line;
+        continue;
+      }
+      code += attributes;
+      attributes = "";
+      let item = DECLARES.test(body) ? `pub(super) ${body}` : body;
+      const tuple = /^(pub(?:\([^)]*\))? struct [A-Za-z0-9_]+(?:<[^(]*>)?\()(.*)(\);\s*)$/su.exec(item);
+      if (tuple) item = tuple[1] + fields(tuple[2]) + tuple[3];
+      code += indent + item;
+      if (level > 0) {
+        block = /\bstruct\b/u.test(body) ? "struct" : /^(?:unsafe )?impl\b/u.test(body) && !/\bfor\b(?!<)/u.test(body) ? "impl" : /thread_local!/u.test(body) ? "thread_local" : "";
+      }
+    } else {
+      const open = depth === 1 && (block === "struct" ? /^[a-z_A-Z][A-Za-z0-9_]*(?:#[a-z]+)?: /u.test(body) || /^r#[a-z]+: /u.test(body) : block === "impl" ? MEMBER2.test(body) : block === "thread_local" && /^static\b/u.test(body));
+      code += open ? `${indent}pub(super) ${body}` : line;
+    }
+    depth = Math.max(level, 0);
+  }
+  return { code: code + attributes, uses };
+}
+function fields(text2) {
+  const parts3 = [];
+  let depth = 0;
+  let from = 0;
+  for (let at = 0; at < text2.length; at++) {
+    if ("<([".includes(text2[at])) depth++;
+    else if (")]".includes(text2[at]) || text2[at] === ">" && text2[at - 1] !== "-") depth--;
+    else if (text2[at] === "," && depth === 0) {
+      parts3.push(text2.slice(from, at));
+      from = at + 1;
+    }
+  }
+  parts3.push(text2.slice(from));
+  return parts3.map((part) => part.trim()).filter(Boolean).map((part) => /^(?:#|pub\b)/u.test(part) ? part : `pub(super) ${part}`).join(", ");
+}
+function splitSources(rust, name) {
+  const sources = /* @__PURE__ */ new Map();
+  let code = "";
+  let copied = 0;
+  const mark = /^\/\/\/\/ (.+)\n/gmu;
+  for (let match; match = mark.exec(rust); ) {
+    const from = match.index + match[0].length;
+    const end = rust.indexOf("\n////\n", from - 1);
+    if (end < 0) throw new Error("The generated Rust has an unfinished source file.");
+    code += rust.slice(copied, match.index).replace(/\n\n$/u, "\n");
+    sources.set(match[1], (sources.get(match[1]) ?? "") + rust.slice(from, end + 1));
+    copied = mark.lastIndex = end + 6;
+  }
+  const files = /* @__PURE__ */ new Map();
+  if (!sources.size) return { code: rust, files };
+  code += rust.slice(copied);
+  const placed3 = places(rust, sources.keys());
+  let modules = "";
+  let uses = "";
+  for (const [path, text2] of sources) {
+    const { file, module } = placed3.get(path);
+    const own = opened(text2);
+    uses += own.uses;
+    files.set(file, `${SOURCE2}${name}.rs: ${path}.
+
+#[allow(unused_imports)]
+use super::*;
+
+${own.code.trim()}
+`);
+    const gives = /^pub (?!\()/mu.test(own.code);
+    modules += `#[path = "${name}/${file}"]
+mod ${module};
+#[allow(unused_imports)]
+${gives ? "pub " : ""}use self::${module}::*;
+`;
+  }
+  return { code: `${code.trimEnd()}
+${uses ? `
+${uses.trim()}
+` : ""}
+// The program's other source files.
+${modules}`, files };
+}
+function splitProgram(rust, name) {
+  const runtime = splitRuntime(rust, name);
+  const sources = splitSources(runtime.code, name);
+  return { code: sources.code, files: new Map([...sources.files, ...runtime.files]) };
+}
+var generated = (path) => {
+  const text2 = readFileSync12(path, "utf8");
+  return text2.startsWith(RUNTIME5) || text2.startsWith(SOURCE2);
+};
+var directoryOf = (output) => join11(dirname21(output), basename3(output, ".rs"));
 function earlier(output) {
-  const directory = join11(dirname21(output), basename3(output, ".rs"), "runtime");
-  return existsSync7(directory) ? readdirSync2(directory).filter((file) => file.endsWith(".rs")).map((file) => join11(directory, file)).filter(generated) : [];
+  const directory = directoryOf(output);
+  return existsSync7(directory) ? readdirSync2(directory, { recursive: true, withFileTypes: true }).filter((file) => file.isFile() && file.name.endsWith(".rs")).map((file) => join11(file.parentPath, file.name)).filter((path) => generated(path) && readFileSync12(path, "utf8").split("\n", 1)[0].includes(` ${basename3(output)}`)) : [];
 }
 function checkFiles(output, files) {
   for (const path of files.keys()) {
-    const target = join11(dirname21(output), basename3(output, ".rs"), path);
+    const target = join11(directoryOf(output), path);
     if (existsSync7(target) && !generated(target)) {
-      throw new Error(`${target} is not a file ts-to-rust wrote, and the runtime of ${basename3(output)} goes there: move it, or use --single-file.`);
+      throw new Error(`${target} is not a file ts-to-rust wrote, and a part of ${basename3(output)} goes there: move it, or use --single-file.`);
     }
   }
 }
 function removeEarlier(output, files) {
-  const kept = new Set([...files.keys()].map((path) => join11(dirname21(output), basename3(output, ".rs"), path)));
-  const old = earlier(output).filter((path) => !kept.has(path));
-  for (const path of old) unlinkSync2(path);
-  if (old.length && !kept.size) {
-    for (const directory of [dirname21(old[0]), dirname21(dirname21(old[0]))]) if (!readdirSync2(directory).length) rmdirSync(directory);
+  const directory = directoryOf(output);
+  const kept = new Set([...files.keys()].map((path) => join11(directory, path)));
+  for (const path of earlier(output)) {
+    if (kept.has(path)) continue;
+    unlinkSync2(path);
+    for (let parent = dirname21(path); parent.length >= directory.length && !readdirSync2(parent).length; parent = dirname21(parent)) rmdirSync(parent);
   }
 }
 
@@ -112588,7 +112767,9 @@ function convert({
       interopPackages,
       builtinPackages,
       isolatedExports,
-      target: platform
+      target: platform,
+      // (Tests split the one file themselves, for the crate they build: test/support/host.mjs.)
+      sourceFiles: !singleFile || process.env.TS_TO_RUST_TEST_SPLIT === "1"
     });
     if (virtualClock) ir.virtualclock = true;
     rust = emitNative(ir, emitter);
@@ -112597,7 +112778,7 @@ function convert({
     throw error;
   }
   const target = resolve21(output);
-  const { code, files } = singleFile ? { code: rust, files: /* @__PURE__ */ new Map() } : splitRuntime(rust, basename4(target, ".rs"));
+  const { code, files } = singleFile ? { code: rust, files: /* @__PURE__ */ new Map() } : splitProgram(rust, basename4(target, ".rs"));
   checkFiles(target, files);
   const dependencies2 = target.replace(/\.rs$/u, ".deps.toml");
   const manifest = cargoDependencies(rust, basename4(target));
@@ -113087,8 +113268,8 @@ function auditProjects(configPaths, emit, {
     blocked = true;
     sources.push({ project, path, root: false, status: "excluded", diagnostic: covered.has(path) ? "Audited with fallback settings; file is outside every configured source closure." : "File is outside every configured TypeScript source closure." });
   }
-  const byFields = (...fields) => (a, b) => {
-    for (const field of fields) {
+  const byFields = (...fields2) => (a, b) => {
+    for (const field of fields2) {
       const order = compare(a[field] ?? "", b[field] ?? "");
       if (order) return order;
     }

@@ -147,11 +147,12 @@ export function attachFiles(ir, entry) {
     files.get(file).add(item.name);
   }
   if (!files.size) return;
-  const parts = file => file.fileName.replaceAll('\\', '/').split('/');
+  const parts = file => (ts.sys?.resolvePath(file.fileName) ?? file.fileName).replaceAll('\\', '/').split('/');
+  const name = part => ts.sys && !ts.sys.useCaseSensitiveFileNames ? part.toLowerCase() : part;
   const packaged = file => parts(file).lastIndexOf('node_modules');
   const own = [entry, ...files.keys()].filter(file => packaged(file) < 0).map(parts);
   let shared = 0;
-  while (own.length && own.every(path => shared < path.length - 1 && path[shared] === own[0][shared])) shared++;
+  while (own.length && own.every(path => shared < path.length - 1 && name(path[shared]) === name(own[0][shared]))) shared++;
   ir.files = [...files].map(([file, names]) => {
     const at = packaged(file);
     const path = at < 0 ? parts(file).slice(shared) : ['packages', ...parts(file).slice(at + 1)];
@@ -207,8 +208,12 @@ export function attachComments(ir, entry) {
     if (lines.length) list[index] = { kind: 'comment', lines, of: list[index] };
   }
   const docs = [];
-  // What opens another file stands before the first declaration made of it.
-  const opened = new Set([entry]);
+  // What opens another file stands before the first of what is made of it, in the emitter's order.
+  const first = new Map();
+  for (const object of [...ir.records, ...ir.classes, ...ir.items]) {
+    const file = fileOf(object);
+    if (file && file !== entry && !first.has(file)) first.set(file, object);
+  }
   const header = places.get(entry).get(entry);
   if (header) docs.push({ name: '', notes: header.flatMap(comment => comment.lines), lines: [] });
   const add = (object, name, field) => {
@@ -217,8 +222,7 @@ export function attachComments(ir, entry) {
     const last = comments.findLastIndex(comment => comment.doc);
     const notes = comments.filter((_, index) => index !== last).flatMap(comment => comment.lines);
     const file = field === undefined ? fileOf(object) : undefined;
-    if (file && !opened.has(file)) {
-      opened.add(file);
+    if (file && first.get(file) === object) {
       const opening = (places.get(file)?.get(file) ?? []).flatMap(comment => comment.lines);
       if (opening.length) notes.unshift(...opening, ...comments.length ? [''] : []);
     }

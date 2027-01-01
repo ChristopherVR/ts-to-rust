@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { splitRuntime } from '../../src/layout.mjs';
+import { splitProgram } from '../../src/layout.mjs';
 import { frontEnd } from './front-end.mjs';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
@@ -130,7 +130,7 @@ export function runRust(rust, deps, names, cwd = undefined, envs = undefined) {
 // Writes the program to `generated.rs` in `directory`. TS_TO_RUST_TEST_SPLIT=1 writes it as the command
 // line does by default, with its runtime in files of its own.
 export function writeGenerated(directory, rust) {
-  const { code, files } = process.env.TS_TO_RUST_TEST_SPLIT === '1' ? splitRuntime(rust, 'generated') : { code: rust, files: [] };
+  const { code, files } = process.env.TS_TO_RUST_TEST_SPLIT === '1' ? splitProgram(rust, 'generated') : { code: rust, files: [] };
   writeFileSync(join(directory, 'generated.rs'), code);
   for (const [path, text] of files) {
     const file = join(directory, 'generated', path);

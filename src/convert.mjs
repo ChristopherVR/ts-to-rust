@@ -7,7 +7,7 @@ import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { analyzeFile } from './transpile.mjs';
 import { describeLiterals } from './literal-properties.mjs';
-import { checkFiles, removeEarlier, splitRuntime } from './layout.mjs';
+import { checkFiles, removeEarlier, splitProgram } from './layout.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const maximumBytes = 16 * 1024 * 1024;
@@ -50,7 +50,9 @@ export function convert({ input, output, project, emitter, allowPackages, compil
   let rust;
   try {
     ir = analyzeFile(resolve(input), project && resolve(project), { allowPackages, compilePackages, packageSources,
-      interopPackages, builtinPackages, isolatedExports, target: platform });
+      interopPackages, builtinPackages, isolatedExports, target: platform,
+      // (Tests split the one file themselves, for the crate they build: test/support/host.mjs.)
+      sourceFiles: !singleFile || process.env.TS_TO_RUST_TEST_SPLIT === '1' });
     // Timers on a virtual clock, for deterministic tests (docs/language/async.md#timers).
     if (virtualClock) ir.virtualclock = true;
     rust = emitNative(ir, emitter);
@@ -60,8 +62,8 @@ export function convert({ input, output, project, emitter, allowPackages, compil
     throw error;
   }
   const target = resolve(output);
-  // The runtime the program uses goes into files of its own (src/layout.mjs).
-  const { code, files } = singleFile ? { code: rust, files: new Map() } : splitRuntime(rust, basename(target, '.rs'));
+  // Its other source files and the runtime it uses go into files of their own (src/layout.mjs).
+  const { code, files } = singleFile ? { code: rust, files: new Map() } : splitProgram(rust, basename(target, '.rs'));
   checkFiles(target, files);
   // The Cargo dependencies the generated module needs (interop mode, host APIs), beside it.
   const dependencies = target.replace(/\.rs$/u, '.deps.toml');

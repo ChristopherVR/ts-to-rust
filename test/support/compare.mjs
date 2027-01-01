@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { build } from 'esbuild';
 import { frontEnd } from './front-end.mjs';
-import { nativeDependencies, runRustMain } from './host.mjs';
+import { nativeDependencies, runRustMain, writeGenerated } from './host.mjs';
 
 const require = createRequire(import.meta.url);
 const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noUncheckedIndexedAccess: true,
@@ -59,6 +59,8 @@ export async function compareStrings(t, source, names, modules = {}, awaited = f
   const expected = [];
   for (const name of names) expected.push(JSON.stringify(awaited ? await js[name]() : js[name]()));
   success(compile());
+  const rust = read('generated.rs');
+  writeGenerated(root, rust);
   const main = [
     '#[allow(dead_code, unused_imports)]',
     'mod generated;',
@@ -75,7 +77,7 @@ export async function compareStrings(t, source, names, modules = {}, awaited = f
   // `generated.deps.toml`, such as jiff for the host's time zone) builds with Cargo.
   const deps = existsSync(join(root, 'generated.deps.toml')) ? nativeDependencies(read('generated.deps.toml')) : [];
   if (deps.length) {
-    assert.deepEqual(success(runRustMain(read('generated.rs'), deps, `#![deny(warnings)]\n${main}\n`)).trim().split(/\r?\n/u), expected);
+    assert.deepEqual(success(runRustMain(rust, deps, `#![deny(warnings)]\n${main}\n`)).trim().split(/\r?\n/u), expected);
     return;
   }
   write('main.rs', main);
