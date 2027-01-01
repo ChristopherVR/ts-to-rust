@@ -1111,14 +1111,11 @@ export function analyzeSource(source, program, project, options = {}) {
     return lowerToFixpoint(source, program, project, { ...options, runtimeLoad: true });
   } catch (failure) {
     if (process.env.TS_TO_RUST_TRACE_GAPS) console.error('in init(): ' + failure.message);
-    // (What only building module data lazily rules out says nothing of a program that would not
-    // be compiled in init() either.)
-    if (/module data is built lazily/u.test(original?.message) && failure instanceof Error) {
-      failure.inInit = original;
-      throw failure;
-    }
-    if (original instanceof Error) original.inInit = failure;
-    throw original;
+    // (What only building module data lazily rules out, or only running code at compile time that
+    // belongs to a module import() loads, says nothing of a program that would not be compiled in
+    // init() either.)
+    throw /module data is built lazily|top-level code of a module that import\(\) loads is unsupported/u.test(original?.message)
+      && failure instanceof Error ? failure : original;
   }
 }
 
