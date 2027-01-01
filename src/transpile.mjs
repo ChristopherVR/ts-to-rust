@@ -36069,8 +36069,13 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const body = [];
     const fieldLocals = new Map();
     const fields = chain.flatMap(link => link.fields);
+    // (Names apart also once they are written in Rust's way, `itemCount` as `item_count`.)
+    const taken = new Set();
     for (const field of fields) {
-      const name = '__tsr_field_' + field.ir.replace(/_/gu, 'u_');
+      const plain = '__tsr_field_' + field.ir.replace(/^tsr_(?=[a-z])/u, '').replace(/_+/gu, '_');
+      let name = plain;
+      for (let count = 2; taken.has(name.replaceAll('_', '').toLowerCase()); count++) name = `${plain}_v${count}`;
+      taken.add(name.replaceAll('_', '').toLowerCase());
       fieldLocals.set(field, name);
       locals.set(Symbol(name), { name, type: field.type, mutable: true });
       body.push(startsEmpty(field.type)

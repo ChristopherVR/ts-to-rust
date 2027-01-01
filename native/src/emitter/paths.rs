@@ -298,10 +298,83 @@ fn typed_elsewhere(source: &str, at: usize, end: usize) -> bool {
         && !(before.ends_with('[') && array_receiver(source, end))
 }
 
+/// Whether the number at `at` is the right side of `a / 2`, whose left side says what it is.
+fn second_operand(source: &str, at: usize) -> bool {
+    [" + ", " - ", " * ", " / ", " % "].iter().any(|operator| {
+        source[..at].strip_suffix(operator).is_some_and(|left| {
+            left.ends_with(|last: char| last.is_ascii_alphanumeric() || ")]_".contains(last))
+                && !["return", "break", "in", "else"]
+                    .iter()
+                    .any(|word| left.ends_with(word))
+        })
+    })
+}
+
+/// Where the arguments of the functions `source` calls by name start: each parameter says what it takes.
+fn arguments(source: &str) -> HashSet<usize> {
+    let bytes = source.as_bytes();
+    let mut starts = HashSet::new();
+    // Whether each open bracket has the arguments of such a call, or `Some(...)` as one of them.
+    let mut open: Vec<bool> = Vec::new();
+    let mut first = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(end) = skipped(source, index) {
+            index = end;
+            first = false;
+            continue;
+        }
+        match bytes[index] {
+            b'(' => {
+                let before = &source[..index];
+                let callee = before.trim_end_matches(|char: char| {
+                    char.is_ascii_alphanumeric() || char == '_' || char == ':'
+                });
+                let path = &before[callee.len()..];
+                let name = path.rsplit("::").next().unwrap_or_default();
+                let named = name
+                    .starts_with(|first: char| first.is_ascii_lowercase() || first == '_')
+                    && !KEYWORDS.contains(&name)
+                    && !callee.ends_with('.')
+                    && !path.starts_with("::")
+                    && !callee.ends_with("fn ");
+                open.push(named || name == "Some" && first && open.last() == Some(&true));
+                first = true;
+            }
+            b'[' | b'{' => {
+                open.push(false);
+                first = false;
+            }
+            b')' | b']' | b'}' => {
+                open.pop();
+                first = false;
+            }
+            b',' => first = true,
+            byte if byte.is_ascii_whitespace() => {}
+            byte if part_of_name(byte) => {
+                let end = (index..bytes.len())
+                    .find(|at| !part_of_name(bytes[*at]))
+                    .unwrap_or(bytes.len());
+                if first && open.last() == Some(&true) {
+                    starts.insert(index);
+                }
+                // (`Some` is still the start of its argument.)
+                first = first && &source[index..end] == "Some";
+                index = end;
+                continue;
+            }
+            _ => first = false,
+        }
+        index += 1;
+    }
+    starts
+}
+
 /// `source` with the runtime's types imported by name, other paths without their `self::`, and
 /// whole numbers written `3.0` instead of `3_f64`. What the program calls its own things stays.
 pub(super) fn readable(source: &str) -> String {
     let names = defined(source);
+    let arguments = arguments(source);
     let mut used = Vec::new();
     // Up to where numbers give a `let` its type.
     let mut untyped = 0;
@@ -363,8 +436,9 @@ pub(super) fn readable(source: &str) -> String {
             && !digits.is_empty()
             && digits.len() <= 15
             && digits.bytes().all(|byte| byte.is_ascii_digit())
-            && at >= untyped
-            && typed_elsewhere(source, at, end)
+            && (at >= untyped && typed_elsewhere(source, at, end)
+                || second_operand(source, at) && !source[end..].starts_with('.')
+                || arguments.contains(&at) && source[end..].starts_with([',', ')']))
         {
             return replace(token.len(), &format!("{digits}.0"));
         }
@@ -722,6 +796,10 @@ mod tests {
             "set_timeout(1e+21_f64, -1e-7_f64)",
             "[-1_f64, x].into_iter().fold(",
             "match 1_f64 { x => x.fract() }",
+            "let a = x / 2_f64.max(y);",
+            "let a = b.max(2_f64);",
+            "let a = Some(2_f64);",
+            "let a = identity(-2_f64, Ok(2_f64));",
         ] {
             assert_eq!(readable(kept), kept);
         }
@@ -730,6 +808,12 @@ mod tests {
                 "let index: f64 = self::__tsr_f(0_f64); if let Some(a) = b { f(&[1_f64, 2_f64]) } vec![1_f64, 2_f64].len()"
             ),
             "let index: f64 = self::__tsr_f(0.0); if let Some(a) = b { f(&[1.0, 2.0]) } vec![1_f64, 2.0].len()"
+        );
+        assert_eq!(
+            readable(
+                "let a = { let b = x(y) / 2_f64; b - 1_f64 + utc(\"(\", 3_f64, Some(4_f64), [5_f64]) };"
+            ),
+            "let a = { let b = x(y) / 2.0; b - 1.0 + utc(\"(\", 3.0, Some(4.0), [5_f64]) };"
         );
     }
 

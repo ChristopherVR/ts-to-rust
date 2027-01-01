@@ -110668,8 +110668,12 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
     const body = [];
     const fieldLocals = /* @__PURE__ */ new Map();
     const fields2 = chain.flatMap((link) => link.fields);
+    const taken = /* @__PURE__ */ new Set();
     for (const field of fields2) {
-      const name = "__tsr_field_" + field.ir.replace(/_/gu, "u_");
+      const plain3 = "__tsr_field_" + field.ir.replace(/^tsr_(?=[a-z])/u, "").replace(/_+/gu, "_");
+      let name = plain3;
+      for (let count = 2; taken.has(name.replaceAll("_", "").toLowerCase()); count++) name = `${plain3}_v${count}`;
+      taken.add(name.replaceAll("_", "").toLowerCase());
       fieldLocals.set(field, name);
       locals.set(Symbol(name), { name, type: field.type, mutable: true });
       body.push(startsEmpty(field.type) ? { kind: "let", name, type: field.type, mutable: true, value: { kind: "undefined", type: field.type } } : { kind: "declare", name, type: field.type });
