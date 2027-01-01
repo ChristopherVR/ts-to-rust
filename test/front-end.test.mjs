@@ -52,7 +52,7 @@ function workspace(t) {
 function conversion(root, write, files, args, inProcess) {
   for (const [path, text] of Object.entries(files)) write(path, text);
   rmSync(join(root, 'generated.rs'), { force: true });
-  const fullArgs = [...args, '--output', 'generated.rs', ...(emitter ? ['--emitter', emitter] : [])];
+  const fullArgs = [...args, '--output', 'generated.rs', '--single-file', ...(emitter ? ['--emitter', emitter] : [])];
   let result;
   if (inProcess) {
     const previous = process.cwd();

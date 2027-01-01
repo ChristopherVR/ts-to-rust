@@ -77,3 +77,23 @@ test('new Map from pairs of the wrong shape fails closed', async t => {
       /new Map|unsupported/u],
   ]);
 });
+
+test('pairs whose value is a member of a union held as objects make a Map of that member', async t => {
+  await compareStrings(t, `
+interface Paragraph { type: 'paragraph'; id: string; text: string; }
+interface Table { type: 'table'; id: string; rows: number; }
+type Block = Paragraph | Table;
+export function replaced(): string {
+  const first: Paragraph = { type: 'paragraph', id: 'a', text: 'one' };
+  const table: Table = { type: 'table', id: 't', rows: 2 };
+  const old: Paragraph[] = [first, { type: 'paragraph', id: 'b', text: 'two' }];
+  const blocks: Block[] = [...old, table];
+  const changed: Paragraph[] = old.map(item => ({ ...item, text: item.text + '!' }));
+  const byId = new Map(old.map((item, index) => [item.id, changed[index]!]));
+  const next = blocks.map(block => block.type === 'paragraph' ? (byId.get(block.id) ?? block) : block);
+  for (const block of next) if (block.type === 'paragraph') block.text += '?'; else block.rows++;
+  return [next.map(block => block.type === 'paragraph' ? block.text : block.rows).join(), changed[0]!.text, first.text, table.rows,
+    next[0] === changed[0], next[2] === table].join(' ');
+}
+`, ['replaced']);
+});

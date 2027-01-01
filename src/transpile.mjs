@@ -15936,10 +15936,11 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const element = elementOf(input.type);
       const sharedElement = element && sharedCollectionOf(element);
       const fields = element && tupleOf(element);
-      const fits = fields ? fields[0].type === key && fields[1].type === value
+      // (A member of a union held as objects is the object it is in the union.)
+      const fits = fields ? rooted(fields[0].type) === rooted(key) && rooted(fields[1].type) === rooted(value)
         : sharedElement ? elementOf(sharedElement.sharedCollection) === key && key === value
         : element && elementOf(element) === key && key === value;
-      const wider = !fits && fields?.[0].type === key && widerPairs(input, fields, value, node.arguments[0]);
+      const wider = !fits && rooted(fields?.[0].type) === rooted(key) && widerPairs(input, fields, value, node.arguments[0]);
       if (wider) return { type, ir: { kind: 'mapfrompairs', type, input: wider } };
       if (!fits) fail(source, `new Map pairs of ${input.type} do not match ${type}`);
       let pairsIr = input.ir;

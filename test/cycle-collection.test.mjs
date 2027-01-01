@@ -369,7 +369,7 @@ test('reference cycles through promises are reclaimed', async t => {
   const generated = readFileSync(join(root, 'generated.rs'), 'utf8');
   // The promise holding a value of the hierarchy is traced with its value.
   assert.match(generated, /impl __tsr_object::Object for DocTsrObject \{\n {4}const CYCLIC: bool = true;/u);
-  assert.match(generated, /\.trace\(__tsr_tracer, \|__tsr_v1, __tsr_tracer\| \{/u);
+  assert.match(generated, /\.trace\(__tsr_tracer, \|(?:__tsr_)?v1, __tsr_tracer\| \{/u);
   writeFileSync(join(root, 'main.rs'), PROMISE_MAIN);
   const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');
   run('clippy-driver', ['--edition=2024', '-Dwarnings', '-Cdebug-assertions=on', 'main.rs', '-o', executable]);

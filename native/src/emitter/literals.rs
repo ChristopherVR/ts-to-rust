@@ -73,7 +73,9 @@ macro_rules! join_text {
 /// surrogate) and very long text is a list of numbers.
 pub(super) fn text_slice(units: &[u16]) -> String {
     match String::from_utf16(units) {
-        Ok(text) if !units.is_empty() && units.len() <= LONGEST => format!("js!({text:?})"),
+        Ok(text) if !units.is_empty() && units.len() <= LONGEST => {
+            format!("js!({})", quoted(&text))
+        }
         _ => format!("{units:?}.as_slice()"),
     }
 }
@@ -88,6 +90,19 @@ pub(super) fn owned_text(units: &[u16]) -> String {
     }
 }
 
+// The literal of `text`. (`\0` before a digit looks like an octal escape of C: Clippy says so.)
+fn quoted(text: &str) -> String {
+    let mut parts = text.split('\0');
+    let mut out = format!("{:?}", parts.next().unwrap_or_default());
+    for part in parts {
+        out.pop();
+        let digit = part.starts_with(|c: char| c.is_ascii_digit());
+        out.push_str(if digit { r"\u{0}" } else { r"\0" });
+        out.push_str(&format!("{part:?}")[1..]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{owned_text, text_slice};
@@ -97,6 +112,10 @@ mod tests {
         let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
         assert_eq!(text_slice(&units("a \"b\"\n")), r#"js!("a \"b\"\n")"#);
         assert_eq!(owned_text(&units("é😀")), "js!(\"é😀\").to_vec()");
+        assert_eq!(
+            text_slice(&units("a\0b\x000\\01")),
+            r#"js!("a\0b\u{0}0\\01")"#
+        );
         assert_eq!(owned_text(&[]), "::std::vec![]");
         assert_eq!(text_slice(&[0xD800, 65]), "[55296, 65].as_slice()");
     }

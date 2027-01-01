@@ -318,7 +318,7 @@ async function matchesNode(root, source, name) {
   const run = (command, args) => spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 120_000, windowsHide: true });
   const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
   const compiled = run(process.execPath, [cli, '--project', 'tsconfig.json', '--input', 'entry.ts', '--output', 'generated.rs',
-    '--compile-package', name, ...(emitter ? ['--emitter', emitter] : [])]);
+    '--single-file', '--compile-package', name, ...(emitter ? ['--emitter', emitter] : [])]);
   assert.equal(compiled.status, 0, compiled.stderr);
   writeFileSync(join(root, 'main.rs'), '#[allow(dead_code)]\nmod generated;\nfn main() { println!("{}", String::from_utf16(&generated::main()).unwrap()); }\n');
   const executable = join(root, process.platform === 'win32' ? 'main.exe' : 'main');

@@ -92615,8 +92615,8 @@ function analyzeSharing(source, program, project, { needed = [], sourceFiles = f
       const element = elementOf(input.type);
       const sharedElement = element && sharedCollectionOf(element);
       const fields2 = element && tupleOf(element);
-      const fits = fields2 ? fields2[0].type === key && fields2[1].type === value : sharedElement ? elementOf(sharedElement.sharedCollection) === key && key === value : element && elementOf(element) === key && key === value;
-      const wider = !fits && fields2?.[0].type === key && widerPairs(input, fields2, value, node.arguments[0]);
+      const fits = fields2 ? rooted(fields2[0].type) === rooted(key) && rooted(fields2[1].type) === rooted(value) : sharedElement ? elementOf(sharedElement.sharedCollection) === key && key === value : element && elementOf(element) === key && key === value;
+      const wider = !fits && rooted(fields2?.[0].type) === rooted(key) && widerPairs(input, fields2, value, node.arguments[0]);
       if (wider) return { type, ir: { kind: "mapfrompairs", type, input: wider } };
       if (!fits) fail2(source2, `new Map pairs of ${input.type} do not match ${type}`);
       let pairsIr = input.ir;

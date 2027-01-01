@@ -595,7 +595,7 @@ test('import.meta.resolve uses the source package, import conditions and nearest
   const typescript = fileURLToPath(new URL('../node_modules/typescript', import.meta.url));
   const emitter = process.env.TS_TO_RUST_TEST_EMITTER;
   const bundled = spawnSync(process.execPath, ['compiler/ts-to-rust.mjs', '--project', 'tsconfig.json', '--input', 'entry.ts',
-    '--output', 'bundled.rs', ...(emitter ? ['--emitter', emitter] : [])], {
+    '--output', 'bundled.rs', '--single-file', ...(emitter ? ['--emitter', emitter] : [])], {
     cwd: space.root, encoding: 'utf8', env: { ...process.env, TS_TO_RUST_TYPESCRIPT: typescript },
   });
   assert.equal(bundled.status, 0, bundled.stderr);
