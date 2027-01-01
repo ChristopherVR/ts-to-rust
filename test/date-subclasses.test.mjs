@@ -170,6 +170,16 @@ export function run(): string {
 `, ['run']);
 });
 
+// (TypeScript gives the list the type Date[].)
+test('a list of Dates with an instance among them holds its Date', t => compareStrings(t, `class Day extends Date {}
+export function run(): string {
+  const day = new Day(1);
+  const all = [new Date(0), day];
+  all[1]!.setTime(5);
+  return all.length + all.map(d => d.toISOString()).join() + day.getTime() + String(all[1] === day);
+}
+`, ['run']));
+
 test('uses of Date subclasses that would differ are rejected', async t => {
   await rejects(t, [
     ['printing a Date that is an instance', `function show(d: Date): void { console.log(d); }
@@ -183,7 +193,8 @@ function f(a: Date, b: Date): boolean { return a < b; }
 export function run(): string { return String(f(new Negated(0), new Negated(1))); }`, /would not call the valueOf/u],
     ['instanceof of the class on a Date', `export function run(): string { const d: Date = new Day(0); return String(d instanceof Day); }`, /tests or compares Date values/u],
     ['unknown', `export function run(): string { const u: unknown = new Day(0); return String(u instanceof Date); }`, /storing an instance/u],
-    ['a mixed literal', `export function run(): string { return String([new Date(0), new Day(1)].length); }`, /need a declared type/u],
+    ['a mixed literal', `export function run(): string { return String([new Day(0), new Date(1)].length); }`, /need a declared type/u],
+    ['instanceof on a mixed literal', `export function run(): string { return [new Date(0), new Day(1)].map(d => String(d instanceof Day)).join(); }`, /tests or compares Date values|need a declared type/u],
     ['an array given as Date[]', `function f(all: Date[]): number { return all.length; }
 export function run(): string { const days = [new Day(0)]; return String(f(days)); }`, /cannot be used as Dates/u],
     ['structuredClone', `export function run(): string { return String(structuredClone(new Day(0)).getTime()); }`, /structuredClone/u],
