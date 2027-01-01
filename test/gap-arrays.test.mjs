@@ -897,3 +897,55 @@ export function main(): string {
   return [none, JSON.stringify(more), n, JSON.stringify(last), JSON.stringify(t)].join(' | ');
 }
 `, ['main']));
+
+test('rows a flatMap joins, and new objects beside them, match Node where gaps are told from undefined', t => compareStrings(t, `
+import type { Paragraph, Run } from './run';
+interface Filled { runs: Run[]; empty: boolean }
+function put(runs: Run[], at: number): void { runs[at] = { text: 'far' }; }
+function fill(host: Paragraph, blocks: Paragraph[], empty: boolean): Filled {
+  const { sizes: _s, ...base } = host.runs[0]!;
+  const runs = empty
+    ? [{ ...base }]
+    : blocks.flatMap((block, index) => {
+        const lines = block.id > 0 ? block.runs : [];
+        return index ? [{ ...base, text: '\\n' }, ...lines] : lines;
+      });
+  return { runs, empty };
+}
+function either(host: Paragraph, other: Run[], at: number): Filled {
+  const { sizes: _s, ...base } = host.runs[0]!;
+  const runs = at > 0 ? other : [{ ...base, text: 'x' }, { ...base, text: 'y' + at }];
+  const more = other.length > 5 ? other : null;
+  return { runs: more ?? runs, empty: false };
+}
+export function main(): string {
+  const p: Paragraph = { id: 1, runs: [{ text: 'a', bold: true, sizes: [1] }] };
+  const q: Paragraph = { id: 2, runs: [{ text: 'b' }] };
+  put(q.runs, 2);
+  const one = fill(p, [q], true); const two = fill(p, [p, q], false);
+  put(one.runs, 2);
+  let n = 0; two.runs.forEach(() => { n++; });
+  return [JSON.stringify(one), JSON.stringify(two), two.runs.length, n, JSON.stringify(either(p, q.runs, 0)), JSON.stringify(either(p, q.runs, 1))].join(' | ');
+}
+`, ['main'], { 'ruby.ts': 'export interface Ruby { base: string; size?: number }\n', 'run.ts': `
+import type { Ruby } from './ruby';
+export interface Run { text: string; bold?: boolean; ruby?: Ruby; sizes?: readonly number[] }
+export interface Paragraph { id: number; runs: Run[] }
+` }));
+
+test('callback parameters typed by a function type of the program can hold gaps', t => compareStrings(t, `
+interface Run { text: string; tag?: string }
+interface Para { id: number; runs: Run[] }
+function each(runs: readonly Run[], visit: (tag: string, runs: Run[]) => void): void {
+  for (const tag of ['x', 'y']) visit(tag, runs.filter((r) => r.tag === tag));
+}
+function put(runs: Run[], at: number): void { runs[at] = { text: 'far' }; }
+export function main(): string {
+  const p: Para = { id: 1, runs: [{ text: 'a', tag: 'x' }, { text: 'b', tag: 'x' }, { text: 'c' }, { text: 'd', tag: 'y' }] };
+  const kept: Para[] = [];
+  each(p.runs, (tag, runs) => { kept.push({ ...p, id: tag.length, runs }); });
+  put(kept[1]!.runs, 3);
+  let n = 0; for (const k of kept) k.runs.forEach(() => { n++; });
+  return JSON.stringify(kept) + n;
+}
+`, ['main']));

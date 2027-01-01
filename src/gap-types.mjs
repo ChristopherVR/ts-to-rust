@@ -282,6 +282,12 @@ export function createWidener({ checker, types, isLibrary, change, copy }) {
         if (ts.isCallExpression(call) && call.arguments[0] === outermost(callback) && ts.isPropertyAccessExpression(call.expression)
             && callback.parameters.indexOf(decl) === 0 && types.members(checker.getTypeAtLocation(call.expression.expression)).some(types.isArray)
             && !['reduce', 'reduceRight', 'sort'].includes(call.expression.name.text)) return expression(call.expression.expression, [0, ...path]);
+        // A parameter that takes its type from a function type of the program, `visit: (rows: Row[]) => void`.
+        const contextual = (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) && checker.getContextualType(callback);
+        const signatures = contextual ? checker.getSignaturesOfType(checker.getNonNullableType(contextual), ts.SignatureKind.Call) : [];
+        const given = signatures.length === 1 && !signatures[0].declaration?.typeParameters
+          ? signatures[0].parameters[callback.parameters.indexOf(decl)]?.valueDeclaration : undefined;
+        if (given && given !== decl && ts.isParameter(given) && given.type && !given.dotDotDotToken) return declaration(given, path);
       }
       stop(decl, 'a declaration whose type is taken from elsewhere');
     }

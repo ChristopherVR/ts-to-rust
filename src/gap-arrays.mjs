@@ -414,7 +414,17 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
     if (!types.holdsGaps(type)) return;
     // (An assignment is the value it stores.)
     for (let inner = strip(value); ts.isBinaryExpression(inner) && inner.operatorToken.kind === K.EqualsToken; inner = strip(inner.right)) value = inner.right;
-    if (ts.isArrayLiteralExpression(strip(value)) && !strip(value).elements.length) return;
+    const literal = strip(value);
+    if (ts.isArrayLiteralExpression(literal) && !literal.elements.length) return;
+    // (`empty ? [{ ...base }] : runs`: new objects beside objects of a type with a name take that type.)
+    if (ts.isArrayLiteralExpression(literal) && literal.elements.every(ts.isObjectLiteralExpression)) {
+      const own = types.elementOf(typeAt(literal));
+      const others = types.members(type).map(types.elementOf).filter(element => element && element !== own && parts(element).some(part => part.flags & F.Void)
+        && parts(element).every(part => part.flags & (F.Object | F.Void)));
+      if (own && others.length === 1 && !(own.symbol?.flags & ts.SymbolFlags.Interface) && checker.isTypeAssignableTo(own, others[0])) {
+        return void replace(value, `(${value.getText()} as (${types.withGap(others[0], value)})[])`);
+      }
+    }
     for (const place of types.missing(type, typeAt(value))) {
       if (place.dynamic || place.optional) continue;
       if (place.base) widener.declaration(place.base, place.path);
@@ -837,19 +847,33 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
     const callee = strip(node.expression);
     const fn = ts.isPropertyAccessExpression(callee) && callee.name.text === 'flatMap' && inline(node.arguments[0]);
     if (!fn) return;
+    // (Where stored `undefined` elements are told apart: what is left of the rows is, and marked so.)
+    const rows = [];
     const leave = value => {
       const row = types.gapped(typeAt(value));
       if (!row || /^__tsrDense/u.test(value.getText())) return;
       const kind = kindOf(row, value);
       kind.tells = true;
-      if (kind.marks) stop(value, 'flatMap to arrays that store undefined and may have gaps');
+      if (kind.marks) {
+        if (rows.some(other => other.kind !== kind)) stop(value, 'flatMap to arrays that store undefined and may have gaps');
+        return void rows.push({ kind, value });
+      }
       replace(value, `(${value.getText()}).filter((__tsr_v): __tsr_v is ${kept(row, value, '__tsr_v')} => { ${guard('__tsr_v')} return false; return true; })`);
     };
-    if (!ts.isBlock(fn.body)) return leave(fn.body);
-    (function visit(at) {
+    if (!ts.isBlock(fn.body)) leave(fn.body);
+    else (function visit(at) {
       if (ts.isReturnStatement(at) && at.expression) leave(at.expression);
       else if (!isFunction(at)) ts.forEachChild(at, visit);
     })(fn.body);
+    if (!rows.length) return;
+    const [{ kind }] = rows;
+    kind.stores = true;
+    const edits = rows.map(({ value }) => ({ start: value.getStart(), end: value.end, text: call(kind, 'Dense', value, value.getText()) }));
+    if (!marked(outermost(node))) {
+      const [before, after] = call(kind, 'Mark', node, '\0').split('\0');
+      edits.push({ start: node.getStart(), end: node.getStart(), text: before }, { start: node.end, end: node.end, text: after });
+    }
+    change(node, edits);
   }
   // The names of `node:util` as the front end writes them, and the console.
   const shows = callee => ts.isIdentifier(callee) ? ['__tsrUtilInspect', '__tsrUtilFormat'].includes(callee.text)
