@@ -3,6 +3,12 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.177
+
+- Call the functions and methods that any values hold, and convert more of the code older TypeScript has (43298468)
+
+Built from main commit 43298468ad5f3a85eb620f931f3ed81e74778068.
+
 ## Unreleased
 
 - The generated Rust is easier to read and to go on working in:
