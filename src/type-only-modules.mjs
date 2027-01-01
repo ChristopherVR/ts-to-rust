@@ -41,6 +41,17 @@ function erased(statement, checker, options) {
     && clause.namedBindings.elements.every(element => element.isTypeOnly || typeOnlyName(element.name));
 }
 
+// Whether a module leaves nothing in JavaScript and exports a type: whatever its types name, no code of
+// the program runs.
+export function givesOnlyTypes(file) {
+  const exported = statement => ts.canHaveModifiers(statement) && ts.getModifiers(statement)?.some(({ kind }) => kind === ts.SyntaxKind.ExportKeyword);
+  return file.statements.every(statement => ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)
+    || ts.isImportDeclaration(statement) && statement.importClause?.isTypeOnly
+    || ts.isExportDeclaration(statement) && (statement.isTypeOnly
+      || !statement.moduleSpecifier && statement.exportClause && ts.isNamedExports(statement.exportClause) && !statement.exportClause.elements.length))
+    && file.statements.some(exported);
+}
+
 // The modules `file` names in imports that run, and those it names at all.
 function imported(program, checker, file) {
   const running = [];

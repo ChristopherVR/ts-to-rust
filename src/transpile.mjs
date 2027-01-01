@@ -78,7 +78,7 @@ import { rewriteIntlOptions } from './intl-options-inline.mjs';
 import { rewriteConsoleAliases } from './console-aliases.mjs';
 import { rewriteObjectMethods } from './object-methods.mjs';
 import { rewriteLiteralClasses } from './literal-classes.mjs';
-import { typeOnlySurfaces } from './type-only-modules.mjs';
+import { givesOnlyTypes, typeOnlySurfaces } from './type-only-modules.mjs';
 import { namesPackageTypes, rewritePackageTypes } from './package-types.mjs';
 import { fieldRead, inspectedProperty, isLiteralClass, literalProperties } from './literal-properties.mjs';
 import { staleNarrowing } from './stale-narrowing.mjs';
@@ -765,6 +765,11 @@ function analyzeProgram(input, project, options, types) {
   const { units, environment, errorsOf, checkWhole } = prepared;
   let { program, host } = prepared;
   let source = program.getSourceFile(input);
+  // A module of types only is an empty one, whatever the modules it takes types from hold.
+  if (!units && !isolatedExports && givesOnlyTypes(source)) {
+    return { version: 1, records: [], regexes: [], classes: [], items: [], typeonly: true,
+      ...(isCommonJsEntry(source, program.getCompilerOptions()) ? { commonjs: true } : {}), ...(environment.length ? { environment } : {}) };
+  }
   // (Kept for a second way to convert it only where there is one: it has all its types.)
   types.prepared = undefined;
   // Goes on with the program a rewrite made, if it made one. No step names its program: every name

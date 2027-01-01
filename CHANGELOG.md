@@ -61,6 +61,8 @@ release workflow uses it as the GitHub release notes.
   a package once.
 - A package selected with `--compile-package` is typed in about half the time where its code needs several
   rounds (`@xmldom/xmldom` does): what a round proves is used all at once.
+- A module that only exports types is converted as soon as it is checked. It also converts where a module
+  it takes types from holds code that does not.
 - Programs that use `Intl.DisplayNames` with a locale known only at run time convert in half the time.
 - Programs that share many collections convert in fewer steps: one lowering finds what all functions need
   shared, where each found one thing. (The numbers in names such as `SharedArray3` may change.)
