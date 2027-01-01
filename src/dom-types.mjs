@@ -50,6 +50,10 @@ const LISTS = new Set(['NodeList', 'NodeListOf', 'HTMLCollection', 'HTMLCollecti
 const PREFIX = '__tsr_dom_';
 const isDomLib = file => /(^|[\\/])lib\.dom(\.iterable)?\.d\.ts$/iu.test(file.fileName);
 
+// Whether a declaration is lib.dom's of a type xmldom's classes stand for.
+export const isDomNode = node => (ts.isInterfaceDeclaration(node) || ts.isVariableDeclaration(node)) && ts.isIdentifier(node.name)
+  && CLASSES.has(node.name.text) && isDomLib(node.getSourceFile());
+
 // The lib.dom interface a type reference names, or undefined.
 function domName(checker, name) {
   let symbol = checker.getSymbolAtLocation(name);

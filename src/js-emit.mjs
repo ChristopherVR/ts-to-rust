@@ -11,6 +11,7 @@ import ts from 'typescript';
 import { JsError, jsFail, ownersOf, shuffledBinding, shuffledParameters, shuffledPrologue, splitVarDeclaration, strip, SymbolMap, varProblem, hoistedVarSymbols } from './js-model.mjs';
 import { arrayPrototypeCall, isObjectCreate, isObjectCreateNull } from './infer.mjs';
 import { JsFunction } from './js-eval.mjs';
+import { NamesWith } from './js-liveness.mjs';
 
 // The mark of a field that only some objects of its class have (its initializer is not JavaScript's).
 export const SET_LATER = '/*set later*/';
@@ -417,7 +418,7 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, read
   const runtimeNames = types.constructorAliases.size ? new Set() : undefined;
   const usedConstructors = new Set();
   const queue = [];
-  const names = memberNames === undefined ? undefined : new Set(memberNames);
+  const names = memberNames === undefined ? undefined : new NamesWith(memberNames);
   // The member names reachable package code uses (`names` also holds the program's).
   const packageNames = new Set();
   function liveMember(key, member) {
@@ -469,15 +470,11 @@ export function emitPackage(model, types, rootNames, { errors, memberNames, read
   // A member name is used by a property access whose receiver may be a package object, or by
   // a string literal (a computed key).
   function use(name) {
-    if (!names) return;
-    if (!packageNames.has(name)) {
-      packageNames.add(name);
-      // A program name that package code uses too keeps the methods liveMember left out.
-      if (names.has(name)) for (const declaration of reachable) if (declaration.kind === 'class') queue.push(declaration);
-    }
-    if (names.has(name)) return;
+    if (!names || packageNames.has(name)) return;
+    packageNames.add(name);
     names.add(name);
-    // A newly used name makes the members of that name in reachable classes live.
+    // A newly used name makes the members of that name in reachable classes live (those liveMember
+    // left out too, where the program uses the name as well).
     for (const declaration of reachable) if (declaration.kind === 'class') queue.push(declaration);
   }
   function omittedStatement(node) {

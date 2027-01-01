@@ -4,6 +4,16 @@ import ts from 'typescript';
 const IMPLICIT = new Set(['constructor', 'toString', 'valueOf', 'toJSON', 'toLocaleString', 'then', 'next', 'return', 'throw',
   'handleEvent', 'inspect', 'length', 'name', 'message']);
 
+// The names of `base`, of which only `has` is used, with those added to them.
+export class NamesWith {
+  constructor(base, added = []) {
+    this.base = base;
+    this.added = new Set(added);
+  }
+  has(name) { return this.added.has(name) || this.base.has(name); }
+  add(name) { this.added.add(name); }
+}
+
 // The methods of a package's classes that nothing can call: neither the program (`programNames`,
 // every name and string in it) nor the package code that can run says their name. A loader the
 // program never uses would otherwise pass on every kind of input its declaration allows.
@@ -17,7 +27,7 @@ export function deadMethods(model, programNames) {
       methods.get(member.fn).add(key);
     }
   }
-  const names = new Set([...programNames, ...IMPLICIT]);
+  const names = new NamesWith(programNames, IMPLICIT);
   const scan = root => (function visit(node) {
     if (node !== root && methods.has(node)) return;
     // `Name.prototype.key = function () {}` and `{ key: function () {} }` define, not call.

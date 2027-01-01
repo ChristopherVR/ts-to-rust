@@ -9,6 +9,7 @@ import { workspaceRoot } from './workspace-root.mjs';
 import { domTypeEdits, assertionEdits, domAssertions, domTypeNote, importEdit, XMLDOM } from './dom-types.mjs';
 import { SET_LATER } from './js-emit.mjs';
 import { JsError } from './js-model.mjs';
+import { packagesReached } from './package-reach.mjs';
 import { findPackage } from './js-packages.mjs';
 import { createCompilerHost, preEmitDiagnostics, programErrors } from './lib-cache.mjs';
 import { checkedWhole, filesToCheck, noteChecked, noteRewrite } from './rewrite-checks.mjs';
@@ -605,11 +606,14 @@ function prepareProgram(input, project, { compilePackages = [], packageSources =
       // node types name the compiled xmldom classes, see src/dom-types.mjs.)
       const modules = callers.getSourceFiles().filter(file => !file.isDeclarationFile).map(file => file.text);
       const texts = [...modules, ...packageSourceFiles(packageSources).map(file => readFileSync(file, 'utf8'))];
-      const used = compilePackages.filter(name => {
+      const named = compilePackages.filter(name => {
         findPackage(name, dirname(input), projectRoot);
         return builtinPackages.length || texts.some(text => text.includes(name))
           || name === XMLDOM && domTypeEdits(callers, programFilesOf(callers)).edits.size;
       });
+      // (Nor is one that only the types of modules the program never loads name, see src/package-reach.mjs.)
+      const entry = callers.getSourceFile(input);
+      const used = named.length && entry && !builtinPackages.length && !packageSources.length ? packagesReached(callers, entry, named) : named;
       const packages = loadPackages(input, projectRoot, used, builtinPackages);
       const beyond = used.length ? rewritePackageUses(callers, sources, packages) : undefined;
       if (beyond) callers = beyond.program;

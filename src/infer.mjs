@@ -72,7 +72,7 @@ function libraryObject(program, type) {
 // among same-named overloads, not its file position: a TypeScript caller may resolve another of
 // the package's declaration files (`esm/browser.d.ts` under bundler conditions) than the one the
 // package is typed from (`lib/node.d.cts`).
-const signatureKey = decl => {
+export const signatureKey = decl => {
   const file = decl.getSourceFile().fileName.replaceAll('\\', '/');
   const pkg = /^(.*\/node_modules\/(?:@[^/]+\/)?[^/]+)\//u.exec(file)?.[1];
   if (!pkg) return file + ':' + decl.pos;

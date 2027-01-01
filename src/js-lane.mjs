@@ -19,6 +19,7 @@ import { deadMethods } from './js-liveness.mjs';
 import { emitPackage, mapPosition, virtualPath } from './js-emit.mjs';
 import { refusedDestructured } from './js-rewrites.mjs';
 import { createCompilerHost, preEmitDiagnostics } from './lib-cache.mjs';
+import { typedOnce } from './package-memo.mjs';
 import { applyEdits } from './source-edits.mjs';
 import { rewriteUndeclaredMembers, unreadableView } from './undeclared-members.mjs';
 
@@ -166,17 +167,17 @@ function analyzePackage(pkg, errors, imported, argumentsAt, memberNames) {
 // A package's analysis and typed modules, first without the methods nothing calls. What those
 // say may be all there is to know of code that is kept (a function only they call, held in a
 // property the constructor sets): a package that cannot be typed so is typed with all of them.
-function typedPackage(pkg, names, argumentsAt, inputs, memberNames) {
+// `used(consumerMethods)`: the names the program uses once its calls name those methods.
+function typedPackage(pkg, names, { argumentsAt, memberNames, used: usedAfter }) {
   const typed = called => {
     const { model, types } = analyzePackage(pkg, undefined, names, argumentsAt, called);
     for (const view of pkg.views ?? []) {
       const failure = unreadableView(view, types.heldValues(view.file, view.method));
       if (failure) jsFail(view.node, `reading a property of a member the package's declarations leave out: ${failure}`);
     }
-    const used = types.consumerMethods.size
-      ? new Set(inputs.flatMap(input => [...usedNames(input, types.consumerMethods)]))
-      : memberNames;
-    return { model, types, files: emitPackage(model, types, names, { memberNames: used, readNames: argumentsAt?.memberNames }) };
+    const used = types.consumerMethods.size ? usedAfter(types.consumerMethods) : memberNames;
+    const files = emitPackage(model, types, names, { memberNames: used, readNames: argumentsAt?.memberNames });
+    return { files, environment: model.environment, wrappers: types.wrappers(), consumerMethods: types.consumerMethods };
   };
   try {
     return typed(memberNames);
@@ -235,8 +236,13 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
     const imported = sources.map(file => importedNames(file, pkg.name));
     const names = imported.includes(undefined) ? undefined
       : new Set([...imported.flatMap(set => [...set]), ...programImports?.get(pkg.name) ?? []]);
-    const { model, types, files } = typedPackage(pkg, names, argumentsAt, inputs, memberNames);
-    for (const [name, text] of types.consumerMethods) {
+    const facts = { argumentsAt, memberNames,
+      usedNames: consumerMethods => new Set(inputs.flatMap(input => [...usedNames(input, consumerMethods)])) };
+    const typed = given => typedPackage(pkg, names, given);
+    const { files, environment: reads, wrappers: handles, consumerMethods } = pkg.views?.length
+      ? typed({ argumentsAt, memberNames, used: facts.usedNames })
+      : typedOnce([pkg.name, pkg.folder, pkg.entry, pkg.types, [...pkg.packages], builtinPackages, names && [...names]], facts, typed);
+    for (const [name, text] of consumerMethods) {
       const source = name.getSourceFile();
       if (!edits.has(source)) edits.set(source, []);
       edits.get(source).push({ start: name.getStart(source), end: name.end, text });
@@ -262,7 +268,7 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
       if (!edits.has(source)) edits.set(source, []);
       edits.get(source).push(...callbackEdits(arg, parameters));
     }
-    environment.push(...model.environment);
+    environment.push(...reads);
     for (const file of files.values()) virtual.set(resolve(file.path), file);
     if (process.env.TS_TO_RUST_DUMP_PACKAGE) for (const file of files.values()) process.stderr.write(`--- ${file.path}\n${file.text}\n`);
     for (const file of files.values()) {
@@ -270,7 +276,7 @@ export function lowerPackages(input, projectRoot, names, sources = [input], { bu
       if (at) throw new Error(`--compile-package ${pkg.name}: ${file.path}:${at.line + 1}: ${at.reason}`);
     }
     pkg.virtualEntry = resolve(virtualPath(pkg.entry));
-    for (const { name, module } of types.wrappers()) {
+    for (const { name, module } of handles) {
       const path = resolve(virtualPath(module.file)).replaceAll('\\', '/');
       wrappers.set(path, (wrappers.get(path) ?? new Set()).add(name));
     }

@@ -24,13 +24,15 @@ let unchanged;
 // (Until the promise it returns settles.)
 export async function withFilesUnchanged(convert) {
   const outer = unchanged;
-  unchanged ??= { answers: new Map(), manifests: new Map(), declarations: new Set(), checked: new Map() };
+  unchanged ??= { answers: new Map(), manifests: new Map(), declarations: new Set(), checked: new Map(), packages: new Map() };
   try {
     return await convert();
   } finally {
     unchanged = outer;
   }
 }
+// The packages typed for the programs so far (src/package-memo.mjs).
+export const rememberedPackages = () => unchanged?.packages;
 const answersOf = method => {
   if (!unchanged) return new Map();
   if (!unchanged.answers.has(method)) unchanged.answers.set(method, new Map());
