@@ -119,7 +119,8 @@ export async function roundTrips(): Promise<string> {
   Promise.resolve().then(() => order.push('micro'));
   await p1;
   await p2;
-  log.push(order.join(','));
+  // (Each runs on a thread of its own: which ends first is not decided.)
+  log.push(order.slice(0, 2).join(','), order.slice(2).sort().join(','));
   return log.join('|');
 }
 `);
