@@ -3,6 +3,16 @@
 All notable changes to ts-to-rust are listed here. Each release has a `## X.Y.Z` section; the
 release workflow uses it as the GitHub release notes.
 
+## 0.1.174
+
+- Keep the type of an optional chain that only gives undefined (d0a0c2e6)
+- Take pairs holding arrays apart, loop over a choice of arrays, and read generic classes after instanceof (e4d20eab)
+- Update the bundle and the generated examples (950f66ac)
+- Convert unions of functions, dynamic values as keys and other forms of a large code base (da267c18)
+- See entries that are not there, and make a script's own variables locals (7dd65b91)
+
+Built from main commit d0a0c2e67fc844f130aa1a06183243e5c3b8581e.
+
 ## Unreleased
 
 - The generated Rust is easier to read and to go on working in:
