@@ -26,7 +26,8 @@ release workflow uses it as the GitHub release notes.
   told apart from gaps, also in programs that make other arrays with `new Array(n)`.
 - Arrays written at any index can be passed on by a rest parameter (`run(...args)` with
   `args: Parameters<typeof run>`), given by a callback whose result type the program writes, and made
-  beside objects of a wider type (`runs.length ? runs : [{ ...base, text }]`).
+  beside objects of a wider type (`runs.length ? runs : [{ ...base, text }]`). Types may name them
+  through a property (`Paragraph['runs']`), and a callback may take the array it goes through.
 - Modules of an import cycle that only an `import()` loads may use constants, as they load, of modules
   Node.js has run before them; every such use was refused.
 - A tsconfig `paths` alias can give the source of a private import (`#rates`) whose target in the

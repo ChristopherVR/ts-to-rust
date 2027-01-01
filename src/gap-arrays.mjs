@@ -429,6 +429,8 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
       // (An element read: narrowed yet by what is written for the uses.)
       if (arraysOnly && !place.base && !place.path.length) continue;
       if (place.optional) {
+        // (`rows.map((_, i) => notes[i])`: what it reads of a gap is an `undefined` it stores.)
+        if (!place.base && place.path.length === 1 && place.path[0] === 0 && mapsTo(from, types.members(type).map(types.elementOf).find(Boolean))) continue;
         if (place.base || place.path.length) stop(from, 'an array that may have gaps among arrays that store undefined');
         // (The value itself: `undefined` is what the place takes.)
         if (ts.isIdentifier(strip(from))) replace(from, `(${from.getText()} === undefined ? undefined : ${from.getText()})`);
@@ -451,6 +453,21 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
       if (place.base) widener.declaration(place.base, place.path);
       else if (place.path.length) widener.expression(from, place.path, type);
     }
+  }
+  // Writes `xs.map(x => read(x))` of an array without gaps so that it stores the `undefined` a gap it
+  // reads gives, where elements of type `element` go. (It has no gaps to tell apart: no mark either.)
+  function mapsTo(node, element) {
+    let made = strip(node);
+    if (ts.isCallExpression(made) && ts.isIdentifier(made.expression) && made.expression.text.startsWith('__tsrMark')) made = strip(made.arguments[0]);
+    const callee = ts.isCallExpression(made) && !made.typeArguments && strip(made.expression);
+    const fn = callee && ts.isPropertyAccessExpression(callee) && callee.name.text === 'map'
+      && types.members(typeAt(callee.expression)).every(part => types.isArray(part) && !types.gapped(part)) && inline(made.arguments[0]);
+    if (!element || !fn || fn.type || ts.isBlock(fn.body) || fn.modifiers?.length) return false;
+    const have = typeAt(fn.body);
+    if (parts(have).some(part => part.flags & F.Null) || types.missing(have, element).some(place => !place.optional || place.base || place.path.length)) return false;
+    const text = made.getText();
+    const [from, to] = [fn.body.getStart() - made.getStart(), fn.body.end - made.getStart()];
+    return replace(node, `${text.slice(0, from)}(${fn.body.getText()} ?? undefined)${text.slice(to)}`) || true;
   }
   function returned(value, fn) {
     if (!fn || fn.asteriskToken) return;
@@ -1040,7 +1057,7 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
   // Whether `xs.map(f)` stores an element for each of an array without gaps: a callback that runs no
   // other code leaves none in it. (Where the result is read at once, `join` or a loop, either reads the same.)
   function fills(node, callee) {
-    const fn = inline(node.arguments[0]);
+    const fn = inline(node.arguments[0]) ?? namedFunction(node.arguments[0]);
     if (!fn || readAtOnce(node) || !types.members(typeAt(callee.expression)).every(part => types.isArray(part) && !types.gapped(part))) return false;
     let shrinks = false;
     (function visit(at) {
@@ -1048,9 +1065,24 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
         || ts.isPrefixUnaryExpression(at) && [K.PlusPlusToken, K.MinusMinusToken].includes(at.operator) || ts.isPostfixUnaryExpression(at)) {
         shrinks ||= !ts.isIdentifier(strip(at.left ?? at.operand ?? at.expression));
       }
+      // Code of the program a library function, a getter or an iteration runs.
+      if (ts.isCallExpression(at) || ts.isNewExpression(at)) {
+        shrinks ||= (at.arguments ?? []).some(argument => !inline(argument) && checker.getSignaturesOfType(checker.getNonNullableType(typeAt(argument)), ts.SignatureKind.Call).length);
+      } else if (ts.isPropertyAccessExpression(at)) {
+        shrinks ||= Boolean(symbolOf(at.name)?.declarations?.some(d => ts.isAccessor(d) && !outside(d.getSourceFile())));
+      } else if (ts.isForOfStatement(at) || ts.isSpreadElement(at)) {
+        shrinks ||= !types.members(typeAt(at.expression)).every(part => part.flags & F.StringLike || part.symbol?.declarations?.every(d => outside(d.getSourceFile())));
+      }
       ts.forEachChild(at, visit);
     })(fn.body);
     return !shrinks && !runsCode(fn.body);
+  }
+  // The function a name that is never assigned stands for.
+  function namedFunction(node) {
+    const declaration = node && ts.isIdentifier(strip(node)) ? symbolOf(strip(node))?.valueDeclaration : undefined;
+    if (declaration && ts.isFunctionDeclaration(declaration)) return declaration.body && !declaration.asteriskToken ? declaration : undefined;
+    return declaration && ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const && declaration.initializer
+      ? inline(declaration.initializer) : undefined;
   }
   const marked = site => ts.isCallExpression(site.parent) && ts.isIdentifier(site.parent.expression) && /^__tsr(Mark|Sorted)/u.test(site.parent.expression.text);
   // A new array whose `undefined` elements are stored ones.
@@ -1390,7 +1422,9 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
       if (fresh(array)) {
         if (names.length <= at + 2) names.push('__tsr_all');
         all = names[at + 2];
-      } else if (!settled(access.expression, fn)) return stop(node, `${name} of an array the callback may replace`);
+      } else if (fn.parameters.length > at + 2 && !ts.isIdentifier(strip(access.expression)) || !settled(access.expression, fn)) {
+        return namedFirst(access.expression, node) || stop(node, `${name} of an array the callback may replace`);
+      }
       more = ` && !${call(kind, 'Stored', array, all, names[at + 1])}`;
     }
     const skip = { forEach: 'return', map: `return (undefined as ${GAP})`, filter: 'return false', some: 'return false', every: 'return true',
@@ -1470,6 +1504,29 @@ function createRound({ program, checker, files, entry, kinds, flags, present }) 
       // (A name the calling function alone assigns stays while the callback runs.)
       return !quiet && !(item.symbol && item.fn === outer && outer);
     });
+  }
+  // `if (rows[at]!.some(...))` as `const list = rows[at]!; if (list.some(...))`: the array a method goes
+  // through, named before a statement that evaluates nothing ahead of it.
+  const listNames = new Set();
+  function namedFirst(array, call) {
+    let at = call;
+    for (let parent = at.parent; ; at = parent, parent = at.parent) {
+      if (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isAsExpression(parent)
+        || ts.isPrefixUnaryExpression(parent) || ts.isConditionalExpression(parent) && parent.condition === at
+        || ts.isBinaryExpression(parent) && parent.left === at && !ts.isAssignmentOperator(parent.operatorToken.kind)
+        || (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent) || ts.isCallExpression(parent)) && parent.expression === at) continue;
+      if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name) && parent.parent.declarations[0] === parent && ts.isVariableStatement(parent.parent.parent)) at = parent.parent.parent;
+      else if (ts.isReturnStatement(parent) || ts.isExpressionStatement(parent) || ts.isIfStatement(parent) && parent.expression === at) at = parent;
+      else return false;
+      break;
+    }
+    if (!ts.isBlock(at.parent) && !ts.isSourceFile(at.parent)) return false;
+    const text = at.getSourceFile().text;
+    let name = '__tsr_list';
+    for (let i = 1; text.includes(name) || listNames.has(name); i++) name = '__tsr_list' + i;
+    listNames.add(name);
+    return change(at, [{ start: at.getStart(), end: at.getStart(), text: `const ${name} = ${array.getText()};\n` },
+      { start: array.getStart(), end: array.end, text: name }]) || true;
   }
   // Whether the array a call gives is only read where a gap is read as a stored undefined.
   function readAtOnce(node) {

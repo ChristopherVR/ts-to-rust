@@ -755,3 +755,96 @@ export function main(): string {
   return [same === p, JSON.stringify(same), JSON.stringify(next), next.runs.length, seen, 3 in next.runs].join('\\n');
 }
 `, ['main']));
+
+test('types that name a property of an array with gaps match Node', t => compareStrings(t, `
+interface Run { text: string; bold?: boolean }
+interface Para { id: number; runs: Run[]; rows: { cells: Run[] }[] }
+type Rows = Run[][];
+function kept(p: Para, change: (runs: Para['runs']) => Para['runs']): Para {
+  const runs: Para['runs'] = change(p.runs);
+  return { ...p, runs };
+}
+function put(p: Para, at: number): void { p.runs[at] = { text: 'far' }; }
+function place(rows: Rows, i: number, at: number): void { const row: Rows[number] = rows[i]!; row[at] = { text: 'cell' }; }
+function made(at: number): Para {
+  const runs: Para['runs'] = [];
+  runs[at] = { text: 'made' };
+  const p: Para = { id: 2, runs: [], rows: [] };
+  if (runs.length !== p.runs.length) p.runs = runs;
+  return p;
+}
+const count = (rows: Rows[number]): number => { let n = 0; rows.forEach(() => { n++; }); return n; };
+export function main(): string {
+  const p: Para = { id: 1, runs: [{ text: 'a' }], rows: [{ cells: [{ text: 'q' }] }] };
+  put(p, 3);
+  const rows: Rows = [[{ text: 'r' }], []];
+  place(rows, 1, 2);
+  const q = kept(p, (runs) => runs.slice(1));
+  const cells: Para['rows'][number]['cells'] = p.rows[0]!.cells;
+  return [JSON.stringify(q), JSON.stringify(rows), count(rows[1]!), count(q.runs), q.runs.length, cells.length, JSON.stringify(made(2))].join(' ');
+}
+`, ['main']));
+
+test('a variable typed by the property it fills can have gaps', t => compareStrings(t, `
+interface Run { text: string }
+interface Para { id: number; runs: Run[] }
+export function main(): string {
+  const runs: Para['runs'] = [];
+  const at = (n: number): void => { runs[n] = { text: 'made' + n }; };
+  at(2);
+  const p: Para = { id: 2, runs };
+  return JSON.stringify(p) + p.runs.length;
+}
+`, ['main']));
+
+test('named callbacks, and the array a callback is given, match Node where undefined is stored beside gaps', t => compareStrings(t, `
+const rowsOf = new Map<string, { row: number }>([['a', { row: 1 }], ['c', { row: 2 }]]);
+function put(list: (number | undefined)[], at: number, v: number | undefined): void { list[at] = v; }
+function copied(list: (number | undefined)[], at: number): (number | undefined)[] { const out = list.slice(); put(out, at, 9); return out; }
+const keysOf = (list: (number | undefined)[]): string => { const seen: string[] = []; list.forEach((v, i) => { seen.push(i + ':' + v); }); return seen.join(); };
+function near(placed: (number | undefined)[][], other: number): boolean {
+  return placed[other]!.some((position, at, list) => { const n = position ?? list[at - 1]; return n === undefined ? false : n > 8; });
+}
+function counted(placed: (number | undefined)[][], other: number): string {
+  let out = ''; const all = { placed };
+  all.placed[other]!.forEach((position, at, list) => { if (at === 0) all.placed = [[], []]; out += \`\${at}=\${position}/\${list.length} \`; });
+  return out;
+}
+export function main(): string {
+  const first = (row: string[]): number | undefined => { for (const cell of row) { const s = rowsOf.get(cell); if (s) return s.row; } return undefined; };
+  const rows: string[][] = [['x', 'a'], ['y'], ['c'], []];
+  const found = rows.map(first);
+  const far = copied(found, 6);
+  const placed = [far, copied([], 2)];
+  const out = [keysOf(rows.map(first))];
+  out.push(keysOf(far)); out.push(JSON.stringify(far));
+  out.push(String(near(placed, 0))); out.push(String(near([found, far], 0)));
+  out.push(counted([far, far], 0)); out.push(keysOf(copied(found, 5)));
+  return out.join(' | ');
+}
+export function more(): string {
+  const far = copied([7], 2); const placed = [far, far]; let log = '';
+  if (!placed[1]!.every((v, i) => { log += i + ':' + v + ' '; return i === 0 || v === 9; })) log += 'no';
+  const total = placed[0]!.map((v, i) => (v ?? 0) + i).join() + placed.length;
+  return log + total;
+}
+`, ['main', 'more']));
+
+test('what a mapped array reads from gaps is undefined it stores', t => compareStrings(t, `
+interface Props { height: number; note?: string }
+interface Table { rows: string[]; props?: Props[] }
+function put(t: Table, at: number, p: Props): void { t.props ??= []; t.props[at] = p; }
+function place(items: readonly (Props | undefined)[], skip: number | null): string {
+  let out = ''; items.forEach((p, i) => { if (i !== skip) out += i + ':' + (p === undefined ? 'none' : p.height) + ' '; });
+  return out + items.length;
+}
+export function main(): string {
+  const t: Table = { rows: ['a', 'b', 'c', 'd'] };
+  const none = place(t.rows.map((_, i) => t.props?.[i]), null);
+  put(t, 2, { height: 5 });
+  const some = place(t.rows.map((_, i) => t.props?.[i]), 0);
+  const more = place(t.rows.map((_, i) => t.props![i]), 9);
+  let n = 0; t.props!.forEach(() => { n++; });
+  return [none, some, more, n, JSON.stringify(t)].join(' | ');
+}
+`, ['main']));

@@ -218,10 +218,10 @@ export function createWidener({ checker, types, isLibrary, change, copy }) {
   // Adds the gap at `path` of a written type.
   function node(type, path) {
     if (ts.isParenthesizedTypeNode(type) || ts.isTypeOperatorNode(type) && type.operator === K.ReadonlyKeyword && path.length) return node(type.type, path);
-    const declaration = path.length ? named(type) : undefined;
-    if (declaration && ts.isTypeAliasDeclaration(declaration)) {
-      if (declaration.typeParameters?.length) stop(type, 'a generic type alias of an array that may have gaps');
-      return node(declaration.type, path);
+    const target = path.length ? named(type) : undefined;
+    if (target && ts.isTypeAliasDeclaration(target)) {
+      if (target.typeParameters?.length) stop(type, 'a generic type alias of an array that may have gaps');
+      return node(target.type, path);
     }
     if (!path.length) {
       if (type.getText().includes(GAP) && ts.isUnionTypeNode(type)) stop(type, 'the gap is written already');
@@ -233,6 +233,13 @@ export function createWidener({ checker, types, isLibrary, change, copy }) {
       const inner = type.types.filter(part => !(checker.getTypeFromTypeNode(part).flags & EMPTY));
       if (inner.length !== 1) stop(type, 'a union of arrays may have gaps');
       return node(inner[0], path);
+    }
+    // `Paragraph['runs']` is what the property declares, `Rows[number]` an element.
+    if (ts.isIndexedAccessTypeNode(type)) {
+      if (type.indexType.kind === K.NumberKeyword) return node(type.objectType, [0, ...path]);
+      const key = ts.isLiteralTypeNode(type.indexType) && ts.isStringLiteral(type.indexType.literal) ? type.indexType.literal.text : undefined;
+      const property = key !== undefined && checker.getTypeFromTypeNode(type.objectType).getProperty(key);
+      if (property?.declarations?.length) return property.declarations.forEach(item => declaration(item, path));
     }
     if (step === 0 && ts.isArrayTypeNode(type)) return node(type.elementType, rest);
     if (step?.tuple !== undefined && ts.isTupleTypeNode(type)) {
@@ -247,7 +254,7 @@ export function createWidener({ checker, types, isLibrary, change, copy }) {
       if (typeof step === 'number' && type.typeArguments[step]) return node(type.typeArguments[step], rest);
     }
     if (step === 'index') {
-      const literal = ts.isTypeLiteralNode(type) ? type : declaration && ts.isInterfaceDeclaration(declaration) ? declaration : undefined;
+      const literal = ts.isTypeLiteralNode(type) ? type : target && ts.isInterfaceDeclaration(target) ? target : undefined;
       const signature = literal?.members.find(ts.isIndexSignatureDeclaration);
       if (signature) return node(signature.type, rest);
     }
