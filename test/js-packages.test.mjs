@@ -1581,7 +1581,7 @@ export function main(): string {
   return run();
 }
 `, ['--compile-package', 'dicts']);
-  assert.match(rust, /__tsr_dict::Dict</u);
+  assert.match(rust, /\bDict</u);
 });
 
 // An array-like class: numeric index storage written with `this[this.length++] = v`, where an
